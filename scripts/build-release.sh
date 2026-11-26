@@ -58,7 +58,7 @@ if grep -qvE '^\s*(#|$)' "$TMP/requirements.txt"; then
       -r "$TMP/requirements.txt" -d "$STAGE/api/wheels"
 fi
 printf '%s\n' "$PYTHON" >"$STAGE/api/PYTHON_VERSION"
-ls "$STAGE/api/wheels" | grep -q '^lpanel-' || { echo "project wheel 'lpanel' missing — check api/pyproject.toml name" >&2; exit 1; }
+find "$STAGE/api/wheels" -mindepth 1 -maxdepth 1 -name 'lpanel-*' -print -quit | grep -q . || { echo "project wheel 'lpanel' missing — check api/pyproject.toml name" >&2; exit 1; }
 
 step "web"
 if [[ -z "${WEB_DIST:-}" ]]; then

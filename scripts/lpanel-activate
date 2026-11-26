@@ -156,6 +156,8 @@ start_services() {
 
 health_check() {
   local want="$1" i body status version
+  # The counter intentionally only bounds the 30 health-check attempts.
+  # shellcheck disable=SC2034
   for i in $(seq 1 30); do
     if body=$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null); then
       status=$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)
