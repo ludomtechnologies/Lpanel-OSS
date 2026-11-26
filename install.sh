@@ -243,10 +243,18 @@ prompt_multi() {
   done
 }
 
-normalize_license_key() {  # accept lowercase, spaces, missing dashes; map O->0, I/L->1 (Crockford)
-  local k body
-  k="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
-  body="${k#LPK}"; body="${body//-/}"
+normalize_license_key() {  # remove whitespace/dashes before optional prefix; validate with valid_license_key
+  local k body whitespace fold
+  local LC_ALL=C.UTF-8
+  # Match Python str.isspace(), including whitespace from pasted Unicode text.
+  whitespace=$' \t\n\v\f\r\x1c\x1d\x1e\x1f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
+  k="${1//["$whitespace"]/}"; k="${k//-/}"
+  # Unicode uppercases that become ASCII; other non-ASCII letters fail validation.
+  for fold in 'ß:SS' 'ı:I' 'ſ:S' 'ﬀ:FF' 'ﬁ:FI' 'ﬂ:FL' 'ﬃ:FFI' 'ﬄ:FFL' 'ﬅ:ST' 'ﬆ:ST'; do
+    k="${k//"${fold%:*}"/"${fold#*:}"}"
+  done
+  k="$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')"
+  body="${k#LPK}"
   body="$(printf '%s' "$body" | tr 'OIL' '011')"
   if [[ ${#body} -eq 20 ]]; then
     printf 'LPK-%s-%s-%s-%s' "${body:0:5}" "${body:5:5}" "${body:10:5}" "${body:15:5}"

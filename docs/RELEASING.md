@@ -62,10 +62,17 @@ lpanel-X.Y.Z-linux-ARCH/
   scripts/                lpanel-update, lpanel-activate, lpanel-system, lpanel-node-firewall
   packaging/systemd/panel/  unit files for the panel server
   packaging/systemd/node/   unit files for Node app servers
+  packaging/license-keys/<kid>.pem  license-token verification keys (public only)
   install.sh
 ```
 
 `scripts/build-release.sh` builds exactly this. `lpanel-activate` refuses a release missing anything its role needs. The same tarball serves both roles: a node simply ignores `api/` and `web/`.
+
+## License-token verification keys
+
+License-token signing uses Ed25519 separately from the minisign release-signing key above. Commit only public license keys in `packaging/license-keys/<kid>.pem`; JWS tokens carry the matching protected `kid` header. Panels trust only keys shipped in the installed release, with no network key discovery. See [LICENSING.md](LICENSING.md) for token bounds and the shared portal contract.
+
+Rotate in order: generate a new portal key without changing the signer → ship an Lpanel release containing old + new public keys → wait until refresh stats show panels on that version (or a later version carrying both) → switch portal signing to the new `kid` → remove the old public key in a later release after its tokens no longer need trust. Do not switch the signer before panels receive the new public key. Keep private signing keys offline in a password manager and on paper as well as the protected portal file; never put them in release artifacts or database backups.
 
 ## What happens on a server during an update
 

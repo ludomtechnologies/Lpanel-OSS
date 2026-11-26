@@ -4,6 +4,8 @@ Lpanel is sold as a subscription. Each **panel server** needs a license key from
 
 The account portal is a **separate, private project** (`Lpanel-Account`, see its own `AGENTS.md` and `PLAN.md`). This repo only contains the license **client**: the installer step and the panel's license checks.
 
+This document is mirrored verbatim as `Lpanel-Account/docs/CONTRACT.md`. Both repos also carry identical `docs/contract-fixtures/` directories. Update the document and fixtures together in both repos. Account T2.4 and Lpanel T12.3 test the same request/response cases.
+
 ## Who's who
 
 | Person | Where | Can do |
@@ -14,15 +16,47 @@ The account portal is a **separate, private project** (`Lpanel-Account`, see its
 
 ## License rules
 
-- **One key = one panel server.** The key is bound on first activation to a **server fingerprint**: `sha256("lpanel:" + /etc/machine-id + ":" + DMI product UUID)`. Reinstalling on the same server gives the same fingerprint and reuses the key. Moving to a new server requires **Release** in the portal (rate-limited, e.g. 3 per 30 days, which the author can override).
+- **One key = one panel server.** The key is bound on first activation to a **server fingerprint**: `sha256("lpanel:" + /etc/machine-id + ":" + DMI product UUID)`. Reinstalling on the same server gives the same fingerprint and reuses the key. Moving to a new server requires **Release** in the portal. Count customer-initiated releases in a rolling 30 days, strictly after the latest applicable `release_limit_reset` event; the default limit is 3. `users.release_limit_override` overrides it (NULL uses settings). Resets are recorded per affected license; author releases and panel deactivations do not count.
 - **The key never changes.** Renewing extends the same key's subscription, and the panel picks it up at its next check (daily, or "Check now").
 - **Periods:** monthly, yearly or lifetime. **Free for now**: every plan is priced at 0 and payments are switched off in the author settings. When payments are switched on, the same keys keep working.
+- **Renewal:** extend from `max(now, current_period_end)` by calendar periods: monthly +1 month clamped to month end; yearly +1 year (Feb 29 → Feb 28). Lifetime licenses cannot be renewed: the UI hides renewal and the customer API returns 409 `{"code":"lifetime","message":"Lifetime licenses cannot be renewed"}`.
+- **Issuance:** only customer self-service creation requires verified email. Author-issued licenses work for invited/unverified users; panel activation never depends on email verification. `users.max_free_licenses_override` overrides the default free-license cap (NULL uses settings). Invite tokens are hashed, single-use and expire after 7 days; acceptance sets the password and verifies email. Verify/reset tokens expire after 1 hour.
 - **Additional servers** (Node.js app, PHP web, load balancer) don't need their own key. They join through the panel. The license says how many may be linked (`max_servers`, unlimited for now).
-- **Key format:** `LPK-XXXXX-XXXXX-XXXXX-XXXXX`, Crockford base32 (no I, L, O, U). The last group carries a checksum so typos are caught before any network call. The installer accepts lowercase, spaces and missing dashes.
+- **Key format:** `LPK-XXXXX-XXXXX-XXXXX-XXXXX`, 19 random Crockford base32 symbols (approximately 95 random bits) plus one Luhn mod-32 check symbol. Alphabet: `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. After normalization, the checksum detects every single-symbol error and every distinct adjacent swap EXCEPT 0↔Z. Swapping identical symbols and formatting/alias changes are not errors. Property tests must assert this exact guarantee and the undetected 0/Z exception.
+
+### Canonical key normalization
+
+Reference (`Lpanel-Account/tools/license_key_reference.py`), installer, API and fixtures use this exact order:
+
+1. Trim the input.
+2. Remove all whitespace and dashes.
+3. Uppercase.
+4. Strip the optional `LPK` prefix.
+5. Map O→0, I→1, L→1.
+6. Require exactly 20 Crockford symbols with a valid Luhn mod-32 checksum.
+7. Format as `LPK-XXXXX-XXXXX-XXXXX-XXXXX`.
+
+The HMAC lookup input is this canonical form. Store `key_hmac` (HMAC-SHA256 with `ACCOUNT_KEY_PEPPER`), `key_encrypted` (AES-GCM with `ACCOUNT_DATA_KEY`) and `key_last5`. Never put plain keys in logs, error messages, audit details or before/after snapshots. Synthetic keys in fixtures are test data only.
 
 ## Activation and checks (contract between panel and portal)
 
 All endpoints are on the account portal, over HTTPS, JSON.
+
+These endpoints use no browser session and no CSRF. Authenticate with the key and fingerprint. Rate limits are **10/min per IP and 30/hour per canonical key**, stored in PostgreSQL across API workers (key buckets use HMAC, not plaintext). There is no equal-response-time requirement for unknown keys (404) versus wrong fingerprints (409).
+
+Every panel license endpoint returns **503** `{"code":"not_configured","message":"License signing is not configured"}` until a signing key exists. Every error body has exactly `{"code":"...","message":"..."}`; normalize framework validation errors to this envelope. No error echoes a key. Requests and expected responses for every status are in [contract-fixtures](contract-fixtures/README.md).
+
+| HTTP | Code | Applies to | Meaning |
+|---|---|---|---|
+| 200 | — | all | Endpoint-specific success body |
+| 402 | `expired` | activate, refresh | Subscription expired |
+| 403 | `suspended` | activate, refresh | Suspended by the author |
+| 404 | `unknown_key` | all | Validly formed key is unknown |
+| 409 | `fingerprint_mismatch` | all | Active binding belongs to another fingerprint |
+| 409 | `not_activated` | refresh, deactivate | No active binding exists |
+| 422 | `validation_error` | all | Malformed JSON, invalid key/checksum or invalid request fields |
+| 429 | `rate_limited` | all | Either PostgreSQL rate limit exceeded |
+| 503 | `not_configured` | all | Signing key has not been configured |
 
 ### `POST /api/v1/licenses/activate`
 
@@ -40,7 +74,9 @@ Called by `install.sh`, and by the panel's "Re-activate" button.
 | 403 | Suspended by the author | "Contact support" |
 | 404 | Unknown key | "Copy the key again" |
 | 409 | Bound to a different fingerprint | "Release it in the portal first" |
+| 422 | Invalid input | "Check the key and request fields" |
 | 429 | Rate-limited | "Try again in a few minutes" |
+| 503 | Signing not configured | "Try again once the portal is configured" |
 
 The 200 body:
 
@@ -52,17 +88,25 @@ The 200 body:
 
 `expires_at` is `null` for lifetime licenses.
 
+After configuration/input/rate-limit checks, unknown key returns 404. For a known key, suspended takes precedence over expired; otherwise no active binding creates one, the same fingerprint updates details, and a different fingerprint returns 409. Activate, refresh and release execute in a transaction with `SELECT ... FOR UPDATE` on the license row. A partial unique index on `activations.license_id WHERE released_at IS NULL` prevents two active bindings.
+
 ### `POST /api/v1/licenses/refresh`
 
-The panel calls this daily at a random time, plus on "Check now". Body: `{ "key", "server_fingerprint", "version", "stats": { "accounts", "sites", "apps", "servers" } }`. It returns the same shape as activate. This is how a renewal reaches the panel.
+The panel calls this daily at a random time, plus on "Check now". Body: `{ "key", "server_fingerprint", "version", "stats": { "accounts", "sites", "apps", "servers" } }`. It returns the same shape and status checks as activate, except it never creates a binding: no active activation returns 409 `not_activated`. On success it updates `last_seen_at`, version and stats and issues a fresh token. This is how a renewal reaches the panel.
 
 ### `POST /api/v1/licenses/deactivate`
 
-Called when uninstalling with `--purge`. It frees the key without the portal's release limit.
+Called when uninstalling with `--purge`. Body: `{"key":"LPK-…","server_fingerprint":"<64 hex>"}`. It frees the key when the fingerprint matches, without the portal's customer release limit, even if expired or suspended. Success is **200 `{"status":"released"}`**. No active activation returns 409 `not_activated`; a different fingerprint returns 409 `fingerprint_mismatch`. Configuration, validation, unknown-key and rate-limit errors follow the common table. It does not return 402 or 403.
 
 ### The license token
 
-A compact JWS signed with **Ed25519** (`alg: EdDSA`). Claims:
+A compact JWS signed with **Ed25519**. Protected header (the `kid` identifies a release-shipped public key):
+
+```json
+{ "alg": "EdDSA", "kid": "account-2026-01" }
+```
+
+Claims:
 
 ```json
 { "iss": "https://account.sampleLpanel.com", "sub": "<key id>", "fp": "<server fingerprint>",
@@ -70,21 +114,47 @@ A compact JWS signed with **Ed25519** (`alg: EdDSA`). Claims:
   "iat": 1795000000, "exp": 1797592000 }
 ```
 
-- `exp_sub` is when the subscription ends (absent for lifetime). `exp` is when this token stops being trusted: at most 30 days after `iat`, so a panel that can't reach the portal keeps working for up to 30 days.
-- The panel verifies it **offline** with the author's public key, shipped in releases as `packaging/license-public.pem`. The private key exists only on the account portal server.
+- `exp_sub` is when the subscription ends (absent for lifetime). For subscriptions, `exp = min(iat + token_lifetime_days, exp_sub + grace_days)`; for lifetime licenses, `exp = iat + token_lifetime_days`. Day settings are converted to seconds for NumericDate claims. **`token_lifetime_days` is capped at 30, a hard ceiling validated in settings.** Thus offline trust never exceeds 30 days from issue or the subscription's grace deadline.
+- The panel verifies **offline**, selecting only a public key shipped in its release at `/opt/lpanel/current/packaging/license-keys/<kid>.pem`. Reject missing/unknown or unsafe `kid` values, wrong algorithms/signatures and fingerprint mismatches. Never fetch a verification key from the network. Private signing keys exist only on the portal server and offline recovery copies, never in the DB, logs or backups.
 - The panel stores the token in `/etc/lpanel/license.token` and the key in `/etc/lpanel/secrets.env` (`LPANEL_LICENSE_KEY`).
+
+### Signing-key rotation
+
+There is no key-discovery endpoint. Panels trust only release-shipped keys. Coordinate rotation in this order:
+
+1. Generate a new private signing key with a distinct `kid` (file mode 0600), retaining the old active signer.
+2. Ship an Lpanel release containing **old + new** public keys in `packaging/license-keys/<kid>.pem`.
+3. Wait until refresh stats show panels on that version (or a later version carrying both keys).
+4. Switch the portal to sign with the new key and its `kid`.
+5. Drop the old public key in a later Lpanel release, after tokens signed with it no longer need to be trusted.
+
+The portal CLI `account signing-key generate|export-public|rotate` must support preparation without immediately switching the signer. Export the public key into the matching `<kid>.pem`; private keys never enter the public repo.
+
+### Events and audit
+
+`license_events` types are exactly: `created`, `activated`, `activation_denied`, `refreshed`, `refresh_denied`, `deactivated`, `renewed`, `plan_changed`, `expiry_set`, `extended`, `lifetime_granted`, `suspended`, `unsuspended`, `released`, `release_limit_reset`, `label_changed`, `key_regenerated`.
+
+Known-license activation/refresh decisions use their success/denial event types. Panel deactivation uses `deactivated`; customer/author portal release uses `released`. Every license state change and license-related author action writes an event and audit row with actor, before/after values and IP, in the same transaction as the change. Unknown-key attempts go to **audit_log only**, action `license_activation_failed`, endpoint, `key_last5` if parseable and IP; never to `license_events`. Author actions unrelated to a license are audit-only. No snapshot contains the plain key.
 
 ## What the panel does with the license
 
 | State | When | Effect |
 |---|---|---|
 | **Active** | valid token, subscription not ended | everything works |
-| **Grace** | subscription ended < 7 days ago, or portal unreachable and token not yet expired | everything works. A yellow banner for admins says "renew at the portal" |
+| **Grace** | valid, unexpired token and subscription ended within `grace_days` (default 7), or portal unreachable while token remains valid and unexpired; never beyond subscription grace | everything works. A yellow banner for admins says "renew at the portal" |
 | **Restricted** | grace over, token expired, or a valid token with status `suspended` | **Clients' sites, apps, databases and email keep running.** Admins can still log in and see the License page. Blocked: creating accounts, sites, apps or servers, landing-page signups, and panel updates. A red banner links to the portal |
 
 When the admin renews in the portal, "Check now" (or the next daily check) restores **Active** immediately. Nothing is reinstalled and the key is the same.
 
 Never taking clients' websites offline is deliberate. Your customers' customers did nothing wrong, and a dead site is the fastest way to lose a customer for good.
+
+## Portal implementation and recovery requirements
+
+- Account T0.1 creates the initial Alembic migration for the full portal data model, including unique `users.email`, unique `licenses.key_hmac`, a partial unique index on `users.role WHERE role = 'author'`, and the active-activation index above.
+- Only `account author create` can create the author role; it reads the password from stdin. First author login must enroll TOTP before any author page works. Author sessions expire after 30 minutes idle. `account author reset-2fa` clears TOTP, forces re-enrollment and revokes author sessions. Any password change/reset revokes all sessions for that user. Persist `login_history(id, user_id, ip, user_agent, success, at)`, `users.terms_version` and `users.terms_accepted_at`.
+- The planned `deploy/compose.yml` includes a `worker` service running `account worker`: expiry reminders, email outbox with retries/backoff and T6.2 monitoring alerts. Dedupe reminders by `notifications_sent(license_id, kind, period_end)` UNIQUE, committed with outbox insertion. Host cron runs `deploy/backup.sh` for nightly age-encrypted DB backups to S3-compatible storage.
+- `ACCOUNT_DATA_KEY`, `ACCOUNT_KEY_PEPPER`, the private signing key and the age identity are **NEVER inside the backup**. Store offline recovery copies in a password manager and on paper. T6.1 must prove database restore, key lookup/decryption, token signing/verification and backup decryption using those offline copies.
+- Every portal deployment command uses `docker compose --env-file deploy/.env -f deploy/compose.yml`. Bootstrap: create `.env` → `run --rm api account signing-key generate` (mounted secrets volume, 0600) → `up -d` → `exec api account author create --email ...` (password on stdin). Account README contains the full planned commands; all panel endpoints return 503 `not_configured` until the signer exists.
 
 ## The admin opens their site to clients
 

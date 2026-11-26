@@ -354,13 +354,14 @@ Added in M12–M17:
 
 - [ ] **T12.1 License module (API)**
   `lpanel/license/`:
-  - Verify the compact JWS (EdDSA) in `LPANEL_LICENSE_TOKEN_FILE` with the public key at `/opt/lpanel/current/packaging/license-public.pem`, and check that `fp` equals `LPANEL_SERVER_FINGERPRINT`.
+  - Verify the compact JWS (`alg: EdDSA`) in `LPANEL_LICENSE_TOKEN_FILE`, selecting the release-shipped public key at `/opt/lpanel/current/packaging/license-keys/<kid>.pem` using the protected JWS header `kid`. Reject missing/unknown/unsafe `kid` values, unsupported algorithms and invalid signatures; trust only bundled keys and never fetch keys from the network. Check that `fp` equals `LPANEL_SERVER_FINGERPRINT`.
+  - Follow the shared token bounds: subscriptions `exp = min(iat + token_lifetime_days, exp_sub + grace_days)`, lifetime `exp = iat + token_lifetime_days`; convert day settings to seconds and enforce the 30-day maximum trust period. Rotation is coordinated: generate → ship old + new public keys → confirm panel versions in refresh stats → switch signer → remove old key in a later release.
   - Compute the state (active, grace, restricted) exactly as in the doc's table.
   - A daily refresh job (random time) and a `POST /api/admin/license/check` call `/api/v1/licenses/refresh` on `LPANEL_ACCOUNT_URL` and atomically replace the token file. The token file is root:lpanel 0640, so the API writes it through agent op `license.store_token`, which validates the JWS shape and size.
   - Write `/var/lib/lpanel/license-status.json` (`{"state","plan","expires_at","checked_at","message"}`, also via the agent). `lpanel-update` reads `.state`.
   - Enforcement: a dependency `require_license_active()` on every **create** endpoint (accounts, sites, databases, apps, servers, orders, signups) returns HTTP 402 with code `license_restricted`. Never stop, suspend or delete anything because of the license.
   - Dev builds (VERSION `dev`) skip licensing only when `LPANEL_LICENSE_DEV=1`.
-  - *Done when:* tests cover every state transition, a token for another fingerprint, a bad signature, an expired token while offline (grace, then restricted), and renewal restoring active.
+  - *Done when:* tests cover every state transition, a token for another fingerprint, a bad signature, missing/unknown/unsafe `kid`, old/new keys during rotation, the 30-day and subscription/grace bounds, offline grace while the token is valid followed by restricted when it expires, and renewal restoring active.
 
 - [ ] **T12.2 License UI and opening the site**
   - Admin "License" page: key (masked, with a copy button), plan, status, valid until, last check, "Check now", and "Manage at the account portal" (link to `LPANEL_ACCOUNT_URL`).
@@ -369,7 +370,7 @@ Added in M12–M17:
   - First-login checklist for the admin: branding, plans, SMTP sender, open signups.
 
 - [ ] **T12.3 Fake account portal for tests**
-  `tests/fakes/account_portal.py` (FastAPI) implements activate, refresh and deactivate with a throwaway Ed25519 key and scriptable responses (active, expired, suspended, bound elsewhere). E2E runs `install.sh --account-url https://<fake>` against it. Document how to run it locally.
+  `tests/fakes/account_portal.py` (FastAPI) implements activate, refresh and deactivate with a throwaway Ed25519 key, JWS `kid` and scriptable responses. Test **every** request/response case in `docs/contract-fixtures/`, identical to the account repo's copy tested by T2.4: all endpoint statuses, exact `{"code":"...","message":"..."}` errors, deactivate 200 `{"status":"released"}`, 503 `not_configured` before signer bootstrap, and canonical key normalization. Follow the fixture README for the frozen clock, setup and ephemeral signer; never commit private test keys. Check the installer/reference normalization agreement, and property-test the exact Luhn mod-32 guarantee: every single-symbol error and every distinct adjacent swap except 0↔Z after normalization, explicitly including the undetected 0/Z exception. E2E runs `install.sh --account-url https://<fake>` against it; install its throwaway public key only in the test release's `packaging/license-keys/<kid>.pem`. Document how to run it locally.
 
 ## M13 — phpMyAdmin (v1)
 

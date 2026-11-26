@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "canonical",
+      "input": "LPK-01234-56789-ABCDE-FGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "lowercase",
+      "input": "lpk-01234-56789-abcde-fghjs",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "without-prefix-or-dashes",
+      "input": "0123456789ABCDEFGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "optional-prefix",
+      "input": "LPK0123456789ABCDEFGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "dashes-before-and-inside-prefix",
+      "input": "-L-P-K-0123456789ABCDEFGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "ascii-whitespace",
+      "input": " \t\r\nL -\tP -\tK -\t- -\t0 -\t1 -\t2 -\t3 -\t4 -\t- -\t5 -\t6 -\t7 -\t8 -\t9 -\t- -\tA -\tB -\tC -\tD -\tE -\t- -\tF -\tG -\tH -\tJ -\tS\u000b\f",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "all-whitespace",
+      "input": "\t\n\u000b\f\r\u001c\u001d\u001e\u001f \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000LPK-01234-56789-ABCDE-FGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "o-i-aliases",
+      "input": "lpk-oi234-56789-abcde-fghjs",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "l-alias",
+      "input": "LPK-0L234-56789-ABCDE-FGHJS",
+      "valid": true,
+      "canonical": "LPK-01234-56789-ABCDE-FGHJS"
+    },
+    {
+      "id": "too-short",
+      "input": "0123456789ABCDEFGHJ",
+      "valid": false,
+      "canonical": null
+    },
+    {
+      "id": "too-long",
+      "input": "0123456789ABCDEFGHJS0",
+      "valid": false,
+      "canonical": null
+    },
+    {
+      "id": "invalid-symbol-u",
+      "input": "U123456789ABCDEFGHJS",
+      "valid": false,
+      "canonical": null
+    },
+    {
+      "id": "bad-checksum",
+      "input": "0123456789ABCDEFGHJ0",
+      "valid": false,
+      "canonical": null
+    },
+    {
+      "id": "empty",
+      "input": " \t--\n",
+      "valid": false,
+      "canonical": null
+    },
+    {
+      "id": "checksum-0z-original",
+      "input": "0Z000000000000000001",
+      "valid": true,
+      "canonical": "LPK-0Z000-00000-00000-00001"
+    },
+    {
+      "id": "checksum-0z-swap-undetected",
+      "input": "Z0000000000000000001",
+      "valid": true,
+      "canonical": "LPK-Z0000-00000-00000-00001"
+    },
+    {
+      "id": "unicode-uppercase-1",
+      "input": "\u00df00000000000000000M",
+      "valid": true,
+      "canonical": "LPK-SS000-00000-00000-0000M"
+    },
+    {
+      "id": "unicode-uppercase-2",
+      "input": "\u0131000000000000000000Y",
+      "valid": true,
+      "canonical": "LPK-10000-00000-00000-0000Y"
+    },
+    {
+      "id": "unicode-uppercase-3",
+      "input": "\u017f000000000000000000D",
+      "valid": true,
+      "canonical": "LPK-S0000-00000-00000-0000D"
+    },
+    {
+      "id": "unicode-uppercase-4",
+      "input": "\ufb0000000000000000000K",
+      "valid": true,
+      "canonical": "LPK-FF000-00000-00000-0000K"
+    },
+    {
+      "id": "unicode-uppercase-5",
+      "input": "\ufb01000000000000000001",
+      "valid": true,
+      "canonical": "LPK-F1000-00000-00000-00001"
+    },
+    {
+      "id": "unicode-uppercase-6",
+      "input": "\ufb02000000000000000001",
+      "valid": true,
+      "canonical": "LPK-F1000-00000-00000-00001"
+    },
+    {
+      "id": "unicode-uppercase-7",
+      "input": "\ufb030000000000000000H",
+      "valid": true,
+      "canonical": "LPK-FF100-00000-00000-0000H"
+    },
+    {
+      "id": "unicode-uppercase-8",
+      "input": "\ufb040000000000000000H",
+      "valid": true,
+      "canonical": "LPK-FF100-00000-00000-0000H"
+    },
+    {
+      "id": "unicode-uppercase-9",
+      "input": "\ufb0500000000000000000K",
+      "valid": true,
+      "canonical": "LPK-ST000-00000-00000-0000K"
+    },
+    {
+      "id": "unicode-uppercase-10",
+      "input": "\ufb0600000000000000000K",
+      "valid": true,
+      "canonical": "LPK-ST000-00000-00000-0000K"
+    }
+  ]
+}

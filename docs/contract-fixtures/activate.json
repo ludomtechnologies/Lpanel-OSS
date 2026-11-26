@@ -1,0 +1,961 @@
+{
+  "schema_version": 1,
+  "endpoint": "/api/v1/licenses/activate",
+  "cases": [
+    {
+      "id": "activate-success",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": null,
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "expires_at": "2026-12-26T00:00:00Z",
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "yearly",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp_sub": 1798243200,
+          "exp": 1798243200
+        }
+      }
+    },
+    {
+      "id": "activate-same-fingerprint",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "expires_at": "2026-12-26T00:00:00Z",
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "yearly",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp_sub": 1798243200,
+          "exp": 1798243200
+        }
+      }
+    },
+    {
+      "id": "activate-lifetime",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": null,
+          "plan": {
+            "id": "lifetime",
+            "name": "Lifetime",
+            "period": "lifetime"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "lifetime",
+            "name": "Lifetime",
+            "period": "lifetime"
+          },
+          "expires_at": null,
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "lifetime",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp": 1798243200
+        }
+      }
+    },
+    {
+      "id": "activate-subscription-grace-cap",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-11-27T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "expires_at": "2026-11-27T00:00:00Z",
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "yearly",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp_sub": 1795737600,
+          "exp": 1796342400
+        }
+      }
+    },
+    {
+      "id": "activate-expired",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-11-25T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 402,
+        "body": {
+          "code": "expired",
+          "message": "Renew at the portal, the key stays the same"
+        }
+      }
+    },
+    {
+      "id": "activate-suspended",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "suspended",
+          "current_period_end": "2026-11-25T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "code": "suspended",
+          "message": "Contact support"
+        }
+      }
+    },
+    {
+      "id": "activate-unknown-key",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": null,
+        "activation": null,
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZK",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "code": "unknown_key",
+          "message": "Copy the key again"
+        }
+      },
+      "expected_audit": {
+        "action": "license_activation_failed",
+        "key_last5": "ZZZZK",
+        "ip": "203.0.113.10",
+        "endpoint": "/api/v1/licenses/activate",
+        "license_event_count": 0
+      }
+    },
+    {
+      "id": "activate-wrong-fingerprint",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "code": "fingerprint_mismatch",
+          "message": "Release it in the portal first"
+        }
+      }
+    },
+    {
+      "id": "activate-ip-rate-limit",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 10,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 429,
+        "body": {
+          "code": "rate_limited",
+          "message": "Try again in a few minutes"
+        }
+      }
+    },
+    {
+      "id": "activate-key-rate-limit",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 30
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 429,
+        "body": {
+          "code": "rate_limited",
+          "message": "Try again in a few minutes"
+        }
+      }
+    },
+    {
+      "id": "activate-not-configured",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": false,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": {
+          "code": "not_configured",
+          "message": "License signing is not configured"
+        }
+      }
+    },
+    {
+      "id": "activate-invalid-key",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-invalid",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "code": "validation_error",
+          "message": "Invalid request"
+        }
+      }
+    },
+    {
+      "id": "activate-invalid-server_fingerprint",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "not-a-fingerprint",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "code": "validation_error",
+          "message": "Invalid request"
+        }
+      }
+    },
+    {
+      "id": "activate-malformed-json",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "raw_body": "{"
+      },
+      "response": {
+        "status": 422,
+        "body": {
+          "code": "validation_error",
+          "message": "Invalid request"
+        }
+      }
+    },
+    {
+      "id": "activate-normalized-input",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": {
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "released_at": null
+        },
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.10",
+        "content_type": "application/json",
+        "json": {
+          "key": " \t-l-p-k--oi234-56789-abcde-fghjs\n",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": "203.0.113.10",
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "expires_at": "2026-12-26T00:00:00Z",
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "yearly",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp_sub": 1798243200,
+          "exp": 1798243200
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# Shared licensing contract fixtures
+
+These files are documentation fixtures, consumed by account T2.4 and Lpanel T12.3 (including its fake portal). Keep this entire directory byte-identical in both repos. The contract is `Lpanel-OSS/docs/LICENSING.md`, mirrored verbatim as `Lpanel-Account/docs/CONTRACT.md`.
+
+- `activate.json`: 200 (new binding, same fingerprint, lifetime, subscription/grace cap, normalized input), 402, 403, 404, 409, 422, 429 and 503.
+- `refresh.json`: 200 (subscription, lifetime, subscription/grace cap), 402, 403, 404, 409 (wrong fingerprint and no active binding), 422, 429 and 503.
+- `deactivate.json`: 200 (including expired/suspended licenses), 404, 409 (wrong fingerprint and no active binding), 422, 429 and 503. Deactivation allows cleanup regardless of subscription state; it does not return 402 or 403.
+- `normalization.json`: accepted/rejected spellings and canonical outputs, including all whitespace, optional prefixes, Unicode uppercasing, Crockford aliases and the undetected 0/Z checksum swap.
+
+## Harness rules
+
+Each endpoint file contains `schema_version`, `endpoint` and a `cases` array. Run every case in an isolated database/fake-portal state. Freeze the clock at `setup.now`, load `setup.settings`, and seed the optional `setup.license` and `setup.activation`; NULL means absent. A seeded activation has `released_at: null`. Seed lookup HMACs from the canonical synthetic key, never a raw input spelling. `request.ip` is the effective client IP after trusted-proxy handling; rate counters belong to that IP and the request key's canonical HMAC. `setup.rate_limits` specifies already consumed counts in the current minute/hour, so 10 IP requests or 30 key requests reject the next request. These counters are stored in PostgreSQL, shared across workers.
+
+Send `request.method` to `request.path` with the specified `content_type` and either `json` or `raw_body`. Compare the response status and complete body with `response`; errors have exactly `code` and `message` and never echo the key. Validate the same envelope for malformed JSON, invalid key/checksum and invalid fields (422). All endpoints return 503 `not_configured` before input/lookup processing while the signer is missing. A matching deactivation returns exactly 200 `{"status":"released"}`; it does not count toward customer portal release limits. No active binding returns 409 `not_activated`.
+
+For `setup.signing_key.configured: true`, create an ephemeral Ed25519 signer with the specified `kid`; ship its public key only in the test release's `packaging/license-keys/<kid>.pem`. Never commit a private test key. `{{license_token}}` is the **only** response-body substitution: the harness replaces it with the returned compact JWS after verifying its signature using that ephemeral public key and asserting its protected header and claims equal `expected_token`. Do not accept an arbitrary string or skip cryptographic verification. Fake-portal responses sign these same expected claims. Literal JSON comparison applies to every other value. Lifetime tokens omit `exp_sub`, and response `expires_at` is NULL. Subscription tokens use `exp = min(iat + token_lifetime_days, exp_sub + grace_days)`; lifetime tokens use `exp = iat + token_lifetime_days`. Day settings convert to seconds; `token_lifetime_days` has a hard ceiling of 30 validated in settings.
+
+`expected_audit` on unknown-key cases requires audit action `license_activation_failed`, endpoint, IP and only the parseable `key_last5`, with zero license-event rows. Before/after and audit details must never contain the plaintext key. Known-license decisions and state changes follow the event/transaction rules in the contract.
+
+For normalization cases, the entire ordered pipeline is: trim; remove all whitespace and dashes; uppercase; strip optional `LPK`; map O→0, I→1, L→1; validate exactly 20 Crockford symbols and Luhn mod-32 checksum; emit `LPK-XXXXX-XXXXX-XXXXX-XXXXX`. `valid: false` means reject rather than compute/store an HMAC. The reference's `normalize()` raises `ValueError` for invalid input; installer `normalize_license_key` is paired with `valid_license_key` for validation. HMAC only the canonical form. Synthetic keys here carry no issued entitlement and must never be seeded into production.
+
+## Property-test requirements
+
+In addition to these fixed examples, generate valid keys and assert they validate and normalize idempotently. On normalized 20-symbol bodies, every replacement with a different Crockford symbol must fail. Every swap of distinct adjacent symbols must fail **except 0↔Z**, which must remain valid. Exclude identical-symbol swaps, formatting changes and normalization aliases from symbol-error claims. The two `checksum-0z-*` cases explicitly record this Luhn mod-32 exception. Test the reference, installer and API against the same normalization cases.
