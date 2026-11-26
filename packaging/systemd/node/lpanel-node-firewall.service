@@ -1,0 +1,15 @@
+[Unit]
+Description=Lpanel node firewall (only the panel may reach the node agent and app proxy)
+Documentation=https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md
+Before=network-pre.target lpanel-node.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lpanel-node-firewall apply
+ExecReload=/usr/local/sbin/lpanel-node-firewall apply
+ExecStop=/usr/local/sbin/lpanel-node-firewall remove
+
+[Install]
+WantedBy=multi-user.target

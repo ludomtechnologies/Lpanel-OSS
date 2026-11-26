@@ -1,0 +1,34 @@
+[Unit]
+Description=Lpanel API (admin panel, client panel, landing page API)
+Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
+After=network.target lpanel-agent.service
+Wants=lpanel-agent.service
+
+[Service]
+Type=simple
+User=lpanel
+Group=lpanel
+EnvironmentFile=/etc/lpanel/lpanel.conf
+EnvironmentFile=/etc/lpanel/secrets.env
+ExecStart=/opt/lpanel/current/venv/bin/lpanel serve
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/lpanel /var/log/lpanel
+ReadOnlyPaths=/opt/lpanel /etc/lpanel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

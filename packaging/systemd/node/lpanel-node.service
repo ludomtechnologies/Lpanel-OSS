@@ -1,0 +1,26 @@
+[Unit]
+Description=Lpanel node agent (runs Node.js apps, managed by the panel)
+Documentation=https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md
+After=network-online.target lpanel-node-firewall.service
+Wants=network-online.target
+Requires=lpanel-node-firewall.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/lpanel/lpanel.conf
+ExecStart=/opt/lpanel/current/bin/lpanel-node serve
+Restart=always
+RestartSec=3s
+# Apps run in their own systemd units (lpanel-app-*.service), so restarting the
+# agent never restarts client apps.
+KillMode=process
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

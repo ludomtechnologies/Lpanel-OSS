@@ -1,0 +1,105 @@
+# Lpanel
+
+An open-source web hosting control panel with an admin panel, a client panel and a public landing page for your hosting plans. It installs on a fresh server and updates itself from GitHub releases. Extra servers can be linked to run clients' Node.js apps, add PHP web servers, or **load balance** sites. Each panel server needs a license key from the account portal (free for now).
+
+| | |
+|---|---|
+| Web stacks | nginx + PHP-FPM, or OpenLiteSpeed (`.htaccess`, LSCache) behind nginx |
+| Tools | phpMyAdmin (single sign-on), quick installer for WordPress, Laravel and Joomla, customized Roundcube webmail (v1.3) |
+| Scaling | Node.js app servers, extra PHP web servers, and load balancers for PHP sites and Node.js apps |
+| Licensing | One key per server from `account.sampleLpanel.com`. Monthly, yearly or lifetime. Renewing keeps the same key. See [docs/LICENSING.md](docs/LICENSING.md) |
+
+> **Status:** early development. The installer and update system are in place. The panel itself is being built in milestones (see [PLAN.md](PLAN.md)).
+
+## Requirements
+
+- A **fresh** server running Debian 12/13 or Ubuntu 24.04/26.04 LTS (x86_64 or arm64)
+- 1 GB RAM or more, and 5 GB free disk
+- Root access
+- Three DNS names pointing at the server's IP (A records), ideally set up before you install:
+
+| Asked by the installer | Example | Used for |
+|---|---|---|
+| **Panel Domain** | `panel.domain.com` | Admin panel (`/admin`) and client panel (`/`) |
+| **Mail Server Host** | `mail.domain.com` | SMTP hostname. Panel email (signups, password resets, invoices) is sent from here |
+| **Landing Page Domain** | `domain.com` | Public site showing your plans, packages and signup |
+
+## Install
+
+```bash
+curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh
+sudo bash install.sh
+```
+
+The installer first asks what to install on this server:
+
+1. **Panel server**: the main server (admin panel, client panel, landing page, websites, databases, mail)
+2. **Additional server**: a separate VM that links to your panel as a Node.js app server, an extra PHP web server and/or a load balancer (see [Additional servers](#additional-servers))
+
+For a panel server it asks for:
+- your **license key**, from the account portal → Licenses
+- the three domains
+- the **PHP web server** for client sites: nginx + PHP-FPM, or OpenLiteSpeed
+
+It checks DNS and activates the license, shows a summary and asks you to confirm. It then:
+
+- installs nginx, PHP-FPM, MariaDB, Postfix and certbot
+- downloads and verifies the latest Lpanel release
+- starts the services and creates an admin account
+- requests Let's Encrypt certificates for every domain whose DNS already points at the server
+
+At the end it prints the admin login and the DNS records still needed (MX, SPF, reverse DNS). The login is also saved to `/root/lpanel-credentials.txt`.
+
+Non-interactive install:
+
+```bash
+sudo bash install.sh --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
+     --panel-domain panel.domain.com --mail-host mail.domain.com --landing-domain domain.com \
+     --web-stack fpm --admin-email you@domain.com --yes
+```
+
+Other options: `--channel beta`, `--version X.Y.Z`, `--no-auto-update`, `--skip-ssl`. Run `bash install.sh --help` for the full list.
+
+## Additional servers
+
+Add VMs as **Node.js app servers**, **PHP web servers** (so busy sites can be load balanced) or **load balancers**. See [docs/NODES.md](docs/NODES.md) and [docs/LOAD-BALANCING.md](docs/LOAD-BALANCING.md).
+
+Run clients' Node.js apps on separate VMs. They can sit on a private network behind the same public IP as the panel (the panel connects to their local IP), or be VPSes with their own public IPs. Either way the panel talks to them over mutual TLS and monitors a heartbeat every 15 seconds.
+
+1. In the panel: **Admin → Servers → Add server** to get a one-time join token.
+2. On the new VM: run the installer above and choose **Additional server**. Pick what it does (Node.js apps / PHP web server / load balancer) and enter the panel URL and the token. Then choose how the panel reaches this server (private or public IP) and how visitors reach the apps (through the panel, or directly).
+
+Nodes always run the same Lpanel version as their panel and update with it. Full details: [docs/NODES.md](docs/NODES.md). *(Node app hosting is on the roadmap: the installer side is ready, and the panel features arrive in v1.1 and v1.2.)*
+
+## Updates
+
+New versions are published as [GitHub releases](https://github.com/ludomtechnologies/Lpanel-OSS/releases). Every server checks daily and installs updates on its channel automatically. Each update is checksum-verified (and signature-verified, if signing is set up), the database is backed up first, and the server rolls back automatically if the new version fails its health check.
+
+```bash
+lpanel-update --check                 # is there an update?
+lpanel-update                         # update now
+lpanel-update --version 1.2.3         # install a specific version
+lpanel-update --rollback              # go back to the previous version
+lpanel-system ssl                     # retry SSL certificates after fixing DNS
+lpanel-system status                  # DNS and certificate status of the panel's domains
+```
+
+To turn automatic updates off or switch channels, edit `LPANEL_AUTO_UPDATE` and `LPANEL_UPDATE_CHANNEL` in `/etc/lpanel/lpanel.conf`. Major versions and releases marked `[manual-update]` are never applied automatically.
+
+Maintainers: see [docs/RELEASING.md](docs/RELEASING.md) for how to publish a release and set up release signing.
+
+## Server layout
+
+| Path | What |
+|---|---|
+| `/opt/lpanel/releases/X.Y.Z/` | installed releases (the last 3 are kept) |
+| `/opt/lpanel/current` | symlink to the active release |
+| `/etc/lpanel/lpanel.conf` | domains, update settings |
+| `/etc/lpanel/secrets.env` | generated secrets (root:lpanel 0640) |
+| `/var/lib/lpanel/panel.db` | panel database (SQLite) |
+| `/var/lib/lpanel/backups/` | DB backups taken before each update |
+| `/var/log/lpanel/` | install and app logs |
+
+## Development
+
+The panel is built with a Rust root agent (`agent/`), a Python/FastAPI API (`api/`) and a Vue + TypeScript frontend (`web/`). Coding agents and contributors should read [AGENTS.md](AGENTS.md) and [PLAN.md](PLAN.md).

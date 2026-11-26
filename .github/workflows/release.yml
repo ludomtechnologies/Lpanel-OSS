@@ -1,0 +1,140 @@
+# Push a tag like v1.2.0 (or v1.3.0-beta.1 for the beta channel) to publish a release.
+# Every server with automatic updates on picks it up within a day.
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - id: v
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $tag is not semver (expected vX.Y.Z or vX.Y.Z-pre)"; exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then echo "prerelease=true" >>"$GITHUB_OUTPUT"; else echo "prerelease=false" >>"$GITHUB_OUTPUT"; fi
+
+  web:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - working-directory: web
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+          test -f dist/panel/index.html && test -f dist/landing/index.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 3
+
+  build:
+    needs: [meta, web]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: Test agent and API
+        run: |
+          (cd agent && cargo test --locked)
+          (cd api && uv sync --frozen && uv run pytest -q)
+      - name: Build release tarball
+        env:
+          WEB_DIST: ${{ github.workspace }}/web/dist
+        run: scripts/build-release.sh "${{ needs.meta.outputs.version }}" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          retention-days: 3
+
+  publish:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: dist
+      - name: Copy installer
+        run: cp install.sh dist/install.sh
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum lpanel-*.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+      - name: Sign (minisign)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          if [[ -z "$MINISIGN_KEY" ]]; then
+            echo "::warning::MINISIGN_KEY secret not set — release will be UNSIGNED (see docs/RELEASING.md)"
+            exit 0
+          fi
+          sudo apt-get install -y -qq minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS -t "Lpanel ${GITHUB_REF_NAME}"
+          rm -f "$RUNNER_TEMP/minisign.key"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--title "Lpanel ${GITHUB_REF_NAME}" --generate-notes --verify-tag)
+          # An annotated tag whose message contains [manual-update] is never auto-applied by servers.
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          tagmsg="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}")"
+          if grep -qF '[manual-update]' <<<"$tagmsg"; then
+            flags+=(--notes "**[manual-update]** This release is not installed automatically. Run \`lpanel-update\` on each server after reading these notes.")
+          fi
+          if [[ "${{ needs.meta.outputs.prerelease }}" == "true" ]]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"

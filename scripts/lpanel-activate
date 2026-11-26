@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# lpanel-activate — switch the server to an extracted release, with automatic rollback.
+#
+#   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
+#   lpanel-activate --rollback [--restore-db]
+#
+# Called by install.sh and lpanel-update. Each release ships its own copy, so the
+# activation logic is itself updated with every release.
+#
+# Role-aware: LPANEL_ROLE=panel (default) activates the agent + API + web apps;
+# LPANEL_ROLE=node activates only the node agent and its firewall.
+set -Eeuo pipefail
+
+PREFIX=/opt/lpanel
+ETC=/etc/lpanel
+VAR=/var/lib/lpanel
+SERVICE_USER=lpanel
+export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
+export UV_CACHE_DIR=/var/cache/lpanel/uv
+export UV_NO_PROGRESS=1
+
+log()  { printf '[lpanel-activate] %s\n' "$*"; }
+die()  { printf '[lpanel-activate] ERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "must run as root"
+
+FIRST=0; FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --first-install) FIRST=1; shift ;;
+    --force)         FORCE=1; shift ;;
+    --rollback)      ROLLBACK=1; shift ;;
+    --restore-db)    RESTORE_DB=1; shift ;;
+    -*) die "unknown option $1" ;;
+    *)  TARGET="$1"; shift ;;
+  esac
+done
+
+load_env() {
+  set -a
+  # shellcheck disable=SC1091
+  . "$ETC/lpanel.conf"
+  # shellcheck disable=SC1091
+  [[ -f "$ETC/secrets.env" ]] && . "$ETC/secrets.env"
+  set +a
+}
+load_env
+
+ROLE="${LPANEL_ROLE:-panel}"
+[[ "$ROLE" == panel || "$ROLE" == node ]] || die "unknown LPANEL_ROLE: $ROLE"
+DB_URL="${LPANEL_DB_URL:-}"
+DB_FILE="${DB_URL#sqlite:///}"
+if [[ "$ROLE" == panel ]]; then
+  HEALTH_URL="http://${LPANEL_API_LISTEN:-127.0.0.1:8090}/api/health"
+else
+  HEALTH_URL="http://${LPANEL_NODE_HEALTH_LISTEN:-127.0.0.1:7444}/health"
+fi
+
+current_dir()  { readlink -f "$PREFIX/current" 2>/dev/null || true; }
+previous_dir() { readlink -f "$PREFIX/previous" 2>/dev/null || true; }
+
+atomic_link() {  # atomic_link TARGET LINKNAME
+  ln -sfn "$1" "$2.new"
+  mv -T "$2.new" "$2"
+}
+
+check_layout() {
+  local r="$1" f files
+  if [[ "$ROLE" == panel ]]; then
+    files=(VERSION bin/lpanel-agent bin/uv api/wheels web/panel/index.html web/landing/index.html
+           scripts/lpanel-update scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
+  else
+    files=(VERSION bin/lpanel-node scripts/lpanel-update scripts/lpanel-activate
+           scripts/lpanel-node-firewall packaging/systemd/node)
+  fi
+  for f in "${files[@]}"; do
+    [[ -e "$r/$f" ]] || die "release $r is incomplete: missing $f"
+  done
+}
+
+build_venv() {
+  local r="$1" py="3.12"
+  [[ -f "$r/api/PYTHON_VERSION" ]] && py="$(tr -d '[:space:]' <"$r/api/PYTHON_VERSION")"
+  install -d -m 0755 "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR"
+  if [[ -x "$r/venv/bin/lpanel" && $FORCE -eq 0 ]]; then
+    log "venv already present for $(cat "$r/VERSION")"
+    return
+  fi
+  log "building Python $py environment"
+  rm -rf "$r/venv"
+  "$r/bin/uv" venv --quiet --python "$py" --python-preference only-managed "$r/venv"
+  "$r/bin/uv" pip install --quiet --python "$r/venv/bin/python" --no-index --find-links "$r/api/wheels" lpanel
+  [[ -x "$r/venv/bin/lpanel" ]] || die "the lpanel CLI was not installed into the venv"
+}
+
+as_service_user() { runuser -u "$SERVICE_USER" -- "$@"; }
+
+backup_db() {  # prints the backup path (empty if no DB yet)
+  [[ -f "$DB_FILE" ]] || { echo ""; return; }
+  local from="$1" dest
+  dest="$VAR/backups/panel-$from-$(date -u +%Y%m%dT%H%M%SZ).db"
+  sqlite3 "$DB_FILE" ".backup '$dest'"
+  chmod 0600 "$dest"
+  echo "$dest"
+}
+
+restore_db() {
+  local b="$1"
+  [[ -n "$b" && -f "$b" ]] || return 0
+  log "restoring database from $b"
+  install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" "$b" "$DB_FILE"
+  rm -f "$DB_FILE-wal" "$DB_FILE-shm"
+}
+
+install_units() {
+  local r="$1" changed=0 f name
+  for f in "$r/packaging/systemd/$ROLE"/*.service "$r/packaging/systemd/$ROLE"/*.timer; do
+    [[ -e "$f" ]] || continue
+    name="$(basename "$f")"
+    if ! cmp -s "$f" "/etc/systemd/system/$name"; then
+      install -m 0644 "$f" "/etc/systemd/system/$name"; changed=1
+    fi
+  done
+  [[ $changed -eq 1 ]] && systemctl daemon-reload
+  return 0
+}
+
+install_links() {
+  ln -sfn "$PREFIX/current/scripts/lpanel-update"     /usr/local/sbin/lpanel-update
+  ln -sfn "$PREFIX/current/scripts/lpanel-activate"   /usr/local/sbin/lpanel-activate
+  if [[ "$ROLE" == panel ]]; then
+    ln -sfn "$PREFIX/current/venv/bin/lpanel"         /usr/local/bin/lpanel
+    ln -sfn "$PREFIX/current/scripts/lpanel-system"   /usr/local/sbin/lpanel-system
+  else
+    ln -sfn "$PREFIX/current/bin/lpanel-node"                /usr/local/bin/lpanel-node
+    ln -sfn "$PREFIX/current/scripts/lpanel-node-firewall"   /usr/local/sbin/lpanel-node-firewall
+  fi
+}
+
+start_services() {
+  if [[ "$ROLE" == panel ]]; then
+    systemctl enable lpanel-agent lpanel-api >/dev/null 2>&1
+    systemctl restart lpanel-agent
+    systemctl restart lpanel-api
+  else
+    systemctl enable lpanel-node-firewall lpanel-node >/dev/null 2>&1
+    systemctl restart lpanel-node-firewall
+    systemctl restart lpanel-node
+  fi
+  local t
+  for t in "$PREFIX/current/packaging/systemd/$ROLE"/*.timer; do
+    [[ -e "$t" ]] && { systemctl enable --now "$(basename "$t")" >/dev/null 2>&1 || true; }
+  done
+  if [[ "$ROLE" == panel ]]; then "$PREFIX/current/scripts/lpanel-system" render; fi
+}
+
+health_check() {
+  local want="$1" i body status version
+  for i in $(seq 1 30); do
+    if body=$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null); then
+      status=$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)
+      version=$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)
+      if [[ "$status" == "ok" && "$version" == "$want" ]]; then
+        if [[ "$ROLE" == panel ]]; then
+          systemctl is-active --quiet lpanel-agent || { log "agent is not running"; return 1; }
+        fi
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  log "health check failed (last response: ${body:-none})"
+  return 1
+}
+
+prune_releases() {
+  local cur prev keep=3 n=0 d
+  cur="$(current_dir)"; prev="$(previous_dir)"
+  while IFS= read -r d; do
+    [[ -z "$d" ]] && continue
+    n=$((n + 1))
+    [[ "$d" == "$cur" || "$d" == "$prev" ]] && continue
+    if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
+  done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
+  # keep DB backups from the last 10 switches
+  find "$VAR/backups" -maxdepth 1 -name 'panel-*.db' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +11 | cut -d' ' -f2- | xargs -r rm -f
+}
+
+# ---------------------------------------------------------------------------
+switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on failure
+  local new="$1" old new_ver old_ver dbbak=""
+  new="$(readlink -f "$new")"
+  new_ver="$(cat "$new/VERSION")"
+  old="$(current_dir)"
+  old_ver=""; [[ -n "$old" ]] && old_ver="$(cat "$old/VERSION" 2>/dev/null || true)"
+
+  if [[ "$new" == "$old" && $FORCE -eq 0 ]]; then
+    log "$new_ver is already active"; return 0
+  fi
+
+  check_layout "$new"
+  chmod -R go-w "$new"
+  [[ "$ROLE" == panel ]] && build_venv "$new"
+
+  log "activating $new_ver${old_ver:+ (from $old_ver)} as $ROLE"
+  if [[ "$ROLE" == panel ]]; then
+    systemctl stop lpanel-api 2>/dev/null || true
+    dbbak="$(backup_db "${old_ver:-none}")"
+    [[ -n "$dbbak" ]] && log "database backed up to $dbbak"
+  fi
+
+  rollback_now() {
+    log "update to $new_ver FAILED — rolling back${old_ver:+ to $old_ver}"
+    if [[ -z "$old" ]]; then
+      log "no previous release to roll back to"
+      return 1
+    fi
+    systemctl stop lpanel-api 2>/dev/null || true
+    restore_db "$dbbak"
+    atomic_link "$old" "$PREFIX/current"
+    install_units "$old"
+    start_services || true
+    health_check "$old_ver" && log "rolled back to $old_ver" || log "WARNING: $old_ver is not healthy either — check 'systemctl status lpanel-*'"
+    return 1
+  }
+
+  if [[ "$ROLE" == panel ]]; then
+    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$(dirname "$DB_FILE")"
+    if ! as_service_user "$new/venv/bin/lpanel" db migrate; then rollback_now; return 1; fi
+  fi
+
+  [[ -n "$old" ]] && atomic_link "$old" "$PREFIX/previous"
+  atomic_link "$new" "$PREFIX/current"
+  printf '%s\n' "$dbbak" >"$VAR/backups/last-switch-db"
+
+  install_units "$new"
+  install_links
+  if ! start_services; then rollback_now; return 1; fi
+  if ! health_check "$new_ver"; then rollback_now; return 1; fi
+
+  log "Lpanel $new_ver is active"
+  prune_releases
+  return 0
+}
+
+do_rollback() {
+  local prev cur prev_ver cur_ver db_cur db_prev_head
+  prev="$(previous_dir)"; cur="$(current_dir)"
+  [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
+  prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
+
+  db_cur=""; db_prev_head=""
+  if [[ "$ROLE" == panel ]]; then
+    db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
+    db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
+  fi
+  if [[ "$db_cur" != "$db_prev_head" ]]; then
+    if [[ $RESTORE_DB -eq 0 ]]; then
+      die "the database schema changed in $cur_ver ($db_prev_head -> $db_cur). Re-run with --restore-db to restore the pre-update backup (changes made since the update will be LOST)."
+    fi
+  fi
+
+  log "rolling back $cur_ver -> $prev_ver"
+  [[ "$ROLE" == panel ]] && { systemctl stop lpanel-api 2>/dev/null || true; }
+  if [[ $RESTORE_DB -eq 1 ]]; then
+    restore_db "$(cat "$VAR/backups/last-switch-db" 2>/dev/null || true)"
+  fi
+  atomic_link "$prev" "$PREFIX/current"
+  atomic_link "$cur" "$PREFIX/previous"
+  install_units "$prev"
+  start_services
+  health_check "$prev_ver" || die "rolled back, but $prev_ver failed its health check — run 'lpanel doctor'"
+  log "rolled back to $prev_ver"
+}
+
+if [[ $ROLLBACK -eq 1 ]]; then
+  do_rollback
+else
+  [[ -n "$TARGET" && -d "$TARGET" ]] || die "usage: lpanel-activate [--first-install] RELEASE_DIR | --rollback [--restore-db]"
+  if [[ $FIRST -eq 1 ]]; then
+    install_units "$TARGET"
+  fi
+  switch_to "$TARGET"
+fi

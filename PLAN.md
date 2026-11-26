@@ -1,0 +1,519 @@
+# PLAN.md — Lpanel build plan
+
+Give Codex one task at a time, using this prompt:
+
+> Implement task **T#.#** from `PLAN.md`. Follow `AGENTS.md` (especially the installer contract). Only change what this task needs, make all checks pass, then tick the checkbox and give the task summary.
+
+Tasks are ordered so that each one builds on the last. Tasks in different milestones marked *(parallel OK)* can run at the same time in separate branches.
+
+## Roadmap and execution order
+
+Milestone numbers are IDs, not order. Work through them in this order:
+
+| Release | Milestones (in order) | Theme |
+|---|---|---|
+| **v1** | M0 → M1 → M2 → M3 → M4 → M5 → M6 → **M12** → M7 → M8 → **M13** → **M14** → M9 | Core panel, **licensing**, phpMyAdmin, quick app installer (WordPress/Laravel/Joomla) |
+| **v1.1** | M10 → **M15** | Additional servers (link, heartbeat) and **OpenLiteSpeed** |
+| **v1.2** | M11 → **M16** | Node.js apps and **load balancing** (PHP sites and Node.js apps) |
+| **v1.3** | **M17** | Mail hosting and **customized Roundcube** webmail |
+
+The **account portal** (`account.sampleLpanel.com`, where admins get license keys and the author manages subscriptions) is a separate private repo, **Lpanel-Account**, with its own `AGENTS.md`/`PLAN.md`. Its v1 must be live before Lpanel v1 ships, because the installer needs it to activate a key.
+
+**Already done (by hand, not Codex):** `install.sh` (panel role with **license activation** and **nginx+PHP-FPM / OpenLiteSpeed** choice; additional-server role with types **app / web / lb**; panel node-CA creation), `scripts/lpanel-update` (nodes follow the panel's version; no panel updates while the license is restricted), `scripts/lpanel-activate` (role-aware), `scripts/lpanel-system`, `scripts/lpanel-node-firewall`, `scripts/build-release.sh`, `packaging/systemd/{panel,node}/*`, `docs/NODES.md`, `docs/LOAD-BALANCING.md`, `docs/LICENSING.md`, `.github/workflows/release.yml`, `.github/workflows/scripts.yml`, `docs/RELEASING.md`. Codex must keep them working. If a task needs them changed, change them in the same task.
+
+---
+
+## Scope of v1 (MVP)
+
+- **Target OS:** Debian 12/13 and Ubuntu 24.04/26.04 LTS, x86_64 and arm64. Use the distro's default PHP version.
+- **Three system domains (asked by the installer):**
+  - **Panel Domain** (`panel.example.com`): admin panel at `/admin`, client panel at `/`.
+  - **Mail Server Host** (`mail.example.com`): local Postfix, **send-only** in v1, used for panel email (verification, password reset, order notices).
+  - **Landing Page Domain** (`example.com`): public site listing plans and packages, with signup.
+- **Stack managed for customers:** nginx, PHP-FPM (one pool per hosting account), MariaDB, Let's Encrypt (HTTP-01). OpenLiteSpeed as an install-time alternative arrives in v1.1 (M15). The installer already installs it and records `LPANEL_WEB_STACK=ols`.
+- **Licensing (SaaS):** every panel server activates a license key (one key per server, same key on renewal, monthly/yearly/lifetime, free for now) against the author's account portal. See `docs/LICENSING.md` and M12.
+- **Tools in v1:** phpMyAdmin with single sign-on from the panel (M13), and the quick app installer for WordPress, Laravel and Joomla (M14).
+- **Users:** admins and clients. Clients sign up on the landing page, order a plan, and an admin approves the order, which provisions the hosting account.
+- **Updates:** GitHub releases with automatic updates and rollback (already built, see `docs/RELEASING.md`).
+- **After v1:** **v1.1 Node app servers** (M10: link VMs over a private or public IP, mutual TLS, heartbeat monitoring) and **v1.2 Node.js apps** (M11: clients upload or git-deploy Next.js, Nuxt, Express and other apps to those servers). The installer side already exists; see `docs/NODES.md`.
+- **Out of v1 (see "Later"):** payments and invoices (in Lpanel; the account portal adds its own later), DNS hosting, FTP, file manager, backups, firewall, multi-PHP, resellers, other distros.
+
+## Filesystem layout on a server
+
+| What | Path | Owner / mode |
+|---|---|---|
+| Releases | `/opt/lpanel/releases/<ver>/`, `/opt/lpanel/current` → active release | root 0755 |
+| Panel config | `/etc/lpanel/lpanel.conf`, `/etc/lpanel/secrets.env` | root:lpanel 0640 |
+| Hosting account home | `/home/<user>` | `<user>:<user>` 0711 |
+| Web root container | `/home/<user>/web` | `<user>:www-data` 0750 |
+| Site document root | `/home/<user>/web/<domain>/public_html` | `<user>:<user>` 0755 |
+| nginx **hosted site** configs (agent) | `/etc/nginx/lpanel/sites/<domain>.conf` | root 0644 (included by `conf.d/lpanel-sites.conf`) |
+| nginx **system** vhosts (`lpanel-system`, not the agent) | `/etc/nginx/conf.d/lpanel-*.conf` | root 0644 |
+| PHP-FPM pools | `/etc/php/<ver>/fpm/pool.d/lp-<user>.conf` | root 0644 |
+| PHP-FPM socket | `/run/php/lp-<user>.sock` | listen.owner `www-data` |
+| Site logs | `/var/log/nginx/domains/<domain>.{access,error}.log` | root |
+| Hosted site certificates (agent) | `/etc/lpanel/ssl/<domain>/{fullchain,privkey}.pem` | root 0600 key |
+| System domain certificates | `/etc/letsencrypt/live/<domain>/` (certbot via `lpanel-system ssl`) | root |
+| ACME webroot (shared) | `/var/lib/lpanel/acme/.well-known/acme-challenge/` | root 0755 |
+| Panel DB | `/var/lib/lpanel/panel.db` | `lpanel` 0600 |
+| DB backups before updates | `/var/lib/lpanel/backups/panel-<ver>-<ts>.db` | root 0600 |
+| Update status | `/var/lib/lpanel/update-status.json` | root 0644 |
+| Agent socket | `/run/lpanel/agent.sock` | `root:lpanel` 0660 |
+| Agent config backups | `/var/lib/lpanel/backups/config/<timestamp>/...` | root 0700 |
+
+## Agent protocol (v1)
+
+JSON-lines over the Unix socket. One request per line, one response per line.
+
+```json
+{"id":"7f3a","op":"site.create","params":{"user":"alice","domain":"example.com","aliases":["www.example.com"],"php":"8.3"}}
+{"id":"7f3a","ok":true,"result":{"docroot":"/home/alice/web/example.com/public_html"}}
+{"id":"7f3a","ok":false,"error":{"code":"validation","message":"domain: invalid label 'ex_ample'"}}
+```
+
+Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `command_failed`, `internal`.
+
+## Validation rules (`agent/crates/proto/src/validate.rs`)
+
+- **username:** `^[a-z][a-z0-9]{2,31}$`. Not a reserved or system name (root, admin, www-data, nginx, mysql, lpanel, postfix, anything already in `/etc/passwd` with uid < 1000).
+- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. **Never** one of the three system domains (read from `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`) or `www.<landing>`.
+- **php version:** must be one of the versions found installed under `/etc/php/*/fpm`.
+- **db name / db user:** `^<user>_[a-z0-9]{1,16}$` (always prefixed with the account name), ≤ 64 characters.
+- **password (db):** 16–128 characters, printable ASCII, no quotes or backslashes.
+
+## Panel data model (`api`)
+
+`users`(id, email unique, password_hash, role[admin|client], name, email_verified_at?, totp_secret?, status[active|disabled], created_at) ·
+`sessions`(id, user_id, token_hash, csrf_token, ip, user_agent, expires_at) ·
+`email_tokens`(id, user_id, kind[verify|reset], token_hash, expires_at, used_at?) ·
+`plans`(id, slug unique, name, description, price_cents, currency, period[monthly|yearly], disk_mb, bandwidth_gb, max_sites, max_databases, features JSON, is_public, sort_order, created_at) ·
+`orders`(id, user_id, plan_id, primary_domain, status[pending|approved|rejected|provisioned|failed], admin_note, created_at, decided_at) ·
+`accounts`(id, owner_user_id, plan_id, username, status[active|suspended], created_at) ·
+`sites`(id, account_id, domain, aliases JSON, php_version, ssl_enabled, created_at) ·
+`databases`(id, account_id, name, db_user, created_at) ·
+`certificates`(id, site_id, expires_at, last_error?) ·
+`jobs`(id, kind, params JSON, status[queued|running|ok|failed], result JSON, error, created_at, finished_at) ·
+`outbox_emails`(id, to, template, context JSON, status, attempts, last_error, created_at, sent_at) ·
+`audit_log`(id, user_id, action, target, details JSON, ip, created_at)
+
+Added in M10/M11 (Node app servers and apps):
+`nodes`(id, name unique, hostname, status[pending|online|degraded|offline|disabled], network[private|public], address, port, proxy_port, ingress[via_panel|direct], public_ip, private_ips JSON, cert_fingerprint, cert_expires_at, version, os, arch, cpus, memory_mb, last_heartbeat_at, last_latency_ms, last_error, metrics JSON, created_at) ·
+`node_join_tokens`(id, secret_hash, install_secret_hash, created_by, expires_at, used_at?, node_id?) ·
+`node_heartbeats`(id, node_id, at, latency_ms, ok, metrics JSON). Keep 24 h raw, then 7 days of 5-min averages ·
+`apps`(id, account_id, node_id, name, framework[next|nuxt|remix|sveltekit|astro|node|static], node_version, package_manager, build_cmd?, start_cmd?, health_path, ports JSON (blue/green), status, current_deployment_id, created_at) ·
+`app_env`(id, app_id, key, value_encrypted) ·
+`app_deployments`(id, app_id, source[upload|git], git_url?, git_ref?, commit?, artifact_size, status[queued|building|starting|live|failed|superseded|rolled_back], log_path, started_at, finished_at) ·
+`app_domains`(id, app_id, domain unique, ssl_status) ·
+Added in M12–M17:
+`settings`(key, value JSON). Includes `signups_open` (default false; the landing page shows "Coming soon" until the admin opens it), brand name and logo, and webmail branding ·
+`app_installs`(id, site_id, app[wordpress|laravel|joomla], version, path, db_id, admin_user, status[installing|ok|failed], log, created_at, updated_at) ·
+`pools`(id, name, kind[web|app], algorithm[round_robin|least_conn|ip_hash], lb_node_ids JSON (empty = main server), created_at) ·
+`pool_members`(id, pool_id, node_id NULL = main server, weight, state[active|draining|disabled]) ·
+`site_lb`(site_id, pool_id, write_routing preset[wordpress|joomla|laravel|custom], custom_paths JSON, shared_storage bool) ·
+`app_instances`(id, app_id, node_id, port, state) ·
+`mailboxes`, `mail_domains`, `mail_aliases` (M17)
+
+`plans` gains: max_apps, app_memory_mb, app_cpu_percent, build_minutes, upload_mb, node_ids JSON (allowed nodes, empty = all)
+
+## API layout
+
+| Prefix | Who | Served on |
+|---|---|---|
+| `/api/health` | anyone | Panel Domain (and 127.0.0.1) |
+| `/api/auth/*` | anyone (login, logout, password reset, email verify) | Panel Domain |
+| `/api/admin/*` | role `admin` | Panel Domain |
+| `/api/client/*` | role `client`, always scoped to the caller's own accounts | Panel Domain |
+| `/api/public/*` | anyone: plans list, plan detail, signup, site settings (name, logo) | Landing Domain (and Panel Domain) |
+
+---
+
+## M0 — Repo skeleton
+
+- [ ] **T0.1 Monorepo scaffold and CI**
+  Create `agent/` as a Cargo workspace with `crates/proto` (lib), `crates/agent` (binary `lpanel-agent`) and `crates/node` (binary `lpanel-node`, hello-world `serve` plus `/health` on `LPANEL_NODE_HEALTH_LISTEN`), `api/` (uv project, distribution `lpanel`, console script `lpanel`), `web/` (Vite Vue TS with **two** build targets, `panel` and `landing`, so that `npm run build` writes `dist/panel/` and `dist/landing/`), `tests/e2e/`. Add `.github/workflows/ci.yml` running the agent/API/web command blocks from AGENTS.md on push and PR, plus `.editorconfig`. Keep the existing installer files, README and workflows.
+  *Done when:* CI is green on hello-world versions of each component, `GET /api/health` returns the release version as described in the installer contract, and `scripts/build-release.sh 0.0.1 amd64` produces a tarball locally (if the toolchains are available).
+
+## M1 — Agent foundation
+
+- [ ] **T1.1 Socket server and protocol**
+  tokio Unix-socket server with a configurable path (`LPANEL_AGENT_SOCKET`, default `/run/lpanel/agent.sock`), socket chowned `root:<LPANEL_ALLOWED_USER group>` 0660. Request and response types use serde `deny_unknown_fields`. Add an op dispatch table, a 1 MiB max line length, a per-request timeout, and peer-credential checks (allow uid 0 plus the uid of `LPANEL_ALLOWED_USER`). Implement `system.ping`.
+  *Done when:* an integration test connects, pings, and gets a response. Malformed JSON, unknown ops, unknown fields and oversized lines each return the right error code.
+
+- [ ] **T1.2 Validation module**
+  Implement every rule in "Validation rules" with exhaustive unit tests, including unicode/IDNA cases, path traversal attempts (`../`), NUL bytes, over-long input, and the system-domain exclusion.
+
+- [ ] **T1.3 FsRoot, CommandRunner, transactional writes**
+  `FsRoot` (prefix from `LPANEL_ROOT`) with `write_atomic(path, bytes, mode, owner)`, `backup(path)` and `restore(backup)`. `CommandRunner` trait with a `RealRunner` (argv only, captured stdout and stderr, timeout) and a `FakeRunner` for tests. Add a `ConfigTxn` helper: stage files, run test commands, reload, and roll back everything on failure.
+  *Done when:* tests show a failing `nginx -t` restores the previous files byte for byte.
+
+- [ ] **T1.4 System, service and update ops**
+  `system.info` (distro, kernel, uptime, load, memory, disk, installed PHP versions, Lpanel version from `/opt/lpanel/current/VERSION`). `service.status` and `service.restart` using an allowlist (`nginx`, `mariadb`, `postfix`, `php<ver>-fpm`) via `systemctl`. `update.check` runs `/usr/local/sbin/lpanel-update --check` and returns its exit code. `update.apply` starts `systemd-run --unit=lpanel-update-manual --collect /usr/local/sbin/lpanel-update --yes` and returns immediately (the API restarts during an update, so this can't be synchronous).
+
+- [ ] **T1.5 Node CA signing op**
+  `pki.sign_node_csr` signs a node CSR with `/etc/lpanel/pki/ca.key`. It validates the CSR as described in the AGENTS.md "Panel PKI" row, adds SAN `DNS:lpanel-node-<name>`, and returns the certificate PEM plus its SHA-256 fingerprint. Also `pki.ca_pin`, which returns the base64url SHA-256 of `ca.pem` (used in join tokens).
+  *Done when:* tests use a temp CA (`LPANEL_ROOT`). A CSR with a CA extension, a wrong key type or a bad CN is refused.
+
+## M2 — Accounts and sites (agent)
+
+- [ ] **T2.1 Account ops**
+  `account.create` (useradd with `--shell /usr/sbin/nologin`, home perms from the layout table, `web/` dir created, optional disk quota in MB if quotas are enabled on the filesystem, otherwise recorded only), `account.suspend` and `account.unsuspend` (lock the account and disable its sites), `account.delete` (refuse if sites exist unless `force`; remove the pool and home).
+
+- [ ] **T2.2 Templates**
+  Embed templates with `minijinja`: nginx vhost (HTTP, plus HTTPS when a cert exists, ACME location using the shared webroot, PHP-FPM upstream, security headers, per-domain logs) and a PHP-FPM pool (`user`/`group` set to the account, `open_basedir` limited to the home dir and `/tmp`, sensible `pm` limits). Add a suspended-site template.
+  *Done when:* insta snapshots exist for HTTP only, HTTPS, with aliases, and suspended.
+
+- [ ] **T2.3 Site ops**
+  `site.create`, `site.delete`, `site.set_php` and `site.set_aliases`. Each runs inside `ConfigTxn` (render, write, `nginx -t`, `php-fpm<ver> -t`, reload). `site.create` also creates the docroot and a placeholder `index.html`.
+
+- [ ] **T2.4 Rebuild op**
+  `system.rebuild` takes the full desired state (accounts plus sites) from the API and regenerates every agent-owned config in `/etc/nginx/lpanel/sites/` and the `lp-*` pools in one transaction, deleting stale ones. This works like Hestia's `v-rebuild`. It never touches `conf.d/lpanel-*.conf`.
+
+## M3 — Databases (agent)
+
+- [ ] **T3.1 MariaDB ops**
+  Use `mysql_async` over the root Unix socket (no passwords in argv). Ops: `db.create` (database plus user `@localhost` with full rights on that database only), `db.delete`, `db.set_password` and `db.list`. Identifiers are validated, then backtick-quoted. Password literals are escaped by the library.
+  *Done when:* unit tests cover the generated SQL, with a trait seam so no live server is needed.
+
+## M4 — SSL for hosted sites (agent)
+
+- [ ] **T4.1 ACME issue**
+  `ssl.issue` for a site's domain and aliases using `instant-acme` with HTTP-01 through the shared ACME webroot. The directory URL is configurable, and dev/test defaults to Let's Encrypt staging. Store the key with mode 0600, then re-render the vhost with HTTPS inside `ConfigTxn`. Return `expires_at`.
+
+- [ ] **T4.2 Renewal**
+  `ssl.renew_due` renews any hosted-site certificate expiring within 30 days and returns a per-domain result list. Add `packaging/systemd/lpanel-renew.service` and `lpanel-renew.timer` (daily, randomized) that run `lpanel ssl renew`. `lpanel-activate` installs and enables every unit and timer in `packaging/systemd/` automatically, so no installer change is needed.
+
+## M5 — API foundation *(parallel OK with M1–M4 once T1.1 is merged)*
+
+- [ ] **T5.1 App skeleton and installer contract**
+  FastAPI app factory, pydantic-settings config (`LPANEL_*` env vars, see AGENTS.md), SQLAlchemy 2 models from the data model, Alembic migrations. CLI commands `serve`, `db migrate`, `db current`, `db heads`, `admin create --password-stdin`, and a minimal `doctor`. `/api/health` as specified.
+  *Done when:* tests cover every installer-contract command, including `db migrate` on an empty path and running it twice.
+
+- [ ] **T5.2 Agent client and FakeAgent**
+  Async client for the agent socket (request IDs, timeout, typed errors that map protocol error codes to exceptions). `FakeAgent` test fixture that records calls and returns scripted results.
+
+- [ ] **T5.3 Auth and roles**
+  argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use).
+  *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, and reset-token reuse.
+
+- [ ] **T5.4 Jobs and audit log**
+  A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
+
+- [ ] **T5.5 Mailer**
+  Sends mail through `LPANEL_SMTP_HOST:LPANEL_SMTP_PORT` (local Postfix) from `LPANEL_SMTP_FROM`, using the `outbox_emails` table with retries (exponential backoff, max 5). Jinja2 templates (HTML and text) for: verify email, password reset, order received, order approved (with panel URL `https://LPANEL_PANEL_DOMAIN/`), order rejected.
+  *Done when:* tests use an in-process fake SMTP server, and `lpanel mail test --to X` exists for admins.
+
+## M6 — API resources
+
+- [ ] **T6.1 Accounts API (admin)**
+  CRUD plus suspend and unsuspend under `/api/admin/accounts`. Services write to the DB and call the agent. If the agent fails, roll back the DB change.
+
+- [ ] **T6.2 Sites API (admin)**
+  Create, delete, change PHP version, change aliases. Domains are unique across the panel and can't be a system domain.
+
+- [ ] **T6.3 Databases API (admin)**
+  Create (generate a password if none is given and return it once), delete, reset password.
+
+- [ ] **T6.4 SSL API**
+  `POST /api/admin/sites/{id}/ssl` enqueues an `ssl.issue` job. Certificate status shows on the site resource.
+
+- [ ] **T6.5 System and updates API (admin)**
+  System info, service status and restart, `POST /api/admin/system/rebuild`. Updates: `GET /api/admin/updates` returns `update-status.json` plus the current version. `POST /api/admin/updates/check` calls agent `update.check`. `POST /api/admin/updates/apply` calls agent `update.apply`. The UI then polls `/api/health` until the version changes.
+
+- [ ] **T6.6 Plans API**
+  Admin CRUD under `/api/admin/plans`. `GET /api/public/plans` and `GET /api/public/plans/{slug}` return only `is_public` plans, ordered by `sort_order`, without internal fields. `GET /api/public/site` returns the brand name and the panel URL for the landing page.
+
+- [ ] **T6.7 Signup and orders**
+  `POST /api/public/signup` (name, email, password, plan slug, primary domain) creates a client user (unverified), a `pending` order, and sends the verify email. Rate-limited, with a honeypot field and JSON content type only. Admin: list, approve and reject orders. Approve runs a provisioning job: create the account (username derived from the email, made unique), create the primary site with the plan's limits, then email the client. A failed provision marks the order `failed` with the error.
+
+- [ ] **T6.8 Client API**
+  `/api/client/*`: profile and password change, list own accounts, sites and databases, and create or delete sites and databases **within plan limits** (`max_sites`, `max_databases`). Also issue SSL for own sites, and view own jobs.
+  *Done when:* there is a test where client A tries every client endpoint against client B's resources and gets 404.
+
+## M7 — CLI
+
+- [ ] **T7.1 Full `lpanel` CLI (Typer)**
+  Runs as root on the server and uses the same service layer as the API. Commands: `admin create|reset-password`, `user list|disable`, `plan list|add`, `order list|approve|reject`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `mail test`, `rebuild`, `doctor` (checks the agent socket, services, nginx config, DNS of the three system domains, certificate expiry, disk space, update status).
+
+## M8 — Web UI *(parallel OK after T5.3)*
+
+- [ ] **T8.1 Shared scaffold**
+  Two Vite entries (`src/panel`, `src/landing`) sharing `src/shared` (API client generated from OpenAPI via `npm run gen:api`, UI components, form validation). Panel: Vue Router (history mode), Pinia, login page, auth guard that routes admins to `/admin` and clients to `/`, toast notifications, and a job-progress component.
+
+- [ ] **T8.2 Admin panel (`/admin/*`)**
+  Dashboard (system info, service status, update banner), Clients, Orders (approve/reject), Plans (CRUD, drag to reorder), Accounts, Sites (PHP and alias editing, "Issue SSL"), Databases (show the generated password once, with a copy button), Updates (current and latest version, channel, "Check now", "Update now" with progress and reconnect), Audit log, Jobs.
+
+- [ ] **T8.3 Client panel (`/*`)**
+  Overview (plan, usage against limits), Sites, Databases, SSL, Profile and password, and "Upgrade plan" (creates an order).
+
+- [ ] **T8.4 Landing page**
+  Home with a plan cards grid from `/api/public/plans`, a plan detail page, signup form (plan preselected), "check your email" page, and a login link to `https://<panel>/`. Responsive, fast (no heavy UI framework), basic SEO meta, and brand name and logo from `/api/public/site`.
+  *Done when:* component tests run with a mocked API client for each app.
+
+## M9 — Release and install hardening
+
+- [ ] **T9.1 First green release**
+  Make `.github/workflows/release.yml` pass end to end with the real components. Push tag `v0.1.0-beta.1` and confirm the release has both tarballs, `SHA256SUMS` (signed if `MINISIGN_KEY` is set) and `install.sh`. Fix anything in `build-release.sh` the real build needs.
+
+- [ ] **T9.2 Local release install for testing**
+  Add `--local-release PATH` (a tarball plus its SHA256SUMS) to `install.sh` and `--local PATH` to `lpanel-update`, so E2E tests and air-gapped servers don't need GitHub. Same verification rules.
+
+- [ ] **T9.3 uninstall.sh**
+  Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
+
+- [ ] **T9.4 E2E tests**
+  `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
+  - install with the three domains
+  - admin login
+  - creating a plan, which then shows on the landing page
+  - client signup, email verification (captured through a fake SMTP sink), admin approval, and the provisioned site serving its placeholder
+  - client creating a database within the plan limit and being refused above it
+  - an update from release N to N+1
+  - a deliberately broken release N+2 that must roll back automatically
+  - `lpanel-update --rollback`
+
+  Document how to run it locally.
+
+## M10 — Additional servers: app / web / lb (v1.1) *(read `docs/NODES.md` first)*
+
+- [ ] **T10.1 `lpanel-node` agent: mTLS server and heartbeat**
+  rustls server on `LPANEL_NODE_LISTEN` that requires client certs chaining to `ca.pem` with CN `lpanel-panel`, plus a plain `/health` on `LPANEL_NODE_HEALTH_LISTEN`. `GET /v1/heartbeat` returns version, uptime, load, CPUs, memory, disk, nginx status, installed runtimes, and app counts by status. `POST /v1/ops` uses the shared envelope from `crates/proto` with `node.info`.
+  *Done when:* integration tests with a throwaway CA prove that no client cert, a cert from a different CA, and a wrong CN are all rejected, and the right cert works.
+
+- [ ] **T10.2 Join flow (panel API)**
+  Admin `POST /api/admin/nodes/tokens` creates a join token (format in AGENTS.md) and returns it with ready-to-copy install commands (interactive and non-interactive). Public `POST /api/nodes/join` and `GET /api/nodes/join/status` follow `docs/NODES.md` exactly. Join validates the token (unused, unexpired, constant-time compare), validates every field (IPs, ports, name unique, network/ingress enums, `types` ⊆ {app, web, lb}), checks the license's `max_servers`, returns `web_stack` (the main server's `LPANEL_WEB_STACK`) and `proxy_source_ips` (panel IPs plus current load balancers), signs the CSR via agent `pki.sign_node_csr`, stores the node as `pending` with the pinned cert fingerprint, and returns `panel_source_ips` = `LPANEL_PRIVATE_IPS` + `LPANEL_PUBLIC_IP`. Join is rate-limited per IP.
+  *Done when:* tests cover reused tokens, expired tokens, a bad CSR, a duplicate name, and a status poll with a wrong install secret.
+
+- [ ] **T10.3 Node client and heartbeat monitor (panel API)**
+  An httpx client using `panel-client.pem/key`, trusting `ca.pem`, with hostname checking off and the **peer cert fingerprint compared to the pinned value** on every connection. A background monitor polls every node's `/v1/heartbeat` every 15 s with bounded concurrency, records latency and metrics, and moves status through online → degraded (1 miss) → offline (3 misses). It emails admins on offline and recovery (rate-limited), stores `node_heartbeats` with retention, and marks a `pending` node `online` on its first successful heartbeat.
+
+- [ ] **T10.4 Node management**
+  Admin API to list and view nodes (metrics and history), rename, change address/port (re-test before saving), disable/enable, and revoke (forget the fingerprint and mark revoked; the node is told to stop if reachable). Node ops for:
+  - `node.set_panel_ips`: when the panel's IPs change, rewrite `LPANEL_PANEL_SOURCE_IPS` and reload the firewall
+  - `node.update`: run `systemd-run --unit=lpanel-update-manual --collect /usr/local/sbin/lpanel-update --yes`. The panel sends this to every online node right after the panel itself updates
+  - `node.rotate_cert`: the node makes a new key and CSR, the panel signs it, the node swaps atomically, and the panel re-pins. This runs automatically 30 days before expiry
+
+  The admin dashboard shows a warning for any node whose version differs from the panel's.
+
+- [ ] **T10.5 Admin UI: Servers**
+  A Servers list with status dot, last-heartbeat age, latency, version, and CPU/memory/disk bars. An "Add server" dialog shows the token, copyable commands, a short explanation of private vs public network and via-panel vs direct ingress, and a live "Waiting for the server to connect…" state that turns green on the first heartbeat. The server detail page has 24 h charts, settings and danger-zone actions.
+
+- [ ] **T10.6 E2E: nodes**
+  Panel VM plus node A on a private network with no public IP (via-panel), and node B with a "public" address (direct). Cover:
+  - both nodes join and go online
+  - a connection to 7443/8088 from a third VM is dropped by the firewall
+  - stopping `lpanel-node` turns the node offline within 60 s and sends an alert email, and it recovers
+  - a panel update triggers node updates, and the versions match afterwards
+
+## M11 — Node.js apps (v1.2) *(read `docs/NODES.md` "How client apps will work")*
+
+- [ ] **T11.1 Runtimes (node agent)**
+  `runtime.install {version}` downloads the official Node.js `linux-x64` or `linux-arm64` `.tar.xz` from nodejs.org, verifies it against `SHASUMS256.txt` (and its GPG signature when the Node.js release keys are bundled), and extracts it to `$LPANEL_NODE_RUNTIMES_DIR/node-<version>` with `corepack` enabled. Also `runtime.list` and `runtime.remove` (refuse removal while apps use the runtime). The panel keeps an allowlist of offered versions (current LTS lines) in settings.
+
+- [ ] **T11.2 Accounts on nodes**
+  `account.ensure {username, uid}` creates the same Linux user as on the panel, with `/srv/lpanel-apps/<user>/` mode 0750. Also `account.suspend` (stop all of the account's apps) and `account.delete`. The panel calls `account.ensure` the first time an account gets an app on a node.
+
+- [ ] **T11.3 App lifecycle (node agent)**
+  - `app.create` sets up `/srv/lpanel-apps/<user>/<app>/{releases,shared,env}` and writes unit `lpanel-app-<id>@.service`, templated on port, with `User=`, `MemoryMax`, `CPUQuota`, `TasksMax`, `ProtectSystem=strict`, `ReadWritePaths=` limited to the app directory, `NoNewPrivileges`, `PrivateTmp` and `Restart=on-failure`.
+  - `PUT /v1/artifacts/{id}` takes a streamed upload with a size limit. Extraction is safe: no absolute paths, no `..`, and no symlinks or hardlinks escaping the release directory.
+  - `app.deploy` detects the framework (table in NODES.md), then installs and builds in `systemd-run --scope` as the app user with memory, CPU and time limits. It then starts the new release on the idle port, health-checks it (HTTP `health_path`, any status below 500, within 60 s), switches nginx to it, stops the old release, and keeps the last 3 releases.
+  - `app.rollback`, `app.start`, `app.stop`, `app.restart`, `app.delete`, `app.env_set` (writes a root-owned `EnvironmentFile`, then restarts), and `app.status`. `GET /v1/apps/{id}/logs` streams build and runtime logs via SSE.
+
+  *Done when:* tests use `FsRoot` and `FakeRunner` and cover every framework detection, malicious archives, and a failed health check keeping the old release live.
+
+- [ ] **T11.4 App ingress (node and panel)**
+  - **Node**, `proxy.render`:
+    - `via-panel`: an nginx server on `<address>:8088` with TLS (node cert) and `ssl_verify_client on` against `ca.pem`, routing by `server_name` to `127.0.0.1:<live port>` (WebSocket upgrade supported)
+    - `direct`: servers on 80/443 for the app's domains, with certificates via `ssl.issue` (instant-acme, HTTP-01)
+    - static apps are served from the build directory
+  - **Panel**, for via-panel apps: the panel's agent writes `/etc/nginx/lpanel/sites/<domain>.conf`, terminating HTTPS with Let's Encrypt and proxying to `https://<node address>:8088` with `proxy_ssl_verify on`, `proxy_ssl_trusted_certificate ca.pem`, `proxy_ssl_name lpanel-node-<name>`, and the panel client cert for mTLS.
+
+- [ ] **T11.5 Apps API (panel)**
+  - Client and admin CRUD for apps, domains and env vars. Env values are encrypted at rest with a key derived from `LPANEL_SECRET_KEY` and are never returned in full after saving.
+  - Deployments: upload goes panel → node streaming, with no full copy kept on the panel. Git deploys use a per-app deploy key (ed25519) that the node uses to clone, plus a webhook URL with an HMAC secret for push-to-deploy.
+  - Node selection is "auto" (online, allowed by the plan, most free memory) or explicit. Plan limits are enforced: `max_apps`, memory, CPU, build minutes and upload size.
+  - Deployment status and logs are proxied from the node.
+  - *Done when:* there is a test that client A can't touch client B's apps, env vars or logs.
+
+- [ ] **T11.6 Client UI: Apps**
+  An apps list, and a create wizard: source (upload or git), detected framework (with override), Node.js version, build and start commands, env vars, domain, and the DNS instructions for that node's ingress. A live deploy log, actions (restart, stop, rollback, redeploy), per-app memory and CPU, and recent deploys.
+
+- [ ] **T11.7 Admin UI: Apps**
+  All apps across nodes (filter by node, client, status). "Move to another node" redeploys the current release on the target, switches ingress, then removes it from the old node. Plan editor gets fields for the app limits.
+
+- [ ] **T11.8 E2E: apps**
+  Deploy sample Next.js, Nuxt, Express and static Vite apps (fixtures in `tests/e2e/apps/`) to a via-panel node and a direct node. Cover:
+  - each one serves through its domain
+  - a redeploy has zero failed requests during the switch (load loop)
+  - a broken build keeps the old release live
+  - a memory-hungry app is killed at its `MemoryMax` and restarted
+  - a client over `max_apps` is refused
+
+---
+
+## M12 — Licensing client (v1) *(read `docs/LICENSING.md`; do after M6)*
+
+- [ ] **T12.1 License module (API)**
+  `lpanel/license/`:
+  - Verify the compact JWS (EdDSA) in `LPANEL_LICENSE_TOKEN_FILE` with the public key at `/opt/lpanel/current/packaging/license-public.pem`, and check that `fp` equals `LPANEL_SERVER_FINGERPRINT`.
+  - Compute the state (active, grace, restricted) exactly as in the doc's table.
+  - A daily refresh job (random time) and a `POST /api/admin/license/check` call `/api/v1/licenses/refresh` on `LPANEL_ACCOUNT_URL` and atomically replace the token file. The token file is root:lpanel 0640, so the API writes it through agent op `license.store_token`, which validates the JWS shape and size.
+  - Write `/var/lib/lpanel/license-status.json` (`{"state","plan","expires_at","checked_at","message"}`, also via the agent). `lpanel-update` reads `.state`.
+  - Enforcement: a dependency `require_license_active()` on every **create** endpoint (accounts, sites, databases, apps, servers, orders, signups) returns HTTP 402 with code `license_restricted`. Never stop, suspend or delete anything because of the license.
+  - Dev builds (VERSION `dev`) skip licensing only when `LPANEL_LICENSE_DEV=1`.
+  - *Done when:* tests cover every state transition, a token for another fingerprint, a bad signature, an expired token while offline (grace, then restricted), and renewal restoring active.
+
+- [ ] **T12.2 License UI and opening the site**
+  - Admin "License" page: key (masked, with a copy button), plan, status, valid until, last check, "Check now", and "Manage at the account portal" (link to `LPANEL_ACCOUNT_URL`).
+  - Banners: yellow for grace, red for restricted, shown on every admin page.
+  - Settings → "Open signups to clients" toggle (`signups_open`). While it is off, the landing page shows a branded "Coming soon" page and `POST /api/public/signup` returns 403.
+  - First-login checklist for the admin: branding, plans, SMTP sender, open signups.
+
+- [ ] **T12.3 Fake account portal for tests**
+  `tests/fakes/account_portal.py` (FastAPI) implements activate, refresh and deactivate with a throwaway Ed25519 key and scriptable responses (active, expired, suspended, bound elsewhere). E2E runs `install.sh --account-url https://<fake>` against it. Document how to run it locally.
+
+## M13 — phpMyAdmin (v1)
+
+- [ ] **T13.1 Install and serve phpMyAdmin**
+  Agent op `tools.phpmyadmin.install {version}` downloads the release from phpmyadmin.net, verifies its published SHA-256, and extracts it to `/opt/lpanel/tools/phpmyadmin/<version>` with a `current` symlink. It writes `config.inc.php` with a random `blowfish_secret`, `TempDir` under `/var/lib/lpanel/pma-tmp`, `AllowArbitraryServer=false`, signon auth only, and the cookie path `/phpmyadmin`.
+  A dedicated PHP-FPM pool runs as user `lpanel-pma` on socket `/run/php/lpanel-pma.sock` (always PHP-FPM, even on OpenLiteSpeed servers). `scripts/lpanel-system` gains a `location ^~ /phpmyadmin/` block in the panel vhost.
+
+- [ ] **T13.2 Single sign-on**
+  An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
+  *Done when:* tests show a client token can't open another client's database, and a token works once only.
+
+- [ ] **T13.3 Keep phpMyAdmin updated**
+  The panel checks the phpMyAdmin version feed weekly. Admin → Tools shows the installed and latest versions with an "Update" button, plus an "auto-update phpMyAdmin" setting (default on for patch releases).
+
+## M14 — Quick app installer (v1)
+
+- [ ] **T14.1 Tooling**
+  Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Both are run only as the site's user, never as root.
+
+- [ ] **T14.2 Recipe engine (agent)**
+  Declarative recipes in `agent/crates/agent/recipes/<app>.toml` with these step kinds: `download` (url plus checksum source), `extract`, `create_database`, `run` (argv only, as the site user, with time and memory limits via `systemd-run --scope`), `write_file` (templated), `set_docroot`, `cron`, `cleanup`.
+  Op `appinstall.run {site_id, app, version, path, db_name, admin_user, admin_email, locale}` takes the admin password on stdin and streams progress events. On failure, everything the recipe created (files, database, database user) is rolled back.
+
+- [ ] **T14.3 WordPress recipe**
+  `wp core download --version=<v> --locale=<l>`, `wp core verify-checksums`, `wp config create` (database, salts, `DB_HOST` = `localhost`, or the main server's private IP for load-balanced sites), `wp core install`, `FS_METHOD=direct`, a secure `wp-config.php` mode. On OpenLiteSpeed servers, also install and activate the LiteSpeed Cache plugin. Updates use `wp core update` and `wp plugin update --all` on demand or on a schedule set by the client.
+
+- [ ] **T14.4 Laravel recipe**
+  `composer create-project laravel/laravel <dir> "<version constraint>"`. The site docroot changes to `<dir>/public`. Write `.env` (`APP_KEY` via `php artisan key:generate`, database settings, `APP_URL`), run `php artisan migrate --force`, and add the scheduler cron (`php artisan schedule:run` every minute as the site user). An optional queue worker runs as a systemd unit owned by the site user.
+
+- [ ] **T14.5 Joomla recipe**
+  Download the official release package and verify its published SHA-256. Install with the Joomla CLI installer (`php installation/joomla.php install` with site name, admin user, email, password and database parameters), then remove `installation/`. Updates use `php cli/joomla.php core:update`.
+
+- [ ] **T14.6 UI**
+  Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, password (generated, shown once). It shows live progress from the job, then lists installed apps with version, "Update" and "Log in as admin" (WordPress: a one-time login link via a small mu-plugin; Joomla and Laravel: a link to the login page). The admin can enable or disable each app and set the default versions.
+
+## M15 — OpenLiteSpeed (v1.1)
+
+- [ ] **T15.1 Own the OpenLiteSpeed config**
+  The installer has already installed `openlitespeed` and `lsphp83*` from the LiteSpeed repo and left `lshttpd` **disabled** (its stock config listens on 8088, which Lpanel reserves, and has WebAdmin on 7080). `lpanel stack ensure` (agent op `stack.ensure`) must:
+  - write `/usr/local/lsws/conf/httpd_config.conf` with a single listener on **127.0.0.1:8081**, WebAdmin on **127.0.0.1:7080** only (random admin password, root-only file), no example vhost, `useIpInProxyHeader` trusting 127.0.0.1, and a vhost include directory
+  - enable and start `lshttpd`
+
+  Call it from `lpanel-activate` (panel role, when `LPANEL_WEB_STACK=ols`) after the services start. Research and use OpenLiteSpeed's own config-test or graceful-restart behaviour so a bad vhost never takes the server down (fall back to restore-and-restart).
+
+- [ ] **T15.2 Sites on OpenLiteSpeed**
+  Per-site vhost templates (minijinja, with insta snapshots): docroot, `.htaccess` rewrite enabled (`autoLoadHtaccess`), an lsphp external app **per hosting account** running as that account's user (suEXEC-style), access/error logs in `/var/log/lsws/domains/`. The nginx vhost for the site proxies everything to `127.0.0.1:8081` with `Host` and `X-Forwarded-*` headers, and keeps ACME and HTTPS at nginx. `site.set_php` maps to `lsphp<NN>` packages (install more versions on demand: `lsphp82`, `lsphp84`, …).
+
+- [ ] **T15.3 Additional PHP web servers on OpenLiteSpeed**
+  Web-type nodes whose join response says `web_stack: ols` get the same config through `lpanel-node`.
+
+## M16 — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
+
+- [ ] **T16.1 Pools (API and data)**
+  CRUD for pools, members and per-site/per-app load-balancing settings, following the data model. Validation: web pools only contain the main server and `web` nodes, all with the same `LPANEL_WEB_STACK` and PHP versions; app pools only contain `app` nodes. A plan can allow or deny load balancing and set the maximum instances.
+
+- [ ] **T16.2 File sync (primary → replicas)**
+  - Agent op `sync.authorize`: on each web node, install an SSH key for root restricted with `from="<panel IPs>"`, `command="rrsync /home"` and `restrict`.
+  - Panel agent: an inotify watcher per load-balanced site with a 2 s debounce. Pushes use `rsync -aHAX --delete --exclude-from=<site excludes>`, plus a full sync every 10 minutes and on demand.
+  - Lag and errors show per replica, and a replica more than 60 s behind is taken out of rotation.
+
+- [ ] **T16.3 Database and Redis for replicas**
+  - On the main server, MariaDB listens on its private IP too, with TLS using the panel CA. Database users for load-balanced sites get `@'<web node IP>'` grants.
+  - Redis is installed when the first web pool is created, bound to the private IP, with a password from `secrets.env`.
+  - The main server's firewall opens 3306 and 6379 to pool members only (nftables table `inet lpanel_main`, managed by the agent).
+  - Site PHP config gets `session.save_handler=redis`.
+
+- [ ] **T16.4 Load balancer rendering**
+  - Upstreams per pool, using `https://<member>:8088` with `proxy_ssl_verify` against the panel CA, the algorithm and weights, and `max_fails=3 fail_timeout=10s`.
+  - Server blocks per load-balanced domain, with write-routing locations that send to the primary.
+  - Rendered on the main server (agent) or on `lb` nodes (`proxy.render_lb`).
+  - Heartbeat-driven removal and re-adding of members within one cycle, and drain mode.
+  - `node.set_trusted_ips` updates `LPANEL_PROXY_SOURCE_IPS` on every member when load balancers change.
+
+- [ ] **T16.5 Certificates for load-balanced domains**
+  Every load balancer forwards `/.well-known/acme-challenge/` to the panel. The panel issues and renews the certificates and pushes them to all load balancers (`tls.install`, key 0600). Reload only after `nginx -t`.
+
+- [ ] **T16.6 Write routing and shared storage**
+  Presets for WordPress, Joomla and Laravel, plus custom paths and methods. Optional NFS shared storage: the main server exports the site's writable directories only to pool members (NFSv4, `root_squash`), and members mount them via systemd mount units.
+
+- [ ] **T16.7 Node.js app instances**
+  `apps.instances` count across allowed app nodes. Rolling deploys go one instance at a time with health gates, and a failure stops the rollout. The UI warns that apps must be stateless when instances > 1.
+
+- [ ] **T16.8 UI**
+  Admin → Load balancing: pools, members (with state, requests and latency), drain and enable. Site and app settings get a "Load balancing" tab: pool, write routing, shared storage, instances.
+
+- [ ] **T16.9 E2E**
+  Main server plus 2 web nodes plus 1 lb node, with a WordPress site load-balanced. Cover:
+  - an admin edit on the primary appears on the replicas within 5 s
+  - logins persist across servers (Redis sessions)
+  - killing a web node gives zero failed requests after one heartbeat
+  - drain mode works
+  - a Node.js app with 3 instances keeps zero downtime through a rolling deploy
+
+## M17 — Mail hosting and customized Roundcube (v1.3)
+
+- [ ] **T17.1 Mail hosting**
+  Postfix (receive and submit), Dovecot (IMAP/POP3, LMTP, Sieve), Rspamd (spam, DKIM signing), and per-domain DKIM keys with the DNS records shown to the client. Mailboxes, aliases, forwarders and quotas come from the plan. TLS uses the Mail Server Host certificate. This replaces the send-only setup and needs a migration step for existing servers.
+
+- [ ] **T17.2 Roundcube install**
+  Agent op `tools.roundcube.install {version}` downloads the official release and verifies its published signature or checksum. It installs to `/opt/lpanel/tools/roundcube/<version>`, keeps its own SQLite database in `/var/lib/lpanel/roundcube/`, and runs a dedicated PHP-FPM pool user `lpanel-webmail`. `scripts/lpanel-system` serves webmail at `https://<Mail Server Host>/` (instead of redirecting to the panel) and at `https://<panel>/webmail/`.
+
+- [ ] **T17.3 Lpanel skin and plugins**
+  An **`lpanel` skin** derived from Elastic, using the admin's branding from settings (logo, primary colour, product name, login background, footer links). Plugins:
+  - `lpanel_sso`: "Open webmail" from the client panel uses a one-time token, which a Dovecot master user turns into a login
+  - `lpanel_password`: password changes go to the panel API
+  - `managesieve` for filters and vacation messages
+  - `markasjunk` wired to Rspamd training
+
+  Admin → Webmail settings preview the branding. The UI exposes only safe Roundcube settings.
+
+- [ ] **T17.4 Keep it updated**
+  Same pattern as phpMyAdmin: a version check, one-click update, and auto-update for patch releases.
+
+---
+
+## Later (rough order)
+
+1. TOTP 2FA (admins first, then clients)
+2. Payments and invoices (Stripe/PayPal), automatic provisioning on payment, suspension for non-payment
+3. Backups (restic or tar plus `mariadb-dump`, local and S3 targets, client self-restore)
+4. Multiple PHP versions (sury repo on Debian / ondrej PPA on Ubuntu)
+5. Cron jobs per account (run as the account user)
+6. DNS hosting (PowerDNS with a MariaDB backend) with auto-generated zones for client domains
+7. Web file manager (agent drops privileges to the account uid, paths jailed to the home dir)
+8. Firewall (nftables) and fail2ban management
+9. Reseller role
+10. FTP/SFTP (chrooted SFTP users)
+11. AlmaLinux/Rocky support
+12. More quick-install apps (Drupal, PrestaShop, Ghost, Strapi) using the M14 recipe engine
+13. MariaDB replication for load-balanced sites, and a keepalived floating IP for load balancers
+
+## Definition of done for v1
+
+On a fresh Debian 12 VM, `install.sh` activates a license key against the account portal (or the fake portal in E2E), asks for the Panel Domain, Mail Server Host and Landing Page Domain, and produces:
+- an admin panel at `https://<panel>/admin`
+- a client panel at `https://<panel>/`
+- a landing page at `https://<landing>/` listing the admin's plans
+- panel email delivered through Postfix on `<mail host>`
+- phpMyAdmin single sign-on, and one-click WordPress, Laravel and Joomla installs
+- a License page showing the subscription. An expired license restricts new provisioning but never takes clients' sites down, and renewing on the portal (same key) restores everything
+
+A visitor can sign up, the admin approves, and the client logs in and manages a site and a database within plan limits. A forced bad config never takes down nginx. `lpanel rebuild` regenerates everything from the DB. A new GitHub release is picked up automatically, and a broken release rolls back by itself. The E2E suite passes.
+
+## Definition of done for v1.1 (M10) and v1.2 (M11)
+
+- **v1.1:** an admin links a node in under 5 minutes with one installer run, in both setups: several servers behind one public IP (private network, apps via the panel) and VPSes with their own public IPs (direct). The panel shows live heartbeat status, alerts on outages, and keeps every node on the panel's version.
+- **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.

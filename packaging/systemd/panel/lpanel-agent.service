@@ -1,0 +1,26 @@
+[Unit]
+Description=Lpanel privileged agent
+Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
+After=network.target mariadb.service
+Wants=mariadb.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/lpanel/lpanel.conf
+Environment=LPANEL_ALLOWED_USER=lpanel
+ExecStart=/opt/lpanel/current/bin/lpanel-agent
+RuntimeDirectory=lpanel
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2s
+# Hardening that still lets the agent manage users, configs and services
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

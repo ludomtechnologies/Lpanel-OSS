@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# lpanel-node-firewall — restrict the agent port to the panel, and the proxy port to the panel + load balancers.
+#
+#   lpanel-node-firewall apply    load rules from /etc/lpanel/lpanel.conf (idempotent)
+#   lpanel-node-firewall show     print the rules that would be loaded
+#   lpanel-node-firewall remove   remove Lpanel's rules
+#
+# Uses its own nftables table (inet lpanel_node), so existing rules (ufw, firewalld,
+# your own nftables.conf) are left alone. Only the two Lpanel ports are restricted;
+# SSH and everything else are untouched.
+set -Eeuo pipefail
+
+ETC=/etc/lpanel
+TABLE=lpanel_node
+
+die() { printf '[lpanel-node-firewall] ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "must run as root"
+
+# shellcheck disable=SC1091
+. "$ETC/lpanel.conf"
+[[ "${LPANEL_ROLE:-}" == node ]] || die "this server is not an Lpanel node"
+
+valid_ipv4() {
+  local IFS=. o; local -a p
+  [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}(/[0-9]{1,2})?$ ]] || return 1
+  read -r -a p <<<"${1%/*}"
+  for o in "${p[@]}"; do [[ $o -le 255 ]] || return 1; done
+}
+
+ip_list() {  # ip_list "a b c" -> "a,b,c" after validation
+  local ips=() ip
+  for ip in $1; do
+    valid_ipv4 "$ip" || die "invalid IP in lpanel.conf: $ip"
+    ips+=("$ip")
+  done
+  local IFS=,; printf '%s' "${ips[*]}"
+}
+
+render() {
+  local agent_port="${LPANEL_NODE_LISTEN##*:}" proxy_port="${LPANEL_NODE_PROXY_PORT:-8088}"
+  [[ "$agent_port" =~ ^[0-9]+$ && "$proxy_port" =~ ^[0-9]+$ ]] || die "bad port in lpanel.conf"
+  local panel proxy
+  panel="$(ip_list "${LPANEL_PANEL_SOURCE_IPS:-}")"
+  # The app/web proxy port also accepts the load balancers' IPs (pushed by the panel).
+  proxy="$(ip_list "${LPANEL_PROXY_SOURCE_IPS:-${LPANEL_PANEL_SOURCE_IPS:-}}")"
+  [[ -n "$panel" ]] || die "LPANEL_PANEL_SOURCE_IPS is empty — refusing to lock the panel out"
+  [[ -n "$proxy" ]] || proxy="$panel"
+  cat <<EOF
+# Managed by Lpanel (lpanel-node-firewall) — regenerated from /etc/lpanel/lpanel.conf
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+    set panel_v4 {
+        type ipv4_addr
+        flags interval
+        elements = { $panel }
+    }
+    set proxy_v4 {
+        type ipv4_addr
+        flags interval
+        elements = { $proxy }
+    }
+    chain input {
+        type filter hook input priority filter - 5; policy accept;
+        iif "lo" accept
+        tcp dport $agent_port ip saddr @panel_v4 accept
+        tcp dport $proxy_port ip saddr @proxy_v4 accept
+        tcp dport { $agent_port, $proxy_port } counter drop comment "Lpanel: panel and load balancers only"
+    }
+}
+EOF
+}
+
+case "${1:-}" in
+  apply)
+    rules="$(render)"
+    nft -c -f - <<<"$rules" || die "nftables rejected the generated rules"
+    nft -f - <<<"$rules"
+    install -m 0640 /dev/stdin "$ETC/node-firewall.nft" <<<"$rules"
+    echo "[lpanel-node-firewall] agent port ${LPANEL_NODE_LISTEN##*:} open to: ${LPANEL_PANEL_SOURCE_IPS}; proxy port ${LPANEL_NODE_PROXY_PORT:-8088} open to: ${LPANEL_PROXY_SOURCE_IPS:-$LPANEL_PANEL_SOURCE_IPS}"
+    ;;
+  show)   render ;;
+  remove) nft delete table inet "$TABLE" 2>/dev/null || true ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

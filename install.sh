@@ -1,0 +1,1325 @@
+#!/usr/bin/env bash
+# Lpanel installer — installs either the PANEL server or a NODE app server.
+#
+#   curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh
+#   sudo bash install.sh                      # asks which role to install
+#
+# Panel server, non-interactive:
+#   sudo bash install.sh --role panel --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
+#        --panel-domain panel.example.com --mail-host mail.example.com --landing-domain example.com \
+#        [--web-stack fpm|ols] [--admin-email you@example.com] [--channel stable] [--yes]
+#
+# Node app server (runs clients' Node.js apps), non-interactive — get the token in the panel:
+#   Admin → Servers → Add server
+#   sudo bash install.sh --role node --panel-url https://panel.example.com --join-token LPN1.xxx.yyy \
+#        [--server-types app,web,lb] [--node-name node1] [--node-network private|public] [--node-address IP] \
+#        [--node-ingress via-panel|direct] [--panel-ip PANEL_PRIVATE_IP] [--yes]
+#
+# Run `bash install.sh --help` for all options.
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------------------
+# Constants (edit LPANEL_PUBKEY after generating your release signing key —
+# see docs/RELEASING.md. When set, every install/update requires a valid
+# minisign signature on SHA256SUMS.)
+# ---------------------------------------------------------------------------
+LPANEL_REPO_DEFAULT="ludomtechnologies/Lpanel-OSS"
+LPANEL_PUBKEY=""
+# Licensing: the author's account portal, where admins register and get one key per server.
+# Replace with your real portal domain before the first release (see docs/LICENSING.md).
+LPANEL_ACCOUNT_URL_DEFAULT="https://account.sampleLpanel.com"
+
+PREFIX=/opt/lpanel
+ETC=/etc/lpanel
+VAR=/var/lib/lpanel
+LOG=/var/log/lpanel
+SERVICE_USER=lpanel
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'; C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'; C_BLUE=$'\e[34m'
+else
+  C_RESET=""; C_BOLD=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
+fi
+info()  { printf '%s==>%s %s\n' "$C_BLUE$C_BOLD" "$C_RESET" "$*"; }
+ok()    { printf '%s ok%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn()  { printf '%swarn%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()   { printf '%serror%s %s\n' "$C_RED$C_BOLD" "$C_RESET" "$*" >&2; exit 1; }
+trap 'die "installer failed at line $LINENO (see $LOG/install.log)"' ERR
+
+usage() {
+  cat <<EOF
+Lpanel installer
+
+  --role panel|node         What to install (asked if not given)
+
+Panel server options:
+  --license-key KEY         Your server license key from the account portal (LPK-XXXXX-XXXXX-XXXXX-XXXXX)
+  --account-url URL         Account/licensing portal (default: $LPANEL_ACCOUNT_URL_DEFAULT)
+  --web-stack fpm|ols       PHP web server for hosted sites: fpm = nginx + PHP-FPM (default),
+                            ols = OpenLiteSpeed (.htaccess support, LSCache) behind nginx
+  --panel-domain DOMAIN     Panel domain for the admin + client panel (e.g. panel.example.com)
+  --mail-host HOST          Mail server host for SMTP (e.g. mail.example.com)
+  --landing-domain DOMAIN   Landing page domain for plans/packages (e.g. example.com)
+  --admin-email EMAIL       Admin email (optional; used for the admin account and Let's Encrypt)
+  --channel stable|beta     Update channel (default: stable)
+  --no-auto-update          Install, but don't apply updates automatically
+  --repo OWNER/NAME         GitHub repo to install from (default: $LPANEL_REPO_DEFAULT)
+  --skip-ssl                Don't request Let's Encrypt certificates now
+
+Additional server options (Node.js app server, PHP web server, load balancer):
+  --server-types LIST       Comma-separated: app (Node.js apps), web (PHP web server for load
+                            balancing the main server's sites), lb (load balancer). Default: app
+  --panel-url URL           Your panel, e.g. https://panel.example.com
+  --join-token TOKEN        One-time token from Admin → Servers → Add server
+  --node-name NAME          Name shown in the panel (default: this server's hostname)
+  --node-network MODE       private = panel connects over LAN/VPC/VPN, public = over the internet
+  --node-address IP         IP the panel uses to reach this server (default: detected)
+  --node-ingress MODE       via-panel = app traffic enters through the panel's public IP,
+                            direct = app domains point straight at this server's public IP
+  --panel-ip IP             Panel's private IP, if this server can't reach the panel URL
+                            through its public IP (common when servers share one public IP)
+  --insecure-tls            Accept a self-signed panel certificate during join (not recommended)
+
+Common options:
+  --version X.Y.Z           Install a specific release (nodes default to the panel's version)
+  --force                   Skip the "fresh server" safety checks
+  -y, --yes                 Don't ask for confirmation
+  -h, --help                Show this help
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------
+ROLE=""
+PANEL_DOMAIN=""; MAIL_HOST=""; LANDING_DOMAIN=""; ADMIN_EMAIL=""
+PANEL_URL=""; JOIN_TOKEN=""; NODE_NAME=""; NODE_NETWORK=""; NODE_ADDRESS=""; NODE_INGRESS=""
+PANEL_IP=""; INSECURE_TLS=0
+LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
+CHANNEL="stable"; WANT_VERSION=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
+SKIP_SSL=0; FORCE=0; ASSUME_YES=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --role)           ROLE="${2:-}"; shift 2 ;;
+    --license-key)    LICENSE_KEY="${2:-}"; shift 2 ;;
+    --account-url)    ACCOUNT_URL="${2:-}"; shift 2 ;;
+    --web-stack)      WEB_STACK="${2:-}"; shift 2 ;;
+    --server-types)   SERVER_TYPES="${2:-}"; shift 2 ;;
+    --panel-url)      PANEL_URL="${2:-}"; shift 2 ;;
+    --join-token)     JOIN_TOKEN="${2:-}"; shift 2 ;;
+    --node-name)      NODE_NAME="${2:-}"; shift 2 ;;
+    --node-network)   NODE_NETWORK="${2:-}"; shift 2 ;;
+    --node-address)   NODE_ADDRESS="${2:-}"; shift 2 ;;
+    --node-ingress)   NODE_INGRESS="${2:-}"; shift 2 ;;
+    --panel-ip)       PANEL_IP="${2:-}"; shift 2 ;;
+    --insecure-tls)   INSECURE_TLS=1; shift ;;
+    --panel-domain)   PANEL_DOMAIN="${2:-}"; shift 2 ;;
+    --mail-host)      MAIL_HOST="${2:-}"; shift 2 ;;
+    --landing-domain) LANDING_DOMAIN="${2:-}"; shift 2 ;;
+    --admin-email)    ADMIN_EMAIL="${2:-}"; shift 2 ;;
+    --channel)        CHANNEL="${2:-}"; shift 2 ;;
+    --version)        WANT_VERSION="${2#v}"; shift 2 ;;
+    --no-auto-update) AUTO_UPDATE="no"; shift ;;
+    --repo)           REPO="${2:-}"; shift 2 ;;
+    --skip-ssl)       SKIP_SSL=1; shift ;;
+    --force)          FORCE=1; shift ;;
+    -y|--yes)         ASSUME_YES=1; shift ;;
+    -h|--help)        usage; exit 0 ;;
+    *) die "unknown option: $1 (see --help)" ;;
+  esac
+done
+
+[[ "$CHANNEL" == "stable" || "$CHANNEL" == "beta" ]] || die "--channel must be 'stable' or 'beta'"
+[[ -z "$ROLE" || "$ROLE" == panel || "$ROLE" == node ]] || die "--role must be 'panel' or 'node'"
+[[ -z "$WEB_STACK" || "$WEB_STACK" == fpm || "$WEB_STACK" == ols ]] || die "--web-stack must be 'fpm' or 'ols'"
+[[ "$ACCOUNT_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || die "--account-url must look like https://account.example.com"
+[[ -z "$NODE_NETWORK" || "$NODE_NETWORK" == private || "$NODE_NETWORK" == public ]] || die "--node-network must be 'private' or 'public'"
+[[ -z "$NODE_INGRESS" || "$NODE_INGRESS" == via-panel || "$NODE_INGRESS" == direct ]] || die "--node-ingress must be 'via-panel' or 'direct'"
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--repo must look like owner/name"
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$'
+
+valid_domain() {
+  local d="$1"
+  [[ ${#d} -le 253 && "$d" =~ $DOMAIN_RE ]]
+}
+
+valid_email() {
+  [[ "$1" =~ ^[A-Za-z0-9._%+-]+@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
+}
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Read from the terminal even when the script is piped into bash.
+TTY=/dev/tty
+have_tty() { [[ -r $TTY && -w $TTY ]] && { : <"$TTY"; } 2>/dev/null; }
+
+prompt_domain() {
+  # prompt_domain VAR "Label" "help text" "default"
+  local __var="$1" label="$2" help="$3" def="${4:-}" ans
+  while true; do
+    printf '\n%s%s%s\n  %s\n' "$C_BOLD" "$label" "$C_RESET" "$help" >"$TTY"
+    if [[ -n "$def" ]]; then printf '  [%s]: ' "$def" >"$TTY"; else printf '  : ' >"$TTY"; fi
+    IFS= read -r ans <"$TTY" || die "no input"
+    ans="$(lower "${ans:-$def}")"
+    ans="${ans%.}"                    # tolerate a trailing dot
+    ans="${ans#http://}"; ans="${ans#https://}"; ans="${ans%%/*}"
+    if valid_domain "$ans"; then printf -v "$__var" '%s' "$ans"; return; fi
+    printf '  %sThat is not a valid domain name. Use letters, digits, hyphens and dots (IDN: use the xn-- form).%s\n' "$C_RED" "$C_RESET" >"$TTY"
+  done
+}
+
+valid_ipv4() {
+  local IFS=. o; local -a p
+  [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
+  read -r -a p <<<"$1"
+  for o in "${p[@]}"; do [[ $o -le 255 ]] || return 1; done
+}
+
+is_private_ipv4() {  # RFC1918 + 100.64.0.0/10 (CGNAT, Tailscale, many VPNs)
+  case "$1" in
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+  esac
+  return 1
+}
+
+prompt_value() {
+  # prompt_value VAR "Label" "help" "default" validator "error message"
+  local __var="$1" label="$2" help="$3" def="$4" validator="$5" err="$6" ans
+  while true; do
+    printf '\n%s%s%s\n  %s\n' "$C_BOLD" "$label" "$C_RESET" "$help" >"$TTY"
+    if [[ -n "$def" ]]; then printf '  [%s]: ' "$def" >"$TTY"; else printf '  : ' >"$TTY"; fi
+    IFS= read -r ans <"$TTY" || die "no input"
+    ans="${ans:-$def}"
+    ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"
+    if "$validator" "$ans"; then printf -v "$__var" '%s' "$ans"; return; fi
+    printf '  %s%s%s\n' "$C_RED" "$err" "$C_RESET" >"$TTY"
+  done
+}
+
+prompt_choice() {
+  # prompt_choice VAR "Question" DEFAULT_INDEX "option 1" "option 2" ...  -> VAR = chosen index (1-based)
+  local __var="$1" q="$2" def="$3"; shift 3
+  local n=$# i ans
+  while true; do
+    printf '\n%s%s%s\n' "$C_BOLD" "$q" "$C_RESET" >"$TTY"
+    i=1; for o in "$@"; do printf '  %d) %s\n' "$i" "$o" >"$TTY"; i=$((i + 1)); done
+    printf '  Choose 1-%d [%s]: ' "$n" "$def" >"$TTY"
+    IFS= read -r ans <"$TTY" || die "no input"
+    ans="${ans:-$def}"
+    if [[ "$ans" =~ ^[0-9]+$ && $ans -ge 1 && $ans -le $n ]]; then printf -v "$__var" '%s' "$ans"; return; fi
+    printf '  %sPlease enter a number from 1 to %d.%s\n' "$C_RED" "$n" "$C_RESET" >"$TTY"
+  done
+}
+
+prompt_multi() {
+  # prompt_multi VAR "Question" "DEFAULT e.g. 1" "option 1" ... -> VAR = "1 3" (chosen indices)
+  local __var="$1" q="$2" def="$3"; shift 3
+  local n=$# i ans part ok picked
+  while true; do
+    printf '\n%s%s%s\n' "$C_BOLD" "$q" "$C_RESET" >"$TTY"
+    i=1; for o in "$@"; do printf '  %d) %s\n' "$i" "$o" >"$TTY"; i=$((i + 1)); done
+    printf '  One or more, separated by commas [%s]: ' "$def" >"$TTY"
+    IFS= read -r ans <"$TTY" || die "no input"
+    ans="${ans:-$def}"; ans="${ans// /}"
+    ok=1; picked=""
+    IFS=, read -r -a parts <<<"$ans"
+    [[ ${#parts[@]} -gt 0 ]] || ok=0
+    for part in "${parts[@]}"; do
+      if [[ "$part" =~ ^[0-9]+$ && $part -ge 1 && $part -le $n ]]; then
+        [[ " $picked " == *" $part "* ]] || picked="$picked $part"
+      else ok=0; fi
+    done
+    if [[ $ok -eq 1 ]]; then printf -v "$__var" '%s' "${picked# }"; return; fi
+    printf '  %sEnter numbers from 1 to %d, e.g. 1 or 1,2.%s\n' "$C_RED" "$n" "$C_RESET" >"$TTY"
+  done
+}
+
+normalize_license_key() {  # accept lowercase, spaces, missing dashes; map O->0, I/L->1 (Crockford)
+  local k body
+  k="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+  body="${k#LPK}"; body="${body//-/}"
+  body="$(printf '%s' "$body" | tr 'OIL' '011')"
+  if [[ ${#body} -eq 20 ]]; then
+    printf 'LPK-%s-%s-%s-%s' "${body:0:5}" "${body:5:5}" "${body:10:5}" "${body:15:5}"
+  else
+    printf '%s' "$k"
+  fi
+}
+LPK_ALPHABET="0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # Crockford base32
+license_checksum_ok() {  # Luhn mod 32 over the 20 key characters (the last one is the check character)
+  local body="${1#LPK-}" i c code factor=1 sum=0 addend n=32 prefix
+  body="${body//-/}"
+  for (( i=${#body}-1; i>=0; i-- )); do
+    c="${body:i:1}"
+    prefix="${LPK_ALPHABET%%"$c"*}"; code=${#prefix}
+    [[ $code -lt $n ]] || return 1
+    addend=$(( factor * code ))
+    factor=$(( factor == 2 ? 1 : 2 ))
+    addend=$(( addend / n + addend % n ))
+    sum=$(( sum + addend ))
+  done
+  (( sum % n == 0 ))
+}
+valid_license_key() { [[ "$1" =~ ^LPK(-[0-9A-HJKMNP-TV-Z]{5}){4}$ ]] && license_checksum_ok "$1"; }
+valid_license_input() { valid_license_key "$(normalize_license_key "$1")"; }
+
+server_fingerprint() {  # stable per machine: survives reinstalls, differs between servers
+  local mid="" uuid=""
+  mid="$(tr -d '[:space:]' </etc/machine-id 2>/dev/null || true)"
+  [[ -n "$mid" ]] || die "/etc/machine-id is missing — cannot identify this server for licensing"
+  if [[ -r /sys/class/dmi/id/product_uuid ]]; then
+    uuid="$(tr -d '[:space:]' </sys/class/dmi/id/product_uuid 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  fi
+  printf 'lpanel:%s:%s' "$mid" "$uuid" | sha256sum | cut -d' ' -f1
+}
+
+confirm() {
+  [[ $ASSUME_YES -eq 1 ]] && return 0
+  local ans
+  printf '%s [y/N]: ' "$1" >"$TTY"
+  IFS= read -r ans <"$TTY" || return 1
+  [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+preflight() {
+  [[ $EUID -eq 0 ]] || die "run as root (sudo bash install.sh)"
+
+  [[ -r /etc/os-release ]] || die "cannot detect the OS (/etc/os-release missing)"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  OS_ID="${ID:-}"; OS_VER="${VERSION_ID:-}"
+  case "$OS_ID:$OS_VER" in
+    debian:12|debian:13|ubuntu:24.04|ubuntu:26.04) ;;
+    *) die "unsupported OS: ${PRETTY_NAME:-$OS_ID $OS_VER}. Supported: Debian 12/13, Ubuntu 24.04/26.04." ;;
+  esac
+
+  case "$(uname -m)" in
+    x86_64|amd64) ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "unsupported CPU architecture: $(uname -m) (need x86_64 or arm64)" ;;
+  esac
+
+  command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die "systemd is required"
+
+  if [[ -e "$PREFIX/current" ]]; then
+    die "Lpanel is already installed. Use 'lpanel-update' to update, or 'lpanel-update --check' to see available versions."
+  fi
+
+  if [[ $FORCE -eq 0 ]]; then
+    local conflicts=()
+    for p in apache2 httpd lighttpd caddy; do
+      dpkg -s "$p" >/dev/null 2>&1 && conflicts+=("$p")
+    done
+    [[ -d /usr/local/hestia ]]     && conflicts+=("HestiaCP")
+    [[ -d /usr/local/cpanel ]]     && conflicts+=("cPanel")
+    [[ -d /www/server/panel ]]     && conflicts+=("aaPanel")
+    [[ -d /usr/local/CyberCP ]]    && conflicts+=("CyberPanel")
+    [[ -d /usr/local/psa ]]        && conflicts+=("Plesk")
+    if [[ ${#conflicts[@]} -gt 0 ]]; then
+      die "this server already has: ${conflicts[*]}. Lpanel needs a fresh server (use --force to override at your own risk)."
+    fi
+    if ss -Htlnp 2>/dev/null | awk '{print $4}' | grep -Eq '(^|:)(80|443)$'; then
+      if ! ss -Htlnp 2>/dev/null | grep -E ':(80|443)\s' | grep -q nginx; then
+        die "ports 80/443 are already in use by something other than nginx (use --force to override)"
+      fi
+    fi
+  fi
+
+  local mem_mb
+  mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  [[ $mem_mb -ge 900 ]] || warn "only ${mem_mb} MB RAM detected; 1 GB or more is recommended"
+
+  local free_gb
+  free_gb=$(df -Pk / | awk 'NR==2 {print int($4/1024/1024)}')
+  [[ $free_gb -ge 5 ]] || die "need at least 5 GB free on / (found ${free_gb} GB)"
+}
+
+# ---------------------------------------------------------------------------
+# Questions
+# ---------------------------------------------------------------------------
+ask_questions() {
+  local need_prompt=0
+  [[ -z "$PANEL_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" ]] && need_prompt=1
+
+  [[ -z "$LICENSE_KEY" || -z "$WEB_STACK" ]] && need_prompt=1
+  if [[ $need_prompt -eq 1 ]]; then
+    have_tty || die "no terminal available for questions; pass --license-key, --panel-domain, --mail-host and --landing-domain"
+  fi
+
+  if [[ -z "$LICENSE_KEY" ]]; then
+    printf '\n%sLicense%s — sign in at %s, open Licenses and copy the key for this server.\n' "$C_BOLD" "$C_RESET" "$ACCOUNT_URL" >"$TTY"
+    printf 'One key per server. Renewing keeps the same key.\n' >"$TTY"
+    prompt_value LICENSE_KEY "License key" "Format LPK-XXXXX-XXXXX-XXXXX-XXXXX" "" valid_license_input \
+      "That key isn't valid — check for typos (format LPK-XXXXX-XXXXX-XXXXX-XXXXX)."
+  fi
+  LICENSE_KEY="$(normalize_license_key "$LICENSE_KEY")"
+  valid_license_key "$LICENSE_KEY" || die "invalid license key format"
+
+  if [[ -z "$PANEL_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" ]]; then
+    printf '\n%sDomains%s — three domains are needed. Point their DNS A records at this server first\n' "$C_BOLD" "$C_RESET" >"$TTY"
+    printf 'so free SSL certificates can be issued. Press Enter to accept a suggested value.\n' >"$TTY"
+  fi
+
+  if [[ -z "$PANEL_DOMAIN" ]]; then
+    prompt_domain PANEL_DOMAIN "Panel Domain" \
+      "Used for both the admin and the client panel (e.g. panel.domain.com)"
+  fi
+  PANEL_DOMAIN="$(lower "$PANEL_DOMAIN")"
+  valid_domain "$PANEL_DOMAIN" || die "invalid panel domain: $PANEL_DOMAIN"
+
+  # Suggest defaults from the panel domain's parent (panel.example.com -> example.com)
+  local base="${PANEL_DOMAIN#*.}"
+  valid_domain "$base" || base=""
+
+  if [[ -z "$MAIL_HOST" ]]; then
+    prompt_domain MAIL_HOST "Mail Server Host" \
+      "Hostname of the SMTP server (e.g. mail.domain.com)" "${base:+mail.$base}"
+  fi
+  MAIL_HOST="$(lower "$MAIL_HOST")"
+  valid_domain "$MAIL_HOST" || die "invalid mail host: $MAIL_HOST"
+
+  if [[ -z "$LANDING_DOMAIN" ]]; then
+    prompt_domain LANDING_DOMAIN "Landing Page Domain" \
+      "Public site that shows your plans, packages, etc. (e.g. domain.com)" "$base"
+  fi
+  LANDING_DOMAIN="$(lower "$LANDING_DOMAIN")"
+  valid_domain "$LANDING_DOMAIN" || die "invalid landing page domain: $LANDING_DOMAIN"
+
+  if [[ -n "$ADMIN_EMAIL" ]]; then
+    valid_email "$ADMIN_EMAIL" || die "invalid admin email: $ADMIN_EMAIL"
+  fi
+
+  if [[ -z "$WEB_STACK" ]]; then
+    local c
+    prompt_choice c "PHP web server for your clients' websites" 1 \
+      "nginx + PHP-FPM — lightest and fastest for most sites (default)" \
+      "OpenLiteSpeed — supports .htaccess and LSCache (popular for WordPress); runs behind nginx"
+    if [[ "$c" == 1 ]]; then WEB_STACK=fpm; else WEB_STACK=ols; fi
+  fi
+
+  if [[ "$PANEL_DOMAIN" == "$MAIL_HOST" || "$PANEL_DOMAIN" == "$LANDING_DOMAIN" || "$MAIL_HOST" == "$LANDING_DOMAIN" ]]; then
+    die "the panel domain, mail host and landing page domain must all be different"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# DNS check (warn only — SSL is retried later with `lpanel-system ssl`)
+# ---------------------------------------------------------------------------
+detect_public_ip() {
+  local ip=""
+  ip=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+  if [[ ! "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  fi
+  printf '%s' "$ip"
+}
+
+detect_private_ips() {  # prints space-separated private IPv4s of this machine
+  local ip
+  while read -r ip; do
+    if is_private_ipv4 "$ip"; then printf '%s ' "$ip"; fi
+  done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')
+  return 0
+}
+
+ca_fingerprint() {  # base64url(sha256(DER)) of a certificate — the pin embedded in join tokens
+  openssl x509 -in "$1" -outform DER | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=\n'
+}
+
+dns_points_here() {
+  local name="$1" ip="$2"
+  getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u | grep -qxF "$ip"
+}
+
+check_dns() {
+  PUBLIC_IP="$(detect_public_ip)"
+  [[ -n "$PUBLIC_IP" ]] || { warn "could not detect this server's public IPv4"; PUBLIC_IP="(unknown)"; }
+  DNS_STATUS=()
+  local d
+  for d in "$PANEL_DOMAIN" "$MAIL_HOST" "$LANDING_DOMAIN"; do
+    if [[ "$PUBLIC_IP" != "(unknown)" ]] && dns_points_here "$d" "$PUBLIC_IP"; then
+      DNS_STATUS+=("$d|ok")
+    else
+      DNS_STATUS+=("$d|missing")
+    fi
+  done
+}
+
+print_summary_and_confirm() {
+  printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
+  printf '  Panel Domain         %s   (admin: https://%s/admin, clients: https://%s/)\n' "$PANEL_DOMAIN" "$PANEL_DOMAIN" "$PANEL_DOMAIN"
+  printf '  Mail Server Host     %s\n' "$MAIL_HOST"
+  printf '  Landing Page Domain  %s\n' "$LANDING_DOMAIN"
+  [[ -n "$ADMIN_EMAIL" ]] && printf '  Admin email          %s\n' "$ADMIN_EMAIL"
+  printf '  License key          %s   (checked with %s next)\n' "$LICENSE_KEY" "$ACCOUNT_URL"
+  if [[ "$WEB_STACK" == ols ]]; then
+    printf '  PHP web server       OpenLiteSpeed + LSPHP 8.3 (behind nginx)\n'
+  else
+    printf '  PHP web server       nginx + PHP-FPM\n'
+  fi
+  printf '  Server IP            %s   OS %s %s (%s)\n' "$PUBLIC_IP" "$OS_ID" "$OS_VER" "$ARCH"
+  printf '  Updates              channel=%s, automatic=%s, from github.com/%s\n' "$CHANNEL" "$AUTO_UPDATE" "$REPO"
+  printf '\n  DNS:\n'
+  local row d st
+  for row in "${DNS_STATUS[@]}"; do
+    d="${row%%|*}"; st="${row##*|}"
+    if [[ "$st" == ok ]]; then
+      printf '    %s✓%s %s -> %s\n' "$C_GREEN" "$C_RESET" "$d" "$PUBLIC_IP"
+    else
+      printf '    %s✗%s %s does not resolve to %s yet (a self-signed certificate will be used until it does)\n' "$C_YELLOW" "$C_RESET" "$d" "$PUBLIC_IP"
+    fi
+  done
+  printf '\n'
+  if [[ $ASSUME_YES -eq 0 ]]; then
+    have_tty || die "no terminal for confirmation; pass --yes"
+    confirm "Install Lpanel with these settings?" || die "aborted"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Packages
+# ---------------------------------------------------------------------------
+install_packages() {
+  info "Installing system packages (this can take a few minutes)"
+  export DEBIAN_FRONTEND=noninteractive
+  echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections
+  echo "postfix postfix/mailname string $MAIL_HOST"           | debconf-set-selections
+
+  apt-get update -qq
+  local pkgs=(
+    ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert
+    nginx certbot
+    mariadb-server mariadb-client
+    php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
+    postfix
+  )
+  [[ -n "$LPANEL_PUBKEY" ]] && pkgs+=(minisign)
+  apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
+  ok "packages installed"
+  if [[ "$WEB_STACK" == ols ]]; then install_openlitespeed; fi
+}
+
+license_activate() {
+  info "Checking your license with $ACCOUNT_URL"
+  SERVER_FP="$(server_fingerprint)"
+  local body code resp msg
+  resp="$(mktemp)"
+  body="$(jq -n --arg key "$LICENSE_KEY" --arg fp "$SERVER_FP" \
+    --arg hostname "$(hostname -f 2>/dev/null || hostname)" --arg public_ip "$PUBLIC_IP" \
+    --arg panel_domain "$PANEL_DOMAIN" --arg version "$REL_VERSION" --arg os "$OS_ID $OS_VER" --arg arch "$ARCH" \
+    '{key:$key, server_fingerprint:$fp, hostname:$hostname, public_ip:$public_ip,
+      panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}')"
+  code="$(curl -sS --max-time 30 -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
+          --data-binary @- "$ACCOUNT_URL/api/v1/licenses/activate" <<<"$body")" \
+    || die "cannot reach the account portal at $ACCOUNT_URL — check this server's internet access"
+  msg="$(jq -r '.message // .detail // empty' "$resp" 2>/dev/null || true)"
+  case "$code" in
+    200|201) ;;
+    402) die "this license has expired. Renew it at $ACCOUNT_URL (your key stays the same), then run the installer again.${msg:+ ($msg)}" ;;
+    403) die "this license is suspended.${msg:+ $msg} Contact support through $ACCOUNT_URL." ;;
+    404) die "license key not found. Copy it again from $ACCOUNT_URL → Licenses." ;;
+    409) die "this key is already active on another server. Release it in $ACCOUNT_URL → Licenses, or use the key meant for this server.${msg:+ ($msg)}" ;;
+    429) die "too many activation attempts — wait a few minutes and try again." ;;
+    *)   die "the account portal answered HTTP $code${msg:+: $msg}" ;;
+  esac
+  LICENSE_TOKEN="$(jq -r '.license_token // empty' "$resp")"
+  LICENSE_PLAN="$(jq -r '.plan.name // "unknown"' "$resp")"
+  LICENSE_EXPIRES="$(jq -r 'if .expires_at == null then "never (lifetime)" else .expires_at end' "$resp")"
+  rm -f "$resp"
+  [[ "$LICENSE_TOKEN" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || die "the account portal returned an invalid license token"
+  ok "license active — plan: $LICENSE_PLAN, valid until: $LICENSE_EXPIRES"
+}
+
+install_openlitespeed() {
+  info "Installing OpenLiteSpeed and LSPHP 8.3 from the official LiteSpeed repository"
+  local script; script="$(mktemp)"
+  curl -fsSL --retry 3 -o "$script" https://repo.litespeed.sh || die "cannot download the LiteSpeed repository setup script"
+  printf 'repo.litespeed.sh sha256 %s\n' "$(sha256sum "$script" | cut -d' ' -f1)" >>"$LOG/install.log"
+  bash "$script" >>"$LOG/install.log" 2>&1 || die "LiteSpeed repository setup failed (see $LOG/install.log)"
+  rm -f "$script"
+  apt-get update -qq
+  apt-get install -y -qq openlitespeed lsphp83 lsphp83-common lsphp83-mysql >>"$LOG/install.log" 2>&1 \
+    || die "OpenLiteSpeed packages failed to install (see $LOG/install.log)"
+  # Lpanel writes OpenLiteSpeed's config itself (listening on 127.0.0.1 behind nginx). Keep it stopped
+  # until then so its stock listeners (8088 example site, 7080 WebAdmin) are never exposed.
+  systemctl disable --now lshttpd >/dev/null 2>&1 || true
+  systemctl disable --now lsws >/dev/null 2>&1 || true
+  ok "OpenLiteSpeed installed (Lpanel configures it on first start)"
+}
+
+# ---------------------------------------------------------------------------
+# Users, directories, config
+# ---------------------------------------------------------------------------
+setup_base() {
+  info "Creating the lpanel service user and directories"
+  if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --home-dir "$VAR" --shell /usr/sbin/nologin --user-group "$SERVICE_USER"
+  fi
+  install -d -m 0755 "$PREFIX" "$PREFIX/releases"
+  install -d -m 0750 -o root -g "$SERVICE_USER" "$ETC"
+  install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VAR"
+  install -d -m 0700 -o root -g root "$VAR/backups"
+  install -d -m 0755 "$VAR/acme/.well-known/acme-challenge"
+  install -d -m 0750 -o root -g "$SERVICE_USER" "$LOG"
+  install -d -m 0755 /var/cache/lpanel
+
+  umask 027
+  cat >"$ETC/lpanel.conf" <<EOF
+# Lpanel configuration — read by the installer, updater and systemd units.
+LPANEL_PANEL_DOMAIN="$PANEL_DOMAIN"
+LPANEL_MAIL_HOST="$MAIL_HOST"
+LPANEL_LANDING_DOMAIN="$LANDING_DOMAIN"
+LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
+LPANEL_PUBLIC_IP="$PUBLIC_IP"
+LPANEL_ROLE="panel"
+LPANEL_WEB_STACK="$WEB_STACK"
+LPANEL_ACCOUNT_URL="$ACCOUNT_URL"
+LPANEL_SERVER_FINGERPRINT="$SERVER_FP"
+LPANEL_LICENSE_TOKEN_FILE="$ETC/license.token"
+LPANEL_PRIVATE_IPS="$PRIVATE_IPS_STR"
+LPANEL_NODE_PKI="$ETC/pki"
+LPANEL_REPO="$REPO"
+LPANEL_UPDATE_CHANNEL="$CHANNEL"
+LPANEL_AUTO_UPDATE="$AUTO_UPDATE"
+LPANEL_DB_URL="sqlite:///$VAR/panel.db"
+LPANEL_AGENT_SOCKET="/run/lpanel/agent.sock"
+LPANEL_API_LISTEN="127.0.0.1:8090"
+LPANEL_SMTP_HOST="127.0.0.1"
+LPANEL_SMTP_PORT="25"
+LPANEL_SMTP_FROM="no-reply@$LANDING_DOMAIN"
+EOF
+  chown root:"$SERVICE_USER" "$ETC/lpanel.conf"; chmod 0640 "$ETC/lpanel.conf"
+
+  if [[ ! -s "$ETC/secrets.env" ]]; then
+    printf 'LPANEL_SECRET_KEY="%s"\n' "$(head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | head -c 64)" >"$ETC/secrets.env"
+  fi
+  grep -v '^LPANEL_LICENSE_KEY=' "$ETC/secrets.env" >"$ETC/secrets.env.new" || true
+  printf 'LPANEL_LICENSE_KEY="%s"\n' "$LICENSE_KEY" >>"$ETC/secrets.env.new"
+  mv -f "$ETC/secrets.env.new" "$ETC/secrets.env"
+  printf '%s\n' "$LICENSE_TOKEN" >"$ETC/license.token"
+  chown root:"$SERVICE_USER" "$ETC/license.token"; chmod 0640 "$ETC/license.token"
+  chown root:"$SERVICE_USER" "$ETC/secrets.env"; chmod 0640 "$ETC/secrets.env"
+
+  if [[ -n "$LPANEL_PUBKEY" ]]; then
+    printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$ETC/release.pub"
+    chmod 0644 "$ETC/release.pub"
+  fi
+  umask 022
+  ok "config written to $ETC/lpanel.conf"
+}
+
+setup_pki() {
+  info "Creating the node certificate authority (used to link Node app servers)"
+  local d="$ETC/pki"
+  install -d -m 0750 -o root -g "$SERVICE_USER" "$d"
+  if [[ -s "$d/ca.pem" && -s "$d/ca.key" ]]; then ok "node CA already exists"; return; fi
+  (
+    umask 077
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/ca.key"
+    openssl req -x509 -new -key "$d/ca.key" -sha256 -days 3650 \
+      -subj "/CN=Lpanel Node CA ($PANEL_DOMAIN)" \
+      -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+      -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$d/ca.pem"
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/panel-client.key"
+    openssl req -new -key "$d/panel-client.key" -subj "/CN=lpanel-panel" -out "$d/panel-client.csr"
+    openssl x509 -req -in "$d/panel-client.csr" -CA "$d/ca.pem" -CAkey "$d/ca.key" \
+      -set_serial "0x$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" -days 3650 -sha256 \
+      -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n') \
+      -out "$d/panel-client.pem" 2>/dev/null
+    rm -f "$d/panel-client.csr"
+  )
+  chmod 0600 "$d/ca.key"
+  chmod 0644 "$d/ca.pem" "$d/panel-client.pem"
+  chown root:"$SERVICE_USER" "$d/panel-client.key"; chmod 0640 "$d/panel-client.key"
+  ok "node CA ready (pin $(ca_fingerprint "$d/ca.pem"))"
+}
+
+setup_mariadb() {
+  info "Configuring MariaDB"
+  systemctl enable --now mariadb >/dev/null 2>&1
+  # Debian/Ubuntu use unix_socket auth for root by default. Remove the test DB and anonymous users.
+  mariadb --protocol=socket -uroot <<'SQL' >>"$LOG/install.log" 2>&1
+DELETE FROM mysql.global_priv WHERE User='';
+DROP DATABASE IF EXISTS test;
+DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
+FLUSH PRIVILEGES;
+SQL
+  ok "MariaDB ready"
+}
+
+setup_postfix() {
+  info "Configuring Postfix (send-only SMTP for panel email, host $MAIL_HOST)"
+  printf '%s\n' "$MAIL_HOST" >/etc/mailname
+  postconf -e \
+    "myhostname = $MAIL_HOST" \
+    "mydomain = $LANDING_DOMAIN" \
+    "myorigin = /etc/mailname" \
+    "inet_interfaces = loopback-only" \
+    "inet_protocols = all" \
+    "mydestination = localhost" \
+    "smtp_tls_security_level = may" \
+    "smtp_tls_CApath = /etc/ssl/certs" \
+    "smtpd_tls_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem" \
+    "smtpd_tls_key_file = /etc/ssl/private/ssl-cert-snakeoil.key"
+  systemctl enable postfix >/dev/null 2>&1
+  systemctl restart postfix
+  ok "Postfix ready (full mailboxes come in a later Lpanel release)"
+}
+
+setup_nginx_base() {
+  info "Preparing nginx"
+  if [[ -L /etc/nginx/sites-enabled/default ]]; then
+    rm -f /etc/nginx/sites-enabled/default
+  fi
+  install -d -m 0755 /etc/nginx/lpanel /etc/nginx/lpanel/sites /var/log/nginx/domains
+  cat >/etc/nginx/conf.d/lpanel-sites.conf <<'EOF'
+# Managed by Lpanel — hosted customer sites
+include /etc/nginx/lpanel/sites/*.conf;
+EOF
+  systemctl enable nginx >/dev/null 2>&1
+  ok "nginx prepared"
+}
+
+# ---------------------------------------------------------------------------
+# Release download + verification
+# ---------------------------------------------------------------------------
+gh_api() {
+  local url="https://api.github.com/repos/$REPO/$1"
+  local auth=()
+  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  curl -fsSL --retry 3 --max-time 30 -H "Accept: application/vnd.github+json" "${auth[@]}" "$url"
+}
+
+resolve_release() {
+  local json
+  if [[ -n "$WANT_VERSION" ]]; then
+    json=$(gh_api "releases/tags/v$WANT_VERSION") || die "release v$WANT_VERSION not found in $REPO"
+  elif [[ "$CHANNEL" == "beta" ]]; then
+    json=$(gh_api "releases?per_page=20" | jq '[.[] | select(.draft == false)][0]') || die "cannot list releases of $REPO"
+  else
+    json=$(gh_api "releases/latest") || die "no published release found in $REPO yet (create one by pushing a vX.Y.Z tag — see docs/RELEASING.md)"
+  fi
+  [[ -n "$json" && "$json" != "null" ]] || die "no release found in $REPO"
+  REL_TAG=$(jq -r '.tag_name' <<<"$json")
+  REL_VERSION="${REL_TAG#v}"
+  [[ "$REL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "release tag '$REL_TAG' is not semver"
+  local asset="lpanel-$REL_VERSION-linux-$ARCH.tar.gz"
+  REL_TARBALL_URL=$(jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$json")
+  REL_SUMS_URL=$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' <<<"$json")
+  REL_SIG_URL=$(jq -r '.assets[] | select(.name == "SHA256SUMS.minisig") | .browser_download_url' <<<"$json")
+  REL_ASSET="$asset"
+  [[ -n "$REL_TARBALL_URL" ]] || die "release $REL_TAG has no asset $asset"
+  [[ -n "$REL_SUMS_URL" ]]    || die "release $REL_TAG has no SHA256SUMS asset"
+}
+
+download_and_verify() {
+  WORK=$(mktemp -d /var/cache/lpanel/install.XXXXXX)
+  info "Downloading Lpanel $REL_VERSION ($ARCH)"
+  curl -fsSL --retry 3 -o "$WORK/$REL_ASSET" "$REL_TARBALL_URL"
+  curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$REL_SUMS_URL"
+
+  if [[ -s "$ETC/release.pub" ]]; then
+    [[ -n "$REL_SIG_URL" ]] || die "release $REL_TAG is not signed, but this server requires signed releases"
+    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$REL_SIG_URL"
+    minisign -Vqm "$WORK/SHA256SUMS" -p "$ETC/release.pub" || die "signature check FAILED for $REL_TAG — not installing"
+    ok "signature verified"
+  else
+    warn "no release signing key configured; verifying checksums only"
+  fi
+
+  local sumline
+  sumline=$(awk -v n="$REL_ASSET" '$2 == n || $2 == "*"n' "$WORK/SHA256SUMS")
+  [[ -n "$sumline" && $(wc -l <<<"$sumline") -eq 1 ]] || die "SHA256SUMS has no single entry for $REL_ASSET"
+  (cd "$WORK" && sha256sum -c --quiet - <<<"$sumline") || die "checksum mismatch for $REL_ASSET — not installing"
+  ok "checksum verified"
+
+  # Refuse archives with absolute paths or '..' components.
+  if tar -tzf "$WORK/$REL_ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    die "release archive contains unsafe paths — not installing"
+  fi
+
+  local dest="$PREFIX/releases/$REL_VERSION"
+  rm -rf "$dest.tmp"; install -d "$dest.tmp"
+  tar -xzf "$WORK/$REL_ASSET" -C "$dest.tmp" --strip-components=1 --no-same-owner
+  [[ -f "$dest.tmp/VERSION" && "$(cat "$dest.tmp/VERSION")" == "$REL_VERSION" ]] || die "release VERSION file does not match $REL_VERSION"
+  rm -rf "$dest"; mv "$dest.tmp" "$dest"
+  RELEASE_DIR="$dest"
+  rm -rf "$WORK"
+}
+
+# ---------------------------------------------------------------------------
+# Finish
+# ---------------------------------------------------------------------------
+create_admin() {
+  info "Creating the first admin account"
+  ADMIN_USER="admin"
+  ADMIN_PASS="$(head -c 32 /dev/urandom | base64 | tr -d '\n/+=' | head -c 20)"
+  local args=(admin create --username "$ADMIN_USER" --password-stdin)
+  [[ -n "$ADMIN_EMAIL" ]] && args+=(--email "$ADMIN_EMAIL")
+  # Run as the service user so SQLite files stay owned by lpanel.
+  if ! printf '%s\n' "$ADMIN_PASS" | (
+        set -a; . "$ETC/lpanel.conf"; . "$ETC/secrets.env"; set +a
+        exec runuser -u "$SERVICE_USER" -- /usr/local/bin/lpanel "${args[@]}"
+      ) >>"$LOG/install.log" 2>&1; then
+    die "could not create the admin account (see $LOG/install.log)"
+  fi
+  umask 077
+  cat >/root/lpanel-credentials.txt <<EOF
+Lpanel admin login
+  URL:      https://$PANEL_DOMAIN/admin
+  Username: $ADMIN_USER
+  Password: $ADMIN_PASS
+Change this password after your first login, then delete this file.
+EOF
+  umask 022
+  ok "admin account created"
+}
+
+print_done() {
+  local v; v=$(cat "$PREFIX/current/VERSION")
+  cat <<EOF
+
+${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
+
+  Admin panel    https://$PANEL_DOMAIN/admin
+  Client panel   https://$PANEL_DOMAIN/
+  Landing page   https://$LANDING_DOMAIN/
+  Mail host      $MAIL_HOST
+
+  License        $LICENSE_KEY — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
+                 (manage it at $ACCOUNT_URL; renewing keeps the same key)
+
+  Admin username $ADMIN_USER
+  Admin password $ADMIN_PASS
+  (also saved to /root/lpanel-credentials.txt)
+
+DNS records to add at your DNS provider (if you haven't already):
+  A     $PANEL_DOMAIN        $PUBLIC_IP
+  A     $LANDING_DOMAIN      $PUBLIC_IP
+  A     www.$LANDING_DOMAIN  $PUBLIC_IP
+  A     $MAIL_HOST           $PUBLIC_IP
+  MX    $LANDING_DOMAIN      10 $MAIL_HOST
+  TXT   $LANDING_DOMAIN      "v=spf1 a:$MAIL_HOST -all"
+  PTR   $PUBLIC_IP           $MAIL_HOST   (set this "reverse DNS" at your server provider)
+
+Useful commands:
+  lpanel-system ssl          retry SSL certificates after DNS is in place
+  lpanel-update --check      see whether an update is available
+  lpanel-update              update now
+  lpanel-update --rollback   go back to the previous version
+  lpanel doctor              health check
+
+Node.js app servers: in the admin panel go to Servers → Add server, then run this
+installer on the new VM and choose "Node app server".
+
+Automatic updates: $AUTO_UPDATE (channel: $CHANNEL). Change them in $ETC/lpanel.conf.
+EOF
+}
+
+panel_main() {
+  ask_questions
+  # curl/jq are needed for the DNS check and the release lookup
+  ensure_bootstrap_tools
+  check_dns
+  PRIVATE_IPS_STR="$(detect_private_ips)"; PRIVATE_IPS_STR="${PRIVATE_IPS_STR% }"
+  print_summary_and_confirm
+
+  # Look up the release before changing anything, so a missing release fails early.
+  info "Looking up the Lpanel release on github.com/$REPO"
+  resolve_release
+  ok "will install $REL_TAG"
+  license_activate
+
+  install_packages
+  setup_base
+  setup_pki
+  setup_mariadb
+  setup_postfix
+  setup_nginx_base
+  download_and_verify
+
+  info "Activating Lpanel $REL_VERSION"
+  if ! "$RELEASE_DIR/scripts/lpanel-activate" --first-install "$RELEASE_DIR" 2>&1 | tee -a "$LOG/install.log"; then
+    die "activation failed (see $LOG/install.log)"
+  fi
+
+  create_admin
+
+  if [[ $SKIP_SSL -eq 0 ]]; then
+    info "Requesting Let's Encrypt certificates"
+    /usr/local/sbin/lpanel-system ssl || warn "some certificates could not be issued yet; run 'lpanel-system ssl' once DNS points here"
+  fi
+
+  systemctl enable --now lpanel-update.timer >/dev/null 2>&1
+  print_done
+}
+
+# ===========================================================================
+# NODE APP SERVER ROLE
+# A node runs clients' Node.js apps. The panel connects to it over mutual TLS
+# (port 7443) using the node's private IP (same LAN/VPC/VPN) or public IP, and
+# polls a heartbeat. See docs/NODES.md.
+# ===========================================================================
+NODE_AGENT_PORT=7443
+NODE_PROXY_PORT=8088
+
+ensure_bootstrap_tools() {
+  local need=()
+  command -v curl >/dev/null    || need+=(curl)
+  command -v jq >/dev/null      || need+=(jq)
+  command -v openssl >/dev/null || need+=(openssl)
+  if [[ ${#need[@]} -gt 0 ]]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates "${need[@]}" >>"$LOG/install.log" 2>&1
+  fi
+}
+
+normalize_panel_url() {  # prints https://host, or fails
+  local u host
+  u="$(lower "$1")"; u="${u%/}"
+  [[ "$u" == http://* ]] && return 1
+  [[ "$u" == https://* ]] || u="https://$u"
+  host="${u#https://}"; host="${host%%/*}"
+  valid_domain "$host" || return 1
+  printf 'https://%s' "$host"
+}
+valid_panel_url() { normalize_panel_url "$1" >/dev/null; }
+has_type()        { [[ " $SERVER_TYPES " == *" $1 "* ]]; }
+type_labels() {
+  local t out=()
+  for t in $SERVER_TYPES; do
+    case "$t" in app) out+=("Node.js app server") ;; web) out+=("PHP web server") ;; lb) out+=("load balancer") ;; esac
+  done
+  local IFS=,; printf '%s' "${out[*]}" | sed 's/,/, /g'
+}
+valid_token()     { [[ "$1" =~ ^LPN1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{32,128}$ ]]; }
+valid_node_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; }
+
+set_resolve() {
+  RESOLVE=()
+  if [[ -n "$PANEL_IP" ]]; then RESOLVE=(--resolve "$PANEL_HOST:443:$PANEL_IP"); fi
+  CURL_TLS=()
+  if [[ $INSECURE_TLS -eq 1 ]]; then CURL_TLS=(-k); fi
+}
+panel_curl() { curl -sS --max-time 20 "${RESOLVE[@]}" "${CURL_TLS[@]}" "$@"; }
+
+choose_role() {
+  [[ -n "$ROLE" ]] && return 0
+  if [[ -n "$PANEL_URL$JOIN_TOKEN" ]]; then ROLE=node; return 0; fi
+  if [[ -n "$PANEL_DOMAIN$MAIL_HOST$LANDING_DOMAIN" ]]; then ROLE=panel; return 0; fi
+  have_tty || die "pass --role panel or --role node"
+  local c
+  prompt_choice c "What do you want to install on this server?" 1 \
+    "Panel server — admin panel, client panel, landing page, websites, databases, mail" \
+    "Additional server — Node.js apps, extra PHP web server for load balancing, or load balancer (links to an existing panel)"
+  if [[ "$c" == 1 ]]; then ROLE=panel; else ROLE=node; fi
+}
+
+node_ask_questions() {
+  local interactive=0
+  [[ -z "$PANEL_URL" || -z "$JOIN_TOKEN" ]] && interactive=1
+  if [[ $interactive -eq 1 ]]; then
+    have_tty || die "no terminal available; pass --panel-url and --join-token"
+    printf '\n%sNode app server setup%s — first create a join token in your panel:\n' "$C_BOLD" "$C_RESET" >"$TTY"
+    printf 'Admin → Servers → Add server. The token is valid for 1 hour and works once.\n' >"$TTY"
+  fi
+
+  if [[ -z "$PANEL_URL" ]]; then
+    prompt_value PANEL_URL "Panel URL" "The address of your Lpanel panel (e.g. https://panel.domain.com)" "" \
+      valid_panel_url "Enter the panel's https:// address, e.g. https://panel.domain.com"
+  fi
+  PANEL_URL="$(normalize_panel_url "$PANEL_URL")" || die "invalid panel URL (must be https://<domain>)"
+  PANEL_HOST="${PANEL_URL#https://}"
+
+  if [[ -z "$JOIN_TOKEN" ]]; then
+    prompt_value JOIN_TOKEN "Join token" "Paste the token shown in Admin → Servers → Add server (starts with LPN1.)" "" \
+      valid_token "That doesn't look like a join token. It starts with LPN1. and has three parts separated by dots."
+  fi
+  valid_token "$JOIN_TOKEN" || die "invalid join token"
+
+  if [[ -z "$NODE_NAME" ]]; then
+    local def; def="$(lower "$(hostname -s 2>/dev/null || echo node)")"
+    def="$(printf '%s' "$def" | tr -c 'a-z0-9-' '-' | sed 's/^-*//; s/-*$//' | cut -c1-32)"
+    valid_node_name "$def" || def="node1"
+    if have_tty && [[ $interactive -eq 1 ]]; then
+      prompt_value NODE_NAME "Server name" "How this server is shown in the panel (letters, digits, hyphens)" "$def" \
+        valid_node_name "Use 1–32 lowercase letters, digits or hyphens"
+    else
+      NODE_NAME="$def"
+    fi
+  fi
+  valid_node_name "$NODE_NAME" || die "invalid node name: $NODE_NAME"
+
+  # --- what this server does -----------------------------------------------
+  if [[ -z "$SERVER_TYPES" ]]; then
+    if have_tty && [[ $interactive -eq 1 ]]; then
+      local picks t
+      prompt_multi picks "What will this server do?" 1 \
+        "Node.js app server — runs clients' Next.js, Nuxt, Express, … apps" \
+        "PHP web server — an extra web server so the main server's PHP sites can be load balanced" \
+        "Load balancer — receives website traffic and spreads it over web and app servers"
+      SERVER_TYPES=""
+      for t in $picks; do
+        case "$t" in 1) SERVER_TYPES+=" app" ;; 2) SERVER_TYPES+=" web" ;; 3) SERVER_TYPES+=" lb" ;; esac
+      done
+    else
+      SERVER_TYPES="app"
+    fi
+  fi
+  SERVER_TYPES="${SERVER_TYPES//,/ }"
+  local t norm=""
+  for t in $SERVER_TYPES; do
+    case "$t" in app|web|lb) [[ " $norm " == *" $t "* ]] || norm+=" $t" ;; *) die "unknown server type: $t (use app, web, lb)" ;; esac
+  done
+  SERVER_TYPES="${norm# }"
+  [[ -n "$SERVER_TYPES" ]] || die "choose at least one server type"
+
+  # --- how the panel reaches this server ---------------------------------
+  NODE_PUBLIC_IP="$(detect_public_ip)"
+  valid_ipv4 "$NODE_PUBLIC_IP" || NODE_PUBLIC_IP=""
+  read -r -a PRIVATE_IPS <<<"$(detect_private_ips)"
+  PANEL_RESOLVED_IP="$(getent ahostsv4 "$PANEL_HOST" 2>/dev/null | awk 'NR==1 {print $1}')"
+  SHARED_PUBLIC_IP=0
+  if [[ -n "$NODE_PUBLIC_IP" && "$NODE_PUBLIC_IP" == "$PANEL_RESOLVED_IP" ]]; then
+    SHARED_PUBLIC_IP=1   # same NAT/public IP as the panel: must use the private network
+  fi
+
+  if [[ -n "$NODE_ADDRESS" ]]; then
+    valid_ipv4 "$NODE_ADDRESS" || die "--node-address must be an IPv4 address"
+    if [[ -z "$NODE_NETWORK" ]]; then
+      if is_private_ipv4 "$NODE_ADDRESS"; then NODE_NETWORK=private; else NODE_NETWORK=public; fi
+    fi
+  elif [[ -n "$NODE_NETWORK" ]]; then
+    if [[ "$NODE_NETWORK" == private ]]; then
+      [[ ${#PRIVATE_IPS[@]} -gt 0 ]] || die "no private IPv4 found on this server; use --node-address"
+      NODE_ADDRESS="${PRIVATE_IPS[0]}"
+    else
+      [[ -n "$NODE_PUBLIC_IP" ]] || die "could not detect a public IPv4; use --node-address"
+      NODE_ADDRESS="$NODE_PUBLIC_IP"
+    fi
+  elif have_tty && [[ $interactive -eq 1 ]]; then
+    local labels=() values=() ip c
+    for ip in "${PRIVATE_IPS[@]}"; do
+      labels+=("Private network — the panel connects to $ip (same LAN, VPC or VPN as the panel)")
+      values+=("private|$ip")
+    done
+    if [[ -n "$NODE_PUBLIC_IP" && $SHARED_PUBLIC_IP -eq 0 ]]; then
+      labels+=("Public internet — the panel connects to $NODE_PUBLIC_IP")
+      values+=("public|$NODE_PUBLIC_IP")
+    fi
+    labels+=("Another IP address (enter it)"); values+=("other|")
+    if [[ $SHARED_PUBLIC_IP -eq 1 ]]; then
+      printf '\n  %sThis server shares its public IP (%s) with the panel, so the panel must use the private network.%s\n' \
+        "$C_YELLOW" "$NODE_PUBLIC_IP" "$C_RESET" >"$TTY"
+    fi
+    prompt_choice c "How should the panel connect to this server?" 1 "${labels[@]}"
+    local v="${values[$((c - 1))]}"
+    NODE_NETWORK="${v%%|*}"; NODE_ADDRESS="${v#*|}"
+    if [[ "$NODE_NETWORK" == other ]]; then
+      prompt_value NODE_ADDRESS "This server's IP address" "The IP the panel should connect to" "" \
+        valid_ipv4 "Enter an IPv4 address"
+      if is_private_ipv4 "$NODE_ADDRESS"; then NODE_NETWORK=private; else NODE_NETWORK=public; fi
+    fi
+  else
+    if [[ ${#PRIVATE_IPS[@]} -gt 0 ]]; then NODE_NETWORK=private; NODE_ADDRESS="${PRIVATE_IPS[0]}"
+    elif [[ -n "$NODE_PUBLIC_IP" ]]; then NODE_NETWORK=public; NODE_ADDRESS="$NODE_PUBLIC_IP"
+    else die "could not detect this server's IP; pass --node-address"; fi
+  fi
+  if [[ "$NODE_NETWORK" == public && $SHARED_PUBLIC_IP -eq 1 && $FORCE -eq 0 ]]; then
+    die "this server shares its public IP with the panel — use --node-network private (or --force if you forward port $NODE_AGENT_PORT)"
+  fi
+
+  # --- how website visitors reach the apps -------------------------------
+  if has_type lb; then
+    # A load balancer IS the entry point for visitors.
+    NODE_INGRESS=direct
+    if [[ -z "$NODE_PUBLIC_IP" || $SHARED_PUBLIC_IP -eq 1 ]]; then
+      [[ $FORCE -eq 1 ]] || die "a load balancer needs its own public IP (or forwarded ports 80/443 — then re-run with --force)"
+    fi
+  fi
+  if [[ -z "$NODE_INGRESS" ]] && ! has_type app && has_type web; then
+    NODE_INGRESS=via-panel   # PHP web servers are reached through the panel or a load balancer
+  fi
+  if [[ -z "$NODE_INGRESS" ]]; then
+    if [[ $SHARED_PUBLIC_IP -eq 1 || -z "$NODE_PUBLIC_IP" ]]; then
+      NODE_INGRESS=via-panel
+    elif have_tty && [[ $interactive -eq 1 ]]; then
+      local def=1 c
+      [[ "$NODE_NETWORK" == public ]] && def=2
+      prompt_choice c "How will website visitors reach apps on this server?" "$def" \
+        "Through the panel server — app domains point to the panel's IP${PANEL_RESOLVED_IP:+ ($PANEL_RESOLVED_IP)}. Best when servers share one public IP." \
+        "Directly — app domains point to this server's public IP ($NODE_PUBLIC_IP)"
+      if [[ "$c" == 1 ]]; then NODE_INGRESS=via-panel; else NODE_INGRESS=direct; fi
+    else
+      if [[ "$NODE_NETWORK" == public ]]; then NODE_INGRESS=direct; else NODE_INGRESS=via-panel; fi
+    fi
+  fi
+  if [[ "$NODE_INGRESS" == direct && ( -z "$NODE_PUBLIC_IP" || $SHARED_PUBLIC_IP -eq 1 ) && $FORCE -eq 0 ]]; then
+    die "direct ingress needs this server to have its own public IP; use --node-ingress via-panel"
+  fi
+}
+
+node_check_panel() {
+  info "Checking that this server can reach $PANEL_URL"
+  set_resolve
+  local body why
+  while ! body="$(panel_curl -f "$PANEL_URL/api/health" 2>"$LOG/panel-check.err")"; do
+    why="$(tail -n 1 "$LOG/panel-check.err")"
+    if grep -qiE 'certificate|SSL' "$LOG/panel-check.err" && [[ $INSECURE_TLS -eq 0 ]]; then
+      die "the panel's TLS certificate is not trusted ($why). Run 'lpanel-system ssl' on the panel, or re-run with --insecure-tls."
+    fi
+    if [[ -z "$PANEL_IP" ]] && have_tty && [[ $ASSUME_YES -eq 0 ]]; then
+      warn "cannot reach $PANEL_URL from this server ($why)"
+      printf '  If the panel is on the same private network, enter its private IP to connect to it directly.\n' >"$TTY"
+      prompt_value PANEL_IP "Panel server's private IP" "e.g. 10.0.0.2" "" valid_ipv4 "Enter an IPv4 address like 10.0.0.2"
+      set_resolve
+    else
+      die "cannot reach the panel at $PANEL_URL${PANEL_IP:+ via $PANEL_IP} ($why)"
+    fi
+  done
+  PANEL_VERSION="$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)"
+  [[ "$PANEL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+    || die "$PANEL_URL did not answer like an Lpanel panel (got: ${body:0:120})"
+  ok "panel reachable (Lpanel $PANEL_VERSION)${PANEL_IP:+ via private IP $PANEL_IP}"
+  # A node always runs the same version as its panel.
+  [[ -n "$WANT_VERSION" ]] || WANT_VERSION="$PANEL_VERSION"
+}
+
+node_summary_and_confirm() {
+  printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
+  printf '  Role                 additional server: %s\n' "$(type_labels)"
+  printf '  Panel                %s%s (Lpanel %s)\n' "$PANEL_URL" "${PANEL_IP:+ via $PANEL_IP}" "$PANEL_VERSION"
+  printf '  Server name          %s\n' "$NODE_NAME"
+  printf '  Panel connects to    %s:%s  (%s network, mutual TLS)\n' "$NODE_ADDRESS" "$NODE_AGENT_PORT" "$NODE_NETWORK"
+  if [[ "$NODE_INGRESS" == via-panel ]]; then
+    printf '  App traffic          through the panel server → %s:%s\n' "$NODE_ADDRESS" "$NODE_PROXY_PORT"
+  else
+    printf '  App traffic          directly to %s (ports 80/443)\n' "$NODE_PUBLIC_IP"
+  fi
+  printf '  OS                   %s %s (%s)\n' "$OS_ID" "$OS_VER" "$ARCH"
+  printf '  Firewall             port %s and %s accept connections from the panel only\n\n' "$NODE_AGENT_PORT" "$NODE_PROXY_PORT"
+  if [[ $ASSUME_YES -eq 0 ]]; then
+    have_tty || die "no terminal for confirmation; pass --yes"
+    confirm "Install the Lpanel server agent and link this server to the panel?" || die "aborted"
+  fi
+}
+
+node_install_packages() {
+  info "Installing system packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  local pkgs=(ca-certificates curl jq tar gzip xz-utils coreutils acl openssl nftables nginx rsync ssl-cert)
+  [[ -n "$LPANEL_PUBKEY" ]] && pkgs+=(minisign)
+  apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
+  ok "base packages installed"
+}
+
+node_install_type_packages() {  # after join, because a web server must match the panel's PHP stack
+  local pkgs=()
+  if has_type app; then pkgs+=(git build-essential python3); fi
+  if has_type web; then
+    pkgs+=(php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis mariadb-client)
+  fi
+  if [[ ${#pkgs[@]} -gt 0 ]]; then
+    info "Installing packages for: $(type_labels)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
+  fi
+  if has_type web && [[ "$WEB_STACK" == ols ]]; then install_openlitespeed; fi
+  ok "packages ready"
+}
+
+node_setup_base() {
+  install -d -m 0755 "$PREFIX" "$PREFIX/releases" "$PREFIX/runtimes" /var/cache/lpanel
+  install -d -m 0750 "$ETC" "$LOG"
+  install -d -m 0700 "$ETC/pki" "$VAR/backups"
+  install -d -m 0755 "$VAR" "$VAR/acme/.well-known/acme-challenge" /srv/lpanel-apps
+  if [[ -n "$LPANEL_PUBKEY" ]]; then
+    printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$ETC/release.pub"
+    chmod 0644 "$ETC/release.pub"
+  fi
+  # nginx: the node agent writes app vhosts into /etc/nginx/lpanel/apps/
+  [[ -L /etc/nginx/sites-enabled/default ]] && rm -f /etc/nginx/sites-enabled/default
+  install -d -m 0755 /etc/nginx/lpanel/apps
+  printf '# Managed by Lpanel — Node.js app vhosts\ninclude /etc/nginx/lpanel/apps/*.conf;\n' >/etc/nginx/conf.d/lpanel-apps.conf
+  systemctl enable nginx >/dev/null 2>&1
+}
+
+node_join() {
+  info "Linking this server to $PANEL_URL"
+  local d="$ETC/pki" join_dir resp body code
+  (
+    umask 077
+    openssl ecparam -name prime256v1 -genkey -noout -out "$d/node.key"
+    openssl req -new -key "$d/node.key" -subj "/CN=lpanel-node-$NODE_NAME" -out "$d/node.csr"
+  )
+  join_dir="$(mktemp -d)"; resp="$join_dir/resp.json"
+  body="$(jq -n \
+    --arg token "$JOIN_TOKEN" --arg csr "$(cat "$d/node.csr")" --arg name "$NODE_NAME" \
+    --arg hostname "$(hostname -f 2>/dev/null || hostname)" \
+    --arg network "$NODE_NETWORK" --arg address "$NODE_ADDRESS" \
+    --argjson port "$NODE_AGENT_PORT" --argjson proxy_port "$NODE_PROXY_PORT" \
+    --arg ingress "$NODE_INGRESS" --arg public_ip "$NODE_PUBLIC_IP" --arg private_ips "${PRIVATE_IPS[*]:-}" \
+    --arg types "$SERVER_TYPES" \
+    --arg os "$OS_ID $OS_VER" --arg arch "$ARCH" --arg version "$REL_VERSION" \
+    --argjson cpus "$(nproc)" --argjson mem_mb "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)" \
+    '{token:$token, csr_pem:$csr, name:$name, hostname:$hostname, types:($types | split(" ")),
+      network:$network, address:$address,
+      port:$port, proxy_port:$proxy_port, ingress:$ingress, public_ip:$public_ip,
+      private_ips:($private_ips | split(" ") | map(select(length > 0))),
+      os:$os, arch:$arch, version:$version, cpus:$cpus, memory_mb:$mem_mb}')"
+
+  code="$(panel_curl -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
+           --data-binary @- "$PANEL_URL/api/nodes/join" <<<"$body")" || die "could not contact the panel during join"
+  if [[ "$code" != 200 && "$code" != 201 ]]; then
+    die "the panel refused to link this server (HTTP $code): $(jq -r '.detail // .message // "no details"' "$resp" 2>/dev/null || echo 'no details')"
+  fi
+
+  NODE_ID="$(jq -r '.node_id // empty' "$resp")"
+  INSTALL_SECRET="$(jq -r '.install_secret // empty' "$resp")"
+  PANEL_SOURCE_IPS="$(jq -r '(.panel_source_ips // []) | join(" ")' "$resp")"
+  PROXY_SOURCE_IPS="$(jq -r '(.proxy_source_ips // .panel_source_ips // []) | join(" ")' "$resp")"
+  WEB_STACK="$(jq -r '.web_stack // "fpm"' "$resp")"
+  [[ "$WEB_STACK" == fpm || "$WEB_STACK" == ols ]] || die "panel returned an unknown web stack: $WEB_STACK"
+  jq -r '.ca_cert_pem // empty'   "$resp" >"$d/ca.pem"
+  jq -r '.node_cert_pem // empty' "$resp" >"$d/node.pem"
+  rm -rf "$join_dir" "$d/node.csr"
+
+  [[ "$NODE_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "panel returned an invalid node id"
+  [[ -n "$INSTALL_SECRET" ]] || die "panel returned no install secret"
+  local ip
+  [[ -n "$PANEL_SOURCE_IPS" ]] || die "panel returned no source IPs for the firewall"
+  for ip in $PANEL_SOURCE_IPS $PROXY_SOURCE_IPS; do valid_ipv4 "$ip" || die "panel returned an invalid source IP: $ip"; done
+
+  # Pin: the CA the panel sent must be the one whose fingerprint is in the token.
+  local want="${JOIN_TOKEN#LPN1.}"; want="${want%%.*}"
+  local got; got="$(ca_fingerprint "$d/ca.pem" 2>/dev/null || true)"
+  if [[ "$got" != "$want" ]]; then
+    rm -f "$d/ca.pem" "$d/node.pem"
+    die "the panel's certificate authority does not match the join token — possible man-in-the-middle. Aborting."
+  fi
+  openssl verify -CAfile "$d/ca.pem" "$d/node.pem" >/dev/null 2>&1 || die "node certificate is not signed by the panel CA"
+  [[ "$(openssl x509 -in "$d/node.pem" -noout -pubkey)" == "$(openssl pkey -in "$d/node.key" -pubout)" ]] \
+    || die "node certificate does not match this server's key"
+  chmod 0600 "$d/node.key"; chmod 0644 "$d/ca.pem" "$d/node.pem"
+  ok "linked as node $NODE_ID (CA pin verified)"
+}
+
+node_write_config() {
+  umask 027
+  cat >"$ETC/lpanel.conf" <<EOF
+# Lpanel NODE configuration — read by the node agent, updater and systemd units.
+LPANEL_ROLE="node"
+LPANEL_NODE_TYPES="$SERVER_TYPES"
+LPANEL_WEB_STACK="$WEB_STACK"
+LPANEL_PANEL_URL="$PANEL_URL"
+LPANEL_PANEL_IP="$PANEL_IP"
+LPANEL_NODE_ID="$NODE_ID"
+LPANEL_NODE_NAME="$NODE_NAME"
+LPANEL_NODE_NETWORK="$NODE_NETWORK"
+LPANEL_NODE_ADDRESS="$NODE_ADDRESS"
+LPANEL_NODE_LISTEN="$NODE_ADDRESS:$NODE_AGENT_PORT"
+LPANEL_NODE_PROXY_PORT="$NODE_PROXY_PORT"
+LPANEL_NODE_INGRESS="$NODE_INGRESS"
+LPANEL_NODE_HEALTH_LISTEN="127.0.0.1:7444"
+LPANEL_NODE_PKI="$ETC/pki"
+LPANEL_NODE_APPS_DIR="/srv/lpanel-apps"
+LPANEL_NODE_RUNTIMES_DIR="$PREFIX/runtimes"
+LPANEL_PANEL_SOURCE_IPS="$PANEL_SOURCE_IPS"
+LPANEL_PROXY_SOURCE_IPS="$PROXY_SOURCE_IPS"
+LPANEL_PUBLIC_IP="$NODE_PUBLIC_IP"
+LPANEL_PRIVATE_IPS="${PRIVATE_IPS[*]:-}"
+LPANEL_REPO="$REPO"
+LPANEL_UPDATE_CHANNEL="$CHANNEL"
+LPANEL_AUTO_UPDATE="$AUTO_UPDATE"
+EOF
+  chmod 0640 "$ETC/lpanel.conf"
+  umask 022
+}
+
+node_wait_online() {
+  info "Waiting for the panel to connect to $NODE_ADDRESS:$NODE_AGENT_PORT (heartbeat)"
+  local i resp st err=""
+  for i in $(seq 1 40); do
+    resp="$(panel_curl -f -H "Authorization: Bearer $INSTALL_SECRET" "$PANEL_URL/api/nodes/join/status" 2>/dev/null || true)"
+    st="$(jq -r '.status // empty' <<<"$resp" 2>/dev/null || true)"
+    err="$(jq -r '.last_error // empty' <<<"$resp" 2>/dev/null || true)"
+    if [[ "$st" == online ]]; then ok "the panel reached this server — heartbeat is working"; return 0; fi
+    sleep 3
+  done
+  warn "the panel has not reached this server yet${err:+ (last error: $err)}"
+  cat >&2 <<EOF
+  Check that:
+    • the panel server can reach $NODE_ADDRESS on TCP port $NODE_AGENT_PORT
+      (cloud firewall / security group / router rules)
+    • lpanel-node is running here:  systemctl status lpanel-node
+  The node stays registered and turns online by itself once the panel can connect.
+EOF
+  return 1
+}
+
+node_print_done() {
+  local v; v="$(cat "$PREFIX/current/VERSION")"
+  local dns_ip="$NODE_PUBLIC_IP"
+  [[ "$NODE_INGRESS" == via-panel ]] && dns_ip="${PANEL_RESOLVED_IP:-<panel public IP>}"
+  cat <<EOF
+
+${C_GREEN}${C_BOLD}Lpanel server agent $v is installed and linked to $PANEL_URL.${C_RESET}
+
+  Server name     $NODE_NAME   (node id $NODE_ID)
+  Server types    $(type_labels)
+  Panel → node    $NODE_ADDRESS:$NODE_AGENT_PORT over mutual TLS, heartbeat monitored by the panel
+  Traffic         $NODE_INGRESS$(has_type lb && printf ' (this server is a load balancer: point load-balanced domains at %s)' "$NODE_PUBLIC_IP")
+  Domains         $(has_type lb && echo "load-balanced domains → $NODE_PUBLIC_IP" || echo "app domains (A record) → $dns_ip")
+
+Manage this server from the panel: Admin → Servers → $NODE_NAME.
+Updates follow the panel's version automatically (lpanel-update --check to see status).
+EOF
+}
+
+node_main() {
+  ensure_bootstrap_tools
+  node_ask_questions
+  node_check_panel
+  node_summary_and_confirm
+
+  info "Looking up Lpanel $WANT_VERSION on github.com/$REPO"
+  resolve_release
+  [[ "$REL_VERSION" == "$PANEL_VERSION" ]] || warn "installing $REL_VERSION while the panel runs $PANEL_VERSION"
+
+  node_install_packages
+  node_setup_base
+  download_and_verify
+  node_join
+  node_install_type_packages
+  node_write_config
+
+  info "Activating the node agent $REL_VERSION"
+  if ! "$RELEASE_DIR/scripts/lpanel-activate" --first-install "$RELEASE_DIR" 2>&1 | tee -a "$LOG/install.log"; then
+    die "activation failed (see $LOG/install.log)"
+  fi
+  systemctl enable --now lpanel-update.timer >/dev/null 2>&1
+  node_wait_online || true
+  node_print_done
+}
+
+main() {
+  preflight
+  install -d -m 0750 "$LOG"
+  : >"$LOG/install.log"
+  choose_role
+  if [[ "$ROLE" == panel ]]; then panel_main; else node_main; fi
+}
+
+main "$@"

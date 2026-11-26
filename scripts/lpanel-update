@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# lpanel-update — update Lpanel from GitHub releases.
+#
+#   lpanel-update                 update to the newest release on your channel (asks first on a terminal)
+#   lpanel-update --check         only report whether an update is available
+#   lpanel-update --version X.Y.Z install a specific release (also used to downgrade)
+#   lpanel-update --rollback [--restore-db]   go back to the previous release
+#   lpanel-update --auto          used by lpanel-update.timer; obeys LPANEL_AUTO_UPDATE
+#   lpanel-update --yes           don't ask for confirmation
+#
+# Exit codes: 0 ok / up to date, 1 error, 10 (--check) update available.
+#
+# On a NODE app server (LPANEL_ROLE=node) the target is always the version the
+# panel runs, so nodes upgrade (and roll back) together with their panel.
+set -Eeuo pipefail
+
+PREFIX=/opt/lpanel
+ETC=/etc/lpanel
+VAR=/var/lib/lpanel
+STATUS_FILE="$VAR/update-status.json"
+LOCK=/run/lpanel-update.lock
+
+log() { printf '[lpanel-update] %s\n' "$*"; logger -t lpanel-update -- "$*" 2>/dev/null || true; }
+die() { printf '[lpanel-update] ERROR: %s\n' "$*" >&2; logger -t lpanel-update -p user.err -- "ERROR: $*" 2>/dev/null || true; write_status failed "$*"; exit 1; }
+
+[[ $EUID -eq 0 ]] || { echo "lpanel-update must run as root" >&2; exit 1; }
+
+MODE=update; WANT=""; YES=0; RESTORE_DB=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check)      MODE=check; shift ;;
+    --auto)       MODE=auto; shift ;;
+    --rollback)   MODE=rollback; shift ;;
+    --restore-db) RESTORE_DB=1; shift ;;
+    --version)    WANT="${2#v}"; shift 2 ;;
+    -y|--yes)     YES=1; shift ;;
+    -h|--help)    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+# shellcheck disable=SC1091
+. "$ETC/lpanel.conf"
+REPO="${LPANEL_REPO:-ludomtechnologies/Lpanel-OSS}"
+CHANNEL="${LPANEL_UPDATE_CHANNEL:-stable}"
+AUTO="${LPANEL_AUTO_UPDATE:-yes}"
+ROLE="${LPANEL_ROLE:-panel}"
+
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "unsupported architecture" >&2; exit 1 ;;
+esac
+
+CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
+
+write_status() {  # write_status STATE MESSAGE [LATEST]
+  local tmp
+  tmp="$(mktemp "$VAR/.update-status.XXXXXX")" || return 0
+  jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
+        --arg latest "${3:-${LATEST_VERSION:-}}" --arg channel "$CHANNEL" --arg auto "$AUTO" \
+        --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{state:$state, message:$message, current:$current, latest:$latest, channel:$channel, auto_update:($auto=="yes"), checked_at:$at}' \
+        >"$tmp" 2>/dev/null && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE" || rm -f "$tmp"
+}
+
+# --- single instance -------------------------------------------------------
+exec 9>"$LOCK"
+flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
+
+if [[ "$MODE" == rollback ]]; then
+  args=(--rollback); [[ $RESTORE_DB -eq 1 ]] && args+=(--restore-db)
+  "$PREFIX/current/scripts/lpanel-activate" "${args[@]}"
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
+  write_status rolled_back "rolled back to $CURRENT_VERSION"
+  exit 0
+fi
+
+# --- GitHub -----------------------------------------------------------------
+gh_api() {
+  local auth=()
+  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  curl -fsSL --retry 3 --max-time 30 -H "Accept: application/vnd.github+json" "${auth[@]}" \
+       "https://api.github.com/repos/$REPO/$1"
+}
+
+semver_valid() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
+
+# True if $1 > $2 under semver rules (1.2.0-beta.1 < 1.2.0 < 1.2.1).
+version_gt() {
+  [[ "$1" == "$2" ]] && return 1
+  local ac="${1%%-*}" bc="${2%%-*}" ap="" bp=""
+  [[ "$1" == *-* ]] && ap="${1#*-}"
+  [[ "$2" == *-* ]] && bp="${2#*-}"
+  if [[ "$ac" != "$bc" ]]; then
+    [[ "$(printf '%s\n%s\n' "$ac" "$bc" | sort -V | tail -n1)" == "$ac" ]]; return
+  fi
+  [[ -z "$ap" ]] && return 0          # final beats pre-release
+  [[ -z "$bp" ]] && return 1
+  [[ "$(printf '%s\n%s\n' "$ap" "$bp" | sort -V | tail -n1)" == "$ap" ]]
+}
+
+# Auto-update only within the same compatibility line: 1.x.y for >=1, 0.N.x for 0.x.
+compat_line() {
+  local maj="${1%%.*}" rest="${1#*.}"
+  if [[ "$maj" == 0 ]]; then printf '0.%s' "${rest%%.*}"; else printf '%s' "$maj"; fi
+}
+
+# Panel with a restricted license (expired beyond grace / suspended): no updates until renewed.
+# The panel's license checker writes this file; see docs/LICENSING.md.
+if [[ "$ROLE" == panel && -s "$VAR/license-status.json" && "$MODE" != check ]]; then
+  lic_state="$(jq -r '.state // empty' "$VAR/license-status.json" 2>/dev/null || true)"
+  if [[ "$lic_state" == restricted ]]; then
+    log "license is not active — renew at ${LPANEL_ACCOUNT_URL:-the account portal} to receive updates"
+    write_status blocked "license not active — renew to receive updates"
+    exit 0
+  fi
+fi
+
+# Nodes follow the panel's version.
+FOLLOW_PANEL=0
+if [[ "$ROLE" == node && -z "$WANT" ]]; then
+  panel_host="${LPANEL_PANEL_URL#https://}"; panel_host="${panel_host%%/*}"
+  resolve=()
+  [[ -n "${LPANEL_PANEL_IP:-}" ]] && resolve=(--resolve "$panel_host:443:$LPANEL_PANEL_IP")
+  if ! panel_health="$(curl -fsS --max-time 15 "${resolve[@]}" "$LPANEL_PANEL_URL/api/health" 2>/dev/null)"; then
+    log "cannot reach the panel at $LPANEL_PANEL_URL; not updating"
+    write_status failed "panel unreachable"
+    [[ "$MODE" == auto ]] && exit 0
+    exit 1
+  fi
+  WANT="$(jq -r '.version // empty' <<<"$panel_health")"
+  semver_valid "$WANT" || die "panel reported an invalid version: $WANT"
+  if [[ "$WANT" == "$CURRENT_VERSION" ]]; then
+    LATEST_VERSION="$WANT"
+    log "up to date (node runs $CURRENT_VERSION, same as the panel)"
+    write_status up_to_date "same version as the panel" "$WANT"
+    exit 0
+  fi
+  FOLLOW_PANEL=1
+fi
+
+if [[ -n "$WANT" ]]; then
+  REL_JSON="$(gh_api "releases/tags/v$WANT")" || die "release v$WANT not found"
+elif [[ "$CHANNEL" == beta ]]; then
+  REL_JSON="$(gh_api 'releases?per_page=30' | jq '[.[] | select(.draft == false)] | .[0]')" || die "cannot reach GitHub"
+else
+  REL_JSON="$(gh_api releases/latest)" || die "cannot reach GitHub or no release published"
+fi
+[[ -n "$REL_JSON" && "$REL_JSON" != null ]] || die "no release found"
+
+LATEST_TAG="$(jq -r .tag_name <<<"$REL_JSON")"
+LATEST_VERSION="${LATEST_TAG#v}"
+semver_valid "$LATEST_VERSION" || die "release tag $LATEST_TAG is not semver"
+
+if [[ -z "$WANT" ]] && ! version_gt "$LATEST_VERSION" "$CURRENT_VERSION"; then
+  log "up to date ($CURRENT_VERSION, channel $CHANNEL)"
+  write_status up_to_date "running the latest $CHANNEL release" "$LATEST_VERSION"
+  exit 0
+fi
+
+if [[ "$MODE" == check ]]; then
+  log "update available: $CURRENT_VERSION -> $LATEST_VERSION"
+  write_status available "update available" "$LATEST_VERSION"
+  exit 10
+fi
+
+if [[ "$MODE" == auto && $FOLLOW_PANEL -eq 1 ]]; then
+  # Nodes follow the panel (the panel already passed its own update rules).
+  if [[ "$AUTO" != yes ]]; then
+    log "panel runs $LATEST_VERSION but automatic updates are off on this node"
+    write_status available "panel runs $LATEST_VERSION; automatic updates are off" "$LATEST_VERSION"
+    exit 0
+  fi
+elif [[ "$MODE" == auto ]]; then
+  if [[ "$AUTO" != yes ]]; then
+    log "update available ($LATEST_VERSION) but automatic updates are off"
+    write_status available "automatic updates are off" "$LATEST_VERSION"
+    exit 0
+  fi
+  if [[ "$(compat_line "$LATEST_VERSION")" != "$(compat_line "$CURRENT_VERSION")" ]]; then
+    log "major update $CURRENT_VERSION -> $LATEST_VERSION needs to be applied manually (run lpanel-update)"
+    write_status available "major version update — apply manually with lpanel-update" "$LATEST_VERSION"
+    exit 0
+  fi
+  if jq -e '.body // "" | test("\\[manual-update\\]")' <<<"$REL_JSON" >/dev/null; then
+    log "release $LATEST_VERSION is marked [manual-update]; not applying automatically"
+    write_status available "this release must be applied manually" "$LATEST_VERSION"
+    exit 0
+  fi
+elif [[ $YES -eq 0 && -t 0 ]]; then
+  printf 'Update Lpanel %s -> %s? [y/N]: ' "$CURRENT_VERSION" "$LATEST_VERSION"
+  read -r ans; [[ "$ans" =~ ^[Yy] ]] || { echo "aborted"; exit 0; }
+fi
+
+# --- download + verify --------------------------------------------------------
+ASSET="lpanel-$LATEST_VERSION-linux-$ARCH.tar.gz"
+asset_url() { jq -r --arg n "$1" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$REL_JSON"; }
+TAR_URL="$(asset_url "$ASSET")";          [[ -n "$TAR_URL" ]]  || die "release has no $ASSET"
+SUMS_URL="$(asset_url SHA256SUMS)";       [[ -n "$SUMS_URL" ]] || die "release has no SHA256SUMS"
+SIG_URL="$(asset_url SHA256SUMS.minisig)"
+
+install -d -m 0755 /var/cache/lpanel
+WORK="$(mktemp -d /var/cache/lpanel/update.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+write_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
+log "downloading $ASSET"
+curl -fsSL --retry 3 -o "$WORK/$ASSET" "$TAR_URL"
+curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$SUMS_URL"
+
+if [[ -s "$ETC/release.pub" ]]; then
+  [[ -n "$SIG_URL" ]] || die "release $LATEST_TAG is not signed, but this server requires signed releases"
+  curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$SIG_URL"
+  minisign -Vqm "$WORK/SHA256SUMS" -p "$ETC/release.pub" || die "signature check FAILED for $LATEST_TAG"
+  log "signature ok"
+fi
+
+SUMLINE="$(awk -v n="$ASSET" '$2 == n || $2 == "*"n' "$WORK/SHA256SUMS")"
+[[ -n "$SUMLINE" && "$(wc -l <<<"$SUMLINE")" -eq 1 ]] || die "SHA256SUMS has no single entry for $ASSET"
+(cd "$WORK" && sha256sum -c --quiet - <<<"$SUMLINE") || die "checksum mismatch for $ASSET"
+log "checksum ok"
+
+if tar -tzf "$WORK/$ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+  die "archive contains unsafe paths"
+fi
+
+DEST="$PREFIX/releases/$LATEST_VERSION"
+rm -rf "$DEST.tmp"; install -d "$DEST.tmp"
+tar -xzf "$WORK/$ASSET" -C "$DEST.tmp" --strip-components=1 --no-same-owner
+[[ "$(cat "$DEST.tmp/VERSION" 2>/dev/null)" == "$LATEST_VERSION" ]] || die "VERSION file does not match $LATEST_VERSION"
+if [[ -d "$DEST" && "$(readlink -f "$PREFIX/current")" == "$(readlink -f "$DEST")" ]]; then
+  rm -rf "$DEST.tmp"
+  log "$LATEST_VERSION is already active"
+  exit 0
+fi
+rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
+
+# --- activate (using the NEW release's activation script) -------------------
+write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
+if "$DEST/scripts/lpanel-activate" "$DEST"; then
+  OLD="$CURRENT_VERSION"
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
+  log "updated $OLD -> $CURRENT_VERSION"
+  write_status updated "updated from $OLD" "$LATEST_VERSION"
+else
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo "$CURRENT_VERSION")"
+  die "update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
+fi

@@ -1,0 +1,10 @@
+[Unit]
+Description=Lpanel automatic update
+Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lpanel-update --auto
+TimeoutStartSec=30min
