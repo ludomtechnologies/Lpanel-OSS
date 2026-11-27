@@ -92,9 +92,8 @@ EOF
 
 account_logging() {
   cat <<'EOF'
-    # Request targets and headers can contain misplaced license keys.
-    access_log off;
-    error_log /dev/null;
+    access_log /var/log/nginx/lpanel-account.access.log lpanel_account;
+    error_log  /var/log/nginx/lpanel-account.error.log crit;
 EOF
 }
 
@@ -116,7 +115,6 @@ server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
-$(if [[ -n "$ACCOUNT" ]]; then account_logging; fi)
 $(acme_block)
     location / { return 444; }
 }
@@ -124,7 +122,6 @@ server {
     listen 443 ssl http2 default_server;
     listen [::]:443 ssl http2 default_server;
     server_name _;
-$(if [[ -n "$ACCOUNT" ]]; then account_logging; fi)
     ssl_reject_handshake on;
 }
 EOF
@@ -194,6 +191,10 @@ render_account() {
   local c k; read -r c k <<<"$(cert_for "$ACCOUNT")"
   cat <<EOF
 # Managed by Lpanel — Account portal (author server only; app: Lpanel-Account in Docker)
+# Use the normalized path and omit query strings and request headers.
+log_format lpanel_account '\$remote_addr [\$time_local] "\$request_method \$uri \$server_protocol" \$status '
+                          '\$body_bytes_sent \$request_time';
+
 server {
     listen 80;
     listen [::]:80;
