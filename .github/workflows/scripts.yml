@@ -14,6 +14,8 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck jq
       - name: Test installer normalization
         run: bash tests/installer/normalization_test.sh
+      - name: Test installer activation IP fallback
+        run: bash tests/installer/activation_test.sh
       - run: |
           for f in install.sh scripts/* tests/installer/*.sh; do bash -n "$f"; done
           shellcheck -S warning install.sh scripts/* tests/installer/*.sh

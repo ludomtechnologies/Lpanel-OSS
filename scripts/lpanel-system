@@ -73,7 +73,7 @@ security_headers() {
 EOF
 }
 
-proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port]
+proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port] [BODY_SETTINGS]
   cat <<EOF
     location $1 {
         proxy_pass http://${2:-$API};
@@ -85,7 +85,24 @@ proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port]
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
         proxy_read_timeout 300s;
-    }
+${3:+$3
+}    }
+EOF
+}
+
+account_logging() {
+  cat <<'EOF'
+    # Request targets and headers can contain misplaced license keys.
+    access_log off;
+    error_log /dev/null;
+EOF
+}
+
+account_uploads() {
+  cat <<'EOF'
+        # Let the API charge the IP and enforce its deadline before the body arrives.
+        proxy_request_buffering off;
+        client_body_timeout 15s;
 EOF
 }
 
@@ -99,6 +116,7 @@ server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
+$(if [[ -n "$ACCOUNT" ]]; then account_logging; fi)
 $(acme_block)
     location / { return 444; }
 }
@@ -106,6 +124,7 @@ server {
     listen 443 ssl http2 default_server;
     listen [::]:443 ssl http2 default_server;
     server_name _;
+$(if [[ -n "$ACCOUNT" ]]; then account_logging; fi)
     ssl_reject_handshake on;
 }
 EOF
@@ -179,6 +198,8 @@ server {
     listen 80;
     listen [::]:80;
     server_name $ACCOUNT;
+$(account_logging)
+    client_header_timeout 10s;
 $(acme_block)
     location / { return 301 https://\$host\$request_uri; }
 }
@@ -189,8 +210,9 @@ server {
 $(tls_block "$c" "$k")
 $(security_headers)
     client_max_body_size 8m;
-    access_log /var/log/nginx/lpanel-account.access.log;
-    error_log  /var/log/nginx/lpanel-account.error.log;
+$(account_logging)
+    client_header_timeout 10s;
+$(proxy_block /api/v1/licenses/ "$ACCOUNT_API" "$(account_uploads)")
 $(proxy_block /api/ "$ACCOUNT_API")
 $(proxy_block / "$ACCOUNT_WEB")
 }

@@ -518,7 +518,7 @@ detect_public_ip() {
   local ip=""
   ip=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
   if [[ ! "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
-    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}') || ip=""
   fi
   printf '%s' "$ip"
 }
@@ -624,7 +624,8 @@ license_activate() {
   body="$(jq -n --arg key "$LICENSE_KEY" --arg fp "$SERVER_FP" \
     --arg hostname "$(hostname -f 2>/dev/null || hostname)" --arg public_ip "$PUBLIC_IP" \
     --arg panel_domain "$PANEL_DOMAIN" --arg version "$REL_VERSION" --arg os "$OS_ID $OS_VER" --arg arch "$ARCH" \
-    '{key:$key, server_fingerprint:$fp, hostname:$hostname, public_ip:$public_ip,
+    '{key:$key, server_fingerprint:$fp, hostname:$hostname,
+      public_ip:(if $public_ip == "(unknown)" then null else $public_ip end),
       panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}')"
   code="$(curl -sS --max-time 30 -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
           --data-binary @- "${ACTIVATE_URL:-$ACCOUNT_URL}/api/v1/licenses/activate" <<<"$body")" \

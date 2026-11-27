@@ -81,6 +81,84 @@
       }
     },
     {
+      "id": "activate-with-unknown-public-ip",
+      "setup": {
+        "now": "2026-11-26T00:00:00Z",
+        "settings": {
+          "token_lifetime_days": 30,
+          "grace_days": 7
+        },
+        "signing_key": {
+          "configured": true,
+          "kid": "fixture-key-1"
+        },
+        "license": {
+          "id": "fixture-license-1",
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "status": "active",
+          "current_period_end": "2026-12-26T00:00:00Z",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "max_servers": null
+        },
+        "activation": null,
+        "rate_limits": {
+          "ip_count_current_minute": 0,
+          "key_count_current_hour": 0
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/licenses/activate",
+        "ip": "203.0.113.20",
+        "content_type": "application/json",
+        "json": {
+          "key": "LPK-01234-56789-ABCDE-FGHJS",
+          "server_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "hostname": "srv1",
+          "public_ip": null,
+          "panel_domain": "panel.example.com",
+          "version": "0.4.0",
+          "os": "debian 12",
+          "arch": "amd64"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "active",
+          "license_token": "{{license_token}}",
+          "plan": {
+            "id": "yearly",
+            "name": "Yearly",
+            "period": "yearly"
+          },
+          "expires_at": "2026-12-26T00:00:00Z",
+          "max_servers": null
+        }
+      },
+      "expected_token": {
+        "header": {
+          "alg": "EdDSA",
+          "kid": "fixture-key-1"
+        },
+        "claims": {
+          "iss": "https://account.sampleLpanel.com",
+          "sub": "fixture-license-1",
+          "fp": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "plan": "yearly",
+          "status": "active",
+          "max_servers": null,
+          "iat": 1795651200,
+          "exp_sub": 1798243200,
+          "exp": 1798243200
+        }
+      }
+    },
+    {
       "id": "activate-same-fingerprint",
       "setup": {
         "now": "2026-11-26T00:00:00Z",

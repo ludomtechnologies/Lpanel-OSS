@@ -67,6 +67,8 @@ Called by `install.sh`, and by the panel's "Re-activate" button.
   "panel_domain": "panel.example.com", "version": "0.4.0", "os": "debian 12", "arch": "amd64" }
 ```
 
+Send `public_ip` as an IPv4 or IPv6 literal, or as `null` when the server's public IP is unknown. The portal uses the effective connection address for rate limits and audit records.
+
 | HTTP | Meaning | Installer message |
 |---|---|---|
 | 200 | Active, and now bound to this fingerprint (or already was) | continue |
