@@ -47,7 +47,7 @@ jobs:
           npm run typecheck
           npm test
           npm run build
-          test -f dist/panel/index.html && test -f dist/landing/index.html
+          test -f dist/admin/index.html && test -f dist/panel/index.html && test -f dist/landing/index.html
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist

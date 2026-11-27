@@ -67,7 +67,7 @@ atomic_link() {  # atomic_link TARGET LINKNAME
 check_layout() {
   local r="$1" f files
   if [[ "$ROLE" == panel ]]; then
-    files=(VERSION bin/lpanel-agent bin/uv api/wheels web/panel/index.html web/landing/index.html
+    files=(VERSION bin/lpanel-agent bin/uv api/wheels web/admin/index.html web/panel/index.html web/landing/index.html
            scripts/lpanel-update scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
   else
     files=(VERSION bin/lpanel-node scripts/lpanel-update scripts/lpanel-activate

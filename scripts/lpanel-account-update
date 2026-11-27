@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# lpanel-account-update — update the co-hosted account/licensing portal (author server only).
+#
+#   lpanel-account-update           pull the latest code from the private repo and redeploy
+#   lpanel-account-update --check   only show whether new commits are available
+#
+# The portal is a separate private project (Lpanel-Account). Its deploy/cohost/update.sh
+# does the actual work (build, migrate, restart, health check).
+set -Eeuo pipefail
+
+SRC=/opt/lpanel-account/src
+ETC=/etc/lpanel-account
+LOG=/var/log/lpanel/account-update.log
+
+die() { printf '[lpanel-account-update] ERROR: %s\n' "$*" >&2; exit 1; }
+log() { printf '[lpanel-account-update] %s\n' "$*" | tee -a "$LOG"; }
+[[ $EUID -eq 0 ]] || die "must run as root"
+[[ -d "$SRC/.git" ]] || die "no account portal installed on this server"
+[[ -s "$ETC/github.token" ]] || die "missing $ETC/github.token (read-only token for the private repo)"
+
+token="$(tr -d '[:space:]' <"$ETC/github.token")"
+hdr="Authorization: Basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
+
+git -C "$SRC" -c http.extraHeader="$hdr" fetch -q origin || die "git fetch failed (token expired?)"
+local_rev="$(git -C "$SRC" rev-parse HEAD)"
+remote_rev="$(git -C "$SRC" rev-parse '@{u}')"
+if [[ "$local_rev" == "$remote_rev" ]]; then log "up to date (${local_rev:0:7})"; exit 0; fi
+if [[ "${1:-}" == --check ]]; then log "update available: ${local_rev:0:7} -> ${remote_rev:0:7}"; exit 10; fi
+
+log "updating ${local_rev:0:7} -> ${remote_rev:0:7}"
+git -C "$SRC" merge -q --ff-only '@{u}' || die "local changes in $SRC prevent a fast-forward"
+if ! "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" >>"$LOG" 2>&1; then
+  log "update failed — rolling the code back to ${local_rev:0:7}"
+  git -C "$SRC" reset -q --hard "$local_rev"
+  "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" >>"$LOG" 2>&1 || die "rollback redeploy failed too — check $LOG"
+  die "update failed and was rolled back (see $LOG)"
+fi
+log "account portal updated to ${remote_rev:0:7}"

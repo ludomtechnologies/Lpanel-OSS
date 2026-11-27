@@ -65,7 +65,7 @@ if [[ -z "${WEB_DIST:-}" ]]; then
   ( cd "$ROOT/web" && npm ci && npm run build )
   WEB_DIST="$ROOT/web/dist"
 fi
-for app in panel landing; do
+for app in admin panel landing; do
   [[ -f "$WEB_DIST/$app/index.html" ]] || { echo "missing $WEB_DIST/$app/index.html" >&2; exit 1; }
   cp -a "$WEB_DIST/$app" "$STAGE/web/$app"
 done

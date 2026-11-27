@@ -6,8 +6,13 @@
 #
 # Panel server, non-interactive:
 #   sudo bash install.sh --role panel --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
-#        --panel-domain panel.example.com --mail-host mail.example.com --landing-domain example.com \
+#        --admin-domain admin.example.com --panel-domain panel.example.com \
+#        --mail-host mail.example.com --landing-domain example.com \
 #        [--web-stack fpm|ols] [--admin-email you@example.com] [--channel stable] [--yes]
+#
+# AUTHOR install (only the Lpanel author): panel + the account/licensing portal on this server.
+#   LPANEL_ACCOUNT_GITHUB_TOKEN=github_pat_xxx sudo -E bash install.sh --with-account-portal \
+#        --signing-key /root/lpanel-signing.key [--account-domain account.example.com] [--author-email you@example.com]
 #
 # Node app server (runs clients' Node.js apps), non-interactive — get the token in the panel:
 #   Admin → Servers → Add server
@@ -60,7 +65,8 @@ Panel server options:
   --account-url URL         Account/licensing portal (default: $LPANEL_ACCOUNT_URL_DEFAULT)
   --web-stack fpm|ols       PHP web server for hosted sites: fpm = nginx + PHP-FPM (default),
                             ols = OpenLiteSpeed (.htaccess support, LSCache) behind nginx
-  --panel-domain DOMAIN     Panel domain for the admin + client panel (e.g. panel.example.com)
+  --admin-domain DOMAIN     Admin panel domain, for you and your staff (e.g. admin.example.com)
+  --panel-domain DOMAIN     Client panel domain, where your hosting clients log in (e.g. panel.example.com)
   --mail-host HOST          Mail server host for SMTP (e.g. mail.example.com)
   --landing-domain DOMAIN   Landing page domain for plans/packages (e.g. example.com)
   --admin-email EMAIL       Admin email (optional; used for the admin account and Let's Encrypt)
@@ -68,6 +74,16 @@ Panel server options:
   --no-auto-update          Install, but don't apply updates automatically
   --repo OWNER/NAME         GitHub repo to install from (default: $LPANEL_REPO_DEFAULT)
   --skip-ssl                Don't request Let's Encrypt certificates now
+
+Author install (Lpanel author only; also installs the account/licensing portal):
+  --with-account-portal     Install the account portal on this server and give this panel
+                            a lifetime author license from it (no license key needed)
+  --account-domain DOMAIN   Account portal domain (e.g. account.example.com)
+  --signing-key FILE        Ed25519 license signing key (PEM). Its public key must already be
+                            in packaging/license-keys/ of the Lpanel release being installed
+  --author-email EMAIL      Your login on the account portal (also used as admin email)
+  --account-repo OWNER/NAME Private account portal repo (default: ludomtechnologies/Lpanel-Account)
+  (GitHub token: env LPANEL_ACCOUNT_GITHUB_TOKEN, read-only access to that repo; asked if unset)
 
 Additional server options (Node.js app server, PHP web server, load balancer):
   --server-types LIST       Comma-separated: app (Node.js apps), web (PHP web server for load
@@ -99,6 +115,11 @@ PANEL_DOMAIN=""; MAIL_HOST=""; LANDING_DOMAIN=""; ADMIN_EMAIL=""
 PANEL_URL=""; JOIN_TOKEN=""; NODE_NAME=""; NODE_NETWORK=""; NODE_ADDRESS=""; NODE_INGRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
+ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
+ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
+ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
+ACCOUNT_API_PORT=8200; ACCOUNT_WEB_PORT=8201; ACTIVATE_URL=""; AUTHOR_PASS=""
+LPANEL_ACCOUNT_API_LOCAL="127.0.0.1:$ACCOUNT_API_PORT"
 CHANNEL="stable"; WANT_VERSION=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
 
@@ -118,6 +139,12 @@ while [[ $# -gt 0 ]]; do
     --panel-ip)       PANEL_IP="${2:-}"; shift 2 ;;
     --insecure-tls)   INSECURE_TLS=1; shift ;;
     --panel-domain)   PANEL_DOMAIN="${2:-}"; shift 2 ;;
+    --admin-domain)   ADMIN_DOMAIN="${2:-}"; shift 2 ;;
+    --with-account-portal) WITH_ACCOUNT=1; ROLE=panel; shift ;;
+    --account-domain) ACCOUNT_DOMAIN="${2:-}"; shift 2 ;;
+    --signing-key)    SIGNING_KEY_FILE="${2:-}"; shift 2 ;;
+    --author-email)   AUTHOR_EMAIL="${2:-}"; shift 2 ;;
+    --account-repo)   ACCOUNT_REPO="${2:-}"; shift 2 ;;
     --mail-host)      MAIL_HOST="${2:-}"; shift 2 ;;
     --landing-domain) LANDING_DOMAIN="${2:-}"; shift 2 ;;
     --admin-email)    ADMIN_EMAIL="${2:-}"; shift 2 ;;
@@ -136,6 +163,7 @@ done
 [[ "$CHANNEL" == "stable" || "$CHANNEL" == "beta" ]] || die "--channel must be 'stable' or 'beta'"
 [[ -z "$ROLE" || "$ROLE" == panel || "$ROLE" == node ]] || die "--role must be 'panel' or 'node'"
 [[ -z "$WEB_STACK" || "$WEB_STACK" == fpm || "$WEB_STACK" == ols ]] || die "--web-stack must be 'fpm' or 'ols'"
+[[ "$ACCOUNT_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--account-repo must look like owner/name"
 [[ "$ACCOUNT_URL" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]] || die "--account-url must look like https://account.example.com"
 [[ -z "$NODE_NETWORK" || "$NODE_NETWORK" == private || "$NODE_NETWORK" == public ]] || die "--node-network must be 'private' or 'public'"
 [[ -z "$NODE_INGRESS" || "$NODE_INGRESS" == via-panel || "$NODE_INGRESS" == direct ]] || die "--node-ingress must be 'via-panel' or 'direct'"
@@ -290,6 +318,23 @@ server_fingerprint() {  # stable per machine: survives reinstalls, differs betwe
   printf 'lpanel:%s:%s' "$mid" "$uuid" | sha256sum | cut -d' ' -f1
 }
 
+prompt_secret() {  # prompt_secret VAR "Label" "help" — input is not echoed
+  local __var="$1" label="$2" help="$3" ans
+  while true; do
+    printf '\n%s%s%s\n  %s\n  : ' "$C_BOLD" "$label" "$C_RESET" "$help" >"$TTY"
+    IFS= read -rs ans <"$TTY" || die "no input"
+    printf '\n' >"$TTY"
+    if [[ -n "$ans" ]]; then printf -v "$__var" '%s' "$ans"; return; fi
+    printf '  %sThis can'"'"'t be empty.%s\n' "$C_RED" "$C_RESET" >"$TTY"
+  done
+}
+
+valid_email_input() { valid_email "$1"; }
+valid_signing_key_file() {
+  [[ -f "$1" && -r "$1" ]] || return 1
+  openssl pkey -in "$1" -noout -text 2>/dev/null | head -n1 | grep -qi 'ED25519 Private-Key'
+}
+
 confirm() {
   [[ $ASSUME_YES -eq 1 ]] && return 0
   local ans
@@ -359,37 +404,68 @@ preflight() {
 # ---------------------------------------------------------------------------
 ask_questions() {
   local need_prompt=0
-  [[ -z "$PANEL_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" ]] && need_prompt=1
-
-  [[ -z "$LICENSE_KEY" || -z "$WEB_STACK" ]] && need_prompt=1
+  [[ -z "$PANEL_DOMAIN" || -z "$ADMIN_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" || -z "$WEB_STACK" ]] && need_prompt=1
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    [[ -z "$ACCOUNT_DOMAIN" || -z "$SIGNING_KEY_FILE" || -z "$AUTHOR_EMAIL" || -z "$ACCOUNT_GH_TOKEN" ]] && need_prompt=1
+  else
+    [[ -z "$LICENSE_KEY" ]] && need_prompt=1
+  fi
   if [[ $need_prompt -eq 1 ]]; then
-    have_tty || die "no terminal available for questions; pass --license-key, --panel-domain, --mail-host and --landing-domain"
+    have_tty || die "no terminal available for questions; pass the options shown by --help"
   fi
 
-  if [[ -z "$LICENSE_KEY" ]]; then
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    printf '\n%sAuthor install%s — this server gets your Lpanel panel AND the account/licensing portal.\n' "$C_BOLD" "$C_RESET" >"$TTY"
+    printf 'The panel receives a lifetime author license from that portal automatically.\n' >"$TTY"
+    if [[ -z "$AUTHOR_EMAIL" ]]; then
+      prompt_value AUTHOR_EMAIL "Your email" "Your author login on the account portal (also the Lpanel admin email)" \
+        "${ADMIN_EMAIL:-}" valid_email_input "Enter a valid email address"
+    fi
+    valid_email "$AUTHOR_EMAIL" || die "invalid --author-email"
+    [[ -n "$ADMIN_EMAIL" ]] || ADMIN_EMAIL="$AUTHOR_EMAIL"
+    if [[ -z "$SIGNING_KEY_FILE" ]]; then
+      prompt_value SIGNING_KEY_FILE "License signing key" \
+        "Path to your Ed25519 signing key (PEM), e.g. /root/lpanel-signing.key — see docs/LICENSING.md" "" \
+        valid_signing_key_file "Not a readable Ed25519 private key (create one with: openssl genpkey -algorithm ed25519)"
+    fi
+    valid_signing_key_file "$SIGNING_KEY_FILE" || die "--signing-key must be a readable Ed25519 private key (PEM)"
+    if [[ -z "$ACCOUNT_GH_TOKEN" ]]; then
+      prompt_secret ACCOUNT_GH_TOKEN "GitHub token" \
+        "Read-only token for the private repo $ACCOUNT_REPO (fine-grained, Contents: read). Not shown while typing."
+    fi
+  elif [[ -z "$LICENSE_KEY" ]]; then
     printf '\n%sLicense%s — sign in at %s, open Licenses and copy the key for this server.\n' "$C_BOLD" "$C_RESET" "$ACCOUNT_URL" >"$TTY"
     printf 'One key per server. Renewing keeps the same key.\n' >"$TTY"
     prompt_value LICENSE_KEY "License key" "Format LPK-XXXXX-XXXXX-XXXXX-XXXXX" "" valid_license_input \
       "That key isn't valid — check for typos (format LPK-XXXXX-XXXXX-XXXXX-XXXXX)."
   fi
-  LICENSE_KEY="$(normalize_license_key "$LICENSE_KEY")"
-  valid_license_key "$LICENSE_KEY" || die "invalid license key format"
+  if [[ $WITH_ACCOUNT -eq 0 ]]; then
+    LICENSE_KEY="$(normalize_license_key "$LICENSE_KEY")"
+    valid_license_key "$LICENSE_KEY" || die "invalid license key format"
+  fi
 
-  if [[ -z "$PANEL_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" ]]; then
-    printf '\n%sDomains%s — three domains are needed. Point their DNS A records at this server first\n' "$C_BOLD" "$C_RESET" >"$TTY"
+  if [[ -z "$PANEL_DOMAIN" || -z "$ADMIN_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" ]]; then
+    printf '\n%sDomains%s — these domains are needed. Point their DNS A records at this server first\n' "$C_BOLD" "$C_RESET" >"$TTY"
     printf 'so free SSL certificates can be issued. Press Enter to accept a suggested value.\n' >"$TTY"
   fi
 
   if [[ -z "$PANEL_DOMAIN" ]]; then
-    prompt_domain PANEL_DOMAIN "Panel Domain" \
-      "Used for both the admin and the client panel (e.g. panel.domain.com)"
+    prompt_domain PANEL_DOMAIN "Client Panel Domain" \
+      "Where your hosting clients log in (e.g. panel.domain.com)"
   fi
   PANEL_DOMAIN="$(lower "$PANEL_DOMAIN")"
-  valid_domain "$PANEL_DOMAIN" || die "invalid panel domain: $PANEL_DOMAIN"
+  valid_domain "$PANEL_DOMAIN" || die "invalid client panel domain: $PANEL_DOMAIN"
 
   # Suggest defaults from the panel domain's parent (panel.example.com -> example.com)
   local base="${PANEL_DOMAIN#*.}"
   valid_domain "$base" || base=""
+
+  if [[ -z "$ADMIN_DOMAIN" ]]; then
+    prompt_domain ADMIN_DOMAIN "Admin Panel Domain" \
+      "Where you and your staff manage the server (e.g. admin.domain.com)" "${base:+admin.$base}"
+  fi
+  ADMIN_DOMAIN="$(lower "$ADMIN_DOMAIN")"
+  valid_domain "$ADMIN_DOMAIN" || die "invalid admin panel domain: $ADMIN_DOMAIN"
 
   if [[ -z "$MAIL_HOST" ]]; then
     prompt_domain MAIL_HOST "Mail Server Host" \
@@ -417,8 +493,21 @@ ask_questions() {
     if [[ "$c" == 1 ]]; then WEB_STACK=fpm; else WEB_STACK=ols; fi
   fi
 
-  if [[ "$PANEL_DOMAIN" == "$MAIL_HOST" || "$PANEL_DOMAIN" == "$LANDING_DOMAIN" || "$MAIL_HOST" == "$LANDING_DOMAIN" ]]; then
-    die "the panel domain, mail host and landing page domain must all be different"
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    if [[ -z "$ACCOUNT_DOMAIN" ]]; then
+      prompt_domain ACCOUNT_DOMAIN "Account Portal Domain" \
+        "Where your Lpanel customers (other hosting companies) manage licenses, and your author area (e.g. account.domain.com)" \
+        "${base:+account.$base}"
+    fi
+    ACCOUNT_DOMAIN="$(lower "$ACCOUNT_DOMAIN")"
+    valid_domain "$ACCOUNT_DOMAIN" || die "invalid account portal domain: $ACCOUNT_DOMAIN"
+    ACCOUNT_URL="https://$ACCOUNT_DOMAIN"
+  fi
+
+  local all=("$PANEL_DOMAIN" "$ADMIN_DOMAIN" "$MAIL_HOST" "$LANDING_DOMAIN")
+  [[ $WITH_ACCOUNT -eq 1 ]] && all+=("$ACCOUNT_DOMAIN")
+  if [[ $(printf '%s\n' "${all[@]}" | sort -u | wc -l) -ne ${#all[@]} ]]; then
+    die "every domain must be different (client panel, admin panel, mail host, landing page${ACCOUNT_DOMAIN:+, account portal})"
   fi
 }
 
@@ -456,7 +545,9 @@ check_dns() {
   [[ -n "$PUBLIC_IP" ]] || { warn "could not detect this server's public IPv4"; PUBLIC_IP="(unknown)"; }
   DNS_STATUS=()
   local d
-  for d in "$PANEL_DOMAIN" "$MAIL_HOST" "$LANDING_DOMAIN"; do
+  local names=("$ADMIN_DOMAIN" "$PANEL_DOMAIN" "$LANDING_DOMAIN" "$MAIL_HOST")
+  [[ $WITH_ACCOUNT -eq 1 ]] && names+=("$ACCOUNT_DOMAIN")
+  for d in "${names[@]}"; do
     if [[ "$PUBLIC_IP" != "(unknown)" ]] && dns_points_here "$d" "$PUBLIC_IP"; then
       DNS_STATUS+=("$d|ok")
     else
@@ -467,11 +558,17 @@ check_dns() {
 
 print_summary_and_confirm() {
   printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
-  printf '  Panel Domain         %s   (admin: https://%s/admin, clients: https://%s/)\n' "$PANEL_DOMAIN" "$PANEL_DOMAIN" "$PANEL_DOMAIN"
+  printf '  Admin Panel          https://%s\n' "$ADMIN_DOMAIN"
+  printf '  Client Panel         https://%s\n' "$PANEL_DOMAIN"
   printf '  Mail Server Host     %s\n' "$MAIL_HOST"
   printf '  Landing Page Domain  %s\n' "$LANDING_DOMAIN"
   [[ -n "$ADMIN_EMAIL" ]] && printf '  Admin email          %s\n' "$ADMIN_EMAIL"
-  printf '  License key          %s   (checked with %s next)\n' "$LICENSE_KEY" "$ACCOUNT_URL"
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    printf '  Account Portal       https://%s   (author: %s)\n' "$ACCOUNT_DOMAIN" "$AUTHOR_EMAIL"
+    printf '  License              lifetime author license, issued by your account portal\n'
+  else
+    printf '  License key          %s   (checked with %s next)\n' "$LICENSE_KEY" "$ACCOUNT_URL"
+  fi
   if [[ "$WEB_STACK" == ols ]]; then
     printf '  PHP web server       OpenLiteSpeed + LSPHP 8.3 (behind nginx)\n'
   else
@@ -530,8 +627,8 @@ license_activate() {
     '{key:$key, server_fingerprint:$fp, hostname:$hostname, public_ip:$public_ip,
       panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}')"
   code="$(curl -sS --max-time 30 -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
-          --data-binary @- "$ACCOUNT_URL/api/v1/licenses/activate" <<<"$body")" \
-    || die "cannot reach the account portal at $ACCOUNT_URL — check this server's internet access"
+          --data-binary @- "${ACTIVATE_URL:-$ACCOUNT_URL}/api/v1/licenses/activate" <<<"$body")" \
+    || die "cannot reach the account portal at ${ACTIVATE_URL:-$ACCOUNT_URL} — check this server's internet access"
   msg="$(jq -r '.message // .detail // empty' "$resp" 2>/dev/null || true)"
   case "$code" in
     200|201) ;;
@@ -568,6 +665,124 @@ install_openlitespeed() {
 }
 
 # ---------------------------------------------------------------------------
+# AUTHOR INSTALL — account/licensing portal on the same server (docs/LICENSING.md
+# "Author server"). The portal code lives in the private repo $ACCOUNT_REPO and
+# provides the deploy/cohost/* scripts this installer calls (Lpanel-Account T0.2).
+# ---------------------------------------------------------------------------
+github_basic_header() {
+  printf 'Authorization: Basic %s' "$(printf 'x-access-token:%s' "$ACCOUNT_GH_TOKEN" | base64 -w0)"
+}
+
+check_account_repo_access() {
+  local code
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+    -H "Authorization: Bearer $ACCOUNT_GH_TOKEN" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$ACCOUNT_REPO")" || die "cannot reach api.github.com"
+  [[ "$code" == 200 ]] || die "the GitHub token cannot read $ACCOUNT_REPO (HTTP $code). Use a fine-grained token with read-only Contents access to that repo."
+  ok "GitHub token can read $ACCOUNT_REPO"
+}
+
+# The panel trusts only license-signing keys shipped in the Lpanel release
+# (packaging/license-keys/*.pem). Check ours is one of them BEFORE changing anything.
+check_signing_key_trusted() {
+  local mine listing url pem
+  mine="$(openssl pkey -in "$SIGNING_KEY_FILE" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)"
+  listing="$(curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$REPO/contents/packaging/license-keys?ref=$REL_TAG" 2>/dev/null || true)"
+  while IFS= read -r url; do
+    [[ -n "$url" ]] || continue
+    pem="$(curl -fsSL --max-time 20 "$url" 2>/dev/null || true)"
+    if [[ "$(openssl pkey -pubin -in <(printf '%s\n' "$pem") -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)" == "$mine" ]]; then
+      ok "release $REL_TAG trusts your signing key"
+      return 0
+    fi
+  done < <(jq -r '.[]? | select(.name | endswith(".pem")) | .download_url' <<<"$listing" 2>/dev/null)
+  die "Lpanel $REL_TAG does not trust this signing key. Add its public key to packaging/license-keys/ in $REPO
+       (openssl pkey -in $SIGNING_KEY_FILE -pubout), tag a new release, then run the installer again."
+}
+
+install_docker() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    ok "Docker already installed"; return 0
+  fi
+  info "Installing Docker Engine from Docker's official repository"
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/$OS_ID/gpg" -o /etc/apt/keyrings/docker.asc \
+    || die "cannot download Docker's signing key"
+  chmod a+r /etc/apt/keyrings/docker.asc
+  local codename; codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
+  [[ -n "$codename" ]] || die "cannot determine the OS codename for Docker's repository"
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+    "$(dpkg --print-architecture)" "$OS_ID" "$codename" >/etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-ce docker-ce-cli containerd.io \
+    docker-buildx-plugin docker-compose-plugin >>"$LOG/install.log" 2>&1 \
+    || die "Docker failed to install (is $OS_ID $codename supported by Docker yet? see $LOG/install.log)"
+  systemctl enable --now docker >/dev/null 2>&1
+  ok "Docker installed"
+}
+
+account_portal_install() {
+  info "Installing the account portal for https://$ACCOUNT_DOMAIN from $ACCOUNT_REPO"
+  install -d -m 0755 /opt/lpanel-account
+  install -d -m 0700 "$ACCOUNT_ETC" "$ACCOUNT_ETC/secrets"
+  ( umask 077; printf '%s\n' "$ACCOUNT_GH_TOKEN" >"$ACCOUNT_ETC/github.token" )
+  install -m 0600 "$SIGNING_KEY_FILE" "$ACCOUNT_ETC/secrets/signing.key"
+
+  local hdr; hdr="$(github_basic_header)"
+  if [[ -d "$ACCOUNT_SRC/.git" ]]; then
+    git -C "$ACCOUNT_SRC" -c http.extraHeader="$hdr" pull -q --ff-only >>"$LOG/install.log" 2>&1 || die "git pull of $ACCOUNT_REPO failed"
+  else
+    git -c http.extraHeader="$hdr" clone -q --depth 1 "https://github.com/$ACCOUNT_REPO.git" "$ACCOUNT_SRC" \
+      >>"$LOG/install.log" 2>&1 || die "git clone of $ACCOUNT_REPO failed"
+  fi
+  local s
+  for s in install.sh author.sh license.sh update.sh; do
+    [[ -x "$ACCOUNT_SRC/deploy/cohost/$s" ]] \
+      || die "$ACCOUNT_REPO has no deploy/cohost/$s yet — build Lpanel-Account task T0.2 (co-host mode) first"
+  done
+
+  "$ACCOUNT_SRC/deploy/cohost/install.sh" \
+      --domain "$ACCOUNT_DOMAIN" --api-port "$ACCOUNT_API_PORT" --web-port "$ACCOUNT_WEB_PORT" \
+      --smtp-host 127.0.0.1 --smtp-port 25 --mail-from "no-reply@$ACCOUNT_DOMAIN" \
+      --signing-key "$ACCOUNT_ETC/secrets/signing.key" \
+      --config-dir "$ACCOUNT_ETC" --data-dir /var/lib/lpanel-account >>"$LOG/install.log" 2>&1 \
+    || die "account portal setup failed (see $LOG/install.log)"
+
+  AUTHOR_PASS="$(head -c 32 /dev/urandom | base64 | tr -d '\n/+=' | head -c 20)"
+  if ! printf '%s\n' "$AUTHOR_PASS" | "$ACCOUNT_SRC/deploy/cohost/author.sh" create --email "$AUTHOR_EMAIL" \
+        >>"$LOG/install.log" 2>&1; then
+    AUTHOR_PASS="(unchanged — author account already existed)"
+  fi
+  ok "account portal running (https://$ACCOUNT_DOMAIN once its certificate is issued)"
+}
+
+author_license_issue() {
+  info "Issuing this server's lifetime author license from your account portal"
+  SERVER_FP="$(server_fingerprint)"
+  local out
+  out="$("$ACCOUNT_SRC/deploy/cohost/license.sh" issue-author --email "$AUTHOR_EMAIL" \
+          --fingerprint "$SERVER_FP" --label "$ADMIN_DOMAIN (author server)" 2>>"$LOG/install.log" | tail -n1)"
+  LICENSE_KEY="$(normalize_license_key "$out")"
+  valid_license_key "$LICENSE_KEY" || die "the account portal did not return a valid license key (see $LOG/install.log)"
+  # Activate against the local portal directly (its public certificate doesn't exist yet).
+  ACTIVATE_URL="http://$LPANEL_ACCOUNT_API_LOCAL"
+  license_activate
+  ACTIVATE_URL=""
+}
+
+author_done_lines() {
+  [[ $WITH_ACCOUNT -eq 1 ]] || return 0
+  cat <<EOF
+
+  Account portal https://$ACCOUNT_DOMAIN/   (author area: https://$ACCOUNT_DOMAIN/author)
+  Author login   $AUTHOR_EMAIL / $AUTHOR_PASS
+                 (you must set up 2-factor authentication at first login)
+  Portal updates lpanel-account-update
+EOF
+}
+
+# ---------------------------------------------------------------------------
 # Users, directories, config
 # ---------------------------------------------------------------------------
 setup_base() {
@@ -587,6 +802,10 @@ setup_base() {
   cat >"$ETC/lpanel.conf" <<EOF
 # Lpanel configuration — read by the installer, updater and systemd units.
 LPANEL_PANEL_DOMAIN="$PANEL_DOMAIN"
+LPANEL_ADMIN_DOMAIN="$ADMIN_DOMAIN"
+LPANEL_ACCOUNT_PORTAL_DOMAIN="$ACCOUNT_DOMAIN"
+LPANEL_ACCOUNT_PORTAL_UPSTREAM_API="127.0.0.1:$ACCOUNT_API_PORT"
+LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB="127.0.0.1:$ACCOUNT_WEB_PORT"
 LPANEL_MAIL_HOST="$MAIL_HOST"
 LPANEL_LANDING_DOMAIN="$LANDING_DOMAIN"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
@@ -786,11 +1005,20 @@ create_admin() {
   umask 077
   cat >/root/lpanel-credentials.txt <<EOF
 Lpanel admin login
-  URL:      https://$PANEL_DOMAIN/admin
+  URL:      https://$ADMIN_DOMAIN/
   Username: $ADMIN_USER
   Password: $ADMIN_PASS
 Change this password after your first login, then delete this file.
 EOF
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    cat >>/root/lpanel-credentials.txt <<EOF
+
+Account portal (author)
+  URL:      https://$ACCOUNT_DOMAIN/author
+  Email:    $AUTHOR_EMAIL
+  Password: $AUTHOR_PASS
+EOF
+  fi
   umask 022
   ok "admin account created"
 }
@@ -801,23 +1029,24 @@ print_done() {
 
 ${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
 
-  Admin panel    https://$PANEL_DOMAIN/admin
+  Admin panel    https://$ADMIN_DOMAIN/
   Client panel   https://$PANEL_DOMAIN/
   Landing page   https://$LANDING_DOMAIN/
   Mail host      $MAIL_HOST
 
   License        $LICENSE_KEY — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
                  (manage it at $ACCOUNT_URL; renewing keeps the same key)
-
+$(author_done_lines)
   Admin username $ADMIN_USER
   Admin password $ADMIN_PASS
   (also saved to /root/lpanel-credentials.txt)
 
 DNS records to add at your DNS provider (if you haven't already):
+  A     $ADMIN_DOMAIN        $PUBLIC_IP
   A     $PANEL_DOMAIN        $PUBLIC_IP
   A     $LANDING_DOMAIN      $PUBLIC_IP
   A     www.$LANDING_DOMAIN  $PUBLIC_IP
-  A     $MAIL_HOST           $PUBLIC_IP
+  A     $MAIL_HOST           $PUBLIC_IP$( [[ $WITH_ACCOUNT -eq 1 ]] && printf '\n  A     %s   %s' "$ACCOUNT_DOMAIN" "$PUBLIC_IP")
   MX    $LANDING_DOMAIN      10 $MAIL_HOST
   TXT   $LANDING_DOMAIN      "v=spf1 a:$MAIL_HOST -all"
   PTR   $PUBLIC_IP           $MAIL_HOST   (set this "reverse DNS" at your server provider)
@@ -837,9 +1066,9 @@ EOF
 }
 
 panel_main() {
-  ask_questions
-  # curl/jq are needed for the DNS check and the release lookup
+  # curl/jq/openssl are needed for questions (signing key check), DNS and release lookup
   ensure_bootstrap_tools
+  ask_questions
   check_dns
   PRIVATE_IPS_STR="$(detect_private_ips)"; PRIVATE_IPS_STR="${PRIVATE_IPS_STR% }"
   print_summary_and_confirm
@@ -848,9 +1077,20 @@ panel_main() {
   info "Looking up the Lpanel release on github.com/$REPO"
   resolve_release
   ok "will install $REL_TAG"
-  license_activate
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    check_account_repo_access
+    check_signing_key_trusted
+  else
+    license_activate
+  fi
 
   install_packages
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    install_docker
+    account_portal_install
+    author_license_issue
+    ln -sfn "$PREFIX/current/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update
+  fi
   setup_base
   setup_pki
   setup_mariadb
