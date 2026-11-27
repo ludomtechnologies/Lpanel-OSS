@@ -21,6 +21,8 @@ OS_VER="12"
 ARCH="amd64"
 WITH_ACCOUNT=0
 LICENSE_KEY="$(jq -er '.cases[0].request.json.key' "$fixture")"
+EXPECTED_ACTIVATION_URL="$ACCOUNT_URL/api/v1/licenses/activate"
+EXPECTED_SOCKET=""
 
 server_fingerprint() {
   jq -er '.cases[0].request.json.server_fingerprint' "$fixture"
@@ -42,14 +44,16 @@ curl() {
     return
   fi
 
-  local response_file=""
+  [[ "${!#}" == "$EXPECTED_ACTIVATION_URL" ]] || return 1
+  local response_file="" socket=""
   while (( $# )); do
-    if [[ "$1" == -o ]]; then
-      response_file="$2"
-      shift
-    fi
+    case "$1" in
+      -o) response_file="$2"; shift ;;
+      --unix-socket) socket="$2"; shift ;;
+    esac
     shift
   done
+  [[ "$socket" == "$EXPECTED_SOCKET" ]] || return 1
   jq -e --argjson expected "$EXPECTED_IP" --arg key "$LICENSE_KEY" \
     '.public_ip == $expected and has("public_ip") and .key == $key' >/dev/null || return 1
   jq -e '.cases[0].response.body | .license_token = "aaa.bbb.ccc"' "$fixture" >"$response_file"
@@ -73,3 +77,7 @@ EXPECTED_IP='null'
 check_dns
 [[ "$PUBLIC_IP" == "(unknown)" ]]
 license_activate
+
+EXPECTED_ACTIVATION_URL="http://localhost/api/v1/licenses/activate"
+EXPECTED_SOCKET=/run/lpanel-account/api.sock
+license_activate "$ACCOUNT_API_SOCKET"

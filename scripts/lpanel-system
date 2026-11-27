@@ -26,7 +26,11 @@ die() { printf '[lpanel-system] ERROR: %s\n' "$*" >&2; exit 1; }
 PANEL="$LPANEL_PANEL_DOMAIN"; MAIL="$LPANEL_MAIL_HOST"; LANDING="$LPANEL_LANDING_DOMAIN"
 ADMIN="${LPANEL_ADMIN_DOMAIN:-}"                       # empty on old installs: admin stays at <panel>/admin
 ACCOUNT="${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}"            # set only on the author's server
-ACCOUNT_API="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_API:-127.0.0.1:8200}"
+ACCOUNT_API="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_API:-unix:/run/lpanel-account/api.sock}"
+# Existing author installs used this TCP upstream before the socket-only API.
+if [[ "$ACCOUNT_API" == 127.0.0.1:8200 ]]; then
+  ACCOUNT_API=unix:/run/lpanel-account/api.sock
+fi
 ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
 API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
 
@@ -73,14 +77,19 @@ security_headers() {
 EOF
 }
 
-proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port] [BODY_SETTINGS]
+proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS]
+  local upstream="${2:-$API}" forwarded_for='$proxy_add_x_forwarded_for'
+  if [[ "$upstream" == unix:* ]]; then
+    upstream+=:
+    forwarded_for='$remote_addr'
+  fi
   cat <<EOF
     location $1 {
-        proxy_pass http://${2:-$API};
+        proxy_pass http://$upstream;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;

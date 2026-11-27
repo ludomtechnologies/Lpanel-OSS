@@ -40,9 +40,9 @@ The HMAC lookup input is this canonical form. Store `key_hmac` (HMAC-SHA256 with
 
 ## Activation and checks (contract between panel and portal)
 
-All endpoints are on the account portal and use JSON. Remote requests use HTTPS; the author-server bootstrap described below uses only the local loopback API before certificate issuance.
+All endpoints are on the account portal and use JSON. Remote requests use HTTPS. Author-server bootstrap uses the local API Unix socket before certificate issuance.
 
-These endpoints use no browser session and no CSRF. Authenticate with the key and fingerprint. Rate limits are **10/min per IP and 30/hour per canonical key**, stored in PostgreSQL across API workers (key buckets use HMAC, not plaintext). There is no equal-response-time requirement for unknown keys (404) versus wrong fingerprints (409).
+These endpoints use no browser session and no CSRF. Authenticate with the key and fingerprint. Rate limits are **10/min per IP and 30/hour per canonical key**, stored in PostgreSQL across API workers (key buckets use HMAC, not plaintext). Requests without a valid client IP share the `unknown` IP bucket. There is no equal-response-time requirement for unknown keys (404) versus wrong fingerprints (409).
 
 Every panel license endpoint returns **503** `{"code":"not_configured","message":"License signing is not configured"}` until a signing key exists. Every error body has exactly `{"code":"...","message":"..."}`; normalize framework validation errors to this envelope. No error echoes a key. Requests and expected responses for every status are in [contract-fixtures](contract-fixtures/README.md).
 
@@ -160,7 +160,9 @@ Never taking clients' websites offline is deliberate. Your customers' customers 
 
 ## Author server
 
-The author can host Lpanel and the account/licensing portal on the same server with `install.sh --with-account-portal`. The portal remains a separate private project; this mode installs Docker and clones `Lpanel-Account` into `/opt/lpanel-account/src`, using its `deploy/cohost/{install,author,license,update}.sh` scripts. Those scripts must exist in the private repo before this install can work. nginx, managed by `lpanel-system`, terminates HTTPS for a distinct Account Portal Domain and proxies `/api/` to `127.0.0.1:8200` and `/` to `127.0.0.1:8201`. These are configured in `/etc/lpanel/lpanel.conf` as `LPANEL_ACCOUNT_PORTAL_DOMAIN`, `LPANEL_ACCOUNT_PORTAL_UPSTREAM_API` and `LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB`.
+The author can host Lpanel and the account/licensing portal on the same server with `install.sh --with-account-portal`. This mode installs Docker and clones the private `Lpanel-Account` repo into `/opt/lpanel-account/src`, using its `deploy/cohost/{install,author,license,update}.sh` scripts. Nginx, managed by `lpanel-system`, terminates HTTPS for a distinct Account Portal Domain and proxies `/api/` to `unix:/run/lpanel-account/api.sock` and `/` to `127.0.0.1:8201`. These are configured in `/etc/lpanel/lpanel.conf` as `LPANEL_ACCOUNT_PORTAL_DOMAIN`, `LPANEL_ACCOUNT_PORTAL_UPSTREAM_API` and `LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB`.
+
+The co-host API listens only on the Unix socket. The installer passes `--api-socket /run/lpanel-account/api.sock` and uses the numeric GID of the host's nginx group (`www-data` on Debian and Ubuntu). The socket directory is `root:www-data` with mode `0750`, and the socket is `root:www-data` with mode `0660`. Nginx replaces forwarded address and scheme headers with its client address and scheme. The API trusts forwarded headers only on this listener. Customer account endpoints also use a shared `unknown` rate-limit bucket when the client IP is missing or invalid.
 
 Prepare an Ed25519 private signing key in PEM format outside the repo. **Its matching public key must be committed as `packaging/license-keys/<kid>.pem` BEFORE the Lpanel release is tagged**, with `<kid>` matching the portal signer's protected JWS header. The installer checks that the selected release trusts the supplied key and refuses to proceed otherwise. Never commit the private key. The existing offline verification and signing-key rotation rules apply to author installs too.
 
@@ -176,7 +178,7 @@ sudo bash install.sh --with-account-portal \
 
 All five domains must be distinct and point to the server for certificate issuance. The installer prompts for a GitHub token with read-only Contents access to the private repo, or reads it from `LPANEL_ACCOUNT_GITHUB_TOKEN` in its environment. It stores the token in `/etc/lpanel-account/github.token` and copies the private signing key to `/etc/lpanel-account/secrets/signing.key`, both root-only (0600). Portal configuration lives in `/etc/lpanel-account` and data in `/var/lib/lpanel-account`. The author login is created locally; first login at `https://<account>/author` requires TOTP enrollment.
 
-No pre-existing license key is required. The installer calls the portal's local `deploy/cohost/license.sh issue-author` command with the author email and this server's fingerprint to issue a lifetime author license. It then activates that license through the loopback API at `http://127.0.0.1:8200`, before the public HTTPS certificate exists, and stores the canonical key and signed token in the usual panel locations. This HTTP bootstrap is local to the author server; remote activation and refresh use the portal's HTTPS URL. A lifetime license has no subscription expiry, but its signed tokens still expire within 30 days and need normal refreshes.
+No pre-existing license key is required. The installer calls the portal's local `deploy/cohost/license.sh issue-author` command with the author email and this server's fingerprint to issue a lifetime author license. It then uses `curl --unix-socket /run/lpanel-account/api.sock` to activate through `http://localhost/api/v1/licenses/activate`, before the public HTTPS certificate exists, and stores the canonical key and signed token in the usual panel locations. Remote activation and refresh use the portal's HTTPS URL. A lifetime license has no subscription expiry, but its signed tokens still expire within 30 days and need normal refreshes.
 
 Update the portal separately from Lpanel:
 

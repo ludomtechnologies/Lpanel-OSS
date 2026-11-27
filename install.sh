@@ -118,8 +118,7 @@ LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
-ACCOUNT_API_PORT=8200; ACCOUNT_WEB_PORT=8201; ACTIVATE_URL=""; AUTHOR_PASS=""
-LPANEL_ACCOUNT_API_LOCAL="127.0.0.1:$ACCOUNT_API_PORT"
+ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_PORT=8201; AUTHOR_PASS=""
 CHANNEL="stable"; WANT_VERSION=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
 
@@ -619,7 +618,12 @@ install_packages() {
 license_activate() {
   info "Checking your license with $ACCOUNT_URL"
   SERVER_FP="$(server_fingerprint)"
-  local body code resp msg
+  local body code resp msg url="$ACCOUNT_URL"
+  local curl_transport=()
+  if [[ -n "${1:-}" ]]; then
+    curl_transport=(--unix-socket "$1" --noproxy '*')
+    url=http://localhost
+  fi
   resp="$(mktemp)"
   body="$(jq -n --arg key "$LICENSE_KEY" --arg fp "$SERVER_FP" \
     --arg hostname "$(hostname -f 2>/dev/null || hostname)" --arg public_ip "$PUBLIC_IP" \
@@ -627,9 +631,12 @@ license_activate() {
     '{key:$key, server_fingerprint:$fp, hostname:$hostname,
       public_ip:(if $public_ip == "(unknown)" then null else $public_ip end),
       panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}')"
-  code="$(curl -sS --max-time 30 -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
-          --data-binary @- "${ACTIVATE_URL:-$ACCOUNT_URL}/api/v1/licenses/activate" <<<"$body")" \
-    || die "cannot reach the account portal at ${ACTIVATE_URL:-$ACCOUNT_URL} — check this server's internet access"
+  if ! code="$(curl "${curl_transport[@]}" -sS --max-time 30 -o "$resp" -w '%{http_code}' \
+      -H 'Content-Type: application/json' --data-binary @- "$url/api/v1/licenses/activate" <<<"$body")"; then
+    rm -f "$resp"
+    [[ -z "${1:-}" ]] || die "cannot reach the account portal socket at $1"
+    die "cannot reach the account portal at $url — check this server's internet access"
+  fi
   msg="$(jq -r '.message // .detail // empty' "$resp" 2>/dev/null || true)"
   case "$code" in
     200|201) ;;
@@ -744,7 +751,7 @@ account_portal_install() {
   done
 
   "$ACCOUNT_SRC/deploy/cohost/install.sh" \
-      --domain "$ACCOUNT_DOMAIN" --api-port "$ACCOUNT_API_PORT" --web-port "$ACCOUNT_WEB_PORT" \
+      --domain "$ACCOUNT_DOMAIN" --api-socket "$ACCOUNT_API_SOCKET" --web-port "$ACCOUNT_WEB_PORT" \
       --smtp-host 127.0.0.1 --smtp-port 25 --mail-from "no-reply@$ACCOUNT_DOMAIN" \
       --signing-key "$ACCOUNT_ETC/secrets/signing.key" \
       --config-dir "$ACCOUNT_ETC" --data-dir /var/lib/lpanel-account >>"$LOG/install.log" 2>&1 \
@@ -767,9 +774,7 @@ author_license_issue() {
   LICENSE_KEY="$(normalize_license_key "$out")"
   valid_license_key "$LICENSE_KEY" || die "the account portal did not return a valid license key (see $LOG/install.log)"
   # Activate against the local portal directly (its public certificate doesn't exist yet).
-  ACTIVATE_URL="http://$LPANEL_ACCOUNT_API_LOCAL"
-  license_activate
-  ACTIVATE_URL=""
+  license_activate "$ACCOUNT_API_SOCKET"
 }
 
 author_done_lines() {
@@ -805,7 +810,7 @@ setup_base() {
 LPANEL_PANEL_DOMAIN="$PANEL_DOMAIN"
 LPANEL_ADMIN_DOMAIN="$ADMIN_DOMAIN"
 LPANEL_ACCOUNT_PORTAL_DOMAIN="$ACCOUNT_DOMAIN"
-LPANEL_ACCOUNT_PORTAL_UPSTREAM_API="127.0.0.1:$ACCOUNT_API_PORT"
+LPANEL_ACCOUNT_PORTAL_UPSTREAM_API="unix:$ACCOUNT_API_SOCKET"
 LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB="127.0.0.1:$ACCOUNT_WEB_PORT"
 LPANEL_MAIL_HOST="$MAIL_HOST"
 LPANEL_LANDING_DOMAIN="$LANDING_DOMAIN"
