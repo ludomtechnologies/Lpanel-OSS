@@ -26,10 +26,14 @@ The **account portal** (`account.sampleLpanel.com`, where admins get license key
 ## Scope of v1 (MVP)
 
 - **Target OS:** Debian 12/13 and Ubuntu 24.04/26.04 LTS, x86_64 and arm64. Use the distro's default PHP version.
-- **Three system domains (asked by the installer):**
-  - **Panel Domain** (`panel.example.com`): admin panel at `/admin`, client panel at `/`.
+- **Four system domains (asked by the installer):**
+  - **Admin Panel Domain** (`admin.example.com`): admin SPA at `/`, configured by `LPANEL_ADMIN_DOMAIN`.
+  - **Client Panel Domain** (`panel.example.com`): client SPA at `/`, configured by `LPANEL_PANEL_DOMAIN`.
   - **Mail Server Host** (`mail.example.com`): local Postfix, **send-only** in v1, used for panel email (verification, password reset, order notices).
   - **Landing Page Domain** (`example.com`): public site listing plans and packages, with signup.
+
+  Author installs (`--with-account-portal`) also ask for a distinct **Account Portal Domain** (`account.example.com`); see `docs/LICENSING.md` → "Author server".
+
 - **Stack managed for customers:** nginx, PHP-FPM (one pool per hosting account), MariaDB, Let's Encrypt (HTTP-01). OpenLiteSpeed as an install-time alternative arrives in v1.1 (M15). The installer already installs it and records `LPANEL_WEB_STACK=ols`.
 - **Licensing (SaaS):** every panel server activates a license key (one key per server, same key on renewal, monthly/yearly/lifetime, free for now) against the author's account portal. See `docs/LICENSING.md` and M12.
 - **Tools in v1:** phpMyAdmin with single sign-on from the panel (M13), and the quick app installer for WordPress, Laravel and Joomla (M14).
@@ -76,7 +80,7 @@ Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `comma
 ## Validation rules (`agent/crates/proto/src/validate.rs`)
 
 - **username:** `^[a-z][a-z0-9]{2,31}$`. Not a reserved or system name (root, admin, www-data, nginx, mysql, lpanel, postfix, anything already in `/etc/passwd` with uid < 1000).
-- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. **Never** one of the three system domains (read from `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`) or `www.<landing>`.
+- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. **Never** one of the system domains (read from `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, plus `LPANEL_ACCOUNT_PORTAL_DOMAIN` when configured) or `www.<landing>`.
 - **php version:** must be one of the versions found installed under `/etc/php/*/fpm`.
 - **db name / db user:** `^<user>_[a-z0-9]{1,16}$` (always prefixed with the account name), ≤ 64 characters.
 - **password (db):** 16–128 characters, printable ASCII, no quotes or backslashes.
@@ -119,18 +123,18 @@ Added in M12–M17:
 
 | Prefix | Who | Served on |
 |---|---|---|
-| `/api/health` | anyone | Panel Domain (and 127.0.0.1) |
-| `/api/auth/*` | anyone (login, logout, password reset, email verify) | Panel Domain |
-| `/api/admin/*` | role `admin` | Panel Domain |
-| `/api/client/*` | role `client`, always scoped to the caller's own accounts | Panel Domain |
-| `/api/public/*` | anyone: plans list, plan detail, signup, site settings (name, logo) | Landing Domain (and Panel Domain) |
+| `/api/health` | anyone | Admin and Client Panel Domains (and 127.0.0.1) |
+| `/api/auth/*` | anyone (login, logout, password reset, email verify); admin login only on the Admin Panel Domain, client login only on the Client Panel Domain | Admin and Client Panel Domains, with host-only session cookies per domain |
+| `/api/admin/*` | role `admin`; API also requires `Host == LPANEL_ADMIN_DOMAIN` | Admin Panel Domain only |
+| `/api/client/*` | role `client`, always scoped to the caller's own accounts | Client Panel Domain |
+| `/api/public/*` | anyone: plans list, plan detail, signup, site settings (name, logo) | Landing Domain (and Admin and Client Panel Domains) |
 
 ---
 
 ## M0 — Repo skeleton
 
 - [ ] **T0.1 Monorepo scaffold and CI**
-  Create `agent/` as a Cargo workspace with `crates/proto` (lib), `crates/agent` (binary `lpanel-agent`) and `crates/node` (binary `lpanel-node`, hello-world `serve` plus `/health` on `LPANEL_NODE_HEALTH_LISTEN`), `api/` (uv project, distribution `lpanel`, console script `lpanel`), `web/` (Vite Vue TS with **two** build targets, `panel` and `landing`, so that `npm run build` writes `dist/panel/` and `dist/landing/`), `tests/e2e/`. Add `.github/workflows/ci.yml` running the agent/API/web command blocks from AGENTS.md on push and PR, plus `.editorconfig`. Keep the existing installer files, README and workflows.
+  Create `agent/` as a Cargo workspace with `crates/proto` (lib), `crates/agent` (binary `lpanel-agent`) and `crates/node` (binary `lpanel-node`, hello-world `serve` plus `/health` on `LPANEL_NODE_HEALTH_LISTEN`), `api/` (uv project, distribution `lpanel`, console script `lpanel`), `web/` (Vite Vue TS with **three** build entries, `admin`, `panel` for clients and `landing`, so that `npm run build` writes `dist/admin/`, `dist/panel/` and `dist/landing/`), `tests/e2e/`. Add `.github/workflows/ci.yml` running the agent/API/web command blocks from AGENTS.md on push and PR, plus `.editorconfig`. Keep the existing installer files, README and workflows.
   *Done when:* CI is green on hello-world versions of each component, `GET /api/health` returns the release version as described in the installer contract, and `scripts/build-release.sh 0.0.1 amd64` produces a tarball locally (if the toolchains are available).
 
 ## M1 — Agent foundation
@@ -192,8 +196,8 @@ Added in M12–M17:
   Async client for the agent socket (request IDs, timeout, typed errors that map protocol error codes to exceptions). `FakeAgent` test fixture that records calls and returns scripted results.
 
 - [ ] **T5.3 Auth and roles**
-  argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use).
-  *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, and reset-token reuse.
+  argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use). Admin login is allowed only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`; session cookies are host-only per domain (no `Domain` attribute), `HttpOnly; Secure; SameSite=Lax`. The API itself rejects `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`, even with a valid admin session.
+  *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, reset-token reuse, each role trying to log in on the wrong domain, host-only cookie attributes, and admin API requests with a valid admin session but the wrong Host.
 
 - [ ] **T5.4 Jobs and audit log**
   A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
@@ -232,17 +236,17 @@ Added in M12–M17:
 ## M7 — CLI
 
 - [ ] **T7.1 Full `lpanel` CLI (Typer)**
-  Runs as root on the server and uses the same service layer as the API. Commands: `admin create|reset-password`, `user list|disable`, `plan list|add`, `order list|approve|reject`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `mail test`, `rebuild`, `doctor` (checks the agent socket, services, nginx config, DNS of the three system domains, certificate expiry, disk space, update status).
+  Runs as root on the server and uses the same service layer as the API. Commands: `admin create|reset-password`, `user list|disable`, `plan list|add`, `order list|approve|reject`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `mail test`, `rebuild`, `doctor` (checks the agent socket, services, nginx config, DNS of the four system domains and the account portal when configured, certificate expiry, disk space, update status).
 
 ## M8 — Web UI *(parallel OK after T5.3)*
 
 - [ ] **T8.1 Shared scaffold**
-  Two Vite entries (`src/panel`, `src/landing`) sharing `src/shared` (API client generated from OpenAPI via `npm run gen:api`, UI components, form validation). Panel: Vue Router (history mode), Pinia, login page, auth guard that routes admins to `/admin` and clients to `/`, toast notifications, and a job-progress component.
+  Three Vite entries (`src/admin`, `src/panel` for clients, `src/landing`) sharing `src/shared` (API client generated from OpenAPI via `npm run gen:api`, UI components, form validation), producing `dist/admin/`, `dist/panel/` and `dist/landing/`. Admin and client apps each use Vue Router (history mode), Pinia, their own login page and role guard on their respective domains, toast notifications, and a job-progress component.
 
-- [ ] **T8.2 Admin panel (`/admin/*`)**
-  Dashboard (system info, service status, update banner), Clients, Orders (approve/reject), Plans (CRUD, drag to reorder), Accounts, Sites (PHP and alias editing, "Issue SSL"), Databases (show the generated password once, with a copy button), Updates (current and latest version, channel, "Check now", "Update now" with progress and reconnect), Audit log, Jobs.
+- [ ] **T8.2 Admin app (Admin Panel Domain)**
+  Serve the admin SPA at `https://<admin>/` (`LPANEL_ADMIN_DOMAIN`). Dashboard (system info, service status, update banner), Clients, Orders (approve/reject), Plans (CRUD, drag to reorder), Accounts, Sites (PHP and alias editing, "Issue SSL"), Databases (show the generated password once, with a copy button), Updates (current and latest version, channel, "Check now", "Update now" with progress and reconnect), Audit log, Jobs.
 
-- [ ] **T8.3 Client panel (`/*`)**
+- [ ] **T8.3 Client panel (`/*` on the Client Panel Domain)**
   Overview (plan, usage against limits), Sites, Databases, SSL, Profile and password, and "Upgrade plan" (creates an order).
 
 - [ ] **T8.4 Landing page**
@@ -262,8 +266,9 @@ Added in M12–M17:
 
 - [ ] **T9.4 E2E tests**
   `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
-  - install with the three domains
-  - admin login
+  - install with distinct Admin Panel, Client Panel, Mail Server Host and Landing Page domains
+  - admin login at `https://<admin>/` and client login at `https://<panel>/`; each role's login is rejected on the other domain
+  - host-only session cookies stay on their respective domains; `/api/admin/*` is rejected on the client domain, and the API itself rejects a wrong Host even with a valid admin session
   - creating a plan, which then shows on the landing page
   - client signup, email verification (captured through a fake SMTP sink), admin approval, and the provisioned site serving its placeholder
   - client creating a database within the plan limit and being refused above it
@@ -272,6 +277,9 @@ Added in M12–M17:
   - `lpanel-update --rollback`
 
   Document how to run it locally.
+
+- [x] **T9.5 Installer documentation sync**
+  Update `AGENTS.md`, this plan, `README.md` and `docs/LICENSING.md` for separate admin/client domains, three web apps and the author account-portal install; mirror the licensing document in `Lpanel-Account/docs/CONTRACT.md`. Documentation only; leave installer scripts unchanged.
 
 ## M10 — Additional servers: app / web / lb (v1.1) *(read `docs/NODES.md` first)*
 
@@ -504,15 +512,16 @@ Added in M12–M17:
 
 ## Definition of done for v1
 
-On a fresh Debian 12 VM, `install.sh` activates a license key against the account portal (or the fake portal in E2E), asks for the Panel Domain, Mail Server Host and Landing Page Domain, and produces:
-- an admin panel at `https://<panel>/admin`
+On a fresh Debian 12 VM, `install.sh` activates a license key against the account portal (or the fake portal in E2E), asks for the Admin Panel Domain, Client Panel Domain, Mail Server Host and Landing Page Domain, and produces:
+
+- an admin SPA at `https://<admin>/` (`LPANEL_ADMIN_DOMAIN`)
 - a client panel at `https://<panel>/`
 - a landing page at `https://<landing>/` listing the admin's plans
 - panel email delivered through Postfix on `<mail host>`
 - phpMyAdmin single sign-on, and one-click WordPress, Laravel and Joomla installs
 - a License page showing the subscription. An expired license restricts new provisioning but never takes clients' sites down, and renewing on the portal (same key) restores everything
 
-A visitor can sign up, the admin approves, and the client logs in and manages a site and a database within plan limits. A forced bad config never takes down nginx. `lpanel rebuild` regenerates everything from the DB. A new GitHub release is picked up automatically, and a broken release rolls back by itself. The E2E suite passes.
+A visitor can sign up, the admin approves, and the client logs in and manages a site and a database within plan limits. Admin and client logins work only on their respective domains, with host-only session cookies. `/api/admin/*` requires role `admin` and `Host == LPANEL_ADMIN_DOMAIN`, enforced by the API itself. The web build produces `dist/admin/`, `dist/panel/` and `dist/landing/`. A forced bad config never takes down nginx. `lpanel rebuild` regenerates everything from the DB. A new GitHub release is picked up automatically, and a broken release rolls back by itself. The E2E suite passes.
 
 ## Definition of done for v1.1 (M10) and v1.2 (M11)
 

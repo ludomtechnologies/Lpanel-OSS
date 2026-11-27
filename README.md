@@ -16,11 +16,12 @@ An open-source web hosting control panel with an admin panel, a client panel and
 - A **fresh** server running Debian 12/13 or Ubuntu 24.04/26.04 LTS (x86_64 or arm64)
 - 1 GB RAM or more, and 5 GB free disk
 - Root access
-- Three DNS names pointing at the server's IP (A records), ideally set up before you install:
+- Four distinct DNS names pointing at the server's IP (A records), ideally set up before you install:
 
 | Asked by the installer | Example | Used for |
 |---|---|---|
-| **Panel Domain** | `panel.domain.com` | Admin panel (`/admin`) and client panel (`/`) |
+| **Admin Panel Domain** | `admin.domain.com` | Admin panel and staff login at `/` |
+| **Client Panel Domain** | `panel.domain.com` | Client panel and client login at `/` |
 | **Mail Server Host** | `mail.domain.com` | SMTP hostname. Panel email (signups, password resets, invoices) is sent from here |
 | **Landing Page Domain** | `domain.com` | Public site showing your plans, packages and signup |
 
@@ -37,8 +38,9 @@ The installer first asks what to install on this server:
 2. **Additional server**: a separate VM that links to your panel as a Node.js app server, an extra PHP web server and/or a load balancer (see [Additional servers](#additional-servers))
 
 For a panel server it asks for:
+
 - your **license key**, from the account portal → Licenses
-- the three domains
+- the **Admin Panel Domain**, **Client Panel Domain**, **Mail Server Host** and **Landing Page Domain**
 - the **PHP web server** for client sites: nginx + PHP-FPM, or OpenLiteSpeed
 
 It checks DNS and activates the license, shows a summary and asks you to confirm. It then:
@@ -54,11 +56,28 @@ Non-interactive install:
 
 ```bash
 sudo bash install.sh --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
-     --panel-domain panel.domain.com --mail-host mail.domain.com --landing-domain domain.com \
+     --admin-domain admin.domain.com --panel-domain panel.domain.com \
+     --mail-host mail.domain.com --landing-domain domain.com \
      --web-stack fpm --admin-email you@domain.com --yes
 ```
 
 Other options: `--channel beta`, `--version X.Y.Z`, `--no-auto-update`, `--skip-ssl`. Run `bash install.sh --help` for the full list.
+
+## Author install
+
+The Lpanel author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:
+
+```bash
+sudo bash install.sh --with-account-portal \
+     --signing-key /root/lpanel-signing.key \
+     --account-domain account.domain.com --author-email you@domain.com \
+     --admin-domain admin.domain.com --panel-domain panel.domain.com \
+     --mail-host mail.domain.com --landing-domain domain.com
+```
+
+Before tagging the Lpanel release, commit the Ed25519 signing key's **public key** as `packaging/license-keys/<kid>.pem`. Keep the private PEM key outside the repo. The installer asks for a GitHub token with read-only Contents access to `Lpanel-Account` (or reads `LPANEL_ACCOUNT_GITHUB_TOKEN` from its environment); the portal must provide its `deploy/cohost/` scripts. Point the additional account domain at this server too. No existing license key is needed: the local portal issues and activates a lifetime author license for this server.
+
+Use `sudo lpanel-account-update --check` to check for portal updates and `sudo lpanel-account-update` to apply them. See [Author server](docs/LICENSING.md#author-server) for bootstrap details and the signing-key risk of hosting customer sites and the portal together.
 
 ## Additional servers
 

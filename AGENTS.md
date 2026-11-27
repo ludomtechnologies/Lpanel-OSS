@@ -6,7 +6,8 @@ Read `PLAN.md` before starting any task. Work on **one task ID at a time** (e.g.
 ## Architecture (do not change without an explicit instruction)
 
 ```
-Panel Domain   (panel.example.com) ─┐
+Admin Domain   (admin.example.com) ─┐
+Client Domain  (panel.example.com) ─┤
 Landing Domain (example.com)       ─┼─HTTPS─> nginx ──/api/──> api (Python/FastAPI, user "lpanel", 127.0.0.1:8090)
 Mail Host      (mail.example.com)  ─┘                             │  JSON-lines over Unix socket
                                                                   ▼
@@ -21,8 +22,9 @@ panel nginx ──TLS :8088 (via-panel ingress)──> node nginx ──> client
 
 - `agent/` — Rust **Cargo workspace**: `crates/proto` (shared JSON envelope, op types, validation), `crates/agent` → binary `lpanel-agent` (panel server), `crates/node` → binary `lpanel-node` (Node app servers; see `docs/NODES.md`). `lpanel-agent`: The **only** long-running component that runs as root. It runs a fixed allowlist of operations, validates every input, renders all config files for **hosted customer sites** from its own embedded templates, and never accepts file paths, file contents, or shell fragments from callers.
 - `api/` — Python 3.12, FastAPI, SQLAlchemy 2, Alembic. Python package and distribution name: **`lpanel`**. Runs unprivileged as user `lpanel`. Its SQLite DB is the **source of truth** for panel state. It also provides the `lpanel` CLI (Typer) as a console script.
-- `web/` — Vue 3 + Vite + TypeScript + Pinia. **Two apps** from one project:
-  - `web/src/panel/` → `web/dist/panel/`: served at the Panel Domain. The admin panel lives under `/admin/*`, the client panel under `/*`. Same login page, different role.
+- `web/` — Vue 3 + Vite + TypeScript + Pinia. **Three apps** from one project:
+  - `web/src/admin/` → `web/dist/admin/`: admin SPA, served at the Admin Panel Domain (`LPANEL_ADMIN_DOMAIN`), starting at `/` with its own login.
+  - `web/src/panel/` → `web/dist/panel/`: client SPA, served at the Client Panel Domain (`LPANEL_PANEL_DOMAIN`), starting at `/` with its own login.
   - `web/src/landing/` → `web/dist/landing/`: served at the Landing Page Domain. It shows plans and packages (from `/api/public/*`) and handles signup.
 - `install.sh`, `scripts/`, `packaging/`, `.github/workflows/release.yml` — **installer, auto-updater and release pipeline. These already exist.** See "Installer contract" before changing anything they depend on.
 - `docs/LICENSING.md` — **SaaS licensing** (account portal contract, license token, panel states), mirrored verbatim in `Lpanel-Account/docs/CONTRACT.md`. Keep both documents and both copies of `docs/contract-fixtures/` identical. T12.3 and account T2.4 test those shared request/response fixtures. The account portal itself lives in the separate private repo `Lpanel-Account`.
@@ -56,11 +58,12 @@ The release pipeline (`scripts/build-release.sh`) and `scripts/lpanel-activate` 
 | CLI as root | When the `lpanel` CLI runs as root, it must do all DB access as the `lpanel` user (re-exec itself via `runuser -u lpanel` or drop privileges first), so SQLite and WAL files stay owned by `lpanel`. Agent calls work either way. |
 | `lpanel doctor` | Human-readable health report. Exits non-zero if something is broken. |
 | `GET /api/health` | Unauthenticated, returns `{"status":"ok","version":"<VERSION>"}`. The version must be the **exact** contents of the release's `VERSION` file, read from `Path(sys.prefix).parent / "VERSION"` (the venv lives inside the release dir). Fall back to `"dev"` when that file is missing. Don't use the wheel's metadata version, because PEP 440 normalizes `1.5.0-beta.1` to `1.5.0b1` and the post-update health check would fail. |
-| Config | All settings come from env (`/etc/lpanel/lpanel.conf` and `/etc/lpanel/secrets.env` via systemd `EnvironmentFile`). Use pydantic-settings with the `LPANEL_` prefix. Keys already in use: `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, `LPANEL_ADMIN_EMAIL`, `LPANEL_PUBLIC_IP`, `LPANEL_DB_URL`, `LPANEL_AGENT_SOCKET`, `LPANEL_API_LISTEN`, `LPANEL_SMTP_HOST`, `LPANEL_SMTP_PORT`, `LPANEL_SMTP_FROM`, `LPANEL_SECRET_KEY`, `LPANEL_REPO`, `LPANEL_UPDATE_CHANNEL`, `LPANEL_AUTO_UPDATE`. |
+| Config | All settings come from env (`/etc/lpanel/lpanel.conf` and `/etc/lpanel/secrets.env` via systemd `EnvironmentFile`). Use pydantic-settings with the `LPANEL_` prefix. Keys already in use: `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, `LPANEL_ADMIN_EMAIL`, `LPANEL_PUBLIC_IP`, `LPANEL_DB_URL`, `LPANEL_AGENT_SOCKET`, `LPANEL_API_LISTEN`, `LPANEL_SMTP_HOST`, `LPANEL_SMTP_PORT`, `LPANEL_SMTP_FROM`, `LPANEL_SECRET_KEY`, `LPANEL_REPO`, `LPANEL_UPDATE_CHANNEL`, `LPANEL_AUTO_UPDATE`. Author installs also use `LPANEL_ACCOUNT_PORTAL_DOMAIN` (empty otherwise), `LPANEL_ACCOUNT_PORTAL_UPSTREAM_API` (default `127.0.0.1:8200`) and `LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB` (default `127.0.0.1:8201`) in `lpanel.conf`. |
 | Update status | `/var/lib/lpanel/update-status.json` (written by `lpanel-update`) is shown read-only in the admin panel. |
-| Web build | `cd web && npm ci && npm run build` produces `dist/panel/index.html` and `dist/landing/index.html`. The SPAs use history-mode routing (nginx falls back to `index.html`). |
+| Web build | `cd web && npm ci && npm run build` produces `dist/admin/index.html`, `dist/panel/index.html` (clients) and `dist/landing/index.html`. The admin SPA is served at `LPANEL_ADMIN_DOMAIN`, the client SPA at `LPANEL_PANEL_DOMAIN`, and the landing SPA at `LPANEL_LANDING_DOMAIN`. The SPAs use history-mode routing (nginx falls back to `index.html`). |
+| Admin API and sessions | The API must reject `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`, in addition to requiring role `admin`; nginx filtering alone is insufficient. Admin login is allowed only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`. Session cookies are host-only per domain (omit the `Domain` attribute), with `HttpOnly; Secure; SameSite=Lax`. |
 | Public API | The landing page may only call `/api/public/*`. nginx only proxies that prefix on the Landing Domain. |
-| System vhosts | nginx configs for the three system domains are owned by `scripts/lpanel-system`. The agent must never write `/etc/nginx/conf.d/lpanel-*.conf`. Hosted sites go in `/etc/nginx/lpanel/sites/`. |
+| System vhosts | `scripts/lpanel-system` owns `/etc/nginx/conf.d/lpanel-00-default.conf`, `lpanel-admin.conf` (Admin Panel Domain), `lpanel-panel.conf` (Client Panel Domain), `lpanel-landing.conf`, `lpanel-mail.conf` and, on author installs, `lpanel-account.conf` (Account Portal Domain). The agent must never write `/etc/nginx/conf.d/lpanel-*.conf`. Hosted sites go in `/etc/nginx/lpanel/sites/`. |
 | Systemd units | Live in `packaging/systemd/panel/` and `packaging/systemd/node/`. `lpanel-activate` installs the set matching `LPANEL_ROLE` on every update and enables every `.timer` in it. Client app units (`lpanel-app-*.service`) are written by `lpanel-node` into `/etc/systemd/system/` and are never part of a release. |
 
 ## Commands — run these before finishing a task
@@ -101,8 +104,8 @@ The sandbox has no root and no systemd. The agent is designed for this:
 4. Never put secrets in argv (they show up in `ps`). Pass them on stdin, or use a client library (e.g. `mysql_async` for MariaDB).
 5. Config changes are transactional: back up the old file, write the new one atomically (temp file, fsync, rename), run the validator (`nginx -t`, `php-fpm<ver> -t`), reload, and restore the backup on any failure.
 6. The agent socket checks peer credentials (`SO_PEERCRED`). Only uid 0 and the `lpanel` uid are accepted.
-7. API: argon2id password hashes. Session cookies are `HttpOnly; Secure; SameSite=Lax` and scoped to the Panel Domain. Every state-changing request needs a CSRF token. Login and signup are rate-limited.
-8. Authorization: every admin route requires role `admin`. Every client route filters by the logged-in client's own accounts. Write a test showing client A cannot read or change client B's resources.
+7. API: argon2id password hashes. Session cookies are `HttpOnly; Secure; SameSite=Lax` and host-only per domain (no `Domain` attribute). Admin login is only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`. Every state-changing request needs a CSRF token. Login and signup are rate-limited.
+8. Authorization: every admin route requires role `admin`, and the API itself rejects `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`. Every client route filters by the logged-in client's own accounts. Write tests for the admin Host check and showing client A cannot read or change client B's resources.
 9. Every state-changing API action writes an `audit_log` row.
 10. Panel ↔ node traffic is mutual TLS only. The panel verifies the node certificate by its **pinned fingerprint** (stored at join), not by hostname. The node accepts only panel-CA client certs with CN `lpanel-panel`. No plain-HTTP fallback, ever.
 11. Client apps never run as root, and never as the `lpanel-node` agent's user. Each app gets its own systemd unit with resource limits from the plan. Builds run in a limited `systemd-run` scope as the app's user.

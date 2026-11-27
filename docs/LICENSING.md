@@ -40,7 +40,7 @@ The HMAC lookup input is this canonical form. Store `key_hmac` (HMAC-SHA256 with
 
 ## Activation and checks (contract between panel and portal)
 
-All endpoints are on the account portal, over HTTPS, JSON.
+All endpoints are on the account portal and use JSON. Remote requests use HTTPS; the author-server bootstrap described below uses only the local loopback API before certificate issuance.
 
 These endpoints use no browser session and no CSRF. Authenticate with the key and fingerprint. Rate limits are **10/min per IP and 30/hour per canonical key**, stored in PostgreSQL across API workers (key buckets use HMAC, not plaintext). There is no equal-response-time requirement for unknown keys (404) versus wrong fingerprints (409).
 
@@ -154,13 +154,44 @@ Never taking clients' websites offline is deliberate. Your customers' customers 
 - Only `account author create` can create the author role; it reads the password from stdin. First author login must enroll TOTP before any author page works. Author sessions expire after 30 minutes idle. `account author reset-2fa` clears TOTP, forces re-enrollment and revokes author sessions. Any password change/reset revokes all sessions for that user. Persist `login_history(id, user_id, ip, user_agent, success, at)`, `users.terms_version` and `users.terms_accepted_at`.
 - The planned `deploy/compose.yml` includes a `worker` service running `account worker`: expiry reminders, email outbox with retries/backoff and T6.2 monitoring alerts. Dedupe reminders by `notifications_sent(license_id, kind, period_end)` UNIQUE, committed with outbox insertion. Host cron runs `deploy/backup.sh` for nightly age-encrypted DB backups to S3-compatible storage.
 - `ACCOUNT_DATA_KEY`, `ACCOUNT_KEY_PEPPER`, the private signing key and the age identity are **NEVER inside the backup**. Store offline recovery copies in a password manager and on paper. T6.1 must prove database restore, key lookup/decryption, token signing/verification and backup decryption using those offline copies.
-- Every portal deployment command uses `docker compose --env-file deploy/.env -f deploy/compose.yml`. Bootstrap: create `.env` → `run --rm api account signing-key generate` (mounted secrets volume, 0600) → `up -d` → `exec api account author create --email ...` (password on stdin). Account README contains the full planned commands; all panel endpoints return 503 `not_configured` until the signer exists.
+- Standalone portal deployment commands use `docker compose --env-file deploy/.env -f deploy/compose.yml`. Bootstrap: create `.env` → `run --rm api account signing-key generate` (mounted secrets volume, 0600) → `up -d` → `exec api account author create --email ...` (password on stdin). Account README contains the full planned commands; all panel endpoints return 503 `not_configured` until the signer exists. The co-hosted author install uses the `deploy/cohost/` scripts described below.
+
+## Author server
+
+The author can host Lpanel and the account/licensing portal on the same server with `install.sh --with-account-portal`. The portal remains a separate private project; this mode installs Docker and clones `Lpanel-Account` into `/opt/lpanel-account/src`, using its `deploy/cohost/{install,author,license,update}.sh` scripts. Those scripts must exist in the private repo before this install can work. nginx, managed by `lpanel-system`, terminates HTTPS for a distinct Account Portal Domain and proxies `/api/` to `127.0.0.1:8200` and `/` to `127.0.0.1:8201`. These are configured in `/etc/lpanel/lpanel.conf` as `LPANEL_ACCOUNT_PORTAL_DOMAIN`, `LPANEL_ACCOUNT_PORTAL_UPSTREAM_API` and `LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB`.
+
+Prepare an Ed25519 private signing key in PEM format outside the repo. **Its matching public key must be committed as `packaging/license-keys/<kid>.pem` BEFORE the Lpanel release is tagged**, with `<kid>` matching the portal signer's protected JWS header. The installer checks that the selected release trusts the supplied key and refuses to proceed otherwise. Never commit the private key. The existing offline verification and signing-key rotation rules apply to author installs too.
+
+After downloading `install.sh`, run:
+
+```bash
+sudo bash install.sh --with-account-portal \
+     --signing-key /root/lpanel-signing.key \
+     --account-domain account.example.com --author-email you@example.com \
+     --admin-domain admin.example.com --panel-domain panel.example.com \
+     --mail-host mail.example.com --landing-domain example.com
+```
+
+All five domains must be distinct and point to the server for certificate issuance. The installer prompts for a GitHub token with read-only Contents access to the private repo, or reads it from `LPANEL_ACCOUNT_GITHUB_TOKEN` in its environment. It stores the token in `/etc/lpanel-account/github.token` and copies the private signing key to `/etc/lpanel-account/secrets/signing.key`, both root-only (0600). Portal configuration lives in `/etc/lpanel-account` and data in `/var/lib/lpanel-account`. The author login is created locally; first login at `https://<account>/author` requires TOTP enrollment.
+
+No pre-existing license key is required. The installer calls the portal's local `deploy/cohost/license.sh issue-author` command with the author email and this server's fingerprint to issue a lifetime author license. It then activates that license through the loopback API at `http://127.0.0.1:8200`, before the public HTTPS certificate exists, and stores the canonical key and signed token in the usual panel locations. This HTTP bootstrap is local to the author server; remote activation and refresh use the portal's HTTPS URL. A lifetime license has no subscription expiry, but its signed tokens still expire within 30 days and need normal refreshes.
+
+Update the portal separately from Lpanel:
+
+```bash
+sudo lpanel-account-update --check   # check the private repo for new commits
+sudo lpanel-account-update           # fast-forward and redeploy the portal
+```
+
+The updater uses the saved read-only GitHub token and calls `deploy/cohost/update.sh` to build, migrate, restart and health-check the portal. On failure it restores the previous code revision and attempts to redeploy it. Its log is `/var/log/lpanel/account-update.log`.
+
+**A compromise of this hosting server can expose the private signing key**, allowing an attacker to forge license tokens trusted by released panels. Consider moving the portal to its own VPS later. The migration requires only pointing the existing Account Portal Domain's DNS to that VPS and restoring the portal DB onto a deployment provisioned with the existing secrets from offline recovery copies; panels keep the same portal URL and license keys. The DB backup does not contain the signing key, data key or pepper, so preserve those recovery copies separately as required above.
 
 ## The admin opens their site to clients
 
 After installing (license active), the admin:
 
-1. logs in at `https://<panel>/admin`
+1. logs in at `https://<admin>/` (`LPANEL_ADMIN_DOMAIN`); clients use `https://<panel>/` (`LPANEL_PANEL_DOMAIN`)
 2. sets branding, plans and limits, SMTP sender and terms
 3. turns on **"Open signups"**. The landing page shows a "Coming soon" page until this is on.
 
