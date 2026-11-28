@@ -29,7 +29,7 @@ git push origin v0.1.0
 The `Release` workflow then:
 1. checks the tag is semver,
 2. builds and tests the web app, then the agent and API on amd64 and arm64 runners,
-3. packages `lpanel-<version>-linux-<arch>.tar.gz` for each architecture,
+3. installs the packaged API wheels offline and runs `lpanel db migrate` twice against a temporary SQLite database on each architecture before uploading its tarball,
 4. writes `SHA256SUMS` (also covering `install.sh`) and signs it if `MINISIGN_KEY` is set,
 5. publishes the GitHub release with generated notes.
 

@@ -133,7 +133,7 @@ Added in M12–M17:
 
 ## M0 — Repo skeleton
 
-- [ ] **T0.1 Monorepo scaffold and CI**
+- [x] **T0.1 Monorepo scaffold and CI**
   Create `agent/` as a Cargo workspace with `crates/proto` (lib), `crates/agent` (binary `lpanel-agent`) and `crates/node` (binary `lpanel-node`, hello-world `serve` plus `/health` on `LPANEL_NODE_HEALTH_LISTEN`), `api/` (uv project, distribution `lpanel`, console script `lpanel`), `web/` (Vite Vue TS with **three** build entries, `admin`, `panel` for clients and `landing`, so that `npm run build` writes `dist/admin/`, `dist/panel/` and `dist/landing/`), `tests/e2e/`. Add `.github/workflows/ci.yml` running the agent/API/web command blocks from AGENTS.md on push and PR, plus `.editorconfig`. Keep the existing installer files, README and workflows.
   *Done when:* CI is green on hello-world versions of each component, `GET /api/health` returns the release version as described in the installer contract, and `scripts/build-release.sh 0.0.1 amd64` produces a tarball locally (if the toolchains are available).
 
@@ -530,3 +530,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 - **v1.1:** an admin links a node in under 5 minutes with one installer run, in both setups: several servers behind one public IP (private network, apps via the panel) and VPSes with their own public IPs (direct). The panel shows live heartbeat status, alerts on outages, and keeps every node on the panel's version.
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
+
+## Follow-ups
+
+- (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
+- (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
+- (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.

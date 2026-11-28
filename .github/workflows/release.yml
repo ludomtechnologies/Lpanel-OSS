@@ -84,15 +84,16 @@ jobs:
       - name: Test agent and API
         run: |
           (cd agent && cargo test --locked)
-          (cd api && uv sync --frozen && uv run pytest -q)
-      - name: Build release tarball
+          (cd api && uv sync --locked --no-cache --no-install-project --no-build && uv run --no-sync python -m pytest -q)
+      - name: Build release tarball and verify panel migration
         env:
           WEB_DIST: ${{ github.workspace }}/web/dist
-        run: scripts/build-release.sh "${{ needs.meta.outputs.version }}" "${{ matrix.arch }}"
+        run: scripts/build-release.sh "${{ needs.meta.outputs.version }}" "${{ matrix.arch }}" --check-activation
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/lpanel-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
           retention-days: 3
 
   publish:

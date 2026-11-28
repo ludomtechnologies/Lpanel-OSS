@@ -1,0 +1,9 @@
+[package]
+name = "lpanel-node"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt"] }

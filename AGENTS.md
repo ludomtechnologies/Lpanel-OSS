@@ -123,6 +123,12 @@ The sandbox has no root and no systemd. The agent is designed for this:
 - Agent ops are named `noun.verb` (`site.create`, `db.delete`). The API service function for an op has the matching name.
 - Keep each change scoped to its task. If you notice a needed change outside the task, list it under "Follow-ups" in your summary instead of doing it.
 
+## Review policy
+
+- Blocking (VERDICT: FAIL) means a security-rule failure or a P1/P2 bug in code added or changed by the task under review.
+- Issues in other components or the other repo, deployment or operations hardening outside the task, missing functionality owned by a later task in PLAN.md, and pre-existing problems the diff does not touch are not blocking. List them under "Follow-ups (not blocking)" in the review and append them to "## Follow-ups" at the end of PLAN.md with the task ID.
+- Do not re-raise an item already listed in PLAN.md Follow-ups unless the diff makes it worse.
+
 ## Task summary format
 
 When you finish a task, reply with:

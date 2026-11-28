@@ -1,0 +1,4 @@
+[package]
+name = "lpanel-agent"
+version.workspace = true
+edition.workspace = true
