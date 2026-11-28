@@ -63,6 +63,8 @@ sudo bash install.sh --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
 
 Other options: `--channel beta`, `--version X.Y.Z`, `--no-auto-update`, `--skip-ssl`. Run `bash install.sh --help` for the full list.
 
+Using Cloudflare? See [Cloudflare setup](docs/CLOUDFLARE.md) for proxied DNS, real client IPs, `--cloudflare-token` / `LPANEL_CLOUDFLARE_TOKEN`, Full (strict) certificates, account-portal WAF rules and upload limits. Mail must stay DNS-only.
+
 ## Author install
 
 The Lpanel author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:

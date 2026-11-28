@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# lpanel-system — nginx vhosts and SSL for Lpanel's own three domains.
+# lpanel-system — system vhosts, SSL and global Cloudflare real client IPs.
 #
 #   lpanel-system render   (re)write the nginx vhosts for the admin panel, client panel, landing page,
 #                          mail host and (author servers only) the account portal
 #   lpanel-system ssl      request/renew Let's Encrypt certificates for domains whose DNS points here
 #   lpanel-system status   show domains, DNS and certificate expiry
+#   lpanel-system cloudflare-ips   refresh trusted Cloudflare ranges and safely reload nginx
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
 set -Eeuo pipefail
@@ -13,9 +14,12 @@ PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 ACME_ROOT=/var/lib/lpanel/acme
 NGINX_DIR=/etc/nginx/conf.d
+NGINX_LOG_DIR=/var/log/nginx
 LE=/etc/letsencrypt/live
 SNAKE_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 SNAKE_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+CF_CACHE=/var/lib/lpanel/cloudflare-ips.txt
+SYSTEM_SSL=/etc/lpanel/ssl/system
 
 log() { printf '[lpanel-system] %s\n' "$*"; }
 die() { printf '[lpanel-system] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -34,9 +38,112 @@ fi
 ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
 API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
 
-cert_for() {  # cert_for NAME -> "fullchain key" (Let's Encrypt if present, else self-signed)
+# Keep these helpers identical in install.sh and scripts/lpanel-system: the
+# installer must also work as a standalone download, before a release exists.
+cloudflare_cidrs() {
+  python3 - "$@" <<'CFPY'
+import ipaddress
+import os
+import stat
+import sys
+
+try:
+    networks = []
+    for index, name in enumerate(sys.argv[1:]):
+        # The API user owns the cache directory, so do not follow links or
+        # trust a file it replaced. Download files are created by this user too.
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="ascii") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("untrusted list ownership or permissions")
+            data = source.read(65537)
+        if len(data) > 65536:
+            raise ValueError("oversized list")
+        lines = data.splitlines()
+        if not lines or len(lines) > 1024:
+            raise ValueError("empty or oversized list")
+        for line in lines:
+            if "/" not in line:
+                raise ValueError("CIDR required")
+            net = ipaddress.ip_network(line, strict=True)
+            if not net.network_address.is_global or not net.broadcast_address.is_global:
+                raise ValueError("non-public range")
+            if len(sys.argv) == 3 and net.version != (4 if index == 0 else 6):
+                raise ValueError("wrong address family")
+            networks.append(net)
+    if {net.version for net in networks} != {4, 6}:
+        raise ValueError("both address families required")
+    print("\n".join(dict.fromkeys(str(net) for net in networks)))
+except (OSError, UnicodeError, ValueError):
+    sys.exit(1)
+CFPY
+}
+
+cloudflare_download() (
+  local tmp
+  tmp="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsS --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 20 --max-filesize 65536 \
+    https://www.cloudflare.com/ips-v4 -o "$tmp/v4" &&
+    curl -fsS --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 20 --max-filesize 65536 \
+      https://www.cloudflare.com/ips-v6 -o "$tmp/v6" &&
+    cloudflare_cidrs "$tmp/v4" "$tmp/v6"
+)
+
+cloudflare_proxied() {
+  local cidrs
+  cidrs="$(cloudflare_cidrs "$CF_CACHE")" || return 1
+  getent ahosts "$1" 2>/dev/null | python3 -c '
+import ipaddress
+import sys
+
+networks = [ipaddress.ip_network(line) for line in sys.argv[1].splitlines()]
+for line in sys.stdin:
+    try:
+        addr = ipaddress.ip_address(line.split()[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if any(addr in net for net in networks):
+            sys.exit(0)
+    except (ValueError, IndexError):
+        pass
+sys.exit(1)
+' "$cidrs"
+}
+
+atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
+  python3 - "$1" "$2" "$3" <<'CFPY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:3])
+fd, temporary = tempfile.mkstemp(prefix=".lpanel-", dir=target.parent)
+try:
+    with os.fdopen(fd, "wb") as output:
+        os.fchmod(output.fileno(), int(sys.argv[3], 8))
+        output.write(source.read_bytes())
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, target)
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+CFPY
+}
+
+cert_for() {  # NAME -> "fullchain key" (Let's Encrypt, manual origin cert, or fallback)
   if [[ -s "$LE/$1/fullchain.pem" && -s "$LE/$1/privkey.pem" ]]; then
     printf '%s %s' "$LE/$1/fullchain.pem" "$LE/$1/privkey.pem"
+  elif [[ -s "$SYSTEM_SSL/$1/fullchain.pem" && -s "$SYSTEM_SSL/$1/privkey.pem" ]]; then
+    printf '%s %s' "$SYSTEM_SSL/$1/fullchain.pem" "$SYSTEM_SSL/$1/privkey.pem"
   else
     printf '%s %s' "$SNAKE_CERT" "$SNAKE_KEY"
   fi
@@ -299,39 +406,134 @@ update_postfix_tls() {
   fi
 }
 
-cmd_render() {
-  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" /var/log/nginx/domains
-  local names=(lpanel-00-default lpanel-panel lpanel-landing lpanel-mail)
-  local stage; stage="$(mktemp -d)"
+render_cloudflare_realip() {
+  printf '# Managed by Lpanel — trust only validated Cloudflare proxy ranges.\n'
+  local cidr
+  while IFS= read -r cidr; do
+    [[ -n "$cidr" ]] && printf 'set_real_ip_from %s;\n' "$cidr"
+  done <"$1"
+  printf 'real_ip_header CF-Connecting-IP;\n'
+}
+
+restore_file() {  # BACKUP TARGET; an absent backup means the target is new
+  if [[ -f "$1" ]]; then atomic_install "$1" "$2" 0644; else rm -f -- "$2"; fi
+}
+
+cmd_cloudflare_ips() (
+  # Serialize with render so config validation/reload and cache promotion agree.
+  exec 9>"$NGINX_DIR/.lpanel-system.lock"
+  flock -x 9
+  local tmp ranges old_ranges target="$NGINX_DIR/lpanel-00-realip.conf" applied=0 committed=0 reload_attempted=0
+  tmp="$(mktemp -d)"
+  cleanup_cloudflare() {
+    if [[ $applied -eq 1 && $committed -eq 0 ]]; then
+      restore_file "$tmp/old-conf" "$target"
+      restore_file "$tmp/old-ips" "$CF_CACHE"
+      if [[ $reload_attempted -eq 1 ]] && nginx -t -q; then systemctl reload nginx || true; fi
+    fi
+    rm -rf -- "$tmp"
+  }
+  trap cleanup_cloudflare EXIT
+  if ! ranges="$(cloudflare_download)"; then
+    log "Cloudflare download failed or contained invalid CIDRs; keeping the last good list"
+    return 1
+  fi
+  printf '%s\n' "$ranges" >"$tmp/ips"
+  render_cloudflare_realip "$tmp/ips" >"$tmp/conf"
+  [[ ! -e "$target" ]] || cp -p -- "$target" "$tmp/old-conf"
+  if old_ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
+    printf '%s\n' "$old_ranges" >"$tmp/old-ips"
+  fi
+  applied=1
+  atomic_install "$tmp/conf" "$target" 0644 || return 1
+  if ! nginx -t -q; then
+    log "nginx rejected Cloudflare ranges; previous config and cache kept"
+    return 1
+  fi
+  mkdir -p -- "$(dirname "$CF_CACHE")"
+  if ! atomic_install "$tmp/ips" "$CF_CACHE" 0644; then
+    return 1
+  fi
+  if systemctl is-active --quiet nginx; then
+    reload_attempted=1
+    if ! systemctl reload nginx; then
+      log "nginx reload failed; restoring previous Cloudflare config and cache"
+      return 1
+    fi
+  fi
+  committed=1
+  log "Cloudflare IP ranges refreshed"
+)
+
+cmd_render() (
+  exec 9>"$NGINX_DIR/.lpanel-system.lock"
+  flock -x 9
+  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" "$NGINX_LOG_DIR/domains"
+  local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
+  local stage bak ranges n old_ranges applied=0 committed=0 cache_changed=0 reload_attempted=0 action=start downloaded=0
+  stage="$(mktemp -d)"
+  bak="$(mktemp -d)"
+  cleanup_render() {
+    if [[ $applied -eq 1 && $committed -eq 0 ]]; then
+      for n in "${names[@]}"; do restore_file "$bak/$n.conf" "$NGINX_DIR/$n.conf"; done
+      if [[ $cache_changed -eq 1 ]]; then restore_file "$bak/ips" "$CF_CACHE"; fi
+      if [[ $reload_attempted -eq 1 ]] && nginx -t -q; then systemctl "$action" nginx || true; fi
+    fi
+    rm -rf -- "$stage" "$bak"
+  }
+  trap cleanup_render EXIT
   render_default >"$stage/lpanel-00-default.conf"
   render_panel   >"$stage/lpanel-panel.conf"
   render_landing >"$stage/lpanel-landing.conf"
   render_mail    >"$stage/lpanel-mail.conf"
-  if [[ -n "$ADMIN" ]]; then names+=(lpanel-admin); render_admin >"$stage/lpanel-admin.conf"; fi
-  if [[ -n "$ACCOUNT" ]]; then names+=(lpanel-account); render_account >"$stage/lpanel-account.conf"; fi
-  # Remove vhosts for domains that are no longer configured
-  [[ -n "$ADMIN" ]]   || rm -f "$NGINX_DIR/lpanel-admin.conf"
-  [[ -n "$ACCOUNT" ]] || rm -f "$NGINX_DIR/lpanel-account.conf"
+  if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf"; fi
+  if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf"; fi
+  if ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
+    printf '%s\n' "$ranges" >"$stage/ips"
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+  elif ranges="$(cloudflare_download)"; then
+    downloaded=1
+    printf '%s\n' "$ranges" >"$stage/ips"
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+  elif [[ -f "$NGINX_DIR/lpanel-00-realip.conf" ]]; then
+    log "Cloudflare ranges unavailable; retaining existing real IP config"
+    cp -p "$NGINX_DIR/lpanel-00-realip.conf" "$stage/"
+  else
+    log "Cloudflare ranges unavailable; no proxy IPs trusted until the next refresh"
+    : >"$stage/ips"
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+  fi
 
-  local bak; bak="$(mktemp -d)"
-  local n
   for n in "${names[@]}"; do
-    [[ -f "$NGINX_DIR/$n.conf" ]] && cp -p "$NGINX_DIR/$n.conf" "$bak/"
-    install -m 0644 "$stage/$n.conf" "$NGINX_DIR/$n.conf"
+    [[ ! -f "$NGINX_DIR/$n.conf" ]] || cp -p "$NGINX_DIR/$n.conf" "$bak/"
+  done
+  applied=1
+  for n in "${names[@]}"; do
+    if [[ -f "$stage/$n.conf" ]]; then
+      atomic_install "$stage/$n.conf" "$NGINX_DIR/$n.conf" 0644 || return 1
+    else
+      rm -f -- "$NGINX_DIR/$n.conf" || return 1
+    fi
   done
   if ! nginx -t -q 2>"$stage/nginx-test.log"; then
-    for n in "${names[@]}"; do
-      if [[ -f "$bak/$n.conf" ]]; then cp -p "$bak/$n.conf" "$NGINX_DIR/$n.conf"; else rm -f "$NGINX_DIR/$n.conf"; fi
-    done
     cat "$stage/nginx-test.log" >&2
-    rm -rf "$stage" "$bak"
-    die "nginx rejected the new config; previous config restored"
+    die "nginx rejected the new config; restoring previous config"
   fi
-  rm -rf "$stage" "$bak"
-  if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl start nginx; fi
+  if [[ $downloaded -eq 1 ]]; then
+    if old_ranges="$(cloudflare_cidrs "$CF_CACHE")"; then printf '%s\n' "$old_ranges" >"$bak/ips"; fi
+    mkdir -p -- "$(dirname "$CF_CACHE")"
+    cache_changed=1
+    atomic_install "$stage/ips" "$CF_CACHE" 0644 || return 1
+  fi
+  if systemctl is-active --quiet nginx; then action=reload; fi
+  reload_attempted=1
+  if ! systemctl "$action" nginx; then
+    die "nginx $action failed; restoring previous config"
+  fi
+  committed=1
   update_postfix_tls
   log "nginx vhosts rendered for ${ADMIN:+$ADMIN, }$PANEL, $LANDING, $MAIL${ACCOUNT:+, $ACCOUNT}"
-}
+)
 
 public_ip() {
   local ip
@@ -344,30 +546,55 @@ points_here() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | 
 
 cmd_ssl() {
   local ip; ip="$(public_ip)"
-  [[ -n "$ip" ]] || die "cannot determine this server's public IP"
-  cmd_render   # make sure the ACME location is being served
+  cmd_render   # make sure the ACME location and global real IP config are served
 
   local email_args=(--register-unsafely-without-email)
   [[ -n "${LPANEL_ADMIN_EMAIL:-}" ]] && email_args=(--email "$LPANEL_ADMIN_EMAIL")
 
-  local failed=0 d names
+  local failed=0 d proxied www_proxied names auth_args err
   local domains=("$PANEL" "$LANDING" "$MAIL")
   [[ -n "$ADMIN" ]] && domains=("$ADMIN" "${domains[@]}")
   [[ -n "$ACCOUNT" ]] && domains+=("$ACCOUNT")
   for d in "${domains[@]}"; do
-    if ! points_here "$d" "$ip"; then
-      log "skipping $d: DNS does not point to $ip yet"; failed=1; continue
+    proxied=0
+    if cloudflare_proxied "$d"; then proxied=1; fi
+    if [[ $proxied -eq 1 ]]; then
+      if [[ "$d" == "$MAIL" ]]; then log "WARNING: mail host $d must be DNS-only in Cloudflare"; fi
+      if [[ ! -s "$ETC/cloudflare.ini" ]]; then
+        log "skipping $d: proxied by Cloudflare; set SSL mode to Full (strict) and provide a token or install a Cloudflare Origin Certificate"
+        failed=1; continue
+      fi
+    elif [[ -z "$ip" ]] || ! points_here "$d" "$ip"; then
+      log "skipping $d: DNS does not point to ${ip:-this server} yet"; failed=1; continue
     fi
     names=(-d "$d")
-    if [[ "$d" == "$LANDING" ]] && points_here "www.$d" "$ip"; then names+=(-d "www.$d"); fi
+    if [[ "$d" == "$LANDING" ]]; then
+      www_proxied=0
+      if cloudflare_proxied "www.$d"; then www_proxied=1; fi
+      if [[ $www_proxied -eq 1 && -s "$ETC/cloudflare.ini" ]]; then
+        names+=(-d "www.$d"); proxied=1
+      elif [[ $www_proxied -eq 1 ]]; then
+        log "skipping www.$d: provide a Cloudflare token or install a Cloudflare Origin Certificate; use Full (strict)"
+        failed=1
+      elif [[ -n "$ip" ]] && points_here "www.$d" "$ip"; then
+        names+=(-d "www.$d")
+      fi
+    fi
+    if [[ $proxied -eq 1 ]]; then
+      auth_args=(--dns-cloudflare --dns-cloudflare-credentials "$ETC/cloudflare.ini")
+    else
+      auth_args=(--webroot -w "$ACME_ROOT")
+    fi
     log "requesting certificate for $d$([[ ${#names[@]} -gt 2 ]] && echo " + www.$d")"
-    if certbot certonly --webroot -w "$ACME_ROOT" --cert-name "$d" "${names[@]}" \
+    err="$(mktemp)"
+    if certbot certonly "${auth_args[@]}" --cert-name "$d" "${names[@]}" \
          --non-interactive --agree-tos "${email_args[@]}" --keep-until-expiring --expand \
-         --deploy-hook "/usr/local/sbin/lpanel-system render" >/dev/null 2>/tmp/lpanel-certbot.err; then
+         --deploy-hook "/usr/local/sbin/lpanel-system render" >/dev/null 2>"$err"; then
       log "certificate ok for $d"
     else
-      log "certificate FAILED for $d: $(tail -n 3 /tmp/lpanel-certbot.err | tr '\n' ' ')"; failed=1
+      log "certificate FAILED for $d: $(tail -n 3 "$err" | tr '\n' ' ')"; failed=1
     fi
+    rm -f -- "$err"
   done
   cmd_render
   return $failed
@@ -376,24 +603,27 @@ cmd_ssl() {
 cmd_status() {
   local ip; ip="$(public_ip)"
   printf 'Server IP: %s\n\n' "${ip:-unknown}"
-  printf '%-36s %-6s %s\n' DOMAIN DNS CERTIFICATE
+  printf '%-36s %-10s %s\n' DOMAIN DNS CERTIFICATE
   local d dns cert
   local list=("$PANEL" "$LANDING" "www.$LANDING" "$MAIL")
   [[ -n "$ADMIN" ]] && list=("$ADMIN" "${list[@]}")
   [[ -n "$ACCOUNT" ]] && list+=("$ACCOUNT")
   for d in "${list[@]}"; do
-    if [[ -n "$ip" ]] && points_here "$d" "$ip"; then dns=ok; else dns=no; fi
+    if cloudflare_proxied "$d"; then dns=cloudflare
+    elif [[ -n "$ip" ]] && points_here "$d" "$ip"; then dns=ok; else dns=no; fi
     local name="$d"; [[ "$d" == "www.$LANDING" ]] && name="$LANDING"
-    if [[ -s "$LE/$name/fullchain.pem" ]] && cert_has_name "$LE/$name/fullchain.pem" "$d"; then
-      cert="Let's Encrypt, expires $(openssl x509 -in "$LE/$name/fullchain.pem" -noout -enddate | cut -d= -f2)"
+    local c k; read -r c k <<<"$(cert_for "$name")"
+    if [[ "$c" != "$SNAKE_CERT" ]] && cert_has_name "$c" "$d"; then
+      cert="certificate expires $(openssl x509 -in "$c" -noout -enddate | cut -d= -f2)"
     else
       cert="self-signed (run: lpanel-system ssl)"
     fi
-    printf '%-36s %-6s %s\n' "$d" "$dns" "$cert"
+    printf '%-36s %-10s %s\n' "$d" "$dns" "$cert"
   done
 }
 
 case "${1:-}" in
+  cloudflare-ips) cmd_cloudflare_ips ;;
   render) cmd_render ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;

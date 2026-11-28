@@ -281,6 +281,9 @@ Added in M12–M17:
 - [x] **T9.5 Installer documentation sync**
   Update `AGENTS.md`, this plan, `README.md` and `docs/LICENSING.md` for separate admin/client domains, three web apps and the author account-portal install; mirror the licensing document in `Lpanel-Account/docs/CONTRACT.md`. Documentation only; leave installer scripts unchanged.
 
+- [x] **T9.6 Cloudflare support**
+  Restore real client IPs globally from validated, cached Cloudflare IPv4/IPv6 ranges with a daily safe refresh. Recognize proxied installer domains, support optional DNS-01 credentials, and document DNS modes, TLS, portal WAF rules, upload limits and per-IP rate limiting. Cover failures and certificate selection in installer tests.
+
 ## M10 — Additional servers: app / web / lb (v1.1) *(read `docs/NODES.md` first)*
 
 - [ ] **T10.1 `lpanel-node` agent: mTLS server and heartbeat**

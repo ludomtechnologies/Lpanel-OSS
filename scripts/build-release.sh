@@ -71,6 +71,9 @@ for app in admin panel landing; do
 done
 
 step "scripts + packaging"
+for unit in lpanel-cloudflare-ips.service lpanel-cloudflare-ips.timer; do
+  [[ -f "$ROOT/packaging/systemd/panel/$unit" ]] || { echo "missing Cloudflare unit $unit" >&2; exit 1; }
+done
 cp -a "$ROOT/scripts" "$STAGE/scripts"
 rm -f "$STAGE/scripts/build-release.sh"
 chmod 0755 "$STAGE/scripts/"lpanel-*

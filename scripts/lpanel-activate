@@ -147,11 +147,12 @@ start_services() {
     systemctl restart lpanel-node-firewall
     systemctl restart lpanel-node
   fi
+  # Render global real-IP trust before enabling its daily refresh timer.
+  if [[ "$ROLE" == panel ]]; then "$PREFIX/current/scripts/lpanel-system" render; fi
   local t
   for t in "$PREFIX/current/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$t" ]] && { systemctl enable --now "$(basename "$t")" >/dev/null 2>&1 || true; }
   done
-  if [[ "$ROLE" == panel ]]; then "$PREFIX/current/scripts/lpanel-system" render; fi
 }
 
 health_check() {

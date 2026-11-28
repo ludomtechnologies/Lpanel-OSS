@@ -74,6 +74,8 @@ Panel server options:
   --no-auto-update          Install, but don't apply updates automatically
   --repo OWNER/NAME         GitHub repo to install from (default: $LPANEL_REPO_DEFAULT)
   --skip-ssl                Don't request Let's Encrypt certificates now
+  --cloudflare-token TOKEN  Cloudflare DNS API token (or env LPANEL_CLOUDFLARE_TOKEN).
+                            Optional hidden prompt when a domain is proxied; used for DNS-01 SSL.
 
 Author install (Lpanel author only; also installs the account/licensing portal):
   --with-account-portal     Install the account portal on this server and give this panel
@@ -121,6 +123,10 @@ ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
 ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_PORT=8201; AUTHOR_PASS=""
 CHANNEL="stable"; WANT_VERSION=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
+CLOUDFLARE_TOKEN="${LPANEL_CLOUDFLARE_TOKEN:-}"
+unset LPANEL_CLOUDFLARE_TOKEN
+CF_CACHE="$VAR/cloudflare-ips.txt"
+CLOUDFLARE_PROXIED=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -152,6 +158,9 @@ while [[ $# -gt 0 ]]; do
     --no-auto-update) AUTO_UPDATE="no"; shift ;;
     --repo)           REPO="${2:-}"; shift 2 ;;
     --skip-ssl)       SKIP_SSL=1; shift ;;
+    --cloudflare-token)
+      [[ -n "${2:-}" ]] || die "--cloudflare-token requires a token"
+      CLOUDFLARE_TOKEN="$2"; shift 2 ;;
     --force)          FORCE=1; shift ;;
     -y|--yes)         ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -167,6 +176,8 @@ done
 [[ -z "$NODE_NETWORK" || "$NODE_NETWORK" == private || "$NODE_NETWORK" == public ]] || die "--node-network must be 'private' or 'public'"
 [[ -z "$NODE_INGRESS" || "$NODE_INGRESS" == via-panel || "$NODE_INGRESS" == direct ]] || die "--node-ingress must be 'via-panel' or 'direct'"
 [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--repo must look like owner/name"
+[[ -z "$CLOUDFLARE_TOKEN" || ( ${#CLOUDFLARE_TOKEN} -le 256 && "$CLOUDFLARE_TOKEN" =~ ^[A-Za-z0-9_-]+$ ) ]] \
+  || die "invalid Cloudflare API token (expected letters, digits, underscores or hyphens)"
 
 # ---------------------------------------------------------------------------
 # Validation helpers
@@ -544,20 +555,169 @@ dns_points_here() {
   getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u | grep -qxF "$ip"
 }
 
+# Keep these helpers identical in install.sh and scripts/lpanel-system: the
+# installer must also work as a standalone download, before a release exists.
+cloudflare_cidrs() {
+  python3 - "$@" <<'CFPY'
+import ipaddress
+import os
+import stat
+import sys
+
+try:
+    networks = []
+    for index, name in enumerate(sys.argv[1:]):
+        # The API user owns the cache directory, so do not follow links or
+        # trust a file it replaced. Download files are created by this user too.
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="ascii") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("untrusted list ownership or permissions")
+            data = source.read(65537)
+        if len(data) > 65536:
+            raise ValueError("oversized list")
+        lines = data.splitlines()
+        if not lines or len(lines) > 1024:
+            raise ValueError("empty or oversized list")
+        for line in lines:
+            if "/" not in line:
+                raise ValueError("CIDR required")
+            net = ipaddress.ip_network(line, strict=True)
+            if not net.network_address.is_global or not net.broadcast_address.is_global:
+                raise ValueError("non-public range")
+            if len(sys.argv) == 3 and net.version != (4 if index == 0 else 6):
+                raise ValueError("wrong address family")
+            networks.append(net)
+    if {net.version for net in networks} != {4, 6}:
+        raise ValueError("both address families required")
+    print("\n".join(dict.fromkeys(str(net) for net in networks)))
+except (OSError, UnicodeError, ValueError):
+    sys.exit(1)
+CFPY
+}
+
+cloudflare_download() (
+  local tmp
+  tmp="$(mktemp -d)" || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsS --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 20 --max-filesize 65536 \
+    https://www.cloudflare.com/ips-v4 -o "$tmp/v4" &&
+    curl -fsS --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 20 --max-filesize 65536 \
+      https://www.cloudflare.com/ips-v6 -o "$tmp/v6" &&
+    cloudflare_cidrs "$tmp/v4" "$tmp/v6"
+)
+
+cloudflare_proxied() {
+  local cidrs
+  cidrs="$(cloudflare_cidrs "$CF_CACHE")" || return 1
+  getent ahosts "$1" 2>/dev/null | python3 -c '
+import ipaddress
+import sys
+
+networks = [ipaddress.ip_network(line) for line in sys.argv[1].splitlines()]
+for line in sys.stdin:
+    try:
+        addr = ipaddress.ip_address(line.split()[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        if any(addr in net for net in networks):
+            sys.exit(0)
+    except (ValueError, IndexError):
+        pass
+sys.exit(1)
+' "$cidrs"
+}
+
+atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
+  python3 - "$1" "$2" "$3" <<'CFPY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:3])
+fd, temporary = tempfile.mkstemp(prefix=".lpanel-", dir=target.parent)
+try:
+    with os.fdopen(fd, "wb") as output:
+        os.fchmod(output.fileno(), int(sys.argv[3], 8))
+        output.write(source.read_bytes())
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, target)
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+CFPY
+}
+
+store_cloudflare_token() (
+  [[ -n "$CLOUDFLARE_TOKEN" ]] || return 0
+  local tmp
+  umask 077
+  tmp="$(mktemp)"
+  trap 'rm -f -- "$tmp"' EXIT
+  # printf is a shell builtin; the token is never passed to a child process.
+  printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_TOKEN" >"$tmp"
+  atomic_install "$tmp" "$ETC/cloudflare.ini" 0600
+)
+
 check_dns() {
   PUBLIC_IP="$(detect_public_ip)"
   [[ -n "$PUBLIC_IP" ]] || { warn "could not detect this server's public IPv4"; PUBLIC_IP="(unknown)"; }
   DNS_STATUS=()
-  local d
-  local names=("$ADMIN_DOMAIN" "$PANEL_DOMAIN" "$LANDING_DOMAIN" "$MAIL_HOST")
+  CLOUDFLARE_PROXIED=0
+  local d ranges tmp
+  if ranges="$(cloudflare_download)"; then
+    mkdir -p -- "$VAR"
+    tmp="$(mktemp)"
+    printf '%s\n' "$ranges" >"$tmp"
+    atomic_install "$tmp" "$CF_CACHE" 0644
+    rm -f -- "$tmp"
+  else
+    warn "Cloudflare ranges could not be refreshed; keeping the last good cached list"
+  fi
+  local names=("$ADMIN_DOMAIN" "$PANEL_DOMAIN" "$LANDING_DOMAIN" "www.$LANDING_DOMAIN" "$MAIL_HOST")
   [[ $WITH_ACCOUNT -eq 1 ]] && names+=("$ACCOUNT_DOMAIN")
   for d in "${names[@]}"; do
-    if [[ "$PUBLIC_IP" != "(unknown)" ]] && dns_points_here "$d" "$PUBLIC_IP"; then
+    if cloudflare_proxied "$d"; then
+      DNS_STATUS+=("$d|cloudflare")
+      CLOUDFLARE_PROXIED=1
+    elif [[ "$PUBLIC_IP" != "(unknown)" ]] && dns_points_here "$d" "$PUBLIC_IP"; then
       DNS_STATUS+=("$d|ok")
     else
       DNS_STATUS+=("$d|missing")
     fi
   done
+}
+
+ask_cloudflare_token() {
+  [[ $CLOUDFLARE_PROXIED -eq 1 && -z "$CLOUDFLARE_TOKEN" && $ASSUME_YES -eq 0 ]] || return 0
+  have_tty || return 0
+  while true; do
+    printf '\nCloudflare DNS API token (optional, hidden; Enter to skip)\n' >"$TTY"
+    IFS= read -rsp '  : ' CLOUDFLARE_TOKEN <"$TTY" 2>"$TTY" || die "no input"
+    printf '\n' >"$TTY"
+    [[ -z "$CLOUDFLARE_TOKEN" || ( ${#CLOUDFLARE_TOKEN} -le 256 && "$CLOUDFLARE_TOKEN" =~ ^[A-Za-z0-9_-]+$ ) ]] && return 0
+    printf '  Invalid token format.\n' >"$TTY"
+  done
+}
+
+cloudflare_guidance() {
+  [[ $CLOUDFLARE_PROXIED -eq 1 ]] || return 0
+  printf '  Cloudflare: set SSL mode to Full (strict).\n'
+  if [[ -n "$CLOUDFLARE_TOKEN" ]]; then
+    printf '  Proxied domains will use DNS-01 certificates with the saved API token.\n'
+  else
+    printf '  Provide a Cloudflare API token or install a Cloudflare Origin Certificate.\n'
+    printf '  The default self-signed certificate does not work with Full (strict).\n'
+  fi
+  printf '  Mail host %s must be DNS-only (grey cloud). See docs/CLOUDFLARE.md.\n' "$MAIL_HOST"
 }
 
 print_summary_and_confirm() {
@@ -586,10 +746,13 @@ print_summary_and_confirm() {
     d="${row%%|*}"; st="${row##*|}"
     if [[ "$st" == ok ]]; then
       printf '    %s✓%s %s -> %s\n' "$C_GREEN" "$C_RESET" "$d" "$PUBLIC_IP"
+    elif [[ "$st" == cloudflare ]]; then
+      printf '    %s✓%s %s: proxied by Cloudflare — OK\n' "$C_GREEN" "$C_RESET" "$d"
     else
       printf '    %s✗%s %s does not resolve to %s yet (a self-signed certificate will be used until it does)\n' "$C_YELLOW" "$C_RESET" "$d" "$PUBLIC_IP"
     fi
   done
+  cloudflare_guidance
   printf '\n'
   if [[ $ASSUME_YES -eq 0 ]]; then
     have_tty || die "no terminal for confirmation; pass --yes"
@@ -608,13 +771,14 @@ install_packages() {
 
   apt-get update -qq
   local pkgs=(
-    ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert
+    ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert python3
     nginx certbot
     mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix
   )
   [[ -n "$LPANEL_PUBKEY" ]] && pkgs+=(minisign)
+  [[ -n "$CLOUDFLARE_TOKEN" ]] && pkgs+=(python3-certbot-dns-cloudflare)
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
   ok "packages installed"
   if [[ "$WEB_STACK" == ols ]]; then install_openlitespeed; fi
@@ -808,6 +972,7 @@ setup_base() {
   install -d -m 0755 "$VAR/acme/.well-known/acme-challenge"
   install -d -m 0750 -o root -g "$SERVICE_USER" "$LOG"
   install -d -m 0755 /var/cache/lpanel
+  store_cloudflare_token
 
   umask 027
   cat >"$ETC/lpanel.conf" <<EOF
@@ -1048,6 +1213,7 @@ ${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
   License        …${LICENSE_KEY: -5} — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
                  (manage it at $ACCOUNT_URL; renewing keeps the same key)
 $(author_done_lines)
+$(cloudflare_guidance)
   Admin username $ADMIN_USER
   Admin password $ADMIN_PASS
   (also saved to /root/lpanel-credentials.txt)
@@ -1081,6 +1247,7 @@ panel_main() {
   ensure_bootstrap_tools
   ask_questions
   check_dns
+  ask_cloudflare_token
   PRIVATE_IPS_STR="$(detect_private_ips)"; PRIVATE_IPS_STR="${PRIVATE_IPS_STR% }"
   print_summary_and_confirm
 
@@ -1139,6 +1306,7 @@ ensure_bootstrap_tools() {
   command -v curl >/dev/null    || need+=(curl)
   command -v jq >/dev/null      || need+=(jq)
   command -v openssl >/dev/null || need+=(openssl)
+  command -v python3 >/dev/null || need+=(python3)
   if [[ ${#need[@]} -gt 0 ]]; then
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates "${need[@]}" >>"$LOG/install.log" 2>&1

@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh Lpanel Cloudflare proxy IP ranges
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/lpanel-system cloudflare-ips
+TimeoutStartSec=2min
+UMask=0022
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
