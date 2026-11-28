@@ -143,7 +143,7 @@ Added in M12–M17:
   tokio Unix-socket server with a configurable path (`LPANEL_AGENT_SOCKET`, default `/run/lpanel/agent.sock`), socket chowned `root:<LPANEL_ALLOWED_USER group>` 0660. Request and response types use serde `deny_unknown_fields`. Add an op dispatch table, a 1 MiB max line length, a per-request timeout, and peer-credential checks (allow uid 0 plus the uid of `LPANEL_ALLOWED_USER`). Implement `system.ping`.
   *Done when:* an integration test connects, pings, and gets a response. Malformed JSON, unknown ops, unknown fields and oversized lines each return the right error code.
 
-- [ ] **T1.2 Validation module**
+- [x] **T1.2 Validation module**
   Implement every rule in "Validation rules" with exhaustive unit tests, including unicode/IDNA cases, path traversal attempts (`../`), NUL bytes, over-long input, and the system-domain exclusion.
 
 - [ ] **T1.3 FsRoot, CommandRunner, transactional writes**
@@ -537,3 +537,4 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
 - (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.
 - (from T1.1 review, for T5.2) Verify that the API client handles startup before the agent socket is ready. The agent's systemd service uses `Type=simple`, so systemd can start the API before the socket is bound.
+- (from T1.2 review, for T2.2/T2.3) P3: DNS names can be 253 bytes. Account for the 255-byte filename limit when deriving nginx config and log filenames with suffixes.

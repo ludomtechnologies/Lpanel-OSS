@@ -1,6 +1,23 @@
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader},
+    path::Path,
+};
+
+use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use serde_json::{Map, Value};
 
 use crate::{ErrorCode, ResponseError};
+
+const RESERVED_USERS: &[&str] = &[
+    "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",
+];
+const LANDING_DOMAIN: &str = "LPANEL_LANDING_DOMAIN";
+const REQUIRED_SYSTEM_DOMAIN_VARS: &[&str] =
+    &["LPANEL_PANEL_DOMAIN", "LPANEL_MAIL_HOST", LANDING_DOMAIN];
+// Older installs serve admin on the panel domain. Only author installs have an account portal.
+const OPTIONAL_SYSTEM_DOMAIN_VARS: &[&str] =
+    &["LPANEL_ADMIN_DOMAIN", "LPANEL_ACCOUNT_PORTAL_DOMAIN"];
 
 pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     if params.is_empty() {
@@ -11,3 +28,221 @@ pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
         "system.ping requires an empty params object",
     ))
 }
+
+fn invalid(message: &'static str) -> ResponseError {
+    ResponseError::new(ErrorCode::Validation, message)
+}
+
+fn is_lowercase_alphanumeric(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+fn account_name(value: &str) -> Result<(), ResponseError> {
+    if RESERVED_USERS.contains(&value) {
+        return Err(invalid("username: reserved account name"));
+    }
+    if !(3..=32).contains(&value.len())
+        || !value.as_bytes()[0].is_ascii_lowercase()
+        || !value.bytes().all(is_lowercase_alphanumeric)
+    {
+        return Err(invalid(
+            "username: expected 3–32 lowercase ASCII letters or digits, starting with a letter",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a hosting account name against the local passwd file.
+pub fn username(value: &str) -> Result<(), ResponseError> {
+    username_at(value, Path::new("/etc/passwd"))
+}
+
+fn username_at(value: &str, passwd_path: &Path) -> Result<(), ResponseError> {
+    account_name(value)?;
+    let read_error = |_| ResponseError::new(ErrorCode::Internal, "cannot read local passwd file");
+    let passwd = fs::File::open(passwd_path).map_err(read_error)?;
+    for line in BufReader::new(passwd).split(b'\n') {
+        let line = line.map_err(read_error)?;
+        let mut fields = line.splitn(4, |&byte| byte == b':');
+        if fields.next() != Some(value.as_bytes()) {
+            continue;
+        }
+        let uid = fields
+            .nth(1)
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<u32>().ok())
+            .ok_or_else(|| ResponseError::new(ErrorCode::Internal, "invalid local passwd UID"))?;
+        if uid < 1000 {
+            return Err(invalid("username: reserved system account"));
+        }
+    }
+    Ok(())
+}
+
+/// Return the canonical ASCII name to use in configuration, paths, and comparisons.
+pub fn domain(value: &str) -> Result<String, ResponseError> {
+    domain_with_env(value, |key| env::var(key))
+}
+
+fn domain_with_env(
+    value: &str,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<String, ResponseError> {
+    let name = normalize_domain(value)?;
+    for &key in REQUIRED_SYSTEM_DOMAIN_VARS
+        .iter()
+        .chain(OPTIONAL_SYSTEM_DOMAIN_VARS)
+    {
+        let config_error = || {
+            ResponseError::new(
+                ErrorCode::Internal,
+                format!("missing or invalid system domain in {key}"),
+            )
+        };
+        let configured = match read_env(key) {
+            Ok(value) if !value.is_empty() => value,
+            Ok(_) | Err(env::VarError::NotPresent)
+                if OPTIONAL_SYSTEM_DOMAIN_VARS.contains(&key) =>
+            {
+                continue;
+            }
+            _ => return Err(config_error()),
+        };
+        let reserved = normalize_system_domain(&configured).map_err(|_| config_error())?;
+        if name == reserved
+            || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(&reserved))
+        {
+            return Err(invalid("domain: reserved system domain"));
+        }
+    }
+    Ok(name)
+}
+
+fn normalize_system_domain(value: &str) -> Result<String, ResponseError> {
+    let normalized = normalize_domain(value);
+    // The installer accepts ASCII DNS names with this shape even if an xn-- label
+    // fails IDNA. Reserve those configured names by their literal DNS spelling.
+    if normalized.is_err()
+        && value.len() <= 253
+        && value
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.len() >= 2 && tld.as_bytes()[0].is_ascii_alphabetic())
+        && value.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            (1..=63).contains(&bytes.len())
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        })
+    {
+        return Ok(value.to_ascii_lowercase());
+    }
+    normalized
+}
+
+fn normalize_domain(value: &str) -> Result<String, ResponseError> {
+    let name = Uts46::new()
+        .to_ascii(
+            value.as_bytes(),
+            AsciiDenyList::STD3,
+            Hyphens::CheckFirstLast,
+            DnsLength::Verify,
+        )
+        .map_err(|_| invalid("domain: invalid DNS name"))?;
+    if !name.contains('.') {
+        return Err(invalid("domain: expected at least two labels"));
+    }
+    if is_ipv4_literal(&name) {
+        return Err(invalid("domain: IP addresses are not allowed"));
+    }
+    Ok(name.into_owned())
+}
+
+fn is_ipv4_literal(name: &str) -> bool {
+    // Browsers also recognize shortened, octal, and hexadecimal IPv4 forms.
+    let labels = name.rsplit('.');
+    let count = labels.clone().count();
+    if count > 4 {
+        return false;
+    }
+    let last_max = u32::MAX >> (8 * (count - 1));
+    labels.enumerate().all(|(index, label)| {
+        let (digits, radix) = if let Some(hex) = label.strip_prefix("0x") {
+            (if hex.is_empty() { "0" } else { hex }, 16)
+        } else if label.starts_with('0') {
+            (label, 8)
+        } else {
+            (label, 10)
+        };
+        let max = if index == 0 { last_max } else { 255 };
+        u32::from_str_radix(digits, radix).is_ok_and(|number| number <= max)
+    })
+}
+
+/// Validate a PHP major.minor version against the local FPM installations.
+pub fn php_version(value: &str) -> Result<(), ResponseError> {
+    php_version_at(value, Path::new("/etc/php"))
+}
+
+fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if value.len() > 255
+        || !value
+            .split_once('.')
+            .is_some_and(|(major, minor)| numeric(major) && numeric(minor))
+    {
+        return Err(invalid("php: expected a major.minor version"));
+    }
+    match fs::metadata(php_root.join(value).join("fpm")) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(invalid("php: FPM version is not installed")),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(invalid("php: FPM version is not installed"))
+        }
+        Err(_) => Err(ResponseError::new(
+            ErrorCode::Internal,
+            "cannot inspect local PHP FPM installation",
+        )),
+    }
+}
+
+/// Validate a database name or database username for the owning hosting account.
+pub fn db_identifier(account: &str, value: &str) -> Result<(), ResponseError> {
+    account_name(account)?;
+    let suffix = value
+        .strip_prefix(account)
+        .and_then(|s| s.strip_prefix('_'));
+    if value.len() > 64
+        || !suffix.is_some_and(|s| {
+            (1..=16).contains(&s.len()) && s.bytes().all(is_lowercase_alphanumeric)
+        })
+    {
+        return Err(invalid(
+            "database identifier: expected account prefix and 1–16 lowercase ASCII letters or digits",
+        ));
+    }
+    Ok(())
+}
+
+pub fn db_password(value: &str) -> Result<(), ResponseError> {
+    if !(16..=128).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|byte| (b' '..=b'~').contains(&byte) && !matches!(byte, b'\'' | b'"' | b'\\'))
+    {
+        return Err(invalid(
+            "database password: expected 16–128 printable ASCII characters without quotes or backslashes",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
