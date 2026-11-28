@@ -317,14 +317,18 @@ server_fingerprint() {  # stable per machine: survives reinstalls, differs betwe
   printf 'lpanel:%s:%s' "$mid" "$uuid" | sha256sum | cut -d' ' -f1
 }
 
-prompt_secret() {  # prompt_secret VAR "Label" "help" — input is not echoed
+prompt_secret() {  # prompt_secret VAR "Label" "help" [validator "error message"]
   local __var="$1" label="$2" help="$3" ans
+  local validator="${4:-}" err="${5:-"This can't be empty."}"
   while true; do
-    printf '\n%s%s%s\n  %s\n  : ' "$C_BOLD" "$label" "$C_RESET" "$help" >"$TTY"
-    IFS= read -rs ans <"$TTY" || die "no input"
+    printf '\n%s%s%s\n  %s\n' "$C_BOLD" "$label" "$C_RESET" "$help" >"$TTY"
+    IFS= read -rsp '  : ' ans <"$TTY" 2>"$TTY" || die "no input"
     printf '\n' >"$TTY"
-    if [[ -n "$ans" ]]; then printf -v "$__var" '%s' "$ans"; return; fi
-    printf '  %sThis can'"'"'t be empty.%s\n' "$C_RED" "$C_RESET" >"$TTY"
+    if [[ -n "$ans" ]] && { [[ -z "$validator" ]] || "$validator" "$ans"; }; then
+      printf -v "$__var" '%s' "$ans"
+      return
+    fi
+    printf '  %s%s%s\n' "$C_RED" "$err" "$C_RESET" >"$TTY"
   done
 }
 
@@ -435,7 +439,8 @@ ask_questions() {
   elif [[ -z "$LICENSE_KEY" ]]; then
     printf '\n%sLicense%s — sign in at %s, open Licenses and copy the key for this server.\n' "$C_BOLD" "$C_RESET" "$ACCOUNT_URL" >"$TTY"
     printf 'One key per server. Renewing keeps the same key.\n' >"$TTY"
-    prompt_value LICENSE_KEY "License key" "Format LPK-XXXXX-XXXXX-XXXXX-XXXXX" "" valid_license_input \
+    prompt_secret LICENSE_KEY "License key" "Format LPK-XXXXX-XXXXX-XXXXX-XXXXX (hidden while typing)" \
+      valid_license_input \
       "That key isn't valid — check for typos (format LPK-XXXXX-XXXXX-XXXXX-XXXXX)."
   fi
   if [[ $WITH_ACCOUNT -eq 0 ]]; then
@@ -566,7 +571,7 @@ print_summary_and_confirm() {
     printf '  Account Portal       https://%s   (author: %s)\n' "$ACCOUNT_DOMAIN" "$AUTHOR_EMAIL"
     printf '  License              lifetime author license, issued by your account portal\n'
   else
-    printf '  License key          %s   (checked with %s next)\n' "$LICENSE_KEY" "$ACCOUNT_URL"
+    printf '  License key          …%s   (checked with %s next)\n' "${LICENSE_KEY: -5}" "$ACCOUNT_URL"
   fi
   if [[ "$WEB_STACK" == ols ]]; then
     printf '  PHP web server       OpenLiteSpeed + LSPHP 8.3 (behind nginx)\n'
@@ -1040,7 +1045,7 @@ ${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
   Landing page   https://$LANDING_DOMAIN/
   Mail host      $MAIL_HOST
 
-  License        $LICENSE_KEY — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
+  License        …${LICENSE_KEY: -5} — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
                  (manage it at $ACCOUNT_URL; renewing keeps the same key)
 $(author_done_lines)
   Admin username $ADMIN_USER

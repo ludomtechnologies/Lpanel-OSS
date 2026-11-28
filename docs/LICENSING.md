@@ -130,11 +130,11 @@ There is no key-discovery endpoint. Panels trust only release-shipped keys. Coor
 4. Switch the portal to sign with the new key and its `kid`.
 5. Drop the old public key in a later Lpanel release, after tokens signed with it no longer need to be trusted.
 
-The portal CLI `account signing-key generate|export-public|rotate` must support preparation without immediately switching the signer. Export the public key into the matching `<kid>.pem`; private keys never enter the public repo.
+The portal CLI `account signing-key generate|export-public|rotate|status` supports preparation without immediately switching the signer. `status` prints the active key ID when the selector, audit record, and key can be verified. Export the public key into the matching `<kid>.pem`; private keys never enter the public repo.
 
 ### Events and audit
 
-`license_events` types are exactly: `created`, `activated`, `activation_denied`, `refreshed`, `refresh_denied`, `deactivated`, `renewed`, `plan_changed`, `expiry_set`, `extended`, `lifetime_granted`, `suspended`, `unsuspended`, `released`, `release_limit_reset`, `label_changed`, `key_regenerated`.
+`license_events` types are exactly: `created`, `activated`, `activation_denied`, `refreshed`, `refresh_denied`, `deactivated`, `renewed`, `plan_changed`, `expiry_set`, `extended`, `lifetime_granted`, `suspended`, `unsuspended`, `released`, `release_limit_reset`, `label_changed`, `key_regenerated`, `key_disclosed`.
 
 Known-license activation/refresh decisions use their success/denial event types. Panel deactivation uses `deactivated`; customer/author portal release uses `released`. Every license state change and license-related author action writes an event and audit row with actor, before/after values and IP, in the same transaction as the change. Unknown-key attempts go to **audit_log only**, action `license_activation_failed`, endpoint, `key_last5` if parseable and IP; never to `license_events`. Author actions unrelated to a license are audit-only. No snapshot contains the plain key.
 
@@ -178,7 +178,7 @@ sudo bash install.sh --with-account-portal \
 
 All five domains must be distinct and point to the server for certificate issuance. The installer prompts for a GitHub token with read-only Contents access to the private repo, or reads it from `LPANEL_ACCOUNT_GITHUB_TOKEN` in its environment. It stores the token in `/etc/lpanel-account/github.token` and copies the private signing key to `/etc/lpanel-account/secrets/signing.key`, both root-only (0600). Portal configuration lives in `/etc/lpanel-account` and data in `/var/lib/lpanel-account`. The author login is created locally; first login at `https://<account>/author` requires TOTP enrollment.
 
-No pre-existing license key is required. The installer calls the portal's local `deploy/cohost/license.sh issue-author` command with the author email and this server's fingerprint to issue a lifetime author license. It then uses `curl --unix-socket /run/lpanel-account/api.sock` to activate through `http://localhost/api/v1/licenses/activate`, before the public HTTPS certificate exists, and stores the canonical key and signed token in the usual panel locations. Remote activation and refresh use the portal's HTTPS URL. A lifetime license has no subscription expiry, but its signed tokens still expire within 30 days and need normal refreshes.
+No pre-existing license key is required. The installer calls the portal's local `deploy/cohost/license.sh issue-author` command with the author email and this server's fingerprint. The command considers only the author's bootstrap licenses for that fingerprint, even after plan changes. It records reuse as a `key_disclosed` event and audit row, refuses suspended or expired bootstrap licenses, and asks the operator to resolve multiple live bootstrap bindings. With no existing bootstrap license to reuse, it issues a lifetime author-bootstrap license. It then uses `curl --unix-socket /run/lpanel-account/api.sock` to activate through `http://localhost/api/v1/licenses/activate`, before the public HTTPS certificate exists, and stores the canonical key and signed token in the usual panel locations. Remote activation and refresh use the portal's HTTPS URL. A lifetime license has no subscription expiry, but its signed tokens still expire within 30 days and need normal refreshes.
 
 Update the portal separately from Lpanel:
 
@@ -188,6 +188,16 @@ sudo lpanel-account-update           # fast-forward and redeploy the portal
 ```
 
 The updater uses the saved read-only GitHub token and calls `deploy/cohost/update.sh` to build, migrate, restart and health-check the portal. On failure it restores the previous code revision and attempts to redeploy it. Its log is `/var/log/lpanel/account-update.log`.
+
+Run `deploy/cohost/signing-key.sh` from the private account checkout to manage co-host signing keys. It runs the CLI in the API container as the API user and reads the installer-generated `account.env`. Pass `--config-dir DIR` to use a directory other than `/etc/lpanel-account`.
+
+```bash
+sudo deploy/cohost/signing-key.sh generate --kid account-2026-02
+sudo deploy/cohost/signing-key.sh export-public --kid account-2026-02 > account-2026-02.pem
+# Switch after the Lpanel release carrying both public keys has rolled out.
+sudo deploy/cohost/signing-key.sh rotate --kid account-2026-02
+sudo deploy/cohost/signing-key.sh status
+```
 
 **A compromise of this hosting server can expose the private signing key**, allowing an attacker to forge license tokens trusted by released panels. Consider moving the portal to its own VPS later. The migration requires only pointing the existing Account Portal Domain's DNS to that VPS and restoring the portal DB onto a deployment provisioned with the existing secrets from offline recovery copies; panels keep the same portal URL and license keys. The DB backup does not contain the signing key, data key or pepper, so preserve those recovery copies separately as required above.
 
