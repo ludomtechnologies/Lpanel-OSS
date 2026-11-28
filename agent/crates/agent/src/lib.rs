@@ -1,0 +1,307 @@
+use std::{future::Future, io, pin::Pin, time::Duration};
+
+use lpanel_proto::{ErrorCode, Request, Response, ResponseError, validate};
+use nix::errno::Errno;
+use serde_json::{Map, Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    task::JoinSet,
+    time::{Instant, sleep, timeout, timeout_at},
+};
+
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 64;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+type Op = fn(
+    &Map<String, Value>,
+) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + '_>>;
+
+const OPERATIONS: &[(&str, Op)] = &[("system.ping", |params| {
+    Box::pin(async move {
+        validate::ping_params(params)?;
+        Ok(json!({"pong": true}))
+    })
+})];
+
+pub async fn serve(listener: UnixListener, allowed_uid: u32) -> io::Result<()> {
+    serve_with_accept(allowed_uid, || async {
+        listener.accept().await.map(|(stream, _)| stream)
+    })
+    .await
+}
+
+async fn serve_with_accept<F: Future<Output = io::Result<UnixStream>>>(
+    allowed_uid: u32,
+    mut accept: impl FnMut() -> F,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        let stream = tokio::select! {
+            result = connections.join_next(), if !connections.is_empty() => {
+                match result {
+                    Some(Ok(Err(error))) => tracing::debug!(%error, "agent connection closed with an I/O error"),
+                    Some(Err(error)) => tracing::warn!(%error, "agent connection task failed"),
+                    _ => {}
+                }
+                continue;
+            }
+            accepted = async { accept().await }, if connections.len() < MAX_CONNECTIONS => {
+                match accepted {
+                    Ok(stream) => stream,
+                    Err(error) if recoverable_accept_error(&error) => {
+                        tracing::warn!(%error, "temporary agent socket accept failure");
+                        sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+
+        match stream.peer_cred() {
+            Ok(credentials) if allowed_peer(credentials.uid(), allowed_uid) => {
+                connections.spawn(serve_connection(stream));
+            }
+            Ok(credentials) => {
+                tracing::warn!(uid = credentials.uid(), "rejected agent socket peer");
+            }
+            Err(error) => tracing::warn!(%error, "could not verify agent socket peer"),
+        }
+    }
+}
+
+fn recoverable_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(
+            Errno::EINTR
+                | Errno::ECONNABORTED
+                | Errno::EAGAIN
+                | Errno::EMFILE
+                | Errno::ENFILE
+                | Errno::ENOBUFS
+                | Errno::ENOMEM
+        )
+    )
+}
+
+fn allowed_peer(uid: u32, allowed_uid: u32) -> bool {
+    uid == 0 || uid == allowed_uid
+}
+
+async fn dispatch(line: &[u8], deadline: Instant) -> Response {
+    let request = match serde_json::from_slice::<Request>(line) {
+        // Serde also accepts positional arrays for structs; the wire envelope is an object.
+        Ok(request) if line.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') => {
+            request
+        }
+        _ => {
+            return Response::failure(
+                None,
+                ResponseError::new(ErrorCode::Validation, "invalid request envelope"),
+            );
+        }
+    };
+
+    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
+        Some((_, op)) => timeout_at(deadline, op(&request.params))
+            .await
+            .unwrap_or_else(|_| Err(ResponseError::new(ErrorCode::Internal, "request timed out"))),
+        None => Err(ResponseError::new(ErrorCode::NotFound, "unknown operation")),
+    };
+
+    match result {
+        Ok(value) => Response::success(request.id, value),
+        Err(error) => Response::failure(Some(request.id), error),
+    }
+}
+
+async fn serve_connection(mut stream: UnixStream) -> io::Result<()> {
+    let (read, mut write) = stream.split();
+    let mut reader = BufReader::new(read);
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        // Leave room for the newline or the first byte beyond the limit.
+        let mut frame = (&mut reader).take((MAX_LINE_BYTES + 1) as u64);
+        let (response, close) = match timeout_at(deadline, frame.read_until(b'\n', &mut line)).await
+        {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(_)) if line.last() == Some(&b'\n') => {
+                line.pop();
+                (dispatch(&line, deadline).await, false)
+            }
+            Ok(Ok(_)) => {
+                let message = if line.len() > MAX_LINE_BYTES {
+                    "request line exceeds 1 MiB"
+                } else {
+                    "request line must end with a newline"
+                };
+                (
+                    Response::failure(None, ResponseError::new(ErrorCode::Validation, message)),
+                    true,
+                )
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => (
+                Response::failure(
+                    None,
+                    ResponseError::new(ErrorCode::Internal, "request timed out"),
+                ),
+                true,
+            ),
+        };
+
+        let mut encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
+        encoded.push(b'\n');
+        timeout(REQUEST_TIMEOUT, write.write_all(&encoded)).await??;
+        if close {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::unistd::geteuid;
+    use std::cell::Cell;
+
+    const PING: &[u8] = b"{\"id\":\"ping\",\"op\":\"system.ping\",\"params\":{}}\n";
+
+    async fn expect_pong(client: &mut BufReader<UnixStream>) {
+        let mut reply = String::new();
+        timeout(Duration::from_secs(5), client.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id": "ping", "ok": true, "result": {"pong": true}}),
+        );
+    }
+
+    #[test]
+    fn only_root_and_the_configured_uid_are_allowed() {
+        assert!(allowed_peer(0, 1000));
+        assert!(allowed_peer(1000, 1000));
+        assert!(!allowed_peer(1001, 1000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_capacity_before_serving_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let accepted = Cell::new(0);
+        let server = serve_with_accept(geteuid().as_raw(), || async {
+            let (stream, _) = listener.accept().await?;
+            accepted.set(accepted.get() + 1);
+            Ok(stream)
+        });
+        let clients = async {
+            let mut clients = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let mut client = BufReader::new(UnixStream::connect(&path).await.unwrap());
+                client.get_mut().write_all(PING).await.unwrap();
+                expect_pong(&mut client).await;
+                clients.push(client);
+            }
+
+            let mut queued = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            queued.get_mut().write_all(PING).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(1), queued.fill_buf())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(accepted.get(), MAX_CONNECTIONS);
+
+            drop(clients.pop().unwrap());
+            expect_pong(&mut queued).await;
+            assert_eq!(accepted.get(), MAX_CONNECTIONS + 1);
+        };
+        tokio::select! {
+            result = server => panic!("agent stopped: {result:?}"),
+            () = clients => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepts_connections_after_temporary_accept_errors() {
+        let (client, stream) = UnixStream::pair().unwrap();
+        let errors = [
+            Errno::EINTR,
+            Errno::ECONNABORTED,
+            Errno::EAGAIN,
+            Errno::EMFILE,
+            Errno::ENFILE,
+            Errno::ENOBUFS,
+            Errno::ENOMEM,
+        ];
+        let mut outcomes = errors
+            .into_iter()
+            .map(|errno| Err(io::Error::from_raw_os_error(errno as i32)))
+            .chain(std::iter::once(Ok(stream)));
+        let started = Instant::now();
+        let server = tokio::spawn(async move {
+            serve_with_accept(geteuid().as_raw(), || {
+                let outcome = outcomes.next();
+                async move {
+                    match outcome {
+                        Some(result) => result,
+                        None => std::future::pending().await,
+                    }
+                }
+            })
+            .await
+        });
+
+        let mut client = BufReader::new(client);
+        client.get_mut().write_all(PING).await.unwrap();
+        expect_pong(&mut client).await;
+        assert!(started.elapsed() >= ACCEPT_RETRY_DELAY * errors.len() as u32);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returns_fatal_accept_errors() {
+        let error = timeout(
+            Duration::from_secs(1),
+            serve_with_accept(0, || async {
+                Err(io::Error::from_raw_os_error(Errno::EBADF as i32))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::EBADF as i32));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_request_times_out() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"{").await.unwrap();
+        let connection = tokio::spawn(serve_connection(server));
+
+        let mut reply = String::new();
+        let mut client = BufReader::new(client);
+        timeout(
+            REQUEST_TIMEOUT + Duration::from_secs(1),
+            client.read_line(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id": null, "ok": false, "error": {"code": "internal", "message": "request timed out"}}),
+        );
+        connection.await.unwrap().unwrap();
+    }
+}

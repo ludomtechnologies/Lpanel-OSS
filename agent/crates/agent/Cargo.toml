@@ -2,3 +2,15 @@
 name = "lpanel-agent"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+lpanel-proto = { path = "../proto" }
+nix = { version = "0.31", features = ["fs", "user"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

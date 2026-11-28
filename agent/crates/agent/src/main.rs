@@ -1,3 +1,184 @@
-fn main() {
-    println!("Hello from lpanel-agent!");
+use std::{
+    env, fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+use nix::{
+    sys::stat::{Mode, umask},
+    unistd::User,
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+const DEFAULT_SOCKET: &str = "/run/lpanel/agent.sock";
+const DEFAULT_ALLOWED_USER: &str = "lpanel";
+
+fn validate_socket_path(path: &Path) -> io::Result<()> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let Some(parent) = path.parent().filter(|_| {
+        path.is_absolute()
+            && path.file_name().is_some()
+            && !raw.ends_with(b"/")
+            && !raw.ends_with(b"/.")
+    }) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "agent socket path must be absolute and name a socket",
+        ));
+    };
+
+    // Check from the root down so each name is looked up in a directory
+    // already verified to be under root's control.
+    let mut directory = PathBuf::new();
+    for component in parent.components() {
+        if !matches!(component, Component::RootDir | Component::Normal(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "agent socket path must not traverse parent directories",
+            ));
+        }
+        directory.push(component);
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("untrusted agent socket directory: {}", directory.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn bind_socket(path: &Path, gid: u32) -> io::Result<UnixListener> {
+    validate_socket_path(path)?;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // A previous agent may have exited before removing the pathname.
+            match timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                Ok(Err(error)) => return Err(error),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "agent socket is in use",
+                    ));
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "agent socket path is occupied",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // This runs on the main thread before any connection tasks are spawned.
+    let previous_mask = umask(Mode::from_bits_truncate(0o777));
+    let listener = UnixListener::bind(path);
+    umask(previous_mask);
+    let listener = listener?;
+
+    let permissions = fs::Permissions::from_mode(0o660);
+    if let Err(error) =
+        chown(path, Some(0), Some(gid)).and_then(|()| fs::set_permissions(path, permissions))
+    {
+        if let Err(cleanup_error) = fs::remove_file(path) {
+            tracing::warn!(%cleanup_error, "failed to remove agent socket after setup error");
+        }
+        return Err(error);
+    }
+    Ok(listener)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt::init();
+
+    let socket = env::var_os("LPANEL_AGENT_SOCKET").unwrap_or_else(|| DEFAULT_SOCKET.into());
+    let path = Path::new(&socket);
+    let allowed_user = match env::var("LPANEL_ALLOWED_USER") {
+        Ok(user) => user,
+        Err(env::VarError::NotPresent) => DEFAULT_ALLOWED_USER.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let user = User::from_name(&allowed_user)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("agent user {allowed_user:?} does not exist"),
+        )
+    })?;
+
+    let listener = bind_socket(path, user.gid.as_raw()).await?;
+    tracing::info!(socket = %path.display(), allowed_uid = user.uid.as_raw(), "listening on agent socket");
+    lpanel_agent::serve(listener, user.uid.as_raw()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::unistd::{getegid, geteuid};
+
+    #[tokio::test]
+    async fn rejects_socket_below_a_writable_ancestor_before_removing_it() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("agent.sock");
+        drop(UnixListener::bind(&path).unwrap());
+
+        let error = bind_socket(&path, getegid().as_raw()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "untrusted agent socket directory: /tmp");
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_socket());
+    }
+
+    #[test]
+    fn rejects_relative_paths_parent_traversal_and_symlinked_directories() {
+        for path in ["agent.sock", "/run/../run/agent.sock", "/run/agent.sock/."] {
+            let error = validate_socket_path(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let error = validate_socket_path(Path::new("/proc/self/agent.sock")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "untrusted agent socket directory: /proc/self"
+        );
+    }
+
+    #[tokio::test]
+    async fn binds_a_trusted_custom_socket_with_required_access() {
+        if !geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir_in("/run").unwrap();
+        let path = dir.path().join("agent.sock");
+        let gid = 12345;
+
+        let listener = bind_socket(&path, gid).await.unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(
+            (metadata.uid(), metadata.gid(), metadata.mode() & 0o777),
+            (0, gid, 0o660)
+        );
+        UnixStream::connect(&path).await.unwrap();
+
+        drop(listener);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        let error = bind_socket(&path, gid).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        bind_socket(&path, gid).await.unwrap();
+    }
 }

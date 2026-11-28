@@ -139,7 +139,7 @@ Added in M12–M17:
 
 ## M1 — Agent foundation
 
-- [ ] **T1.1 Socket server and protocol**
+- [x] **T1.1 Socket server and protocol**
   tokio Unix-socket server with a configurable path (`LPANEL_AGENT_SOCKET`, default `/run/lpanel/agent.sock`), socket chowned `root:<LPANEL_ALLOWED_USER group>` 0660. Request and response types use serde `deny_unknown_fields`. Add an op dispatch table, a 1 MiB max line length, a per-request timeout, and peer-credential checks (allow uid 0 plus the uid of `LPANEL_ALLOWED_USER`). Implement `system.ping`.
   *Done when:* an integration test connects, pings, and gets a response. Malformed JSON, unknown ops, unknown fields and oversized lines each return the right error code.
 
@@ -536,3 +536,4 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
 - (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.
+- (from T1.1 review, for T5.2) Verify that the API client handles startup before the agent socket is ready. The agent's systemd service uses `Type=simple`, so systemd can start the API before the socket is bound.
