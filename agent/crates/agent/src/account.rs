@@ -360,19 +360,33 @@ impl AccountOperation<'_> {
         if !changes.is_empty() {
             prepare_nginx(&mut txn, &changes)?;
         }
-        if suspended != was_suspended {
-            let expiry =
-                LoginExpiry::transition(fs, self.user, owner, suspended, pre_suspend_expiry)?;
-            account.state = State::Ready {
+        let state_changed = suspended != was_suspended;
+        let expiry = if suspended || was_suspended {
+            Some(LoginExpiry::transition(
+                fs,
+                self.user,
                 owner,
                 suspended,
-                quota_enforced,
-                pre_suspend_expiry: suspended.then(|| expiry.saved()),
-            };
-            self.stage_record(&mut txn, &account)?;
+                pre_suspend_expiry,
+            )?)
+        } else {
+            None
+        }
+        .filter(|expiry| state_changed || expiry.needs_write());
+        let update_expiry = expiry.is_some();
+        if let Some(expiry) = expiry {
+            if state_changed {
+                account.state = State::Ready {
+                    owner,
+                    suspended,
+                    quota_enforced,
+                    pre_suspend_expiry: suspended.then(|| expiry.saved()),
+                };
+                self.stage_record(&mut txn, &account)?;
+            }
             txn.set_login_expiry(expiry);
         }
-        if suspended != was_suspended || !changes.is_empty() {
+        if update_expiry || !changes.is_empty() {
             self.apply(txn).await?;
         }
         Ok(json!({"user": self.user, "suspended": suspended}))
@@ -431,7 +445,8 @@ impl AccountOperation<'_> {
         }
         identity::verify_partial_owner(fs, self.user, owner)?;
         identity::require_local_subids(fs)?;
-        fs.open_account_home(self.user, owner, provisioning_home)
+        let home_exists = fs
+            .has_account_home(self.user, owner, provisioning_home)
             .map_err(fs_error)?;
         let sites = hosted_sites(fs, self.user)?;
         if !force && !sites.is_empty() {
@@ -458,7 +473,7 @@ impl AccountOperation<'_> {
             self.user,
             owner,
             provisioning_home,
-            !provisioning_home,
+            !provisioning_home && home_exists,
         ));
         self.apply(txn).await?;
         self.finish_delete(owner, provisioning_home).await

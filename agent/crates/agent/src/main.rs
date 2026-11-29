@@ -121,18 +121,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
     let _state_lock = fs.lock_agent_state()?;
-    let recovery = match lpanel_agent::config_txn::recover(
-        fs,
-        Arc::new(lpanel_agent::command::RealRunner),
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(error) => {
-            tracing::error!(%error, "agent startup refused: repair recovery journals/backups in /var/lib/lpanel-agent/transactions (under LPANEL_ROOT), restore the previous configuration and reload affected services, then restart; do not delete unrecovered journals");
-            return Err(error.into());
-        }
-    };
+    let recovery =
+        lpanel_agent::config_txn::recover(fs, Arc::new(lpanel_agent::command::RealRunner)).await;
     if !recovery.service_errors.is_empty() {
         tracing::warn!(
             errors = recovery.service_errors.len(),

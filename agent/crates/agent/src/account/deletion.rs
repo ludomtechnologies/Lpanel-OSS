@@ -21,8 +21,8 @@ pub(crate) struct AccountDeletion {
     owner: Owner,
     #[serde(default)]
     provisioning_home: bool,
-    // Older journals can infer this from the provisioning flag. Persist the
-    // requirement explicitly for all new deletions, including suspended users.
+    // Older journals infer this from the provisioning flag. New journals also
+    // record whether there was a home to restore when deletion began.
     #[serde(default)]
     home_required: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +59,6 @@ impl AccountDeletion {
         validate::account_name(&self.user).map_err(|error| io::Error::other(error.message))?;
         if self.owner.uid < 1000 || self.owner.gid < 1000 {
             return Err(io::Error::other("invalid account identity for deletion"));
-        }
-        if self.home_required == Some(false) && !self.provisioning_home {
-            return Err(io::Error::other(
-                "only a Creating account may omit home restoration",
-            ));
         }
         if let Some(snapshot) = &self.snapshot {
             snapshot.validate(&self.user, self.owner.uid)?;

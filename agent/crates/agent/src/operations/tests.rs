@@ -305,7 +305,7 @@ async fn uncertain_restarts_leave_a_guard_that_blocks_recovery() {
         let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
         assert_eq!(reply["error"]["code"], "command_failed");
         let runner = Arc::new(FakeRunner::new([output(0, "active\n")]));
-        let report = recover(ops.fs.clone(), runner.clone()).await.unwrap();
+        let report = recover(ops.fs.clone(), runner.clone()).await;
         assert!(runner.calls().is_empty());
         ops.recovery = RecoveryHealth::new(report);
         ops.runner = runner.clone();
@@ -344,7 +344,12 @@ async fn activation_lock_excludes_mutations_and_allows_agent_startup() {
     let runner = Arc::new(FakeRunner::new([output(0, "")]));
     let ops = operations(&root, runner.clone());
     let activation = ops.fs.lock_configuration().unwrap();
-    recover(ops.fs.clone(), runner.clone()).await.unwrap();
+    assert!(
+        recover(ops.fs.clone(), runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
     assert_eq!(reply["error"]["code"], "conflict");
     let mut txn = ConfigTxn::new(ops.fs.clone());

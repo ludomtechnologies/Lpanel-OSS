@@ -134,6 +134,10 @@ impl LoginExpiry {
         SavedExpiry { day: self.previous }
     }
 
+    pub(super) fn needs_write(&self) -> bool {
+        self.previous != self.target()
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         validate::account_name(&self.user).map_err(|error| io::Error::other(error.message))?;
         if self.owner.uid < 1000

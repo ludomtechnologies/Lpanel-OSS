@@ -99,6 +99,8 @@ pub enum ConfigError {
     MissingCommand(&'static str),
     #[error("service {0} has no confirmed restart completion")]
     ServiceUnsettled(String),
+    #[error("service {0} is inactive after the recovery restart")]
+    ServiceInactive(String),
     #[error("service recovery is pending for transaction journal {0:?}")]
     ServiceRecoveryPending(PathBuf),
     #[error("request timed out")]
@@ -1217,6 +1219,11 @@ async fn rollback_loaded(
             if let Some(service) = nginx {
                 verify_restart(runner, service, true, Instant::now() + service.timeout).await?;
             }
+            for service in journal.services.iter().flatten() {
+                if command.affects_service(service) {
+                    verify_php_recovery(runner, service).await?;
+                }
+            }
             Ok::<_, ConfigError>(())
         }
         .await;
@@ -1293,12 +1300,9 @@ fn remove_rollback_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> 
     remove_journal(fs, path)
 }
 
-/// Recover before binding the socket. Failures that leave rollback incomplete
-/// retain the journal. Restart errors for previously active units are reported.
-pub async fn recover(
-    fs: FsRoot,
-    runner: Arc<dyn CommandRunner>,
-) -> Result<RecoveryReport, ConfigError> {
+/// Attempt recovery before binding the socket. Pending journals block writes
+/// through the configuration guard while health RPCs report recovery errors.
+pub async fn recover(fs: FsRoot, runner: Arc<dyn CommandRunner>) -> RecoveryReport {
     let _lock = CONFIG_LOCK.lock().await;
     let mut report = RecoveryReport::default();
     let result = match lock_configuration(&fs).await {
@@ -1310,12 +1314,11 @@ pub async fn recover(
     match result {
         Ok(())
         | Err(ConfigError::ActivationInProgress | ConfigError::ServiceRecoveryPending(_)) => (),
-        Err(error @ ConfigError::RestartPending(_)) => {
+        Err(error) => {
             record_service_error(&mut report, "lpanel-agent", error.to_string());
         }
-        Err(error) => return Err(error),
     }
-    Ok(report)
+    report
 }
 
 async fn lock_configuration(fs: &FsRoot) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
@@ -1445,7 +1448,7 @@ async fn recover_inner(
                     .join("; "),
             );
             for failure in &failures {
-                tracing::error!(%failure, journal = %path.display(), "configuration recovery failed; refusing operations; repair the targets, backups, restored configuration or affected services; retain this journal and its snapshots");
+                tracing::error!(%failure, journal = %path.display(), "configuration recovery failed; repair the targets, backups, restored configuration or affected services; retain this journal and its snapshots");
             }
             return Err(with_rollback(
                 journal_error(
@@ -1573,6 +1576,30 @@ async fn verify_restart(
     }
 }
 
+async fn verify_php_recovery(
+    runner: &dyn CommandRunner,
+    service: &JournalService,
+) -> Result<(), ConfigError> {
+    let unit = service
+        .unit
+        .strip_suffix(".service")
+        .unwrap_or(&service.unit);
+    if service.was_active == Some(true)
+        && unit.starts_with("php")
+        && unit.ends_with("-fpm")
+        && !service_is_active(
+            runner,
+            service,
+            Instant::now() + service.timeout,
+            "confirm PHP-FPM recovery",
+        )
+        .await?
+    {
+        return Err(ConfigError::ServiceInactive(service.unit.clone()));
+    }
+    Ok(())
+}
+
 async fn restart_state(
     runner: &dyn CommandRunner,
     service: &JournalService,
@@ -1677,13 +1704,17 @@ async fn reconcile_services(
             .await
             {
                 tracing::warn!(service = %service.unit, %reload_error, "service recovery reload failed; trying restart with restored configuration");
-                if let Err(restart_error) = run(
-                    runner,
-                    &service.command("restart"),
-                    "service recovery restart",
-                )
-                .await
-                {
+                let restarted = async {
+                    run(
+                        runner,
+                        &service.command("restart"),
+                        "service recovery restart",
+                    )
+                    .await?;
+                    verify_php_recovery(runner, service).await
+                }
+                .await;
+                if let Err(restart_error) = restarted {
                     record_service_error(
                         report,
                         &service.unit,
@@ -1733,7 +1764,7 @@ async fn reconcile_services(
             if nginx {
                 verify_restart(runner, service, true, Instant::now() + service.timeout).await?;
             }
-            Ok::<_, ConfigError>(())
+            verify_php_recovery(runner, service).await
         }
         .await;
         if let Err(error) = result {

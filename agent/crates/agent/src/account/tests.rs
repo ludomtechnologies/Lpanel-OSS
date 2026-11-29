@@ -567,9 +567,7 @@ async fn rollback_waits_for_an_outstanding_nginx_job_before_restarting() {
     assert_eq!(fixture.expiry(), shadow_line(""));
     assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
 
-    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert!(report.service_errors.is_empty());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_eq!(fixture.calls()[8][1], "show");
@@ -637,6 +635,32 @@ async fn expiry_changes_only_on_state_transitions_and_restores_host_policy() {
 }
 
 #[tokio::test]
+async fn repeated_suspend_reasserts_login_lock_and_preserves_saved_expiry() {
+    let fixture = Fixture::new([0]);
+    fixture.create().await;
+    let user = json!({"user": "alice"});
+    fs::write(fixture.path("/etc/shadow"), shadow_line("19000")).unwrap();
+    assert_eq!(
+        fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+        true
+    );
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+    fs::write(fixture.path("/etc/shadow"), shadow_line("")).unwrap();
+
+    assert_eq!(
+        fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+        true
+    );
+    assert_eq!(fixture.expiry(), shadow_line("1"));
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(
+        fixture.call("account.unsuspend", user).await["result"]["suspended"],
+        false
+    );
+    assert_eq!(fixture.expiry(), shadow_line("19000"));
+}
+
+#[tokio::test]
 async fn legacy_suspension_without_saved_expiry_cannot_enable_login() {
     let fixture = Fixture::new([0, 0]);
     fixture.create().await;
@@ -676,9 +700,7 @@ async fn startup_recovers_interrupted_suspend_with_a_site() {
     assert!(fixture.path(DISABLED).exists());
     assert!(!fixture.path(SITE).exists());
 
-    let recovery = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    let recovery = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert!(recovery.service_errors.is_empty());
     assert_eq!(fixture.expiry(), shadow_line(""));
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
@@ -751,7 +773,7 @@ async fn startup_does_not_undo_an_expiry_without_a_matching_write_receipt() {
         let recover = || crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone());
         let result = recover().await;
         assert_eq!(
-            result.is_ok(),
+            result.service_errors.is_empty(),
             progress == "pending",
             "{progress}: {result:?}"
         );
@@ -760,7 +782,7 @@ async fn startup_does_not_undo_an_expiry_without_a_matching_write_receipt() {
         if progress != "pending" {
             assert_eq!(fixture.ops.fs.journals().unwrap(), [path]);
             fs::write(fixture.path("/etc/shadow"), shadow_line("")).unwrap();
-            recover().await.unwrap();
+            assert!(recover().await.service_errors.is_empty());
         }
         assert!(fixture.ops.fs.journals().unwrap().is_empty());
     }
@@ -794,11 +816,11 @@ async fn interrupted_unsuspend_keeps_journal_until_expiry_recovers() {
     let recover = || crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone());
     let database_lock = fixture.path("/etc/shadow.lock");
     fs::write(&database_lock, format!("{}\0", std::process::id())).unwrap();
-    assert!(recover().await.is_err());
+    assert!(!recover().await.service_errors.is_empty());
     assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
     fs::remove_file(database_lock).unwrap();
 
-    recover().await.unwrap();
+    assert!(recover().await.service_errors.is_empty());
     assert_eq!(fixture.expiry(), shadow_line("1"));
     assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
@@ -841,7 +863,7 @@ async fn unsuspend_never_publishes_shadow_before_its_receipt_is_durable() {
 
 #[tokio::test]
 async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure() {
-    let fixture = Fixture::new([0; 23]);
+    let fixture = Fixture::new([0; 24]);
     fixture.create().await;
     fixture.site();
     fs::rename(fixture.path(SITE), fixture.path(DISABLED)).unwrap();
@@ -901,12 +923,12 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
         calls[14],
         ["/usr/bin/systemctl", "restart", "--", "php8.3-fpm.service"]
     );
-    assert_eq!(calls.len(), 23);
+    assert_eq!(calls.len(), 24);
 }
 
 #[tokio::test]
 async fn pending_php_fpm_job_prevents_deletion_even_after_try_restart_returns() {
-    let fixture = Fixture::new([0, 0, 0, 0, 1, 0, 0]);
+    let fixture = Fixture::new([0, 0, 0, 0, 1, 0, 0, 0]);
     fixture.create().await;
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
 
@@ -924,6 +946,42 @@ async fn pending_php_fpm_job_prevents_deletion_even_after_try_restart_returns() 
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
     assert!(fixture.path(HOME).is_dir());
     assert_eq!(fs::read(fixture.path(POOL)).unwrap(), b"[alice]\n");
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inactive_php_fpm_after_successful_restart_keeps_recovery_pending() {
+    let fixture = Fixture::new([
+        0, 0, 0, 0, 0, // Create and apply the pool removal.
+        0, 0, 3, // Live rollback validates, restarts and finds PHP-FPM inactive.
+        0, 3, 0, 3, // Startup also restarts successfully but finds it inactive.
+        0, 3, 0, 0, // A subsequent startup confirms that the service is active.
+    ]);
+    fixture.create().await;
+    fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
+    fixture.fail_deletion_after("/etc/passwd");
+    let reply = fixture
+        .call("account.delete", json!({"user": "alice"}))
+        .await;
+    assert!(reply["error"].is_object(), "{reply}");
+    let journal = fixture.ops.fs.journals().unwrap().pop().unwrap();
+    let live = fixture.call("system.info", json!({})).await;
+    let health = &live["result"]["health"];
+    assert_eq!(health["status"], "degraded");
+    let errors = health["recovery_errors"].as_array().unwrap();
+    assert!(errors.iter().any(|error| {
+        error["service"] == "php8.3-fpm.service"
+            && error["message"].as_str().unwrap().contains("inactive")
+    }));
+
+    let startup = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
+    assert_eq!(startup.service_errors[0].service, "php8.3-fpm.service");
+    assert!(startup.service_errors[0].message.contains("inactive"));
+    assert_eq!(fixture.ops.fs.journals().unwrap(), [journal]);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), b"[alice]\n");
+
+    let retry = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
+    assert!(retry.service_errors.is_empty());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }
 
@@ -1009,9 +1067,12 @@ async fn released_uid_has_no_accessible_home_even_if_deletion_is_interrupted() {
     assert!(fixture.path(RECORD).exists());
     assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
 
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert!(!fixture.path(SITE).exists());
 
@@ -1040,9 +1101,12 @@ async fn startup_rolls_back_interrupted_deletion_after_partial_database_write() 
     assert!(!fixture.path(SITE).exists());
     assert!(fixture.path(QUARANTINE).is_dir());
 
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
@@ -1451,7 +1515,7 @@ async fn rollback_attempts_configs_pool_and_unix_identity_despite_a_failed_home_
 
 #[tokio::test]
 async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restore_fails() {
-    let fixture = Fixture::new([0; 16]);
+    let fixture = Fixture::new([0; 17]);
     fixture.create().await;
     fixture.site();
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
@@ -1492,9 +1556,12 @@ async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restor
     assert_eq!(fixture.calls().len(), 9);
 
     fs::remove_file(fixture.path(HOME)).unwrap();
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert!(fixture.path(HOME).is_dir());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_eq!(
@@ -1655,7 +1722,9 @@ async fn busy_unix_database_retains_rollback_for_startup_to_replay() {
     assert!(
         crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
             .await
-            .is_err()
+            .service_errors
+            .iter()
+            .any(|error| error.message.contains("check deleted account"))
     );
     assert_eq!(fixture.ops.fs.journals().unwrap(), journals);
     assert_eq!(
@@ -1665,9 +1734,12 @@ async fn busy_unix_database_retains_rollback_for_startup_to_replay() {
     assert!(!fixture.path("/etc/passwd.lock").exists());
 
     fs::remove_file(fixture.path("/etc/group.lock")).unwrap();
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert!(fixture.path(HOME).exists());
     assert!(!fixture.path(QUARANTINE).exists());
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
@@ -1687,9 +1759,12 @@ async fn startup_detects_numeric_grants_after_partial_deletion() {
         .await;
     assert_eq!(reply["error"]["code"], "internal", "{reply}");
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_none());
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
+    assert_eq!(report.service_errors.len(), 1);
+    assert_eq!(
+        report.service_errors[0].service,
+        "account rollback privileges"
+    );
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
     assert_eq!(
         fs::read_to_string(fixture.path("/etc/subgid")).unwrap(),
@@ -1920,9 +1995,12 @@ async fn legacy_deletion_recovery_reserves_grants_from_the_journal_before_commit
     fs::remove_file(&reservation).unwrap();
     assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
 
-    crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert!(reservation.exists());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }
@@ -1993,14 +2071,14 @@ async fn delete_accepts_agent_owned_home_from_interrupted_provisioning() {
 async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
     for (service, recovery_codes) in [
         ("php8.3-fpm.service", vec![0, 0, 0, 0, 0, 0, 1]),
-        ("nginx.service", vec![0, 0, 0, 1, 0, 0]),
+        ("nginx.service", vec![0, 0, 0, 1, 0, 0, 0]),
     ] {
         let mut fixture = Fixture::new(
             [0; 9]
                 .into_iter()
                 .chain(recovery_codes.clone())
                 .chain(recovery_codes)
-                .chain([0; 7]),
+                .chain([0; 8]),
         );
         fixture.create().await;
         fixture.site();
@@ -2013,9 +2091,8 @@ async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
             "internal"
         );
         let journal = fixture.ops.fs.journals().unwrap().pop().unwrap();
-        let startup = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-            .await
-            .unwrap();
+        let startup =
+            crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
         assert!(
             startup
                 .service_errors
@@ -2056,14 +2133,18 @@ async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
                 .iter()
                 .any(|call| call == &["/usr/bin/systemctl", "restart", "php8.3-fpm.service"])
         );
-        let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-            .await
-            .unwrap();
+        let report =
+            crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
         assert!(report.service_errors.is_empty());
         assert!(fixture.ops.fs.journals().unwrap().is_empty());
         assert_eq!(
             fixture.calls().last().unwrap(),
-            &["/usr/bin/systemctl", "restart", "php8.3-fpm.service"]
+            &[
+                "/usr/bin/systemctl",
+                "is-active",
+                "--quiet",
+                "php8.3-fpm.service"
+            ]
         );
     }
 }
@@ -2110,6 +2191,31 @@ async fn missing_required_home_keeps_recovery_pending_without_reactivating_servi
 }
 
 #[tokio::test]
+async fn deletion_rollback_clears_journal_for_ready_account_with_no_home() {
+    let fixture = Fixture::new([0; 13]);
+    fixture.create().await;
+    fixture.site();
+    fs::remove_dir_all(fixture.path(HOME)).unwrap();
+    assert!(!fixture.path(QUARANTINE).exists());
+    fixture.fail_deletion_after("/etc/passwd");
+
+    let reply = fixture
+        .call("account.delete", json!({"user": "alice", "force": true}))
+        .await;
+    assert!(reply["error"].is_object(), "{reply}");
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert!(!fixture.path(HOME).exists());
+    assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
+    assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert_eq!(
+        fixture
+            .call("account.suspend", json!({"user": "alice"}))
+            .await["result"]["suspended"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn creating_account_without_a_home_can_roll_back_and_then_be_deleted() {
     let fixture = Fixture::new([1]);
     assert_eq!(
@@ -2130,9 +2236,7 @@ async fn creating_account_without_a_home_can_roll_back_and_then_be_deleted() {
     let record: Value =
         serde_json::from_slice(&fixture.ops.fs.read_journal(&journal).unwrap()).unwrap();
     assert_eq!(record["account_deletion"]["home_required"], false);
-    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone())
-        .await
-        .unwrap();
+    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert!(report.service_errors.is_empty());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert!(!fixture.path(HOME).exists());

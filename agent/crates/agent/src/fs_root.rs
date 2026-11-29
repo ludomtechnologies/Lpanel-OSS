@@ -396,7 +396,7 @@ impl FsRoot {
         Ok(home)
     }
 
-    pub(crate) fn open_account_home(
+    fn open_account_home(
         &self,
         user: &str,
         owner: Owner,
@@ -404,6 +404,28 @@ impl FsRoot {
     ) -> io::Result<Option<File>> {
         let parent = self.trusted_directory(Path::new("/home"))?;
         open_account_home(&parent, user, owner, provisioning_home)
+    }
+
+    pub(crate) fn has_account_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        provisioning_home: bool,
+    ) -> io::Result<bool> {
+        if self
+            .open_account_home(user, owner, provisioning_home)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        match self.trusted_directory(Path::new(DELETING_HOMES)) {
+            Ok(directory) => {
+                check_directory(&directory, 0o077)?;
+                Ok(open_account_home(&directory, user, owner, provisioning_home)?.is_some())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn quarantine_account_home(

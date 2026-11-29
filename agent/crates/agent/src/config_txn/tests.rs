@@ -1197,7 +1197,12 @@ async fn startup_recovers_crashes_in_every_transaction_phase() {
             (0..if may_have_written { 2 } else { 0 }).map(|_| Ok(output(0))),
         ));
         let restarted = FsRoot::new(fixture.dir.path()).unwrap();
-        recover(restarted, runner.clone()).await.unwrap();
+        assert!(
+            recover(restarted, runner.clone())
+                .await
+                .service_errors
+                .is_empty()
+        );
         fixture.assert_restored();
         let expected = if may_have_written {
             vec![
@@ -1213,7 +1218,12 @@ async fn startup_recovers_crashes_in_every_transaction_phase() {
             "journal survived successful recovery at {phase}"
         );
         // Repeated startup recovery is harmless, including after a completed restore.
-        recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+        assert!(
+            recover(fixture.fs.clone(), runner.clone())
+                .await
+                .service_errors
+                .is_empty()
+        );
     }
 }
 
@@ -1242,16 +1252,19 @@ async fn startup_reloads_the_restored_config_even_when_validation_was_interrupte
     fs::copy(&live, &loaded).unwrap();
     assert_eq!(fs::read(&loaded).unwrap(), b"new nginx");
 
-    recover(
-        FsRoot::new(fixture.dir.path()).unwrap(),
-        Arc::new(CopyingRunner {
-            runner: FakeRunner::new([Ok(output(0)), Ok(output(0))]),
-            live: live.clone(),
-            loaded: loaded.clone(),
-        }),
-    )
-    .await
-    .unwrap();
+    assert!(
+        recover(
+            FsRoot::new(fixture.dir.path()).unwrap(),
+            Arc::new(CopyingRunner {
+                runner: FakeRunner::new([Ok(output(0)), Ok(output(0))]),
+                live: live.clone(),
+                loaded: loaded.clone(),
+            }),
+        )
+        .await
+        .service_errors
+        .is_empty()
+    );
     assert_eq!(fs::read(&loaded).unwrap(), OLD_NGINX);
     fixture.assert_restored();
     assert!(fixture.fs.journals().unwrap().is_empty());
@@ -1285,9 +1298,7 @@ async fn startup_deletes_a_committed_journal_and_keeps_the_successful_transactio
     let fixture = Fixture::new();
     let (path, _) = committed(&fixture);
     let runner = Arc::new(FakeRunner::default());
-    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-        .await
-        .unwrap();
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
     assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
     assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
     assert_eq!(fs::read(fixture.path(NEW_SITE)).unwrap(), b"new site");
@@ -1302,9 +1313,7 @@ async fn reboot_restores_validates_starts_previously_active_nginx_and_serves() {
     let (path, _) = applied(&fixture);
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
     runner.active.store(false, Ordering::SeqCst);
-    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-        .await
-        .unwrap();
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
     fixture.assert_restored();
     assert!(runner.active.load(Ordering::SeqCst));
     assert_eq!(
@@ -1387,7 +1396,7 @@ async fn booted_nginx_reloads_restored_files_despite_an_inactive_staging_snapsho
                 live: fixture.path(NGINX),
                 loaded: loaded.clone(),
             });
-            let recovered = recover(fixture.fs.clone(), retry).await.unwrap();
+            let recovered = recover(fixture.fs.clone(), retry).await;
             assert!(fixture.fs.journals().unwrap().is_empty());
             assert_eq!(fs::read(&loaded).unwrap(), OLD_NGINX);
             assert_serves(&fixture, recovered, "ok").await;
@@ -1412,9 +1421,7 @@ async fn intentionally_stopped_service_stays_stopped_even_if_enabled() {
     journal.store(&fixture.fs, &path).unwrap();
     let runner = Arc::new(FakeRunner::new([Ok(output(0))]));
     runner.active.store(false, Ordering::SeqCst);
-    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-        .await
-        .unwrap();
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
     assert!(!runner.active.load(Ordering::SeqCst));
     assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
     assert_eq!(
@@ -1436,9 +1443,7 @@ async fn startup_reloads_a_running_service_started_by_an_interrupted_reload() {
     journal.store(&fixture.fs, &path).unwrap();
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
     assert!(runner.active.load(Ordering::SeqCst));
-    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-        .await
-        .unwrap();
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
     assert_eq!(
         runner.calls(),
         [
@@ -1496,10 +1501,13 @@ async fn failed_restored_config_validation_retains_journal_and_does_not_start_se
     let fixture = Fixture::new();
     let (path, _) = applied(&fixture);
     let runner = Arc::new(FakeRunner::new([Ok(output(1))]));
-    assert!(matches!(
-        recover(fixture.fs.clone(), runner.clone()).await,
-        Err(ConfigError::Rollback { .. })
-    ));
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
+    assert!(
+        report
+            .service_errors
+            .iter()
+            .any(|error| error.message.contains("failed with"))
+    );
     fixture.assert_restored();
     assert!(fixture.path(path.to_str().unwrap()).exists());
     assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
@@ -1512,10 +1520,13 @@ async fn missing_backup_fails_closed_without_running_validators_or_services() {
     let backup: serde_json::Value = serde_json::to_value(&journal.backups[0]).unwrap();
     fs::remove_file(fixture.path(backup["previous"].as_str().unwrap())).unwrap();
     let runner = Arc::new(FakeRunner::default());
-    assert!(matches!(
-        recover(fixture.fs.clone(), runner.clone()).await,
-        Err(ConfigError::Rollback { .. })
-    ));
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
+    assert!(
+        report
+            .service_errors
+            .iter()
+            .any(|error| error.message.contains("transaction backup is missing"))
+    );
     assert!(fixture.path(path.to_str().unwrap()).exists());
     assert!(runner.calls().is_empty());
 }
@@ -1534,7 +1545,7 @@ async fn legacy_journals_use_enabled_state_only_when_activity_was_not_recorded()
         ));
         runner.active.store(false, Ordering::SeqCst);
         runner.enabled.store(enabled, Ordering::SeqCst);
-        let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+        let report = recover(fixture.fs.clone(), runner.clone()).await;
         fixture.assert_restored();
         assert_eq!(runner.active.load(Ordering::SeqCst), enabled);
         assert_eq!(
@@ -1591,9 +1602,12 @@ async fn failed_commit_retains_a_replayable_journal_if_live_restore_is_incomplet
     assert_eq!(runner.calls(), [validate.clone(), reload.clone()]);
 
     fs::set_permissions(php_dir, PermissionsExt::from_mode(0o755)).unwrap();
-    recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-        .await
-        .unwrap();
+    assert!(
+        recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     fixture.assert_restored();
     assert!(fixture.fs.journals().unwrap().is_empty());
     assert_eq!(
@@ -1655,13 +1669,20 @@ async fn sync_failure_after_commit_unlink_restores_even_when_journal_cannot_be_r
             assert!(matches!(error, ConfigError::Rollback { .. }));
             fs::set_permissions(state_dir, PermissionsExt::from_mode(0o700)).unwrap();
             let [guard]: [PathBuf; 1] = restarted.journals().unwrap().try_into().unwrap();
-            assert!(matches!(
-                recover(restarted.clone(), runner.clone()).await,
-                Err(ConfigError::Journal { path, .. }) if path == guard
-            ));
+            let report = recover(restarted.clone(), runner.clone()).await;
+            assert!(
+                report.service_errors[0]
+                    .message
+                    .contains(guard.to_str().unwrap())
+            );
         } else {
             assert!(matches!(error, ConfigError::Journal { .. }));
-            recover(restarted.clone(), runner.clone()).await.unwrap();
+            assert!(
+                recover(restarted.clone(), runner.clone())
+                    .await
+                    .service_errors
+                    .is_empty()
+            );
             assert!(restarted.journals().unwrap().is_empty());
         }
         fixture.assert_restored();
@@ -1708,11 +1729,10 @@ async fn retained_commit_guard_blocks_recovery_if_unlink_and_rollback_both_fail(
     let [guard]: [PathBuf; 1] = fixture.fs.journals().unwrap().try_into().unwrap();
     assert_eq!(guard.extension().unwrap(), COMMIT_GUARD_EXTENSION);
     let restarted = FsRoot::new(fixture.dir.path()).unwrap();
-    assert!(matches!(
-        recover(restarted.clone(), runner.clone()).await,
-        Err(ConfigError::Journal { path, source })
-            if path == guard && source.to_string().contains("commit outcome is uncertain")
-    ));
+    let report = recover(restarted.clone(), runner.clone()).await;
+    let message = &report.service_errors[0].message;
+    assert!(message.contains(guard.to_str().unwrap()));
+    assert!(message.contains("commit outcome is uncertain"));
 
     let mut next = ConfigTxn::new(restarted);
     fixture.stage(&mut next);
@@ -1747,7 +1767,12 @@ async fn recovers_version_one_journals_using_the_progress_they_recorded() {
             (0..if phase == Phase::Applied { 2 } else { 0 }).map(|_| Ok(output(0))),
         ));
 
-        recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+        assert!(
+            recover(fixture.fs.clone(), runner.clone())
+                .await
+                .service_errors
+                .is_empty()
+        );
         assert_eq!(
             runner.calls().len(),
             2 * usize::from(phase == Phase::Applied)
@@ -1767,10 +1792,12 @@ async fn invalid_reload_progress_blocks_recovery_and_preserves_the_journal() {
     fixture.fs.store_journal(&path, &invalid).unwrap();
     let runner = Arc::new(FakeRunner::default());
 
-    assert!(matches!(
-        recover(fixture.fs.clone(), runner.clone()).await,
-        Err(ConfigError::Journal { .. })
-    ));
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
+    assert!(
+        report.service_errors[0]
+            .message
+            .contains("invalid journal version or phase")
+    );
     assert_eq!(fixture.fs.read_journal(&path).unwrap(), invalid);
     assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
     assert!(runner.calls().is_empty());
@@ -1782,7 +1809,7 @@ async fn failed_startup_restart_keeps_journal_until_a_successful_retry() {
     let (path, _) = applied(&fixture);
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(1))]));
     runner.active.store(false, Ordering::SeqCst);
-    let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
     fixture.assert_restored();
     assert!(fixture.path(path.to_str().unwrap()).exists());
     assert!(
@@ -1808,7 +1835,7 @@ async fn failed_startup_restart_keeps_journal_until_a_successful_retry() {
     assert_eq!(fixture.fs.journals().unwrap(), [path]);
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
     runner.active.store(false, Ordering::SeqCst);
-    let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
     assert!(fixture.fs.journals().unwrap().is_empty());
     assert!(report.service_errors.is_empty());
     assert_eq!(
@@ -1940,9 +1967,12 @@ async fn replayable_journal_cleanup_must_succeed_before_later_writes() {
         .unwrap();
     assert!(fixture.fs.journals().unwrap().is_empty());
 
-    recover(FsRoot::new(fixture.dir.path()).unwrap(), runner)
-        .await
-        .unwrap();
+    assert!(
+        recover(FsRoot::new(fixture.dir.path()).unwrap(), runner)
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"later nginx");
 }
 
@@ -1953,7 +1983,8 @@ async fn failed_restore_blocks_later_transactions_until_operator_repairs_the_dir
     let php_dir = fixture.path(PHP).parent().unwrap().to_owned();
     fs::set_permissions(&php_dir, PermissionsExt::from_mode(0o777)).unwrap();
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
-    assert!(recover(fixture.fs.clone(), runner.clone()).await.is_err());
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
+    assert!(!report.service_errors.is_empty());
     assert!(fixture.path(path.to_str().unwrap()).exists());
     assert!(runner.calls().is_empty());
     let mut next = ConfigTxn::new(fixture.fs.clone());
@@ -1969,7 +2000,12 @@ async fn failed_restore_blocks_later_transactions_until_operator_repairs_the_dir
     assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
     assert!(runner.calls().is_empty());
     fs::set_permissions(php_dir, PermissionsExt::from_mode(0o755)).unwrap();
-    recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    assert!(
+        recover(fixture.fs.clone(), runner.clone())
+            .await
+            .service_errors
+            .is_empty()
+    );
     assert_eq!(
         runner.calls(),
         [
@@ -2146,9 +2182,12 @@ async fn account_deletion_never_rolls_back_after_commit_unlink_sync_fails() {
         );
         assert!(!fixture.path(NGINX).exists());
         assert!(fixture.fs.journals().unwrap().is_empty());
-        recover(fixture.fs.clone(), Arc::new(FakeRunner::default()))
-            .await
-            .unwrap();
+        assert!(
+            recover(fixture.fs.clone(), Arc::new(FakeRunner::default()))
+                .await
+                .service_errors
+                .is_empty()
+        );
         assert!(!fixture.path(NGINX).exists());
     }
 }
