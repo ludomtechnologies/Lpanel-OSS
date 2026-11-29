@@ -165,14 +165,28 @@ Added in M12–M17:
   Lpanel reserves allocated UIDs and GIDs in root-owned agent state to prevent tenant ID reuse. Deletion refuses mount points at or below the home and removes files through directory descriptors without following symlinks or crossing devices. For removed PHP-FPM pools, deletion waits for a blocking restart and verifies that systemd has no pending job before draining account-UID workers and removing the local login. Hosted nginx changes wait for a blocking restart and verified service state. For Ready/Suspended accounts, rollback requires restoring a home that existed at deletion preflight before reactivating affected services. Accounts receive no subordinate ID ranges. Allocation excludes active and retired subordinate IDs. Deletion snapshots and removes the login, private group and grants under the Unix account database locks. It durably reserves legacy login-name and numeric-UID ranges before clearing their grants. Deletion rollback merges affected Unix records under the system account database locks and restores the home and configs. Rollback restores only login records and the primary group, and reports omitted supplementary memberships for deliberate administrator repair. It keeps the journal on incomplete rollback and reports recovery errors. When recovery fails at startup, read-only RPCs remain available and the journal blocks configuration writes until recovery succeeds. Successful deletion persists its commit decision before removing the journal. Committed home cleanup bounds descriptor use, checks the request deadline throughout the walk, and resumes in batches on repeated delete calls. A verified Unix-account removal can commit and continue cleanup after a database write reports an error. Account repair or deletion can also resume after interrupted shadow-utils calls or home creation. Reactivation restores the saved pre-suspension expiry. The journal records the staged shadow file identity before publishing the write. Recovery only undoes a shadow expiry write when the journal confirms the current value and file are from that write. Older suspensions without a saved expiry require operator repair.
 
 - [ ] **T2.2 Templates**
-  Embed templates with `minijinja`: nginx vhost (HTTP, plus HTTPS when a cert exists, ACME location using the shared webroot, PHP-FPM upstream, security headers, per-domain logs) and a PHP-FPM pool (`user`/`group` set to the account, `open_basedir` limited to the home dir and `/tmp`, sensible `pm` limits). Add a suspended-site template.
-  *Done when:* insta snapshots exist for HTTP only, HTTPS, with aliases, and suspended.
+  Embed templates with `minijinja`: nginx vhost (HTTP, plus HTTPS when a cert exists, ACME location using the shared webroot, PHP-FPM upstream, security headers, per-domain logs) and a PHP-FPM pool (`user`/`group` set to the account, `open_basedir` limited to the home dir and `/tmp`, sensible `pm` limits). Add a suspended-site template. Every rendered file starts with a `# managed-by: lpanel` marker line. Templates accept only validated types (domains, aliases, PHP version, agent-derived paths).
+  *Done when:* insta snapshots exist for HTTP only, HTTPS, with aliases, and suspended; a test shows a domain or alias containing `;`, `{`, `}`, quotes, whitespace or a newline is rejected before rendering.
 
-- [ ] **T2.3 Site ops**
-  `site.create`, `site.delete`, `site.set_php` and `site.set_aliases`. Each runs inside `ConfigTxn` (render, write, `nginx -t`, `php-fpm<ver> -t`, reload). `site.create` also creates the docroot and a placeholder `index.html`.
+- [ ] **T2.3 Site create/delete**
+  `site.create` and `site.delete`, each inside one `ConfigTxn` (render, write, `nginx -t`, `php-fpm<ver> -t`, reload). `site.create` creates the docroot and a placeholder `index.html` owned by the account; it refuses if the account is not Ready or the domain is used by another site. `site.delete` removes only that site's marker-owned vhost and pool files and leaves the docroot contents in place.
+  *Done when:* fake-runner tests cover success, `nginx -t` failure (full rollback including the new docroot), reload failure, a duplicate domain, and deleting a site whose files lack the marker (refused).
 
-- [ ] **T2.4 Rebuild op**
-  `system.rebuild` takes the full desired state (accounts plus sites) from the API and regenerates every agent-owned config in `/etc/nginx/lpanel/sites/` and the `lp-*` pools in one transaction, deleting stale ones. This works like Hestia's `v-rebuild`. It never touches `conf.d/lpanel-*.conf`.
+- [ ] **T2.4 Site PHP and aliases**
+  `site.set_php` (switch the pool to another installed PHP version; the new pool is written and tested before the old one is removed) and `site.set_aliases` (replace the alias list; aliases may not collide with any other site's domain or aliases). Both inside `ConfigTxn`.
+  *Done when:* tests cover a version switch rolled back when the new `php-fpm<ver> -t` fails, an uninstalled version (rejected), and an alias collision (rejected).
+
+- [ ] **T2.5 Suspended sites**
+  Wire `account.suspend` / `account.unsuspend` to the account's sites: suspension switches each vhost to the suspended template and stops its pool; unsuspension restores the normal vhost and pool. Same transaction as the account change.
+  *Done when:* tests show all sites of a suspended account serve the suspended template, a failed reload rolls back to the previous vhosts, and unsuspend restores them.
+
+- [ ] **T2.6 Rebuild plan**
+  `system.rebuild` with `dry_run: true`: validates the full desired state from the API (accounts plus sites) and returns a plan of files to create, change and delete in `/etc/nginx/lpanel/sites/` and the `lp-*` pools. Only marker-owned files can be planned for deletion. It never touches `conf.d/lpanel-*.conf`. No writes.
+  *Done when:* tests cover a no-op, a changed template, a stale marker-owned file (planned for deletion), an unmarked file in the same directory (left alone and reported), and an invalid desired state (rejected).
+
+- [ ] **T2.7 Rebuild apply**
+  `system.rebuild` without `dry_run` applies that plan in one `ConfigTxn`, like Hestia's `v-rebuild`. Any test or reload failure restores every file.
+  *Done when:* tests cover a successful rebuild, a failure halfway through (all files restored, journal cleared), and an interrupted rebuild recovered at startup.
 
 ## M3 — Databases (agent)
 
