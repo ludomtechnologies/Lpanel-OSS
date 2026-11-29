@@ -24,6 +24,7 @@ pub struct Command {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub timeout: Duration,
+    wait_for_exit_on_failure: bool,
 }
 
 impl Command {
@@ -32,11 +33,17 @@ impl Command {
             program: program.into(),
             args: Vec::new(),
             timeout,
+            wait_for_exit_on_failure: false,
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub(crate) fn wait_for_exit_on_failure(mut self) -> Self {
+        self.wait_for_exit_on_failure = true;
         self
     }
 }
@@ -98,7 +105,15 @@ impl CommandRunner for RealRunner {
                     drop(group);
                     // Also kill the direct child if it changed process groups.
                     let _ = child.start_kill();
-                    reap_in_background(async move { child.wait().await });
+                    if command.wait_for_exit_on_failure {
+                        // Rollback of a Unix account update must wait for its
+                        // writer to stop, even after the RPC deadline.
+                        if let Err(wait_error) = child.wait().await {
+                            tracing::warn!(%wait_error, "failed to reap command");
+                        }
+                    } else {
+                        reap_in_background(async move { child.wait().await });
+                    }
                     Err(error)
                 }
             }

@@ -110,7 +110,8 @@ fn is_lowercase_alphanumeric(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-fn account_name(value: &str) -> Result<(), ResponseError> {
+/// Validate the syntax and reserved names without consulting the system.
+pub fn account_name(value: &str) -> Result<(), ResponseError> {
     if RESERVED_USERS.contains(&value) {
         return Err(invalid("username: reserved account name"));
     }
@@ -128,6 +129,67 @@ fn account_name(value: &str) -> Result<(), ResponseError> {
 /// Validate a hosting account name against the local passwd file.
 pub fn username(value: &str) -> Result<(), ResponseError> {
     username_at(value, Path::new("/etc/passwd"))
+}
+
+pub fn account_create_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, Option<u32>), ResponseError> {
+    let user = account_user_param(params, passwd_path)?;
+    let disk_mb = match params.get("disk_mb") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|size| u32::try_from(size).ok())
+                .filter(|&size| size > 0)
+                .ok_or_else(|| invalid("disk_mb: expected a positive integer in MiB"))?,
+        ),
+    };
+    if params.len() != 1 + usize::from(params.contains_key("disk_mb")) {
+        return Err(invalid(
+            "expected only user and optional disk_mb parameters",
+        ));
+    }
+    Ok((user, disk_mb))
+}
+
+pub fn account_state_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<&'a str, ResponseError> {
+    if params.len() != 1 {
+        return Err(invalid("expected only a user parameter"));
+    }
+    account_user_param(params, passwd_path)
+}
+
+pub fn account_delete_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, bool), ResponseError> {
+    let user = account_user_param(params, passwd_path)?;
+    let force = match params.get("force") {
+        None => false,
+        Some(Value::Bool(force)) => *force,
+        _ => return Err(invalid("force: expected a boolean")),
+    };
+    if params.len() != 1 + usize::from(params.contains_key("force")) {
+        return Err(invalid("expected only user and optional force parameters"));
+    }
+    Ok((user, force))
+}
+
+fn account_user_param<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<&'a str, ResponseError> {
+    let user = params
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string user parameter"))?;
+    username_at(user, passwd_path)?;
+    Ok(user)
 }
 
 fn username_at(value: &str, passwd_path: &Path) -> Result<(), ResponseError> {

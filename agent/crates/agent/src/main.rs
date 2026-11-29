@@ -136,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !recovery.service_errors.is_empty() {
         tracing::warn!(
             errors = recovery.service_errors.len(),
-            "configuration recovery complete; serving with degraded service health; inspect system.info health.recovery_errors"
+            "serving with degraded recovery health; inspect system.info health.recovery_errors"
         );
     }
 

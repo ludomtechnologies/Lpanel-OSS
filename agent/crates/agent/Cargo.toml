@@ -7,7 +7,7 @@ edition.workspace = true
 curve25519-dalek = { version = "4.1.3", default-features = false }
 data-encoding = "2"
 lpanel-proto = { path = "../proto" }
-nix = { version = "0.31", features = ["fs", "signal", "user"] }
+nix = { version = "0.31", features = ["dir", "fs", "signal", "user"] }
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 pkcs8 = { version = "0.11", features = ["alloc"] }
 rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }

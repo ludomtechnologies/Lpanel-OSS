@@ -1,11 +1,14 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, Permissions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -14,7 +17,9 @@ use std::{
 
 use nix::{
     errno::Errno,
-    fcntl::{AtFlags, Flock, FlockArg, OFlag, open, openat},
+    fcntl::{
+        AtFlags, Flock, FlockArg, OFlag, OpenHow, ResolveFlag, open, openat, openat2, renameat,
+    },
     sys::{
         stat::{Mode, SFlag, fstatat, mkdirat},
         statvfs::fstatvfs,
@@ -22,8 +27,10 @@ use nix::{
     unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
+const DELETING_HOMES: &str = "/home/.lpanel-deleting";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
 pub(crate) const RESTART_GUARD_EXTENSION: &str = "restart";
@@ -33,7 +40,8 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
@@ -42,7 +50,12 @@ pub struct Owner {
 #[derive(Clone)]
 pub struct FsRoot {
     root: Arc<File>,
+    #[cfg(test)]
+    account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
 }
+
+#[cfg(test)]
+type AccountDatabaseWriteHook = (&'static str, Box<dyn FnOnce() -> io::Result<()> + Send>);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +88,29 @@ impl FsRoot {
         }
         Ok(Self {
             root: Arc::new(open(root, DIRECTORY, Mode::empty())?.into()),
+            #[cfg(test)]
+            account_database_write: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_account_database_write(
+        &self,
+        path: &'static str,
+        hook: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) {
+        *self.account_database_write.lock().unwrap() = Some((path, Box::new(hook)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_account_database_write(&self, path: &str) -> io::Result<()> {
+        let mut pending = self.account_database_write.lock().unwrap();
+        if pending.as_ref().is_some_and(|(target, _)| *target == path) {
+            let (_, hook) = pending.take().unwrap();
+            drop(pending);
+            hook()?;
+        }
+        Ok(())
     }
 
     /// Resolve a fixed, trusted system path for read-only inventory. System
@@ -119,6 +154,19 @@ impl FsRoot {
     ) -> io::Result<()> {
         let path = file_path(path.as_ref())?;
         self.target(&path)?.write_atomic(bytes, mode, owner)
+    }
+
+    pub(crate) fn write_atomic_before_rename(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        owner: Owner,
+        before_rename: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let path = file_path(path)?;
+        self.target(&path)?
+            .write_atomic_before_rename(bytes, mode, owner, before_rename)
     }
 
     /// Save a persistent, independent byte copy with the original attributes.
@@ -183,6 +231,10 @@ impl FsRoot {
         owner: Owner,
     ) -> io::Result<()> {
         self.backup_target(backup)?.write_atomic(bytes, mode, owner)
+    }
+
+    pub(crate) fn remove_backed_up(&self, backup: &Backup) -> io::Result<()> {
+        self.backup_target(backup)?.remove()
     }
 
     pub(crate) fn restore_backup(&self, backup: &Backup) -> io::Result<()> {
@@ -281,9 +333,226 @@ impl FsRoot {
             .join(name))
     }
 
-    fn journal_directory(&self) -> io::Result<File> {
+    pub(crate) fn trusted_directory(&self, path: &Path) -> io::Result<File> {
         let mut directory = self.root.try_clone()?;
-        for component in Path::new(JOURNAL_DIR).components() {
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                check_directory(&directory, 0o022)?;
+                directory = openat(&directory, name, DIRECTORY, Mode::empty())?.into();
+            }
+        }
+        check_directory(&directory, 0o022)?;
+        Ok(directory)
+    }
+
+    pub(crate) fn path_exists(&self, path: &Path) -> io::Result<bool> {
+        let path = file_path(path)?;
+        let parent = self.trusted_directory(path.parent().ok_or_else(not_regular)?)?;
+        let name = path.file_name().ok_or_else(not_regular)?;
+        Ok(symlink_metadata_optional(&directory_path(&parent).join(name))?.is_some())
+    }
+
+    pub(crate) fn shadow_prefix(&self) -> io::Result<Option<PathBuf>> {
+        let root = self.root.metadata()?;
+        let host = fs::metadata("/")?;
+        Ok(
+            ((root.dev(), root.ino()) != (host.dev(), host.ino())).then(|| {
+                PathBuf::from(format!(
+                    "/proc/{}/fd/{}",
+                    std::process::id(),
+                    self.root.as_raw_fd()
+                ))
+            }),
+        )
+    }
+
+    pub(crate) fn create_account_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        web_gid: u32,
+    ) -> io::Result<File> {
+        let parent = self.trusted_directory(Path::new("/home"))?;
+        let home = account_directory(&parent, user)?;
+        let metadata = home.metadata()?;
+        let web_owner = Owner {
+            uid: owner.uid,
+            gid: web_gid,
+        };
+        if metadata.uid() == geteuid().as_raw() && matches!(metadata.mode() & 0o7777, 0o700 | 0o711)
+        {
+            let web = account_directory(&home, "web")?;
+            set_attributes(&web, 0o750, web_owner)?;
+            web.sync_all()?;
+            home.set_permissions(Permissions::from_mode(0o711))?;
+            set_attributes(&home, 0o711, owner)?;
+            home.sync_all()?;
+            parent.sync_all()?;
+        } else if owner_of(&metadata) != owner || metadata.mode() & 0o7777 != 0o711 {
+            return Err(io::Error::other(
+                "account home has unexpected ownership or permissions",
+            ));
+        }
+        Ok(home)
+    }
+
+    pub(crate) fn open_account_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        provisioning_home: bool,
+    ) -> io::Result<Option<File>> {
+        let parent = self.trusted_directory(Path::new("/home"))?;
+        open_account_home(&parent, user, owner, provisioning_home)
+    }
+
+    pub(crate) fn quarantine_account_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        provisioning_home: bool,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        check_home_deadline(deadline)?;
+        self.check_account_mounts(user)?;
+        let parent = self.trusted_directory(Path::new("/home"))?;
+        let quarantine = self.private_directory(Path::new(DELETING_HOMES))?;
+        let original = open_account_home(&parent, user, owner, provisioning_home)?;
+        let moved = open_account_home(&quarantine, user, owner, provisioning_home)?;
+        if original.is_some() && moved.is_some() {
+            return Err(io::Error::other(
+                "both account home and quarantined home exist",
+            ));
+        }
+        if original.is_some() {
+            // Mountinfo covers nested mounts, including same-device bind
+            // mounts, without enumerating tenant-controlled files.
+            check_home_deadline(deadline)?;
+            renameat(&parent, user, &quarantine, user)?;
+        }
+        // Repeat both syncs on retry, including after a prior rename succeeded
+        // with an uncertain outcome.
+        quarantine.sync_all()?;
+        parent.sync_all()
+    }
+
+    pub(crate) fn restore_quarantined_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        provisioning_home: bool,
+        home_required: bool,
+    ) -> io::Result<()> {
+        self.check_account_mounts(user)?;
+        let parent = self.trusted_directory(Path::new("/home"))?;
+        let original_exists = open_account_home(&parent, user, owner, provisioning_home)?.is_some();
+        let mut restored = original_exists;
+        let quarantine = self
+            .trusted_directory(Path::new(DELETING_HOMES))
+            .and_then(|directory| {
+                check_directory(&directory, 0o077)?;
+                Ok(directory)
+            });
+        match quarantine {
+            Ok(directory) => {
+                if open_account_home(&directory, user, owner, provisioning_home)?.is_some() {
+                    if original_exists {
+                        return Err(io::Error::other(
+                            "both account home and quarantined home exist",
+                        ));
+                    }
+                    renameat(&directory, user, &parent, user)?;
+                    restored = true;
+                }
+                // Sync on retries too, including a completed rename with an
+                // uncertain persistence result.
+                directory.sync_all()?;
+            }
+            Err(error) if original_exists || error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if home_required && !restored {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "required account home /home/{user} cannot be restored: live and quarantine paths are both missing"
+                ),
+            ));
+        }
+        parent.sync_all()
+    }
+
+    pub(crate) fn remove_quarantined_home(
+        &self,
+        user: &str,
+        owner: Owner,
+        provisioning_home: bool,
+        deadline: Instant,
+        remaining: usize,
+    ) -> io::Result<bool> {
+        check_home_deadline(deadline)?;
+        self.check_account_mounts(user)?;
+        if self
+            .open_account_home(user, owner, provisioning_home)?
+            .is_some()
+        {
+            return Err(io::Error::other("account home is still at its live path"));
+        }
+        let quarantine = self.private_directory(Path::new(DELETING_HOMES))?;
+        if let Some(home) = open_account_home(&quarantine, user, owner, provisioning_home)? {
+            let device = home.metadata()?.dev();
+            if !remove_account_tree_batch(&home, device, deadline, remaining)? {
+                return Ok(false);
+            }
+            check_home_deadline(deadline)?;
+            unlinkat(&quarantine, user, UnlinkatFlags::RemoveDir)?;
+        }
+        quarantine.sync_all()?;
+        Ok(true)
+    }
+
+    /// Bind mounts may share the home's device. Check mountinfo before any
+    /// destructive work; unreadable or malformed inventory also fails closed.
+    pub(crate) fn check_account_mounts(&self, user: &str) -> io::Result<()> {
+        let homes = [
+            Path::new("/home").join(user),
+            Path::new(DELETING_HOMES).join(user),
+        ];
+        let mounts = fs::read(self.system_path("/proc/self/mountinfo"))?;
+        for line in mounts
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let fields: Vec<_> = line.split(|&byte| byte == b' ').collect();
+            if fields.len() < 10 || !fields[6..].contains(&b"-".as_slice()) {
+                return Err(io::Error::other("invalid /proc/self/mountinfo"));
+            }
+            let mount = decode_mount_path(fields[4])?;
+            if homes.iter().any(|home| mount.starts_with(home)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "refusing account deletion: mount point at {} must be unmounted first",
+                        mount.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn protected_names(&self, path: &Path) -> io::Result<Vec<OsString>> {
+        let directory = self.trusted_directory(path)?;
+        let mut names = fs::read_dir(directory_path(&directory))?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    pub(crate) fn private_directory(&self, path: &Path) -> io::Result<File> {
+        let mut directory = self.root.try_clone()?;
+        for component in path.components() {
             if let Component::Normal(name) = component {
                 check_directory(&directory, 0o022)?;
                 match mkdirat(&directory, name, Mode::S_IRWXU) {
@@ -296,6 +565,10 @@ impl FsRoot {
         }
         check_directory(&directory, 0o077)?;
         Ok(directory)
+    }
+
+    fn journal_directory(&self) -> io::Result<File> {
+        self.private_directory(Path::new(JOURNAL_DIR))
     }
 
     pub(crate) fn journals(&self) -> io::Result<Vec<PathBuf>> {
@@ -483,7 +756,17 @@ impl Target {
         }
     }
 
-    fn write_atomic(&self, mut content: impl Read, mode: u32, owner: Owner) -> io::Result<()> {
+    fn write_atomic(&self, content: impl Read, mode: u32, owner: Owner) -> io::Result<()> {
+        self.write_atomic_before_rename(content, mode, owner, |_| Ok(()))
+    }
+
+    fn write_atomic_before_rename(
+        &self,
+        mut content: impl Read,
+        mode: u32,
+        owner: Owner,
+        before_rename: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.exists_regular()?;
         if mode & !0o7777 != 0 {
             return Err(io::Error::new(
@@ -494,6 +777,7 @@ impl Target {
         let staging = self.staging_dir()?;
         let staged_path = staging.path().join("content");
         let mut temporary = File::options()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
@@ -501,6 +785,7 @@ impl Target {
         io::copy(&mut content, &mut temporary)?;
         set_attributes(&temporary, mode, owner)?;
         temporary.sync_all()?;
+        before_rename(&temporary)?;
         fs::rename(staged_path, self.entry_path())?;
         staging.close()?;
         self.directory.sync_all()
@@ -524,6 +809,43 @@ fn owner_of(metadata: &std::fs::Metadata) -> Owner {
         uid: metadata.uid(),
         gid: metadata.gid(),
     }
+}
+
+fn symlink_metadata_optional(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn account_directory(parent: &File, name: &str) -> io::Result<File> {
+    match mkdirat(parent, name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(openat(parent, name, DIRECTORY, Mode::empty())?.into())
+}
+
+fn open_account_home(
+    parent: &File,
+    user: &str,
+    owner: Owner,
+    provisioning_home: bool,
+) -> io::Result<Option<File>> {
+    let home = match open_same_mount(parent, OsStr::new(user)) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = home.metadata()?;
+    let agent_owned = provisioning_home
+        && metadata.uid() == geteuid().as_raw()
+        && matches!(metadata.mode() & 0o7777, 0o700 | 0o711);
+    if owner_of(&metadata) != owner && !agent_owned {
+        return Err(io::Error::other("account home has unexpected ownership"));
+    }
+    Ok(Some(home))
 }
 
 fn set_attributes(file: &File, mode: u32, owner: Owner) -> io::Result<()> {
@@ -556,4 +878,224 @@ fn directory_path(directory: &File) -> PathBuf {
 
 fn not_regular() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "target must be a regular file")
+}
+
+fn decode_mount_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut decoded = Vec::new();
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'\\' {
+            let escape = rest
+                .get(1..4)
+                .ok_or_else(|| io::Error::other("invalid mountinfo escape"))?;
+            let value = match escape {
+                b"040" => b' ',
+                b"011" => b'\t',
+                b"012" => b'\n',
+                b"134" => b'\\',
+                _ => return Err(io::Error::other("invalid mountinfo escape")),
+            };
+            decoded.push(value);
+            rest = &rest[4..];
+        } else {
+            decoded.push(byte);
+            rest = tail;
+        }
+    }
+    let path = Path::new(OsStr::from_bytes(&decoded));
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::other("invalid mount point"));
+    }
+    Ok(path.to_owned())
+}
+
+fn check_home_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "account home operation timed out",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+// Walk depth first without collecting a directory's entries or retaining a
+// descriptor per level. Each batch unlinks up to `remaining` entries. On retry
+// the entries still present in the quarantined tree are the remaining work.
+fn remove_account_tree_batch(
+    root: &File,
+    device: u64,
+    deadline: Instant,
+    mut remaining: usize,
+) -> io::Result<bool> {
+    check_tree_device(root.metadata()?.dev(), device)?;
+    let mut directory = root.try_clone()?;
+    let mut parents = Vec::<(OsString, u64)>::new();
+    loop {
+        check_home_deadline(deadline)?;
+        let mut child = None;
+        let entries = nix::dir::Dir::openat(&directory, ".", DIRECTORY, Mode::empty())?;
+        for entry in entries {
+            check_home_deadline(deadline)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if remaining == 0 {
+                directory.sync_all()?;
+                return Ok(false);
+            }
+            let stat = fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            check_tree_device(stat.st_dev, device)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR {
+                child = Some((OsStr::from_bytes(name.to_bytes()).to_owned(), stat.st_ino));
+                break;
+            }
+            check_home_deadline(deadline)?;
+            unlinkat(&directory, name, UnlinkatFlags::NoRemoveDir)?;
+            remaining -= 1;
+        }
+        let inode = directory.metadata()?.ino();
+        if let Some((name, child_inode)) = child {
+            let child = open_tree_directory(&directory, &name, device, child_inode)?;
+            parents.push((name, inode));
+            directory = child;
+            continue;
+        }
+        directory.sync_all()?;
+        let Some((name, parent_inode)) = parents.pop() else {
+            return Ok(true);
+        };
+        if remaining == 0 {
+            return Ok(false);
+        }
+        // Verify both ends of the relationship before unlinking the child.
+        let parent = open_tree_directory(&directory, OsStr::new(".."), device, parent_inode)?;
+        open_tree_directory(&parent, &name, device, inode)?;
+        check_home_deadline(deadline)?;
+        unlinkat(&parent, name.as_os_str(), UnlinkatFlags::RemoveDir)?;
+        remaining -= 1;
+        directory = parent;
+    }
+}
+
+fn open_tree_directory(parent: &File, name: &OsStr, device: u64, inode: u64) -> io::Result<File> {
+    let directory = File::from(open_same_mount(parent, name)?);
+    let metadata = directory.metadata()?;
+    check_tree_device(metadata.dev(), device)?;
+    if metadata.ino() != inode {
+        return Err(io::Error::other("account directory changed during removal"));
+    }
+    Ok(directory)
+}
+
+fn open_same_mount(parent: &File, name: &OsStr) -> nix::Result<std::os::fd::OwnedFd> {
+    openat2(
+        parent,
+        name,
+        OpenHow::new()
+            .flags(DIRECTORY)
+            .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
+    )
+}
+
+fn check_tree_device(actual: u64, expected: u64) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "refusing to cross a filesystem boundary in account home",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod account_removal_tests {
+    use super::*;
+
+    #[test]
+    fn deep_home_cleanup_stays_within_fd_limit() {
+        const CHILD: &str = "LPANEL_DEEP_HOME_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs_root::account_removal_tests::deep_home_cleanup_stays_within_fd_limit",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        use nix::libc;
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: the pointer references an initialized rlimit. This test runs
+        // in its own process, so reducing the limit cannot affect other tests.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = File::open(temp.path()).unwrap();
+        let mut directory = root.try_clone().unwrap();
+        for _ in 0..600 {
+            directory = account_directory(&directory, "nested-directory").unwrap();
+        }
+        fs::write(directory_path(&directory).join("leaf"), b"tenant data").unwrap();
+        drop(directory);
+
+        let device = root.metadata().unwrap().dev();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        assert!(!remove_account_tree_batch(&root, device, deadline, 300).unwrap());
+        assert!(remove_account_tree_batch(&root, device, deadline, 350).unwrap());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn device_mismatch_aborts_the_walk_without_removing_any_entries() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("child")).unwrap();
+        fs::write(root.path().join("child/keep"), b"retained").unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let wrong_device = directory.metadata().unwrap().dev() ^ 1;
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(
+            remove_account_tree_batch(&directory, wrong_device, deadline, 10)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        assert_eq!(
+            fs::read(root.path().join("child/keep")).unwrap(),
+            b"retained"
+        );
+    }
+
+    #[test]
+    fn expired_home_cleanup_leaves_remaining_entries_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = root.path().join("keep");
+        fs::write(&leaf, b"retained").unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let device = directory.metadata().unwrap().dev();
+        assert_eq!(
+            remove_account_tree_batch(&directory, device, Instant::now(), 10)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(fs::read(&leaf).unwrap(), b"retained");
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        assert!(remove_account_tree_batch(&directory, device, deadline, 10).unwrap());
+        assert!(!leaf.exists());
+    }
 }

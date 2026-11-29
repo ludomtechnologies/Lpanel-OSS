@@ -1,0 +1,811 @@
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::unistd::{getegid, geteuid};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::{task::spawn_blocking, time::Instant};
+
+use crate::{
+    command::Command,
+    config_txn::{ConfigError, ConfigGuard, ConfigTxn},
+    fs_root::{FsRoot, Owner},
+    operations::{Operations, command_error, command_failed, timed_out},
+    system_info::PHP_ROOT,
+};
+
+mod database;
+mod deletion;
+mod identity;
+mod login;
+mod quota;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use deletion::AccountDeletion;
+pub(crate) use login::{ExpiryWrite, LoginExpiry};
+
+const STATE_DIR: &str = "/var/lib/lpanel-agent/accounts";
+const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
+const NOLOGIN: &str = "/usr/sbin/nologin";
+const ACCOUNT_COMMENT: &str = "Lpanel hosting account";
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const HOME_CLEANUP_BATCH: usize = 4096;
+type SetQuota = fn(&File, u32, u64) -> io::Result<bool>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Create,
+    Suspend,
+    Unsuspend,
+    Delete,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    disk_mb: Option<u32>,
+    state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_owner: Option<Owner>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedExpiry {
+    day: Option<i64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+enum State {
+    Creating,
+    Ready {
+        owner: Owner,
+        suspended: bool,
+        quota_enforced: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_suspend_expiry: Option<SavedExpiry>,
+    },
+    Deleting {
+        owner: Owner,
+        quota_enforced: bool,
+        #[serde(default)]
+        provisioning_home: bool,
+        #[serde(default)]
+        cleanup_pending: bool,
+    },
+}
+
+pub(crate) async fn dispatch(
+    ops: &Operations,
+    action: Action,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    dispatch_with_quota(ops, action, params, deadline, quota::set).await
+}
+
+async fn dispatch_with_quota(
+    ops: &Operations,
+    action: Action,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    set_quota: SetQuota,
+) -> Result<Value, ResponseError> {
+    let passwd = ops.fs.system_path("/etc/passwd");
+    let (user, disk_mb, force) = match action {
+        Action::Create => {
+            let (user, disk_mb) = validate::account_create_params(params, &passwd)?;
+            (user, disk_mb, false)
+        }
+        Action::Suspend | Action::Unsuspend => (
+            validate::account_state_params(params, &passwd)?,
+            None,
+            false,
+        ),
+        Action::Delete => {
+            let (user, force) = validate::account_delete_params(params, &passwd)?;
+            (user, None, force)
+        }
+    };
+    let user = user.to_owned();
+    let ops = Operations {
+        fs: ops.fs.clone(),
+        runner: ops.runner.clone(),
+        recovery: ops.recovery.clone(),
+    };
+    // Finish an in-flight command and any compensation even if the connection closes.
+    tokio::spawn(async move {
+        let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+            .await
+            .map_err(config_error)?;
+        let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+        ops.fs
+            .private_directory(Path::new(STATE_DIR))
+            .map_err(fs_error)?;
+        let account = read_account(&ops.fs, &path)?;
+        let operation = AccountOperation {
+            ops: &ops,
+            user: &user,
+            path: &path,
+            guard: &guard,
+            deadline,
+            set_quota,
+        };
+        match action {
+            Action::Create => operation.create(account, disk_mb).await,
+            Action::Suspend | Action::Unsuspend => {
+                operation
+                    .set_suspended(require_account(account)?, matches!(action, Action::Suspend))
+                    .await
+            }
+            Action::Delete => operation.delete(require_account(account)?, force).await,
+        }
+    })
+    .await
+    .map_err(|error| fs_error(io::Error::other(error)))?
+}
+
+struct AccountOperation<'a> {
+    ops: &'a Operations,
+    user: &'a str,
+    path: &'a Path,
+    guard: &'a ConfigGuard,
+    deadline: Instant,
+    set_quota: SetQuota,
+}
+
+impl AccountOperation<'_> {
+    async fn create(
+        &self,
+        account: Option<Account>,
+        disk_mb: Option<u32>,
+    ) -> Result<Value, ResponseError> {
+        let fs = &self.ops.fs;
+        let user = self.user;
+        let home = format!("/home/{user}");
+        let mut entry = passwd_entry(fs, user)?;
+        let mut account = if let Some(account) = account {
+            if account.disk_mb != disk_mb {
+                return Err(conflict("account already has a different disk_mb"));
+            }
+            match account.state {
+                State::Ready {
+                    owner,
+                    quota_enforced,
+                    ..
+                } => {
+                    verify_owner(owned_entry(entry, &home)?, owner)?;
+                    identity::verify(fs, user, owner)?;
+                    return Ok(created(user, disk_mb, quota_enforced));
+                }
+                State::Deleting { .. } => return Err(conflict("account deletion is pending")),
+                State::Creating => account,
+            }
+        } else {
+            if identity::any_records(fs, user)?
+                || fs.path_exists(Path::new(&home)).map_err(fs_error)?
+            {
+                return Err(conflict("username or account home already exists"));
+            }
+            Account {
+                disk_mb,
+                state: State::Creating,
+                pending_owner: None,
+            }
+        };
+
+        if let Some(current) = owned_entry(entry.clone(), &home)? {
+            if let Some(expected) = account.pending_owner {
+                verify_owner(Some(current), expected)?;
+            }
+            if local_entry(fs, "/etc/shadow", user)?.is_none()
+                || local_entry(fs, "/etc/group", user)?.is_none()
+            {
+                identity::verify_partial_owner(fs, user, current)?;
+                account.pending_owner = Some(current);
+                self.write_record(&account)?;
+                identity::remove_partial(fs, user, current, self.deadline).await?;
+                entry = passwd_entry(fs, user)?;
+            } else {
+                identity::verify(fs, user, current)?;
+            }
+        } else if identity::any_records(fs, user)? {
+            let owner = account.pending_owner.ok_or_else(|| {
+                conflict("partial account has no reserved identity; operator repair required")
+            })?;
+            identity::verify_partial_owner(fs, user, owner)?;
+            identity::remove_partial(fs, user, owner, self.deadline).await?;
+            entry = passwd_entry(fs, user)?;
+        }
+        let web_gid = web_group(fs)?;
+        let owner = match owned_entry(entry, &home)? {
+            Some(owner) => owner,
+            None => {
+                let owner = match account.pending_owner {
+                    Some(owner) => owner,
+                    None => {
+                        let owner = identity::allocate(fs, self.deadline)?;
+                        account.pending_owner = Some(owner);
+                        self.write_record(&account)?;
+                        owner
+                    }
+                };
+                identity::check_subordinate_ids(fs, owner)?;
+                database::check_removal(fs, user, Some(owner.uid))?;
+                let uid = owner.uid.to_string();
+                let gid_min = format!("GID_MIN={}", owner.gid);
+                let gid_max = format!("GID_MAX={}", owner.gid);
+                self.shadow(
+                    "/usr/sbin/useradd",
+                    [
+                        "--uid",
+                        &uid,
+                        "--key",
+                        &gid_min,
+                        "--key",
+                        &gid_max,
+                        "--key",
+                        "SUB_UID_COUNT=0",
+                        "--key",
+                        "SUB_GID_COUNT=0",
+                        "--no-create-home",
+                        "--user-group",
+                        "--home-dir",
+                        &home,
+                        "--shell",
+                        NOLOGIN,
+                        "--comment",
+                        ACCOUNT_COMMENT,
+                        "--",
+                        user,
+                    ],
+                    self.deadline,
+                )
+                .await?;
+                owned_entry(passwd_entry(fs, user)?, &home)?.ok_or_else(|| {
+                    ResponseError::new(
+                        ErrorCode::Internal,
+                        "useradd did not create a local account",
+                    )
+                })?
+            }
+        };
+        if let Some(expected) = account.pending_owner {
+            verify_owner(Some(owner), expected)?;
+        }
+        identity::verify(fs, user, owner)?;
+        identity::check_subordinate_ids(fs, owner)?;
+        identity::reserve(fs, owner, self.deadline)?;
+        check_deadline(self.deadline)?;
+        let fs = fs.clone();
+        let user = user.to_owned();
+        let deadline = self.deadline;
+        let set_quota = self.set_quota;
+        let quota_enforced = spawn_blocking(move || {
+            check_deadline(deadline)?;
+            let home = fs
+                .create_account_home(&user, owner, web_gid)
+                .map_err(fs_error)?;
+            check_deadline(deadline)?;
+            set_quota(&home, owner.uid, u64::from(disk_mb.unwrap_or(0)) * 1024)
+                .map(|enforced| enforced && disk_mb.is_some())
+                .map_err(quota_error)
+        })
+        .await
+        .map_err(|error| fs_error(io::Error::other(error)))??;
+        account.state = State::Ready {
+            owner,
+            suspended: false,
+            quota_enforced,
+            pre_suspend_expiry: None,
+        };
+        account.pending_owner = None;
+        self.write_record(&account)?;
+        Ok(created(self.user, disk_mb, quota_enforced))
+    }
+
+    async fn set_suspended(
+        &self,
+        mut account: Account,
+        suspended: bool,
+    ) -> Result<Value, ResponseError> {
+        let State::Ready {
+            owner,
+            quota_enforced,
+            suspended: was_suspended,
+            pre_suspend_expiry,
+        } = account.state
+        else {
+            return Err(conflict("account creation or deletion is pending"));
+        };
+        let fs = &self.ops.fs;
+        verify_owner(self.local_owner()?, owner)?;
+        let mut txn = ConfigTxn::new(fs.clone());
+        let mut changes = Vec::new();
+        for mut site in hosted_sites(fs, self.user)? {
+            if site.disabled == suspended {
+                continue;
+            }
+            let extension = if suspended { "off" } else { "conf" };
+            let destination = site.path.with_extension(extension);
+            if fs.path_exists(&destination).map_err(fs_error)? {
+                return Err(conflict(
+                    "hosted site has both enabled and disabled configurations",
+                ));
+            }
+            let metadata = site.contents.get_ref().metadata().map_err(fs_error)?;
+            let mut bytes = Vec::new();
+            site.contents.read_to_end(&mut bytes).map_err(fs_error)?;
+            txn.stage(
+                &destination,
+                bytes,
+                metadata.mode() & 0o7777,
+                Owner {
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                },
+            )
+            .map_err(fs_error)?;
+            txn.stage_removal(&site.path).map_err(fs_error)?;
+            changes.extend([site.path, destination]);
+        }
+        if !changes.is_empty() {
+            prepare_nginx(&mut txn, &changes)?;
+        }
+        if suspended != was_suspended {
+            let expiry =
+                LoginExpiry::transition(fs, self.user, owner, suspended, pre_suspend_expiry)?;
+            account.state = State::Ready {
+                owner,
+                suspended,
+                quota_enforced,
+                pre_suspend_expiry: suspended.then(|| expiry.saved()),
+            };
+            self.stage_record(&mut txn, &account)?;
+            txn.set_login_expiry(expiry);
+        }
+        if suspended != was_suspended || !changes.is_empty() {
+            self.apply(txn).await?;
+        }
+        Ok(json!({"user": self.user, "suspended": suspended}))
+    }
+
+    async fn delete(&self, mut account: Account, force: bool) -> Result<Value, ResponseError> {
+        let fs = &self.ops.fs;
+        if let State::Deleting {
+            owner,
+            provisioning_home,
+            cleanup_pending: true,
+            ..
+        } = account.state
+        {
+            // The guard has resolved or refused any outstanding rollback.
+            return self.finish_delete(owner, provisioning_home).await;
+        }
+        // Refuse even a bind mount on the same device before changing anything.
+        fs.check_account_mounts(self.user).map_err(mount_error)?;
+        let current_owner = self.local_owner()?;
+        let (owner, quota_enforced, provisioning_home) = match account.state {
+            State::Ready {
+                owner,
+                quota_enforced,
+                ..
+            } => {
+                verify_owner(current_owner, owner)?;
+                (owner, quota_enforced, false)
+            }
+            State::Deleting {
+                owner,
+                quota_enforced,
+                provisioning_home,
+                ..
+            } => (owner, quota_enforced, provisioning_home),
+            State::Creating => {
+                let owner = account.pending_owner.or(current_owner);
+                let Some(owner) = owner else {
+                    if identity::any_records(fs, self.user)?
+                        || fs
+                            .path_exists(Path::new(&format!("/home/{}", self.user)))
+                            .map_err(fs_error)?
+                    {
+                        return Err(conflict(
+                            "partial account has no reserved identity; operator repair required",
+                        ));
+                    }
+                    fs.remove_file(self.path).map_err(fs_error)?;
+                    return Ok(json!({"user": self.user, "deleted": true}));
+                };
+                (owner, false, true)
+            }
+        };
+        if current_owner.is_some() {
+            verify_owner(current_owner, owner)?;
+        }
+        identity::verify_partial_owner(fs, self.user, owner)?;
+        identity::require_local_subids(fs)?;
+        fs.open_account_home(self.user, owner, provisioning_home)
+            .map_err(fs_error)?;
+        let sites = hosted_sites(fs, self.user)?;
+        if !force && !sites.is_empty() {
+            return Err(conflict("account still has hosted sites"));
+        }
+        let mut txn = ConfigTxn::new(fs.clone());
+        let site_paths: Vec<_> = sites.into_iter().map(|site| site.path).collect();
+        if !site_paths.is_empty() {
+            for site in &site_paths {
+                txn.stage_removal(site).map_err(fs_error)?;
+            }
+            prepare_nginx(&mut txn, &site_paths)?;
+        }
+        remove_pools(fs, self.user, &mut txn)?;
+        identity::reserve(fs, owner, self.deadline)?;
+        account.state = State::Deleting {
+            owner,
+            quota_enforced,
+            provisioning_home,
+            cleanup_pending: true,
+        };
+        self.stage_record(&mut txn, &account)?;
+        txn.set_account_deletion(AccountDeletion::new(
+            self.user,
+            owner,
+            provisioning_home,
+            !provisioning_home,
+        ));
+        self.apply(txn).await?;
+        self.finish_delete(owner, provisioning_home).await
+    }
+
+    async fn finish_delete(
+        &self,
+        owner: Owner,
+        provisioning_home: bool,
+    ) -> Result<Value, ResponseError> {
+        let fs = self.ops.fs.clone();
+        let user = self.user.to_owned();
+        let path = self.path.to_owned();
+        let deadline = self.deadline;
+        spawn_blocking(move || {
+            check_deadline(deadline)?;
+            identity::require_local_subids(&fs)?;
+            database::check_removal(&fs, &user, Some(owner.uid))?;
+            let complete = fs
+                .remove_quarantined_home(
+                    &user,
+                    owner,
+                    provisioning_home,
+                    deadline,
+                    HOME_CLEANUP_BATCH,
+                )
+                .map_err(mount_error)?;
+            if !complete {
+                return Err(conflict(
+                    "account deleted; retry account.delete to finish home cleanup",
+                ));
+            }
+            check_deadline(deadline)?;
+            fs.remove_file(&path).map_err(fs_error)
+        })
+        .await
+        .map_err(|error| fs_error(io::Error::other(error)))??;
+        Ok(json!({"user": self.user, "deleted": true}))
+    }
+
+    fn local_owner(&self) -> Result<Option<Owner>, ResponseError> {
+        owned_entry(
+            passwd_entry(&self.ops.fs, self.user)?,
+            &format!("/home/{}", self.user),
+        )
+    }
+
+    async fn shadow(
+        &self,
+        program: &str,
+        args: impl IntoIterator<Item = &str>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        check_deadline(deadline)?;
+        let command = shadow_command(
+            &self.ops.fs,
+            program,
+            args,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .map_err(fs_error)?;
+        let output = self
+            .ops
+            .runner
+            .run(&command)
+            .await
+            .map_err(|error| command_error(program, error))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(command_failed(program, &output))
+        }
+    }
+
+    async fn apply(&self, txn: ConfigTxn) -> Result<(), ResponseError> {
+        txn.apply_locked(
+            self.guard,
+            self.ops.runner.as_ref(),
+            self.deadline,
+            &self.ops.recovery,
+        )
+        .await
+        .map_err(config_error)
+    }
+
+    fn write_record(&self, record: &Account) -> Result<(), ResponseError> {
+        check_deadline(self.deadline)?;
+        self.ops
+            .fs
+            .write_atomic(self.path, &encode(record)?, 0o600, agent_owner())
+            .map_err(fs_error)
+    }
+
+    fn stage_record(&self, txn: &mut ConfigTxn, record: &Account) -> Result<(), ResponseError> {
+        txn.stage(self.path, encode(record)?, 0o600, agent_owner())
+            .map_err(fs_error)
+    }
+}
+
+fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
+    match fs.open_trusted_file(path, 0o7077) {
+        Ok(file) => serde_json::from_reader(file)
+            .map(Some)
+            .map_err(|error| fs_error(error.into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(fs_error(error)),
+    }
+}
+
+fn require_account(account: Option<Account>) -> Result<Account, ResponseError> {
+    account
+        .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed hosting account not found"))
+}
+
+fn encode(record: &Account) -> Result<Vec<u8>, ResponseError> {
+    serde_json::to_vec(record).map_err(|error| fs_error(error.into()))
+}
+
+fn agent_owner() -> Owner {
+    Owner {
+        uid: geteuid().as_raw(),
+        gid: getegid().as_raw(),
+    }
+}
+
+fn created(user: &str, disk_mb: Option<u32>, quota_enforced: bool) -> Value {
+    json!({"user": user, "home": format!("/home/{user}"), "disk_mb": disk_mb, "quota_enforced": quota_enforced})
+}
+
+fn passwd_entry(fs: &FsRoot, user: &str) -> Result<Option<Vec<u8>>, ResponseError> {
+    local_entry(fs, "/etc/passwd", user)
+}
+
+fn shadow_command(
+    fs: &FsRoot,
+    program: &str,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+    timeout: Duration,
+) -> io::Result<Command> {
+    let mut command = Command::new(program, timeout).wait_for_exit_on_failure();
+    if let Some(prefix) = fs.shadow_prefix()? {
+        command = command.args(["--prefix".into(), prefix.into_os_string()]);
+    }
+    Ok(command.args(args))
+}
+
+fn open_local_db(fs: &FsRoot, path: &str) -> io::Result<File> {
+    let forbidden_mode = match path {
+        "/etc/shadow" | "/etc/gshadow" => 0o037,
+        _ => 0o022,
+    };
+    fs.open_trusted_file(Path::new(path), forbidden_mode)
+}
+
+fn local_entry(fs: &FsRoot, path: &str, name: &str) -> Result<Option<Vec<u8>>, ResponseError> {
+    let file = open_local_db(fs, path).map_err(fs_error)?;
+    let mut entry = None;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.map_err(fs_error)?;
+        if line.split(|&byte| byte == b':').next() == Some(name.as_bytes())
+            && entry.replace(line).is_some()
+        {
+            return Err(conflict(&format!(
+                "duplicate local account entry in {path}"
+            )));
+        }
+    }
+    Ok(entry)
+}
+
+fn owned_entry(entry: Option<Vec<u8>>, home: &str) -> Result<Option<Owner>, ResponseError> {
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let fields: Vec<_> = entry.split(|&byte| byte == b':').collect();
+    if let [_, _, uid, gid, comment, dir, shell] = fields.as_slice()
+        && *comment == ACCOUNT_COMMENT.as_bytes()
+        && *dir == home.as_bytes()
+        && *shell == NOLOGIN.as_bytes()
+        && let (Some(uid @ 1000..), Some(gid @ 1000..)) = (numeric_field(uid), numeric_field(gid))
+    {
+        return Ok(Some(Owner { uid, gid }));
+    }
+    Err(conflict(
+        "local login does not match the managed hosting account",
+    ))
+}
+
+fn verify_owner(current: Option<Owner>, expected: Owner) -> Result<(), ResponseError> {
+    if current == Some(expected) {
+        Ok(())
+    } else {
+        Err(conflict(
+            "managed account UID or GID has changed or the login is missing",
+        ))
+    }
+}
+
+fn web_group(fs: &FsRoot) -> Result<u32, ResponseError> {
+    let entry = local_entry(fs, "/etc/group", "www-data")?;
+    entry
+        .as_deref()
+        .and_then(|line| line.split(|&byte| byte == b':').nth(2))
+        .and_then(numeric_field)
+        .filter(|&gid| gid != 0)
+        .ok_or_else(|| ResponseError::new(ErrorCode::Internal, "missing or invalid www-data group"))
+}
+
+fn numeric_field(field: &[u8]) -> Option<u32> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+struct SiteConfig {
+    path: PathBuf,
+    disabled: bool,
+    contents: BufReader<File>,
+}
+
+fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseError> {
+    let directory = Path::new(SITES_DIR);
+    let names = match fs.protected_names(directory) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(fs_error(error)),
+    };
+    // The site renderer supplies this first-line ownership comment. The
+    // account cannot change it by editing or renaming its document roots.
+    let marker = format!("# lpanel-account: {user}\n");
+    let mut sites = Vec::new();
+    for name in names {
+        let path = directory.join(name);
+        let disabled = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("conf") => false,
+            Some("off") => true,
+            _ => continue,
+        };
+        let mut contents = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
+        if contents
+            .fill_buf()
+            .map_err(fs_error)?
+            .starts_with(marker.as_bytes())
+        {
+            sites.push(SiteConfig {
+                path,
+                disabled,
+                contents,
+            });
+        }
+    }
+    Ok(sites)
+}
+
+fn prepare_nginx(txn: &mut ConfigTxn, paths: &[PathBuf]) -> Result<(), ResponseError> {
+    txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
+    // ExecReload on distro units can return as soon as HUP is sent. A
+    // blocking restart retires the workers still serving the old vhosts.
+    txn.reload_for(
+        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([
+            "try-restart",
+            "--",
+            "nginx.service",
+        ]),
+        paths,
+    )
+    .map_err(fs_error)
+}
+
+fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), ResponseError> {
+    let versions = validate::installed_php_versions(&fs.system_path(PHP_ROOT)).map_err(fs_error)?;
+    for version in versions {
+        let pool = Path::new(PHP_ROOT)
+            .join(&version)
+            .join("fpm/pool.d")
+            .join(format!("lp-{user}.conf"));
+        match fs.path_exists(&pool) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(fs_error(error)),
+        }
+        let service = format!("php{version}-fpm");
+        txn.stage_removal(&pool).map_err(fs_error)?;
+        txn.test(Command::new(format!("/usr/sbin/php-fpm{version}"), CONFIG_TIMEOUT).args(["-t"]));
+        // The distro unit's reload only delivers SIGUSR2. A blocking restart
+        // retires the old pool before the account UID can be released.
+        txn.reload_for(
+            Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([
+                "try-restart",
+                "--",
+                &format!("{service}.service"),
+            ]),
+            &[pool],
+        )
+        .map_err(fs_error)?;
+    }
+    Ok(())
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ResponseError> {
+    if Instant::now() >= deadline {
+        Err(timed_out())
+    } else {
+        Ok(())
+    }
+}
+
+fn fs_error(error: io::Error) -> ResponseError {
+    tracing::warn!(%error, "account filesystem operation failed");
+    ResponseError::new(
+        ErrorCode::Internal,
+        format!("account filesystem operation failed: {error}"),
+    )
+}
+
+fn mount_error(error: io::Error) -> ResponseError {
+    match error.kind() {
+        io::ErrorKind::ResourceBusy => conflict(&error.to_string()),
+        io::ErrorKind::TimedOut => timed_out(),
+        _ => fs_error(error),
+    }
+}
+
+fn quota_error(error: io::Error) -> ResponseError {
+    ResponseError::new(
+        ErrorCode::CommandFailed,
+        format!("could not set account disk quota: {error}"),
+    )
+}
+
+fn config_error(error: ConfigError) -> ResponseError {
+    let code = match error {
+        ConfigError::ActivationInProgress
+        | ConfigError::RestartPending(_)
+        | ConfigError::ServiceRecoveryPending(_) => ErrorCode::Conflict,
+        ConfigError::File { ref source, .. } if source.kind() == io::ErrorKind::ResourceBusy => {
+            ErrorCode::Conflict
+        }
+        ConfigError::CommandExit {
+            phase: "config test",
+            ..
+        } => ErrorCode::ConfigTestFailed,
+        ConfigError::Command { .. } | ConfigError::CommandExit { .. } => ErrorCode::CommandFailed,
+        _ => ErrorCode::Internal,
+    };
+    ResponseError::new(code, error.to_string())
+}
+
+fn conflict(message: &str) -> ResponseError {
+    ResponseError::new(ErrorCode::Conflict, message)
+}

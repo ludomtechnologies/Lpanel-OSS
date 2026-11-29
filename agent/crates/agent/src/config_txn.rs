@@ -17,17 +17,22 @@ use tokio::{
 };
 
 use crate::{
+    account::{AccountDeletion, ExpiryWrite, LoginExpiry},
     command::{Command, CommandRunner},
     fs_root::{
         Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES, Owner,
         RESTART_GUARD_EXTENSION, file_path,
     },
+    operations::{ServiceState, settled_service_state},
 };
 
 const JOURNAL_VERSION: u32 = 3;
+const LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 4;
+const ACCOUNT_DELETION_JOURNAL_VERSION: u32 = 6;
+const LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 7;
+const ACCOUNT_PRIVILEGES_NOTICE: &str = "account rollback privileges";
 
-/// File recovery succeeded; these service errors require operator attention but
-/// must not keep the privileged socket unavailable.
+/// Recovery failures and deliberate omissions that need operator attention.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RecoveryReport {
     pub service_errors: Vec<ServiceRecoveryError>,
@@ -54,6 +59,22 @@ impl RecoveryHealth {
             current.service_errors.push(error);
         }
     }
+
+    async fn record_replay(&self, mut report: RecoveryReport) {
+        let mut current = self.0.lock().await;
+        if !report
+            .service_errors
+            .iter()
+            .any(|error| error.service == ACCOUNT_PRIVILEGES_NOTICE)
+            && let Some(notice) = current
+                .service_errors
+                .iter()
+                .find(|error| error.service == ACCOUNT_PRIVILEGES_NOTICE)
+        {
+            report.service_errors.push(notice.clone());
+        }
+        *current = report;
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,6 +97,10 @@ pub enum ConfigError {
     RestartPending(PathBuf),
     #[error("config transaction requires a {0} command")]
     MissingCommand(&'static str),
+    #[error("service {0} has no confirmed restart completion")]
+    ServiceUnsettled(String),
+    #[error("service recovery is pending for transaction journal {0:?}")]
+    ServiceRecoveryPending(PathBuf),
     #[error("request timed out")]
     TimedOut,
     #[error("{action} {path:?}: {source}")]
@@ -110,6 +135,10 @@ pub enum ConfigError {
 
 struct StagedFile {
     path: PathBuf,
+    content: Option<StagedContent>,
+}
+
+struct StagedContent {
     bytes: Vec<u8>,
     mode: u32,
     owner: Owner,
@@ -117,7 +146,12 @@ struct StagedFile {
 
 impl StagedFile {
     fn write(&self, fs: &FsRoot, backup: &Backup) -> io::Result<()> {
-        fs.write_backed_up(backup, &self.bytes, self.mode, self.owner)
+        match &self.content {
+            Some(content) => {
+                fs.write_backed_up(backup, &content.bytes, content.mode, content.owner)
+            }
+            None => fs.remove_backed_up(backup),
+        }
     }
 }
 
@@ -134,6 +168,7 @@ enum Phase {
     Applied,
     Committed,
     RollingBack,
+    DeletingAccount,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,11 +213,17 @@ impl JournalCommand {
             .then_some(&self.args)
     }
 
-    fn can_reload(&self, failures: &[ConfigError]) -> bool {
-        failures.iter().all(|failure| match (&self.paths, failure) {
-            (Some(paths), ConfigError::File { path, .. }) => !paths.contains(path),
-            _ => false,
-        })
+    fn affects_service(&self, service: &JournalService) -> bool {
+        self.program == service.program
+            && self
+                .systemctl_args()
+                .is_some_and(|args| args[1..].iter().any(|unit| unit == service.unit.as_bytes()))
+    }
+
+    fn is_restart(&self) -> bool {
+        self.systemctl_args()
+            .and_then(|args| args.first())
+            .is_some_and(|op| matches!(op.as_slice(), b"restart" | b"try-restart"))
     }
 
     fn may_start(&self, service: &JournalService) -> bool {
@@ -229,9 +270,40 @@ struct Journal {
     validators: Option<Vec<JournalCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     services: Option<Vec<JournalService>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    login_expiry: Option<LoginExpiry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiry_write: Option<ExpiryWrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_deletion: Option<AccountDeletion>,
 }
 
 impl Journal {
+    fn requires_nginx_restart(&self, command: &JournalCommand, service: &JournalService) -> bool {
+        service.unit == "nginx.service"
+            && command.affects_service(service)
+            && (command.is_restart()
+                || self.login_expiry.is_some()
+                || self.account_deletion.is_some())
+    }
+
+    fn can_reload(&self, command: &JournalCommand, failures: &[ConfigError]) -> bool {
+        let home = self
+            .account_deletion
+            .as_ref()
+            .map(AccountDeletion::home_path);
+        failures
+            .iter()
+            .all(|failure| match (&command.paths, failure) {
+                (Some(paths), ConfigError::File { path, .. }) => {
+                    !AccountDeletion::is_database(path)
+                        && home.as_ref() != Some(path)
+                        && !paths.contains(path)
+                }
+                _ => false,
+            })
+    }
+
     fn encode(&self, fs: &FsRoot, path: &Path) -> Result<Vec<u8>, ConfigError> {
         let result = (|| {
             self.validate(fs)?;
@@ -272,6 +344,11 @@ impl Journal {
 
     fn validate(&self, fs: &FsRoot) -> io::Result<()> {
         let valid_version = match self.version {
+            5 => {
+                return Err(io::Error::other(
+                    "legacy account deletion journal requires operator recovery",
+                ));
+            }
             1 => {
                 self.reloads_started.is_none()
                     && self.phase != Phase::RollingBack
@@ -283,29 +360,62 @@ impl Journal {
                     && self.validators.is_none()
                     && self.services.is_none()
             }
-            JOURNAL_VERSION => {
+            JOURNAL_VERSION
+            | LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION
+            | LOGIN_EXPIRY_JOURNAL_VERSION
+            | ACCOUNT_DELETION_JOURNAL_VERSION => {
                 self.reloads_started.is_some()
                     && self.validators.is_some()
                     && self.services.is_some()
             }
             _ => false,
         };
+        let has_expiry = self.login_expiry.is_some();
+        let has_deletion = self.account_deletion.is_some();
         let started = self.started();
         if !valid_version
+            || has_expiry
+                != matches!(
+                    self.version,
+                    LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION | LOGIN_EXPIRY_JOURNAL_VERSION
+                )
+            || self.expiry_write.is_some() != (self.version == LOGIN_EXPIRY_JOURNAL_VERSION)
+            || (self.phase == Phase::Staged
+                && self
+                    .expiry_write
+                    .is_some_and(|progress| progress != ExpiryWrite::Pending))
+            || has_deletion != (self.version == ACCOUNT_DELETION_JOURNAL_VERSION)
+            || (self.phase == Phase::DeletingAccount && !has_deletion)
             || (self.phase != Phase::Staged && !self.backups_ready)
             || (self.phase == Phase::Staged && started != 0)
-            || (matches!(self.phase, Phase::Committed | Phase::RollingBack)
-                && started != self.reloads.len())
-            || self.reloads.is_empty()
+            || (matches!(
+                self.phase,
+                Phase::Committed | Phase::RollingBack | Phase::DeletingAccount
+            ) && started != self.reloads.len())
+            || (self.reloads.is_empty() && !has_expiry && !has_deletion)
             || started > self.reloads.len()
         {
             return Err(io::Error::other("invalid journal version or phase"));
+        }
+        if let Some(expiry) = &self.login_expiry {
+            expiry.validate()?;
+        }
+        if let Some(deletion) = &self.account_deletion {
+            deletion.validate()?;
+            if deletion.has_snapshot() && matches!(self.phase, Phase::Staged | Phase::Applied)
+                || !deletion.has_snapshot() && self.phase == Phase::Committed
+            {
+                return Err(io::Error::other(
+                    "invalid account rollback records for journal phase",
+                ));
+            }
         }
         let mut paths = std::collections::HashSet::new();
         for backup in &self.backups {
             let target = backup.path();
             if target.starts_with(JOURNAL_DIR)
                 || target.starts_with("/var/lib/lpanel/backups")
+                || (has_deletion && AccountDeletion::is_database(target))
                 || !paths.insert(target)
             {
                 return Err(io::Error::other("invalid or repeated journal target"));
@@ -346,7 +456,10 @@ impl Journal {
             {
                 return Err(io::Error::other("invalid journal service state"));
             }
-            if self.backups_ready && self.validators.as_ref().is_none_or(Vec::is_empty) {
+            if self.backups_ready
+                && !self.reloads.is_empty()
+                && self.validators.as_ref().is_none_or(Vec::is_empty)
+            {
                 return Err(io::Error::other("missing journal validators"));
             }
         }
@@ -359,6 +472,33 @@ pub struct ConfigTxn {
     files: Vec<StagedFile>,
     tests: Vec<Command>,
     reloads: Vec<Reload>,
+    login_expiry: Option<LoginExpiry>,
+    account_deletion: Option<AccountDeletion>,
+}
+
+pub(crate) struct ConfigGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    _activation_lock: nix::fcntl::Flock<std::fs::File>,
+}
+
+impl ConfigGuard {
+    pub(crate) async fn acquire(
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+        health: &RecoveryHealth,
+    ) -> Result<Self, ConfigError> {
+        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+            .await
+            .map_err(|_| ConfigError::TimedOut)?;
+        check_deadline(deadline)?;
+        let activation_lock = prepare_configuration(fs, runner, health).await?;
+        check_deadline(deadline)?;
+        Ok(Self {
+            _lock: lock,
+            _activation_lock: activation_lock,
+        })
+    }
 }
 
 impl ConfigTxn {
@@ -368,6 +508,8 @@ impl ConfigTxn {
             files: Vec::new(),
             tests: Vec::new(),
             reloads: Vec::new(),
+            login_expiry: None,
+            account_deletion: None,
         }
     }
 
@@ -378,24 +520,42 @@ impl ConfigTxn {
         mode: u32,
         owner: Owner,
     ) -> io::Result<()> {
-        let path = file_path(path.as_ref())?;
+        self.stage_file(
+            path.as_ref(),
+            Some(StagedContent {
+                bytes: bytes.into(),
+                mode,
+                owner,
+            }),
+        )
+    }
+
+    pub fn stage_removal(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.stage_file(path.as_ref(), None)
+    }
+
+    fn stage_file(&mut self, path: &Path, content: Option<StagedContent>) -> io::Result<()> {
+        let path = file_path(path)?;
         if self.files.iter().any(|file| file.path == path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "file is already staged",
             ));
         }
-        self.files.push(StagedFile {
-            path,
-            bytes: bytes.into(),
-            mode,
-            owner,
-        });
+        self.files.push(StagedFile { path, content });
         Ok(())
     }
 
     pub fn test(&mut self, command: Command) {
         self.tests.push(command);
+    }
+
+    pub(crate) fn set_login_expiry(&mut self, expiry: LoginExpiry) {
+        self.login_expiry = Some(expiry);
+    }
+
+    pub(crate) fn set_account_deletion(&mut self, deletion: AccountDeletion) {
+        self.account_deletion = Some(deletion);
     }
 
     /// Register a reload that depends on the entire staged configuration.
@@ -441,12 +601,7 @@ impl ConfigTxn {
         deadline: Instant,
         health: RecoveryHealth,
     ) -> Result<(), ConfigError> {
-        if self.tests.is_empty() {
-            return Err(ConfigError::MissingCommand("config test"));
-        }
-        if self.reloads.is_empty() {
-            return Err(ConfigError::MissingCommand("reload"));
-        }
+        self.check_commands()?;
 
         // Expired or cancelled waiters must never acquire the lock and write later.
         let lock = timeout_at(deadline, CONFIG_LOCK.lock())
@@ -463,7 +618,49 @@ impl ConfigTxn {
         .await?
     }
 
+    fn check_commands(&self) -> Result<(), ConfigError> {
+        if (self.login_expiry.is_some() || self.account_deletion.is_some())
+            && self.tests.is_empty()
+            && self.reloads.is_empty()
+        {
+            return Ok(());
+        }
+        if self.tests.is_empty() {
+            return Err(ConfigError::MissingCommand("config test"));
+        }
+        if self.reloads.is_empty() {
+            return Err(ConfigError::MissingCommand("reload"));
+        }
+        Ok(())
+    }
+
+    // The caller holds both locks from discovery through commit and runs in a
+    // worker that stays alive if the RPC waiter is cancelled.
+    pub(crate) async fn apply_locked(
+        self,
+        _guard: &ConfigGuard,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+        health: &RecoveryHealth,
+    ) -> Result<(), ConfigError> {
+        self.check_commands()?;
+        self.apply_prepared(runner, deadline, health, remove_journal)
+            .await
+    }
+
     async fn apply_inner(
+        self,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+        health: &RecoveryHealth,
+        finish_commit: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
+    ) -> Result<(), ConfigError> {
+        let _activation_lock = prepare_configuration(&self.fs, runner, health).await?;
+        self.apply_prepared(runner, deadline, health, finish_commit)
+            .await
+    }
+
+    async fn apply_prepared(
         self,
         runner: &dyn CommandRunner,
         deadline: Instant,
@@ -475,20 +672,9 @@ impl ConfigTxn {
             files,
             tests,
             reloads,
+            login_expiry,
+            account_deletion,
         } = self;
-        // A previous failed rollback must be repaired before a later transaction
-        // is allowed to modify anything in this process.
-        let mut report = RecoveryReport::default();
-        let _activation_lock = lock_configuration(&fs).await?;
-        let recovered = recover_inner(&fs, runner, &mut report).await;
-        if let Err(error) = &recovered {
-            report.service_errors.push(ServiceRecoveryError {
-                service: "lpanel-agent".to_owned(),
-                message: error.to_string(),
-            });
-        }
-        health.record(report).await;
-        recovered?;
         check_deadline(deadline)?;
         let prepare_fs = fs.clone();
         let prepare_reloads = reloads.clone();
@@ -499,6 +685,8 @@ impl ConfigTxn {
                 &files,
                 &prepare_reloads,
                 &prepare_tests,
+                login_expiry,
+                account_deletion,
                 deadline,
             )
             .map(|journal| (journal, files))
@@ -535,6 +723,18 @@ impl ConfigTxn {
                 )
             })
             .await??;
+            if let Some(expiry) = journal.login_expiry.clone() {
+                let expiry_fs = fs.clone();
+                let expiry_path = path.clone();
+                journal = spawn_blocking(move || {
+                    expiry.apply(&expiry_fs, deadline, |progress| {
+                        journal.expiry_write = Some(progress);
+                        journal.store(&expiry_fs, &expiry_path)
+                    })?;
+                    Ok::<_, ConfigError>(journal)
+                })
+                .await??;
+            }
             for command in &tests {
                 run_before_deadline(runner, command, "config test", deadline).await?;
             }
@@ -545,8 +745,32 @@ impl ConfigTxn {
                 // Rollback must observe the final on-disk state of every write.
                 journal = persist(&fs, &path, journal).await?;
                 run_before_deadline(runner, &reload.command, "reload", deadline).await?;
+                let command = &journal.reloads[index];
+                if command.is_restart() {
+                    for service in journal
+                        .services
+                        .iter()
+                        .flatten()
+                        .filter(|service| command.affects_service(service))
+                    {
+                        let account_nginx = journal.requires_nginx_restart(command, service);
+                        if account_nginx || journal.account_deletion.is_some() {
+                            verify_restart(
+                                runner,
+                                service,
+                                account_nginx && service.was_active == Some(true),
+                                deadline,
+                            )
+                            .await?;
+                        }
+                    }
+                }
             }
             check_deadline(deadline)?;
+            if journal.account_deletion.is_some() {
+                journal.phase = Phase::DeletingAccount;
+                journal = persist(&fs, &path, journal).await?;
+            }
             Ok::<_, ConfigError>(journal)
         }
         .await;
@@ -559,6 +783,71 @@ impl ConfigTxn {
                 ));
             }
         };
+
+        if let Some(deletion) = &journal.account_deletion {
+            if let Err(cause) = deletion.prepare(&fs, runner, deadline).await {
+                return Err(with_rollback(
+                    cause,
+                    rollback_loaded(&fs, &path, runner, journal, health).await,
+                ));
+            }
+            let snapshot_fs = fs.clone();
+            let snapshot_path = path.clone();
+            let deleted = spawn_blocking(move || {
+                let mut journal = journal;
+                let deletion = journal.account_deletion.as_mut().ok_or_else(|| {
+                    journal_error(&snapshot_path, io::Error::other("missing account deletion"))
+                })?;
+                let locks = deletion.capture(&snapshot_fs, deadline)?;
+                check_deadline(deadline)?;
+                journal.store(&snapshot_fs, &snapshot_path)?;
+                let result = journal
+                    .account_deletion
+                    .as_ref()
+                    .ok_or_else(|| {
+                        journal_error(&snapshot_path, io::Error::other("missing account deletion"))
+                    })?
+                    .apply(&snapshot_fs, &locks, deadline);
+                Ok::<_, ConfigError>((journal, result))
+            })
+            .await?;
+            let (journal, result) = match deleted {
+                Ok(deleted) => deleted,
+                Err(cause) => {
+                    return Err(with_rollback(
+                        cause,
+                        rollback(&fs, &path, runner, health).await,
+                    ));
+                }
+            };
+            let completion = account_deletion_complete(&fs, &path, &journal).await;
+            if matches!(completion, Ok(true)) {
+                if let Err(error) =
+                    commit_account_deletion(&fs, &path, journal, finish_commit).await
+                {
+                    let mut report = RecoveryReport::default();
+                    record_service_error(&mut report, "lpanel-agent", error.to_string());
+                    health.record(report).await;
+                    return Err(error);
+                }
+                if let Err(error) = result {
+                    tracing::warn!(%error, "account deletion committed after verifying local account records");
+                }
+                return Ok(());
+            }
+            let cause = result.err().unwrap_or_else(|| {
+                completion.err().unwrap_or_else(|| {
+                    journal_error(
+                        &path,
+                        io::Error::other("local account records remain after deletion"),
+                    )
+                })
+            });
+            return Err(with_rollback(
+                cause,
+                rollback_loaded(&fs, &path, runner, journal, health).await,
+            ));
+        }
 
         // Keep a durable copy until the active journal's unlink is confirmed.
         // If unlink succeeded but its sync failed, the guard prevents startup
@@ -621,6 +910,8 @@ fn plan_journal(
     files: &[StagedFile],
     reloads: &[Reload],
     validators: &[Command],
+    login_expiry: Option<LoginExpiry>,
+    account_deletion: Option<AccountDeletion>,
     deadline: Instant,
 ) -> Result<Journal, ConfigError> {
     let mut backups = Vec::new();
@@ -650,7 +941,13 @@ fn plan_journal(
         service.was_active = Some(false);
     }
     let mut journal = Journal {
-        version: JOURNAL_VERSION,
+        version: if account_deletion.is_some() {
+            ACCOUNT_DELETION_JOURNAL_VERSION
+        } else if login_expiry.is_some() {
+            LOGIN_EXPIRY_JOURNAL_VERSION
+        } else {
+            JOURNAL_VERSION
+        },
         phase: Phase::RollingBack,
         backups_ready: true,
         backups,
@@ -663,8 +960,12 @@ fn plan_journal(
                 .collect(),
         ),
         services: Some(services),
+        expiry_write: login_expiry.as_ref().map(|_| ExpiryWrite::Pending),
+        login_expiry,
+        account_deletion,
     };
-    // Check the largest possible updated record as well as the initial record.
+    // Check the full command and backup record before copying snapshots or
+    // writing live files. Operation-specific records are checked on publish.
     journal.encode(fs, directory)?;
     journal.phase = Phase::Staged;
     journal.backups_ready = false;
@@ -718,24 +1019,54 @@ async fn persist(fs: &FsRoot, path: &Path, journal: Journal) -> Result<Journal, 
     .await?
 }
 
-fn restore(fs: &FsRoot, journal: &Journal) -> Vec<ConfigError> {
+fn restore(
+    fs: &FsRoot,
+    path: &Path,
+    journal: &mut Journal,
+) -> Result<Vec<ConfigError>, ConfigError> {
     if !journal.backups_ready {
-        return Vec::new();
+        return Ok(journal
+            .account_deletion
+            .as_ref()
+            .and_then(|deletion| deletion.restore_home(fs).err())
+            .into_iter()
+            .collect());
     }
-    journal
-        .backups
-        .iter()
-        .rev()
-        .filter_map(|backup| {
-            fs.restore_backup(backup)
-                .err()
-                .map(|source| ConfigError::File {
-                    action: "restore",
-                    path: backup.path().to_owned(),
-                    source,
-                })
-        })
-        .collect()
+    let mut failures = Vec::new();
+    if let Some(deletion) = &journal.account_deletion {
+        if journal.phase == Phase::DeletingAccount {
+            // Once rollback begins, replay must keep restoring even if the
+            // login is still absent and every deletion check would pass.
+            journal.phase = Phase::RollingBack;
+            journal.store(fs, path)?;
+        } else if journal.phase == Phase::RollingBack {
+            fs.sync_journals()
+                .map_err(|source| journal_error(path, source))?;
+        }
+        if journal.phase == Phase::RollingBack {
+            failures.extend(deletion.restore(fs));
+        } else if let Err(error) = deletion.restore_home(fs) {
+            // Even a crash before local account removal must not reactivate services with a
+            // Ready account's home missing from both locations.
+            failures.push(error);
+        }
+    }
+    failures.extend(journal.backups.iter().rev().filter_map(|backup| {
+        fs.restore_backup(backup)
+            .err()
+            .map(|source| ConfigError::File {
+                action: "restore",
+                path: backup.path().to_owned(),
+                source,
+            })
+    }));
+    if journal.phase != Phase::Staged
+        && let Some(expiry) = &journal.login_expiry
+        && let Err(error) = expiry.restore(fs, journal.expiry_write)
+    {
+        failures.push(error);
+    }
+    Ok(failures)
 }
 
 async fn validate_restored_config(
@@ -744,7 +1075,8 @@ async fn validate_restored_config(
     journal: &Journal,
 ) -> Vec<ConfigError> {
     let validators = recovery_validators(journal);
-    if validators.is_empty() {
+    if validators.is_empty() && journal.login_expiry.is_none() && journal.account_deletion.is_none()
+    {
         return vec![journal_error(
             path,
             io::Error::other("restored configuration has no known validator"),
@@ -772,6 +1104,39 @@ async fn rollback(
     rollback_loaded(fs, path, runner, journal, health).await
 }
 
+async fn account_deletion_complete(
+    fs: &FsRoot,
+    path: &Path,
+    journal: &Journal,
+) -> Result<bool, ConfigError> {
+    if journal.phase != Phase::DeletingAccount {
+        return Ok(false);
+    }
+    let deletion = journal
+        .account_deletion
+        .as_ref()
+        .ok_or_else(|| journal_error(path, io::Error::other("missing account deletion")))?;
+    deletion.removal_complete(fs).await
+}
+
+async fn commit_account_deletion(
+    fs: &FsRoot,
+    path: &Path,
+    mut journal: Journal,
+    cleanup: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
+) -> Result<(), ConfigError> {
+    let fs = fs.clone();
+    let path = path.to_owned();
+    spawn_blocking(move || {
+        // Publish the decision before unlinking. If publication itself has an
+        // uncertain outcome, recovery must inspect the journal before writing.
+        journal.phase = Phase::Committed;
+        journal.store(&fs, &path)?;
+        cleanup(&fs, &path)
+    })
+    .await?
+}
+
 async fn rollback_loaded(
     fs: &FsRoot,
     path: &Path,
@@ -782,13 +1147,15 @@ async fn rollback_loaded(
     let restore_fs = fs.clone();
     let restore_path = path.to_owned();
     let (journal, mut failures) = match spawn_blocking(move || {
-        if journal.phase == Phase::RollingBack {
+        let mut journal = journal;
+        let mut failures = Vec::new();
+        if journal.account_deletion.is_none() && journal.phase == Phase::RollingBack {
             // A prior process may have stopped just after renaming this record.
-            restore_fs
-                .sync_journals()
-                .map_err(|source| journal_error(&restore_path, source))?;
+            if let Err(source) = restore_fs.sync_journals() {
+                failures.push(journal_error(&restore_path, source));
+            }
         }
-        let failures = restore(&restore_fs, &journal);
+        failures.extend(restore(&restore_fs, &restore_path, &mut journal)?);
         Ok((journal, failures))
     })
     .await
@@ -797,20 +1164,28 @@ async fn rollback_loaded(
         Ok(Err(error)) => return vec![error],
         Err(error) => return vec![error.into()],
     };
+    let mut notices = RecoveryReport::default();
+    record_account_rollback_notice(&journal, &mut notices);
+    health.record(notices).await;
     let started = &journal.reloads[..journal.started()];
     // Even a reload with fully restored dependencies requires successful validation.
     if journal.backups_ready
-        && (failures.is_empty() || started.iter().any(|command| command.can_reload(&failures)))
+        && (failures.is_empty()
+            || started
+                .iter()
+                .any(|command| journal.can_reload(command, &failures)))
     {
         failures.extend(validate_restored_config(path, runner, &journal).await);
     }
     let mut reload_failures = Vec::new();
+    let mut restoration_errors = failures.iter().map(ToString::to_string).collect::<Vec<_>>();
     for command in started
         .iter()
-        .filter(|command| command.can_reload(&failures))
+        .filter(|command| journal.can_reload(command, &failures))
     {
         let mut reload = command.command();
         let is_systemctl = command.systemctl_args().is_some();
+        let mut nginx = None;
         if let Some(services) = journal.services.as_ref().filter(|_| is_systemctl) {
             let inactive = services.iter().filter(|service| {
                 service.was_active == Some(false) && service.program == command.program
@@ -821,9 +1196,31 @@ async fn rollback_loaded(
             if !reload.args[1..].iter().any(|arg| arg != "--") {
                 continue;
             }
-            reload.args[0] = "reload-or-restart".into();
+            nginx = services.iter().find(|service| {
+                service.was_active == Some(true) && journal.requires_nginx_restart(command, service)
+            });
+            reload.args[0] = if nginx.is_some()
+                || (journal.account_deletion.is_some() && command.is_restart())
+            {
+                "restart".into()
+            } else {
+                "reload-or-restart".into()
+            };
         }
-        if let Err(error) = run(runner, &reload, "rollback reload").await {
+        let result = async {
+            if let Some(service) = nginx {
+                // A timed-out restart can still run in systemd. A second
+                // restart could join that job, which may have read old files.
+                restart_state(runner, service, Instant::now() + service.timeout).await?;
+            }
+            run(runner, &reload, "rollback reload").await?;
+            if let Some(service) = nginx {
+                verify_restart(runner, service, true, Instant::now() + service.timeout).await?;
+            }
+            Ok::<_, ConfigError>(())
+        }
+        .await;
+        if let Err(error) = result {
             let mut report = RecoveryReport::default();
             if is_systemctl {
                 for unit in reload.args[1..].iter().filter(|arg| *arg != "--") {
@@ -841,7 +1238,9 @@ async fn rollback_loaded(
         }
     }
     failures.extend(reload_failures);
-    failures.extend(stop_started_services(runner, &journal).await);
+    let stop_errors = stop_started_services(runner, &journal).await;
+    restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
+    failures.extend(stop_errors);
     if failures.is_empty() {
         let fs = fs.clone();
         let path = path.to_owned();
@@ -851,13 +1250,30 @@ async fn rollback_loaded(
             Err(error) => failures.push(error.into()),
         }
     }
+    if !restoration_errors.is_empty() {
+        let mut report = RecoveryReport::default();
+        record_service_error(
+            &mut report,
+            "account/configuration rollback",
+            restoration_errors.join("; "),
+        );
+        health.record(report).await;
+    }
     failures
 }
 
 async fn load_journal(fs: &FsRoot, path: &Path) -> Result<Journal, ConfigError> {
     let fs = fs.clone();
     let path = path.to_owned();
-    spawn_blocking(move || Journal::load(&fs, &path)).await?
+    spawn_blocking(move || {
+        let journal = Journal::load(&fs, &path)?;
+        if let Some(deletion) = &journal.account_deletion {
+            // Existing deletion journals may predate subordinate reservations.
+            deletion.reserve_snapshot(&fs)?;
+        }
+        Ok(journal)
+    })
+    .await?
 }
 
 fn journal_error(path: &Path, source: io::Error) -> ConfigError {
@@ -886,11 +1302,14 @@ pub async fn recover(
     let _lock = CONFIG_LOCK.lock().await;
     let mut report = RecoveryReport::default();
     let result = match lock_configuration(&fs).await {
-        Ok(_activation_lock) => recover_inner(&fs, runner.as_ref(), &mut report).await,
+        Ok(_activation_lock) => {
+            recover_inner(&fs, runner.as_ref(), &mut report, remove_journal).await
+        }
         Err(error) => Err(error),
     };
     match result {
-        Ok(()) | Err(ConfigError::ActivationInProgress) => (),
+        Ok(())
+        | Err(ConfigError::ActivationInProgress | ConfigError::ServiceRecoveryPending(_)) => (),
         Err(error @ ConfigError::RestartPending(_)) => {
             record_service_error(&mut report, "lpanel-agent", error.to_string());
         }
@@ -909,10 +1328,31 @@ async fn lock_configuration(fs: &FsRoot) -> Result<nix::fcntl::Flock<std::fs::Fi
         })
 }
 
+async fn prepare_configuration(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    health: &RecoveryHealth,
+) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
+    // Repair any earlier rollback before discovering or staging live files.
+    let mut report = RecoveryReport::default();
+    let lock = lock_configuration(fs).await?;
+    let recovered = recover_inner(fs, runner, &mut report, remove_journal).await;
+    if let Err(error) = &recovered {
+        report.service_errors.push(ServiceRecoveryError {
+            service: "lpanel-agent".to_owned(),
+            message: error.to_string(),
+        });
+    }
+    health.record_replay(report).await;
+    recovered?;
+    Ok(lock)
+}
+
 async fn recover_inner(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     report: &mut RecoveryReport,
+    finish_commit: fn(&FsRoot, &Path) -> Result<(), ConfigError>,
 ) -> Result<(), ConfigError> {
     let listing_fs = fs.clone();
     let paths = spawn_blocking(move || {
@@ -943,6 +1383,7 @@ async fn recover_inner(
             ));
         }
     }
+    let mut service_recovery_pending = None;
     for path in &paths {
         let journal = load_journal(fs, path).await?;
         if journal.phase == Phase::Committed {
@@ -951,27 +1392,58 @@ async fn recover_inner(
             }
             continue;
         }
+        if account_deletion_complete(fs, path, &journal).await? {
+            commit_account_deletion(fs, path, journal, finish_commit).await?;
+            continue;
+        }
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
         let restore_fs = fs.clone();
         let restore_path = path.clone();
         let (journal, failures) = spawn_blocking(move || {
-            if journal.phase == Phase::RollingBack {
-                restore_fs
-                    .sync_journals()
-                    .map_err(|source| journal_error(&restore_path, source))?;
+            let mut journal = journal;
+            let mut failures = Vec::new();
+            if journal.account_deletion.is_none()
+                && journal.phase == Phase::RollingBack
+                && let Err(source) = restore_fs.sync_journals()
+            {
+                failures.push(journal_error(&restore_path, source));
             }
-            let failures = restore(&restore_fs, &journal);
+            failures.extend(restore(&restore_fs, &restore_path, &mut journal)?);
             Ok::<_, ConfigError>((journal, failures))
         })
         .await??;
         let mut failures = failures;
-        if failures.is_empty() && journal.backups_ready {
+        record_account_rollback_notice(&journal, report);
+        if journal.backups_ready
+            && (failures.is_empty()
+                || journal
+                    .reloads
+                    .iter()
+                    .any(|reload| journal.can_reload(reload, &failures)))
+        {
             failures.extend(validate_restored_config(path, runner, &journal).await);
         }
-        if failures.is_empty() && journal.backups_ready {
-            reconcile_services(runner, &journal, report).await;
+        let restored = failures.is_empty();
+        if journal.backups_ready {
+            let service_failures = reconcile_services(runner, &journal, report, &failures).await;
+            failures.extend(service_failures);
         }
         if !failures.is_empty() {
+            if restored {
+                // Service failures are already in the health report. Leave the
+                // journal replayable and allow startup to serve health RPCs.
+                service_recovery_pending = Some(ConfigError::ServiceRecoveryPending(path.clone()));
+                continue;
+            }
+            record_service_error(
+                report,
+                "account/configuration rollback",
+                failures
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
             for failure in &failures {
                 tracing::error!(%failure, journal = %path.display(), "configuration recovery failed; refusing operations; repair the targets, backups, restored configuration or affected services; retain this journal and its snapshots");
             }
@@ -989,7 +1461,7 @@ async fn recover_inner(
         spawn_blocking(move || remove_rollback_journal(&cleanup_fs, &cleanup_path)).await??;
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
     }
-    Ok(())
+    service_recovery_pending.map_or(Ok(()), Err)
 }
 
 async fn cleanup_recovered_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
@@ -1010,7 +1482,11 @@ fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {
         };
         if !matches!(
             operation.as_slice(),
-            b"reload" | b"restart" | b"reload-or-restart" | b"try-reload-or-restart"
+            b"reload"
+                | b"restart"
+                | b"try-restart"
+                | b"reload-or-restart"
+                | b"try-reload-or-restart"
         ) || args.len() < 2
         {
             return Err(io::Error::other("unsupported systemctl reload command"));
@@ -1084,6 +1560,31 @@ async fn service_is_active(
     }
 }
 
+async fn verify_restart(
+    runner: &dyn CommandRunner,
+    service: &JournalService,
+    require_active: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    match restart_state(runner, service, deadline).await? {
+        ServiceState::Active => Ok(()),
+        ServiceState::Inactive if !require_active => Ok(()),
+        _ => Err(ConfigError::ServiceUnsettled(service.unit.clone())),
+    }
+}
+
+async fn restart_state(
+    runner: &dyn CommandRunner,
+    service: &JournalService,
+    deadline: Instant,
+) -> Result<ServiceState, ConfigError> {
+    check_deadline(deadline)?;
+    timeout_at(deadline, settled_service_state(runner, &service.unit))
+        .await
+        .map_err(|_| ConfigError::TimedOut)?
+        .ok_or_else(|| ConfigError::ServiceUnsettled(service.unit.clone()))
+}
+
 fn recovery_validators(journal: &Journal) -> Vec<Command> {
     if let Some(validators) = &journal.validators {
         return validators.iter().map(JournalCommand::command).collect();
@@ -1122,7 +1623,9 @@ async fn reconcile_services(
     runner: &dyn CommandRunner,
     journal: &Journal,
     report: &mut RecoveryReport,
-) {
+    failures: &[ConfigError],
+) -> Vec<ConfigError> {
+    let mut service_failures = Vec::new();
     let legacy;
     let services = if let Some(services) = &journal.services {
         services
@@ -1131,21 +1634,39 @@ async fn reconcile_services(
         &legacy
     };
     for service in services {
-        let active = match service_is_active(
-            runner,
-            service,
-            Instant::now() + service.timeout,
-            "service recovery state",
-        )
-        .await
-        {
+        let applicable = |reload: &JournalCommand| {
+            reload.affects_service(service) && journal.can_reload(reload, failures)
+        };
+        if !journal.reloads.iter().any(applicable) {
+            continue;
+        }
+        let nginx = journal
+            .reloads
+            .iter()
+            .any(|reload| applicable(reload) && journal.requires_nginx_restart(reload, service));
+        let restart = nginx
+            || journal.account_deletion.is_some()
+                && journal
+                    .reloads
+                    .iter()
+                    .any(|reload| reload.is_restart() && applicable(reload));
+        let deadline = Instant::now() + service.timeout;
+        let active = if nginx {
+            restart_state(runner, service, deadline)
+                .await
+                .map(|state| state == ServiceState::Active)
+        } else {
+            service_is_active(runner, service, deadline, "service recovery state").await
+        };
+        let active = match active {
             Ok(active) => active,
             Err(error) => {
                 record_service_error(report, &service.unit, error.to_string());
+                service_failures.push(error);
                 continue;
             }
         };
-        if active {
+        if active && !restart {
             // Boot may have loaded interrupted files even if this service was
             // stopped at staging time. Replace that running configuration now.
             if let Err(reload_error) = run(
@@ -1168,11 +1689,13 @@ async fn reconcile_services(
                         &service.unit,
                         format!("reload failed: {reload_error}; restart failed: {restart_error}"),
                     );
+                    service_failures.push(with_rollback(reload_error, vec![restart_error]));
                 }
             }
             continue;
         }
         let should_start = match service.was_active {
+            _ if active => true,
             Some(active) => active,
             None => {
                 let command =
@@ -1186,6 +1709,11 @@ async fn reconcile_services(
                             &service.unit,
                             format!("cannot determine whether service is enabled: {error}"),
                         );
+                        service_failures.push(ConfigError::Command {
+                            phase: "service recovery enabled state",
+                            program: command.program,
+                            source: error,
+                        });
                         continue;
                     }
                 }
@@ -1195,25 +1723,36 @@ async fn reconcile_services(
             tracing::info!(service = %service.unit, "leaving service stopped: it was inactive when the transaction was staged");
             continue;
         }
-        if let Err(error) = run(
-            runner,
-            &service.command("reload-or-restart"),
-            "service recovery",
-        )
-        .await
-        {
+        let operation = if restart {
+            "restart"
+        } else {
+            "reload-or-restart"
+        };
+        let result = async {
+            run(runner, &service.command(operation), "service recovery").await?;
+            if nginx {
+                verify_restart(runner, service, true, Instant::now() + service.timeout).await?;
+            }
+            Ok::<_, ConfigError>(())
+        }
+        .await;
+        if let Err(error) = result {
             record_service_error(report, &service.unit, error.to_string());
+            service_failures.push(error);
         }
     }
     // Retain support for internal non-systemctl reload callbacks.
     for reload in &journal.reloads {
         if reload.systemctl_args().is_none()
+            && journal.can_reload(reload, failures)
             && let Err(error) = run(runner, &reload.command(), "service recovery").await
         {
             let program = std::ffi::OsStr::from_bytes(&reload.program);
             record_service_error(report, &program.to_string_lossy(), error.to_string());
+            service_failures.push(error);
         }
     }
+    service_failures
 }
 
 fn record_service_error(report: &mut RecoveryReport, service: &str, message: String) {
@@ -1222,6 +1761,15 @@ fn record_service_error(report: &mut RecoveryReport, service: &str, message: Str
         service: service.to_owned(),
         message,
     });
+}
+
+fn record_account_rollback_notice(journal: &Journal, report: &mut RecoveryReport) {
+    if journal.phase == Phase::RollingBack
+        && let Some(deletion) = &journal.account_deletion
+        && let Some(notice) = deletion.rollback_notice()
+    {
+        record_service_error(report, ACCOUNT_PRIVILEGES_NOTICE, notice);
+    }
 }
 
 fn with_rollback(cause: ConfigError, failures: Vec<ConfigError>) -> ConfigError {
@@ -1247,7 +1795,7 @@ async fn run_before_deadline(
         .unwrap_or(Err(ConfigError::TimedOut))
 }
 
-async fn run(
+pub(crate) async fn run(
     runner: &dyn CommandRunner,
     command: &Command,
     phase: &'static str,

@@ -9,6 +9,7 @@ use tokio::{
 };
 
 use crate::{
+    account::{self, Action},
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
@@ -75,6 +76,18 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             })
             .await
         })
+    }),
+    ("account.create", |ops, params, deadline| {
+        Box::pin(account::dispatch(ops, Action::Create, params, deadline))
+    }),
+    ("account.suspend", |ops, params, deadline| {
+        Box::pin(account::dispatch(ops, Action::Suspend, params, deadline))
+    }),
+    ("account.unsuspend", |ops, params, deadline| {
+        Box::pin(account::dispatch(ops, Action::Unsuspend, params, deadline))
+    }),
+    ("account.delete", |ops, params, deadline| {
+        Box::pin(account::dispatch(ops, Action::Delete, params, deadline))
     }),
 ];
 
@@ -286,7 +299,8 @@ async fn restart_with_guard(
         match runner.run(&command).await {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output)
-                if output.status.code().is_some() && restart_has_settled(runner, unit).await =>
+                if output.status.code().is_some()
+                    && restart_has_settled(runner, unit, true).await =>
             {
                 Err(command_failed("systemctl restart", &output))
             }
@@ -307,7 +321,29 @@ async fn restart_with_guard(
     result
 }
 
-async fn restart_has_settled(runner: &dyn CommandRunner, unit: &str) -> bool {
+pub(crate) async fn restart_has_settled(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    allow_failed: bool,
+) -> bool {
+    match settled_service_state(runner, unit).await {
+        Some(ServiceState::Active | ServiceState::Inactive) => true,
+        Some(ServiceState::Failed) => allow_failed,
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceState {
+    Active,
+    Inactive,
+    Failed,
+}
+
+pub(crate) async fn settled_service_state(
+    runner: &dyn CommandRunner,
+    unit: &str,
+) -> Option<ServiceState> {
     // systemctl may exit normally with a failure before the unit settles.
     let command = Command::new(SYSTEMCTL, JOB_PROBE_TIMEOUT).args([
         "show",
@@ -317,22 +353,23 @@ async fn restart_has_settled(runner: &dyn CommandRunner, unit: &str) -> bool {
         "--",
         unit,
     ]);
-    match runner.run(&command).await {
-        Ok(output) if output.status.success() => {
-            let properties = String::from_utf8_lossy(&output.stdout);
-            properties.lines().any(|line| line == "Job=")
-                && properties.lines().any(|line| {
-                    matches!(
-                        line,
-                        "ActiveState=active" | "ActiveState=inactive" | "ActiveState=failed"
-                    )
-                })
-        }
-        _ => false,
+    let output = runner.run(&command).await.ok()?;
+    let properties = std::str::from_utf8(&output.stdout).ok()?;
+    if !output.status.success() || !properties.lines().any(|line| line == "Job=") {
+        return None;
+    }
+    match properties
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))?
+    {
+        "active" => Some(ServiceState::Active),
+        "inactive" => Some(ServiceState::Inactive),
+        "failed" => Some(ServiceState::Failed),
+        _ => None,
     }
 }
 
-fn timed_out() -> ResponseError {
+pub(crate) fn timed_out() -> ResponseError {
     ResponseError::new(ErrorCode::Internal, "request timed out")
 }
 
@@ -341,7 +378,7 @@ fn restart_guard_error(error: io::Error) -> ResponseError {
     ResponseError::new(ErrorCode::Internal, "cannot manage service restart guard")
 }
 
-fn command_error(program: &str, error: io::Error) -> ResponseError {
+pub(crate) fn command_error(program: &str, error: io::Error) -> ResponseError {
     if error.kind() == io::ErrorKind::TimedOut {
         return timed_out();
     }
@@ -349,7 +386,7 @@ fn command_error(program: &str, error: io::Error) -> ResponseError {
     ResponseError::new(ErrorCode::CommandFailed, format!("{program}: {error}"))
 }
 
-fn command_failed(operation: &str, output: &Output) -> ResponseError {
+pub(crate) fn command_failed(operation: &str, output: &Output) -> ResponseError {
     ResponseError::new(
         ErrorCode::CommandFailed,
         format!("{operation} failed with {}", output.status),

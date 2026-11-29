@@ -101,7 +101,15 @@ fn prepare(
     reloads: &[Reload],
     deadline: Instant,
 ) -> Result<(PathBuf, Journal), ConfigError> {
-    let mut journal = plan_journal(fs, files, reloads, &[command("nginx", &["-t"])], deadline)?;
+    let mut journal = plan_journal(
+        fs,
+        files,
+        reloads,
+        &[command("nginx", &["-t"])],
+        None,
+        None,
+        deadline,
+    )?;
     for service in journal.services.iter_mut().flatten() {
         service.was_active = Some(true);
     }
@@ -1077,6 +1085,8 @@ async fn assert_serves(fixture: &Fixture, report: RecoveryReport, expected_statu
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["error"]["code"], "validation");
     task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    fs::remove_file(socket).unwrap();
 }
 
 impl CommandRunner for InterruptedCommand {
@@ -1350,9 +1360,10 @@ async fn booted_nginx_reloads_restored_files_despite_an_inactive_staging_snapsho
             loaded: loaded.clone(),
         });
         assert!(runner.runner.active.load(Ordering::SeqCst));
-        let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
-            .await
-            .unwrap();
+        let mut report = RecoveryReport::default();
+        let recovered =
+            recover_inner(&fixture.fs, runner.as_ref(), &mut report, remove_journal).await;
+        assert_eq!(recovered.is_err(), restart_status == Some(1));
 
         fixture.assert_restored();
         let mut expected = vec![
@@ -1367,13 +1378,21 @@ async fn booted_nginx_reloads_restored_files_despite_an_inactive_staging_snapsho
             *runner.runner.probes.lock().unwrap(),
             [command("systemctl", &["is-active", "--quiet", "nginx"])]
         );
-        assert!(!fixture.path(path.to_str().unwrap()).exists());
         if restart_status == Some(1) {
-            assert_eq!(report.service_errors.len(), 1);
+            assert!(fixture.path(path.to_str().unwrap()).exists());
             assert!(report.service_errors[0].message.contains("reload failed"));
             assert!(report.service_errors[0].message.contains("restart failed"));
-            assert_serves(&fixture, report, "degraded").await;
+            let retry = Arc::new(CopyingRunner {
+                runner: FakeRunner::new([Ok(output(0)), Ok(output(0))]),
+                live: fixture.path(NGINX),
+                loaded: loaded.clone(),
+            });
+            let recovered = recover(fixture.fs.clone(), retry).await.unwrap();
+            assert!(fixture.fs.journals().unwrap().is_empty());
+            assert_eq!(fs::read(&loaded).unwrap(), OLD_NGINX);
+            assert_serves(&fixture, recovered, "ok").await;
         } else {
+            assert!(!fixture.path(path.to_str().unwrap()).exists());
             assert_eq!(
                 fs::read(&loaded).unwrap(),
                 OLD_NGINX,
@@ -1758,16 +1777,20 @@ async fn invalid_reload_progress_blocks_recovery_and_preserves_the_journal() {
 }
 
 #[tokio::test]
-async fn failed_startup_restart_is_reported_but_recovery_finishes_and_serves() {
+async fn failed_startup_restart_keeps_journal_until_a_successful_retry() {
     let fixture = Fixture::new();
     let (path, _) = applied(&fixture);
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(1))]));
-    runner.active.store(false, Ordering::SeqCst); // nginx is down after reboot.
+    runner.active.store(false, Ordering::SeqCst);
     let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
     fixture.assert_restored();
-    assert!(!fixture.path(path.to_str().unwrap()).exists());
-    assert_eq!(report.service_errors.len(), 1);
-    assert_eq!(report.service_errors[0].service, "nginx");
+    assert!(fixture.path(path.to_str().unwrap()).exists());
+    assert!(
+        report
+            .service_errors
+            .iter()
+            .any(|error| error.service == "nginx")
+    );
     assert_eq!(
         runner.calls(),
         [
@@ -1776,6 +1799,26 @@ async fn failed_startup_restart_is_reported_but_recovery_finishes_and_serves() {
         ]
     );
     assert_serves(&fixture, report, "degraded").await;
+    let retry = FakeRunner::new([Ok(output(0)), Ok(output(1))]);
+    retry.active.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        ConfigGuard::acquire(&fixture.fs, &retry, deadline(), &RecoveryHealth::default()).await,
+        Err(ConfigError::ServiceRecoveryPending(pending)) if pending == path
+    ));
+    assert_eq!(fixture.fs.journals().unwrap(), [path]);
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    runner.active.store(false, Ordering::SeqCst);
+    let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert!(report.service_errors.is_empty());
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload-or-restart", "nginx"])
+        ]
+    );
+    assert_serves(&fixture, report, "ok").await;
 }
 
 #[tokio::test]
@@ -1816,13 +1859,25 @@ async fn transaction_recovery_updates_health_on_an_open_connection() {
     fixture.stage(&mut txn);
     txn.test(command("nginx", &["-t"]));
     txn.reload(command("systemctl", &["reload", "nginx"]));
-    txn.apply(runner, deadline(), health).await.unwrap();
-    assert!(!fixture.path(path.to_str().unwrap()).exists());
+    assert!(txn.apply(runner, deadline(), health.clone()).await.is_err());
+    assert!(fixture.path(path.to_str().unwrap()).exists());
 
     let report = system_info(&mut client).await;
     assert_eq!(report["status"], "degraded");
-    assert_eq!(report["recovery_errors"].as_array().unwrap().len(), 1);
-    assert_eq!(report["recovery_errors"][0]["service"], "nginx");
+    assert!(
+        report["recovery_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["service"] == "nginx")
+    );
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    runner.active.store(false, Ordering::SeqCst);
+    prepare_configuration(&fixture.fs, runner.as_ref(), &health)
+        .await
+        .unwrap();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert_eq!(system_info(&mut client).await["status"], "ok");
     drop(client);
     connection.await.unwrap().unwrap();
 }
@@ -1994,4 +2049,180 @@ fn state_lock_prevents_a_second_agent_from_recovering_live_transactions() {
     );
     drop(lock);
     fixture.fs.lock_agent_state().unwrap();
+}
+
+#[tokio::test]
+async fn account_deletion_never_rolls_back_after_commit_unlink_sync_fails() {
+    fn fail_after_unlink(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
+        assert_eq!(Journal::load(fs, path).unwrap().phase, Phase::Committed);
+        // Unlink without syncing, then model a failed directory fsync.
+        std::fs::remove_file(fs.system_path(JOURNAL_DIR).join(path.file_name().unwrap())).unwrap();
+        Err(journal_error(
+            path,
+            io::Error::other("injected directory sync error"),
+        ))
+    }
+
+    for startup in [false, true] {
+        let fixture = Fixture::new();
+        for dir in ["/home", "/proc/self"] {
+            fs::create_dir_all(fixture.path(dir)).unwrap();
+        }
+        for file in [
+            "/etc/passwd",
+            "/etc/shadow",
+            "/etc/group",
+            "/proc/self/mountinfo",
+        ] {
+            fixture
+                .fs
+                .write_atomic(file, b"", 0o600, fixture.owner)
+                .unwrap();
+        }
+        let deletion = AccountDeletion::new(
+            "alice",
+            Owner {
+                uid: 23001,
+                gid: 23001,
+            },
+            false,
+            true,
+        );
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        txn.stage_removal(NGINX).unwrap();
+
+        let result = if startup {
+            let mut journal = plan_journal(
+                &fixture.fs,
+                &txn.files,
+                &[],
+                &[],
+                None,
+                Some(deletion),
+                deadline(),
+            )
+            .unwrap();
+            let path = fixture
+                .fs
+                .create_journal(&journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap())
+                .unwrap();
+            journal = install(
+                &fixture.fs,
+                &path,
+                journal,
+                txn.files,
+                deadline(),
+                FsRoot::copy_backup,
+                StagedFile::write,
+            )
+            .unwrap();
+            journal.phase = Phase::DeletingAccount;
+            journal
+                .account_deletion
+                .as_mut()
+                .unwrap()
+                .capture(&fixture.fs, deadline())
+                .unwrap();
+            journal.store(&fixture.fs, &path).unwrap();
+            recover_inner(
+                &fixture.fs,
+                &FakeRunner::default(),
+                &mut RecoveryReport::default(),
+                fail_after_unlink,
+            )
+            .await
+        } else {
+            txn.set_account_deletion(deletion);
+            txn.apply_inner(
+                &FakeRunner::new([Ok(output(1))]),
+                deadline(),
+                &RecoveryHealth::default(),
+                fail_after_unlink,
+            )
+            .await
+        };
+        assert!(
+            matches!(result, Err(ConfigError::Journal { source, .. }) if source.to_string() == "injected directory sync error")
+        );
+        assert!(!fixture.path(NGINX).exists());
+        assert!(fixture.fs.journals().unwrap().is_empty());
+        recover(fixture.fs.clone(), Arc::new(FakeRunner::default()))
+            .await
+            .unwrap();
+        assert!(!fixture.path(NGINX).exists());
+    }
+}
+
+#[tokio::test]
+async fn required_home_is_checked_even_before_the_unix_deletion_phase() {
+    for applied in [false, true] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.path("/home")).unwrap();
+        fs::create_dir_all(fixture.path("/proc/self")).unwrap();
+        fs::write(
+            fixture.path("/proc/self/mountinfo"),
+            b"1 0 8:1 / / rw - ext4 /dev/test rw\n",
+        )
+        .unwrap();
+        let deletion = AccountDeletion::new(
+            "alice",
+            Owner {
+                uid: 23001,
+                gid: 23001,
+            },
+            false,
+            true,
+        );
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        txn.stage_removal(NGINX).unwrap();
+        let mut journal = plan_journal(
+            &fixture.fs,
+            &txn.files,
+            &[],
+            &[],
+            None,
+            Some(deletion),
+            deadline(),
+        )
+        .unwrap();
+        let path = fixture
+            .fs
+            .create_journal(&journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap())
+            .unwrap();
+        if applied {
+            journal = install(
+                &fixture.fs,
+                &path,
+                journal,
+                txn.files,
+                deadline(),
+                FsRoot::copy_backup,
+                StagedFile::write,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            journal.phase,
+            if applied {
+                Phase::Applied
+            } else {
+                Phase::Staged
+            }
+        );
+        let runner = FakeRunner::default();
+        let mut report = RecoveryReport::default();
+        assert!(
+            recover_inner(&fixture.fs, &runner, &mut report, remove_journal)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.fs.journals().unwrap(), [path]);
+        assert!(
+            report
+                .service_errors
+                .iter()
+                .any(|error| error.message.contains("both missing"))
+        );
+        assert!(runner.calls().is_empty());
+    }
 }

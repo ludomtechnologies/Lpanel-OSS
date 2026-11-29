@@ -1,3 +1,4 @@
+mod account;
 pub mod command;
 pub mod config_txn;
 pub mod fs_root;
