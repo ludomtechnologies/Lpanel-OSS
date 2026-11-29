@@ -2,6 +2,7 @@ pub mod command;
 pub mod config_txn;
 pub mod fs_root;
 mod operations;
+mod pki;
 mod system_info;
 
 use std::{future::Future, io, sync::Arc, time::Duration};

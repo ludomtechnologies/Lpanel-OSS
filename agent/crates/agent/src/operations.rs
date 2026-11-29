@@ -12,6 +12,7 @@ use crate::{
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
+    pki,
     system_info::{self, PHP_ROOT},
 };
 
@@ -58,9 +59,46 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("update.apply", |ops, params, deadline| {
         Box::pin(ops.update_apply(params, deadline))
     }),
+    ("pki.ca_pin", |ops, params, deadline| {
+        Box::pin(async move {
+            validate::ca_pin_params(params)?;
+            ops.run_pki(deadline, pki::ca_pin).await
+        })
+    }),
+    ("pki.sign_node_csr", |ops, params, deadline| {
+        Box::pin(async move {
+            let (name, csr_pem) = validate::sign_node_csr_params(params)?;
+            let common_name = format!("lpanel-node-{name}");
+            let csr_pem = csr_pem.to_owned();
+            ops.run_pki(deadline, move |fs| {
+                pki::sign_node_csr(fs, &common_name, &csr_pem)
+            })
+            .await
+        })
+    }),
 ];
 
 impl Operations {
+    async fn run_pki(
+        &self,
+        deadline: Instant,
+        op: impl FnOnce(&FsRoot) -> Result<Value, ResponseError> + Send + 'static,
+    ) -> Result<Value, ResponseError> {
+        let fs = self.fs.clone();
+        timeout_at(
+            deadline,
+            spawn_blocking(move || {
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+                op(&fs)
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?
+    }
+
     async fn system_info(
         &self,
         params: &Map<String, Value>,

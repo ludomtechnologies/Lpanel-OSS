@@ -35,6 +35,41 @@ pub fn update_apply_params(params: &Map<String, Value>) -> Result<(), ResponseEr
     empty_params(params, "update.apply requires an empty params object")
 }
 
+pub fn ca_pin_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "pki.ca_pin requires an empty params object")
+}
+
+pub fn sign_node_csr_params(params: &Map<String, Value>) -> Result<(&str, &str), ResponseError> {
+    let (Some(Value::String(name)), Some(Value::String(csr_pem))) =
+        (params.get("name"), params.get("csr_pem"))
+    else {
+        return Err(invalid("expected string name and csr_pem parameters"));
+    };
+    if params.len() != 2 {
+        return Err(invalid("expected only name and csr_pem parameters"));
+    }
+    node_name(name)?;
+    if csr_pem.is_empty() || csr_pem.len() > 16 * 1024 {
+        return Err(invalid("csr_pem: expected a PEM request of at most 16 KiB"));
+    }
+    Ok((name, csr_pem))
+}
+
+pub fn node_name(name: &str) -> Result<(), ResponseError> {
+    // Match the name accepted by the installer before it generates the node CSR.
+    let bytes = name.as_bytes();
+    if !(1..=32).contains(&bytes.len())
+        || !is_lowercase_alphanumeric(bytes[0])
+        || !is_lowercase_alphanumeric(bytes[bytes.len() - 1])
+        || !bytes
+            .iter()
+            .all(|&byte| is_lowercase_alphanumeric(byte) || byte == b'-')
+    {
+        return Err(invalid("name: invalid node name"));
+    }
+    Ok(())
+}
+
 fn empty_params(params: &Map<String, Value>, message: &'static str) -> Result<(), ResponseError> {
     if params.is_empty() {
         Ok(())

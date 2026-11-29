@@ -94,6 +94,22 @@ impl FsRoot {
         ))
     }
 
+    pub(crate) fn open_trusted_file(&self, path: &Path, forbidden_mode: u32) -> io::Result<File> {
+        let path = file_path(path)?;
+        let file = self
+            .target(&path)?
+            .open_existing()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing trusted file"))?;
+        let metadata = file.metadata()?;
+        if metadata.uid() != geteuid().as_raw() || metadata.mode() & forbidden_mode != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted file ownership or permissions",
+            ));
+        }
+        Ok(file)
+    }
+
     pub fn write_atomic(
         &self,
         path: impl AsRef<Path>,
