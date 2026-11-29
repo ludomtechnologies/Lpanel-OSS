@@ -29,6 +29,14 @@ pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     ))
 }
 
+pub fn system_info_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    if params.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("system.info requires an empty params object"))
+    }
+}
+
 fn invalid(message: &'static str) -> ResponseError {
     ResponseError::new(ErrorCode::Validation, message)
 }

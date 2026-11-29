@@ -1,5 +1,10 @@
+pub mod command;
+pub mod config_txn;
+pub mod fs_root;
+
 use std::{future::Future, io, pin::Pin, time::Duration};
 
+use config_txn::RecoveryHealth;
 use lpanel_proto::{ErrorCode, Request, Response, ResponseError, validate};
 use nix::errno::Errno;
 use serde_json::{Map, Value, json};
@@ -15,27 +20,59 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-type Op = fn(
-    &Map<String, Value>,
-) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + '_>>;
+type Op = for<'a> fn(
+    &'a Map<String, Value>,
+    Instant,
+    &'a RecoveryHealth,
+) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
 
-const OPERATIONS: &[(&str, Op)] = &[("system.ping", |params| {
-    Box::pin(async move {
-        validate::ping_params(params)?;
-        Ok(json!({"pong": true}))
-    })
-})];
+const OPERATIONS: &[(&str, Op)] = &[
+    ("system.ping", |params, _deadline, _recovery| {
+        Box::pin(async move {
+            validate::ping_params(params)?;
+            Ok(json!({"pong": true}))
+        })
+    }),
+    ("system.info", |params, _deadline, recovery| {
+        Box::pin(async move {
+            validate::system_info_params(params)?;
+            let recovery = recovery.report().await;
+            Ok(
+                json!({"health": {"status": if recovery.service_errors.is_empty() { "ok" } else { "degraded" }, "recovery_errors": recovery.service_errors}}),
+            )
+        })
+    }),
+];
 
 pub async fn serve(listener: UnixListener, allowed_uid: u32) -> io::Result<()> {
-    serve_with_accept(allowed_uid, || async {
-        listener.accept().await.map(|(stream, _)| stream)
-    })
+    serve_with_recovery(listener, allowed_uid, RecoveryHealth::default()).await
+}
+
+pub async fn serve_with_recovery(
+    listener: UnixListener,
+    allowed_uid: u32,
+    recovery: RecoveryHealth,
+) -> io::Result<()> {
+    serve_with_context(
+        allowed_uid,
+        || async { listener.accept().await.map(|(stream, _)| stream) },
+        recovery,
+    )
     .await
 }
 
+#[cfg(test)]
 async fn serve_with_accept<F: Future<Output = io::Result<UnixStream>>>(
     allowed_uid: u32,
+    accept: impl FnMut() -> F,
+) -> io::Result<()> {
+    serve_with_context(allowed_uid, accept, RecoveryHealth::default()).await
+}
+
+async fn serve_with_context<F: Future<Output = io::Result<UnixStream>>>(
+    allowed_uid: u32,
     mut accept: impl FnMut() -> F,
+    recovery: RecoveryHealth,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     loop {
@@ -63,7 +100,7 @@ async fn serve_with_accept<F: Future<Output = io::Result<UnixStream>>>(
 
         match stream.peer_cred() {
             Ok(credentials) if allowed_peer(credentials.uid(), allowed_uid) => {
-                connections.spawn(serve_connection(stream));
+                connections.spawn(serve_connection_with_recovery(stream, recovery.clone()));
             }
             Ok(credentials) => {
                 tracing::warn!(uid = credentials.uid(), "rejected agent socket peer");
@@ -92,7 +129,16 @@ fn allowed_peer(uid: u32, allowed_uid: u32) -> bool {
     uid == 0 || uid == allowed_uid
 }
 
+#[cfg(test)]
 async fn dispatch(line: &[u8], deadline: Instant) -> Response {
+    dispatch_with_recovery(line, deadline, &RecoveryHealth::default()).await
+}
+
+async fn dispatch_with_recovery(
+    line: &[u8],
+    deadline: Instant,
+    recovery: &RecoveryHealth,
+) -> Response {
     let request = match serde_json::from_slice::<Request>(line) {
         // Serde also accepts positional arrays for structs; the wire envelope is an object.
         Ok(request) if line.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') => {
@@ -107,9 +153,12 @@ async fn dispatch(line: &[u8], deadline: Instant) -> Response {
     };
 
     let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
-        Some((_, op)) => timeout_at(deadline, op(&request.params))
-            .await
-            .unwrap_or_else(|_| Err(ResponseError::new(ErrorCode::Internal, "request timed out"))),
+        Some(_) if Instant::now() >= deadline => {
+            Err(ResponseError::new(ErrorCode::Internal, "request timed out"))
+        }
+        // Operations enforce their deadline and finish any required rollback
+        // before returning. Dropping the operation here could race that rollback.
+        Some((_, op)) => op(&request.params, deadline, recovery).await,
         None => Err(ResponseError::new(ErrorCode::NotFound, "unknown operation")),
     };
 
@@ -119,7 +168,15 @@ async fn dispatch(line: &[u8], deadline: Instant) -> Response {
     }
 }
 
-async fn serve_connection(mut stream: UnixStream) -> io::Result<()> {
+#[cfg(test)]
+async fn serve_connection(stream: UnixStream) -> io::Result<()> {
+    serve_connection_with_recovery(stream, RecoveryHealth::default()).await
+}
+
+async fn serve_connection_with_recovery(
+    mut stream: UnixStream,
+    recovery: RecoveryHealth,
+) -> io::Result<()> {
     let (read, mut write) = stream.split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
@@ -134,7 +191,10 @@ async fn serve_connection(mut stream: UnixStream) -> io::Result<()> {
             Ok(Ok(0)) => return Ok(()),
             Ok(Ok(_)) if line.last() == Some(&b'\n') => {
                 line.pop();
-                (dispatch(&line, deadline).await, false)
+                (
+                    dispatch_with_recovery(&line, deadline, &recovery).await,
+                    false,
+                )
             }
             Ok(Ok(_)) => {
                 let message = if line.len() > MAX_LINE_BYTES {
@@ -281,6 +341,15 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(Errno::EBADF as i32));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_requests_at_the_deadline() {
+        let reply = dispatch(PING, Instant::now()).await;
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            json!({"id": "ping", "ok": false, "error": {"code": "internal", "message": "request timed out"}}),
+        );
     }
 
     #[tokio::test(start_paused = true)]

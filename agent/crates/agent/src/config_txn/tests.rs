@@ -1,0 +1,1997 @@
+use std::{
+    fs,
+    future::Future,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt, symlink},
+        process::ExitStatusExt,
+    },
+    pin::Pin,
+    process::ExitStatus,
+    time::Duration,
+};
+
+use nix::unistd::{getegid, geteuid};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::command::test_support::FakeRunner as ActionRunner;
+use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+// Keep the pre-existing action scripts strict. Read-only service probes have
+// independent state and a separate trace so they cannot consume validation or
+// reload outcomes, and tests can assert them explicitly.
+struct FakeRunner {
+    actions: ActionRunner,
+    active: AtomicBool,
+    enabled: AtomicBool,
+    probes: StdMutex<Vec<Command>>,
+}
+
+impl Default for FakeRunner {
+    fn default() -> Self {
+        Self::new([])
+    }
+}
+
+impl FakeRunner {
+    fn new(results: impl IntoIterator<Item = io::Result<Output>>) -> Self {
+        Self {
+            actions: ActionRunner::new(results),
+            active: AtomicBool::new(true),
+            enabled: AtomicBool::new(true),
+            probes: StdMutex::new(Vec::new()),
+        }
+    }
+    fn calls(&self) -> Vec<Command> {
+        self.actions.calls()
+    }
+}
+
+impl CommandRunner for FakeRunner {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            if command.program == "systemctl"
+                && command
+                    .args
+                    .first()
+                    .is_some_and(|op| op == "is-active" || op == "is-enabled")
+            {
+                self.probes.lock().unwrap().push(command.clone());
+                let active = command.args[0] == "is-active";
+                let state = if active {
+                    self.active.load(Ordering::SeqCst)
+                } else {
+                    self.enabled.load(Ordering::SeqCst)
+                };
+                return Ok(output(if state {
+                    0
+                } else if active {
+                    3
+                } else {
+                    1
+                }));
+            }
+            let result = self.actions.run(command).await?;
+            if command.program == "systemctl" && result.status.success() {
+                match command.args[0].to_str() {
+                    Some("restart" | "reload-or-restart") => {
+                        self.active.store(true, Ordering::SeqCst);
+                    }
+                    Some("stop") => self.active.store(false, Ordering::SeqCst),
+                    _ => {}
+                }
+            }
+            Ok(result)
+        })
+    }
+}
+
+// A directly prepared journal models a transaction already staged by a prior
+// process; capture its validators and active service snapshot just like apply.
+fn prepare(
+    fs: &FsRoot,
+    files: &[StagedFile],
+    reloads: &[Reload],
+    deadline: Instant,
+) -> Result<(PathBuf, Journal), ConfigError> {
+    let mut journal = plan_journal(fs, files, reloads, &[command("nginx", &["-t"])], deadline)?;
+    for service in journal.services.iter_mut().flatten() {
+        service.was_active = Some(true);
+    }
+    let bytes = journal.encode(fs, Path::new(JOURNAL_DIR))?;
+    let path = fs
+        .create_journal(&bytes)
+        .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
+    Ok((path, journal))
+}
+
+const NGINX: &str = "/etc/nginx/lpanel/sites/example.com.conf";
+const PHP: &str = "/etc/php/8.3/fpm/pool.d/lp-alice.conf";
+const NEW_SITE: &str = "/etc/nginx/lpanel/sites/new.example.com.conf";
+const OLD_NGINX: &[u8] = b"old nginx\n\xff\0";
+const OLD_PHP: &[u8] = b"old PHP\r\n";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn deadline() -> Instant {
+    Instant::now() + TIMEOUT
+}
+
+struct Fixture {
+    dir: TempDir,
+    fs: FsRoot,
+    owner: Owner,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Self {
+            fs: FsRoot::new(dir.path()).unwrap(),
+            dir,
+            owner: Owner {
+                uid: geteuid().as_raw(),
+                gid: getegid().as_raw(),
+            },
+        };
+        for path in [
+            "/etc/nginx/lpanel/sites",
+            "/etc/php/8.3/fpm/pool.d",
+            "/var/lib/lpanel/backups",
+        ] {
+            fs::create_dir_all(fixture.path(path)).unwrap();
+        }
+        fs::set_permissions(
+            fixture.path("/var/lib/lpanel/backups"),
+            PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        fixture
+            .fs
+            .write_atomic(NGINX, OLD_NGINX, 0o640, fixture.owner)
+            .unwrap();
+        fixture
+            .fs
+            .write_atomic(PHP, OLD_PHP, 0o600, fixture.owner)
+            .unwrap();
+        fixture
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path.strip_prefix('/').unwrap())
+    }
+
+    fn stage(&self, txn: &mut ConfigTxn) {
+        txn.stage(NGINX, b"new nginx", 0o644, self.owner).unwrap();
+        txn.stage(PHP, b"new PHP", 0o644, self.owner).unwrap();
+        txn.stage(NEW_SITE, b"new site", 0o644, self.owner).unwrap();
+    }
+
+    fn assert_restored(&self) {
+        for (path, bytes, mode) in [(NGINX, OLD_NGINX, 0o640), (PHP, OLD_PHP, 0o600)] {
+            let path = self.path(path);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let attrs = fs::metadata(path).unwrap();
+            assert_eq!(
+                (attrs.mode() & 0o7777, attrs.uid(), attrs.gid()),
+                (mode, self.owner.uid, self.owner.gid)
+            );
+        }
+        assert_eq!(
+            fs::symlink_metadata(self.path(NEW_SITE))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}
+
+fn command(program: &str, args: &[&str]) -> Command {
+    Command::new(program, TIMEOUT).args(args.iter().copied())
+}
+
+fn output(code: i32) -> Output {
+    Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: Vec::new(),
+        stderr: if code == 0 {
+            Vec::new()
+        } else {
+            b"config rejected".to_vec()
+        },
+    }
+}
+
+#[tokio::test]
+async fn rejects_missing_validation_or_reload_before_making_changes() {
+    for (with_test, with_reload, missing) in [
+        (false, false, "config test"),
+        (false, true, "config test"),
+        (true, false, "reload"),
+    ] {
+        let fixture = Fixture::new();
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        fixture.stage(&mut txn);
+        if with_test {
+            txn.test(command("nginx", &["-t"]));
+        }
+        if with_reload {
+            txn.reload(command("systemctl", &["reload", "nginx"]));
+        }
+        let runner = Arc::new(FakeRunner::default());
+
+        assert!(matches!(
+            txn.apply(runner.clone(), deadline(), RecoveryHealth::default()).await,
+            Err(ConfigError::MissingCommand(phase)) if phase == missing
+        ));
+        assert!(runner.calls().is_empty());
+        assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+        fixture.assert_restored();
+    }
+}
+
+#[tokio::test]
+async fn rejects_an_unreadable_reload_before_writing_live_files() {
+    let fixture = Fixture::new();
+    let original = fs::metadata(fixture.path(NGINX)).unwrap();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(Command::new("systemctl", Duration::ZERO).args(["reload", "nginx"]));
+    let runner = Arc::new(FakeRunner::default());
+
+    assert!(matches!(
+        txn.apply(runner.clone(), deadline(), RecoveryHealth::default()).await,
+        Err(ConfigError::Journal { source, .. })
+        if source.to_string() == "invalid journal reload command"
+    ));
+    assert!(runner.calls().is_empty());
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert_eq!(
+        fs::metadata(fixture.path(NGINX)).unwrap().ino(),
+        original.ino()
+    );
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn rejects_a_journal_whose_updated_record_would_exceed_the_read_limit() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage(NEW_SITE, b"new site", 0o644, fixture.owner)
+        .unwrap();
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(Command::new("/usr/bin/printf", TIMEOUT).args([""]));
+    let (path, mut journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+    let initial_len = fixture.fs.read_journal(&path).unwrap().len();
+    remove_journal(&fixture.fs, &path).unwrap();
+
+    // Each byte 120 adds four JSON bytes including its comma, except the last.
+    let padding = vec![b'x'; (MAX_JOURNAL_BYTES - initial_len + 1) / 4];
+    journal.reloads[0].args[0] = padding.clone();
+    assert!(journal.encode(&fixture.fs, &path).unwrap().len() <= MAX_JOURNAL_BYTES);
+    txn.reloads[0].command.args[0] = OsString::from_vec(padding);
+    let runner = Arc::new(FakeRunner::default());
+    assert!(matches!(
+        txn.apply(runner.clone(), deadline(), RecoveryHealth::default()).await,
+        Err(ConfigError::Journal { source, .. })
+        if source.to_string() == "transaction journal exceeds size limit"
+    ));
+    assert!(runner.calls().is_empty());
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn failing_nginx_test_restores_every_file_byte_for_byte() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let nginx_test = command("nginx", &["-t"]);
+    txn.test(nginx_test.clone());
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let runner = Arc::new(FakeRunner::new([Ok(output(1)), Ok(output(0))]));
+
+    let error = txn
+        .apply(runner.clone(), deadline(), RecoveryHealth::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ConfigError::CommandExit { phase: "config test", output, .. }
+        if output.status.code() == Some(1) && output.stderr == b"config rejected")
+    );
+    assert_eq!(runner.calls(), [nginx_test.clone(), nginx_test]);
+    fixture.assert_restored();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn successful_validation_and_reload_keep_changes() {
+    let fixture = Fixture::new();
+    let original = fs::File::open(fixture.path(NGINX)).unwrap();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let tests = [command("nginx", &["-t"]), command("php-fpm8.3", &["-t"])];
+    let reload = command("systemctl", &["reload", "nginx"]);
+    for test in &tests {
+        txn.test(test.clone());
+    }
+    txn.reload(reload.clone());
+    let runner = Arc::new(FakeRunner::new((0..3).map(|_| Ok(output(0)))));
+
+    txn.apply(runner.clone(), deadline(), RecoveryHealth::default())
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), [tests[0].clone(), tests[1].clone(), reload]);
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert_eq!(fs::read(fixture.path(NEW_SITE)).unwrap(), b"new site");
+    assert_eq!(original.metadata().unwrap().nlink(), 0);
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_write_rolls_back_earlier_writes_and_only_validates_restored_config() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage(NGINX, b"new nginx", 0o640, fixture.owner)
+        .unwrap();
+    txn.stage(PHP, b"invalid mode", 0o10000, fixture.owner)
+        .unwrap();
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let runner = Arc::new(FakeRunner::new([Ok(output(0))]));
+
+    assert!(matches!(
+        txn.apply(runner.clone(), deadline(), RecoveryHealth::default())
+            .await,
+        Err(ConfigError::File {
+            action: "write",
+            ..
+        })
+    ));
+    assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn storage_full_during_later_write_restores_independent_bytes() {
+    let fixture = Fixture::new();
+    let nginx_path = fixture.path(NGINX);
+    let original = fs::File::open(&nginx_path).unwrap();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+    let result = install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        |file, staging_fs, backup| {
+            if file.path == Path::new(PHP) {
+                assert_eq!(fs::read(&nginx_path).unwrap(), b"new nginx");
+                return Err(io::Error::from_raw_os_error(
+                    nix::errno::Errno::ENOSPC as i32,
+                ));
+            }
+            file.write(staging_fs, backup)
+        },
+    );
+
+    assert!(
+        matches!(result, Err(ConfigError::File { action: "write", path, source })
+        if path == Path::new(PHP) && source.kind() == io::ErrorKind::StorageFull)
+    );
+    let runner = FakeRunner::new([Ok(output(0))]);
+    assert!(
+        rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default())
+            .await
+            .is_empty()
+    );
+    assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
+    fixture.assert_restored();
+    let restored = fs::metadata(&nginx_path).unwrap();
+    assert_ne!(restored.ino(), original.metadata().unwrap().ino());
+    assert_eq!(restored.nlink(), 1);
+}
+
+#[tokio::test]
+async fn replacing_a_directory_after_backup_cannot_redirect_a_live_write() {
+    let fixture = Fixture::new();
+    let (txn, path, journal) = pending(&fixture);
+    let php_path = fixture.path(PHP);
+    let php_dir = php_path.parent().unwrap();
+    let original_dir = php_dir.with_file_name("original-pools");
+
+    let result = install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        |file, root, backup| {
+            if file.path == Path::new(PHP) {
+                fs::rename(php_dir, &original_dir).unwrap();
+                fs::create_dir(php_dir).unwrap();
+                fs::write(&php_path, b"replacement directory's config").unwrap();
+            }
+            file.write(root, backup)
+        },
+    );
+    assert!(
+        matches!(result, Err(ConfigError::File { action: "write", path, .. })
+        if path == Path::new(PHP))
+    );
+    assert_eq!(
+        fs::read(&php_path).unwrap(),
+        b"replacement directory's config"
+    );
+    assert_eq!(
+        fs::read(original_dir.join(php_path.file_name().unwrap())).unwrap(),
+        OLD_PHP
+    );
+
+    let runner = FakeRunner::default();
+    assert!(
+        matches!(rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default()).await.as_slice(),
+        [ConfigError::File { action: "restore", path, .. }] if path == Path::new(PHP))
+    );
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
+    assert_eq!(
+        fs::read(&php_path).unwrap(),
+        b"replacement directory's config"
+    );
+    assert_eq!(fixture.fs.journals().unwrap(), [path]);
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn failed_reload_retries_attempted_reloads_and_reports_recovery_errors() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let test = command("nginx", &["-t"]);
+    let nginx = command("systemctl", &["reload", "nginx"]);
+    let php = command("systemctl", &["reload", "php8.3-fpm"]);
+    txn.test(test.clone());
+    txn.reload(nginx.clone());
+    txn.reload(php.clone());
+    txn.reload(command("systemctl", &["reload", "never-started"]));
+    let runner = Arc::new(FakeRunner::new([
+        Ok(output(0)),
+        Ok(output(0)),
+        Err(io::ErrorKind::TimedOut.into()),
+        Ok(output(0)),
+        Ok(output(1)),
+        Ok(output(0)),
+    ]));
+
+    let ConfigError::Rollback { cause, failures } = txn
+        .apply(runner.clone(), deadline(), RecoveryHealth::default())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected a rollback failure");
+    };
+    assert!(
+        matches!(*cause, ConfigError::Command { phase: "reload", source, .. } if source.kind() == io::ErrorKind::TimedOut)
+    );
+    assert!(matches!(
+        failures.as_slice(),
+        [ConfigError::CommandExit {
+            phase: "rollback reload",
+            ..
+        }]
+    ));
+    assert_eq!(
+        runner.calls(),
+        [
+            test.clone(),
+            nginx,
+            php,
+            test,
+            command("systemctl", &["reload-or-restart", "nginx"]),
+            command("systemctl", &["reload-or-restart", "php8.3-fpm"])
+        ]
+    );
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn live_rollback_blocks_reloads_and_new_writes_when_restored_validation_fails() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let nginx_test = command("nginx", &["-t"]);
+    let php_test = command("php-fpm8.3", &["-t"]);
+    let reload = command("systemctl", &["reload", "nginx"]);
+    txn.test(nginx_test.clone());
+    txn.test(php_test.clone());
+    txn.reload_for(reload.clone(), [NGINX]).unwrap();
+    let runner = Arc::new(FakeRunner::new(
+        [0, 0, 1, 0, 1].map(|code| Ok(output(code))),
+    ));
+    let health = RecoveryHealth::default();
+
+    let error = txn
+        .apply(runner.clone(), deadline(), health.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Rollback { cause, failures }
+            if matches!(*cause, ConfigError::CommandExit { phase: "reload", .. })
+                && matches!(failures.as_slice(), [ConfigError::CommandExit {
+                    phase: "restored config test", program, ..
+                }] if program == "php-fpm8.3")
+    ));
+    assert_eq!(
+        runner.calls(),
+        [
+            nginx_test.clone(),
+            php_test.clone(),
+            reload.clone(),
+            nginx_test.clone(),
+            php_test.clone()
+        ]
+    );
+    fixture.assert_restored();
+    let [journal]: [PathBuf; 1] = fixture.fs.journals().unwrap().try_into().unwrap();
+    let record = fixture.fs.read_journal(&journal).unwrap();
+
+    let mut next = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut next);
+    next.test(nginx_test.clone());
+    next.reload(reload);
+    let retry = Arc::new(FakeRunner::new([0, 1].map(|code| Ok(output(code)))));
+    assert!(matches!(
+        next.apply(retry.clone(), deadline(), health).await,
+        Err(ConfigError::Rollback { .. })
+    ));
+    assert_eq!(retry.calls(), [nginx_test, php_test]);
+    assert!(retry.probes.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.fs.journals().unwrap(),
+        std::slice::from_ref(&journal)
+    );
+    assert_eq!(fixture.fs.read_journal(&journal).unwrap(), record);
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn failed_live_rollback_restart_updates_system_info_before_a_retry() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx", "php8.3-fpm"]));
+    txn.reload(command("systemctl", &["reload", "never-started"]));
+    let runner = Arc::new(FakeRunner::new([0, 1, 0, 1].map(|code| Ok(output(code)))));
+    let health = RecoveryHealth::default();
+    assert!(health.report().await.service_errors.is_empty());
+
+    let error = txn
+        .apply(runner.clone(), deadline(), health.clone())
+        .await
+        .unwrap_err();
+
+    let response = crate::dispatch_with_recovery(
+        br#"{"id":"health","op":"system.info","params":{}}"#,
+        deadline(),
+        &health,
+    )
+    .await;
+    let response = serde_json::to_value(response).unwrap();
+    let report = &response["result"]["health"];
+    assert_eq!(report["status"], "degraded");
+    let errors = report["recovery_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    for (error, unit) in errors.iter().zip(["nginx", "php8.3-fpm"]) {
+        assert_eq!(error["service"], unit);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("rollback reload")
+        );
+    }
+    assert!(matches!(error, ConfigError::Rollback { failures, .. }
+        if matches!(failures.as_slice(), [ConfigError::CommandExit { phase: "rollback reload", .. }])));
+    assert_eq!(
+        runner.calls().last(),
+        Some(&command(
+            "systemctl",
+            &["reload-or-restart", "nginx", "php8.3-fpm"]
+        ))
+    );
+    fixture.assert_restored();
+    assert_eq!(fixture.fs.journals().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn live_rollback_stops_an_inactive_service_started_by_the_transaction() {
+    for validation_status in [0, 1] {
+        let fixture = Fixture::new();
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        fixture.stage(&mut txn);
+        let validate = command("nginx", &["-t"]);
+        let restart = command("systemctl", &["restart", "nginx"]);
+        let later_reload = command("reload-php", &[]);
+        txn.test(validate.clone());
+        txn.reload(restart.clone());
+        txn.reload(later_reload.clone());
+        let mut results = vec![0, 0, 1, validation_status];
+        let mut calls = vec![validate.clone(), restart, later_reload.clone(), validate];
+        if validation_status == 0 {
+            results.push(0);
+            calls.push(later_reload);
+        }
+        results.push(0);
+        calls.push(command("systemctl", &["stop", "nginx"]));
+        let runner = Arc::new(FakeRunner::new(
+            results.into_iter().map(|code| Ok(output(code))),
+        ));
+        runner.active.store(false, Ordering::SeqCst);
+
+        let error = txn
+            .apply(runner.clone(), deadline(), RecoveryHealth::default())
+            .await
+            .unwrap_err();
+        match validation_status {
+            0 => assert!(matches!(
+                error,
+                ConfigError::CommandExit {
+                    phase: "reload",
+                    ..
+                }
+            )),
+            _ => assert!(matches!(error, ConfigError::Rollback { .. })),
+        }
+        assert_eq!(runner.calls(), calls);
+        assert!(!runner.active.load(Ordering::SeqCst));
+        fixture.assert_restored();
+        assert_eq!(
+            fixture.fs.journals().unwrap().len(),
+            validation_status as usize
+        );
+    }
+}
+
+struct PartialRestoreRunner {
+    runner: FakeRunner,
+    nginx: Command,
+    failed_reload: Command,
+    nginx_path: PathBuf,
+    php_dir: PathBuf,
+    fs: FsRoot,
+}
+
+impl CommandRunner for PartialRestoreRunner {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            if command == &self.failed_reload {
+                let paths = self.fs.journals().unwrap();
+                assert_eq!(paths.len(), 1);
+                let journal = Journal::load(&self.fs, &paths[0]).unwrap();
+                assert_eq!(journal.started(), 4);
+                // Make the PHP directory untrusted after it accepted the new file.
+                fs::set_permissions(&self.php_dir, PermissionsExt::from_mode(0o777)).unwrap();
+            }
+            if command == &self.nginx
+                || (command.program == "nginx"
+                    && self.runner.calls().last() == Some(&self.failed_reload))
+            {
+                assert_eq!(fs::read(&self.nginx_path).unwrap(), OLD_NGINX);
+            }
+            self.runner.run(command).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn partial_restore_reloads_only_services_with_restored_dependencies() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let test = command("nginx", &["-t"]);
+    let nginx = command("systemctl", &["reload", "nginx"]);
+    let shared = command("systemctl", &["reload", "shared"]);
+    let unknown = command("systemctl", &["reload", "unknown"]);
+    let php = command("systemctl", &["reload", "php8.3-fpm"]);
+    txn.test(test.clone());
+    txn.reload_for(nginx.clone(), [NGINX, NEW_SITE]).unwrap();
+    txn.reload_for(shared.clone(), [NGINX, PHP]).unwrap();
+    txn.reload(unknown.clone());
+    txn.reload_for(php.clone(), [PHP]).unwrap();
+    let runner = Arc::new(PartialRestoreRunner {
+        runner: FakeRunner::new([0, 0, 0, 0, 1, 0, 0].map(|code| Ok(output(code)))),
+        nginx: command("systemctl", &["reload-or-restart", "nginx"]),
+        failed_reload: php.clone(),
+        nginx_path: fixture.path(NGINX),
+        php_dir: fixture.path(PHP).parent().unwrap().to_owned(),
+        fs: fixture.fs.clone(),
+    });
+
+    let ConfigError::Rollback { cause, failures } = txn
+        .apply(runner.clone(), deadline(), RecoveryHealth::default())
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected a rollback failure");
+    };
+    assert!(matches!(
+        *cause,
+        ConfigError::CommandExit {
+            phase: "reload",
+            ..
+        }
+    ));
+    assert!(
+        matches!(failures.as_slice(), [ConfigError::File { action: "restore", path, source }]
+        if path == Path::new(PHP) && source.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        runner.runner.calls(),
+        [
+            test.clone(),
+            nginx,
+            shared,
+            unknown,
+            php,
+            test,
+            runner.nginx.clone()
+        ]
+    );
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert!(!fixture.path(NEW_SITE).exists());
+}
+
+#[test]
+fn rejects_empty_or_unstaged_reload_dependencies() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage(NGINX, b"new nginx", 0o640, fixture.owner)
+        .unwrap();
+    for paths in [&[][..], &[NGINX, PHP]] {
+        let error = txn
+            .reload_for(command("systemctl", &["reload", "nginx"]), paths)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(txn.reloads.is_empty());
+}
+
+#[derive(Default)]
+struct PausedTest {
+    started: Notify,
+    resume: Notify,
+    waited: AtomicBool,
+}
+
+impl CommandRunner for PausedTest {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        if command.program == "systemctl" {
+            return Box::pin(async { Ok(output(0)) });
+        }
+        assert_eq!(command.program, "nginx");
+        Box::pin(async {
+            if self.waited.swap(true, Ordering::SeqCst) {
+                return Ok(output(0));
+            }
+            self.started.notify_one();
+            self.resume.notified().await;
+            Ok(output(1))
+        })
+    }
+}
+
+#[tokio::test]
+async fn expired_queued_transaction_never_takes_effect() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+
+    let lock = CONFIG_LOCK.lock().await;
+    tokio::time::pause();
+    let request_deadline = deadline();
+    assert!(matches!(
+        timeout_at(
+            request_deadline + TIMEOUT,
+            txn.apply(runner.clone(), request_deadline, RecoveryHealth::default())
+        )
+        .await
+        .unwrap(),
+        Err(ConfigError::TimedOut)
+    ));
+    drop(lock);
+    // A detached waiter would acquire the lock ahead of this one.
+    let _lock = CONFIG_LOCK.lock().await;
+    assert!(runner.calls().is_empty());
+    assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn active_transaction_rolls_back_before_returning_a_deadline_error() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let runner = Arc::new(PausedTest::default());
+    let caller = tokio::spawn(txn.apply(runner.clone(), deadline(), RecoveryHealth::default()));
+    tokio::time::timeout(TIMEOUT, runner.started.notified())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+
+    tokio::time::pause();
+    tokio::time::advance(TIMEOUT).await;
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, caller)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(ConfigError::TimedOut)
+    ));
+    fixture.assert_restored();
+}
+
+#[tokio::test]
+async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let runner = Arc::new(PausedTest::default());
+    let caller = tokio::spawn(txn.apply(runner.clone(), deadline(), RecoveryHealth::default()));
+    tokio::time::timeout(TIMEOUT, runner.started.notified())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    runner.resume.notify_one();
+
+    // The next waiter can acquire the lock only after rollback releases it.
+    let _lock = tokio::time::timeout(TIMEOUT, CONFIG_LOCK.lock())
+        .await
+        .unwrap();
+    fixture.assert_restored();
+}
+
+#[test]
+fn backup_is_private_and_persistent_after_restore() {
+    let fixture = Fixture::new();
+    let backup = fixture.fs.backup(NGINX).unwrap();
+    let snapshots = fixture.path("/var/lib/lpanel/backups/config");
+    let stored = fs::read_dir(&snapshots)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for path in [&snapshots, &stored] {
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o700);
+    }
+    fixture
+        .fs
+        .write_atomic(NGINX, b"new nginx", 0o644, fixture.owner)
+        .unwrap();
+    fixture.fs.restore(backup).unwrap();
+    assert_eq!(
+        fs::read(stored.join("example.com.conf")).unwrap(),
+        OLD_NGINX
+    );
+    fixture.assert_restored();
+}
+
+#[test]
+fn refuses_to_restore_into_a_replacement_directory() {
+    let fixture = Fixture::new();
+    let backup = fixture.fs.backup(NGINX).unwrap();
+    let path = fixture.path(NGINX);
+    let parent = path.parent().unwrap();
+    fs::rename(parent, parent.with_file_name("previous-sites")).unwrap();
+    fs::create_dir(parent).unwrap();
+    fs::write(&path, b"replacement").unwrap();
+
+    assert!(fixture.fs.restore(backup).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"replacement");
+}
+
+#[test]
+fn refuses_symlinks_and_paths_that_escape_the_root() {
+    let fixture = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("file.conf"), b"outside").unwrap();
+    symlink(outside.path(), fixture.path("/symlink")).unwrap();
+    symlink(outside.path().join("file.conf"), fixture.path(NEW_SITE)).unwrap();
+    for path in [
+        "/symlink/file.conf",
+        NEW_SITE,
+        "/etc/../bad.conf",
+        "relative.conf",
+    ] {
+        assert!(
+            fixture
+                .fs
+                .write_atomic(path, b"overwrite", 0o600, fixture.owner)
+                .is_err()
+        );
+        assert!(fixture.fs.backup(path).is_err());
+    }
+    assert_eq!(
+        fs::read(outside.path().join("file.conf")).unwrap(),
+        b"outside"
+    );
+}
+
+#[test]
+fn backup_survives_in_place_truncation_of_the_live_inode() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    let original_path = fixture.path(NGINX);
+    let original = fs::metadata(&original_path).unwrap();
+    let backup = fixture.fs.backup(NGINX).unwrap();
+    let stored: serde_json::Value = serde_json::to_value(&backup).unwrap();
+    let snapshot = fixture.path(stored["previous"].as_str().unwrap());
+    let metadata = fs::metadata(&snapshot).unwrap();
+    assert_ne!(metadata.ino(), original.ino());
+    assert_eq!(metadata.nlink(), 1);
+    assert_eq!(
+        (metadata.mode(), metadata.uid(), metadata.gid()),
+        (original.mode(), original.uid(), original.gid())
+    );
+
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&original_path)
+        .unwrap();
+    writer.write_all(b"changed in place").unwrap();
+    writer.sync_all().unwrap();
+    assert_eq!(fs::metadata(&original_path).unwrap().ino(), original.ino());
+    assert_eq!(fs::read(&snapshot).unwrap(), OLD_NGINX);
+    fixture.fs.restore(backup).unwrap();
+    fixture.assert_restored();
+    assert_eq!(fs::read(&snapshot).unwrap(), OLD_NGINX);
+}
+
+fn pending(fixture: &Fixture) -> (ConfigTxn, PathBuf, Journal) {
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+    (txn, path, journal)
+}
+
+struct InterruptedCommand {
+    runner: FakeRunner,
+}
+
+struct CopyingRunner {
+    runner: FakeRunner,
+    live: PathBuf,
+    loaded: PathBuf,
+}
+
+impl CommandRunner for CopyingRunner {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(fs::read(&self.live).unwrap(), OLD_NGINX);
+            let result = self.runner.run(command).await?;
+            if result.status.success()
+                && (command.program == "/usr/bin/cp"
+                    || (command.program == "systemctl"
+                        && command.args.first().is_some_and(|op| {
+                            op == "reload" || op == "restart" || op == "reload-or-restart"
+                        })))
+            {
+                fs::copy(&self.live, &self.loaded)?;
+            }
+            Ok(result)
+        })
+    }
+}
+
+async fn assert_serves(fixture: &Fixture, report: RecoveryReport, expected_status: &str) {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{UnixListener, UnixStream},
+    };
+    let socket = fixture.path("/agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let expected_errors = serde_json::to_value(&report.service_errors).unwrap();
+    let task = tokio::spawn(crate::serve_with_recovery(
+        listener,
+        geteuid().as_raw(),
+        RecoveryHealth::new(report),
+    ));
+    let mut client = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    client
+        .get_mut()
+        .write_all(b"{\"id\":\"ping\",\"op\":\"system.ping\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout_at(deadline(), client.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["pong"], true);
+    client
+        .get_mut()
+        .write_all(b"{\"id\":\"health\",\"op\":\"system.info\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    line.clear();
+    timeout_at(deadline(), client.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["health"]["status"], expected_status);
+    assert_eq!(
+        reply["result"]["health"]["recovery_errors"],
+        expected_errors
+    );
+    client
+        .get_mut()
+        .write_all(b"{\"id\":\"invalid\",\"op\":\"system.info\",\"params\":{\"path\":\"/tmp\"}}\n")
+        .await
+        .unwrap();
+    line.clear();
+    timeout_at(deadline(), client.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["error"]["code"], "validation");
+    task.abort();
+}
+
+impl CommandRunner for InterruptedCommand {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            self.runner.run(command).await?;
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn startup_recovers_crashes_in_every_transaction_phase() {
+    for phase in [
+        "staged",
+        "mid-backup",
+        "mid-write",
+        "applied",
+        "validation",
+        "reload",
+    ] {
+        let fixture = Fixture::new();
+        let (txn, path, journal) = pending(&fixture);
+        let journal_path = fixture.path(path.to_str().unwrap());
+        assert_eq!(fs::metadata(&journal_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            Journal::load(&fixture.fs, &path).unwrap().phase,
+            Phase::Staged
+        );
+        // The staged journal names all targets and every planned snapshot before copying.
+        assert_eq!(journal.backups.len(), 3);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        assert!(record["backups"][2]["previous"].is_null());
+        for entry in record["backups"].as_array().unwrap().iter().take(2) {
+            assert!(!fixture.path(entry["previous"].as_str().unwrap()).exists());
+        }
+
+        match phase {
+            "staged" => {}
+            "mid-backup" => fixture.fs.copy_backup(&journal.backups[0]).unwrap(),
+            "mid-write" => {
+                // Abruptly lose the worker after a real rename, before its next write.
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    install(
+                        &fixture.fs,
+                        &path,
+                        journal,
+                        txn.files,
+                        deadline(),
+                        FsRoot::copy_backup,
+                        |file, root, backup| {
+                            file.write(root, backup)?;
+                            panic!("simulated power loss after first live write");
+                        },
+                    )
+                }));
+                assert!(crashed.is_err());
+                assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+            }
+            _ => {
+                install(
+                    &fixture.fs,
+                    &path,
+                    journal,
+                    txn.files,
+                    deadline(),
+                    FsRoot::copy_backup,
+                    StagedFile::write,
+                )
+                .unwrap();
+                assert_eq!(
+                    Journal::load(&fixture.fs, &path).unwrap().phase,
+                    Phase::Applied
+                );
+                if matches!(phase, "validation" | "reload") {
+                    let runner = InterruptedCommand {
+                        runner: FakeRunner::new([Ok(output(0))]),
+                    };
+                    if phase == "reload" {
+                        let validator = FakeRunner::new([Ok(output(0))]);
+                        run(&validator, &txn.tests[0], "config test").await.unwrap();
+                        let mut journal = Journal::load(&fixture.fs, &path).unwrap();
+                        journal.reloads_started = Some(1);
+                        journal.store(&fixture.fs, &path).unwrap();
+                    }
+                    let cmd = if phase == "validation" {
+                        &txn.tests[0]
+                    } else {
+                        &txn.reloads[0].command
+                    };
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(1), run(&runner, cmd, phase))
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(runner.runner.calls().as_slice(), std::slice::from_ref(cmd));
+                    // Dropping the suspended fake models a process killed during the command.
+                }
+            }
+        }
+
+        let may_have_written = !matches!(phase, "staged" | "mid-backup");
+        let runner = Arc::new(FakeRunner::new(
+            (0..if may_have_written { 2 } else { 0 }).map(|_| Ok(output(0))),
+        ));
+        let restarted = FsRoot::new(fixture.dir.path()).unwrap();
+        recover(restarted, runner.clone()).await.unwrap();
+        fixture.assert_restored();
+        let expected = if may_have_written {
+            vec![
+                command("nginx", &["-t"]),
+                command("systemctl", &["reload", "nginx"]),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(runner.calls(), expected);
+        assert!(
+            !journal_path.exists(),
+            "journal survived successful recovery at {phase}"
+        );
+        // Repeated startup recovery is harmless, including after a completed restore.
+        recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_reloads_the_restored_config_even_when_validation_was_interrupted() {
+    let fixture = Fixture::new();
+    let live = fixture.path(NGINX);
+    let loaded = fixture.path("/running-nginx-config");
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    // Copying the file models a service loading its configuration.
+    txn.reload(Command::new("/usr/bin/cp", TIMEOUT).args([&live, &loaded]));
+    let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+    let journal = install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    assert_eq!(journal.started(), 0);
+    fs::copy(&live, &loaded).unwrap();
+    assert_eq!(fs::read(&loaded).unwrap(), b"new nginx");
+
+    recover(
+        FsRoot::new(fixture.dir.path()).unwrap(),
+        Arc::new(CopyingRunner {
+            runner: FakeRunner::new([Ok(output(0)), Ok(output(0))]),
+            live: live.clone(),
+            loaded: loaded.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&loaded).unwrap(), OLD_NGINX);
+    fixture.assert_restored();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
+fn applied(fixture: &Fixture) -> (PathBuf, Journal) {
+    let (txn, path, journal) = pending(fixture);
+    let journal = install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    (path, journal)
+}
+
+fn committed(fixture: &Fixture) -> (PathBuf, Journal) {
+    let (path, mut journal) = applied(fixture);
+    journal.reloads_started = Some(journal.reloads.len());
+    journal.phase = Phase::Committed;
+    journal.store(&fixture.fs, &path).unwrap();
+    (path, journal)
+}
+
+#[tokio::test]
+async fn startup_deletes_a_committed_journal_and_keeps_the_successful_transaction() {
+    let fixture = Fixture::new();
+    let (path, _) = committed(&fixture);
+    let runner = Arc::new(FakeRunner::default());
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert_eq!(fs::read(fixture.path(NEW_SITE)).unwrap(), b"new site");
+    assert!(runner.calls().is_empty());
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+    assert_serves(&fixture, report, "ok").await;
+}
+
+#[tokio::test]
+async fn reboot_restores_validates_starts_previously_active_nginx_and_serves() {
+    let fixture = Fixture::new();
+    let (path, _) = applied(&fixture);
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    runner.active.store(false, Ordering::SeqCst);
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+        .await
+        .unwrap();
+    fixture.assert_restored();
+    assert!(runner.active.load(Ordering::SeqCst));
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload-or-restart", "nginx"])
+        ]
+    );
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+    assert_serves(&fixture, report, "ok").await;
+}
+
+#[tokio::test]
+async fn booted_nginx_reloads_restored_files_despite_an_inactive_staging_snapshot() {
+    for (reload_status, restart_status) in [(0, None), (1, Some(0)), (1, Some(1))] {
+        let fixture = Fixture::new();
+        let (txn, path, mut journal) = pending(&fixture);
+        journal.services.as_mut().unwrap()[0].was_active = Some(false);
+        journal.store(&fixture.fs, &path).unwrap();
+
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            install(
+                &fixture.fs,
+                &path,
+                journal,
+                txn.files,
+                deadline(),
+                FsRoot::copy_backup,
+                |file, root, backup| {
+                    file.write(root, backup)?;
+                    panic!("power loss after a live write, before validation or reload");
+                },
+            )
+        }));
+        assert!(crashed.is_err());
+        assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+        assert_eq!(
+            Journal::load(&fixture.fs, &path).unwrap().services.unwrap()[0].was_active,
+            Some(false)
+        );
+
+        // Boot started nginx with the interrupted file before the agent recovered.
+        let loaded = fixture.path("/boot-loaded-nginx-config");
+        fs::copy(fixture.path(NGINX), &loaded).unwrap();
+        let outcomes = [0, reload_status]
+            .into_iter()
+            .chain(restart_status)
+            .map(|code| Ok(output(code)));
+        let runner = Arc::new(CopyingRunner {
+            runner: FakeRunner::new(outcomes),
+            live: fixture.path(NGINX),
+            loaded: loaded.clone(),
+        });
+        assert!(runner.runner.active.load(Ordering::SeqCst));
+        let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+            .await
+            .unwrap();
+
+        fixture.assert_restored();
+        let mut expected = vec![
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload", "nginx"]),
+        ];
+        if restart_status.is_some() {
+            expected.push(command("systemctl", &["restart", "nginx"]));
+        }
+        assert_eq!(runner.runner.calls(), expected);
+        assert_eq!(
+            *runner.runner.probes.lock().unwrap(),
+            [command("systemctl", &["is-active", "--quiet", "nginx"])]
+        );
+        assert!(!fixture.path(path.to_str().unwrap()).exists());
+        if restart_status == Some(1) {
+            assert_eq!(report.service_errors.len(), 1);
+            assert!(report.service_errors[0].message.contains("reload failed"));
+            assert!(report.service_errors[0].message.contains("restart failed"));
+            assert_serves(&fixture, report, "degraded").await;
+        } else {
+            assert_eq!(
+                fs::read(&loaded).unwrap(),
+                OLD_NGINX,
+                "nginx must serve the restored bytes"
+            );
+            assert!(report.service_errors.is_empty());
+            assert_serves(&fixture, report, "ok").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn intentionally_stopped_service_stays_stopped_even_if_enabled() {
+    let fixture = Fixture::new();
+    let (path, mut journal) = applied(&fixture);
+    journal.services.as_mut().unwrap()[0].was_active = Some(false);
+    journal.store(&fixture.fs, &path).unwrap();
+    let runner = Arc::new(FakeRunner::new([Ok(output(0))]));
+    runner.active.store(false, Ordering::SeqCst);
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+        .await
+        .unwrap();
+    assert!(!runner.active.load(Ordering::SeqCst));
+    assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
+    assert_eq!(
+        *runner.probes.lock().unwrap(),
+        [command("systemctl", &["is-active", "--quiet", "nginx"])]
+    );
+    fixture.assert_restored();
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+    assert_serves(&fixture, report, "ok").await;
+}
+
+#[tokio::test]
+async fn startup_reloads_a_running_service_started_by_an_interrupted_reload() {
+    let fixture = Fixture::new();
+    let (path, mut journal) = applied(&fixture);
+    journal.reloads[0].args[0] = b"reload-or-restart".to_vec();
+    journal.reloads_started = Some(1);
+    journal.services.as_mut().unwrap()[0].was_active = Some(false);
+    journal.store(&fixture.fs, &path).unwrap();
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    assert!(runner.active.load(Ordering::SeqCst));
+    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload", "nginx"])
+        ]
+    );
+    assert!(runner.active.load(Ordering::SeqCst));
+    fixture.assert_restored();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert_serves(&fixture, report, "ok").await;
+}
+
+#[tokio::test]
+async fn staging_records_every_service_activity_and_validator_before_live_writes() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx", "php8.3-fpm"]));
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    runner.active.store(false, Ordering::SeqCst);
+    txn.apply_inner(
+        runner.as_ref(),
+        deadline(),
+        &RecoveryHealth::default(),
+        |root, path| {
+            let journal = Journal::load(root, path)?;
+            assert_eq!(journal.validators.as_ref().unwrap()[0].program, b"nginx");
+            assert_eq!(journal.services.as_ref().unwrap().len(), 2);
+            assert!(
+                journal
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .all(|service| service.was_active == Some(false))
+            );
+            remove_journal(root, path)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *runner.probes.lock().unwrap(),
+        [
+            command("systemctl", &["is-active", "--quiet", "nginx"]),
+            command("systemctl", &["is-active", "--quiet", "php8.3-fpm"])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_restored_config_validation_retains_journal_and_does_not_start_services() {
+    let fixture = Fixture::new();
+    let (path, _) = applied(&fixture);
+    let runner = Arc::new(FakeRunner::new([Ok(output(1))]));
+    assert!(matches!(
+        recover(fixture.fs.clone(), runner.clone()).await,
+        Err(ConfigError::Rollback { .. })
+    ));
+    fixture.assert_restored();
+    assert!(fixture.path(path.to_str().unwrap()).exists());
+    assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
+}
+
+#[tokio::test]
+async fn missing_backup_fails_closed_without_running_validators_or_services() {
+    let fixture = Fixture::new();
+    let (path, journal) = applied(&fixture);
+    let backup: serde_json::Value = serde_json::to_value(&journal.backups[0]).unwrap();
+    fs::remove_file(fixture.path(backup["previous"].as_str().unwrap())).unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    assert!(matches!(
+        recover(fixture.fs.clone(), runner.clone()).await,
+        Err(ConfigError::Rollback { .. })
+    ));
+    assert!(fixture.path(path.to_str().unwrap()).exists());
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_journals_use_enabled_state_only_when_activity_was_not_recorded() {
+    for enabled in [true, false] {
+        let fixture = Fixture::new();
+        let (path, mut journal) = applied(&fixture);
+        journal.version = 2;
+        journal.validators = None;
+        journal.services = None;
+        journal.store(&fixture.fs, &path).unwrap();
+        let runner = Arc::new(FakeRunner::new(
+            (0..if enabled { 2 } else { 1 }).map(|_| Ok(output(0))),
+        ));
+        runner.active.store(false, Ordering::SeqCst);
+        runner.enabled.store(enabled, Ordering::SeqCst);
+        let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+        fixture.assert_restored();
+        assert_eq!(runner.active.load(Ordering::SeqCst), enabled);
+        assert_eq!(
+            *runner.probes.lock().unwrap(),
+            [
+                command("systemctl", &["is-active", "--quiet", "nginx"]),
+                command("systemctl", &["is-enabled", "--quiet", "nginx"])
+            ]
+        );
+        assert!(report.service_errors.is_empty());
+        assert!(!fixture.path(path.to_str().unwrap()).exists());
+    }
+}
+
+#[tokio::test]
+async fn failed_commit_retains_a_replayable_journal_if_live_restore_is_incomplete() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let validate = command("nginx", &["-t"]);
+    let reload = command("systemctl", &["reload", "nginx"]);
+    txn.test(validate.clone());
+    txn.reload(reload.clone());
+    let runner = Arc::new(FakeRunner::new((0..4).map(|_| Ok(output(0)))));
+    let php_dir = fixture.path(PHP).parent().unwrap().to_owned();
+    let blocked_dir = php_dir.clone();
+
+    let error = txn
+        .apply_inner(
+            runner.as_ref(),
+            deadline(),
+            &RecoveryHealth::default(),
+            move |fs, path| {
+                assert_eq!(Journal::load(fs, path)?.phase, Phase::Applied);
+                fs::set_permissions(blocked_dir, PermissionsExt::from_mode(0o777)).unwrap();
+                Err(journal_error(
+                    path,
+                    io::Error::from_raw_os_error(nix::errno::Errno::EIO as i32),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ConfigError::Rollback { .. }));
+    let [guard, path]: [PathBuf; 2] = fixture.fs.journals().unwrap().try_into().unwrap();
+    assert_eq!(guard, path.with_extension(COMMIT_GUARD_EXTENSION));
+    assert_eq!(
+        Journal::load(&fixture.fs, &path).unwrap().phase,
+        Phase::Applied
+    );
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert_eq!(runner.calls(), [validate.clone(), reload.clone()]);
+
+    fs::set_permissions(php_dir, PermissionsExt::from_mode(0o755)).unwrap();
+    recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone())
+        .await
+        .unwrap();
+    fixture.assert_restored();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert_eq!(
+        runner.calls(),
+        [
+            validate.clone(),
+            reload,
+            validate,
+            command("systemctl", &["reload", "nginx"])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sync_failure_after_commit_unlink_restores_even_when_journal_cannot_be_rewritten() {
+    for block_journal in [false, true] {
+        let fixture = Fixture::new();
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        fixture.stage(&mut txn);
+        let validate = command("nginx", &["-t"]);
+        let reload = command("systemctl", &["reload", "nginx"]);
+        txn.test(validate.clone());
+        txn.reload(reload.clone());
+        let runner = Arc::new(FakeRunner::new((0..4).map(|_| Ok(output(0)))));
+        let state_dir = fixture.path(JOURNAL_DIR);
+        let commit_dir = state_dir.clone();
+        let error = txn
+            .apply_inner(
+                runner.as_ref(),
+                deadline(),
+                &RecoveryHealth::default(),
+                move |fs, path| {
+                    assert_eq!(Journal::load(fs, path)?.phase, Phase::Applied);
+                    fs::remove_file(commit_dir.join(path.file_name().unwrap())).unwrap();
+                    if block_journal {
+                        fs::set_permissions(&commit_dir, PermissionsExt::from_mode(0o777)).unwrap();
+                    }
+                    Err(journal_error(
+                        path,
+                        io::Error::from_raw_os_error(nix::errno::Errno::EIO as i32),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+
+        fixture.assert_restored();
+        assert_eq!(
+            runner.calls(),
+            [
+                validate.clone(),
+                reload,
+                validate,
+                command("systemctl", &["reload-or-restart", "nginx"])
+            ]
+        );
+        let restarted = FsRoot::new(fixture.dir.path()).unwrap();
+        if block_journal {
+            assert!(matches!(error, ConfigError::Rollback { .. }));
+            fs::set_permissions(state_dir, PermissionsExt::from_mode(0o700)).unwrap();
+            let [guard]: [PathBuf; 1] = restarted.journals().unwrap().try_into().unwrap();
+            assert!(matches!(
+                recover(restarted.clone(), runner.clone()).await,
+                Err(ConfigError::Journal { path, .. }) if path == guard
+            ));
+        } else {
+            assert!(matches!(error, ConfigError::Journal { .. }));
+            recover(restarted.clone(), runner.clone()).await.unwrap();
+            assert!(restarted.journals().unwrap().is_empty());
+        }
+        fixture.assert_restored();
+    }
+}
+
+#[tokio::test]
+async fn retained_commit_guard_blocks_recovery_if_unlink_and_rollback_both_fail() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    let validate = command("nginx", &["-t"]);
+    let reload = command("systemctl", &["reload", "nginx"]);
+    txn.test(validate.clone());
+    txn.reload(reload.clone());
+    let runner = Arc::new(FakeRunner::new((0..2).map(|_| Ok(output(0)))));
+    let state_dir = fixture.path(JOURNAL_DIR);
+    let commit_dir = state_dir.clone();
+    let php_dir = fixture.path(PHP).parent().unwrap().to_owned();
+    let blocked_dir = php_dir.clone();
+
+    assert!(matches!(
+        txn.apply_inner(
+            runner.as_ref(),
+            deadline(),
+            &RecoveryHealth::default(),
+            move |fs, path| {
+                let guard = Journal::load(fs, &path.with_extension(COMMIT_GUARD_EXTENSION))?;
+                assert_eq!(guard.phase, Phase::Applied);
+                fs::remove_file(commit_dir.join(path.file_name().unwrap())).unwrap();
+                fs::set_permissions(commit_dir, PermissionsExt::from_mode(0o777)).unwrap();
+                fs::set_permissions(blocked_dir, PermissionsExt::from_mode(0o777)).unwrap();
+                Err(journal_error(
+                    path,
+                    io::Error::from_raw_os_error(nix::errno::Errno::EIO as i32),
+                ))
+            }
+        )
+        .await,
+        Err(ConfigError::Rollback { .. })
+    ));
+    fs::set_permissions(state_dir, PermissionsExt::from_mode(0o700)).unwrap();
+    fs::set_permissions(php_dir, PermissionsExt::from_mode(0o755)).unwrap();
+    let [guard]: [PathBuf; 1] = fixture.fs.journals().unwrap().try_into().unwrap();
+    assert_eq!(guard.extension().unwrap(), COMMIT_GUARD_EXTENSION);
+    let restarted = FsRoot::new(fixture.dir.path()).unwrap();
+    assert!(matches!(
+        recover(restarted.clone(), runner.clone()).await,
+        Err(ConfigError::Journal { path, source })
+            if path == guard && source.to_string().contains("commit outcome is uncertain")
+    ));
+
+    let mut next = ConfigTxn::new(restarted);
+    fixture.stage(&mut next);
+    next.test(validate.clone());
+    next.reload(reload.clone());
+    assert!(matches!(
+        next.apply(runner.clone(), deadline(), RecoveryHealth::default()).await,
+        Err(ConfigError::Journal { path, .. }) if path == guard
+    ));
+    assert!(fixture.path(guard.to_str().unwrap()).exists());
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert_eq!(runner.calls(), [validate, reload]);
+}
+
+#[tokio::test]
+async fn recovers_version_one_journals_using_the_progress_they_recorded() {
+    for phase in [Phase::Staged, Phase::Applied] {
+        let fixture = Fixture::new();
+        let (path, mut journal) = if phase == Phase::Staged {
+            let (_, path, journal) = pending(&fixture);
+            (path, journal)
+        } else {
+            applied(&fixture)
+        };
+        journal.version = 1;
+        journal.reloads_started = None;
+        journal.validators = None;
+        journal.services = None;
+        journal.store(&fixture.fs, &path).unwrap();
+        let runner = Arc::new(FakeRunner::new(
+            (0..if phase == Phase::Applied { 2 } else { 0 }).map(|_| Ok(output(0))),
+        ));
+
+        recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+        assert_eq!(
+            runner.calls().len(),
+            2 * usize::from(phase == Phase::Applied)
+        );
+        fixture.assert_restored();
+        assert!(fixture.fs.journals().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invalid_reload_progress_blocks_recovery_and_preserves_the_journal() {
+    let fixture = Fixture::new();
+    let (path, mut journal) = applied(&fixture);
+    journal.reloads_started = Some(journal.reloads.len() + 1);
+    assert!(journal.store(&fixture.fs, &path).is_err());
+    let invalid = serde_json::to_vec(&journal).unwrap();
+    fixture.fs.store_journal(&path, &invalid).unwrap();
+    let runner = Arc::new(FakeRunner::default());
+
+    assert!(matches!(
+        recover(fixture.fs.clone(), runner.clone()).await,
+        Err(ConfigError::Journal { .. })
+    ));
+    assert_eq!(fixture.fs.read_journal(&path).unwrap(), invalid);
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn failed_startup_restart_is_reported_but_recovery_finishes_and_serves() {
+    let fixture = Fixture::new();
+    let (path, _) = applied(&fixture);
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(1))]));
+    runner.active.store(false, Ordering::SeqCst); // nginx is down after reboot.
+    let report = recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    fixture.assert_restored();
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+    assert_eq!(report.service_errors.len(), 1);
+    assert_eq!(report.service_errors[0].service, "nginx");
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload-or-restart", "nginx"])
+        ]
+    );
+    assert_serves(&fixture, report, "degraded").await;
+}
+
+#[tokio::test]
+async fn transaction_recovery_updates_health_on_an_open_connection() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixStream,
+    };
+
+    async fn system_info(client: &mut BufReader<UnixStream>) -> serde_json::Value {
+        client
+            .get_mut()
+            .write_all(b"{\"id\":\"health\",\"op\":\"system.info\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        timeout_at(deadline(), client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["health"].clone()
+    }
+
+    let fixture = Fixture::new();
+    let (client, server) = UnixStream::pair().unwrap();
+    let mut client = BufReader::new(client);
+    let health = RecoveryHealth::default();
+    let connection = tokio::spawn(crate::serve_connection_with_recovery(
+        server,
+        health.clone(),
+    ));
+    assert_eq!(system_info(&mut client).await["status"], "ok");
+
+    let (path, _) = applied(&fixture);
+    let runner = Arc::new(FakeRunner::new([0, 1, 0, 0].map(|code| Ok(output(code)))));
+    runner.active.store(false, Ordering::SeqCst);
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut txn);
+    txn.test(command("nginx", &["-t"]));
+    txn.reload(command("systemctl", &["reload", "nginx"]));
+    txn.apply(runner, deadline(), health).await.unwrap();
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+
+    let report = system_info(&mut client).await;
+    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["recovery_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(report["recovery_errors"][0]["service"], "nginx");
+    drop(client);
+    connection.await.unwrap().unwrap();
+}
+
+struct BlockJournalCleanup {
+    state_dir: PathBuf,
+}
+
+impl CommandRunner for BlockJournalCleanup {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            if command.program == "systemctl" {
+                if command.args[0] == "is-active" {
+                    return Ok(output(0));
+                }
+                assert_eq!(command.args, ["reload", "nginx"]);
+                fs::set_permissions(&self.state_dir, PermissionsExt::from_mode(0o777))?;
+            } else {
+                assert_eq!(command.program, "nginx");
+            }
+            Ok(output(0))
+        })
+    }
+}
+
+#[tokio::test]
+async fn replayable_journal_cleanup_must_succeed_before_later_writes() {
+    let fixture = Fixture::new();
+    let (path, _) = applied(&fixture);
+    let state_dir = fixture.path(JOURNAL_DIR);
+    let health = RecoveryHealth::default();
+    let next_transaction = || {
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        txn.stage(NGINX, b"later nginx", 0o640, fixture.owner)
+            .unwrap();
+        txn.test(command("nginx", &["-t"]));
+        txn.reload(command("systemctl", &["reload", "nginx"]));
+        txn
+    };
+    assert!(matches!(
+        next_transaction().apply(
+            Arc::new(BlockJournalCleanup { state_dir: state_dir.clone() }),
+            deadline(),
+            health.clone(),
+        ).await,
+        Err(ConfigError::Journal { path: failed_path, .. })
+            if failed_path == path.with_extension(COMMIT_GUARD_EXTENSION)
+    ));
+    fixture.assert_restored();
+    assert!(fixture.path(path.to_str().unwrap()).exists());
+
+    fs::set_permissions(state_dir, PermissionsExt::from_mode(0o700)).unwrap();
+    let runner = Arc::new(FakeRunner::new([0, 0, 0, 0].map(|code| Ok(output(code)))));
+    next_transaction()
+        .apply(runner.clone(), deadline(), health)
+        .await
+        .unwrap();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+
+    recover(FsRoot::new(fixture.dir.path()).unwrap(), runner)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"later nginx");
+}
+
+#[tokio::test]
+async fn failed_restore_blocks_later_transactions_until_operator_repairs_the_directory() {
+    let fixture = Fixture::new();
+    let (path, _) = applied(&fixture);
+    let php_dir = fixture.path(PHP).parent().unwrap().to_owned();
+    fs::set_permissions(&php_dir, PermissionsExt::from_mode(0o777)).unwrap();
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    assert!(recover(fixture.fs.clone(), runner.clone()).await.is_err());
+    assert!(fixture.path(path.to_str().unwrap()).exists());
+    assert!(runner.calls().is_empty());
+    let mut next = ConfigTxn::new(fixture.fs.clone());
+    fixture.stage(&mut next);
+    next.test(command("nginx", &["-t"]));
+    next.reload(command("systemctl", &["reload", "nginx"]));
+    assert!(
+        next.apply(runner.clone(), deadline(), RecoveryHealth::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+    assert!(runner.calls().is_empty());
+    fs::set_permissions(php_dir, PermissionsExt::from_mode(0o755)).unwrap();
+    recover(fixture.fs.clone(), runner.clone()).await.unwrap();
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload", "nginx"])
+        ]
+    );
+    fixture.assert_restored();
+    assert!(!fixture.path(path.to_str().unwrap()).exists());
+}
+
+#[tokio::test]
+async fn deadline_is_checked_before_every_backup_and_write_with_slow_filesystem_fakes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for slow_backup in [true, false] {
+        let fixture = Fixture::new();
+        let (txn, path, journal) = pending(&fixture);
+        let backups = AtomicUsize::new(0);
+        let writes = AtomicUsize::new(0);
+        let end = Instant::now() + Duration::from_millis(500);
+        let slow = || {
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+            )
+        };
+        let result = install(
+            &fixture.fs,
+            &path,
+            journal,
+            txn.files,
+            end,
+            |root, backup| {
+                backups.fetch_add(1, Ordering::SeqCst);
+                root.copy_backup(backup)?;
+                if slow_backup {
+                    slow();
+                }
+                Ok(())
+            },
+            |file, root, backup| {
+                writes.fetch_add(1, Ordering::SeqCst);
+                file.write(root, backup)?;
+                slow();
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(ConfigError::TimedOut)));
+        assert_eq!(
+            backups.load(Ordering::SeqCst),
+            if slow_backup { 1 } else { 3 }
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            if slow_backup { 0 } else { 1 }
+        );
+        assert_eq!(fs::read(fixture.path(PHP)).unwrap(), OLD_PHP);
+        assert!(!fixture.path(NEW_SITE).exists());
+        let runner = FakeRunner::new((0..usize::from(!slow_backup)).map(|_| Ok(output(0))));
+        assert!(
+            rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default())
+                .await
+                .is_empty()
+        );
+        assert_eq!(runner.calls().len(), usize::from(!slow_backup));
+        fixture.assert_restored();
+    }
+}
+
+#[test]
+fn state_lock_prevents_a_second_agent_from_recovering_live_transactions() {
+    let fixture = Fixture::new();
+    let lock = fixture.fs.lock_agent_state().unwrap();
+    assert_eq!(
+        fixture.fs.lock_agent_state().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    fixture.fs.lock_agent_state().unwrap();
+}

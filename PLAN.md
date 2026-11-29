@@ -146,9 +146,9 @@ Added in M12–M17:
 - [x] **T1.2 Validation module**
   Implement every rule in "Validation rules" with exhaustive unit tests, including unicode/IDNA cases, path traversal attempts (`../`), NUL bytes, over-long input, and the system-domain exclusion.
 
-- [ ] **T1.3 FsRoot, CommandRunner, transactional writes**
+- [x] **T1.3 FsRoot, CommandRunner, transactional writes**
   `FsRoot` (prefix from `LPANEL_ROOT`) with `write_atomic(path, bytes, mode, owner)`, `backup(path)` and `restore(backup)`. `CommandRunner` trait with a `RealRunner` (argv only, captured stdout and stderr, timeout) and a `FakeRunner` for tests. Add a `ConfigTxn` helper: stage files, run test commands, reload, and roll back everything on failure.
-  *Done when:* tests show a failing `nginx -t` restores the previous files byte for byte.
+  *Done when:* tests show a failing `nginx -t` restores the previous files byte for byte. Backups are independent byte copies, including mode and owner. Durable 0600 journals under FsRoot-relative `/var/lib/lpanel-agent/transactions/` record validators and service activity before live writes. Startup restores and validates files before socket binding. File or validation failures, failure to stop a unit the transaction may have started, and replayable journals that cannot be durably removed block further config writes. Startup reloads currently running services, falling back to restart if reload fails; stopped services recorded active use `systemctl reload-or-restart`, and stopped services recorded inactive stay stopped. Live rollback stops previously inactive services if an attempted command could have started them. Only older journals without activity snapshots use enabled-state fallback. Service recovery failures are logged and exposed through `system.info` → `health.recovery_errors` during both startup and runtime recovery. Commit durably removes the active journal after persisting a guard. An orphaned guard blocks recovery pending operator inspection. Legacy committed journals are cleaned up without rollback. Check request deadlines before every backup and live write.
 
 - [ ] **T1.4 System, service and update ops**
   `system.info` (distro, kernel, uptime, load, memory, disk, installed PHP versions, Lpanel version from `/opt/lpanel/current/VERSION`). `service.status` and `service.restart` using an allowlist (`nginx`, `mariadb`, `postfix`, `php<ver>-fpm`) via `systemctl`. `update.check` runs `/usr/local/sbin/lpanel-update --check` and returns its exit code. `update.apply` starts `systemd-run --unit=lpanel-update-manual --collect /usr/local/sbin/lpanel-update --yes` and returns immediately (the API restarts during an update, so this can't be synchronous).
@@ -538,3 +538,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.
 - (from T1.1 review, for T5.2) Verify that the API client handles startup before the agent socket is ready. The agent's systemd service uses `Type=simple`, so systemd can start the API before the socket is bound.
 - (from T1.2 review, for T2.2/T2.3) P3: DNS names can be 253 bytes. Account for the 255-byte filename limit when deriving nginx config and log filenames with suffixes.
+- (from T1.3 review) P3: Bind each config backup to its source filesystem root so it cannot be restored into another tree.
+- (from T1.3 review) Protect the backup directory entry from renames by the API service user. The installer places it under the `lpanel`-owned state directory.
+- (from T1.3 review) P3: Add a retention policy for persistent config snapshots, including snapshots from failed transactions.
+- (from T1.3 review) P3: Clean up temporary `.lpanel-*` staging directories and `.pending-*` journal files left by interrupted writes.
+- (from T1.3) Verify crash recovery (power loss during a config change, nginx started/stopped) on a real VM in T9.4.

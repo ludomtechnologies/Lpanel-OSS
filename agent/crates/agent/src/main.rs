@@ -2,6 +2,7 @@ use std::{
     env, fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -118,9 +119,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
 
+    let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+    let _state_lock = fs.lock_agent_state()?;
+    let recovery = match lpanel_agent::config_txn::recover(
+        fs,
+        Arc::new(lpanel_agent::command::RealRunner),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::error!(%error, "agent startup refused: repair recovery journals/backups in /var/lib/lpanel-agent/transactions (under LPANEL_ROOT), restore the previous configuration and reload affected services, then restart; do not delete unrecovered journals");
+            return Err(error.into());
+        }
+    };
+    if !recovery.service_errors.is_empty() {
+        tracing::warn!(
+            errors = recovery.service_errors.len(),
+            "configuration recovery complete; serving with degraded service health; inspect system.info health.recovery_errors"
+        );
+    }
+
     let listener = bind_socket(path, user.gid.as_raw()).await?;
     tracing::info!(socket = %path.display(), allowed_uid = user.uid.as_raw(), "listening on agent socket");
-    lpanel_agent::serve(listener, user.uid.as_raw()).await?;
+    let health = lpanel_agent::config_txn::RecoveryHealth::new(recovery);
+    lpanel_agent::serve_with_recovery(listener, user.uid.as_raw(), health).await?;
     Ok(())
 }
 
