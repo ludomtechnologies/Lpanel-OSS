@@ -15,7 +15,10 @@ use std::{
 use nix::{
     errno::Errno,
     fcntl::{AtFlags, Flock, FlockArg, OFlag, open, openat},
-    sys::stat::{Mode, SFlag, fstatat, mkdirat},
+    sys::{
+        stat::{Mode, SFlag, fstatat, mkdirat},
+        statvfs::fstatvfs,
+    },
     unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,7 @@ use serde::{Deserialize, Serialize};
 const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
+pub(crate) const RESTART_GUARD_EXTENSION: &str = "restart";
 pub(crate) const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -72,6 +76,22 @@ impl FsRoot {
         Ok(Self {
             root: Arc::new(open(root, DIRECTORY, Mode::empty())?.into()),
         })
+    }
+
+    /// Resolve a fixed, trusted system path for read-only inventory. System
+    /// files may be symlinks (for example, /etc/os-release and the active release).
+    pub(crate) fn system_path(&self, path: &'static str) -> PathBuf {
+        directory_path(&self.root).join(path.trim_start_matches('/'))
+    }
+
+    pub(crate) fn root_disk_space(&self) -> io::Result<(u64, u64)> {
+        let stats = fstatvfs(self.root.as_ref())?;
+        Ok((
+            stats.blocks().saturating_mul(stats.fragment_size()),
+            stats
+                .blocks_available()
+                .saturating_mul(stats.fragment_size()),
+        ))
     }
 
     pub fn write_atomic(
@@ -267,10 +287,9 @@ impl FsRoot {
         let mut paths = Vec::new();
         for entry in fs::read_dir(directory_path(&directory))? {
             let name = entry?.file_name();
-            if Path::new(&name)
-                .extension()
-                .is_some_and(|ext| ext == "json" || ext == COMMIT_GUARD_EXTENSION)
-            {
+            if Path::new(&name).extension().is_some_and(|ext| {
+                ext == "json" || ext == COMMIT_GUARD_EXTENSION || ext == RESTART_GUARD_EXTENSION
+            }) {
                 paths.push(Path::new(JOURNAL_DIR).join(name));
             }
         }
@@ -351,6 +370,12 @@ impl FsRoot {
     }
 
     /// Hold for the agent lifetime so a second process cannot recover live work.
+    /// Panel activation also takes an exclusive flock on this directory inode.
+    pub(crate) fn lock_configuration(&self) -> io::Result<Flock<File>> {
+        Flock::lock(self.journal_directory()?, FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, error)| error.into())
+    }
+
     pub fn lock_agent_state(&self) -> io::Result<Flock<File>> {
         let directory = self.journal_directory()?;
         let file = File::from(openat(

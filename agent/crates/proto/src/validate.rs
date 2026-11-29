@@ -20,20 +20,50 @@ const OPTIONAL_SYSTEM_DOMAIN_VARS: &[&str] =
     &["LPANEL_ADMIN_DOMAIN", "LPANEL_ACCOUNT_PORTAL_DOMAIN"];
 
 pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
-    if params.is_empty() {
-        return Ok(());
-    }
-    Err(ResponseError::new(
-        ErrorCode::Validation,
-        "system.ping requires an empty params object",
-    ))
+    empty_params(params, "system.ping requires an empty params object")
 }
 
 pub fn system_info_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "system.info requires an empty params object")
+}
+
+pub fn update_check_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "update.check requires an empty params object")
+}
+
+pub fn update_apply_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "update.apply requires an empty params object")
+}
+
+fn empty_params(params: &Map<String, Value>, message: &'static str) -> Result<(), ResponseError> {
     if params.is_empty() {
         Ok(())
     } else {
-        Err(invalid("system.info requires an empty params object"))
+        Err(invalid(message))
+    }
+}
+
+/// Accept only the named panel services and installed PHP-FPM versions.
+pub fn service_params<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+) -> Result<&'a str, ResponseError> {
+    let service = params
+        .get("service")
+        .filter(|_| params.len() == 1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected only a string service parameter"))?;
+
+    match service {
+        "nginx" | "mariadb" | "postfix" => Ok(service),
+        _ => {
+            let version = service
+                .strip_prefix("php")
+                .and_then(|service| service.strip_suffix("-fpm"))
+                .ok_or_else(|| invalid("service is not allowed"))?;
+            php_version_at(version, php_root)?;
+            Ok(service)
+        }
     }
 }
 
@@ -192,6 +222,24 @@ fn is_ipv4_literal(name: &str) -> bool {
 /// Validate a PHP major.minor version against the local FPM installations.
 pub fn php_version(value: &str) -> Result<(), ResponseError> {
     php_version_at(value, Path::new("/etc/php"))
+}
+
+pub fn installed_php_versions(php_root: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(php_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut versions = Vec::new();
+    for entry in entries {
+        if let Ok(version) = entry?.file_name().into_string()
+            && php_version_at(&version, php_root).is_ok()
+        {
+            versions.push(version);
+        }
+    }
+    versions.sort_unstable();
+    Ok(versions)
 }
 
 fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {

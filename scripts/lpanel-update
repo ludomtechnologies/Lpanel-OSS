@@ -21,17 +21,18 @@ STATUS_FILE="$VAR/update-status.json"
 LOCK=/run/lpanel-update.lock
 
 log() { printf '[lpanel-update] %s\n' "$*"; logger -t lpanel-update -- "$*" 2>/dev/null || true; }
-die() { printf '[lpanel-update] ERROR: %s\n' "$*" >&2; logger -t lpanel-update -p user.err -- "ERROR: $*" 2>/dev/null || true; write_status failed "$*"; exit 1; }
+die() { printf '[lpanel-update] ERROR: %s\n' "$*" >&2; logger -t lpanel-update -p user.err -- "ERROR: $*" 2>/dev/null || true; publish_status failed "$*"; exit 1; }
 
 [[ $EUID -eq 0 ]] || { echo "lpanel-update must run as root" >&2; exit 1; }
 
-MODE=update; WANT=""; YES=0; RESTORE_DB=0
+MODE=update; WANT=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)      MODE=check; shift ;;
     --auto)       MODE=auto; shift ;;
     --rollback)   MODE=rollback; shift ;;
     --restore-db) RESTORE_DB=1; shift ;;
+    --notify-ready) NOTIFY_READY=1; shift ;;
     --version)    WANT="${2#v}"; shift 2 ;;
     -y|--yes)     YES=1; shift ;;
     -h|--help)    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -55,24 +56,170 @@ esac
 CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
 
 write_status() {  # write_status STATE MESSAGE [LATEST]
-  local tmp
-  tmp="$(mktemp "$VAR/.update-status.XXXXXX")" || return 0
-  jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
+  local status staging result=0
+  status="$(jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
         --arg latest "${3:-${LATEST_VERSION:-}}" --arg channel "$CHANNEL" --arg auto "$AUTO" \
         --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{state:$state, message:$message, current:$current, latest:$latest, channel:$channel, auto_update:($auto=="yes"), checked_at:$at}' \
-        >"$tmp" 2>/dev/null && chmod 0644 "$tmp" && mv -f "$tmp" "$STATUS_FILE" || rm -f "$tmp"
+        '{state:$state, message:$message, current:$current, latest:$latest, channel:$channel, auto_update:($auto=="yes"), checked_at:$at}')" || return 1
+  staging="$(mktemp -d "$VAR/.lpanel-update-status.XXXXXX")" || return 1
+  # The API can rename entries in $VAR. Pin the private directory before
+  # writing, and publish on the same filesystem with a single rename.
+  # perl-base is essential on Debian and Ubuntu.
+  if ! /usr/bin/perl -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW,O_WRONLY,O_CREAT,O_EXCL -e '
+    my ($staging, $destination) = @ARGV;
+    sysopen(my $directory, $staging, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+      or die "open update status staging directory: $!\n";
+    my @info = stat($directory);
+    @info && $info[4] == $> && ($info[2] & 07777) == 0700
+      or die "update status staging directory must be private and owned by the updater\n";
+    chdir($directory) or die "enter update status staging directory: $!\n";
+
+    my $temporary = "status.json";
+    sysopen(my $file, $temporary, O_WRONLY | O_CREAT | O_EXCL, 0600)
+      or die "create update status: $!\n";
+    my $created = 1;
+    END { unlink($temporary) if $created; }
+    local $/;
+    my $json = <STDIN>;
+    defined($json) && print {$file} $json or die "write update status: $!\n";
+    close($file) or die "close update status: $!\n";
+    chmod(0644, $temporary) or die "set update status permissions: $!\n";
+    rename($temporary, $destination) or die "publish update status: $!\n";
+    $created = 0;
+  ' -- "$staging" "$STATUS_FILE" <<<"$status"; then
+    result=1
+  fi
+  rmdir -- "$staging" 2>/dev/null || true
+  return "$result"
+}
+
+publish_status() {
+  if ! write_status "$@"; then
+    log "could not publish update status ($1)" >&2
+  fi
+}
+
+license_allows_update() {
+  /usr/bin/python3 -I - "${LPANEL_LICENSE_TOKEN_FILE:-$ETC/license.token}" \
+    "$PREFIX/current/packaging/license-keys" "${LPANEL_SERVER_FINGERPRINT:-}" \
+    "$ETC/license-status.json" <<'PY'
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def read_trusted(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("untrusted license file")
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversized license file")
+    return data
+
+
+def decode(segment):
+    if not re.fullmatch(rb"[A-Za-z0-9_-]+", segment):
+        raise ValueError("invalid JWS encoding")
+    decoded = base64.urlsafe_b64decode(segment + b"=" * (-len(segment) % 4))
+    if base64.urlsafe_b64encode(decoded).rstrip(b"=") != segment:
+        raise ValueError("noncanonical JWS encoding")
+    return decoded
+
+
+try:
+    token, keys, fingerprint, status_path = sys.argv[1:]
+    # The privileged license checker can record an online refusal before a
+    # previously issued token expires. A status entry never grants access.
+    try:
+        status = read_trusted(status_path, 4096)
+    except FileNotFoundError:
+        pass
+    else:
+        if json.loads(status)["state"] not in ("active", "grace"):
+            raise ValueError("license is restricted")
+    # Token paths come from root-owned lpanel.conf. Reject replacement of the
+    # configured entry even when another valid token for this server exists.
+    parent = Path(token).parent.resolve(strict=True)
+    for directory in (parent, *parent.parents):
+        info = directory.stat()
+        if info.st_uid != os.geteuid() or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise ValueError("untrusted token directory")
+    header, payload, sig = read_trusted(parent / Path(token).name, 16384).strip().split(b".")
+    protected = json.loads(decode(header))
+    kid = protected["kid"]
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", kid)
+            or protected["alg"] != "EdDSA" or "crit" in protected or "b64" in protected):
+        raise ValueError("unsupported JWS header")
+
+    pem = read_trusted(Path(keys) / (kid + ".pem"), 4096).splitlines()
+    if pem[0] != b"-----BEGIN PUBLIC KEY-----" or pem[-1] != b"-----END PUBLIC KEY-----":
+        raise ValueError("invalid public key PEM")
+    key = base64.b64decode(b"".join(pem[1:-1]), validate=True)
+    signature = decode(sig)
+    if len(key) != 44 or not key.startswith(bytes.fromhex("302a300506032b6570032100")) or len(signature) != 64:
+        raise ValueError("Ed25519 key and signature required")
+
+    # OpenSSL needs seekable input for Ed25519 verification.
+    with tempfile.TemporaryDirectory() as work:
+        key_path, message_path, sig_path = (Path(work) / name for name in ("key", "message", "signature"))
+        key_path.write_bytes(key)
+        message_path.write_bytes(header + b"." + payload)
+        sig_path.write_bytes(signature)
+        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
+                        "-inkey", key_path, "-rawin", "-in", message_path, "-sigfile", sig_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    claims = json.loads(decode(payload))
+    issued, expires = claims["iat"], claims["exp"]
+    if (not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or claims["fp"] != fingerprint
+            or claims["status"] != "active" or type(issued) is not int or type(expires) is not int
+            or not (issued <= time.time() < expires <= issued + 30 * 86400)):
+        raise ValueError("license does not permit updates")
+except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
+    sys.exit(1)
+PY
+}
+
+enforce_update_license() {
+  if [[ "$ROLE" == panel ]] && ! license_allows_update; then
+    log "license could not authorize the update — check your license at ${LPANEL_ACCOUNT_URL:-the account portal}"
+    publish_status blocked "license could not authorize the update"
+    [[ "$MODE" == auto ]] && exit 0
+    exit 1
+  fi
 }
 
 # --- single instance -------------------------------------------------------
 exec 9>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
+activation_args=()
+if [[ "$ROLE" == panel && "$MODE" != check ]]; then
+  # shellcheck source=scripts/lpanel-update-lock
+  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+  lock_panel_config acquire || die "panel configuration cannot be changed"
+  activation_args+=(--update-lock-held)
+fi
+if [[ "$MODE" != check && "$MODE" != rollback ]]; then enforce_update_license; fi
+# The start job completes only after the updater can proceed.
+if [[ $NOTIFY_READY -eq 1 ]]; then
+  /usr/bin/systemd-notify --ready
+fi
 
 if [[ "$MODE" == rollback ]]; then
   args=(--rollback); [[ $RESTORE_DB -eq 1 ]] && args+=(--restore-db)
-  "$PREFIX/current/scripts/lpanel-activate" "${args[@]}"
+  "$PREFIX/current/scripts/lpanel-activate" "${activation_args[@]}" "${args[@]}"
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
-  write_status rolled_back "rolled back to $CURRENT_VERSION"
+  publish_status rolled_back "rolled back to $CURRENT_VERSION"
   exit 0
 fi
 
@@ -105,17 +252,6 @@ compat_line() {
   local maj="${1%%.*}" rest="${1#*.}"
   if [[ "$maj" == 0 ]]; then printf '0.%s' "${rest%%.*}"; else printf '%s' "$maj"; fi
 }
-
-# Panel with a restricted license (expired beyond grace / suspended): no updates until renewed.
-# The panel's license checker writes this file; see docs/LICENSING.md.
-if [[ "$ROLE" == panel && -s "$VAR/license-status.json" && "$MODE" != check ]]; then
-  lic_state="$(jq -r '.state // empty' "$VAR/license-status.json" 2>/dev/null || true)"
-  if [[ "$lic_state" == restricted ]]; then
-    log "license is not active — renew at ${LPANEL_ACCOUNT_URL:-the account portal} to receive updates"
-    write_status blocked "license not active — renew to receive updates"
-    exit 0
-  fi
-fi
 
 # Nodes follow the panel's version.
 FOLLOW_PANEL=0
@@ -238,11 +374,12 @@ rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
 
 # --- activate (using the NEW release's activation script) -------------------
 write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
-if "$DEST/scripts/lpanel-activate" "$DEST"; then
+enforce_update_license
+if "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST"; then
   OLD="$CURRENT_VERSION"
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
   log "updated $OLD -> $CURRENT_VERSION"
-  write_status updated "updated from $OLD" "$LATEST_VERSION"
+  publish_status updated "updated from $OLD" "$LATEST_VERSION"
 else
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo "$CURRENT_VERSION")"
   die "update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"

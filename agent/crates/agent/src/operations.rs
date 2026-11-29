@@ -1,0 +1,319 @@
+use std::{future::Future, io, path::Path, pin::Pin, process::Output, sync::Arc, time::Duration};
+
+use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::unistd::{getegid, geteuid};
+use serde_json::{Map, Value, json};
+use tokio::{
+    task::spawn_blocking,
+    time::{Instant, timeout_at},
+};
+
+use crate::{
+    command::{Command, CommandRunner},
+    config_txn::{CONFIG_LOCK, RecoveryHealth},
+    fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
+    system_info::{self, PHP_ROOT},
+};
+
+#[cfg(test)]
+mod tests;
+
+const UPDATER: &str = "/usr/local/sbin/lpanel-update";
+const UPDATE_UNIT: &str = "lpanel-update-manual";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const RESTART_TIMEOUT: Duration = Duration::from_secs(600);
+const JOB_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct Operations {
+    pub(crate) fs: FsRoot,
+    pub(crate) runner: Arc<dyn CommandRunner>,
+    pub(crate) recovery: RecoveryHealth,
+}
+
+type Op = for<'a> fn(
+    &'a Operations,
+    &'a Map<String, Value>,
+    Instant,
+) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
+
+pub(crate) const OPERATIONS: &[(&str, Op)] = &[
+    ("system.ping", |_, params, _| {
+        Box::pin(async move {
+            validate::ping_params(params)?;
+            Ok(json!({"pong": true}))
+        })
+    }),
+    ("system.info", |ops, params, deadline| {
+        Box::pin(ops.system_info(params, deadline))
+    }),
+    ("service.status", |ops, params, deadline| {
+        Box::pin(ops.service_status(params, deadline))
+    }),
+    ("service.restart", |ops, params, deadline| {
+        Box::pin(ops.service_restart(params, deadline))
+    }),
+    ("update.check", |ops, params, deadline| {
+        Box::pin(ops.update_check(params, deadline))
+    }),
+    ("update.apply", |ops, params, deadline| {
+        Box::pin(ops.update_apply(params, deadline))
+    }),
+];
+
+impl Operations {
+    async fn system_info(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        validate::system_info_params(params)?;
+        let fs = self.fs.clone();
+        let mut info = timeout_at(deadline, spawn_blocking(move || system_info::collect(&fs)))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
+        let recovery = self.recovery.report().await;
+        let status = if recovery.service_errors.is_empty() {
+            "ok"
+        } else {
+            "degraded"
+        };
+        info["health"] = json!({"status": status, "recovery_errors": recovery.service_errors});
+        Ok(info)
+    }
+
+    async fn service_status(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
+        let unit = format!("{service}.service");
+        let output = self
+            .run(SYSTEMCTL, ["is-active", "--", &unit], deadline)
+            .await?;
+        match output.status.code() {
+            Some(0 | 3) => {
+                let status = String::from_utf8_lossy(&output.stdout);
+                Ok(json!({"service": service, "status": status.trim()}))
+            }
+            Some(4) => Err(ResponseError::new(ErrorCode::NotFound, "service not found")),
+            _ => Err(command_failed("systemctl is-active", &output)),
+        }
+    }
+
+    async fn service_restart(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
+        // A manual restart must never load a config being staged or rolled back.
+        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+            .await
+            .map_err(|_| timed_out())?;
+        let unit = format!("{service}.service");
+        let fs = self.fs.clone();
+        let runner = self.runner.clone();
+        // Dropping the RPC waiter leaves the worker and its config lock alive.
+        // The durable guard also covers interruption of the agent process.
+        let worker = tokio::spawn(async move {
+            let _lock = lock;
+            restart_with_guard(fs, runner.as_ref(), &unit, deadline).await
+        });
+        timeout_at(deadline, worker)
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(io::Error::other)
+            .map_err(restart_guard_error)??;
+        Ok(json!({"service": service, "restarted": true}))
+    }
+
+    async fn update_check(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        validate::update_check_params(params)?;
+        let output = self.run(UPDATER, ["--check"], deadline).await?;
+        let code = output
+            .status
+            .code()
+            .ok_or_else(|| command_failed("lpanel-update --check", &output))?;
+        Ok(json!({"exit_code": code}))
+    }
+
+    async fn update_apply(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        validate::update_apply_params(params)?;
+        // The service runs independently of the agent and API that it restarts.
+        let unit_arg = format!("--unit={UPDATE_UNIT}");
+        let output = self
+            .run(
+                "/usr/bin/systemd-run",
+                [
+                    &unit_arg,
+                    "--collect",
+                    "--property=Type=notify",
+                    "--property=NotifyAccess=all",
+                    "--property=TimeoutStartSec=15s",
+                    UPDATER,
+                    "--yes",
+                    "--notify-ready",
+                ],
+                deadline,
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(command_failed("systemd-run", &output));
+        }
+        Ok(json!({"started": true, "unit": format!("{UPDATE_UNIT}.service")}))
+    }
+
+    async fn run<'a>(
+        &self,
+        program: &str,
+        args: impl IntoIterator<Item = &'a str>,
+        deadline: Instant,
+    ) -> Result<Output, ResponseError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        let command = Command::new(program, remaining).args(args);
+        timeout_at(deadline, self.runner.run(&command))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|error| command_error(program, error))
+    }
+}
+
+async fn restart_with_guard(
+    fs: FsRoot,
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let guard = Path::new(JOURNAL_DIR).join(format!("{unit}.{RESTART_GUARD_EXTENSION}"));
+    let prepare_fs = fs.clone();
+    let prepare_guard = guard.clone();
+    let _activation_lock = spawn_blocking(move || {
+        let lock = prepare_fs
+            .lock_configuration()
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => ResponseError::new(
+                    ErrorCode::Conflict,
+                    "panel activation holds the configuration lock",
+                ),
+                _ => restart_guard_error(error),
+            })?;
+        prepare_fs.sync_journals().map_err(restart_guard_error)?;
+        if !prepare_fs
+            .journals()
+            .map_err(restart_guard_error)?
+            .is_empty()
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "configuration recovery is pending",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        prepare_fs
+            .write_atomic(
+                prepare_guard,
+                b"Service restart pending\n",
+                0o600,
+                Owner {
+                    uid: geteuid().as_raw(),
+                    gid: getegid().as_raw(),
+                },
+            )
+            .map_err(restart_guard_error)?;
+        Ok::<_, ResponseError>(lock)
+    })
+    .await
+    .map_err(io::Error::other)
+    .map_err(restart_guard_error)??;
+
+    let result = if Instant::now() >= deadline {
+        Err(timed_out())
+    } else {
+        let command = Command::new(SYSTEMCTL, RESTART_TIMEOUT).args(["restart", "--", unit]);
+        match runner.run(&command).await {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output)
+                if output.status.code().is_some() && restart_has_settled(runner, unit).await =>
+            {
+                Err(command_failed("systemctl restart", &output))
+            }
+            _ => {
+                tracing::error!(%unit, guard = %guard.display(), "service restart outcome is uncertain; configuration writes are blocked");
+                return Err(ResponseError::new(
+                    ErrorCode::CommandFailed,
+                    "service restart outcome is uncertain; configuration writes are blocked",
+                ));
+            }
+        }
+    };
+    spawn_blocking(move || fs.remove_file(&guard))
+        .await
+        .map_err(io::Error::other)
+        .map_err(restart_guard_error)?
+        .map_err(restart_guard_error)?;
+    result
+}
+
+async fn restart_has_settled(runner: &dyn CommandRunner, unit: &str) -> bool {
+    // systemctl may exit normally with a failure before the unit settles.
+    let command = Command::new(SYSTEMCTL, JOB_PROBE_TIMEOUT).args([
+        "show",
+        "--all",
+        "--property=Job",
+        "--property=ActiveState",
+        "--",
+        unit,
+    ]);
+    match runner.run(&command).await {
+        Ok(output) if output.status.success() => {
+            let properties = String::from_utf8_lossy(&output.stdout);
+            properties.lines().any(|line| line == "Job=")
+                && properties.lines().any(|line| {
+                    matches!(
+                        line,
+                        "ActiveState=active" | "ActiveState=inactive" | "ActiveState=failed"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn timed_out() -> ResponseError {
+    ResponseError::new(ErrorCode::Internal, "request timed out")
+}
+
+fn restart_guard_error(error: io::Error) -> ResponseError {
+    tracing::error!(%error, "cannot manage service restart guard");
+    ResponseError::new(ErrorCode::Internal, "cannot manage service restart guard")
+}
+
+fn command_error(program: &str, error: io::Error) -> ResponseError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        return timed_out();
+    }
+    tracing::warn!(program, %error, "agent command could not run to completion");
+    ResponseError::new(ErrorCode::CommandFailed, format!("{program}: {error}"))
+}
+
+fn command_failed(operation: &str, output: &Output) -> ResponseError {
+    ResponseError::new(
+        ErrorCode::CommandFailed,
+        format!("{operation} failed with {}", output.status),
+    )
+}

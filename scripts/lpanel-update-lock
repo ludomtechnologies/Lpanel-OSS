@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Sourced by the panel updater and activator. The agent locks the same inode.
+
+AGENT_STATE=/var/lib/lpanel-agent
+
+private_state_dir() {
+  local dir="$1"
+  if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+    mkdir -m 0700 -- "$dir" 2>/dev/null || [[ -d "$dir" ]] || return 1
+  fi
+  [[ ! -L "$dir" && -d "$dir" && "$(stat -c '%u:%a' -- "$dir")" == "$EUID:700" ]]
+}
+
+lock_panel_config() {
+  local mode="$1" journal="$AGENT_STATE/transactions" entry
+  private_state_dir "$AGENT_STATE" && private_state_dir "$journal" || {
+    echo "untrusted panel configuration state directory" >&2
+    return 1
+  }
+  if [[ "$mode" == inherited ]]; then
+    [[ /proc/self/fd/8 -ef "$journal" ]] || return 1
+  else
+    exec 8<"$journal" || return 1
+  fi
+  flock -n 8 || { echo "panel configuration is in use" >&2; return 1; }
+  sync -- "$journal" || return 1
+  for entry in "$journal"/{,.}*.{json,commit,restart}; do
+    if [[ -e "$entry" || -L "$entry" ]]; then
+      echo "configuration recovery is pending: $entry" >&2
+      return 1
+    fi
+  done
+}

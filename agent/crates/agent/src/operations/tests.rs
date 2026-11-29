@@ -1,0 +1,416 @@
+use std::{
+    fs,
+    os::unix::{fs::symlink, process::ExitStatusExt},
+    process::ExitStatus,
+    sync::Mutex,
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::oneshot,
+    time::advance,
+};
+
+use super::*;
+use crate::{
+    command::test_support::FakeRunner,
+    config_txn::{ConfigError, ConfigTxn, recover},
+    dispatch_with_context, serve_connection_with_context,
+};
+
+fn output(code: i32, stdout: &str) -> io::Result<Output> {
+    Ok(Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    })
+}
+
+fn operations(root: &tempfile::TempDir, runner: Arc<FakeRunner>) -> Operations {
+    Operations {
+        fs: FsRoot::new(root.path()).unwrap(),
+        runner,
+        recovery: RecoveryHealth::default(),
+    }
+}
+
+async fn request(ops: &Operations, op: &str, params: Value) -> Value {
+    let request = serde_json::to_vec(&json!({"id": "test", "op": op, "params": params})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    serde_json::to_value(dispatch_with_context(&request, deadline, ops).await).unwrap()
+}
+
+fn write(root: &tempfile::TempDir, path: &str, contents: &str) {
+    let path = root.path().join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+#[tokio::test]
+async fn system_info_adds_host_metrics_to_the_socket_response() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root,
+        "usr/lib/os-release",
+        "NAME=Debian\nPRETTY_NAME=\"Debian GNU/Linux 12\"\n",
+    );
+    write(&root, "proc/sys/kernel/osrelease", "6.1.0-39-amd64\n");
+    write(&root, "proc/uptime", "123.45 987.65\n");
+    write(&root, "proc/loadavg", "0.10 0.20 0.30 1/241 2818\n");
+    write(
+        &root,
+        "proc/meminfo",
+        "MemTotal: 8192 kB\nMemFree: 1500 kB\nMemAvailable: 4096 kB\n",
+    );
+    write(&root, "opt/lpanel/releases/test/VERSION", "1.5.0-beta.1\n");
+    for path in [
+        "etc/php/8.4/fpm",
+        "etc/php/8.2/fpm",
+        "etc/php/8.3/cli",
+        "etc/php/invalid/fpm",
+    ] {
+        fs::create_dir_all(root.path().join(path)).unwrap();
+    }
+    symlink("../usr/lib/os-release", root.path().join("etc/os-release")).unwrap();
+    symlink(
+        root.path().join("opt/lpanel/releases/test"),
+        root.path().join("opt/lpanel/current"),
+    )
+    .unwrap();
+
+    let (client, stream) = UnixStream::pair().unwrap();
+    let ops = operations(&root, Arc::new(FakeRunner::default()));
+    let connection = tokio::spawn(serve_connection_with_context(stream, Arc::new(ops)));
+    let mut client = BufReader::new(client);
+    client
+        .get_mut()
+        .write_all(b"{\"id\":\"test\",\"op\":\"system.info\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    client.read_line(&mut line).await.unwrap();
+    let mut response: Value = serde_json::from_str(&line).unwrap();
+    let disk = response["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("disk")
+        .unwrap();
+    let total = disk["total_bytes"].as_u64().unwrap();
+    assert!(total > 0);
+    assert!(disk["available_bytes"].as_u64().unwrap() <= total);
+    assert_eq!(
+        response,
+        json!({"id": "test", "ok": true, "result": {
+            "distro": "Debian GNU/Linux 12",
+            "kernel": "6.1.0-39-amd64",
+            "uptime_seconds": 123.45,
+            "load": [0.10, 0.20, 0.30],
+            "memory": {"total_bytes": 8_388_608, "available_bytes": 4_194_304},
+            "php_versions": ["8.2", "8.4"],
+            "version": "1.5.0-beta.1",
+            "health": {"status": "ok", "recovery_errors": []},
+        }})
+    );
+    drop(client);
+    connection.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn service_operations_validate_targets_and_preserve_inactive_status() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("etc/php/8.4/fpm")).unwrap();
+    let runner = Arc::new(FakeRunner::new([
+        output(0, "active\n"),
+        output(3, "inactive\n"),
+        output(3, "failed\n"),
+        output(4, "inactive\n"),
+        output(0, ""),
+        output(1, ""),
+        output(0, "ActiveState=inactive\nJob=\n"),
+    ]));
+    let ops = operations(&root, runner.clone());
+    for (service, status) in [
+        ("nginx", "active"),
+        ("mariadb", "inactive"),
+        ("php8.4-fpm", "failed"),
+    ] {
+        let reply = request(&ops, "service.status", json!({"service": service})).await;
+        assert_eq!(
+            reply["result"],
+            json!({"service": service, "status": status})
+        );
+    }
+    let reply = request(&ops, "service.status", json!({"service": "postfix"})).await;
+    assert_eq!(reply["error"]["code"], "not_found");
+    let reply = request(&ops, "service.restart", json!({"service": "php8.4-fpm"})).await;
+    assert_eq!(
+        reply["result"],
+        json!({"service": "php8.4-fpm", "restarted": true})
+    );
+    let reply = request(&ops, "service.restart", json!({"service": "mariadb"})).await;
+    assert_eq!(reply["error"]["code"], "command_failed");
+
+    for op in ["service.status", "service.restart"] {
+        for params in [
+            json!({}),
+            json!({"service": false}),
+            json!({"service": "--all"}),
+            json!({"service": "nginx.service"}),
+            json!({"service": "php8.5-fpm"}),
+            json!({"service": "php../../8.4-fpm"}),
+            json!({"service": "ssh"}),
+            json!({"service": "nginx", "flags": ["--all"]}),
+        ] {
+            let reply = request(&ops, op, params).await;
+            assert_eq!(reply["error"]["code"], "validation", "{reply}");
+        }
+    }
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 7);
+    for (call, (verb, unit)) in calls[..6].iter().zip([
+        ("is-active", "nginx.service"),
+        ("is-active", "mariadb.service"),
+        ("is-active", "php8.4-fpm.service"),
+        ("is-active", "postfix.service"),
+        ("restart", "php8.4-fpm.service"),
+        ("restart", "mariadb.service"),
+    ]) {
+        assert_eq!(call.program, "/usr/bin/systemctl");
+        assert_eq!(call.args, [verb, "--", unit]);
+        if verb == "restart" {
+            assert_eq!(call.timeout, RESTART_TIMEOUT);
+        } else {
+            assert!(call.timeout <= Duration::from_secs(5));
+        }
+    }
+    assert_eq!(
+        calls[6].args,
+        [
+            "show",
+            "--all",
+            "--property=Job",
+            "--property=ActiveState",
+            "--",
+            "mariadb.service"
+        ]
+    );
+    assert!(ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restart_refuses_to_load_configs_with_pending_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    write(&root, "var/lib/lpanel-agent/transactions/orphan.commit", "");
+    fs::set_permissions(
+        root.path().join("var/lib/lpanel-agent/transactions"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let ops = operations(&root, Arc::new(FakeRunner::default()));
+    let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
+    assert_eq!(reply["error"]["code"], "conflict");
+}
+
+struct DelayedRestart {
+    started: Mutex<Option<oneshot::Sender<()>>>,
+    finished: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl CommandRunner for DelayedRestart {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(command.args, ["restart", "--", "nginx.service"]);
+            let finished = self.finished.lock().unwrap().take().unwrap();
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            finished.await.unwrap();
+            output(0, "")
+        })
+    }
+}
+
+#[tokio::test]
+async fn restart_keeps_config_transactions_blocked_after_the_rpc_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let (started, wait_started) = oneshot::channel();
+    let (finish, finished) = oneshot::channel();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let ops = Operations {
+        fs: fs.clone(),
+        runner: Arc::new(DelayedRestart {
+            started: Mutex::new(Some(started)),
+            finished: Mutex::new(Some(finished)),
+        }),
+        recovery: RecoveryHealth::default(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let restart = tokio::spawn(async move {
+        let params = json!({"service": "nginx"});
+        ops.service_restart(params.as_object().unwrap(), deadline)
+            .await
+    });
+    wait_started.await.unwrap();
+    tokio::time::pause();
+    let guards = fs.journals().unwrap();
+    assert_eq!(
+        guards,
+        [Path::new(JOURNAL_DIR).join("nginx.service.restart")]
+    );
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(
+        restart.await.unwrap().unwrap_err().message,
+        "request timed out"
+    );
+
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.test(Command::new("/usr/sbin/nginx", Duration::from_secs(1)).args(["-t"]));
+    txn.reload(Command::new(SYSTEMCTL, Duration::from_secs(1)).args(["reload", "nginx.service"]));
+    let result = txn
+        .apply(
+            Arc::new(FakeRunner::default()),
+            Instant::now() + Duration::from_secs(1),
+            RecoveryHealth::default(),
+        )
+        .await;
+    assert!(matches!(result, Err(ConfigError::TimedOut)));
+
+    finish.send(()).unwrap();
+    let _lock = CONFIG_LOCK.lock().await;
+    assert!(fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn uncertain_restarts_leave_a_guard_that_blocks_recovery() {
+    for results in [
+        vec![Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "restart timed out",
+        ))],
+        vec![output(1, ""), output(0, "ActiveState=active\nJob=123\n")],
+        vec![output(1, ""), output(0, "ActiveState=activating\nJob=\n")],
+        vec![output(1, ""), output(1, "")],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut ops = operations(&root, Arc::new(FakeRunner::new(results)));
+        let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
+        assert_eq!(reply["error"]["code"], "command_failed");
+        let runner = Arc::new(FakeRunner::new([output(0, "active\n")]));
+        let report = recover(ops.fs.clone(), runner.clone()).await.unwrap();
+        assert!(runner.calls().is_empty());
+        ops.recovery = RecoveryHealth::new(report);
+        ops.runner = runner.clone();
+        let reply = request(&ops, "system.info", json!({})).await;
+        assert_eq!(reply["result"]["health"]["status"], "degraded");
+        assert!(
+            reply["result"]["health"]["recovery_errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nginx.service.restart")
+        );
+        let reply = request(&ops, "service.status", json!({"service": "nginx"})).await;
+        assert_eq!(reply["result"]["status"], "active");
+        let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
+        assert_eq!(reply["error"]["code"], "conflict");
+        let mut txn = ConfigTxn::new(ops.fs.clone());
+        txn.test(Command::new("nginx", Duration::from_secs(1)).args(["-t"]));
+        txn.reload(Command::new("systemctl", Duration::from_secs(1)).args(["reload", "nginx"]));
+        let result = txn
+            .apply(
+                runner.clone(),
+                Instant::now() + Duration::from_secs(5),
+                ops.recovery.clone(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ConfigError::RestartPending(path)) if path.ends_with("nginx.service.restart"))
+        );
+        assert_eq!(runner.calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn activation_lock_excludes_mutations_and_allows_agent_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::new([output(0, "")]));
+    let ops = operations(&root, runner.clone());
+    let activation = ops.fs.lock_configuration().unwrap();
+    recover(ops.fs.clone(), runner.clone()).await.unwrap();
+    let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
+    assert_eq!(reply["error"]["code"], "conflict");
+    let mut txn = ConfigTxn::new(ops.fs.clone());
+    txn.test(Command::new("nginx", Duration::from_secs(1)).args(["-t"]));
+    txn.reload(Command::new("systemctl", Duration::from_secs(1)).args(["reload", "nginx"]));
+    let result = txn
+        .apply(
+            runner.clone(),
+            Instant::now() + Duration::from_secs(5),
+            ops.recovery.clone(),
+        )
+        .await;
+    assert!(matches!(result, Err(ConfigError::ActivationInProgress)));
+    assert!(runner.calls().is_empty());
+    drop(activation);
+    let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
+    assert_eq!(reply["result"]["restarted"], true);
+}
+
+#[tokio::test]
+async fn update_operations_return_check_codes_and_start_a_detached_unit() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::new([
+        output(0, ""),
+        output(10, ""),
+        output(1, ""),
+        output(0, ""),
+        output(1, ""),
+    ]));
+    let ops = operations(&root, runner.clone());
+    for code in [0, 10, 1] {
+        let reply = request(&ops, "update.check", json!({})).await;
+        assert_eq!(reply["result"], json!({"exit_code": code}));
+    }
+    let reply = request(&ops, "update.apply", json!({})).await;
+    assert_eq!(
+        reply["result"],
+        json!({"started": true, "unit": "lpanel-update-manual.service"})
+    );
+    let reply = request(&ops, "update.apply", json!({})).await;
+    assert_eq!(reply["error"]["code"], "command_failed");
+
+    for op in ["update.check", "update.apply"] {
+        let reply = request(&ops, op, json!({"version": "0.1.0"})).await;
+        assert_eq!(reply["error"]["code"], "validation");
+    }
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 5);
+    for call in &calls[..3] {
+        assert_eq!(call.program, "/usr/local/sbin/lpanel-update");
+        assert_eq!(call.args, ["--check"]);
+    }
+    for call in &calls[3..] {
+        assert_eq!(call.program, "/usr/bin/systemd-run");
+        assert_eq!(
+            call.args,
+            [
+                "--unit=lpanel-update-manual",
+                "--collect",
+                "--property=Type=notify",
+                "--property=NotifyAccess=all",
+                "--property=TimeoutStartSec=15s",
+                "/usr/local/sbin/lpanel-update",
+                "--yes",
+                "--notify-ready"
+            ]
+        );
+    }
+}

@@ -83,7 +83,11 @@ Rotate in order: generate a new portal key without changing the signer → ship 
 5. If anything fails, it restores the DB backup, switches `current` back, restarts the old version, and the update reports failure.
 6. It keeps the last 3 releases and the last 10 DB backups.
 
-The result is written to `/var/lib/lpanel/update-status.json`, which the admin panel can show.
+Panel updates require a valid signed token for the configured server fingerprint. A protected restriction recorded by the license checker blocks updates while an earlier token is still valid. The updater holds the agent's configuration lock through activation, and unresolved recovery guards block activation.
+
+Panel DB backups and the rollback marker are stored in `/var/lib/lpanel-agent/update-backups/`. A rollback with `--restore-db` requires a backup recorded there. Panel targets must support the shared activation lock.
+
+The admin panel can show `/var/lib/lpanel/update-status.json`. If publishing final status fails after activation or rollback succeeds, the updater logs the publication error and exits successfully.
 
 ## Node app servers
 

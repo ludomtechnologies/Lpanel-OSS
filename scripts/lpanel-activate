@@ -13,7 +13,6 @@ set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
 ETC=/etc/lpanel
-VAR=/var/lib/lpanel
 SERVICE_USER=lpanel
 export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
 export UV_CACHE_DIR=/var/cache/lpanel/uv
@@ -24,13 +23,14 @@ die()  { printf '[lpanel-activate] ERROR: %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 
-FIRST=0; FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""
+FIRST=0; FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --first-install) FIRST=1; shift ;;
     --force)         FORCE=1; shift ;;
     --rollback)      ROLLBACK=1; shift ;;
     --restore-db)    RESTORE_DB=1; shift ;;
+    --update-lock-held) UPDATE_LOCK=inherited; shift ;;
     -*) die "unknown option $1" ;;
     *)  TARGET="$1"; shift ;;
   esac
@@ -52,6 +52,11 @@ DB_URL="${LPANEL_DB_URL:-}"
 DB_FILE="${DB_URL#sqlite:///}"
 if [[ "$ROLE" == panel ]]; then
   HEALTH_URL="http://${LPANEL_API_LISTEN:-127.0.0.1:8090}/api/health"
+  # shellcheck source=scripts/lpanel-update-lock
+  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+  lock_panel_config "$UPDATE_LOCK" || die "panel configuration cannot be changed"
+  BACKUP_DIR="$AGENT_STATE/update-backups"
+  private_state_dir "$BACKUP_DIR" || die "untrusted panel database backup directory"
 else
   HEALTH_URL="http://${LPANEL_NODE_HEALTH_LISTEN:-127.0.0.1:7444}/health"
 fi
@@ -68,7 +73,7 @@ check_layout() {
   local r="$1" f files
   if [[ "$ROLE" == panel ]]; then
     files=(VERSION bin/lpanel-agent bin/uv api/wheels web/admin/index.html web/panel/index.html web/landing/index.html
-           scripts/lpanel-update scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
+           scripts/lpanel-update scripts/lpanel-update-lock scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
   else
     files=(VERSION bin/lpanel-node scripts/lpanel-update scripts/lpanel-activate
            scripts/lpanel-node-firewall packaging/systemd/node)
@@ -93,23 +98,88 @@ build_venv() {
   [[ -x "$r/venv/bin/lpanel" ]] || die "the lpanel CLI was not installed into the venv"
 }
 
-as_service_user() { runuser -u "$SERVICE_USER" -- "$@"; }
+as_service_user() { runuser -u "$SERVICE_USER" -- "$@" 8<&- 9<&-; }
 
 backup_db() {  # prints the backup path (empty if no DB yet)
-  [[ -f "$DB_FILE" ]] || { echo ""; return; }
-  local from="$1" dest
-  dest="$VAR/backups/panel-$from-$(date -u +%Y%m%dT%H%M%SZ).db"
-  sqlite3 "$DB_FILE" ".backup '$dest'"
-  chmod 0600 "$dest"
-  echo "$dest"
+  local dest
+  dest="$(mktemp "$BACKUP_DIR/panel-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.db")" || return 1
+  # Only the API UID opens SQLite files from its writable directory. The root
+  # shell opens the backup destination and passes it as the output stream.
+  if ! as_service_user /usr/bin/python3 -I - "$DB_FILE" >"$dest" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import sys
+import tempfile
+
+source = Path(sys.argv[1])
+try:
+    mode = source.lstat().st_mode
+except FileNotFoundError:
+    sys.exit(0)
+if not stat.S_ISREG(mode):
+    sys.exit("panel database is not a regular file")
+
+with tempfile.TemporaryDirectory() as work:
+    snapshot = Path(work) / "panel.db"
+    with closing(sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(snapshot)) as backup:
+            db.backup(backup)
+    with snapshot.open("rb") as data:
+        shutil.copyfileobj(data, sys.stdout.buffer)
+PY
+  then
+    rm -f -- "$dest"
+    return 1
+  fi
+  if [[ -s "$dest" ]]; then
+    sync -- "$dest" || return 1
+    printf '%s\n' "$dest"
+  else
+    rm -f -- "$dest"
+  fi
 }
 
 restore_db() {
   local b="$1"
-  [[ -n "$b" && -f "$b" ]] || return 0
+  [[ "$b" == "$BACKUP_DIR/"panel-*.db && "${b%/*}" == "$BACKUP_DIR" && ! -L "$b" && -f "$b" && -s "$b" ]] || {
+    echo "no trusted pre-update database backup is available" >&2
+    return 1
+  }
   log "restoring database from $b"
-  install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" "$b" "$DB_FILE"
-  rm -f "$DB_FILE-wal" "$DB_FILE-shm"
+  as_service_user /usr/bin/python3 -I -c '
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+target = Path(sys.argv[1])
+fd, temporary = tempfile.mkstemp(prefix=".lpanel-restore-", dir=target.parent)
+try:
+    with os.fdopen(fd, "wb") as dest:
+        shutil.copyfileobj(sys.stdin.buffer, dest)
+        dest.flush()
+        os.fsync(dest.fileno())
+    os.replace(temporary, target)
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(str(target) + suffix).unlink(missing_ok=True)
+finally:
+    Path(temporary).unlink(missing_ok=True)
+' "$DB_FILE" <"$b"
+}
+
+record_backup() {
+  local marker
+  marker="$(mktemp "$BACKUP_DIR/.last-switch-db.XXXXXX")" || return 1
+  if ! printf '%s\n' "$1" >"$marker" || ! sync -- "$marker" ||
+     ! mv -fT -- "$marker" "$BACKUP_DIR/last-switch-db"; then
+    rm -f -- "$marker"
+    return 1
+  fi
+  sync -- "$BACKUP_DIR"
 }
 
 install_units() {
@@ -139,20 +209,21 @@ install_links() {
 
 start_services() {
   if [[ "$ROLE" == panel ]]; then
-    systemctl enable lpanel-agent lpanel-api >/dev/null 2>&1
-    systemctl restart lpanel-agent
-    systemctl restart lpanel-api
+    systemctl enable lpanel-agent lpanel-api >/dev/null 2>&1 || return 1
+    systemctl restart lpanel-agent || return 1
+    systemctl restart lpanel-api || return 1
+    # Render before enabling the daily Cloudflare refresh timer.
+    "$PREFIX/current/scripts/lpanel-system" render || return 1
   else
     systemctl enable lpanel-node-firewall lpanel-node >/dev/null 2>&1
     systemctl restart lpanel-node-firewall
     systemctl restart lpanel-node
   fi
-  # Render global real-IP trust before enabling its daily refresh timer.
-  if [[ "$ROLE" == panel ]]; then "$PREFIX/current/scripts/lpanel-system" render; fi
   local t
   for t in "$PREFIX/current/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$t" ]] && { systemctl enable --now "$(basename "$t")" >/dev/null 2>&1 || true; }
   done
+  return 0
 }
 
 health_check() {
@@ -186,7 +257,9 @@ prune_releases() {
     if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
   done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
   # keep DB backups from the last 10 switches
-  find "$VAR/backups" -maxdepth 1 -name 'panel-*.db' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +11 | cut -d' ' -f2- | xargs -r rm -f
+  if [[ "$ROLE" == panel ]]; then
+    find "$BACKUP_DIR" -maxdepth 1 -type f -name 'panel-*.db' -printf '%T@ %p\n' | sort -rn | tail -n +11 | cut -d' ' -f2- | xargs -r rm -f
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -207,8 +280,11 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
 
   log "activating $new_ver${old_ver:+ (from $old_ver)} as $ROLE"
   if [[ "$ROLE" == panel ]]; then
-    systemctl stop lpanel-api 2>/dev/null || true
-    dbbak="$(backup_db "${old_ver:-none}")"
+    systemctl stop lpanel-api || return 1
+    if ! dbbak="$(backup_db)"; then
+      [[ -z "$old" ]] || systemctl start lpanel-api
+      die "could not back up the panel database"
+    fi
     [[ -n "$dbbak" ]] && log "database backed up to $dbbak"
   fi
 
@@ -218,8 +294,10 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
       log "no previous release to roll back to"
       return 1
     fi
-    systemctl stop lpanel-api 2>/dev/null || true
-    restore_db "$dbbak"
+    if [[ "$ROLE" == panel ]]; then
+      systemctl stop lpanel-api || die "could not stop the API before recovery"
+      [[ -z "$dbbak" ]] || restore_db "$dbbak" || die "could not restore the panel database"
+    fi
     atomic_link "$old" "$PREFIX/current"
     install_units "$old"
     start_services || true
@@ -228,18 +306,20 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
   }
 
   if [[ "$ROLE" == panel ]]; then
-    install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 "$(dirname "$DB_FILE")"
+    if [[ ! -d "$(dirname "$DB_FILE")" ]]; then
+      as_service_user install -d -m 0750 "$(dirname "$DB_FILE")" || { rollback_now; return 1; }
+    fi
     if ! as_service_user "$new/venv/bin/lpanel" db migrate; then rollback_now; return 1; fi
   fi
 
   [[ -n "$old" ]] && atomic_link "$old" "$PREFIX/previous"
   atomic_link "$new" "$PREFIX/current"
-  printf '%s\n' "$dbbak" >"$VAR/backups/last-switch-db"
 
   install_units "$new"
   install_links
   if ! start_services; then rollback_now; return 1; fi
   if ! health_check "$new_ver"; then rollback_now; return 1; fi
+  if [[ "$ROLE" == panel ]] && ! record_backup "$dbbak"; then rollback_now; return 1; fi
 
   log "Lpanel $new_ver is active"
   prune_releases
@@ -247,7 +327,7 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
 }
 
 do_rollback() {
-  local prev cur prev_ver cur_ver db_cur db_prev_head
+  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak
   prev="$(previous_dir)"; cur="$(current_dir)"
   [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
   prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
@@ -264,9 +344,15 @@ do_rollback() {
   fi
 
   log "rolling back $cur_ver -> $prev_ver"
-  [[ "$ROLE" == panel ]] && { systemctl stop lpanel-api 2>/dev/null || true; }
-  if [[ $RESTORE_DB -eq 1 ]]; then
-    restore_db "$(cat "$VAR/backups/last-switch-db" 2>/dev/null || true)"
+  if [[ "$ROLE" == panel ]]; then
+    if [[ $RESTORE_DB -eq 1 ]]; then
+      dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"
+    fi
+    systemctl stop lpanel-api || die "could not stop the API before rollback"
+    if [[ $RESTORE_DB -eq 1 ]] && ! restore_db "$dbbak"; then
+      systemctl start lpanel-api
+      die "could not restore the panel database"
+    fi
   fi
   atomic_link "$prev" "$PREFIX/current"
   atomic_link "$cur" "$PREFIX/previous"

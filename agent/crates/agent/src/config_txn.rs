@@ -19,7 +19,8 @@ use tokio::{
 use crate::{
     command::{Command, CommandRunner},
     fs_root::{
-        Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES, Owner, file_path,
+        Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES, Owner,
+        RESTART_GUARD_EXTENSION, file_path,
     },
 };
 
@@ -63,10 +64,16 @@ pub struct ServiceRecoveryError {
 
 // The agent can receive several requests concurrently. Keep each snapshot,
 // config test, reload and rollback isolated from other config transactions.
-static CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
+pub(crate) static CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("panel activation holds the configuration lock")]
+    ActivationInProgress,
+    #[error(
+        "service restart outcome is uncertain at {0:?}; confirm the unit has finished restarting before clearing the guard"
+    )]
+    RestartPending(PathBuf),
     #[error("config transaction requires a {0} command")]
     MissingCommand(&'static str),
     #[error("request timed out")]
@@ -472,6 +479,7 @@ impl ConfigTxn {
         // A previous failed rollback must be repaired before a later transaction
         // is allowed to modify anything in this process.
         let mut report = RecoveryReport::default();
+        let _activation_lock = lock_configuration(&fs).await?;
         let recovered = recover_inner(&fs, runner, &mut report).await;
         if let Err(error) = &recovered {
             report.service_errors.push(ServiceRecoveryError {
@@ -877,8 +885,28 @@ pub async fn recover(
 ) -> Result<RecoveryReport, ConfigError> {
     let _lock = CONFIG_LOCK.lock().await;
     let mut report = RecoveryReport::default();
-    recover_inner(&fs, runner.as_ref(), &mut report).await?;
+    let result = match lock_configuration(&fs).await {
+        Ok(_activation_lock) => recover_inner(&fs, runner.as_ref(), &mut report).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) | Err(ConfigError::ActivationInProgress) => (),
+        Err(error @ ConfigError::RestartPending(_)) => {
+            record_service_error(&mut report, "lpanel-agent", error.to_string());
+        }
+        Err(error) => return Err(error),
+    }
     Ok(report)
+}
+
+async fn lock_configuration(fs: &FsRoot) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
+    let fs = fs.clone();
+    spawn_blocking(move || fs.lock_configuration())
+        .await?
+        .map_err(|source| match source.kind() {
+            io::ErrorKind::WouldBlock => ConfigError::ActivationInProgress,
+            _ => journal_error(Path::new(JOURNAL_DIR), source),
+        })
 }
 
 async fn recover_inner(
@@ -895,6 +923,12 @@ async fn recover_inner(
     })
     .await?
     .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
+    if let Some(guard) = paths.iter().find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext == RESTART_GUARD_EXTENSION)
+    }) {
+        return Err(ConfigError::RestartPending(guard.clone()));
+    }
     let (guards, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
         path.extension()
             .is_some_and(|ext| ext == COMMIT_GUARD_EXTENSION)

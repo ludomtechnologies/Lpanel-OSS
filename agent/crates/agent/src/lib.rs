@@ -1,13 +1,17 @@
 pub mod command;
 pub mod config_txn;
 pub mod fs_root;
+mod operations;
+mod system_info;
 
-use std::{future::Future, io, pin::Pin, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
+use command::RealRunner;
 use config_txn::RecoveryHealth;
-use lpanel_proto::{ErrorCode, Request, Response, ResponseError, validate};
+use fs_root::FsRoot;
+use lpanel_proto::{ErrorCode, Request, Response, ResponseError};
 use nix::errno::Errno;
-use serde_json::{Map, Value, json};
+use operations::{OPERATIONS, Operations};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -19,30 +23,6 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-type Op = for<'a> fn(
-    &'a Map<String, Value>,
-    Instant,
-    &'a RecoveryHealth,
-) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
-
-const OPERATIONS: &[(&str, Op)] = &[
-    ("system.ping", |params, _deadline, _recovery| {
-        Box::pin(async move {
-            validate::ping_params(params)?;
-            Ok(json!({"pong": true}))
-        })
-    }),
-    ("system.info", |params, _deadline, recovery| {
-        Box::pin(async move {
-            validate::system_info_params(params)?;
-            let recovery = recovery.report().await;
-            Ok(
-                json!({"health": {"status": if recovery.service_errors.is_empty() { "ok" } else { "degraded" }, "recovery_errors": recovery.service_errors}}),
-            )
-        })
-    }),
-];
 
 pub async fn serve(listener: UnixListener, allowed_uid: u32) -> io::Result<()> {
     serve_with_recovery(listener, allowed_uid, RecoveryHealth::default()).await
@@ -56,7 +36,11 @@ pub async fn serve_with_recovery(
     serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
-        recovery,
+        Arc::new(Operations {
+            fs: FsRoot::from_env()?,
+            runner: Arc::new(RealRunner),
+            recovery,
+        }),
     )
     .await
 }
@@ -66,13 +50,18 @@ async fn serve_with_accept<F: Future<Output = io::Result<UnixStream>>>(
     allowed_uid: u32,
     accept: impl FnMut() -> F,
 ) -> io::Result<()> {
-    serve_with_context(allowed_uid, accept, RecoveryHealth::default()).await
+    serve_with_context(
+        allowed_uid,
+        accept,
+        Arc::new(test_operations(RecoveryHealth::default())),
+    )
+    .await
 }
 
 async fn serve_with_context<F: Future<Output = io::Result<UnixStream>>>(
     allowed_uid: u32,
     mut accept: impl FnMut() -> F,
-    recovery: RecoveryHealth,
+    ops: Arc<Operations>,
 ) -> io::Result<()> {
     let mut connections = JoinSet::new();
     loop {
@@ -100,7 +89,7 @@ async fn serve_with_context<F: Future<Output = io::Result<UnixStream>>>(
 
         match stream.peer_cred() {
             Ok(credentials) if allowed_peer(credentials.uid(), allowed_uid) => {
-                connections.spawn(serve_connection_with_recovery(stream, recovery.clone()));
+                connections.spawn(serve_connection_with_context(stream, ops.clone()));
             }
             Ok(credentials) => {
                 tracing::warn!(uid = credentials.uid(), "rejected agent socket peer");
@@ -134,11 +123,16 @@ async fn dispatch(line: &[u8], deadline: Instant) -> Response {
     dispatch_with_recovery(line, deadline, &RecoveryHealth::default()).await
 }
 
+#[cfg(test)]
 async fn dispatch_with_recovery(
     line: &[u8],
     deadline: Instant,
     recovery: &RecoveryHealth,
 ) -> Response {
+    dispatch_with_context(line, deadline, &test_operations(recovery.clone())).await
+}
+
+async fn dispatch_with_context(line: &[u8], deadline: Instant, ops: &Operations) -> Response {
     let request = match serde_json::from_slice::<Request>(line) {
         // Serde also accepts positional arrays for structs; the wire envelope is an object.
         Ok(request) if line.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') => {
@@ -158,7 +152,7 @@ async fn dispatch_with_recovery(
         }
         // Operations enforce their deadline and finish any required rollback
         // before returning. Dropping the operation here could race that rollback.
-        Some((_, op)) => op(&request.params, deadline, recovery).await,
+        Some((_, op)) => op(ops, &request.params, deadline).await,
         None => Err(ResponseError::new(ErrorCode::NotFound, "unknown operation")),
     };
 
@@ -173,9 +167,26 @@ async fn serve_connection(stream: UnixStream) -> io::Result<()> {
     serve_connection_with_recovery(stream, RecoveryHealth::default()).await
 }
 
+#[cfg(test)]
 async fn serve_connection_with_recovery(
-    mut stream: UnixStream,
+    stream: UnixStream,
     recovery: RecoveryHealth,
+) -> io::Result<()> {
+    serve_connection_with_context(stream, Arc::new(test_operations(recovery))).await
+}
+
+#[cfg(test)]
+fn test_operations(recovery: RecoveryHealth) -> Operations {
+    Operations {
+        fs: FsRoot::new("/").unwrap(),
+        runner: Arc::new(RealRunner),
+        recovery,
+    }
+}
+
+async fn serve_connection_with_context(
+    mut stream: UnixStream,
+    ops: Arc<Operations>,
 ) -> io::Result<()> {
     let (read, mut write) = stream.split();
     let mut reader = BufReader::new(read);
@@ -191,10 +202,7 @@ async fn serve_connection_with_recovery(
             Ok(Ok(0)) => return Ok(()),
             Ok(Ok(_)) if line.last() == Some(&b'\n') => {
                 line.pop();
-                (
-                    dispatch_with_recovery(&line, deadline, &recovery).await,
-                    false,
-                )
+                (dispatch_with_context(&line, deadline, &ops).await, false)
             }
             Ok(Ok(_)) => {
                 let message = if line.len() > MAX_LINE_BYTES {
@@ -230,6 +238,7 @@ async fn serve_connection_with_recovery(
 mod tests {
     use super::*;
     use nix::unistd::geteuid;
+    use serde_json::{Value, json};
     use std::cell::Cell;
 
     const PING: &[u8] = b"{\"id\":\"ping\",\"op\":\"system.ping\",\"params\":{}}\n";
