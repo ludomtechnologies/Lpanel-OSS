@@ -1,0 +1,18 @@
+; managed-by: lpanel
+[lp-{{ user }}]
+user = {{ user }}
+group = {{ user }}
+
+listen = {{ socket }}
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+
+pm = ondemand
+pm.max_children = 5
+pm.process_idle_timeout = 10s
+pm.max_requests = 500
+
+security.limit_extensions = .php
+php_admin_flag[cgi.fix_pathinfo] = off
+php_admin_value[open_basedir] = {{ home }}:/tmp

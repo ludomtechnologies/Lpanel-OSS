@@ -1,0 +1,23 @@
+---
+source: crates/agent/src/templates/tests.rs
+assertion_line: 135
+expression: pool.contents
+---
+; managed-by: lpanel
+[lp-alice]
+user = alice
+group = alice
+
+listen = /run/php/lp-alice.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+
+pm = ondemand
+pm.max_children = 5
+pm.process_idle_timeout = 10s
+pm.max_requests = 500
+
+security.limit_extensions = .php
+php_admin_flag[cgi.fix_pathinfo] = off
+php_admin_value[open_basedir] = /home/alice:/tmp

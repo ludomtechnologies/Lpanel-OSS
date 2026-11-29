@@ -7,6 +7,7 @@ edition.workspace = true
 curve25519-dalek = { version = "4.1.3", default-features = false }
 data-encoding = "2"
 lpanel-proto = { path = "../proto" }
+minijinja = { version = "2", default-features = false, features = ["multi_template", "serde"] }
 nix = { version = "0.31", features = ["dir", "fs", "signal", "user"] }
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 pkcs8 = { version = "0.11", features = ["alloc"] }
@@ -24,4 +25,5 @@ x509-parser = "0.18"
 zeroize = "1"
 
 [dev-dependencies]
+insta = { version = "1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }

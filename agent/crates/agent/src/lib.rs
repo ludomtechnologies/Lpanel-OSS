@@ -5,6 +5,7 @@ pub mod fs_root;
 mod operations;
 mod pki;
 mod system_info;
+pub mod templates;
 
 use std::{future::Future, io, sync::Arc, time::Duration};
 

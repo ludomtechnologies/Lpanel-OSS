@@ -18,6 +18,7 @@ use crate::{
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
     system_info::PHP_ROOT,
+    templates::{MANAGED_MARKER, SITES_DIR},
 };
 
 mod database;
@@ -32,7 +33,6 @@ pub(crate) use deletion::AccountDeletion;
 pub(crate) use login::{ExpiryWrite, LoginExpiry};
 
 const STATE_DIR: &str = "/var/lib/lpanel-agent/accounts";
-const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 const NOLOGIN: &str = "/usr/sbin/nologin";
 const ACCOUNT_COMMENT: &str = "Lpanel hosting account";
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -699,8 +699,8 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseErro
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(fs_error(error)),
     };
-    // The site renderer supplies this first-line ownership comment. The
-    // account cannot change it by editing or renaming its document roots.
+    // New vhosts place the ownership comment after the managed marker.
+    // Older vhosts start with the ownership comment itself.
     let marker = format!("# lpanel-account: {user}\n");
     let mut sites = Vec::new();
     for name in names {
@@ -711,11 +711,9 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseErro
             _ => continue,
         };
         let mut contents = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
-        if contents
-            .fill_buf()
-            .map_err(fs_error)?
-            .starts_with(marker.as_bytes())
-        {
+        let header = contents.fill_buf().map_err(fs_error)?;
+        let ownership = header.strip_prefix(MANAGED_MARKER).unwrap_or(header);
+        if ownership.starts_with(marker.as_bytes()) {
             sites.push(SiteConfig {
                 path,
                 disabled,

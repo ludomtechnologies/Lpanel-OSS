@@ -1,0 +1,181 @@
+use std::{
+    env,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
+
+use data_encoding::HEXLOWER;
+use lpanel_proto::{ErrorCode, ResponseError, validate};
+use minijinja::{Environment, UndefinedBehavior, context};
+use ring::digest::{SHA256, digest};
+
+use crate::{fs_root::FsRoot, system_info::PHP_ROOT};
+
+pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
+pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
+const ACCESS_LOG_SUFFIX: &str = ".access.log";
+const NAME_MAX: usize = 255;
+
+const NGINX_SITE: &str = include_str!("../templates/nginx-site.conf.j2");
+const NGINX_SUSPENDED: &str = include_str!("../templates/nginx-suspended.conf.j2");
+const PHP_POOL: &str = include_str!("../templates/php-pool.conf.j2");
+
+#[cfg(test)]
+mod tests;
+
+pub struct RenderedConfig {
+    pub path: PathBuf,
+    pub contents: String,
+}
+
+/// Validated data for a hosted vhost and its account's PHP-FPM pool.
+pub struct SiteTemplates<'a> {
+    fs: &'a FsRoot,
+    user: &'a str,
+    php: &'a str,
+    domain: String,
+    aliases: Vec<String>,
+}
+
+impl<'a> SiteTemplates<'a> {
+    pub fn new(
+        fs: &'a FsRoot,
+        user: &'a str,
+        domain: &str,
+        aliases: &[String],
+        php: &'a str,
+    ) -> Result<Self, ResponseError> {
+        Self::with_system_domains(fs, user, domain, aliases, php, |name| env::var(name))
+    }
+
+    fn with_system_domains(
+        fs: &'a FsRoot,
+        user: &'a str,
+        domain: &str,
+        aliases: &[String],
+        php: &'a str,
+        read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    ) -> Result<Self, ResponseError> {
+        let domain = validate::domain_with_env(domain, &read_env)?;
+        let aliases = aliases
+            .iter()
+            .map(|alias| validate::domain_with_env(alias, &read_env))
+            .collect::<Result<_, _>>()?;
+        validate::username_at(user, &fs.system_path("/etc/passwd"))?;
+        validate::php_version_at(php, &fs.system_path(PHP_ROOT))?;
+        Ok(Self {
+            fs,
+            user,
+            php,
+            domain,
+            aliases,
+        })
+    }
+
+    pub fn render_vhost(&self, suspended: bool) -> Result<RenderedConfig, ResponseError> {
+        let tls_dir = format!("/etc/lpanel/ssl/{}", self.domain);
+        let has_tls = self.has_tls(Path::new(&tls_dir)).map_err(|error| {
+            ResponseError::new(
+                ErrorCode::Internal,
+                format!("cannot inspect hosted TLS files: {error}"),
+            )
+        })?;
+        let config_stem = file_stem(&self.domain, ".conf");
+        let log_stem = file_stem(&self.domain, ACCESS_LOG_SUFFIX);
+        let home = self.home();
+        let context = context! {
+            user => self.user,
+            domain => &self.domain,
+            aliases => &self.aliases,
+            tls_dir => has_tls.then_some(tls_dir),
+            docroot => format!("{home}/web/{}/public_html", self.domain),
+            socket => self.socket(),
+            access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
+            error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
+        };
+        let mut env = template_environment();
+        env.add_template("site", NGINX_SITE).map_err(render_error)?;
+        let name = if suspended {
+            env.add_template("suspended", NGINX_SUSPENDED)
+                .map_err(render_error)?;
+            "suspended"
+        } else {
+            "site"
+        };
+        let contents = env
+            .get_template(name)
+            .and_then(|template| template.render(context))
+            .map_err(render_error)?;
+        Ok(RenderedConfig {
+            path: Path::new(SITES_DIR).join(format!("{config_stem}.conf")),
+            contents,
+        })
+    }
+
+    pub fn render_pool(&self) -> Result<RenderedConfig, ResponseError> {
+        let contents = template_environment()
+            .render_str(
+                PHP_POOL,
+                context! { user => self.user, home => self.home(), socket => self.socket() },
+            )
+            .map_err(render_error)?;
+        Ok(RenderedConfig {
+            path: Path::new(PHP_ROOT)
+                .join(self.php)
+                .join("fpm/pool.d")
+                .join(format!("lp-{}.conf", self.user)),
+            contents,
+        })
+    }
+
+    fn home(&self) -> String {
+        format!("/home/{}", self.user)
+    }
+
+    fn socket(&self) -> String {
+        format!("/run/php/lp-{}.sock", self.user)
+    }
+
+    fn has_tls(&self, directory: &Path) -> io::Result<bool> {
+        for (name, forbidden_mode) in [("fullchain.pem", 0o022), ("privkey.pem", 0o077)] {
+            match self
+                .fs
+                .open_trusted_file(&directory.join(name), forbidden_mode)
+            {
+                Ok(file) if file.metadata()?.len() > 0 => (),
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn template_environment() -> Environment<'static> {
+    let mut env = Environment::empty();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_trim_blocks(true);
+    env.set_keep_trailing_newline(true);
+    env
+}
+
+fn render_error(error: minijinja::Error) -> ResponseError {
+    ResponseError::new(
+        ErrorCode::Internal,
+        format!("cannot render template: {error}"),
+    )
+}
+
+fn file_stem(domain: &str, suffix: &str) -> String {
+    if domain.len() + suffix.len() <= NAME_MAX {
+        domain.to_owned()
+    } else {
+        // A DNS name always contains a dot, so these names cannot collide with
+        // the unshortened ones. Keep the full name in server_name and docroot.
+        format!(
+            "sha256-{}",
+            HEXLOWER.encode(digest(&SHA256, domain.as_bytes()).as_ref())
+        )
+    }
+}

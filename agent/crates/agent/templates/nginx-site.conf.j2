@@ -1,0 +1,52 @@
+# managed-by: lpanel
+# lpanel-account: {{ user }}
+server {
+    listen 80;
+    listen [::]:80;
+{% if tls_dir %}
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    ssl_certificate {{ tls_dir }}/fullchain.pem;
+    ssl_certificate_key {{ tls_dir }}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+{% endif %}
+    server_name {{ domain }}{% for alias in aliases %} {{ alias }}{% endfor %};
+
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    disable_symlinks on;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/lpanel/acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+{% block site %}
+    root {{ docroot }};
+    index index.php index.html;
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~* \.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$ {
+        return 404;
+    }
+
+    location ~* \.php$ {
+        try_files $uri =404;
+        include fastcgi.conf;
+        fastcgi_pass unix:{{ socket }};
+    }
+{% endblock %}
+}

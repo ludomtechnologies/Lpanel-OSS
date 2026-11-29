@@ -192,7 +192,8 @@ fn account_user_param<'a>(
     Ok(user)
 }
 
-fn username_at(value: &str, passwd_path: &Path) -> Result<(), ResponseError> {
+/// Validate a hosting account name using the agent's local passwd path.
+pub fn username_at(value: &str, passwd_path: &Path) -> Result<(), ResponseError> {
     account_name(value)?;
     let read_error = |_| ResponseError::new(ErrorCode::Internal, "cannot read local passwd file");
     let passwd = fs::File::open(passwd_path).map_err(read_error)?;
@@ -219,7 +220,8 @@ pub fn domain(value: &str) -> Result<String, ResponseError> {
     domain_with_env(value, |key| env::var(key))
 }
 
-fn domain_with_env(
+/// Validate with a supplied reader for the server's system domain settings.
+pub fn domain_with_env(
     value: &str,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<String, ResponseError> {
@@ -339,7 +341,8 @@ pub fn installed_php_versions(php_root: &Path) -> io::Result<Vec<String>> {
     Ok(versions)
 }
 
-fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {
+/// Validate a version using the agent's local PHP installation directory.
+pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     if value.len() > 255
         || !value

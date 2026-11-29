@@ -656,6 +656,17 @@ finally:
 CFPY
 }
 
+secure_hosted_logs() {
+  local directory="$1"
+  if [[ -L "$directory" || ( -e "$directory" && ! -O "$directory" ) ]]; then
+    printf 'Untrusted hosted nginx log directory: %s\n' "$directory" >&2
+    return 1
+  fi
+  # nginx can create logs with mode 0644. The directory protects those files
+  # and existing logs. Workers use the static log descriptors from the master.
+  install -d -m 0700 -- "$directory"
+}
+
 store_cloudflare_token() (
   [[ -n "$CLOUDFLARE_TOKEN" ]] || return 0
   local tmp
@@ -1083,10 +1094,11 @@ setup_postfix() {
 
 setup_nginx_base() {
   info "Preparing nginx"
+  secure_hosted_logs /var/log/nginx/domains || die "could not secure hosted nginx logs"
   if [[ -L /etc/nginx/sites-enabled/default ]]; then
     rm -f /etc/nginx/sites-enabled/default
   fi
-  install -d -m 0755 /etc/nginx/lpanel /etc/nginx/lpanel/sites /var/log/nginx/domains
+  install -d -m 0755 /etc/nginx/lpanel /etc/nginx/lpanel/sites
   cat >/etc/nginx/conf.d/lpanel-sites.conf <<'EOF'
 # Managed by Lpanel — hosted customer sites
 include /etc/nginx/lpanel/sites/*.conf;

@@ -1,0 +1,47 @@
+---
+source: crates/agent/src/templates/tests.rs
+expression: vhost.contents
+---
+# managed-by: lpanel
+# lpanel-account: alice
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com www.example.com xn--bcher-kva.example;
+
+    access_log /var/log/nginx/domains/example.com.access.log;
+    error_log /var/log/nginx/domains/example.com.error.log;
+
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    disable_symlinks on;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/lpanel/acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    root /home/alice/web/example.com/public_html;
+    index index.php index.html;
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~* \.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$ {
+        return 404;
+    }
+
+    location ~* \.php$ {
+        try_files $uri =404;
+        include fastcgi.conf;
+        fastcgi_pass unix:/run/php/lp-alice.sock;
+    }
+}

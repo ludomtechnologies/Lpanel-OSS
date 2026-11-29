@@ -146,6 +146,9 @@ sed -n '/^# Keep these helpers/,/^cert_for()/ { /^cert_for()/!p; }' \
 cmp "$test_tmp/installer-helpers" "$test_tmp/system-helpers"
 # shellcheck disable=SC1090
 source <(sed -n '/^# Keep these helpers/,/^case / { /^case /!p; }' "$ROOT/scripts/lpanel-system")
+# shellcheck source=scripts/lpanel-update-lock
+source "$ROOT/scripts/lpanel-update-lock"
+AGENT_STATE="$test_tmp/agent-state"
 NGINX_DIR="$test_tmp/nginx"; NGINX_LOG_DIR="$test_tmp/nginx-log"
 ACME_ROOT="$test_tmp/acme"; LE="$test_tmp/certs"
 SYSTEM_SSL="$test_tmp/system-ssl"
@@ -155,11 +158,39 @@ ACCOUNT="$ACCOUNT_DOMAIN"; ACCOUNT_API=unix:/run/lpanel-account/api.sock
 ACCOUNT_WEB=127.0.0.1:8201; API=127.0.0.1:8090
 PREFIX="$test_tmp/prefix"; SNAKE_CERT="$test_tmp/snake.crt"; SNAKE_KEY="$test_tmp/snake.key"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
-NGINX_FAIL=0; RELOAD_FAIL=0
+NGINX_FAIL=0; NGINX_LIVE_FAIL=0; RELOAD_FAIL=0
+default_conf="$NGINX_DIR/lpanel-00-default.conf"
+ADMIN_HASH_CONF=""
+ADMIN_HASH_VALID=1
 log() { printf '[lpanel-system] %s\n' "$*"; }
 nginx() {
-  printf 'nginx %s\n' "$*" >>"$test_tmp/services"
-  [[ "$NGINX_FAIL" == 0 ]]
+  local config_dir="${NGINX_TEST_DIR:-$NGINX_DIR}"
+  printf '%snginx %s\n' "${NGINX_TEST_DIR:+candidate }" "$*" >>"$test_tmp/services"
+  [[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]] || return 1
+  [[ "$NGINX_FAIL" == 0 ]] || return 1
+  [[ "$NGINX_LIVE_FAIL" == 0 || -n "${NGINX_TEST_DIR:-}" ]] || return 1
+  if [[ -n "$ADMIN_HASH_CONF" ]] && grep -q '^server_names_hash_bucket_size ' "$config_dir/lpanel-00-default.conf"; then
+    printf 'nginx: [emerg] "server_names_hash_bucket_size" directive is duplicate in %s:1\n' "$ADMIN_HASH_CONF" >&2
+    return 1
+  fi
+  if [[ "$ADMIN_HASH_VALID" == 0 ]]; then
+    printf 'nginx: [emerg] could not build server_names_hash\n' >&2
+    return 1
+  fi
+}
+unshare() {
+  [[ $# == 8 && "$1 $2 $3 $4 $5 $6" == '--mount --propagation private -- python3 -' && "$8" == "$NGINX_DIR" ]] || return 2
+  local NGINX_TEST_DIR="$7"
+  if [[ -n "$ADMIN_HASH_CONF" ]]; then
+    # A restart reading the live tree during either test must see only the
+    # administrator's directive, even when the candidate has a duplicate.
+    if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then
+      printf 'Duplicate hash bucket visible in live config during validation\n' >&2
+      return 2
+    fi
+    cmp "$NGINX_DIR/zz-local.conf" "$NGINX_TEST_DIR/zz-local.conf" || return 2
+  fi
+  nginx -t -q
 }
 systemctl() {
   printf 'systemctl %s\n' "$*" >>"$test_tmp/services"
@@ -173,13 +204,15 @@ DOWNLOAD_MODE=fail4
 cmd_render
 if grep -q '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf"; then exit 1; fi
 [[ ! -e "$CF_CACHE" ]]
+[[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]]
+grep -qx 'server_names_hash_bucket_size 512;' "$default_conf"
 DOWNLOAD_MODE=good
 cmd_cloudflare_ips
 grep -qx 'set_real_ip_from 104.16.0.0/13;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'set_real_ip_from 2606:4700::/32;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'real_ip_header CF-Connecting-IP;' "$NGINX_DIR/lpanel-00-realip.conf"
 [[ "$(grep -c '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf")" == 4 ]]
-[[ "$(sed -n '1p' "$test_tmp/services")" == 'nginx -t -q' ]]
+[[ "$(sed -n '1p' "$test_tmp/services")" == 'candidate nginx -t -q' ]]
 cp "$NGINX_DIR/lpanel-00-realip.conf" "$test_tmp/good-conf"
 
 for DOWNLOAD_MODE in fail4 fail6 malformed empty; do
@@ -244,6 +277,82 @@ touch "$test_tmp/fail-write"
 if cmd_render; then exit 1; fi
 cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
 cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
+
+# Upgrades secure existing 0644 logs before nginx runs.
+legacy_log="$NGINX_LOG_DIR/domains/example.test.access.log"
+printf 'existing access log\n' >"$legacy_log"
+chmod 0644 "$legacy_log"
+chmod 0755 "$NGINX_LOG_DIR/domains"
+cmd_render
+[[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]]
+grep -qx 'existing access log' "$legacy_log"
+
+# Config rollback preserves the tighter permissions.
+chmod 0755 "$NGINX_LOG_DIR/domains"
+NGINX_LIVE_FAIL=1
+printf '# previous panel config\n' >>"$NGINX_DIR/lpanel-panel.conf"
+cp "$NGINX_DIR/lpanel-panel.conf" "$test_tmp/good-panel"
+if cmd_render; then exit 1; fi
+NGINX_LIVE_FAIL=0
+cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
+[[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]]
+
+# An unexpected log-directory symlink blocks render before nginx and is left alone.
+mv "$NGINX_LOG_DIR/domains" "$NGINX_LOG_DIR/old-domains"
+mkdir -m 0755 "$test_tmp/log-link-target"
+ln -s "$test_tmp/log-link-target" "$NGINX_LOG_DIR/domains"
+: >"$test_tmp/services"
+if cmd_render; then exit 1; fi
+[[ ! -s "$test_tmp/services" ]]
+[[ "$(stat -c %a "$test_tmp/log-link-target")" == 755 ]]
+rm "$NGINX_LOG_DIR/domains"
+mv "$NGINX_LOG_DIR/old-domains" "$NGINX_LOG_DIR/domains"
+
+# The duplicate diagnostic can point at either config, depending on include order.
+admin_conf="$NGINX_DIR/zz-local.conf"
+render_default >"$default_conf"
+printf 'server_names_hash_bucket_size 1024;\n' >"$admin_conf"
+for ADMIN_HASH_CONF in "$default_conf" "$admin_conf"; do
+  : >"$test_tmp/services"
+  cmd_render
+  if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then exit 1; fi
+  grep -qx 'server_names_hash_bucket_size 1024;' "$admin_conf"
+  [[ "$(grep -c '^candidate nginx -t -q$' "$test_tmp/services")" == 2 ]]
+  [[ "$(grep -c '^nginx -t -q$' "$test_tmp/services")" == 1 ]]
+  grep -qx 'systemctl reload nginx' "$test_tmp/services"
+done
+
+# If nginx still rejects the candidate after removing the fallback, leave the live files untouched.
+printf '# previous managed default\n' >>"$default_conf"
+cp "$default_conf" "$test_tmp/good-default"
+default_inode="$(stat -c %i "$default_conf")"
+ADMIN_HASH_VALID=0
+: >"$test_tmp/services"
+if cmd_render; then exit 1; fi
+cmp "$test_tmp/good-default" "$default_conf"
+[[ "$(stat -c %i "$default_conf")" == "$default_inode" ]]
+grep -qx 'server_names_hash_bucket_size 1024;' "$admin_conf"
+[[ "$(grep -c '^candidate nginx -t -q$' "$test_tmp/services")" == 2 ]]
+if grep -Eq '^(nginx|systemctl)' "$test_tmp/services"; then exit 1; fi
+ADMIN_HASH_CONF=""
+ADMIN_HASH_VALID=1
+rm "$admin_conf"
+cmd_render
+grep -qx 'server_names_hash_bucket_size 512;' "$default_conf"
+
+# Standalone render refuses to publish during an agent restart. Activation can
+# render while holding the shared lock on the inherited descriptor.
+(
+  exec 7<"$AGENT_STATE/transactions"
+  flock -n 7
+  : >"$test_tmp/services"
+  if cmd_render; then exit 1; fi
+  [[ ! -s "$test_tmp/services" ]]
+)
+(
+  lock_panel_config acquire
+  cmd_render
+)
 
 # Certificate selection covers mixed apex/www, IPv6, account portal and direct mail.
 certbot() { printf '%s\n' "$*" >>"$test_tmp/certbot"; }

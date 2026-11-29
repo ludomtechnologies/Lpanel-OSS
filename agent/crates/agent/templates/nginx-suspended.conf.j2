@@ -1,0 +1,7 @@
+{% extends "site" %}
+{% block site %}
+    location / {
+        default_type text/plain;
+        return 503 "This site is suspended.\n";
+    }
+{% endblock %}

@@ -24,7 +24,8 @@ const POOL: &str = "/etc/php/8.3/fpm/pool.d/lp-alice.conf";
 const RECORD: &str = "/var/lib/lpanel-agent/accounts/alice.json";
 const HOME: &str = "/home/alice";
 const QUARANTINE: &str = "/home/.lpanel-deleting/alice";
-const USER_CONFIG: &[u8] = b"# lpanel-account: alice\nserver { server_name example.com; }\n";
+const USER_CONFIG: &[u8] =
+    b"# managed-by: lpanel\n# lpanel-account: alice\nserver { server_name example.com; }\n";
 const OTHER_CONFIG: &[u8] = b"# lpanel-account: alice2\nserver { server_name other.com; }\n";
 const PASSWD: &str = "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nmallory:x:1555:1555::/home/mallory:/bin/bash\n";
 
@@ -466,6 +467,9 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     let fixture = Fixture::new([0; 9]);
     fixture.create().await;
     fixture.site();
+    let legacy = fixture.path("/etc/nginx/lpanel/sites/legacy.com.conf");
+    let legacy_config = b"# lpanel-account: alice\nserver { server_name legacy.com; }\n";
+    fs::write(&legacy, legacy_config).unwrap();
     let user = json!({"user": "alice"});
 
     assert_eq!(
@@ -474,6 +478,10 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     );
     assert!(!fixture.path(SITE).exists());
     assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(
+        fs::read(legacy.with_extension("off")).unwrap(),
+        legacy_config
+    );
     assert_eq!(fixture.expiry(), shadow_line("1"));
     assert_eq!(
         fixture.call("account.delete", user.clone()).await["error"]["code"],
@@ -485,6 +493,7 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     );
     assert!(!fixture.path(DISABLED).exists());
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_config);
     assert_eq!(
         fs::metadata(fixture.path(SITE)).unwrap().mode() & 0o7777,
         0o640

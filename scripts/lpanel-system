@@ -38,6 +38,9 @@ fi
 ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
 API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
 
+# shellcheck source=scripts/lpanel-update-lock
+. "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+
 # Keep these helpers identical in install.sh and scripts/lpanel-system: the
 # installer must also work as a standalone download, before a release exists.
 cloudflare_cidrs() {
@@ -139,6 +142,17 @@ finally:
 CFPY
 }
 
+secure_hosted_logs() {
+  local directory="$1"
+  if [[ -L "$directory" || ( -e "$directory" && ! -O "$directory" ) ]]; then
+    printf 'Untrusted hosted nginx log directory: %s\n' "$directory" >&2
+    return 1
+  fi
+  # nginx can create logs with mode 0644. The directory protects those files
+  # and existing logs. Workers use the static log descriptors from the master.
+  install -d -m 0700 -- "$directory"
+}
+
 cert_for() {  # NAME -> "fullchain key" (Let's Encrypt, manual origin cert, or fallback)
   if [[ -s "$LE/$1/fullchain.pem" && -s "$LE/$1/privkey.pem" ]]; then
     printf '%s %s' "$LE/$1/fullchain.pem" "$LE/$1/privkey.pem"
@@ -221,10 +235,14 @@ account_uploads() {
 EOF
 }
 
-render_default() {
+render_default() {  # [include_hash_bucket]
+  local hash_bucket=""
+  if [[ "${1:-}" == include_hash_bucket ]]; then
+    hash_bucket=$'# Allow hosted names up to the 253-byte DNS limit plus nginx hash entry overhead.\nserver_names_hash_bucket_size 512;\n'
+  fi
   cat <<EOF
 # Managed by Lpanel (lpanel-system render) — do not edit; changes are overwritten.
-map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
+${hash_bucket}map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
 
 # Unknown hostnames: answer ACME challenges (for hosted sites), drop everything else.
 server {
@@ -423,6 +441,7 @@ cmd_cloudflare_ips() (
   # Serialize with render so config validation/reload and cache promotion agree.
   exec 9>"$NGINX_DIR/.lpanel-system.lock"
   flock -x 9
+  secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
   local tmp ranges old_ranges target="$NGINX_DIR/lpanel-00-realip.conf" applied=0 committed=0 reload_attempted=0
   tmp="$(mktemp -d)"
   cleanup_cloudflare() {
@@ -465,10 +484,43 @@ cmd_cloudflare_ips() (
   log "Cloudflare IP ranges refreshed"
 )
 
+test_nginx_candidate() {
+  # Preserve nginx's normal path and include resolution while providing a
+  # private conf.d view that other nginx processes cannot see.
+  unshare --mount --propagation private -- python3 - "$1" "$NGINX_DIR" <<'PY'
+import os
+import subprocess
+import sys
+
+subprocess.run(["mount", "--bind", "--", *sys.argv[1:]], check=True)
+os.execvp("nginx", ["nginx", "-t", "-q"])
+PY
+}
+
+validate_render() {
+  local stage="$1" candidate="$1/conf.d" errors="$1/nginx-test.log" n
+  shift
+  cp -a -- "$NGINX_DIR/." "$candidate" || return 1
+  for n in "$@"; do
+    rm -f -- "$candidate/$n.conf" || return 1
+    if [[ -f "$stage/$n.conf" ]]; then
+      cp -p -- "$stage/$n.conf" "$candidate/" || return 1
+    fi
+  done
+  if test_nginx_candidate "$candidate" 2>"$errors"; then return 0; fi
+  # Let nginx resolve includes and directive contexts. If an administrator
+  # already set the HTTP hash bucket, retry with only their setting.
+  grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$errors" || return 1
+  render_default >"$stage/lpanel-00-default.conf" || return 1
+  cp -p -- "$stage/lpanel-00-default.conf" "$candidate/" || return 1
+  test_nginx_candidate "$candidate" 2>"$errors"
+}
+
 cmd_render() (
   exec 9>"$NGINX_DIR/.lpanel-system.lock"
   flock -x 9
-  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" "$NGINX_LOG_DIR/domains"
+  secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
+  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge"
   local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
   local stage bak ranges n old_ranges applied=0 committed=0 cache_changed=0 reload_attempted=0 action=start downloaded=0
   stage="$(mktemp -d)"
@@ -482,7 +534,7 @@ cmd_render() (
     rm -rf -- "$stage" "$bak"
   }
   trap cleanup_render EXIT
-  render_default >"$stage/lpanel-00-default.conf"
+  render_default include_hash_bucket >"$stage/lpanel-00-default.conf"
   render_panel   >"$stage/lpanel-panel.conf"
   render_landing >"$stage/lpanel-landing.conf"
   render_mail    >"$stage/lpanel-mail.conf"
@@ -502,6 +554,18 @@ cmd_render() (
     log "Cloudflare ranges unavailable; no proxy IPs trusted until the next refresh"
     : >"$stage/ips"
     render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+  fi
+
+  # Activation already holds this lock. A standalone render acquires it
+  # before validating so agent changes and restarts cannot race publication.
+  if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then
+    lock_panel_config inherited || return 1
+  else
+    lock_panel_config acquire || return 1
+  fi
+  if ! validate_render "$stage" "${names[@]}"; then
+    if [[ -f "$stage/nginx-test.log" ]]; then cat "$stage/nginx-test.log" >&2; fi
+    die "could not validate the nginx candidate; live config kept"
   fi
 
   for n in "${names[@]}"; do
