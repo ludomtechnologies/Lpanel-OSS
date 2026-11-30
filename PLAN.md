@@ -197,17 +197,27 @@ Added in M12–M17:
 
 ## M3 — Databases (agent)
 
-- [ ] **T3.1 MariaDB ops**
-  Use `mysql_async` over the root Unix socket (no passwords in argv). Ops: `db.create` (database plus user `@localhost` with full rights on that database only), `db.delete`, `db.set_password` and `db.list`. Identifiers are validated, then backtick-quoted. Password literals are escaped by the library.
-  *Done when:* unit tests cover the generated SQL, with a trait seam so no live server is needed.
+- [ ] **T3.1 DB create/delete**
+  Use `mysql_async` over the root Unix socket (no passwords in argv), behind a trait seam so no live server is needed. Ops: `db.create` (database plus user `@localhost` with full rights on that database only) and `db.delete`. Identifiers are validated, forced to the `<account>_` prefix so a tenant cannot name or reach another account's database, then backtick-quoted. Password literals are escaped by the library. `db.create` cleans up the database if creating the user or the grant fails; `db.delete` acts only on databases owned by the requesting account.
+  *Done when:* unit tests cover the generated SQL, cross-account rejection, and cleanup after a partial create.
+
+- [ ] **T3.2 DB password, list and account cleanup**
+  Ops: `db.set_password` and `db.list`, both scoped to the owning account. Account deletion drops that account's databases and users (hook into the existing account-deletion flow).
+  *Done when:* unit tests cover the generated SQL, cross-account rejection for both ops, and the account-deletion hook.
 
 ## M4 — SSL for hosted sites (agent)
 
-- [ ] **T4.1 ACME issue**
-  `ssl.issue` for a site's domain and aliases using `instant-acme` with HTTP-01 through the shared ACME webroot. The directory URL is configurable, and dev/test defaults to Let's Encrypt staging. Store the key with mode 0600, then re-render the vhost with HTTPS inside `ConfigTxn`. Return `expires_at`.
+- [ ] **T4.1 ACME client core**
+  ACME issuance using `instant-acme` behind a trait seam, with HTTP-01 through the shared ACME webroot. The directory URL is configurable, and dev/test defaults to Let's Encrypt staging. Persist the ACME account key with mode 0600. Challenge files are written only by the agent (not tenant-writable) and removed after success or failure. Issued certificate and key go to a private staging location only; no vhost changes in this task.
+  *Done when:* tests against a mock ACME server cover issuance, challenge cleanup on failure, and key file modes.
 
-- [ ] **T4.2 Renewal**
-  `ssl.renew_due` renews any hosted-site certificate expiring within 30 days and returns a per-domain result list. Add `packaging/systemd/lpanel-renew.service` and `lpanel-renew.timer` (daily, randomized) that run `lpanel ssl renew`. `lpanel-activate` installs and enables every unit and timer in `packaging/systemd/` automatically, so no installer change is needed.
+- [ ] **T4.2 Certificate install**
+  `ssl.issue` for a site's domain and aliases: issue via T4.1, store the key with mode 0600 and the certificate, then re-render the vhost with HTTPS inside `ConfigTxn`. Return `expires_at`. Site deletion removes the site's certificate and key.
+  *Done when:* tests show a failed apply rolls back to the HTTP-only vhost and leaves no new key/cert installed, plus a site-delete cleanup test.
+
+- [ ] **T4.3 Renewal**
+  `ssl.renew_due` renews any hosted-site certificate expiring within 30 days and returns a per-domain result list. Changing a site's aliases (T2.4) triggers a reissue covering the new name set. Add `packaging/systemd/lpanel-renew.service` and `lpanel-renew.timer` (daily, randomized) that run `lpanel ssl renew`. `lpanel-activate` installs and enables every unit and timer in `packaging/systemd/` automatically, so no installer change is needed.
+  *Done when:* tests cover due/not-due selection, per-domain results with one failure not blocking others, and reissue after an alias change.
 
 ## M5 — API foundation *(parallel OK with M1–M4 once T1.1 is merged)*
 
