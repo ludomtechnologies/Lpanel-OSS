@@ -95,6 +95,17 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
     }),
+    ("site.set_php", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::SetPhp, params, deadline))
+    }),
+    ("site.set_aliases", |ops, params, deadline| {
+        Box::pin(site::dispatch(
+            ops,
+            site::Action::SetAliases,
+            params,
+            deadline,
+        ))
+    }),
 ];
 
 impl Operations {
@@ -335,7 +346,7 @@ pub(crate) async fn restart_has_settled(
     match settled_service_state(runner, unit, false).await {
         Some(ServiceState::Active | ServiceState::Inactive) => true,
         Some(ServiceState::Failed) => allow_failed,
-        None => false,
+        Some(ServiceState::Settling) | None => false,
     }
 }
 
@@ -344,6 +355,15 @@ pub(crate) enum ServiceState {
     Active,
     Inactive,
     Failed,
+    Settling,
+}
+
+pub(crate) fn systemd_job_pending(job: &str, active_state: &str) -> bool {
+    !job.is_empty()
+        || matches!(
+            active_state,
+            "activating" | "deactivating" | "reloading" | "refreshing"
+        )
 }
 
 pub(crate) async fn settled_service_state(
@@ -364,8 +384,17 @@ pub(crate) async fn settled_service_state(
     command = command.args(["--", unit]);
     let output = runner.run(&command).await.ok()?;
     let properties = std::str::from_utf8(&output.stdout).ok()?;
-    if !output.status.success() || !properties.lines().any(|line| line == "Job=") {
+    if !output.status.success() {
         return None;
+    }
+    let job = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("Job="))?;
+    let active_state = properties
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))?;
+    if systemd_job_pending(job, active_state) {
+        return Some(ServiceState::Settling);
     }
     if require_main_notify
         && (!properties.lines().any(|line| line == "Type=notify")
@@ -373,10 +402,7 @@ pub(crate) async fn settled_service_state(
     {
         return None;
     }
-    match properties
-        .lines()
-        .find_map(|line| line.strip_prefix("ActiveState="))?
-    {
+    match active_state {
         "active" => Some(ServiceState::Active),
         "inactive" => Some(ServiceState::Inactive),
         "failed" => Some(ServiceState::Failed),

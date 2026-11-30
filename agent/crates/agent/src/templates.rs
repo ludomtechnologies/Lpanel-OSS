@@ -74,54 +74,11 @@ impl<'a> SiteTemplates<'a> {
     }
 
     pub fn render_vhost(&self, suspended: bool) -> Result<RenderedConfig, ResponseError> {
-        let tls_dir = format!("/etc/lpanel/ssl/{}", self.domain);
-        let has_tls = self.has_tls(Path::new(&tls_dir)).map_err(|error| {
-            ResponseError::new(
-                ErrorCode::Internal,
-                format!("cannot inspect hosted TLS files: {error}"),
-            )
-        })?;
-        let log_stem = file_stem(&self.domain, ACCESS_LOG_SUFFIX);
-        let context = context! {
-            user => self.user,
-            domain => &self.domain,
-            aliases => &self.aliases,
-            tls_dir => has_tls.then_some(tls_dir),
-            docroot => docroot(self.user, &self.domain),
-            socket => self.socket(),
-            access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
-            error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
-        };
-        let mut env = template_environment();
-        env.add_template("site", NGINX_SITE).map_err(render_error)?;
-        let name = if suspended {
-            env.add_template("suspended", NGINX_SUSPENDED)
-                .map_err(render_error)?;
-            "suspended"
-        } else {
-            "site"
-        };
-        let contents = env
-            .get_template(name)
-            .and_then(|template| template.render(context))
-            .map_err(render_error)?;
-        Ok(RenderedConfig {
-            path: vhost_path(&self.domain),
-            contents,
-        })
+        render_vhost(self.fs, self.user, &self.domain, &self.aliases, suspended)
     }
 
     pub fn render_pool(&self) -> Result<RenderedConfig, ResponseError> {
-        let contents = template_environment()
-            .render_str(
-                PHP_POOL,
-                context! { user => self.user, home => self.home(), socket => self.socket() },
-            )
-            .map_err(render_error)?;
-        Ok(RenderedConfig {
-            path: pool_path(self.user, self.php),
-            contents,
-        })
+        render_php_pool(self.user, self.php)
     }
 
     pub(crate) fn domain(&self) -> &str {
@@ -131,29 +88,80 @@ impl<'a> SiteTemplates<'a> {
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.domain.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
+}
 
-    fn home(&self) -> String {
-        format!("/home/{}", self.user)
-    }
+// Callers supply names already validated by the protocol or SiteTemplates.
+pub(crate) fn render_vhost(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+) -> Result<RenderedConfig, ResponseError> {
+    let tls_dir = format!("/etc/lpanel/ssl/{domain}");
+    let has_tls = has_tls(fs, Path::new(&tls_dir)).map_err(|error| {
+        ResponseError::new(
+            ErrorCode::Internal,
+            format!("cannot inspect hosted TLS files: {error}"),
+        )
+    })?;
+    let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
+    let context = context! {
+        user => user,
+        domain => domain,
+        aliases => aliases,
+        tls_dir => has_tls.then_some(tls_dir),
+        docroot => docroot(user, domain),
+        socket => php_socket(user),
+        access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
+        error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
+    };
+    let mut env = template_environment();
+    env.add_template("site", NGINX_SITE).map_err(render_error)?;
+    let name = if suspended {
+        env.add_template("suspended", NGINX_SUSPENDED)
+            .map_err(render_error)?;
+        "suspended"
+    } else {
+        "site"
+    };
+    let contents = env
+        .get_template(name)
+        .and_then(|template| template.render(context))
+        .map_err(render_error)?;
+    Ok(RenderedConfig {
+        path: vhost_path(domain),
+        contents,
+    })
+}
 
-    fn socket(&self) -> String {
-        format!("/run/php/lp-{}.sock", self.user)
-    }
+pub(crate) fn render_php_pool(user: &str, php: &str) -> Result<RenderedConfig, ResponseError> {
+    let contents = template_environment()
+        .render_str(
+            PHP_POOL,
+            context! { user => user, home => format!("/home/{user}"), socket => php_socket(user) },
+        )
+        .map_err(render_error)?;
+    Ok(RenderedConfig {
+        path: pool_path(user, php),
+        contents,
+    })
+}
 
-    fn has_tls(&self, directory: &Path) -> io::Result<bool> {
-        for (name, forbidden_mode) in [("fullchain.pem", 0o022), ("privkey.pem", 0o077)] {
-            match self
-                .fs
-                .open_trusted_file(&directory.join(name), forbidden_mode)
-            {
-                Ok(file) if file.metadata()?.len() > 0 => (),
-                Ok(_) => return Ok(false),
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error),
-            }
+fn php_socket(user: &str) -> String {
+    format!("/run/php/lp-{user}.sock")
+}
+
+fn has_tls(fs: &FsRoot, directory: &Path) -> io::Result<bool> {
+    for (name, forbidden_mode) in [("fullchain.pem", 0o022), ("privkey.pem", 0o077)] {
+        match fs.open_trusted_file(&directory.join(name), forbidden_mode) {
+            Ok(file) if file.metadata()?.len() > 0 => (),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         }
-        Ok(true)
     }
+    Ok(true)
 }
 
 pub(crate) fn docroot(user: &str, domain: &str) -> String {

@@ -424,6 +424,7 @@ async fn live_rollback_keeps_the_journal_if_restart_is_unconfirmed() {
             output(0), // validate restored config
             active(),
             output(1), // rollback reload fails
+            active(),  // settle before the fallback
             output(0), // fallback restart exits successfully, but the unit fails
             Output {
                 stdout: b"ActiveState=failed\nJob=\n".to_vec(),
@@ -436,7 +437,7 @@ async fn live_rollback_keeps_the_journal_if_restart_is_unconfirmed() {
         if matches!(failures.as_slice(), [ConfigError::ServiceUnsettled(_)])));
     let calls = runner.calls();
     assert_eq!(calls[7].args, ["reload", "nginx.service"]);
-    assert_eq!(calls[8].args, ["restart", "nginx.service"]);
+    assert_eq!(calls[9].args, ["restart", "nginx.service"]);
     assert!(!fixture.path(HOSTED_SITE).exists());
     assert_eq!(fixture.fs.journals().unwrap().len(), 1);
     let errors = health.report().await.service_errors;
@@ -446,6 +447,104 @@ async fn live_rollback_keeps_the_journal_if_restart_is_unconfirmed() {
             .message
             .contains("no confirmed restart completion")
     );
+}
+
+#[tokio::test]
+async fn alias_commit_failure_restarts_nginx_when_the_restored_generation_does_not_load() {
+    for retry_on_startup in [false, true] {
+        let fixture = Fixture::new();
+        let old_vhost = b"server_name new.example.com old.example.com;\n";
+        fs::write(fixture.path(HOSTED_SITE), old_vhost).unwrap();
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        txn.stage(
+            HOSTED_SITE,
+            b"server_name new.example.com;\n",
+            0o644,
+            fixture.owner,
+        )
+        .unwrap();
+        txn.nginx_alias_update();
+        txn.test(command("/usr/sbin/nginx", &["-t"]));
+        txn.reload_for(
+            Command::new("/usr/bin/systemctl", Duration::from_millis(300))
+                .args(["reload", "nginx.service"]),
+            [HOSTED_SITE],
+        )
+        .unwrap();
+
+        let active = || Output {
+            stdout: b"ActiveState=active\nJob=\n".to_vec(),
+            ..output(0)
+        };
+        let runner = Arc::new(HostedRunner::new(
+            fixture.dir.path(),
+            [
+                output(0), // validate baseline
+                output(0), // validate candidate
+                output(0), // snapshot activity
+                active(),
+                output(0), // load candidate
+                active(),
+                output(0), // validate restored files
+                active(),
+                output(0), // successful signal, stale live generation
+                active(),
+                output(i32::from(retry_on_startup)), // live restart fallback
+            ]
+            .into_iter()
+            .chain(
+                retry_on_startup
+                    .then(|| {
+                        [
+                            output(0),
+                            active(),
+                            output(1),
+                            active(),
+                            output(0),
+                            active(),
+                        ]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain((!retry_on_startup).then(active)),
+        ));
+        let old_generation = nginx_generation(&fixture.fs).unwrap();
+        let commit_runner = runner.clone();
+        let health = RecoveryHealth::default();
+        let error = txn
+            .apply_inner(runner.as_ref(), deadline(), &health, move |fs, path| {
+                let candidate = nginx_generation(fs)?;
+                assert_eq!(
+                    commit_runner.services.served_generations().last(),
+                    Some(&candidate)
+                );
+                commit_runner.services.reject_nginx_reloads(1);
+                Err(journal_error(
+                    path,
+                    io::Error::other("injected commit failure"),
+                ))
+            })
+            .await
+            .unwrap_err();
+
+        assert_eq!(fs::read(fixture.path(HOSTED_SITE)).unwrap(), old_vhost);
+        assert_eq!(runner.calls()[10].args, ["restart", "nginx.service"]);
+        if retry_on_startup {
+            assert!(matches!(error, ConfigError::Rollback { .. }));
+            assert!(!fixture.fs.journals().unwrap().is_empty());
+            let report = recover(fixture.fs.clone(), runner.clone()).await;
+            assert!(report.service_errors.is_empty(), "{report:?}");
+            assert_eq!(runner.calls()[15].args, ["restart", "nginx.service"]);
+        } else {
+            assert!(health.report().await.service_errors.is_empty());
+        }
+        assert_eq!(
+            runner.services.served_generations().last(),
+            Some(&old_generation)
+        );
+        assert!(fixture.fs.journals().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

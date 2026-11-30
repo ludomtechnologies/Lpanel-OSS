@@ -2,7 +2,6 @@ use std::{
     env, fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
     path::{Component, Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -121,18 +120,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
     let _state_lock = fs.lock_agent_state()?;
-    let recovery =
-        lpanel_agent::config_txn::recover(fs, Arc::new(lpanel_agent::command::RealRunner)).await;
-    if !recovery.service_errors.is_empty() {
+    let health = lpanel_agent::config_txn::RecoveryHealth::recover_at_startup(
+        &fs,
+        &lpanel_agent::command::RealRunner,
+    )
+    .await;
+    if health.is_degraded().await {
         tracing::warn!(
-            errors = recovery.service_errors.len(),
             "serving with degraded recovery health; inspect system.info health.recovery_errors"
         );
     }
 
     let listener = bind_socket(path, user.gid.as_raw()).await?;
     tracing::info!(socket = %path.display(), allowed_uid = user.uid.as_raw(), "listening on agent socket");
-    let health = lpanel_agent::config_txn::RecoveryHealth::new(recovery);
     lpanel_agent::serve_with_recovery(listener, user.uid.as_raw(), health).await?;
     Ok(())
 }

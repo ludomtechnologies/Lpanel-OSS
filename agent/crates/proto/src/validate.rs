@@ -213,25 +213,66 @@ pub fn site_create_params<'a>(
             "expected only user, domain, php and optional aliases",
         ));
     }
-    let aliases = match params.get("aliases") {
-        None => Vec::new(),
-        Some(Value::Array(aliases)) => aliases
-            .iter()
-            .map(|alias| {
-                alias
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("aliases: expected an array of domain strings"))
-            })
-            .collect::<Result<_, _>>()?,
-        _ => return Err(invalid("aliases: expected an array of domain strings")),
-    };
+    let aliases = params
+        .get("aliases")
+        .map(alias_strings)
+        .transpose()?
+        .unwrap_or_default();
     Ok(SiteCreateParams {
         user,
         domain,
         aliases,
         php,
     })
+}
+
+pub fn site_set_php_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+    php_root: &Path,
+) -> Result<(&'a str, String, &'a str), ResponseError> {
+    let php = params
+        .get("php")
+        .filter(|_| params.len() == 3)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected only user, domain and a string php parameter"))?;
+    let (user, domain) = site_identity(params, passwd_path)?;
+    let domain = normalize_domain(domain)?;
+    php_version_at(php, php_root)?;
+    Ok((user, domain, php))
+}
+
+pub fn site_set_aliases_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<(&'a str, String, Vec<String>), ResponseError> {
+    let aliases = params
+        .get("aliases")
+        .filter(|_| params.len() == 3)
+        .ok_or_else(|| invalid("expected only user, domain and aliases parameters"))?;
+    let (user, domain) = site_identity(params, passwd_path)?;
+    let domain = domain_with_env(domain, &read_env)?;
+    let aliases = alias_strings(aliases)?
+        .into_iter()
+        .map(|alias| domain_with_env(&alias, &read_env))
+        .collect::<Result<_, _>>()?;
+    Ok((user, domain, aliases))
+}
+
+fn alias_strings(aliases: &Value) -> Result<Vec<String>, ResponseError> {
+    let invalid_aliases = || invalid("aliases: expected an array of domain strings");
+    aliases
+        .as_array()
+        .ok_or_else(invalid_aliases)?
+        .iter()
+        .map(|alias| {
+            alias
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(invalid_aliases)
+        })
+        .collect()
 }
 
 pub fn site_delete_params<'a>(

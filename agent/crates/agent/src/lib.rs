@@ -37,16 +37,26 @@ pub async fn serve_with_recovery(
     allowed_uid: u32,
     recovery: RecoveryHealth,
 ) -> io::Result<()> {
-    serve_with_context(
+    let ops = Arc::new(Operations {
+        fs: FsRoot::from_env()?,
+        runner: Arc::new(RealRunner),
+        recovery,
+    });
+    let retry = ops.clone();
+    let retry = tokio::spawn(async move {
+        retry
+            .recovery
+            .retry_services(&retry.fs, retry.runner.as_ref())
+            .await;
+    });
+    let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
-        Arc::new(Operations {
-            fs: FsRoot::from_env()?,
-            runner: Arc::new(RealRunner),
-            recovery,
-        }),
+        ops,
     )
-    .await
+    .await;
+    retry.abort();
+    result
 }
 
 #[cfg(test)]

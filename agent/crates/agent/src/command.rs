@@ -158,16 +158,22 @@ impl Drop for ProcessGroup {
 pub(crate) mod test_support {
     use super::*;
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         fs,
-        os::unix::net::UnixListener,
+        os::unix::fs::{PermissionsExt, symlink},
         path::{Path, PathBuf},
-        sync::Mutex,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+        task::JoinHandle,
     };
 
     use crate::{
         config_txn::{
-            NGINX_PROBE_CONFIG, NGINX_PROBE_SOCKET, nginx_generation, nginx_probe_config,
+            NGINX_PROBE_CONFIG, NGINX_PROBE_SOCKET, PHP_PROBE_DIR, PHP_PROBE_REQUEST,
+            nginx_generation, nginx_probe_config,
         },
         fs_root::FsRoot,
     };
@@ -176,10 +182,17 @@ pub(crate) mod test_support {
 
     pub(crate) struct HostedServices {
         root: PathBuf,
-        nginx: std::sync::Arc<Mutex<Nginx>>,
+        nginx: Arc<Mutex<Nginx>>,
         probe: tokio::task::JoinHandle<()>,
-        php: Mutex<Option<UnixListener>>,
+        php: Mutex<Option<PhpPool>>,
+        php_probes: Mutex<std::collections::HashMap<String, JoinHandle<()>>>,
         php_socket_unchanged: Mutex<bool>,
+        unresponsive_php: Mutex<HashSet<String>>,
+    }
+
+    struct PhpPool {
+        version: String,
+        _listener: UnixListener,
     }
 
     #[derive(Default)]
@@ -191,17 +204,14 @@ pub(crate) mod test_support {
 
     impl HostedServices {
         pub(crate) fn new(root: &Path) -> Self {
-            use tokio::{
-                io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-                net::UnixListener,
-            };
+            use tokio::io::{AsyncBufReadExt, BufReader};
 
             let config = root.join(NGINX_PROBE_CONFIG.trim_start_matches('/'));
             if !config.exists() {
                 fs::create_dir_all(config.parent().unwrap()).unwrap();
                 fs::write(config, nginx_probe_config(INITIAL_GENERATION)).unwrap();
             }
-            let nginx = std::sync::Arc::new(Mutex::new(Nginx {
+            let nginx = Arc::new(Mutex::new(Nginx {
                 generation: nginx_generation(&FsRoot::new(root).unwrap()).unwrap(),
                 ..Nginx::default()
             }));
@@ -211,6 +221,10 @@ pub(crate) mod test_support {
                 .private_directory(Path::new(NGINX_PROBE_SOCKET).parent().unwrap())
                 .unwrap();
             let listener = UnixListener::bind(socket).unwrap();
+            let proc = root.join("proc");
+            let master = proc.join(std::process::id().to_string());
+            fs::create_dir_all(&master).unwrap();
+            symlink("/proc/self/fd", master.join("fd")).unwrap();
             let state = nginx.clone();
             let probe = tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
@@ -238,7 +252,9 @@ pub(crate) mod test_support {
                 nginx,
                 probe,
                 php: Mutex::new(None),
+                php_probes: Mutex::default(),
                 php_socket_unchanged: Mutex::new(false),
+                unresponsive_php: Mutex::default(),
             }
         }
 
@@ -254,6 +270,21 @@ pub(crate) mod test_support {
             *self.php_socket_unchanged.lock().unwrap() = true;
         }
 
+        pub(crate) fn leave_next_php_probe_unresponsive(&self, version: &str) {
+            self.unresponsive_php
+                .lock()
+                .unwrap()
+                .insert(version.to_owned());
+        }
+
+        pub(crate) fn php_version(&self) -> Option<String> {
+            self.php
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|pool| pool.version.clone())
+        }
+
         pub(crate) fn applied(&self, command: &Command, output: &Output) -> io::Result<()> {
             if !output.status.success()
                 || Path::new(&command.program)
@@ -262,7 +293,7 @@ pub(crate) mod test_support {
             {
                 return Ok(());
             }
-            let Some(("reload" | "try-restart" | "restart" | "stop", units)) = command
+            let Some(("reload" | "start" | "try-restart" | "restart" | "stop", units)) = command
                 .args
                 .split_first()
                 .and_then(|(operation, units)| Some((operation.to_str()?, units)))
@@ -294,17 +325,56 @@ pub(crate) mod test_support {
                 if *self.php_socket_unchanged.lock().unwrap() {
                     continue;
                 }
+                if operation == "reload" {
+                    let maps = self.root.join(format!("proc/{}/maps", std::process::id()));
+                    if maps.exists() {
+                        fs::write(&maps, [])?;
+                        fs::remove_file(&maps)?;
+                        fs::write(maps, b"new address space")?;
+                    }
+                }
                 let mut listener = self.php.lock().unwrap();
                 let socket = self.root.join("run/php/lp-alice.sock");
                 let pool = self
                     .root
                     .join(format!("etc/php/{version}/fpm/pool.d/lp-alice.conf"));
+                let probe = pool.with_file_name("lpanel-probe.conf");
+                let probe_socket = self
+                    .root
+                    .join(PHP_PROBE_DIR.trim_start_matches('/'))
+                    .join(format!("{version}.sock"));
+                let mut probes = self.php_probes.lock().unwrap();
+                if let Some(previous) = probes.remove(version) {
+                    previous.abort();
+                    fs::remove_file(&probe_socket)?;
+                }
+                if operation != "stop" && probe.exists() {
+                    let socket = UnixListener::bind(&probe_socket)?;
+                    fs::set_permissions(&probe_socket, fs::Permissions::from_mode(0o600))?;
+                    let unresponsive = self.unresponsive_php.lock().unwrap().remove(version);
+                    let worker = tokio::spawn(serve_php_probe(socket, unresponsive));
+                    probes.insert(version.to_owned(), worker);
+                }
                 if operation != "stop" && pool.exists() {
-                    if listener.is_none() {
+                    if let Some(owner) = listener.as_ref() {
+                        if owner.version != version {
+                            return Err(io::Error::other(
+                                "PHP-FPM socket still belongs to another version",
+                            ));
+                        }
+                    } else {
                         fs::create_dir_all(socket.parent().unwrap())?;
-                        *listener = Some(UnixListener::bind(socket)?);
+                        *listener = Some(PhpPool {
+                            version: version.to_owned(),
+                            // Tenant workers are busy and never service probe requests.
+                            _listener: UnixListener::bind(socket)?,
+                        });
                     }
-                } else if listener.take().is_some() {
+                } else if listener
+                    .as_ref()
+                    .is_some_and(|owner| owner.version == version)
+                {
+                    *listener = None;
                     fs::remove_file(socket)?;
                 }
             }
@@ -312,9 +382,34 @@ pub(crate) mod test_support {
         }
     }
 
+    async fn serve_php_probe(listener: UnixListener, unresponsive: bool) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            // Connection-only probes close without sending FastCGI data.
+            let mut request = [0; PHP_PROBE_REQUEST.len()];
+            if stream.read_exact(&mut request).await.is_err() {
+                continue;
+            }
+            assert_eq!(request, PHP_PROBE_REQUEST);
+            if unresponsive {
+                // The socket accepts connections even when no worker replies.
+                let _ = stream.read_u8().await;
+                continue;
+            }
+            let response = b"Content-Type: text/plain; charset=UTF-8\r\n\r\nlpanel-ready";
+            let mut record = vec![1, 6, 0, 1, 0, u8::try_from(response.len()).unwrap(), 0, 0];
+            record.extend_from_slice(response);
+            record.extend_from_slice(&[1, 3, 0, 1, 0, 8, 0, 0]);
+            record.extend_from_slice(&[0; 8]);
+            let _ = stream.write_all(&record).await;
+        }
+    }
+
     impl Drop for HostedServices {
         fn drop(&mut self) {
             self.probe.abort();
+            for worker in self.php_probes.get_mut().unwrap().values() {
+                worker.abort();
+            }
         }
     }
 
@@ -352,7 +447,10 @@ pub(crate) mod test_support {
             Box::pin(async move {
                 let mut script = self.script.lock().unwrap();
                 script.calls.push(command.clone());
-                script.results.pop_front().expect("unexpected command")
+                script
+                    .results
+                    .pop_front()
+                    .unwrap_or_else(|| panic!("unexpected command {command:?}"))
             })
         }
     }

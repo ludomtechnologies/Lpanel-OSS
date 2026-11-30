@@ -566,8 +566,8 @@ async fn suspension_requires_a_settled_active_nginx_after_restart() {
 }
 
 #[tokio::test]
-async fn rollback_defers_to_recovery_if_nginx_has_an_outstanding_job() {
-    let fixture = Fixture::new([0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+async fn rollback_waits_for_an_outstanding_nginx_restart_and_reloads_in_the_same_call() {
+    let fixture = Fixture::new([0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]);
     fixture.create().await;
     fixture.site();
     let reply = fixture
@@ -575,21 +575,17 @@ async fn rollback_defers_to_recovery_if_nginx_has_an_outstanding_job() {
         .await;
 
     assert!(reply["error"].is_object(), "{reply}");
-    assert_eq!(fixture.calls().len(), 8);
+    assert_eq!(fixture.calls().len(), 11);
     assert_eq!(fixture.calls()[7][1], "show");
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
     assert_eq!(fixture.expiry(), shadow_line(""));
-    assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
-
-    let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
-    assert!(report.service_errors.is_empty());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
-    assert_eq!(fixture.calls()[9][1], "show");
+    assert_eq!(fixture.calls()[8][1], "show");
     assert_eq!(
-        fixture.calls()[10],
-        ["/usr/bin/systemctl", "restart", "nginx.service"]
+        fixture.calls()[9],
+        ["/usr/bin/systemctl", "reload", "nginx.service"]
     );
-    assert_eq!(fixture.calls()[11][1], "show");
+    assert_eq!(fixture.calls()[10][1], "show");
 }
 
 #[tokio::test]
