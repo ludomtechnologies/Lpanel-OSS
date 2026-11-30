@@ -136,3 +136,11 @@ When you finish a task, reply with:
 2. Commands run and their results
 3. Security-relevant decisions
 4. Follow-ups / open questions
+
+### Review threat model (rule 5 and P-levels)
+- Rule 5 fails only when a transaction lacks backup, validation, verified apply, or rollback for a
+  change Lpanel itself makes, or when a Lpanel-caused failure can leave live config uncommitted.
+- Races that require a concurrent actor outside Lpanel during a transaction (an admin editing
+  /etc files or Unix databases, a daemon restarted by something else, a package removed mid-run)
+  are P3 follow-ups, not blocking — unless they let a tenant gain access or affect another tenant.
+- Anything a TENANT can trigger stays blocking at its normal level.
