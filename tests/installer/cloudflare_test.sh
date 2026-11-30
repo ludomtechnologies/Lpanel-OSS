@@ -159,12 +159,17 @@ source <(sed -n '/^# Keep these helpers/,/^case / { /^case /!p; }' "$ROOT/script
 source "$ROOT/scripts/lpanel-update-lock"
 AGENT_STATE="$test_tmp/agent-state"
 NGINX_DIR="$test_tmp/nginx"; NGINX_LOG_DIR="$test_tmp/nginx-log"
+NGINX_MAIN_CONFIG="$test_tmp/nginx.conf"
 NGINX_PROBE_CONFIG="$test_tmp/nginx-probe.conf"
 NGINX_PROBE_DIR="$test_tmp/run/lpanel-nginx"
-NGINX_UNIT_DROPIN="$test_tmp/systemd/nginx.service.d/50-lpanel-probe.conf"
+NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
+nginx_journal="$NGINX_RENDER_JOURNAL"
 ACME_ROOT="$test_tmp/acme"; LE="$test_tmp/certs"
 SYSTEM_SSL="$test_tmp/system-ssl"
 mkdir -p "$NGINX_DIR" "$LE" "$test_tmp/run"
+printf '# main nginx config\nevents {}\nhttp {}\n' >"$NGINX_MAIN_CONFIG"
+chmod 0640 "$NGINX_MAIN_CONFIG"
+cp -p "$NGINX_MAIN_CONFIG" "$test_tmp/original-nginx.conf"
 PANEL="$PANEL_DOMAIN"; ADMIN="$ADMIN_DOMAIN"; MAIL="$MAIL_HOST"; LANDING="$LANDING_DOMAIN"
 ACCOUNT="$ACCOUNT_DOMAIN"; ACCOUNT_API=unix:/run/lpanel-account/api.sock
 ACCOUNT_WEB=127.0.0.1:8201; API=127.0.0.1:8090
@@ -172,6 +177,7 @@ PREFIX="$test_tmp/prefix"; SNAKE_CERT="$test_tmp/snake.crt"; SNAKE_KEY="$test_tm
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 NGINX_FAIL=0; NGINX_LIVE_FAIL=0; RELOAD_FAIL=0; RELOAD_IGNORED=0
 NGINX_ACTIVE=1; PROBE_WRONG_GENERATION=0
+NAMESPACE_MODE=isolated
 default_conf="$NGINX_DIR/lpanel-00-default.conf"
 ADMIN_HASH_CONF=""
 ADMIN_HASH_VALID=1
@@ -190,7 +196,10 @@ nginx() {
   printf '%snginx %s\n' "${NGINX_TEST_DIR:+candidate }" "$*" >>"$test_tmp/services"
   [[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]] || return 1
   [[ "$NGINX_FAIL" == 0 ]] || return 1
-  [[ "$NGINX_LIVE_FAIL" == 0 || -n "${NGINX_TEST_DIR:-}" ]] || return 1
+  if [[ "$NGINX_LIVE_FAIL" == 1 && -z "${NGINX_TEST_DIR:-}" && -f "$NGINX_PROBE_CONFIG" ]] &&
+      ! cmp -s "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"; then
+    return 1
+  fi
   if [[ -n "$ADMIN_HASH_CONF" ]] && grep -q '^server_names_hash_bucket_size ' "$config_dir/lpanel-00-default.conf"; then
     printf 'nginx: [emerg] "server_names_hash_bucket_size" directive is duplicate in %s:1\n' "$ADMIN_HASH_CONF" >&2
     return 1
@@ -205,33 +214,49 @@ nginx() {
     printf 'nginx: [warn] conflicting server name "%s" on 0.0.0.0:80, ignored\n' "$PANEL" >&2
   done
 }
-unshare() {
-  [[ $# == 8 && "$1 $2 $3 $4 $5 $6" == '--mount --propagation private -- python3 -' && "$8" == "$NGINX_DIR" ]] || return 2
-  local NGINX_TEST_DIR="$7"
+# shellcheck disable=SC1090
+source <(declare -f test_nginx_candidate | sed '1s/test_nginx_candidate/test_nginx_mount_syscalls/')
+test_nginx_candidate() {
+  if [[ "$NAMESPACE_MODE" != isolated ]]; then
+    test_nginx_mount_syscalls "$@"
+    return
+  fi
+  [[ "$3" == "$NGINX_MAIN_CONFIG" ]] || return 1
+  grep -Fxq 'worker_shutdown_timeout 30s;' "$2" || return 1
+  local NGINX_TEST_DIR="$1"
   local probe="${NGINX_TEST_DIR%/*}/candidate-probe.conf"
-  grep -Fxq "include ${probe%.conf}.[c]onf;" "$NGINX_TEST_DIR/lpanel-00-default.conf" || return 2
-  grep -Fxq "    listen unix:${NGINX_TEST_DIR%/*}/probe.sock;" "$probe" || return 2
+  grep -Fxq "include ${probe%.conf}.[c]onf;" "$NGINX_TEST_DIR/lpanel-00-default.conf" || return 1
+  grep -Fxq "    listen unix:${NGINX_TEST_DIR%/*}/probe.sock;" "$probe" || return 1
   if [[ -n "$ADMIN_HASH_CONF" ]]; then
     # A restart reading the live tree during either test must see only the
     # administrator's directive, even when the candidate has a duplicate.
     if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then
       printf 'Duplicate hash bucket visible in live config during validation\n' >&2
-      return 2
+      return 1
     fi
-    cmp "$NGINX_DIR/zz-local.conf" "$NGINX_TEST_DIR/zz-local.conf" || return 2
+    cmp "$NGINX_DIR/zz-local.conf" "$NGINX_TEST_DIR/zz-local.conf" || return 1
   fi
-  nginx -t -q
+  nginx -t -q 2>"$4"
 }
 systemctl() {
   assert_config_locked || return 1
   printf 'systemctl %s\n' "$*" >>"$test_tmp/services"
   case "$1" in
+    show)
+      [[ "$*" == 'show --property=ActiveState --value nginx' ]] || return 1
+      printf '%s\n' "${NGINX_SERVICE_STATE:-active}"
+      ;;
     is-active) [[ "$NGINX_ACTIVE" == 1 ]] || return 3 ;;
     reload)
       [[ "$RELOAD_FAIL" == 0 ]] || return 1
       if [[ "$RELOAD_IGNORED" == 0 ]]; then cp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"; fi
+      if [[ -f "$test_tmp/kill-on-reload" ]]; then
+        rm "$test_tmp/kill-on-reload"
+        kill -KILL "$BASHPID"
+      fi
       ;;
     start|restart)
+      cmd_recover_nginx_boot 7<&- 8<&- || return 1
       NGINX_ACTIVE=1
       if [[ -f "$NGINX_PROBE_CONFIG" ]]; then
         cp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
@@ -255,29 +280,25 @@ for failure in candidate live probe; do
     probe) NGINX_ACTIVE=0; PROBE_WRONG_GENERATION=1 ;;
   esac
   if cmd_render; then exit 1; fi
-  [[ ! -e "$NGINX_PROBE_CONFIG" && ! -e "$NGINX_UNIT_DROPIN" && ! -e "$NGINX_PROBE_DIR" ]]
+  [[ ! -e "$NGINX_PROBE_CONFIG" && ! -e "$NGINX_PROBE_DIR" ]]
   [[ ! -e "$default_conf" ]]
+  cmp "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
+  [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
   if [[ "$failure" == probe ]]; then
     grep -Fxq 'systemctl stop nginx' "$test_tmp/services"
-    [[ "$(grep -Fxc 'systemctl daemon-reload' "$test_tmp/services")" == 2 ]]
-  else
-    if grep -Fxq 'systemctl daemon-reload' "$test_tmp/services"; then exit 1; fi
   fi
+  if grep -Fxq 'systemctl daemon-reload' "$test_tmp/services"; then exit 1; fi
   NGINX_FAIL=0; NGINX_LIVE_FAIL=0; NGINX_ACTIVE=1; PROBE_WRONG_GENERATION=0
 done
 : >"$test_tmp/services"
 cmd_render
+grep -Fxq 'worker_shutdown_timeout 30s;' "$NGINX_MAIN_CONFIG"
+[[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
 if grep -q '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf"; then exit 1; fi
 [[ ! -e "$CF_CACHE" ]]
 [[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]]
 grep -qx 'server_names_hash_bucket_size 512;' "$default_conf"
-grep -Fxq 'RuntimeDirectory=lpanel-nginx' "$NGINX_UNIT_DROPIN"
-grep -Fxq 'RuntimeDirectoryMode=0700' "$NGINX_UNIT_DROPIN"
-grep -Fxq 'RuntimeDirectoryPreserve=no' "$NGINX_UNIT_DROPIN"
-grep -Fxq 'KillMode=control-group' "$NGINX_UNIT_DROPIN"
-grep -Fxq 'SendSIGKILL=yes' "$NGINX_UNIT_DROPIN"
 [[ "$(stat -c '%u:%a' "$NGINX_PROBE_DIR")" == "$EUID:700" ]]
-if grep -Eq '^ExecStartPre=' "$NGINX_UNIT_DROPIN"; then exit 1; fi
 grep -Fxq "    listen unix:$NGINX_PROBE_DIR/probe.sock;" "$NGINX_PROBE_CONFIG"
 DOWNLOAD_MODE=good
 cmd_cloudflare_ips
@@ -383,20 +404,16 @@ cmp "$test_tmp/good-probe" "$NGINX_PROBE_CONFIG"
 cmp "$test_tmp/good-probe" "$test_tmp/served-probe"
 RELOAD_IGNORED=0
 
-# A failed file write after earlier replacements must also roll back the batch.
+# Interrupt a partial live write so recovery is exercised across processes.
 # shellcheck disable=SC1090
 source <(declare -f atomic_install | sed '1s/atomic_install/real_atomic_install/')
 atomic_install() {
-  if [[ -f "$test_tmp/fail-write" && "$2" == "$NGINX_DIR/lpanel-panel.conf" ]]; then
-    rm "$test_tmp/fail-write"
-    return 1
+  real_atomic_install "$@" || return 1
+  if [[ -f "$test_tmp/kill-on-write" && "$2" == "$default_conf" ]]; then
+    rm "$test_tmp/kill-on-write"
+    kill -KILL "$BASHPID"
   fi
-  real_atomic_install "$@"
 }
-touch "$test_tmp/fail-write"
-if cmd_render; then exit 1; fi
-cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
-cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
 
 # Upgrades secure existing 0644 logs before nginx runs.
 legacy_log="$NGINX_LOG_DIR/domains/example.test.access.log"
@@ -428,6 +445,348 @@ if cmd_render; then exit 1; fi
 NGINX_LIVE_FAIL=0
 cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
 [[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]]
+
+# Denied namespace or bind setup uses the same locked transaction. A failed
+# live test restores existing files and removes newly created vhosts.
+cat >"$test_tmp/mount-syscalls.py" <<'PY'
+import ctypes
+import errno
+from types import SimpleNamespace
+import subprocess
+import sys
+
+mode = sys.argv[1]
+sys.argv[:] = ["-", *sys.argv[2:]]
+source_dir, target_dir, source_main, target_main = [arg.encode() for arg in sys.argv[1:]]
+calls = []
+
+
+def result(expected, error=0):
+    def syscall(*args):
+        assert args == expected
+        calls.append(args)
+        ctypes.set_errno(error)
+        return -1 if error else 0
+    return syscall
+
+
+unshare = result((0x20000,), errno.EPERM if mode == "denied" else 0)
+mounts = [
+    result((None, b"/", None, 0x44000, None),
+           errno.EACCES if mode == "propagation-denied" else 0),
+    result((source_dir, target_dir, None, 0x1000, None)),
+    result((source_main, target_main, None, 0x1000, None),
+           {"bind-denied": errno.EPERM, "bind-failed": errno.ENOTDIR}.get(mode, 0)),
+]
+
+
+def mount(*args):
+    return mounts[len(calls) - 1](*args)
+
+
+def nginx(args):
+    assert len(calls) == 4
+    assert args == ["nginx", "-t", "-q"]
+    return SimpleNamespace(returncode=77 if mode == "nginx-failed" else 0)
+
+
+ctypes.CDLL = lambda *args, **kwargs: SimpleNamespace(unshare=unshare, mount=mount)
+subprocess.run = nginx
+exec(compile(sys.stdin.read(), "<nginx mount validation>", "exec"))
+PY
+cat >"$test_tmp/journal-fsync.py" <<'PY'
+import errno
+import os
+from pathlib import Path
+import sys
+
+failure, journal = map(Path, sys.argv[1:3])
+sys.argv[:] = ["-", *sys.argv[2:]]
+fsync = os.fsync
+unlink = Path.unlink
+phase = failure.read_text().strip()
+
+
+def fail_sync(fd):
+    path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    if failure.exists() and path == journal and (
+        phase == "commit" and (journal / "decision").stat().st_size
+        or phase == "apply" and (journal / "service").stat().st_size
+    ):
+        failure.unlink()
+        raise OSError(errno.EIO, f"injected nginx {phase} fsync failure")
+    fsync(fd)
+
+
+def fail_marker_unlink(path, *args, **kwargs):
+    if path == journal / "decision":
+        raise OSError(errno.EIO, "the decision slot may only be replaced")
+    return unlink(path, *args, **kwargs)
+
+
+os.fsync = fail_sync
+Path.unlink = fail_marker_unlink
+exec(compile(sys.stdin.read(), "<nginx render journal>", "exec"))
+PY
+cat >"$test_tmp/full-filesystem.py" <<'PY'
+import errno
+import os
+import sys
+
+sys.argv[:] = ["-", *sys.argv[1:]]
+source = compile(sys.stdin.read(), "<full filesystem>", "exec")
+
+
+def deny_allocation(event, args):
+    write = event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)
+    new_entry = event == "os.rename" and not os.path.lexists(args[1])
+    if write or new_entry or event in ("os.mkdir", "os.link", "os.symlink", "os.truncate"):
+        raise OSError(errno.ENOSPC, "all new block and inode allocations denied")
+
+
+sys.addaudithook(deny_allocation)
+exec(source)
+PY
+cat >"$test_tmp/backup-device.py" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+lstat = Path.lstat
+
+
+def remapped_device(path):
+    metadata = list(lstat(path))
+    if path.name.startswith(".lpanel-render-backup-"):
+        metadata[2] += 1
+    return os.stat_result(metadata)
+
+
+Path.lstat = remapped_device
+sys.argv[:] = ["-", *sys.argv[1:]]
+exec(compile(sys.stdin.read(), "<remapped backup device>", "exec"))
+PY
+python3() {
+  if [[ $# == 5 && "$1" == - && "$3" == "$NGINX_DIR" ]]; then
+    command python3 "$test_tmp/mount-syscalls.py" "$NAMESPACE_MODE" "${@:2}"
+  elif [[ $# == 3 && "$1" == - && "$2" == "$nginx_journal" && -f "$test_tmp/fail-journal-sync" ]]; then
+    command python3 "$test_tmp/journal-fsync.py" "$test_tmp/fail-journal-sync" "${@:2}"
+  elif [[ "$1" == - && -e "$nginx_journal" && -f "$test_tmp/full-filesystem" ]]; then
+    command python3 "$test_tmp/full-filesystem.py" "${@:2}"
+  elif [[ "${2:-}" == "$nginx_journal" && "${3:-}" == restore && -f "$test_tmp/remap-backup-device" ]]; then
+    command python3 "$test_tmp/backup-device.py" "${@:2}"
+  else
+    command python3 "$@"
+  fi
+}
+
+# Every new allocation fails once the journal has been prepared. Restoring
+# the old config and clearing the journal must still succeed.
+NAMESPACE_MODE=denied
+touch "$test_tmp/full-filesystem"
+: >"$test_tmp/services"
+if cmd_render >"$test_tmp/enospc-output" 2>&1; then exit 1; fi
+rm "$test_tmp/full-filesystem"
+grep -Fq 'all new block and inode allocations denied' "$test_tmp/enospc-output"
+[[ ! -e "$nginx_journal" && ! -e "${nginx_journal%.restart}.done" ]]
+[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 2 ]]
+if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
+cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
+cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
+cmp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
+
+cp "$NGINX_PROBE_CONFIG" "$test_tmp/good-probe"
+cp "$default_conf" "$test_tmp/good-default"
+rm "$NGINX_DIR/lpanel-panel.conf"
+ln -s "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
+rm "$NGINX_DIR/lpanel-account.conf"
+cp -p "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
+for NAMESPACE_MODE in denied propagation-denied bind-denied; do
+  NGINX_LIVE_FAIL=1
+  : >"$test_tmp/services"
+  if cmd_render >"$test_tmp/fallback-output" 2>&1; then exit 1; fi
+  grep -Fq 'checking config in place' "$test_tmp/fallback-output"
+  grep -Fq 'nginx rejected the new config' "$test_tmp/fallback-output"
+  [[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 3 ]]
+  if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
+  cmp "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
+  [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
+  cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
+  [[ "$(readlink "$NGINX_DIR/lpanel-panel.conf")" == "$test_tmp/good-panel" ]]
+  cmp "$test_tmp/good-default" "$default_conf"
+  cmp "$test_tmp/good-probe" "$test_tmp/served-probe"
+  cmp "$test_tmp/good-probe" "$NGINX_PROBE_CONFIG"
+  [[ ! -e "$NGINX_DIR/lpanel-account.conf" ]]
+  [[ ! -e "$nginx_journal" ]]
+done
+
+# A genuine ENOTDIR and an nginx failure with status 77 both fail closed.
+NGINX_LIVE_FAIL=0
+panel_inode="$(stat -c %i "$NGINX_DIR/lpanel-panel.conf")"
+for NAMESPACE_MODE in bind-failed nginx-failed; do
+  : >"$test_tmp/services"
+  if cmd_render >"$test_tmp/mount-output" 2>&1; then exit 1; fi
+  grep -Fq 'could not validate the nginx candidate' "$test_tmp/mount-output"
+  if [[ "$NAMESPACE_MODE" == bind-failed ]]; then
+    grep -Fq 'bind nginx main config: Not a directory' "$test_tmp/mount-output"
+  fi
+  [[ "$(cat "$test_tmp/services")" == 'nginx -t -q' ]]
+  [[ "$(stat -c %i "$NGINX_DIR/lpanel-panel.conf")" == "$panel_inode" ]]
+done
+NAMESPACE_MODE=syscalls-ok
+test_nginx_mount_syscalls "$NGINX_DIR" "$NGINX_MAIN_CONFIG" "$NGINX_MAIN_CONFIG" "$test_tmp/mount-output"
+
+# With no journal the start hook returns even while another task holds
+# the configuration lock.
+(lock_panel_config acquire && cmd_recover_nginx_boot 8<&-)
+
+# A start already past ExecStartPre can still be reading live files.
+cp "$NGINX_PROBE_CONFIG" "$test_tmp/before-start"
+: >"$test_tmp/services"
+if NGINX_SERVICE_STATE=activating cmd_render >"$test_tmp/starting-output" 2>&1; then exit 1; fi
+grep -Fq 'nginx is changing state' "$test_tmp/starting-output"
+if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
+[[ ! -e "$nginx_journal" ]]
+cmp "$test_tmp/before-start" "$test_tmp/served-probe"
+cmp "$test_tmp/before-start" "$NGINX_PROBE_CONFIG"
+
+# A killed fallback leaves a durable rollback record. An intact backup
+# copied to another inode is valid. Same-size content changes are rejected.
+NAMESPACE_MODE=denied
+default_inode="$(stat -c %i "$default_conf")"
+touch "$test_tmp/kill-on-write"
+: >"$test_tmp/services"
+if { TMPDIR="$test_tmp" cmd_render; } >"$test_tmp/killed-write-output" 2>&1; then exit 1; fi
+[[ -f "$nginx_journal/files" && ! -s "$nginx_journal/service" ]]
+[[ "$(stat -c %i "$default_conf")" != "$default_inode" ]]
+if (lock_panel_config acquire); then exit 1; fi
+backup="$NGINX_DIR/.lpanel-render-backup-${default_conf##*/}.bak"
+cp -p "$backup" "$test_tmp/intact-backup"
+cp -p "$backup" "$NGINX_DIR/backup-copy"
+printf X | dd of="$NGINX_DIR/backup-copy" bs=1 count=1 conv=notrunc status=none
+mv -fT "$NGINX_DIR/backup-copy" "$backup"
+if cmd_recover_nginx_boot >"$test_tmp/corrupt-output" 2>&1; then exit 1; fi
+grep -Fq 'Corrupt nginx rollback backup' "$test_tmp/corrupt-output"
+[[ -d "$nginx_journal" && "$(stat -c %i "$default_conf")" != "$default_inode" ]]
+cp -p "$test_tmp/intact-backup" "$NGINX_DIR/backup-copy"
+mv -fT "$NGINX_DIR/backup-copy" "$backup"
+[[ "$(stat -c %i "$backup")" != "$default_inode" ]]
+
+# Replay after a second interruption that consumed some backup links.
+# shellcheck disable=SC1090
+source <(declare -f nginx_render_journal | sed '1s/nginx_render_journal/real_nginx_render_journal/')
+nginx_render_journal() {
+  real_nginx_render_journal "$@" || return 1
+  if [[ "$1" == restore && -f "$test_tmp/kill-after-restore" ]]; then
+    rm "$test_tmp/kill-after-restore"
+    kill -KILL "$BASHPID"
+  fi
+}
+touch "$test_tmp/kill-after-restore"
+touch "$test_tmp/remap-backup-device"
+if cmd_recover_nginx_boot >"$test_tmp/killed-restore-output" 2>&1; then exit 1; fi
+rm "$test_tmp/remap-backup-device"
+[[ -d "$nginx_journal" && "$(stat -c %i "$default_conf")" != "$default_inode" ]]
+NGINX_FAIL=1
+if cmd_recover_nginx_boot; then exit 1; fi
+[[ -d "$nginx_journal" ]]
+NGINX_FAIL=0
+cmd_recover_nginx_boot
+[[ ! -e "$nginx_journal" ]]
+if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
+cmp "$test_tmp/good-default" "$default_conf"
+cmp "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
+cmp "$test_tmp/good-probe" "$NGINX_PROBE_CONFIG"
+
+# The start hook waits for a busy renderer even when the service was
+# previously active. Recovery itself leaves the start to systemd.
+touch "$test_tmp/kill-on-write"
+if { TMPDIR="$test_tmp" cmd_render; } >"$test_tmp/killed-write-output" 2>&1; then exit 1; fi
+[[ -f "$nginx_journal/active" && ! -s "$nginx_journal/service" ]]
+NGINX_ACTIVE=0
+rm "$test_tmp/served-probe"
+rmdir "$NGINX_PROBE_DIR"
+: >"$test_tmp/services"
+(
+  lock_panel_config acquire system-nginx
+  cmd_recover_nginx_boot 8<&- &
+  boot_pid=$!
+  sleep 0.3
+  kill -0 "$boot_pid"
+  [[ -e "$nginx_journal" ]]
+  flock -u 8
+  wait "$boot_pid"
+)
+[[ ! -e "$nginx_journal" && -d "$NGINX_PROBE_DIR" ]]
+[[ "$(cat "$test_tmp/services")" == 'nginx -t -q' && ! -e "$test_tmp/served-probe" ]]
+cp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
+cmp "$test_tmp/good-probe" "$test_tmp/served-probe"
+NGINX_ACTIVE=1
+
+# A pre-existing main-context value is updated once, preserving the comments
+# and unrelated directives on the same line and across multiple lines.
+cat >"$NGINX_MAIN_CONFIG" <<'EOF'
+# worker_shutdown_timeout 90s;
+http { map $host $mapped { worker_shutdown_timeout untouched; } }
+env 'NAME=worker_shutdown_timeout 90s;'; worker_shutdown_timeout # keep this comment
+  60s; events {}
+EOF
+sed 's/^  60s;/  30s;/' "$NGINX_MAIN_CONFIG" >"$test_tmp/expected-nginx.conf"
+NAMESPACE_MODE=bind-denied
+: >"$test_tmp/services"
+cmd_render
+cmp "$test_tmp/expected-nginx.conf" "$NGINX_MAIN_CONFIG"
+cmp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
+grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
+main_inode="$(stat -c %i "$NGINX_MAIN_CONFIG")"
+NAMESPACE_MODE=denied
+: >"$test_tmp/services"
+cmd_render
+cmp "$test_tmp/expected-nginx.conf" "$NGINX_MAIN_CONFIG"
+[[ "$(stat -c %i "$NGINX_MAIN_CONFIG")" == "$main_inode" ]]
+grep -Fxq 'systemctl reload nginx' "$test_tmp/services"
+
+# A reload can take effect before a killed renderer commits. Recovery must
+# restore the old files and verify that nginx serves their generation again.
+cp "$NGINX_PROBE_CONFIG" "$test_tmp/before-interrupted-reload"
+mv "$CF_CACHE" "$test_tmp/before-interrupted-cache"
+touch "$test_tmp/kill-on-reload"
+: >"$test_tmp/services"
+if { TMPDIR="$test_tmp" cmd_render; } >"$test_tmp/killed-reload-output" 2>&1; then exit 1; fi
+[[ -s "$nginx_journal/service" ]]
+[[ ! -e "$CF_CACHE" ]]
+if cmp -s "$test_tmp/served-probe" "$test_tmp/before-interrupted-reload"; then exit 1; fi
+(lock_system_config)
+[[ ! -e "$nginx_journal" ]]
+grep -Fxq 'systemctl stop nginx' "$test_tmp/services"
+grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
+cmp "$test_tmp/before-interrupted-reload" "$NGINX_PROBE_CONFIG"
+cmp "$test_tmp/before-interrupted-reload" "$test_tmp/served-probe"
+[[ ! -e "$CF_CACHE" ]]
+mv "$test_tmp/before-interrupted-cache" "$CF_CACHE"
+
+# A failed commit sync after a verified reload must restore the old files
+# and the old served generation before a new transaction can proceed.
+default_inode="$(stat -c %i "$default_conf")"
+for phase in apply commit; do
+  printf '%s\n' "$phase" >"$test_tmp/fail-journal-sync"
+  : >"$test_tmp/services"
+  if cmd_render >"$test_tmp/commit-output" 2>&1; then exit 1; fi
+  grep -Fq "injected nginx $phase fsync failure" "$test_tmp/commit-output"
+  if [[ "$phase" == commit ]]; then
+    grep -Fxq 'systemctl reload nginx' "$test_tmp/services"
+    grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
+  elif grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then
+    exit 1
+  fi
+  [[ ! -e "$nginx_journal" && ! -e "${nginx_journal%.restart}.done" ]]
+  [[ "$(stat -c %i "$default_conf")" == "$default_inode" ]]
+  cmp "$test_tmp/before-interrupted-reload" "$NGINX_PROBE_CONFIG"
+  cmp "$test_tmp/before-interrupted-reload" "$test_tmp/served-probe"
+done
+NAMESPACE_MODE=isolated
+# The isolated-candidate stub expects a single-line timeout directive.
+render_nginx_main "$test_tmp/original-nginx.conf" >"$NGINX_MAIN_CONFIG"
 
 # An unexpected log-directory symlink blocks render before nginx and is left alone.
 mv "$NGINX_LOG_DIR/domains" "$NGINX_LOG_DIR/old-domains"
@@ -472,6 +831,14 @@ for ADMIN_HASH_CONF in "$default_conf" "$admin_conf"; do
   [[ "$(grep -c '^nginx -t -q$' "$test_tmp/services")" == 2 ]]
   grep -qx 'systemctl reload nginx' "$test_tmp/services"
 done
+
+NAMESPACE_MODE=denied
+: >"$test_tmp/services"
+cmd_render
+if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then exit 1; fi
+[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 3 ]]
+grep -Fxq 'systemctl reload nginx' "$test_tmp/services"
+NAMESPACE_MODE=isolated
 
 # If nginx still rejects the candidate after removing the fallback, leave the live files untouched.
 printf '# previous managed default\n' >>"$default_conf"

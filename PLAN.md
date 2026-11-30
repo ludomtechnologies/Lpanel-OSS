@@ -203,9 +203,10 @@ Added in M12–M17:
   Rebuild journals have a separate size limit for bulk changes. Snapshot files share one directory created after the journal is durable. Rollback validates and recovers PHP-FPM and nginx independently and retains the journal if either recovery fails. Cleanup of a pool from an uninstalled PHP version requires that version's systemd unit to have no running master or pending job.
   *Done when:* tests cover a successful rebuild, a failure halfway through (all files restored, journal cleared), an interrupted rebuild recovered at startup, and an incomplete session causing no deletions.
 
-- [ ] **T2.8 Config validation without mount namespaces**
+- [x] **T2.8 Config validation without mount namespaces**
   The system render in `scripts/lpanel-system` / `lpanel-activate` currently requires a private mount namespace and a bind mount for validation. Keep that path when available; when `unshare` or the bind mount is denied (common on LXC/VPS hosts), fall back to a transactional in-place check: back up, write, `nginx -t`, restore on failure, using the installer's existing privileges. Also set `worker_shutdown_timeout 30s` in the main nginx config so old workers serving the previous configuration (for example a just-suspended site) drain within a bounded time.
-  *Done when:* installer tests cover both paths, including an `unshare` stub that fails with EPERM, and activation succeeds in the fallback path.
+  Use kernel error codes to detect permission failures in namespace setup, including private propagation and binds. Before any live write, persist a rollback journal and same-directory backups with SHA-256 digests and sizes. Prepare the journal's state files up front so recovery can finish on a full filesystem. The nginx service runs `lpanel-system recover-nginx --boot` before testing or loading its configuration. It waits for an in-progress render or restores and validates an interrupted render under the configuration lock. Recovery after a failure before service apply leaves running nginx workers serving their previous generation.
+  *Done when:* installer tests cover both validation paths, permission denials, rollback on a full-disk write failure, interrupted renders and replay, and activation on a host that denies mount namespaces.
 
 ## M3 — Databases (agent)
 
@@ -631,3 +632,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T2.7a review, resolved in T2.7b) Rebuild renders and compares configs one at a time. Apply retains the validated template inputs and renders each file as it is written.
 - (from T2.7b review, resolved in T2.7b) A rebuild rejected during journal preflight creates no snapshot directories.
 - (from T2.7b review) P3 — An interruption after rebuild backups are ready but before the first live write can trigger a full file restore. Record when bulk live writes begin so recovery can skip untouched files in this case.
+- (from T2.8) P3 — An administrator-defined worker shutdown timeout in a separate main-context nginx include can cause a duplicate directive during activation. Validation preserves the previous configuration in this case.
+- (from T2.8 review) P3 — A literal `}` inside an unquoted nginx argument can throw off the renderer's block depth and cause it to add a duplicate worker shutdown timeout.
+- (from T2.8 review) P3 — A successful main nginx config rewrite keeps the numeric mode but can change ownership and discard ACLs and extended attributes.
+- (from T2.8 review) P3 — An administrator's direct `systemctl reload nginx` during a render can load a mixed configuration because reloads bypass `ExecStartPre`.
+- (from T2.8 fix) P3: add an installer test that activating a release without `nginx.service.d/50-lpanel-probe.conf` strips the `recover-nginx --boot` hook and restores the distro ExecStartPre (lpanel-activate ~207).

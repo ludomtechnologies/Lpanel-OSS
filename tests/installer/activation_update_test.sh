@@ -1,24 +1,38 @@
 #!/usr/bin/env bash
-# Exercise panel activation and rollback with real SQLite and isolated paths.
+# Exercise panel activation and rollback with real SQLite and mount namespaces denied.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 test_root="$(mktemp -d)"
 trap 'rm -rf -- "$test_root"' EXIT
 export ACTIVATION_TEST_ROOT="$test_root"
+ACTIVATION_TEST_PYTHON="$(command -v python3)"
+export ACTIVATION_TEST_PYTHON
 export PATH="$test_root/bin:$PATH"
 prefix="$test_root/opt"
 old="$prefix/releases/1.2.3"
 new="$prefix/releases/1.2.4"
 state="$test_root/var/lpanel-agent"
 db="$test_root/var/lpanel/panel.db"
-mkdir -p "$test_root"/{bin,etc,systemd,usr/local/bin,usr/local/sbin,var/lpanel,protected}
-printf 'LPANEL_ROLE=panel\nLPANEL_DB_URL="sqlite:///%s"\n' "$db" >"$test_root/etc/lpanel.conf"
+mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,usr/local/bin,usr/local/sbin,var/lpanel,protected}
+cat >"$test_root/etc/lpanel.conf" <<EOF
+LPANEL_ROLE=panel
+LPANEL_DB_URL="sqlite:///$db"
+LPANEL_PANEL_DOMAIN=panel.example.test
+LPANEL_MAIL_HOST=mail.example.test
+LPANEL_LANDING_DOMAIN=example.test
+EOF
+printf 'events {}\nhttp {}\n' >"$test_root/etc/nginx/nginx.conf"
+printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.txt"
 
 for release in "$old" "$new"; do
   mkdir -p "$release"/{bin,api/wheels,web/admin,web/panel,web/landing,scripts,packaging/systemd/panel,venv/bin}
   touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
   printf '%s\n' "${release##*/}" >"$release/VERSION"
+  mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
+  sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
+      "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
+      >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
@@ -43,15 +57,14 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("UPDATE version SET name = 'after update'")
 PY
 STUB
-  cat >"$release/scripts/lpanel-system" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-[[ "$1" == render ]]
-if flock -n "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions" true; then
-  echo "nginx renderer ran without the configuration lock" >&2
-  exit 1
-fi
-STUB
+  sed -e "s|^ETC=.*|ETC=$test_root/etc|" \
+      -e "s|/etc/nginx/|$test_root/etc/nginx/|g" \
+      -e "s|/run/lpanel-nginx|$test_root/run/lpanel-nginx|g" \
+      -e "s|/etc/systemd/system|$test_root/systemd|g" \
+      -e "s|/var/log/nginx|$test_root/nginx-log|g" \
+      -e "s|/var/lib/lpanel/|$test_root/var/lpanel/|g" \
+      -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
+      "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
 done
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
@@ -67,11 +80,83 @@ exec "$@"
 STUB
 cat >"$test_root/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
+set -euo pipefail
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
+case "$*" in
+  'show --property=ActiveState --value nginx') printf 'active\n' ;;
+  daemon-reload)
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-daemon-reload" ]]; then
+      rm "$ACTIVATION_TEST_ROOT/fail-daemon-reload"
+      exit 1
+    fi ;;
+  'start nginx'|'restart nginx')
+    "$ACTIVATION_TEST_ROOT/usr/local/sbin/lpanel-system" recover-nginx --boot 7<&- 8<&-
+    ;&
+  'reload nginx')
+    cp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe" ;;
+esac
 STUB
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+if [[ "${!#}" == http://localhost/ ]]; then
+  [[ "$*" == *"--unix-socket $ACTIVATION_TEST_ROOT/run/lpanel-nginx/probe.sock"* ]] || exit 1
+  sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$ACTIVATION_TEST_ROOT/served-probe"
+  exit
+fi
+[[ "${!#}" == http://127.0.0.1:8090/api/health ]] || exit 1
 printf '{"status":"ok","version":"%s"}\n' "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")"
+STUB
+cat >"$test_root/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+if [[ $# == 5 && "$1" == - && "$3" == "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d" ]]; then
+  printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/unshare.calls"
+  exec "$ACTIVATION_TEST_PYTHON" -c '
+import ctypes
+import errno
+import sys
+from types import SimpleNamespace
+
+def deny(flags):
+    assert flags == 0x20000
+    ctypes.set_errno(errno.EPERM)
+    return -1
+
+ctypes.CDLL = lambda *args, **kwargs: SimpleNamespace(unshare=deny, mount=lambda *args: 0)
+sys.argv[0] = "-"
+exec(compile(sys.stdin.read(), "<nginx mount validation>", "exec"))
+' "${@:2}"
+fi
+exec "$ACTIVATION_TEST_PYTHON" "$@"
+STUB
+cat >"$test_root/bin/nginx" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '-t -q' ]]
+if flock -n "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions" true; then
+  echo "nginx renderer ran without the configuration lock" >&2
+  exit 1
+fi
+journal="$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions/system-nginx.restart"
+if [[ -f "$journal/files" && ! -s "$journal/service" ]]; then
+  if [[ -f "$ACTIVATION_TEST_ROOT/kill-render" ]]; then
+    rm "$ACTIVATION_TEST_ROOT/kill-render"
+    touch "$ACTIVATION_TEST_ROOT/killed-render"
+    kill -KILL "$PPID"
+    exit 1
+  fi
+  if [[ -f "$ACTIVATION_TEST_ROOT/killed-render" && ! -e "$ACTIVATION_TEST_ROOT/recovered-with" ]]; then
+    cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION" >"$ACTIVATION_TEST_ROOT/recovered-with"
+  fi
+fi
+if [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
+  grep -Fxq 'worker_shutdown_timeout 30s;' "$ACTIVATION_TEST_ROOT/etc/nginx/nginx.conf"
+fi
+printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/nginx.calls"
+STUB
+cat >"$test_root/bin/postconf" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == '-h smtpd_tls_cert_file' ]] || exit 1
+printf '/etc/ssl/certs/ssl-cert-snakeoil.pem\n'
 STUB
 chmod +x "$test_root/bin/"*
 
@@ -115,6 +200,19 @@ fi
 rm "$state/transactions/nginx.service.restart"
 [[ ! -e "$test_root/systemctl.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 
+# A unit installation failure restores the previous drop-in without
+# touching the running nginx service or starting a render.
+unit="$test_root/systemd/nginx.service.d/50-lpanel-probe.conf"
+mkdir -p "${unit%/*}"
+printf '# existing probe unit\n[Service]\nRuntimeDirectory=lpanel-nginx\n' >"$unit"
+cp "$unit" "$test_root/prior-unit"
+touch "$test_root/fail-daemon-reload"
+if activate "$new"; then exit 1; fi
+cmp "$test_root/prior-unit" "$unit"
+if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; then exit 1; fi
+[[ ! -e "$test_root/nginx.calls" && "$(readlink "$prefix/current")" == "$old" ]]
+: >"$test_root/systemctl.calls"
+
 (
   flock -n 8
   activate --update-lock-held "$new"
@@ -125,6 +223,16 @@ backup="$(cat "$marker")"
 [[ "$(stat -c '%a' "$state/update-backups" "$marker" "$backup")" == $'700\n600\n600' ]]
 [[ "$(db_value "$backup")" == 'before update' && "$(db_value "$db")" == 'after update' ]]
 [[ "$(readlink "$prefix/current")" == "$new" ]]
+[[ "$(wc -l <"$test_root/unshare.calls")" == 1 && "$(wc -l <"$test_root/nginx.calls")" == 2 ]]
+cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+[[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
+[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\nrestart nginx' ]]
+(
+  flock -n 8
+  "$test_root/usr/local/sbin/lpanel-system" recover-nginx --boot 8<&-
+) 8<"$state/transactions"
+grep -Fxq 'worker_shutdown_timeout 30s;' "$test_root/etc/nginx/nginx.conf"
+cmp "$test_root/etc/nginx/lpanel/nginx-probe.conf" "$test_root/served-probe"
 
 sites="$test_root/etc/nginx/lpanel/sites"
 pools="$test_root/etc/php/8.3/fpm/pool.d"
@@ -170,4 +278,19 @@ printf 'saved pool\n' >"$pools/lp-alice.off"
 activate --rollback
 [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(cat "$sites/example.com.conf")" == 'suspension page' && "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
-printf 'Activation backup and suspension compatibility tests passed\n'
+
+# If the renderer dies mid-validation, activation must recover nginx using
+# the release that owns the journal before rolling back the release.
+rm "$sites/example.com.conf" "$pools/lp-alice.off"
+touch "$test_root/kill-render"
+: >"$test_root/systemctl.calls"
+if TMPDIR="$test_root" activate "$old" >"$test_root/kill-output" 2>&1 ||
+    [[ ! -f "$test_root/recovered-with" || "$(cat "$test_root/recovered-with")" != 1.2.3 ]]; then
+  cat "$test_root/kill-output" >&2
+  exit 1
+fi
+[[ ! -e "$state/transactions/system-nginx.restart" ]]
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
+if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; then exit 1; fi
+cmp "$test_root/etc/nginx/lpanel/nginx-probe.conf" "$test_root/served-probe"
+printf 'Activation fallback, backup and suspension compatibility tests passed\n'

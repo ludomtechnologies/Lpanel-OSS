@@ -14,6 +14,7 @@ set -Eeuo pipefail
 PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 SERVICE_USER=lpanel
+NGINX_PROBE_UNIT=/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf
 export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
 export UV_CACHE_DIR=/var/cache/lpanel/uv
 export UV_NO_PROGRESS=1
@@ -182,16 +183,58 @@ record_backup() {
   sync -- "$BACKUP_DIR"
 }
 
+install_nginx_probe_unit() {
+  local release="$1" directory="${NGINX_PROBE_UNIT%/*}" work
+  local source="$release/packaging/systemd/panel/nginx.service.d/${NGINX_PROBE_UNIT##*/}"
+  if [[ -f "$source" ]]; then
+    if cmp -s "$source" "$NGINX_PROBE_UNIT"; then return 0; fi
+  elif ! grep -Fxq 'ExecStartPre=/usr/local/sbin/lpanel-system recover-nginx --boot' "$NGINX_PROBE_UNIT" 2>/dev/null; then
+    return 0
+  fi
+
+  mkdir -p -- "$directory" || return 1
+  work="$(mktemp -d "$directory/.lpanel-unit.XXXXXX")" || return 1
+  if [[ -e "$NGINX_PROBE_UNIT" || -L "$NGINX_PROBE_UNIT" ]]; then
+    if ! cp -a -- "$NGINX_PROBE_UNIT" "$work/previous"; then
+      rm -rf -- "$work"
+      return 1
+    fi
+  fi
+  nginx_unit_backup="$work"
+  if [[ -f "$source" ]]; then
+    install -m 0644 -- "$source" "$work/next" || return 1
+  else
+    # A release predating recovery still uses the probe runtime settings.
+    sed '/^\[Unit\]/d; /^RequiresMountsFor=/d; /^# Recover before /d; /^ExecStartPre=/d' \
+      "$NGINX_PROBE_UNIT" >"$work/next" && chmod 0644 "$work/next" || return 1
+  fi
+  sync -- "$work/next" "$work" || return 1
+  mv -fT -- "$work/next" "$NGINX_PROBE_UNIT" || return 1
+  sync -- "$directory" "${directory%/*}"
+}
+
+restore_nginx_probe_unit() {
+  [[ -n "$nginx_unit_backup" ]] || return 0
+  if [[ -e "$nginx_unit_backup/previous" || -L "$nginx_unit_backup/previous" ]]; then
+    mv -fT -- "$nginx_unit_backup/previous" "$NGINX_PROBE_UNIT" || return 1
+  else
+    rm -f -- "$NGINX_PROBE_UNIT" || return 1
+  fi
+  sync -- "${NGINX_PROBE_UNIT%/*}" || return 1
+  rm -rf -- "$nginx_unit_backup"
+}
+
 install_units() {
-  local r="$1" changed=0 f name
+  local r="$1" changed="${2:-0}" f name
   for f in "$r/packaging/systemd/$ROLE"/*.service "$r/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
     if ! cmp -s "$f" "/etc/systemd/system/$name"; then
-      install -m 0644 "$f" "/etc/systemd/system/$name"; changed=1
+      install -m 0644 "$f" "/etc/systemd/system/$name" || return 1
+      changed=1
     fi
   done
-  [[ $changed -eq 1 ]] && systemctl daemon-reload
+  if [[ $changed -eq 1 ]]; then systemctl daemon-reload || return 1; fi
   return 0
 }
 
@@ -213,7 +256,9 @@ start_services() {
     systemctl restart lpanel-agent || return 1
     systemctl restart lpanel-api || return 1
     # Render before enabling the daily Cloudflare refresh timer.
-    "$PREFIX/current/scripts/lpanel-system" render || return 1
+    if [[ "${1:-}" != skip-nginx ]]; then
+      "$PREFIX/current/scripts/lpanel-system" render || return 1
+    fi
   else
     systemctl enable lpanel-node-firewall lpanel-node >/dev/null 2>&1
     systemctl restart lpanel-node-firewall
@@ -264,7 +309,7 @@ prune_releases() {
 
 # ---------------------------------------------------------------------------
 switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on failure
-  local new="$1" old new_ver old_ver dbbak=""
+  local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 rollback_render=skip-nginx
   new="$(readlink -f "$new")"
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
@@ -293,7 +338,22 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
 
   rollback_now() {
     log "update to $new_ver FAILED — rolling back${old_ver:+ to $old_ver}"
+    if [[ "$ROLE" == panel ]]; then
+      # Keep the renderer that owns the recovery record available until nginx
+      # is safe to hand back to a release that may predate the journal.
+      if nginx_render_pending; then
+        "$new/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
+      fi
+      if [[ -z "$old" && -z "$rollback_render" ]]; then
+        # The first render committed. Its config still needs this drop-in.
+        if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
+        nginx_unit_backup=""
+      else
+        restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
+      fi
+    fi
     if [[ -z "$old" ]]; then
+      if [[ -n "$nginx_unit_backup" ]]; then systemctl daemon-reload || true; fi
       log "no previous release to roll back to"
       return 1
     fi
@@ -302,8 +362,8 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
       [[ -z "$dbbak" ]] || restore_db "$dbbak" || die "could not restore the panel database"
     fi
     atomic_link "$old" "$PREFIX/current"
-    install_units "$old"
-    start_services || true
+    install_units "$old" "$unit_changed" || log "could not reload the restored units"
+    start_services "$rollback_render" || true
     health_check "$old_ver" && log "rolled back to $old_ver" || log "WARNING: $old_ver is not healthy either — check 'systemctl status lpanel-*'"
     return 1
   }
@@ -318,11 +378,21 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
   [[ -n "$old" ]] && atomic_link "$old" "$PREFIX/previous"
   atomic_link "$new" "$PREFIX/current"
 
-  install_units "$new"
   install_links
+  if [[ "$ROLE" == panel ]]; then
+    if ! install_nginx_probe_unit "$new"; then
+      if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
+      rollback_now
+      return 1
+    fi
+    if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
+  fi
+  if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
   if ! start_services; then rollback_now; return 1; fi
+  rollback_render=
   if ! health_check "$new_ver"; then rollback_now; return 1; fi
   if [[ "$ROLE" == panel ]] && ! record_backup "$dbbak"; then rollback_now; return 1; fi
+  if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
 
   log "Lpanel $new_ver is active"
   prune_releases
@@ -330,7 +400,7 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
 }
 
 do_rollback() {
-  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak
+  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak nginx_unit_backup="" unit_changed=0
   prev="$(previous_dir)"; cur="$(current_dir)"
   [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
   prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
@@ -360,7 +430,18 @@ do_rollback() {
   fi
   atomic_link "$prev" "$PREFIX/current"
   atomic_link "$cur" "$PREFIX/previous"
-  install_units "$prev"
+  if [[ "$ROLE" == panel ]]; then
+    if ! install_nginx_probe_unit "$prev"; then
+      restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
+      die "could not install the nginx unit drop-in for $prev_ver"
+    fi
+    if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
+  fi
+  if ! install_units "$prev" "$unit_changed"; then
+    restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
+    die "could not load units for $prev_ver"
+  fi
+  if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
   start_services
   health_check "$prev_ver" || die "rolled back, but $prev_ver failed its health check — run 'lpanel doctor'"
   log "rolled back to $prev_ver"

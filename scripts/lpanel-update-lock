@@ -2,6 +2,11 @@
 # Sourced by the panel updater and activator. The agent locks the same inode.
 
 AGENT_STATE=/var/lib/lpanel-agent
+NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
+
+nginx_render_pending() {
+  [[ -e "$NGINX_RENDER_JOURNAL" || -L "$NGINX_RENDER_JOURNAL" ]]
+}
 
 private_state_dir() {
   local dir="$1"
@@ -12,7 +17,7 @@ private_state_dir() {
 }
 
 lock_panel_config() {
-  local mode="$1" journal="$AGENT_STATE/transactions" entry
+  local mode="$1" recover="${2:-}" journal="$AGENT_STATE/transactions" entry
   private_state_dir "$AGENT_STATE" && private_state_dir "$journal" || {
     echo "untrusted panel configuration state directory" >&2
     return 1
@@ -26,6 +31,10 @@ lock_panel_config() {
   sync -- "$journal" || return 1
   for entry in "$journal"/{,.}*.{json,commit,restart}; do
     if [[ -e "$entry" || -L "$entry" ]]; then
+      if [[ "$entry" == "$NGINX_RENDER_JOURNAL" ]]; then
+        [[ "$recover" == system-nginx ]] && continue
+        echo "recover the interrupted nginx render with lpanel-system recover-nginx" >&2
+      fi
       echo "configuration recovery is pending: $entry" >&2
       return 1
     fi

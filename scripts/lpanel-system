@@ -6,6 +6,7 @@
 #   lpanel-system ssl      request/renew Let's Encrypt certificates for domains whose DNS points here
 #   lpanel-system status   show domains, DNS and certificate expiry
 #   lpanel-system cloudflare-ips   refresh trusted Cloudflare ranges and safely reload nginx
+#   lpanel-system recover-nginx [--boot]   restore an interrupted nginx render
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
 set -Eeuo pipefail
@@ -14,9 +15,9 @@ PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 ACME_ROOT=/var/lib/lpanel/acme
 NGINX_DIR=/etc/nginx/conf.d
+NGINX_MAIN_CONFIG=/etc/nginx/nginx.conf
 NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
 NGINX_PROBE_DIR=/run/lpanel-nginx
-NGINX_UNIT_DROPIN=/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf
 NGINX_LOG_DIR=/var/log/nginx
 LE=/etc/letsencrypt/live
 SNAKE_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
@@ -28,21 +29,23 @@ log() { printf '[lpanel-system] %s\n' "$*"; }
 die() { printf '[lpanel-system] ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "must run as root"
 
-# shellcheck disable=SC1091
-. "$ETC/lpanel.conf"
-PANEL="$LPANEL_PANEL_DOMAIN"; MAIL="$LPANEL_MAIL_HOST"; LANDING="$LPANEL_LANDING_DOMAIN"
-ADMIN="${LPANEL_ADMIN_DOMAIN:-}"                       # empty on old installs: admin stays at <panel>/admin
-ACCOUNT="${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}"            # set only on the author's server
-ACCOUNT_API="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_API:-unix:/run/lpanel-account/api.sock}"
-# Existing author installs used this TCP upstream before the socket-only API.
-if [[ "$ACCOUNT_API" == 127.0.0.1:8200 ]]; then
-  ACCOUNT_API=unix:/run/lpanel-account/api.sock
-fi
-ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
-API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
-
 # shellcheck source=scripts/lpanel-update-lock
 . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+
+if [[ "${1:-}" != recover-nginx ]]; then
+  # shellcheck disable=SC1091
+  . "$ETC/lpanel.conf"
+  PANEL="$LPANEL_PANEL_DOMAIN"; MAIL="$LPANEL_MAIL_HOST"; LANDING="$LPANEL_LANDING_DOMAIN"
+  ADMIN="${LPANEL_ADMIN_DOMAIN:-}"                       # empty on old installs: admin stays at <panel>/admin
+  ACCOUNT="${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}"            # set only on the author's server
+  ACCOUNT_API="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_API:-unix:/run/lpanel-account/api.sock}"
+  # Existing author installs used this TCP upstream before the socket-only API.
+  if [[ "$ACCOUNT_API" == 127.0.0.1:8200 ]]; then
+    ACCOUNT_API=unix:/run/lpanel-account/api.sock
+  fi
+  ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
+  API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
+fi
 
 # Keep these helpers identical in install.sh and scripts/lpanel-system: the
 # installer must also work as a standalone download, before a release exists.
@@ -480,18 +483,6 @@ new_nginx_generation() {
   printf '%s\n' "$uuid"
 }
 
-render_nginx_probe_unit() {
-  cat <<'EOF'
-# Managed by Lpanel
-[Service]
-RuntimeDirectory=lpanel-nginx
-RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=no
-KillMode=control-group
-SendSIGKILL=yes
-EOF
-}
-
 verify_nginx_probe() {
   local expected="$1" socket="$2" generation i
   for ((i=0; i<10; i++)); do
@@ -504,9 +495,9 @@ verify_nginx_probe() {
   return 1
 }
 
-restore_running_nginx() {
+restart_nginx_and_verify() {
   local generation="$1" socket="$2"
-  nginx -t -q && systemctl restart nginx || return 1
+  systemctl restart nginx || return 1
   if [[ -n "$generation" ]]; then
     verify_nginx_probe "$generation" "$socket"
   else
@@ -518,12 +509,272 @@ lock_system_config() {
   # Activation passes the already locked description on FD 8. Standalone
   # renders and the timer must exclude agent transactions before changing nginx.
   if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then
-    lock_panel_config inherited || return 1
+    lock_panel_config inherited system-nginx || return 1
   else
-    lock_panel_config acquire || return 1
+    lock_panel_config acquire system-nginx || return 1
   fi
-  exec 9>"$NGINX_DIR/.lpanel-system.lock" || return 1
-  flock -x 9
+  recover_nginx_render
+}
+
+# The shared config lock stays held through systemctl. A start requested
+# under that lock can proceed once its files have been validated. The lock on
+# the journal's start file lasts for the synchronous service command only.
+nginx_with_valid_config() {
+  flock -x 7 || return 1
+  "$@"
+} 7<"$NGINX_RENDER_JOURNAL/start"
+
+apply_nginx_render() {
+  service_attempted=1
+  systemctl "$1" nginx
+}
+
+cmd_recover_nginx_boot() (
+  local deadline=$((SECONDS + 60)) status
+  nginx_render_pending || return 0
+  if ! [[ -d "$AGENT_STATE/transactions" && ! -L "$AGENT_STATE/transactions" ]]; then
+    nginx_render_pending || return 0
+    die "untrusted nginx recovery state"
+  fi
+  exec 8<"$AGENT_STATE/transactions" || return 1
+  while nginx_render_pending; do
+    if flock -E 75 -w 0.1 8; then
+      # Recheck under the lock. The render may have committed or rolled back.
+      recover_nginx_render boot
+      return
+    else
+      status=$?
+      [[ $status -eq 75 ]] || die "could not lock nginx recovery state (flock exit $status)"
+    fi
+    if [[ -f "$NGINX_RENDER_JOURNAL/start" ]] && (
+        exec 7<"$NGINX_RENDER_JOURNAL/start" || exit 1
+        if flock -E 75 -sn 7; then exit 1; else [[ $? -eq 75 ]]; fi
+    ); then
+      # systemctl is waiting for this start while holding the config lock.
+      return 0
+    fi
+    [[ $SECONDS -lt $deadline ]] || die "timed out waiting for nginx configuration recovery"
+  done
+)
+
+nginx_render_journal() {
+  python3 - "$NGINX_RENDER_JOURNAL" "$@" <<'PYJOURNAL'
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+journal = Path(sys.argv[1])
+action = sys.argv[2]
+done = journal.with_suffix(".done")
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def backup_path(target):
+    return target.with_name(".lpanel-render-backup-" + target.name + ".bak")
+
+
+def fingerprint(path, *, durable=False):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        data = os.readlink(os.fsencode(path))
+        return ["symlink", len(data), hashlib.sha256(data).hexdigest()]
+    if not stat.S_ISREG(mode):
+        sys.exit(f"Unexpected nginx configuration file type: {path}")
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(65536), b""):
+            digest.update(chunk)
+            size += len(chunk)
+        if durable:
+            os.fsync(source.fileno())
+    return ["file", size, digest.hexdigest()]
+
+
+def write_marker(path, contents=b""):
+    with path.open("xb") as marker:
+        marker.write(contents)
+        marker.flush()
+        os.fsync(marker.fileno())
+
+
+def cleanup_done():
+    # Sync the rename before deleting any rollback data.
+    if not done.exists():
+        return
+    sync_dir(done.parent)
+    manifest = done / "files"
+    if manifest.exists():
+        for name, _ in json.loads(manifest.read_text()):
+            backup = backup_path(Path(name))
+            backup.unlink(missing_ok=True)
+            sync_dir(backup.parent)
+    shutil.rmtree(done)
+    sync_dir(done.parent)
+
+
+def clear_journal():
+    # The empty destination was allocated before the first live write.
+    # A failed cleanup leaves either a replayable journal or only debris.
+    try:
+        journal.replace(done)
+        cleanup_done()
+    except OSError as error:
+        print(f"Could not clean up nginx render journal: {error}", file=sys.stderr)
+        if action != "commit" and journal.exists():
+            raise
+
+
+if action == "prepare":
+    cleanup_done()
+    done.mkdir(mode=0o700)
+    active, runtime_created, *targets = sys.argv[3:]
+    entries = []
+    directories = set()
+    for name in targets:
+        target = Path(name)
+        parent = target.parent.stat()
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            sys.exit(f"Untrusted nginx configuration directory: {target.parent}")
+        backup = backup_path(target)
+        backup.unlink(missing_ok=True)
+        try:
+            # Live changes replace directory entries. Keep a same-directory
+            # link for restoration even when there is no free space.
+            os.link(target, backup, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        entries.append((name, fingerprint(backup, durable=True)))
+        directories.add(target.parent)
+
+    # The installer may have just created the nginx and journal directories.
+    for directory in directories | {journal.parent}:
+        sync_dir(directory)
+        sync_dir(directory.parent)
+    sync_dir(journal.parent.parent.parent)
+    with tempfile.TemporaryDirectory(prefix=".system-nginx-", dir=journal.parent) as temporary:
+        staged = Path(temporary)
+        with (staged / "files").open("w") as manifest:
+            json.dump(entries, manifest)
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        for name in ("decision", "rollback-ready", "service", "start"):
+            write_marker(staged / name)
+        for name in ("commit-ready", "apply-ready"):
+            write_marker(staged / name, b"1")
+        for name, enabled in (("active", active), ("runtime-new", runtime_created)):
+            if enabled == "1":
+                write_marker(staged / name)
+        sync_dir(staged)
+        staged.rename(journal)
+        sync_dir(journal.parent)
+elif action == "restore":
+    entries = json.loads((journal / "files").read_text())
+    # Verify the entire rollback set before touching live files. A consumed
+    # link after interrupted recovery is checked at its restored path.
+    restores = []
+    for name, original in entries:
+        target = Path(name)
+        backup = backup_path(target)
+        if original is None:
+            restores.append((target, None))
+        else:
+            saved = fingerprint(backup)
+            if saved is not None:
+                if saved != original:
+                    sys.exit(f"Corrupt nginx rollback backup: {backup}")
+                restores.append((target, backup))
+            elif fingerprint(target) != original:
+                sys.exit(f"Missing nginx rollback backup: {backup}")
+    for target, backup in restores:
+        if backup is None:
+            target.unlink(missing_ok=True)
+        else:
+            backup.replace(target)
+    # A previous restore could have crashed before syncing a consumed link.
+    for directory in {Path(name).parent for name, _ in entries}:
+        sync_dir(directory)
+elif action == "apply":
+    (journal / "apply-ready").replace(journal / "service")
+    sync_dir(journal)
+elif action == "commit":
+    # Keep the journal under its original name until the decision is durable.
+    # If the sync fails, restore the pending decision using the spare inode.
+    decision = journal / "decision"
+    (journal / "commit-ready").replace(decision)
+    try:
+        sync_dir(journal)
+    except OSError:
+        (journal / "rollback-ready").replace(decision)
+        sync_dir(journal)
+        raise
+    clear_journal()
+elif action == "clear":
+    clear_journal()
+else:
+    sys.exit(f"Invalid nginx render journal action: {action}")
+PYJOURNAL
+}
+
+recover_nginx_render() {
+  local mode="${1:-normal}" journal="$NGINX_RENDER_JOURNAL"
+  nginx_render_pending || return 0
+  if private_state_dir "$AGENT_STATE" && private_state_dir "$AGENT_STATE/transactions" &&
+      private_state_dir "$journal"; then
+    if [[ -s "$journal/decision" ]]; then
+      clear_nginx_render_journal "$mode" && return 0
+    else
+      roll_back_nginx_render "$journal" "$mode" && return 0
+    fi
+  fi
+  printf '[lpanel-system] ERROR: nginx recovery incomplete; journal kept in %s\n' "$journal" >&2
+  return 1
+}
+
+clear_nginx_render_journal() {
+  nginx_render_journal clear && return 0
+  # The config is valid. On start, leave cleanup for the next recovery.
+  [[ "$1" == boot ]]
+}
+
+roll_back_nginx_render() {
+  local journal="$1" mode="$2" probe generation socket
+  local settle_service=0
+  if [[ "$mode" == normal && -s "$journal/service" ]]; then settle_service=1; fi
+  # Settle a possible pending service job before restoring its config. The
+  # boot hook is already part of a start job, so it only restores files.
+  if [[ $settle_service -eq 1 ]]; then
+    systemctl stop nginx || return 1
+  fi
+  nginx_render_journal restore || return 1
+  probe="$(nginx_probe_state)" || return 1
+  read -r generation socket <<<"$probe"
+  if [[ "$socket" == "$NGINX_PROBE_DIR/probe.sock" ]]; then
+    private_state_dir "$NGINX_PROBE_DIR" || return 1
+  fi
+  secure_hosted_logs "$NGINX_LOG_DIR/domains" && nginx -t -q || return 1
+  if [[ $settle_service -eq 1 && -f "$journal/active" ]]; then
+    nginx_with_valid_config restart_nginx_and_verify "$generation" "$socket" || return 1
+  fi
+  if [[ "$mode" != boot && -f "$journal/runtime-new" && -z "$socket" && -d "$NGINX_PROBE_DIR" ]]; then
+    rm -f -- "$NGINX_PROBE_DIR/probe.sock" && rmdir -- "$NGINX_PROBE_DIR" || return 1
+  fi
+  clear_nginx_render_journal "$mode"
 }
 
 cmd_cloudflare_ips() (
@@ -539,7 +790,7 @@ cmd_cloudflare_ips() (
         restore_file "$tmp/old-probe" "$NGINX_PROBE_CONFIG" || restore_failed=1
       fi
       if [[ $reload_attempted -eq 1 && $restore_failed -eq 0 ]]; then
-        restore_running_nginx "$previous_generation" "$probe_socket" || restore_failed=1
+        nginx -t -q && restart_nginx_and_verify "$previous_generation" "$probe_socket" || restore_failed=1
       fi
     fi
     if [[ $restore_failed -ne 0 ]]; then
@@ -601,23 +852,91 @@ cmd_cloudflare_ips() (
   log "Cloudflare IP ranges refreshed"
 )
 
-test_nginx_candidate() {
-  # Preserve nginx's normal path and include resolution while providing a
-  # private conf.d view that other nginx processes cannot see.
-  unshare --mount --propagation private -- python3 - "$1" "$NGINX_DIR" <<'PY'
-import os
-import subprocess
+render_nginx_main() {
+  python3 - "$1" <<'PY'
+import re
 import sys
+from pathlib import Path
 
-subprocess.run(["mount", "--bind", "--", *sys.argv[1:]], check=True)
-os.execvp("nginx", ["nginx", "-t", "-q"])
+config = Path(sys.argv[1]).read_bytes()
+# Tokenize comments, quoted strings and escaped characters so only a real
+# directive is changed. Keep the rest of the file byte for byte.
+pattern = rb'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[;{}]|(?:\\.|\$\{[^}]*\}|[^\s;{}'"\\])+'''
+tokens = [match for match in re.finditer(pattern, config, re.DOTALL) if not match[0].startswith(b"#")]
+depth = 0
+for index, name in enumerate(tokens):
+    if name[0] == b"{":
+        depth += 1
+    elif name[0] == b"}":
+        depth -= 1
+    if depth or name[0].strip(b"'\"") != b"worker_shutdown_timeout":
+        continue
+    if index and tokens[index - 1][0] not in (b";", b"}"):
+        continue
+    if index + 2 < len(tokens) and tokens[index + 2][0] == b";":
+        value = tokens[index + 1]
+        config = config[:value.start()] + b"30s" + config[value.end():]
+        break
+else:
+    config = b"worker_shutdown_timeout 30s;\n" + config
+sys.stdout.buffer.write(config)
 PY
 }
 
+test_nginx_candidate() {
+  local candidate="$1" main_candidate="$2" main_config="$3" errors="$4" status
+  # Keep nginx's normal config paths and include resolution in the private view.
+  if LC_ALL=C python3 - \
+      "$candidate" "$NGINX_DIR" "$main_candidate" "$main_config" 2>"$errors" <<'PY'
+import ctypes
+import errno
+import os
+import stat
+import subprocess
+import sys
+
+CLONE_NEWNS = 0x00020000
+MS_BIND = 1 << 12
+MS_REC = 1 << 14
+MS_PRIVATE = 1 << 18
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.unshare.argtypes = (ctypes.c_int,)
+libc.mount.argtypes = (
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p
+)
+
+
+def check(result, operation):
+    if result != 0:
+        error = ctypes.get_errno()
+        print(f"{operation}: {os.strerror(error)}", file=sys.stderr)
+        sys.exit(77 if error in (errno.EPERM, errno.EACCES) else 3)
+
+
+source_dir, target_dir, source_main, target_main = map(os.fsencode, sys.argv[1:])
+for path, expected_type in ((source_dir, stat.S_ISDIR), (target_dir, stat.S_ISDIR),
+                            (source_main, stat.S_ISREG), (target_main, stat.S_ISREG)):
+    if not expected_type(os.stat(path).st_mode):
+        sys.exit(f"Invalid nginx candidate mount path: {os.fsdecode(path)}")
+
+check(libc.unshare(CLONE_NEWNS), "create nginx mount namespace")
+check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None), "make nginx mount namespace private")
+check(libc.mount(source_dir, target_dir, None, MS_BIND, None), "bind nginx config directory")
+check(libc.mount(source_main, target_main, None, MS_BIND, None), "bind nginx main config")
+sys.exit(3 if subprocess.run(["nginx", "-t", "-q"]).returncode else 0)
+PY
+  then return 0
+  else status=$?
+  fi
+  if [[ $status -eq 77 ]]; then return 2; fi
+  return 1
+}
+
 validate_render() {
-  local stage="$1" candidate="$1/conf.d" errors="$1/nginx-test.log" n
-  local generation="$2" probe_config="$1/candidate-probe.conf"
-  shift 2
+  local stage="$1" candidate="$1/conf.d" errors="$1/nginx-test.log" n status
+  local generation="$2" main_config="$3" probe_config="$1/candidate-probe.conf"
+  shift 3
   cp -a -- "$NGINX_DIR/." "$candidate" || return 1
   for n in "$@"; do
     rm -f -- "$candidate/$n.conf" || return 1
@@ -627,13 +946,16 @@ validate_render() {
   done
   render_nginx_probe "$stage/probe.sock" "$generation" >"$probe_config" || return 1
   render_default include_hash_bucket "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
-  if test_nginx_candidate "$candidate" 2>"$errors"; then return 0; fi
+  if test_nginx_candidate "$candidate" "$stage/nginx.conf" "$main_config" "$errors"; then return 0
+  else status=$?
+  fi
+  if [[ $status -eq 2 ]]; then return 2; fi
   # Let nginx resolve includes and directive contexts. If an administrator
   # already set the HTTP hash bucket, retry with only their setting.
   grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$errors" || return 1
   render_default >"$stage/lpanel-00-default.conf" || return 1
   render_default "" "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
-  test_nginx_candidate "$candidate" 2>"$errors"
+  test_nginx_candidate "$candidate" "$stage/nginx.conf" "$main_config" "$errors"
 }
 
 new_nginx_conflicts() {
@@ -650,150 +972,162 @@ new_nginx_conflicts() {
 cmd_render() (
   lock_system_config || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
-  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge"
+  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" || return 1
   local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
-  local stage bak ranges n old_ranges probe previous_generation previous_socket generation conflicts
-  local applied=0 committed=0 cache_changed=0 reload_attempted=0 action=start downloaded=0 was_active=0
-  local probe_changed=0 unit_changed=0 unit_reload_attempted=0 runtime_created=0
-  stage="$(mktemp -d)"
-  bak="$(mktemp -d)"
+  local targets=() stage ranges n probe previous_socket generation conflicts
+  local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state
+  local main_config main_mode main_changed=0 in_place=0
+  stage="$(mktemp -d)" || return 1
   cleanup_render() {
-    local restore_failed=0
-    if [[ $applied -eq 1 && $committed -eq 0 ]]; then
-      for n in "${names[@]}"; do
-        restore_file "$bak/$n.conf" "$NGINX_DIR/$n.conf" || restore_failed=1
-      done
-      if [[ $cache_changed -eq 1 ]]; then restore_file "$bak/ips" "$CF_CACHE" || restore_failed=1; fi
-      if [[ $probe_changed -eq 1 ]]; then
-        restore_file "$bak/nginx-probe.conf" "$NGINX_PROBE_CONFIG" || restore_failed=1
-      fi
-      if [[ $unit_changed -eq 1 ]]; then
-        restore_file "$bak/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN" || restore_failed=1
-        if [[ $unit_reload_attempted -eq 1 ]]; then systemctl daemon-reload || restore_failed=1; fi
-      fi
-      if [[ $reload_attempted -eq 1 ]]; then
-        if [[ $was_active -eq 0 ]]; then
-          systemctl stop nginx || restore_failed=1
-        elif [[ $restore_failed -eq 0 ]]; then
-          private_state_dir "$NGINX_PROBE_DIR" &&
-            restore_running_nginx "$previous_generation" "$previous_socket" || restore_failed=1
-        fi
+    local status=0
+    if [[ $committed -eq 0 ]]; then
+      if [[ $service_attempted -eq 1 ]]; then
+        recover_nginx_render || status=1
+      else
+        recover_nginx_render before-apply || status=1
       fi
     fi
-    if [[ $committed -eq 0 && $runtime_created -eq 1 && $restore_failed -eq 0 && -d "$NGINX_PROBE_DIR" ]]; then
-      rm -f -- "$NGINX_PROBE_DIR/probe.sock" && rmdir -- "$NGINX_PROBE_DIR" || restore_failed=1
-    fi
-    if [[ $restore_failed -ne 0 ]]; then
-      printf '[lpanel-system] ERROR: nginx rollback incomplete; backups kept in %s\n' "$bak" >&2
-      rm -rf -- "$stage"
-      return 1
-    fi
-    rm -rf -- "$stage" "$bak"
+    rm -rf -- "$stage" || status=1
+    return "$status"
   }
   trap cleanup_render EXIT
-  render_default include_hash_bucket >"$stage/lpanel-00-default.conf"
-  render_panel   >"$stage/lpanel-panel.conf"
-  render_landing >"$stage/lpanel-landing.conf"
-  render_mail    >"$stage/lpanel-mail.conf"
-  if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf"; fi
-  if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf"; fi
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  main_config="$(realpath -e -- "$NGINX_MAIN_CONFIG")" || return 1
+  [[ -f "$main_config" ]] || die "nginx main config is not a regular file"
+  render_nginx_main "$main_config" >"$stage/nginx.conf" || return 1
+  if ! cmp -s "$stage/nginx.conf" "$main_config"; then
+    main_changed=1
+    main_mode="$(stat -c '%a' -- "$main_config")" || return 1
+  fi
+  render_default include_hash_bucket >"$stage/lpanel-00-default.conf" || return 1
+  render_panel   >"$stage/lpanel-panel.conf" || return 1
+  render_landing >"$stage/lpanel-landing.conf" || return 1
+  render_mail    >"$stage/lpanel-mail.conf" || return 1
+  if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf" || return 1; fi
+  if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf" || return 1; fi
   if ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
-    printf '%s\n' "$ranges" >"$stage/ips"
-    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+    printf '%s\n' "$ranges" >"$stage/ips" || return 1
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf" || return 1
   elif ranges="$(cloudflare_download)"; then
     downloaded=1
-    printf '%s\n' "$ranges" >"$stage/ips"
-    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+    printf '%s\n' "$ranges" >"$stage/ips" || return 1
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf" || return 1
   elif [[ -f "$NGINX_DIR/lpanel-00-realip.conf" ]]; then
     log "Cloudflare ranges unavailable; retaining existing real IP config"
-    cp -p "$NGINX_DIR/lpanel-00-realip.conf" "$stage/"
+    cp -p "$NGINX_DIR/lpanel-00-realip.conf" "$stage/" || return 1
   else
     log "Cloudflare ranges unavailable; no proxy IPs trusted until the next refresh"
-    : >"$stage/ips"
-    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
+    : >"$stage/ips" || return 1
+    render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf" || return 1
   fi
 
   probe="$(nginx_probe_state)" || die "unmanaged nginx generation probe"
-  read -r previous_generation previous_socket <<<"$probe"
+  read -r _ previous_socket <<<"$probe"
   if [[ ! -e "$NGINX_PROBE_DIR" && ! -L "$NGINX_PROBE_DIR" ]]; then runtime_created=1; fi
   if [[ "$previous_socket" == "$NGINX_PROBE_DIR/probe.sock" ]]; then
     private_state_dir "$NGINX_PROBE_DIR" || return 1
   fi
   # A render may repair an invalid live config. Use any warnings emitted
-  # before the change and still require both new configurations to pass.
+  # before the change to detect new server name conflicts.
   nginx -t -q 2>"$stage/nginx-before.log" || true
   # A certificate can change in place even when every vhost renders identically.
   generation="$(new_nginx_generation)" || return 1
   render_nginx_probe "$NGINX_PROBE_DIR/probe.sock" "$generation" >"$stage/nginx-probe.conf" || return 1
-  render_nginx_probe_unit >"$stage/nginx-probe-unit.conf" || return 1
-  if ! validate_render "$stage" "$generation" "${names[@]}"; then
+  : >"$stage/empty.conf" || return 1
+  if validate_render "$stage" "$generation" "$main_config" "${names[@]}"; then
+    conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
+    if [[ -n "$conflicts" ]]; then
+      printf '%s\n' "$conflicts" >&2
+      die "nginx candidate introduces conflicting server names"
+    fi
+  elif [[ $? -eq 2 ]]; then
+    in_place=1
+    log "nginx mount namespace validation denied; checking config in place"
+  else
     if [[ -f "$stage/nginx-test.log" ]]; then cat "$stage/nginx-test.log" >&2; fi
     die "could not validate the nginx candidate; live config kept"
   fi
-  conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
-  if [[ -n "$conflicts" ]]; then
-    printf '%s\n' "$conflicts" >&2
-    die "nginx candidate introduces conflicting server names"
-  fi
 
-  for n in "${names[@]}"; do
-    [[ ! -f "$NGINX_DIR/$n.conf" ]] || cp -p "$NGINX_DIR/$n.conf" "$bak/" || return 1
-  done
-  [[ ! -f "$NGINX_PROBE_CONFIG" ]] || cp -p -- "$NGINX_PROBE_CONFIG" "$bak/nginx-probe.conf" || return 1
-  [[ ! -f "$NGINX_UNIT_DROPIN" ]] || cp -p -- "$NGINX_UNIT_DROPIN" "$bak/nginx-probe-unit.conf" || return 1
   if systemctl is-active --quiet nginx; then
     was_active=1
     action=reload
   elif [[ $? -ne 3 ]]; then
     die "could not determine whether nginx is active"
   fi
-  applied=1
+  for n in "${names[@]}"; do targets+=("$NGINX_DIR/$n.conf"); done
+  targets+=("$NGINX_PROBE_CONFIG")
+  if [[ $main_changed -eq 1 ]]; then targets+=("$main_config"); fi
+  nginx_render_journal prepare "$was_active" "$runtime_created" "${targets[@]}" || return 1
+  # A start that passed ExecStartPre before the journal was published can
+  # still be reading the old files. Let that job settle before any writes.
+  service_state="$(systemctl show --property=ActiveState --value nginx)" || return 1
+  case "$service_state" in
+    active|inactive|failed) ;;
+    *) die "nginx is changing state; retry the render after its current job settles" ;;
+  esac
   private_state_dir "$NGINX_PROBE_DIR" || return 1
-  if ! cmp -s "$stage/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN"; then
-    # Make the probe directory available on the next boot before publishing its listener.
-    install -d -m 0755 "$(dirname "$NGINX_UNIT_DROPIN")" || return 1
-    unit_changed=1
-    atomic_install "$stage/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN" 0644 || return 1
-  fi
   for n in "${names[@]}"; do
     if [[ -f "$stage/$n.conf" ]]; then
       atomic_install "$stage/$n.conf" "$NGINX_DIR/$n.conf" 0644 || return 1
-    else
-      rm -f -- "$NGINX_DIR/$n.conf" || return 1
+    elif [[ -e "$NGINX_DIR/$n.conf" || -L "$NGINX_DIR/$n.conf" ]]; then
+      # Keep the destination directory entry available for allocation-free
+      # rollback. An empty include has the same effect as no include.
+      atomic_install "$stage/empty.conf" "$NGINX_DIR/$n.conf" 0644 || return 1
     fi
   done
-  probe_changed=1
+  sync -- "$NGINX_DIR" || return 1
   atomic_install "$stage/nginx-probe.conf" "$NGINX_PROBE_CONFIG" 0644 || return 1
+  if [[ $main_changed -eq 1 ]]; then
+    atomic_install "$stage/nginx.conf" "$main_config" "$main_mode" || return 1
+  fi
   if ! nginx -t -q 2>"$stage/nginx-test.log"; then
-    cat "$stage/nginx-test.log" >&2
-    die "nginx rejected the new config; restoring previous config"
+    # The isolated test already handles an administrator's hash bucket setting.
+    # On restricted hosts, retry that same check inside the live transaction.
+    if [[ $in_place -eq 1 ]] &&
+        grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$stage/nginx-test.log"; then
+      render_default >"$stage/lpanel-00-default.conf" || return 1
+      atomic_install "$stage/lpanel-00-default.conf" "$NGINX_DIR/lpanel-00-default.conf" 0644 || return 1
+    else
+      cat "$stage/nginx-test.log" >&2
+      die "nginx rejected the new config; restoring previous config"
+    fi
+    if ! nginx -t -q 2>"$stage/nginx-test.log"; then
+      cat "$stage/nginx-test.log" >&2
+      die "nginx rejected the new config; restoring previous config"
+    fi
   fi
   conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
   if [[ -n "$conflicts" ]]; then
     printf '%s\n' "$conflicts" >&2
     die "new nginx config introduces conflicting server names"
   fi
-  if [[ $downloaded -eq 1 ]]; then
-    if old_ranges="$(cloudflare_cidrs "$CF_CACHE")"; then printf '%s\n' "$old_ranges" >"$bak/ips"; fi
-    mkdir -p -- "$(dirname "$CF_CACHE")"
-    cache_changed=1
-    atomic_install "$stage/ips" "$CF_CACHE" 0644 || return 1
-  fi
-  if [[ $unit_changed -eq 1 ]]; then
-    unit_reload_attempted=1
-    systemctl daemon-reload || return 1
-  fi
-  if [[ $was_active -eq 1 && ( "$previous_socket" != "$NGINX_PROBE_DIR/probe.sock" || $unit_changed -eq 1 ) ]]; then
+  # Workers from before the timeout was configured may have no drain limit.
+  if [[ $was_active -eq 1 && ( "$previous_socket" != "$NGINX_PROBE_DIR/probe.sock" ||
+      $main_changed -eq 1 ) ]]; then
     action=restart
   fi
-  reload_attempted=1
-  if ! systemctl "$action" nginx; then
+  nginx_render_journal apply || return 1
+  if ! nginx_with_valid_config apply_nginx_render "$action"; then
     die "nginx $action failed; restoring previous config"
   fi
   if ! verify_nginx_probe "$generation" "$NGINX_PROBE_DIR/probe.sock"; then
     die "nginx did not serve the probe generation; restoring previous config"
   fi
+  nginx_render_journal commit || return 1
   committed=1
+  for n in "${names[@]}"; do
+    if [[ ! -f "$stage/$n.conf" ]] && ! rm -f -- "$NGINX_DIR/$n.conf"; then
+      log "could not remove empty nginx include $NGINX_DIR/$n.conf"
+    fi
+  done
+  # The cache directory is writable by the API user. Publish only after the
+  # nginx transaction commits, so recovery needs no files in that directory.
+  if [[ $downloaded -eq 1 ]] &&
+      ! { mkdir -p -- "$(dirname "$CF_CACHE")" && atomic_install "$stage/ips" "$CF_CACHE" 0644; }; then
+    log "could not cache Cloudflare ranges; nginx is using the validated ranges"
+  fi
   update_postfix_tls
   log "nginx vhosts rendered for ${ADMIN:+$ADMIN, }$PANEL, $LANDING, $MAIL${ACCOUNT:+, $ACCOUNT}"
 )
@@ -887,8 +1221,15 @@ cmd_status() {
 
 case "${1:-}" in
   cloudflare-ips) cmd_cloudflare_ips ;;
+  recover-nginx)
+    case "${2:-}" in
+      --boot) cmd_recover_nginx_boot ;;
+      "") lock_system_config ;;
+      *) die "unknown recovery option: $2" ;;
+    esac
+    ;;
   render) cmd_render ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;
-  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
