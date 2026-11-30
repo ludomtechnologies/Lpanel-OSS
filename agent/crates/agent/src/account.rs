@@ -18,7 +18,7 @@ use crate::{
     operations::{Operations, command_error, command_failed, timed_out},
     site::stage_suspension,
     system_info::PHP_ROOT,
-    templates::{MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_path},
+    templates::{POOL_MARKER, SITES_DIR, pool_path, vhost_owned_by},
 };
 
 mod database;
@@ -558,22 +558,34 @@ fn require_account(account: Option<Account>) -> Result<Account, ResponseError> {
 }
 
 pub(crate) fn site_owner(fs: &FsRoot, user: &str) -> Result<(Owner, u32), ResponseError> {
+    let owner = ready_account_owner(fs, user, false)?;
+    Ok((owner, web_group(fs)?))
+}
+
+pub(crate) fn ready_account_owner(
+    fs: &FsRoot,
+    user: &str,
+    suspended: bool,
+) -> Result<Owner, ResponseError> {
     let path = Path::new(STATE_DIR).join(format!("{user}.json"));
     let account = require_account(read_account(fs, &path)?)?;
     let State::Ready {
         owner,
-        suspended: false,
+        suspended: current_suspension,
         ..
     } = account.state
     else {
-        return Err(conflict("hosting account is not ready for site creation"));
+        return Err(conflict("hosting account is not ready"));
     };
+    if current_suspension != suspended {
+        return Err(conflict("hosting account suspension state does not match"));
+    }
     verify_owner(
         owned_entry(passwd_entry(fs, user)?, &format!("/home/{user}"))?,
         owner,
     )?;
     identity::verify(fs, user, owner)?;
-    Ok((owner, web_group(fs)?))
+    Ok(owner)
 }
 
 fn encode(record: &Account) -> Result<Vec<u8>, ResponseError> {
@@ -681,9 +693,6 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(fs_error(error)),
     };
-    // New vhosts place the ownership comment after the managed marker.
-    // Older vhosts start with the ownership comment itself.
-    let marker = format!("# lpanel-account: {user}\n");
     let mut sites = Vec::new();
     for name in names {
         let path = directory.join(name);
@@ -694,9 +703,7 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> 
             continue;
         }
         let mut contents = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
-        let header = contents.fill_buf().map_err(fs_error)?;
-        let ownership = header.strip_prefix(MANAGED_MARKER).unwrap_or(header);
-        if ownership.starts_with(marker.as_bytes()) {
+        if vhost_owned_by(contents.fill_buf().map_err(fs_error)?, user) {
             sites.push(path);
         }
     }

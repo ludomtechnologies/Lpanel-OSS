@@ -5,6 +5,7 @@ use std::{
 };
 
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{ErrorCode, ResponseError};
@@ -25,6 +26,53 @@ pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
 
 pub fn system_info_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "system.info requires an empty params object")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebuildParams {
+    dry_run: bool,
+    pub accounts: Vec<RebuildAccount>,
+    pub sites: Vec<RebuildSite>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebuildAccount {
+    pub user: String,
+    pub suspended: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebuildSite {
+    pub user: String,
+    pub domain: String,
+    pub php: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+pub fn rebuild_params(params: &Map<String, Value>) -> Result<RebuildParams, ResponseError> {
+    for key in ["accounts", "sites"] {
+        // Serde would also deserialize positional arrays into these structs.
+        if !params
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|entries| entries.iter().all(Value::is_object))
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Validation,
+                format!("{key}: expected an array of objects"),
+            ));
+        }
+    }
+    let state: RebuildParams = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|error| ResponseError::new(ErrorCode::Validation, error.to_string()))?;
+    if !state.dry_run {
+        return Err(invalid("system.rebuild requires dry_run: true"));
+    }
+    Ok(state)
 }
 
 pub fn update_check_params(params: &Map<String, Value>) -> Result<(), ResponseError> {

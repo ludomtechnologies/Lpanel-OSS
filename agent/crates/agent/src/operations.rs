@@ -13,7 +13,7 @@ use crate::{
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    pki, site,
+    pki, rebuild, site,
     system_info::{self, PHP_ROOT},
 };
 
@@ -47,6 +47,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("system.info", |ops, params, deadline| {
         Box::pin(ops.system_info(params, deadline))
+    }),
+    ("system.rebuild", |ops, params, deadline| {
+        Box::pin(rebuild::dispatch(ops, params, deadline))
     }),
     ("service.status", |ops, params, deadline| {
         Box::pin(ops.service_status(params, deadline))

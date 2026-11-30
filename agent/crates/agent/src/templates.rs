@@ -18,6 +18,15 @@ pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 const ACCESS_LOG_SUFFIX: &str = ".access.log";
 const NAME_MAX: usize = 255;
 
+pub(crate) fn vhost_owned_by(header: &[u8], user: &str) -> bool {
+    header
+        .strip_prefix(MANAGED_MARKER)
+        .unwrap_or(header)
+        .strip_prefix(b"# lpanel-account: ")
+        .and_then(|line| line.strip_prefix(user.as_bytes()))
+        .is_some_and(|end| end.starts_with(b"\n"))
+}
+
 const NGINX_SITE: &str = include_str!("../templates/nginx-site.conf.j2");
 const NGINX_SUSPENDED: &str = include_str!("../templates/nginx-suspended.conf.j2");
 const PHP_POOL: &str = include_str!("../templates/php-pool.conf.j2");
@@ -175,10 +184,11 @@ pub(crate) fn vhost_path(domain: &str) -> PathBuf {
 }
 
 pub(crate) fn pool_path(user: &str, php: &str) -> PathBuf {
-    Path::new(PHP_ROOT)
-        .join(php)
-        .join("fpm/pool.d")
-        .join(format!("lp-{user}.conf"))
+    pool_directory(php).join(format!("lp-{user}.conf"))
+}
+
+pub(crate) fn pool_directory(php: &str) -> PathBuf {
+    Path::new(PHP_ROOT).join(php).join("fpm/pool.d")
 }
 
 fn template_environment() -> Environment<'static> {

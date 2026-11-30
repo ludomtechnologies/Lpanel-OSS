@@ -360,6 +360,24 @@ impl FsRoot {
         Ok(symlink_metadata_optional(&directory_path(&parent).join(name))?.is_some())
     }
 
+    /// Resolve a config entry within this root without opening its contents.
+    pub(crate) fn resolved_config_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let path = file_path(path)?;
+        let file = File::from(openat2(
+            self.root.as_ref(),
+            &path,
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_IN_ROOT | ResolveFlag::RESOLVE_NO_MAGICLINKS),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(not_regular());
+        }
+        let root = fs::read_link(directory_path(&self.root))?;
+        let target = fs::read_link(directory_path(&file))?;
+        Ok(Path::new("/").join(target.strip_prefix(root).map_err(io::Error::other)?))
+    }
+
     pub(crate) fn shadow_prefix(&self) -> io::Result<Option<PathBuf>> {
         let root = self.root.metadata()?;
         let host = fs::metadata("/")?;
@@ -603,8 +621,12 @@ impl FsRoot {
 
     pub(crate) fn journals(&self) -> io::Result<Vec<PathBuf>> {
         let directory = self.journal_directory()?;
+        Self::journal_entries(&directory)
+    }
+
+    fn journal_entries(directory: &File) -> io::Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
-        for entry in fs::read_dir(directory_path(&directory))? {
+        for entry in fs::read_dir(directory_path(directory))? {
             let name = entry?.file_name();
             if Path::new(&name).extension().is_some_and(|ext| {
                 ext == "json" || ext == COMMIT_GUARD_EXTENSION || ext == RESTART_GUARD_EXTENSION
@@ -693,6 +715,25 @@ impl FsRoot {
     pub(crate) fn lock_configuration(&self) -> io::Result<Flock<File>> {
         Flock::lock(self.journal_directory()?, FlockArg::LockExclusiveNonblock)
             .map_err(|(_, error)| error.into())
+    }
+
+    /// A planner can hold the configuration lock without creating or replaying journals.
+    pub(crate) fn lock_configuration_for_read(&self) -> io::Result<Option<Flock<File>>> {
+        let directory = match self.trusted_directory(Path::new(JOURNAL_DIR)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        check_directory(&directory, 0o077)?;
+        let lock = Flock::lock(directory, FlockArg::LockSharedNonblock)
+            .map_err(|(_, error)| io::Error::from(error))?;
+        if !Self::journal_entries(&lock)?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "configuration recovery is pending",
+            ));
+        }
+        Ok(Some(lock))
     }
 
     pub fn lock_agent_state(&self) -> io::Result<Flock<File>> {

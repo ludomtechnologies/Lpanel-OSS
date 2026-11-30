@@ -524,7 +524,7 @@ fn covers(pattern: &str, name: &str) -> bool {
         })
 }
 
-fn hosted_names_overlap(left: &str, right: &str) -> bool {
+pub(crate) fn hosted_names_overlap(left: &str, right: &str) -> bool {
     // Compare the covered names in both directions, including overlapping wildcard suffixes.
     covers(left, right)
         || covers(right, left)
@@ -590,31 +590,34 @@ fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseE
             .next()
             .and_then(|line| line.strip_prefix("# lpanel-account: "))
             .map(str::to_owned);
-        let directives = contents
-            .lines()
-            .map(|line| line.split('#').next().unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let names = directives
-            .split(['{', '}', ';'])
-            .flat_map(|directive| {
-                let mut tokens = directive.split_whitespace();
-                (tokens.next() == Some("server_name"))
-                    .then_some(tokens)
-                    .into_iter()
-                    .flatten()
-            })
-            .map(|name| name.trim_matches(['\'', '"']).to_ascii_lowercase())
-            .collect();
         vhosts.push(Vhost {
             path,
             managed: header.is_some(),
             suspended: lines.next() == Some(SUSPENDED_MARKER),
             owner,
-            names,
+            names: server_names(&contents),
         });
     }
     Ok(vhosts)
+}
+
+pub(crate) fn server_names(contents: &str) -> Vec<String> {
+    let directives = contents
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    directives
+        .split(['{', '}', ';'])
+        .flat_map(|directive| {
+            let mut tokens = directive.split_whitespace();
+            (tokens.next() == Some("server_name"))
+                .then_some(tokens)
+                .into_iter()
+                .flatten()
+        })
+        .map(|name| name.trim_matches(['\'', '"']).to_ascii_lowercase())
+        .collect()
 }
 
 struct Pool {
