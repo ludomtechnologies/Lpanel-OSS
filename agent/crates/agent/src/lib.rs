@@ -38,11 +38,11 @@ pub async fn serve_with_recovery(
     allowed_uid: u32,
     recovery: RecoveryHealth,
 ) -> io::Result<()> {
-    let ops = Arc::new(Operations {
-        fs: FsRoot::from_env()?,
-        runner: Arc::new(RealRunner),
+    let ops = Arc::new(Operations::new(
+        FsRoot::from_env()?,
+        Arc::new(RealRunner),
         recovery,
-    });
+    ));
     let retry = ops.clone();
     let retry = tokio::spawn(async move {
         retry
@@ -192,11 +192,7 @@ async fn serve_connection_with_recovery(
 
 #[cfg(test)]
 fn test_operations(recovery: RecoveryHealth) -> Operations {
-    Operations {
-        fs: FsRoot::new("/").unwrap(),
-        runner: Arc::new(RealRunner),
-        recovery,
-    }
+    Operations::new(FsRoot::new("/").unwrap(), Arc::new(RealRunner), recovery)
 }
 
 async fn serve_connection_with_context(

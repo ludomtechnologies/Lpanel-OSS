@@ -29,11 +29,11 @@ fn output(code: i32, stdout: &str) -> io::Result<Output> {
 }
 
 fn operations(root: &tempfile::TempDir, runner: Arc<FakeRunner>) -> Operations {
-    Operations {
-        fs: FsRoot::new(root.path()).unwrap(),
+    Operations::new(
+        FsRoot::new(root.path()).unwrap(),
         runner,
-        recovery: RecoveryHealth::default(),
-    }
+        RecoveryHealth::default(),
+    )
 }
 
 async fn request(ops: &Operations, op: &str, params: Value) -> Value {
@@ -245,14 +245,14 @@ async fn restart_keeps_config_transactions_blocked_after_the_rpc_deadline() {
     let (started, wait_started) = oneshot::channel();
     let (finish, finished) = oneshot::channel();
     let fs = FsRoot::new(root.path()).unwrap();
-    let ops = Operations {
-        fs: fs.clone(),
-        runner: Arc::new(DelayedRestart {
+    let ops = Operations::new(
+        fs.clone(),
+        Arc::new(DelayedRestart {
             started: Mutex::new(Some(started)),
             finished: Mutex::new(Some(finished)),
         }),
-        recovery: RecoveryHealth::default(),
-    };
+        RecoveryHealth::default(),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     let restart = tokio::spawn(async move {
         let params = json!({"service": "nginx"});

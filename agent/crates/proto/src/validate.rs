@@ -5,7 +5,7 @@ use std::{
 };
 
 use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{ErrorCode, ResponseError};
@@ -28,22 +28,20 @@ pub fn system_info_params(params: &Map<String, Value>) -> Result<(), ResponseErr
     empty_params(params, "system.info requires an empty params object")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RebuildParams {
-    dry_run: bool,
+#[derive(Default, Serialize)]
+pub struct RebuildState {
     pub accounts: Vec<RebuildAccount>,
     pub sites: Vec<RebuildSite>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RebuildAccount {
     pub user: String,
     pub suspended: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RebuildSite {
     pub user: String,
@@ -53,26 +51,120 @@ pub struct RebuildSite {
     pub aliases: Vec<String>,
 }
 
-pub fn rebuild_params(params: &Map<String, Value>) -> Result<RebuildParams, ResponseError> {
-    for key in ["accounts", "sites"] {
-        // Serde would also deserialize positional arrays into these structs.
-        if !params
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|entries| entries.iter().all(Value::is_object))
-        {
-            return Err(ResponseError::new(
-                ErrorCode::Validation,
-                format!("{key}: expected an array of objects"),
-            ));
-        }
+pub fn rebuild_params(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
+    rebuild_dry_run(params)?;
+    if params.len() != 3 {
+        return Err(invalid(
+            "expected only dry_run, accounts and sites parameters",
+        ));
     }
-    let state: RebuildParams = serde_json::from_value(Value::Object(params.clone()))
-        .map_err(|error| ResponseError::new(ErrorCode::Validation, error.to_string()))?;
-    if !state.dry_run {
+    rebuild_state(params)
+}
+
+pub enum RebuildInput<'a> {
+    Inline(RebuildState),
+    Session(&'a str),
+}
+
+pub fn rebuild_input_params(
+    params: &Map<String, Value>,
+) -> Result<RebuildInput<'_>, ResponseError> {
+    if !params.contains_key("session_id") {
+        return rebuild_params(params).map(RebuildInput::Inline);
+    }
+    rebuild_dry_run(params)?;
+    if params.len() != 2 {
+        return Err(invalid("expected only dry_run and session_id parameters"));
+    }
+    rebuild_session_id(params).map(RebuildInput::Session)
+}
+
+pub fn rebuild_begin_params(params: &Map<String, Value>) -> Result<u32, ResponseError> {
+    params
+        .get("chunks")
+        .filter(|_| params.len() == 1)
+        .and_then(Value::as_u64)
+        .and_then(|chunks| u32::try_from(chunks).ok())
+        .filter(|&chunks| chunks > 0)
+        .ok_or_else(|| invalid("expected only a positive integer chunks parameter"))
+}
+
+pub fn rebuild_append_params(
+    params: &Map<String, Value>,
+) -> Result<(&str, u32, RebuildState), ResponseError> {
+    if params.len() != 4 {
+        return Err(invalid(
+            "expected only session_id, index, accounts and sites parameters",
+        ));
+    }
+    let session_id = rebuild_session_id(params)?;
+    let index = params
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or_else(|| invalid("index: expected a nonnegative integer"))?;
+    let state = rebuild_state(params)?;
+    for account in &state.accounts {
+        account_name(&account.user)?;
+    }
+    for site in &state.sites {
+        account_name(&site.user)?;
+        normalize_domain(&site.domain)?;
+        for alias in &site.aliases {
+            normalize_domain(alias)?;
+        }
+        php_version_name(&site.php)?;
+    }
+    Ok((session_id, index, state))
+}
+
+fn rebuild_dry_run(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    if params.get("dry_run").and_then(Value::as_bool) != Some(true) {
         return Err(invalid("system.rebuild requires dry_run: true"));
     }
-    Ok(state)
+    Ok(())
+}
+
+fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError> {
+    params
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| invalid("session_id: expected a 32-character lowercase hex string"))
+}
+
+fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
+    Ok(RebuildState {
+        accounts: rebuild_entries(params, "accounts")?,
+        sites: rebuild_entries(params, "sites")?,
+    })
+}
+
+fn rebuild_entries<'a, T: Deserialize<'a>>(
+    params: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Vec<T>, ResponseError> {
+    let entries = params
+        .get(key)
+        // Serde also accepts positional arrays for structs.
+        .filter(|value| {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object))
+        })
+        .ok_or_else(|| {
+            ResponseError::new(
+                ErrorCode::Validation,
+                format!("{key}: expected an array of objects"),
+            )
+        })?;
+    Vec::deserialize(entries)
+        .map_err(|error| ResponseError::new(ErrorCode::Validation, format!("{key}: {error}")))
 }
 
 pub fn update_check_params(params: &Map<String, Value>) -> Result<(), ResponseError> {

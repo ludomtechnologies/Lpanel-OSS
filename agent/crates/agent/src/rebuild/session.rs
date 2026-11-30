@@ -1,0 +1,137 @@
+use std::{sync::Arc, time::Duration};
+
+use data_encoding::HEXLOWER;
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, RebuildState},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{Map, Value, json};
+use tokio::{
+    sync::{Mutex, MutexGuard},
+    time::{Instant, timeout_at},
+};
+
+use crate::operations::timed_out;
+
+pub(super) const SESSION_TTL: Duration = Duration::from_secs(300);
+pub(super) const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
+
+// One session in the root agent's memory, shared by all authenticated connections.
+// Restarting the agent discards it.
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<Option<Session>>);
+
+struct Session {
+    id: String,
+    expires: Instant,
+    chunks: u32,
+    next_index: u32,
+    bytes: usize,
+    state: Arc<RebuildState>,
+}
+
+impl Sessions {
+    pub(crate) async fn begin(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        let chunks = validate::rebuild_begin_params(params)?;
+        let mut random = [0; 16];
+        SystemRandom::new().fill(&mut random).map_err(|_| {
+            ResponseError::new(ErrorCode::Internal, "cannot generate rebuild session ID")
+        })?;
+        let id = HEXLOWER.encode(&random);
+        *self.lock(deadline).await? = Some(Session {
+            id: id.clone(),
+            expires: Instant::now() + SESSION_TTL,
+            chunks,
+            next_index: 0,
+            bytes: 0,
+            state: Arc::default(),
+        });
+        Ok(json!({"session_id": id}))
+    }
+
+    pub(crate) async fn append(
+        &self,
+        params: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        let (id, index, mut chunk) = validate::rebuild_append_params(params)?;
+        let bytes = serde_json::to_vec(&chunk)
+            .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?
+            .len();
+        let mut active = self.lock(deadline).await?;
+        let session = find(&mut active, id)?;
+        if session.next_index == session.chunks || index != session.next_index {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "unexpected rebuild chunk index",
+            ));
+        }
+        if session.bytes + bytes > MAX_SESSION_BYTES {
+            return Err(ResponseError::new(
+                ErrorCode::Validation,
+                "rebuild session exceeds 16 MiB",
+            ));
+        }
+        // Planning can only clone the state after the last declared chunk.
+        let state = Arc::get_mut(&mut session.state).ok_or_else(|| {
+            ResponseError::new(
+                ErrorCode::Internal,
+                "rebuild session state is already shared",
+            )
+        })?;
+        state.accounts.append(&mut chunk.accounts);
+        state.sites.append(&mut chunk.sites);
+        session.bytes += bytes;
+        session.next_index += 1;
+        Ok(json!({"next_index": session.next_index}))
+    }
+
+    pub(super) async fn complete(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Arc<RebuildState>, ResponseError> {
+        let mut active = self.lock(deadline).await?;
+        let session = find(&mut active, id)?;
+        if session.next_index != session.chunks {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "rebuild session is incomplete",
+            ));
+        }
+        Ok(session.state.clone())
+    }
+
+    async fn lock(
+        &self,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'_, Option<Session>>, ResponseError> {
+        let active = timeout_at(deadline, self.0.lock())
+            .await
+            .map_err(|_| timed_out())?;
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        Ok(active)
+    }
+}
+
+fn find<'a>(active: &'a mut Option<Session>, id: &str) -> Result<&'a mut Session, ResponseError> {
+    if active
+        .as_ref()
+        .is_some_and(|session| Instant::now() >= session.expires)
+    {
+        *active = None;
+    }
+    active
+        .as_mut()
+        .filter(|session| session.id == id)
+        .ok_or_else(|| {
+            ResponseError::new(ErrorCode::NotFound, "rebuild session is missing or expired")
+        })
+}

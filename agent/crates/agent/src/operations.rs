@@ -26,10 +26,12 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const RESTART_TIMEOUT: Duration = Duration::from_secs(600);
 const JOB_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
 }
 
 type Op = for<'a> fn(
@@ -50,6 +52,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
+    }),
+    ("system.rebuild_begin", |ops, params, deadline| {
+        Box::pin(ops.rebuild_sessions.begin(params, deadline))
+    }),
+    ("system.rebuild_append", |ops, params, deadline| {
+        Box::pin(ops.rebuild_sessions.append(params, deadline))
     }),
     ("service.status", |ops, params, deadline| {
         Box::pin(ops.service_status(params, deadline))
@@ -112,6 +120,19 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
 ];
 
 impl Operations {
+    pub(crate) fn new(
+        fs: FsRoot,
+        runner: Arc<dyn CommandRunner>,
+        recovery: RecoveryHealth,
+    ) -> Self {
+        Self {
+            fs,
+            runner,
+            recovery,
+            rebuild_sessions: Arc::default(),
+        }
+    }
+
     async fn run_pki(
         &self,
         deadline: Instant,

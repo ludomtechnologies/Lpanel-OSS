@@ -64,11 +64,11 @@ impl TestCa {
     }
 
     fn connect(&self) -> BufReader<UnixStream> {
-        let ops = Operations {
-            fs: FsRoot::new(self.root.path()).unwrap(),
-            runner: Arc::new(RealRunner),
-            recovery: Default::default(),
-        };
+        let ops = Operations::new(
+            FsRoot::new(self.root.path()).unwrap(),
+            Arc::new(RealRunner),
+            Default::default(),
+        );
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(serve_connection_with_context(server, Arc::new(ops)));
         BufReader::new(client)

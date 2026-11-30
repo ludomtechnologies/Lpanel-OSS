@@ -19,7 +19,7 @@ use crate::{
     fs_root::{FsRoot, Owner},
 };
 
-const SHADOW: &str = "/etc/shadow";
+pub(super) const SHADOW: &str = "/etc/shadow";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,8 +259,12 @@ fn expiry_error(action: &'static str, source: io::Error) -> ConfigError {
 }
 
 pub(super) fn read_expiry(fs: &FsRoot, user: &str) -> Result<Option<i64>, ResponseError> {
+    parse_expiry(local_entry(fs, SHADOW, user)?.as_deref())
+}
+
+pub(super) fn parse_expiry(entry: Option<&[u8]>) -> Result<Option<i64>, ResponseError> {
     let invalid = || fs_error(io::Error::other("missing or invalid local shadow expiry"));
-    let entry = local_entry(fs, SHADOW, user)?.ok_or_else(invalid)?;
+    let entry = entry.ok_or_else(invalid)?;
     let fields: Vec<_> = entry.split(|&byte| byte == b':').collect();
     let [_, _, _, _, _, _, _, expiry, _] = fields.as_slice() else {
         return Err(invalid());

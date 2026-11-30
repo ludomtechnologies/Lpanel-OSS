@@ -2,6 +2,7 @@ use std::{
     env,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use data_encoding::HEXLOWER;
@@ -30,6 +31,16 @@ pub(crate) fn vhost_owned_by(header: &[u8], user: &str) -> bool {
 const NGINX_SITE: &str = include_str!("../templates/nginx-site.conf.j2");
 const NGINX_SUSPENDED: &str = include_str!("../templates/nginx-suspended.conf.j2");
 const PHP_POOL: &str = include_str!("../templates/php-pool.conf.j2");
+static TEMPLATES: LazyLock<Result<Environment<'static>, minijinja::Error>> = LazyLock::new(|| {
+    let mut env = Environment::empty();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_trim_blocks(true);
+    env.set_keep_trailing_newline(true);
+    env.add_template("site", NGINX_SITE)?;
+    env.add_template("suspended", NGINX_SUSPENDED)?;
+    env.add_template("pool", PHP_POOL)?;
+    Ok(env)
+});
 
 #[cfg(test)]
 mod tests;
@@ -67,12 +78,24 @@ impl<'a> SiteTemplates<'a> {
         php: &'a str,
         read_env: impl Fn(&str) -> Result<String, env::VarError>,
     ) -> Result<Self, ResponseError> {
+        validate::username_at(user, &fs.system_path("/etc/passwd"))?;
+        Self::with_validated_user(fs, user, domain, aliases, php, read_env)
+    }
+
+    /// The caller must already have validated the user's name and local account.
+    pub(crate) fn with_validated_user(
+        fs: &'a FsRoot,
+        user: &'a str,
+        domain: &str,
+        aliases: &[String],
+        php: &'a str,
+        read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    ) -> Result<Self, ResponseError> {
         let domain = validate::domain_with_env(domain, &read_env)?;
         let aliases = aliases
             .iter()
             .map(|alias| validate::domain_with_env(alias, &read_env))
             .collect::<Result<_, _>>()?;
-        validate::username_at(user, &fs.system_path("/etc/passwd"))?;
         validate::php_version_at(php, &fs.system_path(PHP_ROOT))?;
         Ok(Self {
             fs,
@@ -127,16 +150,8 @@ pub(crate) fn render_vhost(
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };
-    let mut env = template_environment();
-    env.add_template("site", NGINX_SITE).map_err(render_error)?;
-    let name = if suspended {
-        env.add_template("suspended", NGINX_SUSPENDED)
-            .map_err(render_error)?;
-        "suspended"
-    } else {
-        "site"
-    };
-    let contents = env
+    let name = if suspended { "suspended" } else { "site" };
+    let contents = template_environment()?
         .get_template(name)
         .and_then(|template| template.render(context))
         .map_err(render_error)?;
@@ -147,11 +162,14 @@ pub(crate) fn render_vhost(
 }
 
 pub(crate) fn render_php_pool(user: &str, php: &str) -> Result<RenderedConfig, ResponseError> {
-    let contents = template_environment()
-        .render_str(
-            PHP_POOL,
-            context! { user => user, home => format!("/home/{user}"), socket => php_socket(user) },
-        )
+    let context = context! {
+        user => user,
+        home => format!("/home/{user}"),
+        socket => php_socket(user),
+    };
+    let contents = template_environment()?
+        .get_template("pool")
+        .and_then(|template| template.render(context))
         .map_err(render_error)?;
     Ok(RenderedConfig {
         path: pool_path(user, php),
@@ -191,15 +209,11 @@ pub(crate) fn pool_directory(php: &str) -> PathBuf {
     Path::new(PHP_ROOT).join(php).join("fpm/pool.d")
 }
 
-fn template_environment() -> Environment<'static> {
-    let mut env = Environment::empty();
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.set_trim_blocks(true);
-    env.set_keep_trailing_newline(true);
-    env
+fn template_environment() -> Result<&'static Environment<'static>, ResponseError> {
+    TEMPLATES.as_ref().map_err(render_error)
 }
 
-fn render_error(error: minijinja::Error) -> ResponseError {
+fn render_error(error: impl std::fmt::Display) -> ResponseError {
     ResponseError::new(
         ErrorCode::Internal,
         format!("cannot render template: {error}"),

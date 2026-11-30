@@ -189,11 +189,7 @@ impl Fixture {
         .unwrap();
         fs.create_account_home("alice", owner, web_gid).unwrap();
         let runner = Arc::new(HostedRunner::new(root.path(), outputs));
-        let ops = Operations {
-            fs,
-            runner: runner.clone(),
-            recovery: RecoveryHealth::default(),
-        };
+        let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
         Self {
             root,
             ops,

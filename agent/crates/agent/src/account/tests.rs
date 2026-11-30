@@ -244,11 +244,11 @@ impl Fixture {
             })),
         });
         Self {
-            ops: Operations {
-                fs: FsRoot::new(root.path()).unwrap(),
-                runner: runner.clone(),
-                recovery: RecoveryHealth::default(),
-            },
+            ops: Operations::new(
+                FsRoot::new(root.path()).unwrap(),
+                runner.clone(),
+                RecoveryHealth::default(),
+            ),
             root,
             runner,
         }

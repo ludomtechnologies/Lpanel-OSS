@@ -3,9 +3,13 @@ use std::{
     env,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use lpanel_proto::{ErrorCode, ResponseError, validate};
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, RebuildInput, RebuildState},
+};
 use serde_json::{Map, Value, json};
 use tokio::{
     task::spawn_blocking,
@@ -13,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    account::ready_account_owner,
+    account::verify_rebuild_accounts,
     config_txn::CONFIG_LOCK,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
@@ -26,20 +30,27 @@ use crate::{
 };
 
 mod nginx;
+mod session;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use session::Sessions;
 
 pub(crate) async fn dispatch(
     ops: &Operations,
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let state = validate::rebuild_params(params)?;
+    let input = validate::rebuild_input_params(params)?;
     let fs = ops.fs.clone();
     let lock = timeout_at(deadline, CONFIG_LOCK.lock())
         .await
         .map_err(|_| timed_out())?;
-    timeout_at(
+    let (state, session_id) = match input {
+        RebuildInput::Inline(state) => (Arc::new(state), None),
+        RebuildInput::Session(id) => (ops.rebuild_sessions.complete(id, deadline).await?, Some(id)),
+    };
+    let result = timeout_at(
         deadline,
         spawn_blocking(move || {
             let _lock = lock;
@@ -54,7 +65,12 @@ pub(crate) async fn dispatch(
     )
     .await
     .map_err(|_| timed_out())?
-    .map_err(|error| fs_error(error.into()))?
+    .map_err(|error| fs_error(error.into()))??;
+    // A replacement or expiry while the planner was working invalidates its result.
+    if let Some(id) = session_id {
+        ops.rebuild_sessions.complete(id, deadline).await?;
+    }
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -91,25 +107,16 @@ impl<'a> Desired<'a> {
 
 fn render_desired<'a>(
     fs: &FsRoot,
-    state: &'a validate::RebuildParams,
+    state: &'a RebuildState,
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Desired<'a>, ResponseError> {
-    let mut accounts = HashMap::new();
-    for account in &state.accounts {
-        check_deadline(deadline)?;
-        validate::username_at(&account.user, &fs.system_path("/etc/passwd"))?;
-        if accounts
-            .insert(account.user.as_str(), (account.suspended, None))
-            .is_some()
-        {
-            return Err(ResponseError::new(
-                ErrorCode::Validation,
-                "duplicate hosting account",
-            ));
-        }
-        ready_account_owner(fs, &account.user, account.suspended)?;
-    }
+    verify_rebuild_accounts(fs, &state.accounts, deadline)?;
+    let mut accounts: HashMap<_, _> = state
+        .accounts
+        .iter()
+        .map(|account| (account.user.as_str(), (account.suspended, None)))
+        .collect();
 
     let mut desired = Desired::default();
     for site in &state.sites {
@@ -120,7 +127,7 @@ fn render_desired<'a>(
                 "site refers to an account missing from desired state",
             )
         })?;
-        let templates = SiteTemplates::with_system_domains(
+        let templates = SiteTemplates::with_validated_user(
             fs,
             &site.user,
             &site.domain,
@@ -181,7 +188,7 @@ enum ConfigKind {
 
 fn plan(
     fs: &FsRoot,
-    state: &validate::RebuildParams,
+    state: &RebuildState,
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Value, ResponseError> {

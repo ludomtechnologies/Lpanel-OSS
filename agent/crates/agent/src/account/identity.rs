@@ -248,8 +248,11 @@ pub(super) fn reserve(fs: &FsRoot, owner: Owner, deadline: Instant) -> Result<()
 
 pub(super) fn verify(fs: &FsRoot, user: &str, owner: Owner) -> Result<(), ResponseError> {
     login::read_expiry(fs, user)?;
-    let entry = local_entry(fs, "/etc/group", user)?
-        .ok_or_else(|| conflict("managed account is missing its private group"))?;
+    verify_group(local_entry(fs, "/etc/group", user)?.as_deref(), owner)
+}
+
+pub(super) fn verify_group(entry: Option<&[u8]>, owner: Owner) -> Result<(), ResponseError> {
+    let entry = entry.ok_or_else(|| conflict("managed account is missing its private group"))?;
     let fields: Vec<_> = entry.split(|&byte| byte == b':').collect();
     if !matches!(fields.as_slice(), [_, _, gid, _] if numeric_field(gid) == Some(owner.gid)) {
         return Err(conflict(

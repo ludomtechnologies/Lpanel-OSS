@@ -1,0 +1,90 @@
+use std::{
+    collections::{HashMap, HashSet},
+    io::{BufRead, BufReader},
+};
+
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, RebuildAccount},
+};
+use tokio::time::Instant;
+
+use super::{
+    check_deadline, conflict, fs_error, identity, login, open_local_db, owned_entry,
+    read_ready_record, verify_owner,
+};
+use crate::fs_root::FsRoot;
+
+pub(crate) fn verify_rebuild_accounts(
+    fs: &FsRoot,
+    accounts: &[RebuildAccount],
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if accounts.is_empty() {
+        return Ok(());
+    }
+
+    let mut users = HashSet::with_capacity(accounts.len());
+    for account in accounts {
+        check_deadline(deadline)?;
+        validate::account_name(&account.user)?;
+        if !users.insert(account.user.as_str()) {
+            return Err(ResponseError::new(
+                ErrorCode::Validation,
+                "duplicate hosting account",
+            ));
+        }
+    }
+
+    // The planner holds the configuration lock throughout these reads.
+    let mut passwd = index_local_db(fs, "/etc/passwd", &users, deadline)?;
+    let shadow = index_local_db(fs, login::SHADOW, &users, deadline)?;
+    let groups = index_local_db(fs, "/etc/group", &users, deadline)?;
+    for account in accounts {
+        check_deadline(deadline)?;
+        let user = account.user.as_str();
+        let (owner, suspended) = read_ready_record(fs, user)?;
+        verify_owner(
+            owned_entry(passwd.remove(user), &format!("/home/{user}"))?,
+            owner,
+        )?;
+        login::parse_expiry(shadow.get(user).map(Vec::as_slice))?;
+        identity::verify_group(groups.get(user).map(Vec::as_slice), owner)?;
+        if suspended != account.suspended {
+            return Err(conflict("hosting account suspension state does not match"));
+        }
+    }
+    Ok(())
+}
+
+fn index_local_db<'a>(
+    fs: &FsRoot,
+    path: &str,
+    users: &HashSet<&'a str>,
+    deadline: Instant,
+) -> Result<HashMap<&'a str, Vec<u8>>, ResponseError> {
+    check_deadline(deadline)?;
+    let mut reader = BufReader::new(open_local_db(fs, path).map_err(fs_error)?);
+    let mut entries = HashMap::with_capacity(users.len());
+    let mut line = Vec::new();
+    loop {
+        check_deadline(deadline)?;
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(fs_error)? == 0 {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        let name = line.split(|&byte| byte == b':').next().unwrap_or_default();
+        if let Ok(name) = std::str::from_utf8(name)
+            && let Some(&user) = users.get(name)
+            && entries.insert(user, line.clone()).is_some()
+        {
+            return Err(conflict(&format!(
+                "duplicate local account entry in {path}"
+            )));
+        }
+    }
+    Ok(entries)
+}

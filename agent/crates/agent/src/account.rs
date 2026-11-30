@@ -26,11 +26,13 @@ mod deletion;
 mod identity;
 mod login;
 mod quota;
+mod rebuild;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use deletion::AccountDeletion;
 pub(crate) use login::{ExpiryWrite, LoginExpiry};
+pub(crate) use rebuild::verify_rebuild_accounts;
 
 const STATE_DIR: &str = "/var/lib/lpanel-agent/accounts";
 const NOLOGIN: &str = "/usr/sbin/nologin";
@@ -116,11 +118,7 @@ async fn dispatch_with_quota(
         }
     };
     let user = user.to_owned();
-    let ops = Operations {
-        fs: ops.fs.clone(),
-        runner: ops.runner.clone(),
-        recovery: ops.recovery.clone(),
-    };
+    let ops = ops.clone();
     // Finish an in-flight command and any compensation even if the connection closes.
     tokio::spawn(async move {
         let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
@@ -545,7 +543,7 @@ impl AccountOperation<'_> {
 
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
     match fs.open_trusted_file(path, 0o7077) {
-        Ok(file) => serde_json::from_reader(file)
+        Ok(file) => serde_json::from_reader(BufReader::new(file))
             .map(Some)
             .map_err(|error| fs_error(error.into())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -563,11 +561,7 @@ pub(crate) fn site_owner(fs: &FsRoot, user: &str) -> Result<(Owner, u32), Respon
     Ok((owner, web_group(fs)?))
 }
 
-pub(crate) fn ready_account_owner(
-    fs: &FsRoot,
-    user: &str,
-    suspended: bool,
-) -> Result<Owner, ResponseError> {
+fn ready_account_owner(fs: &FsRoot, user: &str, suspended: bool) -> Result<Owner, ResponseError> {
     let (owner, current_suspension) = ready_account(fs, user)?;
     if current_suspension != suspended {
         return Err(conflict("hosting account suspension state does not match"));
@@ -576,22 +570,24 @@ pub(crate) fn ready_account_owner(
 }
 
 pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
-    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
-    let account = require_account(read_account(fs, &path)?)?;
-    let State::Ready {
-        owner,
-        suspended: current_suspension,
-        ..
-    } = account.state
-    else {
-        return Err(conflict("hosting account is not ready"));
-    };
+    let (owner, suspended) = read_ready_record(fs, user)?;
     verify_owner(
         owned_entry(passwd_entry(fs, user)?, &format!("/home/{user}"))?,
         owner,
     )?;
     identity::verify(fs, user, owner)?;
-    Ok((owner, current_suspension))
+    Ok((owner, suspended))
+}
+
+fn read_ready_record(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    match account.state {
+        State::Ready {
+            owner, suspended, ..
+        } => Ok((owner, suspended)),
+        _ => Err(conflict("hosting account is not ready")),
+    }
 }
 
 pub(crate) fn account_record_names(fs: &FsRoot) -> Result<Vec<String>, ResponseError> {

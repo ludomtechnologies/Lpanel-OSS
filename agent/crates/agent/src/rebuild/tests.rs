@@ -5,6 +5,12 @@ use std::{
     time::Duration,
 };
 
+use lpanel_proto::Response;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+
 use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth, fs_root::JOURNAL_DIR};
 
 use super::*;
@@ -173,11 +179,11 @@ async fn rpc_plans_only_marker_owned_hosted_deletions() {
     }
     symlink("custom.example.com.conf", fixture.path(link)).unwrap();
     let runner = Arc::new(FakeRunner::new([]));
-    let ops = Operations {
-        fs: fixture.fs.clone(),
-        runner: runner.clone(),
-        recovery: RecoveryHealth::default(),
-    };
+    let ops = Operations::new(
+        fixture.fs.clone(),
+        runner.clone(),
+        RecoveryHealth::default(),
+    );
     let response = crate::dispatch_with_context(
         br#"{"id":"rebuild","op":"system.rebuild","params":{"dry_run":true,"accounts":[],"sites":[]}}"#,
         deadline(), &ops,
@@ -495,6 +501,58 @@ fn rejects_invalid_or_inconsistent_desired_state() {
 }
 
 #[test]
+fn rejects_duplicate_local_entries_for_a_requested_account() {
+    for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+        let fixture = Fixture::new(false);
+        let mut contents = fs::read(fixture.path(path)).unwrap();
+        contents.extend_from_within(..);
+        fixture.write(path, contents);
+        let error = fixture.plan(desired(false)).unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict), "{path}");
+        assert!(
+            error
+                .message
+                .contains(&format!("duplicate local account entry in {path}")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unverified_local_identities() {
+    for (path, contents, message) in [
+        ("/etc/passwd", "", "login is missing"),
+        (
+            "/etc/passwd",
+            "alice:x:999:23001:Lpanel hosting account:/home/alice:/usr/sbin/nologin\n",
+            "local login does not match",
+        ),
+        (
+            "/etc/passwd",
+            "alice:x:23002:23001:Lpanel hosting account:/home/alice:/usr/sbin/nologin\n",
+            "managed account UID or GID has changed",
+        ),
+        ("/etc/group", "", "missing its private group"),
+        (
+            "/etc/group",
+            "alice:x:23002:\n",
+            "private group does not match",
+        ),
+        ("/etc/shadow", "", "missing or invalid local shadow expiry"),
+        (
+            "/etc/shadow",
+            "alice:!:20000:0:99999:7::bad:\n",
+            "missing or invalid local shadow expiry",
+        ),
+    ] {
+        let fixture = Fixture::new(false);
+        fixture.write(path, contents);
+        let error = fixture.plan(desired(false)).unwrap_err();
+        assert!(error.message.contains(message), "{error:?}");
+    }
+}
+
+#[test]
 fn reports_unmanaged_destination_and_wildcard_conflicts() {
     let fixture = Fixture::new(false);
     fixture.write(VHOST, b"# custom vhost\n");
@@ -514,11 +572,11 @@ fn reports_unmanaged_destination_and_wildcard_conflicts() {
 async fn requires_explicit_dry_run_and_leaves_pending_recovery_alone() {
     let fixture = Fixture::new(false);
     let runner = Arc::new(FakeRunner::new([]));
-    let ops = Operations {
-        fs: fixture.fs.clone(),
-        runner: runner.clone(),
-        recovery: RecoveryHealth::default(),
-    };
+    let ops = Operations::new(
+        fixture.fs.clone(),
+        runner.clone(),
+        RecoveryHealth::default(),
+    );
     let mut input = json!({"accounts":[], "sites":[]});
     let error = dispatch(&ops, input.as_object().unwrap(), deadline())
         .await
@@ -546,4 +604,323 @@ async fn requires_explicit_dry_run_and_leaves_pending_recovery_alone() {
         b"pending recovery\n"
     );
     assert!(runner.calls().is_empty());
+}
+
+fn connect(ops: Arc<Operations>) -> BufReader<UnixStream> {
+    let (client, server) = UnixStream::pair().unwrap();
+    tokio::spawn(crate::serve_connection_with_context(server, ops));
+    BufReader::new(client)
+}
+
+fn request_line(op: &str, params: &Value) -> Vec<u8> {
+    let mut request =
+        serde_json::to_vec(&json!({"id": "rebuild", "op": op, "params": params})).unwrap();
+    request.push(b'\n');
+    request
+}
+
+async fn rpc(client: &mut BufReader<UnixStream>, op: &str, params: Value) -> Response {
+    let request = request_line(op, &params);
+    assert!(request.len() <= crate::MAX_LINE_BYTES + 1);
+    client.get_mut().write_all(&request).await.unwrap();
+    let mut reply = String::new();
+    client.read_line(&mut reply).await.unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn result(reply: Response) -> Value {
+    assert!(reply.ok, "{:?}", reply.error);
+    reply.result.unwrap()
+}
+
+fn assert_error(reply: Response, code: ErrorCode, message: &str) {
+    assert!(!reply.ok);
+    assert!(reply.result.is_none());
+    let error = reply.error.unwrap();
+    assert_eq!(
+        std::mem::discriminant(&error.code),
+        std::mem::discriminant(&code)
+    );
+    assert!(error.message.contains(message), "{}", error.message);
+}
+
+async fn begin(client: &mut BufReader<UnixStream>, chunks: u32) -> String {
+    let reply = result(rpc(client, "system.rebuild_begin", json!({"chunks": chunks})).await);
+    reply["session_id"].as_str().unwrap().to_owned()
+}
+
+fn session_plan(id: &str) -> Value {
+    json!({"session_id": id, "dry_run": true})
+}
+
+#[tokio::test]
+async fn chunked_state_larger_than_one_line_matches_the_inline_plan() {
+    let fixture = Fixture::new(false);
+    let stale = "/etc/nginx/lpanel/sites/stale.example.com.off";
+    fixture.write(stale, MANAGED_MARKER);
+    let ops = Arc::new(Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    ));
+    let mut client = connect(ops.clone());
+    let id = begin(&mut client, 3).await;
+    let accounts = json!([{"user": "alice", "suspended": false}]);
+    let sites: Vec<_> = (0..5_000)
+        .map(|i| json!({"user": "alice", "php": "8.3", "domain": format!("hosted-site-{i}.example.com"), "aliases": [
+            format!("www.hosted-site-{i}.example.com"),
+            format!("app.hosted-site-{i}.example.com"),
+            format!("shop.hosted-site-{i}.example.com"),
+            format!("blog.hosted-site-{i}.example.com"),
+        ]}))
+        .collect();
+    let inline = json!({"dry_run": true, "accounts": accounts, "sites": sites});
+    let line = request_line("system.rebuild", &inline);
+    assert!(line.len() > crate::MAX_LINE_BYTES + 1);
+    client
+        .get_mut()
+        .write_all(&line[..crate::MAX_LINE_BYTES + 1])
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    client.read_line(&mut reply).await.unwrap();
+    assert_error(
+        serde_json::from_str(&reply).unwrap(),
+        ErrorCode::Validation,
+        "exceeds 1 MiB",
+    );
+
+    let mut client = connect(ops.clone());
+    for (index, sites) in sites.chunks(2_000).enumerate() {
+        // The account arrives in the final chunk, after the sites that refer to it.
+        let accounts = if index == 2 {
+            accounts.clone()
+        } else {
+            json!([])
+        };
+        let params =
+            json!({"session_id": id, "index": index, "accounts": accounts, "sites": sites});
+        assert_eq!(
+            result(rpc(&mut client, "system.rebuild_append", params).await),
+            json!({"next_index": index + 1})
+        );
+    }
+    let state = ops
+        .rebuild_sessions
+        .complete(&id, deadline())
+        .await
+        .unwrap();
+    let inline = validate::rebuild_params(inline.as_object().unwrap()).unwrap();
+    // Run the large comparison on the isolated fixture without holding the
+    // process-wide lock used by the timing-sensitive config transaction tests.
+    let preview_state = |state| {
+        plan(
+            &fixture.fs,
+            state,
+            Instant::now() + crate::REQUEST_TIMEOUT,
+            system_domains,
+        )
+        .unwrap()
+    };
+    let preview = preview_state(&state);
+    let expected = preview_state(&inline);
+    assert_eq!(preview, expected);
+    assert_eq!(preview["create"].as_array().unwrap().len(), 5_001);
+    assert_eq!(preview["delete"], json!([stale]));
+    assert_eq!(fs::read(fixture.path(stale)).unwrap(), MANAGED_MARKER);
+    assert!(!fixture.path(JOURNAL_DIR).exists());
+}
+
+#[tokio::test]
+async fn gaps_duplicates_and_replaced_ids_cannot_produce_a_plan() {
+    let fixture = Fixture::new(false);
+    let stale = "/etc/nginx/lpanel/sites/stale.example.com.off";
+    fixture.write(stale, MANAGED_MARKER);
+    let ops = Arc::new(Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    ));
+    let mut client = connect(ops);
+    let id = begin(&mut client, 2).await;
+    let chunk =
+        |id: &str, index| json!({"session_id": id, "index": index, "accounts": [], "sites": []});
+    assert_error(
+        rpc(&mut client, "system.rebuild_append", chunk(&id, 1)).await,
+        ErrorCode::Conflict,
+        "index",
+    );
+    assert_eq!(
+        result(rpc(&mut client, "system.rebuild_append", chunk(&id, 0)).await),
+        json!({"next_index": 1})
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild_append", chunk(&id, 0)).await,
+        ErrorCode::Conflict,
+        "index",
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild", session_plan(&id)).await,
+        ErrorCode::Conflict,
+        "incomplete",
+    );
+    assert_eq!(
+        result(rpc(&mut client, "system.rebuild_append", chunk(&id, 1)).await),
+        json!({"next_index": 2})
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild_append", chunk(&id, 2)).await,
+        ErrorCode::Conflict,
+        "index",
+    );
+    assert_eq!(
+        result(rpc(&mut client, "system.rebuild", session_plan(&id)).await)["delete"],
+        json!([stale])
+    );
+
+    let replacement = begin(&mut client, 1).await;
+    assert_ne!(id, replacement);
+    assert_error(
+        rpc(&mut client, "system.rebuild", session_plan(&id)).await,
+        ErrorCode::NotFound,
+        "missing or expired",
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild_append", chunk(&id, 0)).await,
+        ErrorCode::NotFound,
+        "missing or expired",
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild", session_plan(&replacement)).await,
+        ErrorCode::Conflict,
+        "incomplete",
+    );
+    assert_eq!(fs::read(fixture.path(stale)).unwrap(), MANAGED_MARKER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_is_measured_from_begin_even_after_a_successful_append() {
+    let sessions = Sessions::default();
+    let params = json!({"chunks": 1});
+    let started = sessions
+        .begin(params.as_object().unwrap(), deadline())
+        .await
+        .unwrap();
+    let id = started["session_id"].as_str().unwrap();
+    tokio::time::advance(session::SESSION_TTL - Duration::from_secs(1)).await;
+    let chunk = json!({"session_id": id, "index": 0, "accounts": [], "sites": []});
+    let chunk = chunk.as_object().unwrap();
+    sessions.append(chunk, deadline()).await.unwrap();
+    assert!(sessions.complete(id, deadline()).await.is_ok());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        sessions.complete(id, deadline()).await,
+        Err(ResponseError {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    assert!(matches!(
+        sessions.append(chunk, deadline()).await,
+        Err(ResponseError {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn invalid_chunk_fields_are_rejected_without_advancing_the_session() {
+    let fixture = Fixture::new(false);
+    let ops = Arc::new(Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    ));
+    let mut client = connect(ops.clone());
+    let id = begin(&mut client, 1).await;
+    let accounts = json!([{"user": "alice", "suspended": false}]);
+    let sites = json!([{"user": "alice", "domain": "EXAMPLE.COM", "php": "8.3",
+        "aliases": ["WWW.EXAMPLE.COM", "bücher.example.com"]}]);
+    let chunk = json!({"session_id": id, "index": 0, "accounts": accounts, "sites": sites});
+    for (field, value, message) in [
+        ("/accounts/0/user", json!("../alice"), "username:"),
+        ("/accounts/0/user", json!("root"), "reserved account name"),
+        ("/sites/0/user", json!("ALICE"), "username:"),
+        ("/sites/0/domain", json!("127.0.0.1"), "IP addresses"),
+        (
+            "/sites/0/aliases/1",
+            json!(format!("{}.example.com", "a".repeat(64))),
+            "invalid DNS name",
+        ),
+        ("/sites/0/php", json!("8.3/../"), "major.minor"),
+    ] {
+        let mut invalid = chunk.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        assert_error(
+            rpc(&mut client, "system.rebuild_append", invalid).await,
+            ErrorCode::Validation,
+            message,
+        );
+    }
+    assert_error(
+        rpc(&mut client, "system.rebuild", session_plan(&id)).await,
+        ErrorCode::Conflict,
+        "incomplete",
+    );
+    assert_eq!(
+        result(rpc(&mut client, "system.rebuild_append", chunk).await),
+        json!({"next_index": 1})
+    );
+    let state = ops
+        .rebuild_sessions
+        .complete(&id, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(state.as_ref()).unwrap(),
+        json!({"accounts": accounts, "sites": sites})
+    );
+}
+
+#[tokio::test]
+async fn an_oversize_chunk_cannot_complete_the_session() {
+    let fixture = Fixture::new(false);
+    let ops = Arc::new(Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    ));
+    let mut client = connect(ops);
+    let accounts = json!([]);
+    let label = "a".repeat(60);
+    let aliases: Vec<_> = (0..4_500)
+        .map(|i| format!("alias-{i}.{label}.{label}.{label}.example.com"))
+        .collect();
+    let sites =
+        json!([{"user": "alice", "domain": "example.com", "php": "8.3", "aliases": aliases}]);
+    let chunk_bytes = serde_json::to_vec(&json!({"accounts": accounts, "sites": sites}))
+        .unwrap()
+        .len();
+    let accepted = (session::MAX_SESSION_BYTES / chunk_bytes) as u32;
+    let id = begin(&mut client, accepted + 1).await;
+    let mut chunk = json!({"session_id": id, "accounts": accounts, "sites": sites});
+    for index in 0..accepted {
+        chunk["index"] = json!(index);
+        assert_eq!(
+            result(rpc(&mut client, "system.rebuild_append", chunk.clone()).await),
+            json!({"next_index": index + 1})
+        );
+    }
+    chunk["index"] = json!(accepted);
+    assert_error(
+        rpc(&mut client, "system.rebuild_append", chunk).await,
+        ErrorCode::Validation,
+        "exceeds 16 MiB",
+    );
+    assert_error(
+        rpc(&mut client, "system.rebuild", session_plan(&id)).await,
+        ErrorCode::Conflict,
+        "incomplete",
+    );
 }
