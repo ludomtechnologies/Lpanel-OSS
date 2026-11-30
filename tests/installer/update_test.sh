@@ -22,7 +22,9 @@ sed -e "s|^PREFIX=.*|PREFIX=$test_root/opt|" \
     -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
     -e 's|/usr/bin/systemd-notify|systemd-notify|' \
     "$ROOT/scripts/lpanel-update" >"$test_root/update"
-sed "s|^AGENT_STATE=.*|AGENT_STATE=$test_root/var/lpanel-agent|" \
+sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$test_root/var/lpanel-agent|" \
+    -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
+    -e "s|/etc/php|$test_root/etc/php|" \
     "$ROOT/scripts/lpanel-update-lock" >"$test_root/lpanel-update-lock"
 
 cat >"$test_root/bin/curl" <<'STUB'
@@ -237,6 +239,16 @@ chmod +x "$test_root/package/lpanel/scripts/lpanel-activate"
 tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
 (cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
 jq -n --arg asset "$asset" '{tag_name:"v1.2.4", assets: [$asset,"SHA256SUMS"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
+pool_dir="$test_root/etc/php/8.3/fpm/pool.d"
+mkdir -p "$pool_dir"
+touch "$pool_dir/lp-alice.off"
+if output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"; then
+  echo "updater activated a release that cannot restore a saved PHP-FPM pool" >&2
+  exit 1
+fi
+[[ "$output" == *'cannot restore suspended PHP-FPM pools'* ]]
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 && ! -e "$test_root/opt/releases/1.2.4" ]]
+rm "$pool_dir/lp-alice.off"
 output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"
 [[ "$output" == *'could not publish update status (updated)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]

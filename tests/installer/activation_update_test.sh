@@ -26,7 +26,9 @@ for release in "$old" "$new"; do
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-activate" >"$release/scripts/lpanel-activate"
-  sed "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
+  sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
+      -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
+      -e "s|/etc/php|$test_root/etc/php|" \
       "$ROOT/scripts/lpanel-update-lock" >"$release/scripts/lpanel-update-lock"
   cat >"$release/venv/bin/lpanel" <<'STUB'
 #!/usr/bin/env bash
@@ -52,6 +54,7 @@ fi
 STUB
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
 done
+cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
 
 cat >"$test_root/bin/runuser" <<'STUB'
@@ -123,6 +126,31 @@ backup="$(cat "$marker")"
 [[ "$(db_value "$backup")" == 'before update' && "$(db_value "$db")" == 'after update' ]]
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 
+sites="$test_root/etc/nginx/lpanel/sites"
+pools="$test_root/etc/php/8.3/fpm/pool.d"
+mkdir -p "$sites" "$pools"
+printf 'saved vhost\n' >"$sites/example.com.off"
+printf 'suspension page\n' >"$sites/example.com.conf"
+cp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+assert_incompatible() {
+  local output
+  if output="$(activate --rollback --restore-db 2>&1)"; then
+    echo "rollback accepted incompatible suspension state" >&2
+    exit 1
+  fi
+  [[ "$output" == *"$1"* ]]
+  [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+  [[ "$(db_value "$db")" == 'after update' ]]
+  cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+}
+assert_incompatible 'cannot restore suspended vhosts'
+[[ "$(cat "$sites/example.com.conf")" == 'suspension page' ]]
+rm "$sites/example.com.conf"
+printf 'saved pool\n' >"$pools/lp-alice.off"
+assert_incompatible 'cannot restore suspended PHP-FPM pools'
+[[ "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
+rm "$pools/lp-alice.off"
+
 mv "$marker" "$marker.save"
 if activate --rollback --restore-db; then
   echo "rollback accepted a missing protected backup marker" >&2
@@ -134,4 +162,12 @@ activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(cat "$test_root/protected/last-switch-db")" == 'preserve this file' ]]
 [[ "$(find "$test_root/protected" -mindepth 1 -printf '%f\n')" == last-switch-db ]]
-printf 'Activation backup protection tests passed\n'
+[[ "$(cat "$sites/example.com.off")" == 'saved vhost' ]]
+
+# Both releases can switch back when the target advertises format support.
+printf 'suspension page\n' >"$sites/example.com.conf"
+printf 'saved pool\n' >"$pools/lp-alice.off"
+activate --rollback
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
+[[ "$(cat "$sites/example.com.conf")" == 'suspension page' && "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
+printf 'Activation backup and suspension compatibility tests passed\n'

@@ -275,6 +275,9 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
   fi
 
   check_layout "$new"
+  if [[ "$ROLE" == panel ]]; then
+    check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+  fi
   chmod -R go-w "$new"
   [[ "$ROLE" == panel ]] && build_venv "$new"
 
@@ -334,6 +337,7 @@ do_rollback() {
 
   db_cur=""; db_prev_head=""
   if [[ "$ROLE" == panel ]]; then
+    check_suspension_compatibility "$prev" || die "target release is incompatible with suspended sites"
     db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
     db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
   fi

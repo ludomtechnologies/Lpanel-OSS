@@ -370,6 +370,9 @@ if [[ -d "$DEST" && "$(readlink -f "$PREFIX/current")" == "$(readlink -f "$DEST"
   log "$LATEST_VERSION is already active"
   exit 0
 fi
+if [[ "$ROLE" == panel ]]; then
+  check_suspension_compatibility "$DEST.tmp" || die "target release is incompatible with suspended sites"
+fi
 rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
 
 # --- activate (using the NEW release's activation script) -------------------

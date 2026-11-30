@@ -1,5 +1,8 @@
 # managed-by: lpanel
 # lpanel-account: {{ user }}
+{% if suspended %}
+{{ suspended }}
+{% endif %}
 server {
     listen 80;
     listen [::]:80;

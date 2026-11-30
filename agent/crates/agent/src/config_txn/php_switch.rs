@@ -3,11 +3,13 @@ use std::{
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use super::{
-    ConfigError, ConfigTxn, FsRoot, Journal, JournalCommand, JournalService, Owner, RecoveryReport,
-    record_service_error, run_before_deadline, unix_listener::listening_inode, wait_for_service,
+    Command, ConfigError, ConfigTxn, FsRoot, Journal, JournalCommand, JournalService, Owner,
+    RecoveryReport, record_service_error, run_before_deadline, unix_listener::listening_inode,
+    wait_for_service,
 };
 use crate::{command::CommandRunner, operations::systemd_job_pending};
 use tokio::{
@@ -67,28 +69,23 @@ impl ConfigTxn {
         Ok(Some(path))
     }
 }
-impl JournalService {
-    pub(super) async fn require_boot_enablement(
-        &self,
-        runner: &dyn CommandRunner,
-        deadline: Instant,
-    ) -> Result<(), ConfigError> {
-        match run_before_deadline(
-            runner,
-            &self.command("is-enabled"),
-            "check boot enablement",
-            deadline,
-        )
-        .await
-        {
-            Ok(output) if output.stdout == b"enabled\n" => Ok(()),
-            Ok(_) | Err(ConfigError::CommandExit { .. }) => {
-                Err(ConfigError::PhpDestinationDisabled(self.unit.clone()))
-            }
-            Err(error) => Err(error),
+pub(super) async fn require_php_boot_enablement(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let command = Command::new("/usr/bin/systemctl", timeout).args(["is-enabled", unit]);
+    match run_before_deadline(runner, &command, "check boot enablement", deadline).await {
+        Ok(output) if output.stdout == b"enabled\n" => Ok(()),
+        Ok(_) | Err(ConfigError::CommandExit { .. }) => {
+            Err(ConfigError::PhpDestinationDisabled(unit.to_owned()))
         }
+        Err(error) => Err(error),
     }
+}
 
+impl JournalService {
     pub(super) async fn apply_php_switch(
         &self,
         fs: &FsRoot,

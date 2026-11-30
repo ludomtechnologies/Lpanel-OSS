@@ -402,6 +402,136 @@ async fn create_and_delete_share_a_pool_and_preserve_customer_files() {
 }
 
 #[tokio::test]
+async fn suspended_sites_can_change_aliases_and_saved_php_version_without_enabling_the_pool() {
+    let account_change = || {
+        (0..4)
+            .map(|_| output(0))
+            .chain(successful_restart())
+            .chain(successful_restart())
+    };
+    let fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(account_change())
+            .chain([output(0)])
+            .chain(shared_pool_change())
+            .chain([
+                unit_enablement("disabled", 1),
+                unit_enablement("enabled-runtime", 0),
+                unit_enablement("enabled", 0),
+                output(1),
+                unit_enablement("enabled", 0),
+                output(0),
+            ])
+            .chain(account_change()),
+    );
+    fixture.install_php_84();
+    fixture
+        .create("example.com", &["old.example.com"])
+        .await
+        .unwrap();
+    let account_params = json!({"user": "alice"});
+    let change_account = |action| {
+        crate::account::dispatch(
+            &fixture.ops,
+            action,
+            account_params.as_object().unwrap(),
+            Instant::now() + CONFIG_TIMEOUT,
+        )
+    };
+    change_account(crate::account::Action::Suspend)
+        .await
+        .unwrap();
+    let vhost = fixture.path(VHOST);
+    let saved = vhost.with_extension("off");
+    let old_pool = fixture.path(POOL).with_extension("off");
+    let new_pool = fixture.path(NEW_POOL).with_extension("off");
+
+    fixture.set_aliases(&["new.example.com"]).await.unwrap();
+    for path in [&vhost, &saved] {
+        let config = fs::read_to_string(path).unwrap();
+        assert!(config.contains("server_name example.com new.example.com;"));
+        assert!(!config.contains("old.example.com"));
+    }
+    assert!(fs::read_to_string(&vhost).unwrap().contains("return 503"));
+    assert!(fs::read_to_string(&saved).unwrap().contains("fastcgi_pass"));
+
+    let original = fs::read(&old_pool).unwrap();
+    let inode = fs::metadata(&old_pool).unwrap().ino();
+    for _ in 0..2 {
+        let calls = fixture.runner.calls().len();
+        let error = fixture.set_php("8.4").await.unwrap_err();
+        assert!(
+            error.message.contains("persistently enabled at boot"),
+            "{error:?}"
+        );
+        assert_eq!(fs::metadata(&old_pool).unwrap().ino(), inode);
+        assert_eq!(fs::read(&old_pool).unwrap(), original);
+        assert!(!new_pool.exists());
+        assert!(fixture.ops.fs.journals().unwrap().is_empty());
+        assert!(matches!(&fixture.runner.calls()[calls..], [check]
+            if check.args == ["is-enabled", "php8.4-fpm.service"]));
+    }
+    let error = fixture.set_php("8.4").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::ConfigTestFailed));
+    assert!(old_pool.exists());
+    assert!(!new_pool.exists());
+    assert_eq!(fixture.set_php("8.4").await.unwrap(), json!({"php": "8.4"}));
+    assert!(!old_pool.exists());
+    assert!(new_pool.exists());
+    assert_eq!(fixture.runner.services.php_version(), None);
+
+    change_account(crate::account::Action::Unsuspend)
+        .await
+        .unwrap();
+    assert!(!saved.exists());
+    assert!(!new_pool.exists());
+    assert!(
+        fs::read_to_string(vhost)
+            .unwrap()
+            .contains("new.example.com;")
+    );
+    assert_eq!(
+        fixture.runner.services.php_version().as_deref(),
+        Some("8.4")
+    );
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deleting_suspended_sites_removes_both_vhosts_and_only_the_last_saved_pool() {
+    let fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain((0..4).map(|_| output(0)))
+            .chain(successful_restart())
+            .chain(successful_restart())
+            .chain(shared_pool_change())
+            .chain(shared_pool_change()),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.create("second.example.com", &[]).await.unwrap();
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let saved_pool = fixture.path(POOL).with_extension("off");
+    for (domain, last) in [("example.com", false), ("second.example.com", true)] {
+        fixture.delete(domain).await.unwrap();
+        let vhost = fixture.path(vhost_path(domain).to_str().unwrap());
+        assert!(!vhost.exists());
+        assert!(!vhost.with_extension("off").exists());
+        assert_eq!(saved_pool.exists(), !last);
+        assert!(fixture.path(&docroot("alice", domain)).is_dir());
+    }
+    assert_eq!(fixture.runner.services.php_version(), None);
+}
+
+#[tokio::test]
 async fn creating_with_a_shared_pool_requires_the_existing_socket() {
     let fixture = Fixture::with_outputs(successful_change().chain([0, 0, 0].map(output)));
     fixture.create("other.example.com", &[]).await.unwrap();

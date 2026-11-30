@@ -5,6 +5,7 @@ expression: vhost.contents
 ---
 # managed-by: lpanel
 # lpanel-account: alice
+# lpanel-suspended
 server {
     listen 80;
     listen [::]:80;

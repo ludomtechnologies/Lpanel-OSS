@@ -12,6 +12,7 @@ use ring::digest::{SHA256, digest};
 use crate::{fs_root::FsRoot, system_info::PHP_ROOT};
 
 pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
+pub(crate) const SUSPENDED_MARKER: &str = "# lpanel-suspended";
 pub(crate) const POOL_MARKER: &[u8] = b"; managed-by: lpanel\n";
 pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 const ACCESS_LOG_SUFFIX: &str = ".access.log";
@@ -108,6 +109,7 @@ pub(crate) fn render_vhost(
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
         user => user,
+        suspended => suspended.then_some(SUSPENDED_MARKER),
         domain => domain,
         aliases => aliases,
         tls_dir => has_tls.then_some(tls_dir),

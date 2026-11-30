@@ -1,7 +1,6 @@
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read},
-    os::unix::fs::MetadataExt,
+    io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,8 +16,9 @@ use crate::{
     config_txn::{ConfigError, ConfigGuard, ConfigTxn},
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
+    site::stage_suspension,
     system_info::PHP_ROOT,
-    templates::{MANAGED_MARKER, SITES_DIR, pool_path},
+    templates::{MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_path},
 };
 
 mod database;
@@ -329,38 +329,7 @@ impl AccountOperation<'_> {
         let fs = &self.ops.fs;
         verify_owner(self.local_owner()?, owner)?;
         let mut txn = ConfigTxn::new(fs.clone());
-        let mut changes = Vec::new();
-        for mut site in hosted_sites(fs, self.user)? {
-            if site.disabled == suspended {
-                continue;
-            }
-            let extension = if suspended { "off" } else { "conf" };
-            let destination = site.path.with_extension(extension);
-            if fs.path_exists(&destination).map_err(fs_error)? {
-                return Err(conflict(
-                    "hosted site has both enabled and disabled configurations",
-                ));
-            }
-            let metadata = site.contents.get_ref().metadata().map_err(fs_error)?;
-            let mut bytes = Vec::new();
-            site.contents.read_to_end(&mut bytes).map_err(fs_error)?;
-            txn.stage(
-                &destination,
-                bytes,
-                metadata.mode() & 0o7777,
-                Owner {
-                    uid: metadata.uid(),
-                    gid: metadata.gid(),
-                },
-            )
-            .map_err(fs_error)?;
-            txn.stage_removal(&site.path).map_err(fs_error)?;
-            changes.extend([site.path, destination]);
-        }
-        if !changes.is_empty() {
-            // A graceful reload leaves existing connections on the old vhosts.
-            prepare_nginx(&mut txn, &changes)?;
-        }
+        let config_changed = stage_suspension(fs, &mut txn, self.user, suspended, self.deadline)?;
         let state_changed = suspended != was_suspended;
         let expiry = if suspended || was_suspended {
             Some(LoginExpiry::transition(
@@ -387,7 +356,7 @@ impl AccountOperation<'_> {
             }
             txn.set_login_expiry(expiry);
         }
-        if update_expiry || !changes.is_empty() {
+        if update_expiry || config_changed {
             self.apply(txn).await?;
         }
         Ok(json!({"user": self.user, "suspended": suspended}))
@@ -449,12 +418,11 @@ impl AccountOperation<'_> {
         let home_exists = fs
             .has_account_home(self.user, owner, provisioning_home)
             .map_err(fs_error)?;
-        let sites = hosted_sites(fs, self.user)?;
-        if !force && !sites.is_empty() {
+        let site_paths = hosted_sites(fs, self.user)?;
+        if !force && !site_paths.is_empty() {
             return Err(conflict("account still has hosted sites"));
         }
         let mut txn = ConfigTxn::new(fs.clone());
-        let site_paths: Vec<_> = sites.into_iter().map(|site| site.path).collect();
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
@@ -706,13 +674,7 @@ fn numeric_field(field: &[u8]) -> Option<u32> {
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
-struct SiteConfig {
-    path: PathBuf,
-    disabled: bool,
-    contents: BufReader<File>,
-}
-
-fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseError> {
+fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> {
     let directory = Path::new(SITES_DIR);
     let names = match fs.protected_names(directory) {
         Ok(names) => names,
@@ -725,20 +687,17 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseErro
     let mut sites = Vec::new();
     for name in names {
         let path = directory.join(name);
-        let disabled = match path.extension().and_then(|ext| ext.to_str()) {
-            Some("conf") => false,
-            Some("off") => true,
-            _ => continue,
-        };
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("conf" | "off")
+        ) {
+            continue;
+        }
         let mut contents = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
         let header = contents.fill_buf().map_err(fs_error)?;
         let ownership = header.strip_prefix(MANAGED_MARKER).unwrap_or(header);
         if ownership.starts_with(marker.as_bytes()) {
-            sites.push(SiteConfig {
-                path,
-                disabled,
-                contents,
-            });
+            sites.push(path);
         }
     }
     Ok(sites)
@@ -757,6 +716,21 @@ fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), Resp
     let versions = validate::installed_php_versions(&fs.system_path(PHP_ROOT)).map_err(fs_error)?;
     for version in versions {
         let pool = pool_path(user, &version);
+        let saved = pool.with_extension("off");
+        match fs.open_trusted_file(&saved, 0o022) {
+            Ok(file) => {
+                if !BufReader::new(file)
+                    .fill_buf()
+                    .map_err(fs_error)?
+                    .starts_with(POOL_MARKER)
+                {
+                    return Err(conflict("saved PHP-FPM pool is unmanaged"));
+                }
+                txn.stage_removal(saved).map_err(fs_error)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(fs_error(error)),
+        }
         match fs.path_exists(&pool) {
             Ok(true) => (),
             Ok(false) => continue,

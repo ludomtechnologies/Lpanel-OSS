@@ -1,8 +1,9 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     fs::File,
     io::{self, BufRead, BufReader, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -20,8 +21,8 @@ use crate::{
     operations::{Operations, timed_out},
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SiteTemplates, docroot, pool_path, render_php_pool,
-        render_vhost, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, docroot,
+        pool_path, render_php_pool, render_vhost, vhost_path,
     },
 };
 
@@ -29,6 +30,150 @@ use crate::{
 mod tests;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn stage_suspension(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    user: &str,
+    suspended: bool,
+    deadline: Instant,
+) -> Result<bool, ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline)?;
+    let by_path: HashMap<_, _> = vhosts
+        .iter()
+        .map(|vhost| (vhost.path.as_path(), vhost))
+        .collect();
+    let mut changes = Vec::new();
+    for vhost in &vhosts {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        if vhost.owner.as_deref() != Some(user) {
+            continue;
+        }
+        let enabled = vhost.path.with_extension("conf");
+        let disabled = vhost.path.with_extension("off");
+        let active = by_path.get(enabled.as_path()).copied();
+        let saved = by_path.get(disabled.as_path()).copied();
+        let (normal, page) = vhost_pair(active, saved)?;
+        if normal.path != vhost.path
+            || (page.is_some() && suspended)
+            || (saved.is_none() && !suspended)
+        {
+            continue;
+        }
+        if suspended {
+            let (domain, aliases) = normal
+                .names
+                .split_first()
+                .ok_or_else(|| conflict("managed site has no server name"))?;
+            if vhost_path(domain) != enabled
+                || normal
+                    .names
+                    .iter()
+                    .any(|name| validate::normalize_domain(name).as_ref().ok() != Some(name))
+            {
+                return Err(conflict("managed site has invalid server names"));
+            }
+            let rendered = render_vhost(fs, user, domain, aliases, true)?;
+            if saved.is_none() {
+                stage_copy(fs, txn, &enabled, &disabled)?;
+            }
+            txn.stage(&enabled, rendered.contents, 0o644, agent_owner())
+                .map_err(fs_error)?;
+            changes.push(enabled);
+            if saved.is_none() {
+                changes.push(disabled);
+            }
+        } else {
+            stage_copy(fs, txn, &disabled, &enabled)?;
+            txn.stage_removal(&disabled).map_err(fs_error)?;
+            changes.extend([enabled, disabled]);
+        }
+    }
+    let mut pool_changed = false;
+    if !suspended {
+        // Restore the pool before applying the normal vhosts.
+        pool_changed = stage_pool_suspension(fs, txn, user, false, !changes.is_empty())?;
+    }
+    if !changes.is_empty() {
+        test_nginx(txn);
+        // Replace workers holding open connections to the old vhosts.
+        txn.reload_for(nginx_command("restart"), &changes)
+            .map_err(fs_error)?;
+    }
+    if suspended {
+        pool_changed = stage_pool_suspension(fs, txn, user, true, false)?;
+    }
+    Ok(!changes.is_empty() || pool_changed)
+}
+
+fn stage_copy(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    source: &Path,
+    target: &Path,
+) -> Result<(), ResponseError> {
+    let mut file = fs.open_trusted_file(source, 0o022).map_err(fs_error)?;
+    let metadata = file.metadata().map_err(fs_error)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(fs_error)?;
+    txn.stage(
+        target,
+        bytes,
+        metadata.mode() & 0o7777,
+        Owner {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        },
+    )
+    .map_err(fs_error)
+}
+
+fn stage_pool_suspension(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    user: &str,
+    suspended: bool,
+    restoring_vhosts: bool,
+) -> Result<bool, ResponseError> {
+    let Some(pool) = account_pool(fs, user)? else {
+        return Ok(false);
+    };
+    if pool.disabled() == suspended && !restoring_vhosts {
+        return Ok(false);
+    }
+    let installed = php_binary_exists(fs, &pool.version)?;
+    if !installed && !suspended {
+        return Err(conflict(
+            "the account PHP-FPM pool has no installed validator",
+        ));
+    }
+    let live = pool_path(user, &pool.version);
+    let saved = live.with_extension("off");
+    stage_copy(fs, txn, &pool.path, if suspended { &saved } else { &live })?;
+    let moving = pool.disabled() != suspended;
+    if moving {
+        txn.stage_removal(&pool.path).map_err(fs_error)?;
+    }
+    if !installed {
+        txn.check_uninstalled_php_pool(user, pool.version);
+        return Ok(true);
+    }
+    // PHP-FPM requires at least one pool in its live configuration.
+    let probe = txn.stage_php_probe(&pool.version).map_err(fs_error)?;
+    txn.test(php_test(&pool.version));
+    txn.apply_php_pool(
+        php_command(if suspended { "restart" } else { "start" }, &pool.version),
+        &live,
+        moving
+            .then_some(saved.as_path())
+            .into_iter()
+            .chain(probe.as_deref()),
+    )
+    .map_err(fs_error)?;
+    Ok(true)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -174,22 +319,32 @@ fn prepare_delete(
     deadline: Instant,
 ) -> Result<(ConfigTxn, Value), ResponseError> {
     let vhosts = hosted_vhosts(fs, deadline)?;
-    let vhost = managed_vhost(&vhosts, user, domain)?;
+    let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
     let pool = account_pool(fs, user)?;
-    let shared_pool = vhosts
-        .iter()
-        .any(|other| other.path != vhost.path && other.owner.as_deref() == Some(user));
+    let shared_pool = vhosts.iter().any(|other| {
+        other.owner.as_deref() == Some(user)
+            && other.path != vhost.path
+            && suspended.is_none_or(|page| other.path != page.path)
+    });
     let mut txn = ConfigTxn::new(fs.clone());
     txn.stage_removal(&vhost.path).map_err(fs_error)?;
     test_nginx(&mut txn);
-    add_nginx_apply(&mut txn, &vhost.path, "reload")?;
+    let mut paths = vec![vhost.path.as_path()];
+    if let Some(page) = suspended {
+        txn.stage_removal(&page.path).map_err(fs_error)?;
+        paths.push(&page.path);
+    }
+    txn.reload_for(nginx_command("reload"), paths)
+        .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
         txn.stage_removal(&pool.path).map_err(fs_error)?;
-        // Package removal can leave the pool file behind without a validator.
-        if php_binary_exists(fs, &pool.version)? {
-            add_php_apply(&mut txn, &pool.path, &pool.version)?;
-        } else {
-            txn.check_uninstalled_php_pool(user, pool.version);
+        if !pool.disabled() {
+            // Package removal can leave the pool file behind without a validator.
+            if php_binary_exists(fs, &pool.version)? {
+                add_php_apply(&mut txn, &pool.path, &pool.version)?;
+            } else {
+                txn.check_uninstalled_php_pool(user, pool.version);
+            }
         }
     }
     Ok((txn, json!({"deleted": true})))
@@ -214,13 +369,24 @@ fn prepare_php_switch(
     if old.version == php {
         return Ok(None);
     }
+    let new = render_php_pool(user, php)?;
+    let mut txn = ConfigTxn::new(fs.clone());
+    if old.disabled() {
+        txn.stage(
+            new.path.with_extension("off"),
+            new.contents,
+            0o644,
+            agent_owner(),
+        )
+        .map_err(fs_error)?;
+        txn.stage_removal(&old.path).map_err(fs_error)?;
+        return Ok(Some(txn));
+    }
     if !php_binary_exists(fs, &old.version)? {
         return Err(conflict(
             "the source PHP-FPM pool has no installed validator",
         ));
     }
-    let new = render_php_pool(user, php)?;
-    let mut txn = ConfigTxn::new(fs.clone());
     let old_probe = txn.stage_php_probe(&old.version).map_err(fs_error)?;
     let new_probe = txn.stage_php_probe(php).map_err(fs_error)?;
     txn.stage(&new.path, new.contents, 0o644, agent_owner())
@@ -248,11 +414,12 @@ fn prepare_aliases(
 ) -> Result<ConfigTxn, ResponseError> {
     unique_names(std::iter::once(domain).chain(aliases.iter().map(String::as_str)))?;
     let vhosts = hosted_vhosts(fs, deadline)?;
-    let site = managed_vhost(&vhosts, user, domain)?;
-    if vhosts
-        .iter()
-        .any(|other| other.path != site.path && other.overlaps(aliases.iter().map(String::as_str)))
-    {
+    let (site, suspended) = managed_vhost(&vhosts, user, domain)?;
+    if vhosts.iter().any(|other| {
+        other.path != site.path
+            && suspended.is_none_or(|page| other.path != page.path)
+            && other.overlaps(aliases.iter().map(String::as_str))
+    }) {
         return Err(conflict("domain or alias is already used by a hosted site"));
     }
 
@@ -261,7 +428,15 @@ fn prepare_aliases(
     // Suspension retains the normal vhost under .off for later reactivation.
     txn.stage(&site.path, rendered.contents, 0o644, agent_owner())
         .map_err(fs_error)?;
-    if site.path == rendered.path {
+    if let Some(page) = suspended {
+        let rendered = render_vhost(fs, user, domain, aliases, true)?;
+        txn.stage(&page.path, rendered.contents, 0o644, agent_owner())
+            .map_err(fs_error)?;
+        txn.nginx_alias_update();
+        test_nginx(&mut txn);
+        txn.reload_for(nginx_command("reload"), [&site.path, &page.path])
+            .map_err(fs_error)?;
+    } else if site.path == rendered.path {
         txn.nginx_alias_update();
         test_nginx(&mut txn);
         add_nginx_apply(&mut txn, &site.path, "reload")?;
@@ -288,17 +463,13 @@ fn managed_vhost<'a>(
     vhosts: &'a [Vhost],
     user: &str,
     domain: &str,
-) -> Result<&'a Vhost, ResponseError> {
+) -> Result<(&'a Vhost, Option<&'a Vhost>), ResponseError> {
     let enabled = vhost_path(domain);
     let disabled = enabled.with_extension("off");
-    let mut matches = vhosts
-        .iter()
-        .filter(|vhost| vhost.path == enabled || vhost.path == disabled);
-    let vhost = matches
-        .next()
-        .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "hosted site not found"))?;
-    if matches.next().is_some()
-        || !vhost.managed
+    let active = vhosts.iter().find(|vhost| vhost.path == enabled);
+    let saved = vhosts.iter().find(|vhost| vhost.path == disabled);
+    let (vhost, page) = vhost_pair(active, saved)?;
+    if !vhost.managed
         || vhost.owner.as_deref() != Some(user)
         || vhost.names.first().map(String::as_str) != Some(domain)
     {
@@ -306,7 +477,32 @@ fn managed_vhost<'a>(
             "vhost does not uniquely match the managed site and account",
         ));
     }
-    Ok(vhost)
+    Ok((vhost, page))
+}
+
+fn vhost_pair<'a>(
+    active: Option<&'a Vhost>,
+    saved: Option<&'a Vhost>,
+) -> Result<(&'a Vhost, Option<&'a Vhost>), ResponseError> {
+    match (active, saved) {
+        (Some(normal), None) | (None, Some(normal)) if !normal.suspended => Ok((normal, None)),
+        (Some(page), Some(normal))
+            if page.suspended
+                && page.managed
+                && !normal.suspended
+                && page.owner == normal.owner
+                && page.names == normal.names =>
+        {
+            Ok((normal, Some(page)))
+        }
+        (None, None) => Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "hosted site not found",
+        )),
+        _ => Err(conflict(
+            "hosted site has inconsistent normal and suspended configurations",
+        )),
+    }
 }
 
 fn is_subdomain(name: &str, domain: &str) -> bool {
@@ -346,6 +542,7 @@ fn wildcard_suffix(name: &str) -> Option<&str> {
 struct Vhost {
     path: PathBuf,
     managed: bool,
+    suspended: bool,
     owner: Option<String>,
     names: Vec<String>,
 }
@@ -363,7 +560,12 @@ impl Vhost {
 fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseError> {
     let directory = Path::new(SITES_DIR);
     let mut vhosts = Vec::new();
-    for name in fs.protected_names(directory).map_err(fs_error)? {
+    let files = match fs.protected_names(directory) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vhosts),
+        Err(error) => return Err(fs_error(error)),
+    };
+    for name in files {
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
@@ -380,10 +582,11 @@ fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseE
             .read_to_string(&mut contents)
             .map_err(fs_error)?;
         let header = contents.as_bytes().strip_prefix(MANAGED_MARKER);
-        let owner = header
+        let mut lines = header
             .and_then(|header| std::str::from_utf8(header).ok())
             .unwrap_or(&contents)
-            .lines()
+            .lines();
+        let owner = lines
             .next()
             .and_then(|line| line.strip_prefix("# lpanel-account: "))
             .map(str::to_owned);
@@ -406,6 +609,7 @@ fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseE
         vhosts.push(Vhost {
             path,
             managed: header.is_some(),
+            suspended: lines.next() == Some(SUSPENDED_MARKER),
             owner,
             names,
         });
@@ -416,6 +620,14 @@ fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseE
 struct Pool {
     path: PathBuf,
     version: String,
+}
+
+impl Pool {
+    fn disabled(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|extension| extension == "off")
+    }
 }
 
 fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> {
@@ -432,16 +644,21 @@ fn account_pool(fs: &FsRoot, user: &str) -> Result<Option<Pool>, ResponseError> 
         if validate::php_version_name(&version).is_err() {
             continue;
         }
-        let path = pool_path(user, &version);
-        let file = match fs.open_trusted_file(&path, 0o022) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(fs_error(error)),
-        };
-        if !has_pool_marker(file).map_err(fs_error)? || pool.is_some() {
-            return Err(conflict("PHP-FPM pool is unmanaged or ambiguous"));
+        let live = pool_path(user, &version);
+        for path in [live.with_extension("off"), live] {
+            let file = match fs.open_trusted_file(&path, 0o022) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fs_error(error)),
+            };
+            if !has_pool_marker(file).map_err(fs_error)? || pool.is_some() {
+                return Err(conflict("PHP-FPM pool is unmanaged or ambiguous"));
+            }
+            pool = Some(Pool {
+                path,
+                version: version.clone(),
+            });
         }
-        pool = Some(Pool { path, version });
     }
     Ok(pool)
 }
@@ -455,11 +672,12 @@ fn test_nginx(txn: &mut ConfigTxn) {
 }
 
 fn add_nginx_apply(txn: &mut ConfigTxn, path: &Path, operation: &str) -> Result<(), ResponseError> {
-    txn.reload_for(
-        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "nginx.service"]),
-        [path],
-    )
-    .map_err(fs_error)
+    txn.reload_for(nginx_command(operation), [path])
+        .map_err(fs_error)
+}
+
+fn nginx_command(operation: &str) -> Command {
+    Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "nginx.service"])
 }
 
 fn add_php_apply(txn: &mut ConfigTxn, pool: &Path, php: &str) -> Result<(), ResponseError> {
@@ -485,13 +703,13 @@ fn apply_php_pool(
     operation: &str,
     probe: Option<&Path>,
 ) -> Result<(), ResponseError> {
+    txn.apply_php_pool(php_command(operation, php), pool, probe)
+        .map_err(fs_error)
+}
+
+fn php_command(operation: &str, php: &str) -> Command {
     let unit = format!("php{php}-fpm.service");
-    txn.apply_php_pool(
-        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "--", &unit]),
-        pool,
-        probe,
-    )
-    .map_err(fs_error)
+    Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "--", &unit])
 }
 
 fn agent_owner() -> Owner {

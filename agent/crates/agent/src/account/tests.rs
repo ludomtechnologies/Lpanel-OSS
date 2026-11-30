@@ -2,7 +2,7 @@ use std::{
     fs,
     future::Future,
     os::unix::{
-        fs::{PermissionsExt, symlink},
+        fs::{MetadataExt, PermissionsExt, symlink},
         process::ExitStatusExt,
     },
     pin::Pin,
@@ -21,6 +21,9 @@ const SITE: &str = "/etc/nginx/lpanel/sites/example.com.conf";
 const DISABLED: &str = "/etc/nginx/lpanel/sites/example.com.off";
 const OTHER: &str = "/etc/nginx/lpanel/sites/other.com.conf";
 const POOL: &str = "/etc/php/8.3/fpm/pool.d/lp-alice.conf";
+const SAVED_POOL: &str = "/etc/php/8.3/fpm/pool.d/lp-alice.off";
+const POOL_SOCKET: &str = "/run/php/lp-alice.sock";
+const PHP_84_POOLS: &str = "/etc/php/8.4/fpm/pool.d";
 const RECORD: &str = "/var/lib/lpanel-agent/accounts/alice.json";
 const HOME: &str = "/home/alice";
 const QUARANTINE: &str = "/home/.lpanel-deleting/alice";
@@ -53,12 +56,13 @@ fn web_gid() -> u32 {
 }
 
 type CommandHook = (&'static str, fn(&Path) -> io::Result<()>);
+type InterruptCommand = (&'static str, &'static [&'static str]);
 
 struct ShadowRunner {
     fake: FakeRunner,
     services: crate::command::test_support::HostedServices,
     root: PathBuf,
-    interrupt_after: Mutex<Option<&'static str>>,
+    interrupt_after: Mutex<Option<InterruptCommand>>,
     after_command: Mutex<Option<CommandHook>>,
     worker_probe_status: Mutex<i32>,
 }
@@ -84,6 +88,20 @@ impl CommandRunner for ShadowRunner {
                 });
             }
             let mut output = self.fake.run(command).await?;
+            if command.program == "/usr/sbin/php-fpm8.4"
+                && command.args == ["-t"]
+                && !fs::read_dir(self.root.join(PHP_84_POOLS.trim_start_matches('/')))?.any(
+                    |entry| {
+                        entry
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "conf")
+                    },
+                )
+            {
+                output.status = ExitStatus::from_raw(78 << 8);
+            }
             self.services.applied(command, &output)?;
             if command.program == "/usr/bin/systemctl" && command.args[0] == "show" {
                 let properties: &[u8] = match output.status.code() {
@@ -148,13 +166,15 @@ impl CommandRunner for ShadowRunner {
             }
             let interrupt = {
                 let mut interrupt_after = self.interrupt_after.lock().unwrap();
-                if interrupt_after.is_some_and(|program| command.program == program) {
+                if interrupt_after.is_some_and(|(program, args)| {
+                    command.program == program && command.args == args
+                }) {
                     interrupt_after.take()
                 } else {
                     None
                 }
             };
-            if let Some(program) = interrupt {
+            if let Some((program, _)) = interrupt {
                 panic!("simulated interruption after {program}");
             }
             Ok(output)
@@ -244,6 +264,29 @@ impl Fixture {
         fs::write(self.path(OTHER), OTHER_CONFIG).unwrap();
     }
 
+    fn start_pool(&self) -> Vec<u8> {
+        fs::create_dir_all(self.path("/usr/sbin")).unwrap();
+        fs::write(self.path("/usr/sbin/php-fpm8.3"), []).unwrap();
+        let pool = crate::templates::render_php_pool("alice", "8.3")
+            .unwrap()
+            .contents
+            .into_bytes();
+        fs::write(self.path(POOL), &pool).unwrap();
+        self.runner
+            .services
+            .applied(
+                &Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT)
+                    .args(["restart", "php8.3-fpm.service"]),
+                &Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                },
+            )
+            .unwrap();
+        pool
+    }
+
     async fn call(&self, op: &str, params: Value) -> Value {
         let request =
             serde_json::to_vec(&json!({"id": "test", "op": op, "params": params})).unwrap();
@@ -272,7 +315,7 @@ impl Fixture {
     }
 
     fn interrupt_after(&self, program: &'static str) {
-        *self.runner.interrupt_after.lock().unwrap() = Some(program);
+        *self.runner.interrupt_after.lock().unwrap() = Some((program, &["-t"]));
     }
 
     fn after_database_write(
@@ -470,11 +513,13 @@ async fn create_retry_repairs_partial_passwd() {
 
 #[tokio::test]
 async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
-    let fixture = Fixture::new([0; 11]);
+    let fixture = Fixture::new([0; 30]);
     fixture.create().await;
     fixture.site();
+    let pool = fixture.start_pool();
     let legacy = fixture.path("/etc/nginx/lpanel/sites/legacy.com.conf");
-    let legacy_config = b"# lpanel-account: alice\nserver { server_name legacy.com; }\n";
+    let legacy_config =
+        b"# lpanel-account: alice\nserver { server_name legacy.com www.legacy.com; }\n";
     fs::write(&legacy, legacy_config).unwrap();
     let user = json!({"user": "alice"});
 
@@ -483,33 +528,371 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
         true
     );
     assert_eq!(
-        fixture.calls()[4],
+        fixture.calls()[6],
         ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
-    assert!(!fixture.path(SITE).exists());
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert_suspended_vhost(&legacy, "legacy.com www.legacy.com");
     assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
     assert_eq!(
         fs::read(legacy.with_extension("off")).unwrap(),
         legacy_config
     );
+    assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+    assert!(!fixture.path(POOL).exists());
+    assert!(!fixture.path(POOL_SOCKET).exists());
+    assert_eq!(fs::read(fixture.path(OTHER)).unwrap(), OTHER_CONFIG);
+    let calls = fixture.calls();
+    assert_eq!(
+        fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+        true
+    );
+    assert_eq!(fixture.calls(), calls);
     assert_eq!(fixture.expiry(), shadow_line("1"));
     assert_eq!(
         fixture.call("account.delete", user.clone()).await["error"]["code"],
         "conflict"
     );
     assert_eq!(
-        fixture.call("account.unsuspend", user).await["result"]["suspended"],
+        fixture.call("account.unsuspend", user.clone()).await["result"]["suspended"],
         false
     );
     assert!(!fixture.path(DISABLED).exists());
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
     assert_eq!(fs::read(&legacy).unwrap(), legacy_config);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(fixture.path(POOL_SOCKET).exists());
+    assert!(!fixture.path(SAVED_POOL).exists());
     assert_eq!(
         fs::metadata(fixture.path(SITE)).unwrap().mode() & 0o7777,
         0o640
     );
     assert_eq!(fs::read(fixture.path(OTHER)).unwrap(), OTHER_CONFIG);
     assert_eq!(fixture.expiry(), shadow_line(""));
+    let calls = fixture.calls();
+    assert_eq!(
+        fixture.call("account.unsuspend", user).await["result"]["suspended"],
+        false
+    );
+    assert_eq!(fixture.calls(), calls);
+}
+
+fn assert_suspended_vhost(path: &Path, names: &str) {
+    let page = fs::read_to_string(path).unwrap();
+    assert!(page.contains(&format!("server_name {names};")));
+    assert!(page.contains("return 503 \"This site is suspended.\\n\";"));
+    assert!(!page.contains("fastcgi_pass"));
+}
+
+#[tokio::test]
+async fn failed_nginx_apply_restores_all_normal_vhosts_pool_and_account() {
+    let fixture = Fixture::new([0; 6].into_iter().chain([1]).chain([0; 10]));
+    fixture.create().await;
+    fixture.site();
+    let pool = fixture.start_pool();
+    let second = fixture.path("/etc/nginx/lpanel/sites/example.org.conf");
+    let second_config =
+        b"# managed-by: lpanel\n# lpanel-account: alice\nserver { server_name example.org; }\n";
+    fs::write(&second, second_config).unwrap();
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+
+    let reply = fixture
+        .call("account.suspend", json!({"user": "alice"}))
+        .await;
+
+    assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(fixture.expiry(), shadow_line(""));
+    assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(&second).unwrap(), second_config);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(fixture.path(POOL_SOCKET).exists());
+    assert!(!fixture.path(DISABLED).exists());
+    assert!(!second.with_extension("off").exists());
+    assert!(!fixture.path(SAVED_POOL).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_unsuspend_stops_the_restored_pool_and_keeps_the_suspended_page() {
+    let fixture = Fixture::new([0; 19].into_iter().chain([1]).chain([0; 15]));
+    fixture.create().await;
+    fixture.site();
+    let pool = fixture.start_pool();
+    let user = json!({"user": "alice"});
+    assert_eq!(
+        fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+        true
+    );
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+
+    let reply = fixture.call("account.unsuspend", user).await;
+
+    assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(fixture.expiry(), shadow_line("1"));
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+    assert!(!fixture.path(POOL).exists());
+    assert!(!fixture.path(POOL_SOCKET).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsuspend_starts_inactive_php_before_applying_nginx() {
+    for legacy in [false, true] {
+        assert_unsuspend_starts_inactive_php(legacy).await;
+    }
+}
+
+async fn assert_unsuspend_starts_inactive_php(legacy: bool) {
+    let fixture = Fixture::new([0; 11].into_iter().chain([
+        3, 0, // PHP-FPM is inactive and nginx is active before unsuspend.
+        0, 0, // Validators.
+        2, 0, 0, // PHP-FPM is inactive, starts, and becomes ready.
+        0, 0, 0, // nginx restart.
+    ]));
+    fixture.create().await;
+    fixture.site();
+    let pool = fixture.start_pool();
+    let user = json!({"user": "alice"});
+    assert_eq!(
+        fixture.call("account.suspend", user.clone()).await["ok"],
+        true
+    );
+    if legacy {
+        fs::remove_file(fixture.path(SITE)).unwrap();
+        fs::rename(fixture.path(SAVED_POOL), fixture.path(POOL)).unwrap();
+    }
+
+    let reply = fixture.call("account.unsuspend", user).await;
+
+    assert_eq!(reply["result"]["suspended"], false, "{reply}");
+    let calls = fixture.calls();
+    assert_eq!(
+        calls[16],
+        ["/usr/bin/systemctl", "start", "--", "php8.3-fpm.service"]
+    );
+    assert_eq!(
+        calls[19],
+        ["/usr/bin/systemctl", "restart", "nginx.service"]
+    );
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(fixture.path(POOL_SOCKET).exists());
+    assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert!(!fixture.path(SAVED_POOL).exists());
+    assert!(!fixture.path(DISABLED).exists());
+    assert_eq!(fixture.expiry(), shadow_line(""));
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsuspend_rolls_back_if_php_start_or_nginx_restart_fails() {
+    for (php_start, remaining) in [
+        (1, vec![2]), // Confirm PHP-FPM is still inactive.
+        (
+            0,
+            vec![
+                0, 0, 1, // PHP-FPM becomes ready, then nginx restart fails.
+                0, 0, 2, // PHP-FPM is active, so stop it and verify it is inactive.
+                0, // Validate restored nginx config.
+                0, 0, 0, // Restart nginx with the suspension page.
+            ],
+        ),
+    ] {
+        let fixture = Fixture::new(
+            [0; 11]
+                .into_iter()
+                .chain([3, 0, 0, 0, 2, php_start])
+                .chain(remaining),
+        );
+        fixture.create().await;
+        fixture.site();
+        let pool = fixture.start_pool();
+        let user = json!({"user": "alice"});
+        assert_eq!(
+            fixture.call("account.suspend", user.clone()).await["ok"],
+            true
+        );
+        let record = fs::read(fixture.path(RECORD)).unwrap();
+
+        let reply = fixture.call("account.unsuspend", user).await;
+
+        assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+        assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+        assert_eq!(fixture.expiry(), shadow_line("1"));
+        assert_suspended_vhost(&fixture.path(SITE), "example.com");
+        assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+        assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+        assert!(!fixture.path(POOL).exists());
+        assert!(!fixture.path(POOL_SOCKET).exists());
+        assert!(fixture.ops.fs.journals().unwrap().is_empty());
+        let calls = fixture.calls();
+        assert_eq!(
+            calls[16],
+            ["/usr/bin/systemctl", "start", "--", "php8.3-fpm.service"]
+        );
+        assert_eq!(
+            calls[11..]
+                .iter()
+                .any(|call| call == &["/usr/bin/systemctl", "stop", "php8.3-fpm.service"]),
+            php_start == 0
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsuspend_rollback_stops_php_when_the_restored_version_has_no_live_pools() {
+    for (interrupted, nginx_validation) in [(false, 0), (false, 1), (true, 0)] {
+        let nginx_restart = i32::from(!interrupted);
+        let fixture = Fixture::new(
+            [0; 11]
+                .into_iter()
+                .chain([
+                    3,
+                    0, // PHP-FPM 8.4 is inactive and nginx is active.
+                    0,
+                    0, // Candidate validators.
+                    2,
+                    0,
+                    0, // Start PHP-FPM and confirm readiness.
+                    0,
+                    nginx_restart, // nginx apply fails or is interrupted.
+                    0,
+                    0,
+                    2, // Stop the running PHP-FPM unit and confirm it stopped.
+                    nginx_validation,
+                    0,
+                    0,
+                    0, // Reapply the suspended nginx configuration.
+                ])
+                .chain([0; 8]),
+        );
+        fixture.create().await;
+        fixture.site();
+        fixture.start_pool();
+        let user = json!({"user": "alice"});
+        assert_eq!(
+            fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
+            true
+        );
+        let suspended_generation = crate::config_txn::nginx_generation(&fixture.ops.fs).unwrap();
+        let record = fs::read(fixture.path(RECORD)).unwrap();
+
+        // Seed a saved pool on an otherwise empty PHP installation, as after
+        // a suspended account switches versions.
+        let pool_dir = fixture.path(PHP_84_POOLS);
+        fs::create_dir_all(&pool_dir).unwrap();
+        fs::write(fixture.path("/usr/sbin/php-fpm8.4"), []).unwrap();
+        fs::remove_file(fixture.path(SAVED_POOL)).unwrap();
+        let saved = pool_dir.join("lp-alice.off");
+        let pool = crate::templates::render_php_pool("alice", "8.4")
+            .unwrap()
+            .contents;
+        fs::write(&saved, &pool).unwrap();
+
+        if interrupted {
+            *fixture.runner.interrupt_after.lock().unwrap() =
+                Some(("/usr/bin/systemctl", &["restart", "nginx.service"]));
+        }
+        let reply = fixture.call("account.unsuspend", user).await;
+        let report = if interrupted {
+            assert_eq!(reply["error"]["code"], "internal", "{reply}");
+            assert_eq!(
+                fixture.runner.services.php_version().as_deref(),
+                Some("8.4")
+            );
+            assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+            crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await
+        } else {
+            let expected = if nginx_validation == 0 {
+                "command_failed"
+            } else {
+                "internal"
+            };
+            assert_eq!(reply["error"]["code"], expected, "{reply}");
+            fixture.ops.recovery.report().await
+        };
+
+        assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+        assert_eq!(fixture.expiry(), shadow_line("1"));
+        assert_suspended_vhost(&fixture.path(SITE), "example.com");
+        assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), pool);
+        assert_eq!(fs::read_dir(pool_dir).unwrap().count(), 1);
+        assert!(!fixture.path(POOL_SOCKET).exists());
+        assert!(fixture.runner.services.php_version().is_none());
+
+        let calls = fixture.calls();
+        let rollback = &calls[20..];
+        assert_eq!(
+            rollback[1],
+            ["/usr/bin/systemctl", "stop", "php8.4-fpm.service"]
+        );
+        assert_eq!(rollback[3], ["/usr/sbin/nginx", "-t"]);
+        assert_eq!(
+            rollback
+                .iter()
+                .any(|call| call == &["/usr/bin/systemctl", "restart", "nginx.service"]),
+            nginx_validation == 0
+        );
+        assert_eq!(report.service_errors.is_empty(), nginx_validation == 0);
+        assert_eq!(
+            fixture.ops.fs.journals().unwrap().is_empty(),
+            nginx_validation == 0
+        );
+        if nginx_validation == 0 {
+            assert_eq!(
+                fixture.runner.services.served_generations().last(),
+                Some(&suspended_generation)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn suspend_saves_a_pool_without_its_binary_only_after_the_socket_is_inactive() {
+    let fixture = Fixture::new([0; 6]);
+    fixture.create().await;
+    fixture.site();
+    let pool = fixture.start_pool();
+    fs::remove_file(fixture.path("/usr/sbin/php-fpm8.3")).unwrap();
+    let user = json!({"user": "alice"});
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+    let calls = fixture.calls();
+
+    let reply = fixture.call("account.suspend", user.clone()).await;
+
+    assert_eq!(
+        reply["error"]["message"], "PHP 8.3 is uninstalled but still running",
+        "{reply}"
+    );
+    assert_eq!(fixture.calls(), calls);
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(!fixture.path(DISABLED).exists());
+    assert!(!fixture.path(SAVED_POOL).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+
+    fs::remove_file(fixture.path(POOL_SOCKET)).unwrap();
+    let reply = fixture.call("account.suspend", user.clone()).await;
+
+    assert_eq!(reply["result"]["suspended"], true, "{reply}");
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+    assert!(!fixture.path(POOL).exists());
+    assert_eq!(fixture.expiry(), shadow_line("1"));
+    assert!(fixture.calls()[calls.len()..].iter().all(|call| {
+        call[0] != "/usr/sbin/php-fpm8.3" && !call.iter().any(|arg| arg == "php8.3-fpm.service")
+    }));
+    let reply = fixture.call("account.unsuspend", user).await;
+    assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+    assert_eq!(fixture.expiry(), shadow_line("1"));
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -555,7 +938,7 @@ async fn suspension_requires_a_settled_active_nginx_after_restart() {
         assert_eq!(calls[4], ["/usr/bin/systemctl", "restart", "nginx.service"]);
         assert_eq!(calls[5][1], "show");
         assert_eq!(calls[7][1], "show");
-        assert_eq!(calls[8], ["/usr/bin/systemctl", "reload", "nginx.service"]);
+        assert_eq!(calls[8], ["/usr/bin/systemctl", "restart", "nginx.service"]);
         assert_eq!(calls[9][1], "show");
         assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
         assert!(!fixture.path(DISABLED).exists());
@@ -566,7 +949,7 @@ async fn suspension_requires_a_settled_active_nginx_after_restart() {
 }
 
 #[tokio::test]
-async fn rollback_waits_for_an_outstanding_nginx_restart_and_reloads_in_the_same_call() {
+async fn rollback_waits_for_an_outstanding_nginx_restart_and_reapplies_in_the_same_call() {
     let fixture = Fixture::new([0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]);
     fixture.create().await;
     fixture.site();
@@ -583,7 +966,7 @@ async fn rollback_waits_for_an_outstanding_nginx_restart_and_reloads_in_the_same
     assert_eq!(fixture.calls()[8][1], "show");
     assert_eq!(
         fixture.calls()[9],
-        ["/usr/bin/systemctl", "reload", "nginx.service"]
+        ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
     assert_eq!(fixture.calls()[10][1], "show");
 }
@@ -695,9 +1078,10 @@ async fn legacy_suspension_without_saved_expiry_cannot_enable_login() {
 
 #[tokio::test]
 async fn startup_recovers_interrupted_suspend_with_a_site() {
-    let fixture = Fixture::new([0, 0, 0, 0, 0, 0, 0]);
+    let fixture = Fixture::new([0; 20]);
     fixture.create().await;
     fixture.site();
+    let pool = fixture.start_pool();
     let record = fs::read(fixture.path(RECORD)).unwrap();
     fixture.interrupt_after("/usr/sbin/nginx");
 
@@ -709,13 +1093,18 @@ async fn startup_recovers_interrupted_suspend_with_a_site() {
     );
     assert_eq!(fixture.expiry(), shadow_line("1"));
     assert!(fixture.path(DISABLED).exists());
-    assert!(!fixture.path(SITE).exists());
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+    assert!(!fixture.path(POOL).exists());
 
     let recovery = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert!(recovery.service_errors.is_empty());
     assert_eq!(fixture.expiry(), shadow_line(""));
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(fixture.path(POOL_SOCKET).exists());
     assert!(!fixture.path(DISABLED).exists());
+    assert!(!fixture.path(SAVED_POOL).exists());
     assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }

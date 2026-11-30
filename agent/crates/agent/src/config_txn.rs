@@ -43,7 +43,9 @@ mod unix_listener;
 
 #[cfg(test)]
 pub(crate) use php_switch::{PHP_PROBE_REQUEST, PROBE_DIR as PHP_PROBE_DIR};
-use php_switch::{php_service_version, probe_config_path, restore_php_switch};
+use php_switch::{
+    php_service_version, probe_config_path, require_php_boot_enablement, restore_php_switch,
+};
 
 const JOURNAL_VERSION: u32 = 3;
 const LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 4;
@@ -343,6 +345,14 @@ impl JournalCommand {
             .is_some_and(|op| op == b"reload")
     }
 
+    fn starts_php_pool(&self) -> bool {
+        self.php_pool.is_some()
+            && self
+                .systemctl_args()
+                .and_then(|args| args.first())
+                .is_some_and(|op| op == b"start")
+    }
+
     fn php_pools<'a>(
         &'a self,
         service: &JournalService,
@@ -485,10 +495,17 @@ struct Journal {
 }
 
 impl Journal {
-    fn is_disabled_vhost_write(&self) -> bool {
+    fn is_offline_config_write(&self) -> bool {
         self.version == JOURNAL_VERSION
             && self.reloads.is_empty()
-            && matches!(self.backups.as_slice(), [vhost] if is_disabled_vhost(vhost.path()))
+            && match self.backups.as_slice() {
+                [vhost] => is_disabled_vhost(vhost.path()),
+                [destination, source] => {
+                    is_disabled_php_switch(destination.path(), source.path())
+                        || is_php_pool_disable(destination.path(), source.path())
+                }
+                _ => false,
+            }
     }
 
     fn has_nginx_probe(&self) -> bool {
@@ -662,7 +679,7 @@ impl Journal {
             || (self.reloads.is_empty()
                 && !has_expiry
                 && !has_deletion
-                && !self.is_disabled_vhost_write())
+                && !self.is_offline_config_write())
             || started > self.reloads.len()
             || self.writes_started.is_some_and(|n| n > self.backups.len())
         {
@@ -1012,13 +1029,13 @@ impl ConfigTxn {
         Ok(())
     }
 
-    pub(crate) fn apply_php_pool(
+    pub(crate) fn apply_php_pool<'a>(
         &mut self,
         command: Command,
-        pool: &Path,
-        probe: Option<&Path>,
+        pool: &'a Path,
+        dependencies: impl IntoIterator<Item = &'a Path>,
     ) -> io::Result<()> {
-        self.reload_for(command, std::iter::once(pool).chain(probe))?;
+        self.reload_for(command, std::iter::once(pool).chain(dependencies))?;
         if let Some(reload) = self.reloads.last_mut() {
             reload.php_pool = Some(pool.to_owned());
         }
@@ -1069,7 +1086,15 @@ impl ConfigTxn {
     }
 
     fn check_commands(&self) -> Result<(), ConfigError> {
-        if self.disabled_vhost().is_some() {
+        if self.disabled_vhost().is_some()
+            || self.disabled_php_switch().is_some()
+            || (self.tests.is_empty()
+                && self.reloads.is_empty()
+                && self.uninstalled_php_pool.is_some()
+                && matches!(self.files.as_slice(), [saved, live]
+                    if saved.content.is_some() && live.content.is_none()
+                        && is_php_pool_disable(&saved.path, &live.path)))
+        {
             return Ok(());
         }
         if self.php_pool_switch
@@ -1107,6 +1132,21 @@ impl ConfigTxn {
         }
     }
 
+    fn disabled_php_switch(&self) -> Option<(&str, &StagedContent)> {
+        let [destination, source] = self.files.as_slice() else {
+            return None;
+        };
+        if self.tests.is_empty()
+            && self.reloads.is_empty()
+            && source.content.is_none()
+            && is_disabled_php_switch(&destination.path, &source.path)
+        {
+            let (version, _) = disabled_php_pool(&destination.path)?;
+            return Some((version, destination.content.as_ref()?));
+        }
+        None
+    }
+
     // The caller holds both locks from discovery through commit and runs in a
     // worker that stays alive if the RPC waiter is cancelled.
     pub(crate) async fn apply_locked(
@@ -1140,8 +1180,29 @@ impl ConfigTxn {
         health: &RecoveryHealth,
         finish_commit: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
     ) -> Result<(), ConfigError> {
-        let nginx_generation = if let Some(vhost) = self.disabled_vhost() {
+        if let Some((version, pool)) = self.disabled_php_switch() {
+            require_php_boot_enablement(
+                runner,
+                &format!("php{version}-fpm.service"),
+                Duration::from_secs(10),
+                deadline,
+            )
+            .await?;
+            check_disabled_php_pool(&self.fs, runner, version, &pool.bytes, deadline).await?;
+        }
+        if let Some(vhost) = self.disabled_vhost().or_else(|| {
+            self.nginx_alias_update
+                .then(|| {
+                    self.files
+                        .iter()
+                        .find(|file| is_disabled_vhost(&file.path))
+                        .and_then(|file| file.content.as_ref())
+                })
+                .flatten()
+        }) {
             check_disabled_vhost(&self.fs, runner, &vhost.bytes, deadline).await?;
+        }
+        let nginx_generation = if self.disabled_vhost().is_some() {
             None
         } else if self
             .files
@@ -1226,8 +1287,7 @@ impl ConfigTxn {
             let Some([_, destination]) = journal.services.as_deref() else {
                 return Err(ConfigError::MissingCommand("PHP-FPM switch services"));
             };
-            destination
-                .require_boot_enablement(runner, deadline)
+            require_php_boot_enablement(runner, &destination.unit, destination.timeout, deadline)
                 .await?;
         }
         check_deadline(deadline)?;
@@ -1376,6 +1436,7 @@ impl ConfigTxn {
                                 command: &apply,
                                 require_active: require_active_services
                                     || service.was_active == Some(true),
+                                start_pool: command.starts_php_pool(),
                             },
                             deadline,
                         )
@@ -1854,9 +1915,13 @@ async fn validate_restored_config(
     runner: &dyn CommandRunner,
     journal: &Journal,
 ) -> Vec<ConfigError> {
-    if journal.php_pool_switch || journal.is_disabled_vhost_write() {
+    if journal.php_pool_switch || journal.is_offline_config_write() {
         // A PHP switch validates each restored service before applying it.
         // An offline vhost is outside the live nginx configuration.
+        return Vec::new();
+    }
+    if journal.reloads.iter().any(JournalCommand::starts_php_pool) {
+        // Unsuspend recovery validates each service before reapplying it.
         return Vec::new();
     }
     let validators = recovery_validators(journal);
@@ -1869,18 +1934,45 @@ async fn validate_restored_config(
     }
     let mut failures = Vec::new();
     for command in &validators {
-        if journal.has_nginx_probe()
-            && command.program == "/usr/sbin/nginx"
-            && let Err(error) = prepare_nginx_probe_directory(fs)
-        {
-            failures.push(error);
-            continue;
-        }
-        if let Err(error) = run(runner, command, "restored config test").await {
+        if let Err(error) = validate_restored_command(fs, runner, journal, command).await {
             failures.push(error);
         }
     }
     failures
+}
+
+async fn validate_restored_command(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+    command: &Command,
+) -> Result<(), ConfigError> {
+    if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
+        prepare_nginx_probe_directory(fs)?;
+    }
+    run(runner, command, "restored config test")
+        .await
+        .map(|_| ())
+}
+
+async fn validate_unsuspend_restore(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+    service: &JournalService,
+) -> Result<(), ConfigError> {
+    let program = if service.is_nginx() {
+        "/usr/sbin/nginx".to_owned()
+    } else {
+        let version = php_service_version(&service.unit)
+            .ok_or(ConfigError::MissingCommand("PHP-FPM version"))?;
+        format!("/usr/sbin/php-fpm{version}")
+    };
+    let command = recovery_validators(journal)
+        .into_iter()
+        .find(|command| command.program == program.as_str())
+        .ok_or(ConfigError::MissingCommand("restored service validation"))?;
+    validate_restored_command(fs, runner, journal, &command).await
 }
 
 async fn rollback(
@@ -2298,14 +2390,15 @@ fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {
         let Some((operation, units)) = args.split_first() else {
             return Err(io::Error::other("missing systemctl operation"));
         };
-        if !matches!(
+        if !(matches!(
             operation.as_slice(),
             b"reload"
                 | b"restart"
                 | b"try-restart"
                 | b"reload-or-restart"
                 | b"try-reload-or-restart"
-        ) || args.len() < 2
+        ) || reload.starts_php_pool())
+            || args.len() < 2
         {
             return Err(io::Error::other("unsupported systemctl reload command"));
         }
@@ -2430,10 +2523,12 @@ enum VerifiedApply<'a> {
     Commit {
         command: &'a Command,
         require_active: bool,
+        start_pool: bool,
     },
     Restore {
         restart: bool,
         startup: bool,
+        keep_inactive: bool,
     },
 }
 
@@ -2448,6 +2543,13 @@ impl JournalService {
     ) -> Result<(), ConfigError> {
         // A pending job may already have read a different version of the files.
         let restoring = matches!(apply, VerifiedApply::Restore { .. });
+        let starting_pool = matches!(
+            apply,
+            VerifiedApply::Commit {
+                start_pool: true,
+                ..
+            }
+        );
         let (state, deadline) = if restoring {
             let state = self.settled_restart_state(runner).await?;
             (state, Instant::now() + self.timeout)
@@ -2459,12 +2561,30 @@ impl JournalService {
         let (command, expect_active) = match apply {
             VerifiedApply::Commit {
                 command,
+                start_pool: true,
+                ..
+            } => {
+                let command = if active {
+                    let mut restart = command.clone();
+                    restart.args[0] = "restart".into();
+                    restart
+                } else {
+                    command.clone()
+                };
+                (Some(command), true)
+            }
+            VerifiedApply::Commit {
+                command,
                 require_active,
+                ..
             } => (active.then(|| command.clone()), active || require_active),
             VerifiedApply::Restore {
-                restart, startup, ..
+                restart,
+                startup,
+                keep_inactive,
             } => {
-                let expected = self.was_active == Some(true) || active && (startup || applies_pool);
+                let expected = !keep_inactive
+                    && (self.was_active == Some(true) || active && (startup || applies_pool));
                 let operation = if expected {
                     if restart || startup && applies_pool || !active {
                         Some("restart")
@@ -2510,6 +2630,10 @@ impl JournalService {
                 let mut sockets = HashSet::new();
                 for &(pool, user) in pools {
                     if sockets.insert(user) {
+                        if !expect_active {
+                            verify_php_socket(fs, user, false, deadline).await?;
+                            continue;
+                        }
                         let present = match fs.path_exists(pool) {
                             Ok(present) => present,
                             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -2521,13 +2645,14 @@ impl JournalService {
                                 });
                             }
                         };
-                        verify_php_socket(
-                            fs,
-                            user,
-                            present && (!restoring || expect_active),
-                            deadline,
-                        )
-                        .await?;
+                        if starting_pool && !present {
+                            return Err(ConfigError::File {
+                                action: "check restored PHP-FPM pool",
+                                path: pool.to_owned(),
+                                source: io::ErrorKind::NotFound.into(),
+                            });
+                        }
+                        verify_php_socket(fs, user, present, deadline).await?;
                     }
                 }
                 Ok(())
@@ -2573,6 +2698,7 @@ impl JournalService {
         runner: &dyn CommandRunner,
         startup: bool,
         alias_update: bool,
+        restart: bool,
     ) -> Result<(), ConfigError> {
         let state = self.settled_restart_state(runner).await?;
         let deadline = Instant::now() + self.timeout;
@@ -2611,7 +2737,7 @@ impl JournalService {
                 verify_nginx_generation(fs, socket, generation, deadline).await
             }
         };
-        if state != ServiceState::Active || startup && !alias_update {
+        if restart || state != ServiceState::Active || startup && !alias_update {
             return apply("restart", deadline).await;
         }
         match apply("reload", deadline).await {
@@ -2641,6 +2767,62 @@ fn php_pool_user<'a>(path: &'a Path, unit: &str) -> Option<&'a str> {
 fn is_disabled_vhost(path: &Path) -> bool {
     path.parent() == Some(Path::new(SITES_DIR))
         && path.extension().is_some_and(|extension| extension == "off")
+}
+
+fn disabled_php_pool(path: &Path) -> Option<(&str, &str)> {
+    let version = path.ancestors().nth(3)?.file_name()?.to_str()?;
+    let user = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("lp-")?
+        .strip_suffix(".off")?;
+    lpanel_proto::validate::php_version_name(version).ok()?;
+    lpanel_proto::validate::account_name(user).ok()?;
+    (path == pool_path(user, version).with_extension("off")).then_some((version, user))
+}
+
+fn is_disabled_php_switch(destination: &Path, source: &Path) -> bool {
+    matches!((disabled_php_pool(destination), disabled_php_pool(source)),
+        (Some((new, user)), Some((old, owner))) if old != new && user == owner)
+}
+
+fn is_php_pool_disable(saved: &Path, live: &Path) -> bool {
+    disabled_php_pool(saved).is_some() && saved.with_extension("conf") == live
+}
+
+async fn check_disabled_php_pool(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    version: &str,
+    contents: &[u8],
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let directory = Path::new(JOURNAL_DIR);
+    let stage = || {
+        fs.private_directory(directory)?;
+        let scratch = tempfile::Builder::new()
+            .prefix(".lpanel-pool-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(fs.system_path(JOURNAL_DIR))?;
+        let mut config = std::fs::File::create_new(scratch.path().join("php-fpm.conf"))?;
+        config.write_all(b"[global]\nerror_log = /dev/stderr\n")?;
+        config.write_all(contents)?;
+        Ok::<_, io::Error>(scratch)
+    };
+    check_deadline(deadline)?;
+    let scratch = stage().map_err(|source| ConfigError::File {
+        action: "stage disabled PHP-FPM pool test",
+        path: directory.to_owned(),
+        source,
+    })?;
+    let command = Command::new(
+        format!("/usr/sbin/php-fpm{version}"),
+        Duration::from_secs(10),
+    )
+    .args(["-t", "-y"])
+    .args([scratch.path().join("php-fpm.conf")]);
+    run_before_deadline(runner, &command, "config test", deadline).await?;
+    Ok(())
 }
 
 async fn check_disabled_vhost(
@@ -2876,6 +3058,7 @@ async fn reapply_verified_services(
         return restore_php_switch(fs, runner, journal, failures, attempted, report).await;
     }
     let startup = attempted.is_none();
+    let unsuspend = journal.reloads.iter().any(JournalCommand::starts_php_pool);
     let mut errors = Vec::new();
     for service in journal.services.iter().flatten() {
         let commands = || {
@@ -2896,15 +3079,45 @@ async fn reapply_verified_services(
                             })
                 })
         };
+        let starts_pool = journal
+            .reloads
+            .iter()
+            .any(|command| command.starts_php_pool() && command.affects_service(service));
+        // PHP-FPM can have loaded the candidate after the start request or
+        // during boot. Returning a previously inactive unit to inactive needs
+        // no validator, and the restored configuration may have zero pools.
+        let keep_inactive = starts_pool && service.was_active == Some(false);
         if commands().next().is_none()
-            || commands().any(|command| !journal.can_reload(command, failures))
+            || !keep_inactive && commands().any(|command| !journal.can_reload(command, failures))
         {
+            continue;
+        }
+        if unsuspend
+            && !keep_inactive
+            && let Err(error) = validate_unsuspend_restore(fs, runner, journal, service).await
+        {
+            record_service_error(report, &service.unit, error.to_string());
+            errors.push(error);
             continue;
         }
         let deadline = Instant::now() + service.timeout;
         let result = if service.is_nginx() && journal.has_nginx_probe() {
             service
-                .restore_nginx(fs, runner, startup, journal.nginx_alias_update)
+                .restore_nginx(
+                    fs,
+                    runner,
+                    startup,
+                    journal.nginx_alias_update,
+                    journal.account_deletion.is_none()
+                        && commands().any(|command| {
+                            command.is_restart()
+                                && command
+                                    .paths
+                                    .iter()
+                                    .flatten()
+                                    .any(|path| is_disabled_vhost(path))
+                        }),
+                )
                 .await
         } else {
             service
@@ -2915,11 +3128,18 @@ async fn reapply_verified_services(
                         .flat_map(|command| command.php_pools(service))
                         .collect(),
                     VerifiedApply::Restore {
-                        restart: startup
-                            && commands().any(|command| {
-                                command.is_restart() && command.php_pools(service).next().is_none()
+                        restart: starts_pool
+                            || commands().any(|command| {
+                                command.is_restart()
+                                    && (startup && command.php_pools(service).next().is_none()
+                                        || command
+                                            .paths
+                                            .iter()
+                                            .flatten()
+                                            .any(|path| disabled_php_pool(path).is_some()))
                             }),
                         startup,
+                        keep_inactive,
                     },
                     deadline,
                 )
