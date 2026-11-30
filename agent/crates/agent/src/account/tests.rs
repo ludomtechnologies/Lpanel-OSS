@@ -287,6 +287,19 @@ impl Fixture {
         pool
     }
 
+    fn legacy_suspension(&self) -> Vec<u8> {
+        self.site();
+        fs::rename(self.path(SITE), self.path(DISABLED)).unwrap();
+        let pool = self.start_pool();
+        let record_path = self.path(RECORD);
+        let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["state"]["suspended"] = json!(true);
+        record["state"]["pre_suspend_expiry"] = json!({"day": null});
+        fs::write(record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::write(self.path("/etc/shadow"), shadow_line("1")).unwrap();
+        pool
+    }
+
     async fn call(&self, op: &str, params: Value) -> Value {
         let request =
             serde_json::to_vec(&json!({"id": "test", "op": op, "params": params})).unwrap();
@@ -521,6 +534,9 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     let legacy_config =
         b"# lpanel-account: alice\nserver { server_name legacy.com www.legacy.com; }\n";
     fs::write(&legacy, legacy_config).unwrap();
+    let unmanaged = fixture.path("/etc/nginx/lpanel/sites/admin.com.conf");
+    let unmanaged_config = b"# Admin comment: \xff\nserver { server_name admin.com; }\n";
+    fs::write(&unmanaged, unmanaged_config).unwrap();
     let user = json!({"user": "alice"});
 
     assert_eq!(
@@ -542,6 +558,7 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     assert!(!fixture.path(POOL).exists());
     assert!(!fixture.path(POOL_SOCKET).exists());
     assert_eq!(fs::read(fixture.path(OTHER)).unwrap(), OTHER_CONFIG);
+    assert_eq!(fs::read(&unmanaged).unwrap(), unmanaged_config);
     let calls = fixture.calls();
     assert_eq!(
         fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
@@ -568,6 +585,7 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
         0o640
     );
     assert_eq!(fs::read(fixture.path(OTHER)).unwrap(), OTHER_CONFIG);
+    assert_eq!(fs::read(&unmanaged).unwrap(), unmanaged_config);
     assert_eq!(fixture.expiry(), shadow_line(""));
     let calls = fixture.calls();
     assert_eq!(
@@ -575,6 +593,106 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
         false
     );
     assert_eq!(fixture.calls(), calls);
+}
+
+#[tokio::test]
+async fn startup_converts_legacy_suspension_after_activation_releases_the_lock() {
+    let fixture = Fixture::new([0; 20]);
+    fixture.create().await;
+    let pool = fixture.legacy_suspension();
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+    let activation = fixture.ops.fs.lock_configuration().unwrap();
+    let fs = fixture.ops.fs.clone();
+    let runner = fixture.runner.clone();
+    let mut startup =
+        tokio::spawn(async move { RecoveryHealth::recover_at_startup(&fs, runner.as_ref()).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut startup)
+            .await
+            .is_err()
+    );
+    assert!(!fixture.path(SITE).exists());
+    assert!(fixture.path(POOL_SOCKET).exists());
+    drop(activation);
+
+    assert!(!startup.await.unwrap().is_degraded().await);
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(SAVED_POOL)).unwrap(), pool);
+    assert!(!fixture.path(POOL).exists());
+    assert!(!fixture.path(POOL_SOCKET).exists());
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(fixture.expiry(), shadow_line("1"));
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+
+    let calls = fixture.calls();
+    assert!(
+        !RecoveryHealth::recover_at_startup(&fixture.ops.fs, fixture.runner.as_ref())
+            .await
+            .is_degraded()
+            .await
+    );
+    assert_eq!(fixture.calls(), calls);
+}
+
+#[tokio::test]
+async fn failed_startup_conversion_rolls_back_and_other_accounts_can_write() {
+    // Account creation, nginx baseline, failed candidate validation, then successful rollback.
+    let mut fixture = Fixture::new([0, 0, 1].into_iter().chain([0; 20]));
+    fixture.create().await;
+    let pool = fixture.legacy_suspension();
+
+    let bob = "alice2";
+    let owner = account_owner();
+    let passwd = fixture.path("/etc/passwd");
+    let mut contents = fs::read_to_string(&passwd).unwrap();
+    contents.push_str(&format!(
+        "{bob}:x:{}:{}:{ACCOUNT_COMMENT}:/home/{bob}:{NOLOGIN}\n",
+        owner.uid + 1,
+        owner.gid + 1
+    ));
+    fs::write(passwd, contents).unwrap();
+    fs::write(
+        fixture.path("/etc/shadow"),
+        format!(
+            "{}{}",
+            shadow_line("1"),
+            shadow_line("").replace("alice:", "alice2:")
+        ),
+    )
+    .unwrap();
+    let bob_record = json!({"disk_mb":null,"state":{
+        "phase":"ready","owner":{"uid":owner.uid + 1,"gid":owner.gid + 1},
+        "suspended":false,"quota_enforced":false
+    }});
+    let bob_record_path = fixture.path("/var/lib/lpanel-agent/accounts/alice2.json");
+    fs::write(&bob_record_path, serde_json::to_vec(&bob_record).unwrap()).unwrap();
+    fs::set_permissions(&bob_record_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fixture.ops.recovery =
+        RecoveryHealth::recover_at_startup(&fixture.ops.fs, fixture.runner.as_ref()).await;
+    assert!(fixture.ops.recovery.is_degraded().await);
+    assert!(!fixture.path(SITE).exists());
+    assert!(!fixture.path(SAVED_POOL).exists());
+    assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(fixture.path(POOL_SOCKET).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+
+    let reply = fixture.call("account.suspend", json!({"user": bob})).await;
+    assert_eq!(reply["result"]["suspended"], true, "{reply}");
+    assert_suspended_vhost(&fixture.path(OTHER), "other.com");
+    let info = fixture.call("system.info", json!({})).await;
+    let health = &info["result"]["health"];
+    assert_eq!(health["status"], "degraded", "{info}");
+    let errors = health["recovery_errors"].as_array().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error["service"] == "suspension conversion: alice"
+                && error["message"].as_str().unwrap().contains("config test")),
+        "{info}"
+    );
 }
 
 fn assert_suspended_vhost(path: &Path, names: &str) {

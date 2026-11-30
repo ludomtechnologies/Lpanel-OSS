@@ -186,10 +186,15 @@ impl Operations {
         let unit = format!("{service}.service");
         let fs = self.fs.clone();
         let runner = self.runner.clone();
+        let recovery = self.recovery.clone();
         // Dropping the RPC waiter leaves the worker and its config lock alive.
         // The durable guard also covers interruption of the agent process.
         let worker = tokio::spawn(async move {
             let _lock = lock;
+            recovery
+                .finish_startup_recovery(&fs, runner.as_ref())
+                .await
+                .map_err(|error| ResponseError::new(ErrorCode::Conflict, error.to_string()))?;
             restart_with_guard(fs, runner.as_ref(), &unit, deadline).await
         });
         timeout_at(deadline, worker)

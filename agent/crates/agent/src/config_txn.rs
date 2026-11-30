@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Output,
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    account::{AccountDeletion, ExpiryWrite, LoginExpiry},
+    account::{self, AccountDeletion, ExpiryWrite, LoginExpiry},
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
         Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES, Owner,
@@ -56,6 +59,7 @@ pub(crate) const NGINX_PROBE_CONFIG: &str = "/etc/nginx/lpanel/nginx-probe.conf"
 pub(crate) const NGINX_PROBE_SOCKET: &str = "/run/lpanel-nginx/probe.sock";
 const LEGACY_NGINX_PROBE_SOCKET: &str = "/run/lpanel/nginx-probe.sock";
 const ACCOUNT_PRIVILEGES_NOTICE: &str = "account rollback privileges";
+const SUSPENSION_RECOVERY: &str = "suspension conversion";
 
 /// Recovery failures and deliberate omissions that need operator attention.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -70,13 +74,14 @@ pub struct RecoveryHealth(Arc<RecoveryState>);
 struct RecoveryState {
     report: Mutex<RecoveryReport>,
     retry: Notify,
+    startup_suspensions_pending: AtomicBool,
 }
 
 impl RecoveryHealth {
     pub fn new(report: RecoveryReport) -> Self {
         Self(Arc::new(RecoveryState {
             report: Mutex::new(report),
-            retry: Notify::new(),
+            ..RecoveryState::default()
         }))
     }
 
@@ -100,28 +105,69 @@ impl RecoveryHealth {
 
     async fn record_replay(&self, mut report: RecoveryReport) {
         let mut current = self.0.report.lock().await;
-        if !report
-            .service_errors
-            .iter()
-            .any(|error| error.service == ACCOUNT_PRIVILEGES_NOTICE)
-            && let Some(notice) = current
-                .service_errors
-                .iter()
-                .find(|error| error.service == ACCOUNT_PRIVILEGES_NOTICE)
-        {
-            report.service_errors.push(notice.clone());
+        for error in &current.service_errors {
+            if (error.service == ACCOUNT_PRIVILEGES_NOTICE
+                || error.service.starts_with(SUSPENSION_RECOVERY))
+                && !report
+                    .service_errors
+                    .iter()
+                    .any(|new| new.service == error.service)
+            {
+                report.service_errors.push(error.clone());
+            }
         }
         *current = report;
     }
 
+    async fn record_issue(&self, service: &str, message: String) {
+        let mut report = RecoveryReport::default();
+        record_service_error(&mut report, service, message);
+        self.record(report).await;
+    }
+
+    pub(crate) async fn clear_suspension_error(&self, user: &str) {
+        let service = format!("{SUSPENSION_RECOVERY}: {user}");
+        self.0
+            .report
+            .lock()
+            .await
+            .service_errors
+            .retain(|error| error.service != service);
+    }
+
     pub async fn recover_at_startup(fs: &FsRoot, runner: &dyn CommandRunner) -> Self {
+        let health = Self::default();
+        health
+            .0
+            .startup_suspensions_pending
+            .store(true, Ordering::Relaxed);
         let _lock = CONFIG_LOCK.lock().await;
-        let (report, result) = replay_configuration(fs, runner).await;
-        let health = Self::new(report);
-        if matches!(result, Err(ConfigError::ServiceRecoveryPending(_))) {
-            health.0.retry.notify_one();
+        loop {
+            match prepare_configuration(fs, runner, &health).await {
+                Ok(_) => break,
+                // Activation holds the lock through its health check and any
+                // rollback. Leave the old layout intact until it finishes.
+                Err(ConfigError::ActivationInProgress) => sleep(Duration::from_millis(100)).await,
+                Err(error) => {
+                    health.record_issue("lpanel-agent", error.to_string()).await;
+                    break;
+                }
+            }
         }
         health
+    }
+
+    pub(crate) async fn finish_startup_recovery(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+    ) -> Result<(), ConfigError> {
+        // The caller holds CONFIG_LOCK. Most restarts use their own guard;
+        // finish any outstanding startup work before taking that guard.
+        if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
+            prepare_configuration(fs, runner, self).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn retry_services(&self, fs: &FsRoot, runner: &dyn CommandRunner) {
@@ -132,10 +178,15 @@ impl RecoveryHealth {
                 sleep(delay).await;
                 {
                     let _lock = CONFIG_LOCK.lock().await;
-                    let (report, result) = replay_configuration(fs, runner).await;
-                    if !matches!(result, Err(ConfigError::ActivationInProgress)) {
-                        self.record_replay(report).await;
-                    }
+                    let result = if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
+                        prepare_configuration(fs, runner, self).await.map(drop)
+                    } else {
+                        let (report, result) = replay_configuration(fs, runner).await;
+                        if !matches!(result, Err(ConfigError::ActivationInProgress)) {
+                            self.record_replay(report).await;
+                        }
+                        result
+                    };
                     if !matches!(
                         result,
                         Err(ConfigError::ActivationInProgress
@@ -2240,8 +2291,24 @@ async fn prepare_configuration(
     health: &RecoveryHealth,
 ) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
     // Repair any earlier rollback before discovering or staging live files.
-    let mut report = RecoveryReport::default();
     let lock = lock_configuration(fs).await?;
+    recover_locked_configuration(fs, runner, health).await?;
+    if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
+        recover_suspensions(fs, runner, health).await?;
+        health
+            .0
+            .startup_suspensions_pending
+            .store(false, Ordering::Relaxed);
+    }
+    Ok(lock)
+}
+
+async fn recover_locked_configuration(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    health: &RecoveryHealth,
+) -> Result<(), ConfigError> {
+    let mut report = RecoveryReport::default();
     let recovered = recover_inner(fs, runner, &mut report, remove_journal).await;
     if let Err(error) = &recovered {
         report.service_errors.push(ServiceRecoveryError {
@@ -2253,8 +2320,49 @@ async fn prepare_configuration(
     if matches!(recovered, Err(ConfigError::ServiceRecoveryPending(_))) {
         health.0.retry.notify_one();
     }
-    recovered?;
-    Ok(lock)
+    recovered
+}
+
+async fn recover_suspensions(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    health: &RecoveryHealth,
+) -> Result<(), ConfigError> {
+    let users = match account::account_record_names(fs) {
+        Ok(users) => users,
+        Err(error) => {
+            health
+                .record_issue(SUSPENSION_RECOVERY, error.message)
+                .await;
+            return Ok(());
+        }
+    };
+    for user in users {
+        let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+        let result = async {
+            if let Some(txn) = account::prepare_suspension_recovery(fs, &user, deadline)
+                .map_err(|error| error.message)?
+            {
+                txn.check_commands().map_err(|error| error.to_string())?;
+                txn.apply_prepared(runner, deadline, health, remove_journal)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        if let Err(error) = result {
+            health
+                .record_issue(&format!("{SUSPENSION_RECOVERY}: {user}"), error)
+                .await;
+            // A rejected candidate with successful rollback does not
+            // prevent the next account from being converted.
+            recover_locked_configuration(fs, runner, health).await?;
+        } else {
+            health.clear_suspension_error(&user).await;
+        }
+    }
+    Ok(())
 }
 
 async fn recover_inner(

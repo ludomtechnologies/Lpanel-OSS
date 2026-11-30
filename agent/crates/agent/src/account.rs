@@ -359,6 +359,7 @@ impl AccountOperation<'_> {
         if update_expiry || config_changed {
             self.apply(txn).await?;
         }
+        self.ops.recovery.clear_suspension_error(self.user).await;
         Ok(json!({"user": self.user, "suspended": suspended}))
     }
 
@@ -567,6 +568,14 @@ pub(crate) fn ready_account_owner(
     user: &str,
     suspended: bool,
 ) -> Result<Owner, ResponseError> {
+    let (owner, current_suspension) = ready_account(fs, user)?;
+    if current_suspension != suspended {
+        return Err(conflict("hosting account suspension state does not match"));
+    }
+    Ok(owner)
+}
+
+pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
     let path = Path::new(STATE_DIR).join(format!("{user}.json"));
     let account = require_account(read_account(fs, &path)?)?;
     let State::Ready {
@@ -577,15 +586,47 @@ pub(crate) fn ready_account_owner(
     else {
         return Err(conflict("hosting account is not ready"));
     };
-    if current_suspension != suspended {
-        return Err(conflict("hosting account suspension state does not match"));
-    }
     verify_owner(
         owned_entry(passwd_entry(fs, user)?, &format!("/home/{user}"))?,
         owner,
     )?;
     identity::verify(fs, user, owner)?;
-    Ok(owner)
+    Ok((owner, current_suspension))
+}
+
+pub(crate) fn account_record_names(fs: &FsRoot) -> Result<Vec<String>, ResponseError> {
+    let names = match fs.protected_names(Path::new(STATE_DIR)) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(fs_error(error)),
+    };
+    Ok(names
+        .iter()
+        .filter_map(|name| name.to_str()?.strip_suffix(".json"))
+        .filter(|user| validate::account_name(user).is_ok())
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(crate) fn prepare_suspension_recovery(
+    fs: &FsRoot,
+    user: &str,
+    deadline: Instant,
+) -> Result<Option<ConfigTxn>, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    if !matches!(
+        read_account(fs, &path)?.map(|account| account.state),
+        Some(State::Ready {
+            suspended: true,
+            ..
+        })
+    ) {
+        return Ok(None);
+    }
+    // The account record already contains the suspension decision and saved
+    // login expiry. Reconcile only the hosted configuration.
+    let mut txn = ConfigTxn::new(fs.clone());
+    Ok(stage_suspension(fs, &mut txn, user, true, deadline)?.then_some(txn))
 }
 
 fn encode(record: &Account) -> Result<Vec<u8>, ResponseError> {

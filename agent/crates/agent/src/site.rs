@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::{
-    account::{config_error, site_owner},
+    account::{config_error, ready_account, site_owner},
     command::Command,
     config_txn::{ConfigGuard, ConfigTxn},
     fs_root::{FsRoot, Owner, SiteDocroot},
@@ -22,7 +22,7 @@ use crate::{
     system_info::PHP_ROOT,
     templates::{
         MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, docroot,
-        pool_path, render_php_pool, render_vhost, vhost_path,
+        pool_path, render_php_pool, render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -38,7 +38,7 @@ pub(crate) fn stage_suspension(
     suspended: bool,
     deadline: Instant,
 ) -> Result<bool, ResponseError> {
-    let vhosts = hosted_vhosts(fs, deadline)?;
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let by_path: HashMap<_, _> = vhosts
         .iter()
         .map(|vhost| (vhost.path.as_path(), vhost))
@@ -270,7 +270,7 @@ fn prepare_create(
     let (owner, web_gid) = site_owner(fs, user)?;
     let vhost = templates.render_vhost(false)?;
     let disabled = vhost.path.with_extension("off");
-    for existing in hosted_vhosts(fs, deadline)? {
+    for existing in hosted_vhosts(fs, deadline, None)? {
         if existing.path == vhost.path
             || existing.path == disabled
             || existing.overlaps(requested.iter().copied())
@@ -318,7 +318,7 @@ fn prepare_delete(
     domain: &str,
     deadline: Instant,
 ) -> Result<(ConfigTxn, Value), ResponseError> {
-    let vhosts = hosted_vhosts(fs, deadline)?;
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
     let pool = account_pool(fs, user)?;
     let shared_pool = vhosts.iter().any(|other| {
@@ -357,9 +357,15 @@ fn prepare_php_switch(
     php: &str,
     deadline: Instant,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
-    managed_vhost(&hosted_vhosts(fs, deadline)?, user, domain)?;
+    let (_, suspended) = ready_account(fs, user)?;
+    managed_vhost(&hosted_vhosts(fs, deadline, Some(user))?, user, domain)?;
     let old = account_pool(fs, user)?
         .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed PHP-FPM pool not found"))?;
+    if old.disabled() != suspended {
+        return Err(conflict(
+            "PHP-FPM pool does not match the account suspension state",
+        ));
+    }
     if !php_binary_exists(fs, php)? {
         return Err(ResponseError::new(
             ErrorCode::Validation,
@@ -371,7 +377,7 @@ fn prepare_php_switch(
     }
     let new = render_php_pool(user, php)?;
     let mut txn = ConfigTxn::new(fs.clone());
-    if old.disabled() {
+    if suspended {
         txn.stage(
             new.path.with_extension("off"),
             new.contents,
@@ -413,8 +419,14 @@ fn prepare_aliases(
     deadline: Instant,
 ) -> Result<ConfigTxn, ResponseError> {
     unique_names(std::iter::once(domain).chain(aliases.iter().map(String::as_str)))?;
-    let vhosts = hosted_vhosts(fs, deadline)?;
+    let (_, account_suspended) = ready_account(fs, user)?;
+    let vhosts = hosted_vhosts(fs, deadline, None)?;
     let (site, suspended) = managed_vhost(&vhosts, user, domain)?;
+    if account_suspended && site.path == vhost_path(domain) {
+        return Err(conflict(
+            "normal vhost is still live for a suspended account",
+        ));
+    }
     if vhosts.iter().any(|other| {
         other.path != site.path
             && suspended.is_none_or(|page| other.path != page.path)
@@ -557,7 +569,11 @@ impl Vhost {
     }
 }
 
-fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseError> {
+fn hosted_vhosts(
+    fs: &FsRoot,
+    deadline: Instant,
+    owner: Option<&str>,
+) -> Result<Vec<Vhost>, ResponseError> {
     let directory = Path::new(SITES_DIR);
     let mut vhosts = Vec::new();
     let files = match fs.protected_names(directory) {
@@ -576,23 +592,47 @@ fn hosted_vhosts(fs: &FsRoot, deadline: Instant) -> Result<Vec<Vhost>, ResponseE
         ) {
             continue;
         }
-        let file = fs.open_trusted_file(&path, 0o022).map_err(fs_error)?;
-        let mut contents = String::new();
-        BufReader::new(file)
-            .read_to_string(&mut contents)
-            .map_err(fs_error)?;
-        let header = contents.as_bytes().strip_prefix(MANAGED_MARKER);
-        let mut lines = header
-            .and_then(|header| std::str::from_utf8(header).ok())
-            .unwrap_or(&contents)
-            .lines();
+        let mut reader = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
+        if let Some(user) = owner
+            && !vhost_owned_by(reader.fill_buf().map_err(fs_error)?, user)
+        {
+            // Keep the path so an unrelated file occupying the other half of
+            // a live/saved pair can never be overwritten.
+            vhosts.push(Vhost {
+                path,
+                managed: false,
+                suspended: false,
+                owner: None,
+                names: Vec::new(),
+            });
+            continue;
+        }
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(fs_error)?;
+        let contents = match String::from_utf8(bytes) {
+            Ok(contents) => contents,
+            // Name collision checks still cover ASCII names declared in files
+            // with non-UTF-8 comments.
+            Err(error) if owner.is_none() => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            Err(error) => {
+                return Err(fs_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    error.utf8_error(),
+                )));
+            }
+        };
+        let managed = contents.as_bytes().starts_with(MANAGED_MARKER);
+        let mut lines = contents.lines();
+        if managed {
+            lines.next();
+        }
         let owner = lines
             .next()
             .and_then(|line| line.strip_prefix("# lpanel-account: "))
             .map(str::to_owned);
         vhosts.push(Vhost {
             path,
-            managed: header.is_some(),
+            managed,
             suspended: lines.next() == Some(SUSPENDED_MARKER),
             owner,
             names: server_names(&contents),

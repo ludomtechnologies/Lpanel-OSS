@@ -498,6 +498,47 @@ async fn suspended_sites_can_change_aliases_and_saved_php_version_without_enabli
 }
 
 #[tokio::test]
+async fn suspended_account_with_legacy_pool_cannot_switch_php_or_rewrite_a_live_normal_vhost() {
+    let fixture = Fixture::with_outputs(successful_change().chain([output(0)]));
+    fixture.install_php_84();
+    fixture.create("example.com", &[]).await.unwrap();
+    let vhost = fixture.path(VHOST);
+    let saved = vhost.with_extension("off");
+    let normal = fs::read(&vhost).unwrap();
+    let pool = fs::read(fixture.path(POOL)).unwrap();
+    let record = fixture.path(RECORD);
+    let mut account: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    account["state"]["suspended"] = json!(true);
+    fs::write(record, serde_json::to_vec(&account).unwrap()).unwrap();
+
+    let error = fixture.set_aliases(&["new.example.com"]).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert_eq!(fs::read(&vhost).unwrap(), normal);
+    assert!(!saved.exists());
+
+    fs::rename(&vhost, &saved).unwrap();
+    let error = fixture.set_php("8.4").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    assert!(!fixture.path(NEW_POOL).exists());
+    assert!(!fixture.path(NEW_POOL).with_extension("off").exists());
+    assert_eq!(fixture.runner.calls().len(), SUCCESSFUL_CHANGE_CALLS);
+
+    fixture.set_aliases(&["new.example.com"]).await.unwrap();
+    assert!(!vhost.exists());
+    assert!(
+        fs::read_to_string(saved)
+            .unwrap()
+            .contains("server_name example.com new.example.com;")
+    );
+    assert!(
+        matches!(&fixture.runner.calls()[SUCCESSFUL_CHANGE_CALLS..], [command]
+        if command.program == "/usr/sbin/nginx" && command.args[..2] == ["-t", "-c"])
+    );
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn deleting_suspended_sites_removes_both_vhosts_and_only_the_last_saved_pool() {
     let fixture = Fixture::with_outputs(
         successful_change()
@@ -2069,10 +2110,16 @@ async fn alias_replacement_reserves_other_sites_names_and_keeps_a_disabled_vhost
     let vhost = fixture.path(VHOST);
     let disabled_other = vhost.with_file_name("other.example.org.off");
     fs::write(&disabled_other, "# managed-by: lpanel\n# lpanel-account: bob\nserver { server_name other.example.org busy.example.org *.wild.example.org; }\n").unwrap();
+    fs::write(
+        vhost.with_file_name("admin.example.org.conf"),
+        b"# Admin comment: \xff\nserver { server_name admin.example.org; }\n",
+    )
+    .unwrap();
     for collision in [
         "OTHER.EXAMPLE.ORG",
         "busy.example.org",
         "nested.wild.example.org",
+        "admin.example.org",
     ] {
         let error = fixture.set_aliases(&[collision]).await.unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
