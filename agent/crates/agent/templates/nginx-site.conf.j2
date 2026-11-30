@@ -43,6 +43,10 @@ server {
         return 404;
     }
 
+    location ~* \.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$ {
+        return 404;
+    }
+
     location ~* \.php$ {
         try_files $uri =404;
         include fastcgi.conf;

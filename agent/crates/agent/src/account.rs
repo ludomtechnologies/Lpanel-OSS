@@ -18,7 +18,7 @@ use crate::{
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
     system_info::PHP_ROOT,
-    templates::{MANAGED_MARKER, SITES_DIR},
+    templates::{MANAGED_MARKER, SITES_DIR, pool_path},
 };
 
 mod database;
@@ -358,6 +358,7 @@ impl AccountOperation<'_> {
             changes.extend([site.path, destination]);
         }
         if !changes.is_empty() {
+            // A graceful reload leaves existing connections on the old vhosts.
             prepare_nginx(&mut txn, &changes)?;
         }
         let state_changed = suspended != was_suspended;
@@ -588,6 +589,25 @@ fn require_account(account: Option<Account>) -> Result<Account, ResponseError> {
         .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed hosting account not found"))
 }
 
+pub(crate) fn site_owner(fs: &FsRoot, user: &str) -> Result<(Owner, u32), ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    let State::Ready {
+        owner,
+        suspended: false,
+        ..
+    } = account.state
+    else {
+        return Err(conflict("hosting account is not ready for site creation"));
+    };
+    verify_owner(
+        owned_entry(passwd_entry(fs, user)?, &format!("/home/{user}"))?,
+        owner,
+    )?;
+    identity::verify(fs, user, owner)?;
+    Ok((owner, web_group(fs)?))
+}
+
 fn encode(record: &Account) -> Result<Vec<u8>, ResponseError> {
     serde_json::to_vec(record).map_err(|error| fs_error(error.into()))
 }
@@ -726,14 +746,8 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<SiteConfig>, ResponseErro
 
 fn prepare_nginx(txn: &mut ConfigTxn, paths: &[PathBuf]) -> Result<(), ResponseError> {
     txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
-    // ExecReload on distro units can return as soon as HUP is sent. A
-    // blocking restart retires the workers still serving the old vhosts.
     txn.reload_for(
-        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([
-            "try-restart",
-            "--",
-            "nginx.service",
-        ]),
+        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args(["restart", "nginx.service"]),
         paths,
     )
     .map_err(fs_error)
@@ -742,10 +756,7 @@ fn prepare_nginx(txn: &mut ConfigTxn, paths: &[PathBuf]) -> Result<(), ResponseE
 fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), ResponseError> {
     let versions = validate::installed_php_versions(&fs.system_path(PHP_ROOT)).map_err(fs_error)?;
     for version in versions {
-        let pool = Path::new(PHP_ROOT)
-            .join(&version)
-            .join("fpm/pool.d")
-            .join(format!("lp-{user}.conf"));
+        let pool = pool_path(user, &version);
         match fs.path_exists(&pool) {
             Ok(true) => (),
             Ok(false) => continue,
@@ -755,15 +766,15 @@ fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), Resp
         let service = format!("php{version}-fpm");
         txn.stage_removal(&pool).map_err(fs_error)?;
         txn.test(Command::new(format!("/usr/sbin/php-fpm{version}"), CONFIG_TIMEOUT).args(["-t"]));
-        // The distro unit's reload only delivers SIGUSR2. A blocking restart
-        // retires the old pool before the account UID can be released.
-        txn.reload_for(
+        // Confirm that the removed pool no longer accepts connections
+        // before draining the deleted account's workers.
+        txn.restart_php_pool(
             Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([
-                "try-restart",
+                "restart",
                 "--",
                 &format!("{service}.service"),
             ]),
-            &[pool],
+            &pool,
         )
         .map_err(fs_error)?;
     }
@@ -801,15 +812,22 @@ fn quota_error(error: io::Error) -> ResponseError {
     )
 }
 
-fn config_error(error: ConfigError) -> ResponseError {
+pub(crate) fn config_error(error: ConfigError) -> ResponseError {
     let code = match error {
         ConfigError::ActivationInProgress
         | ConfigError::RestartPending(_)
-        | ConfigError::ServiceRecoveryPending(_) => ErrorCode::Conflict,
-        ConfigError::File { ref source, .. } if source.kind() == io::ErrorKind::ResourceBusy => {
+        | ConfigError::ServiceRecoveryPending(_)
+        | ConfigError::PhpUninstalledRunning(_) => ErrorCode::Conflict,
+        ConfigError::File { ref source, .. }
+            if matches!(
+                source.kind(),
+                io::ErrorKind::ResourceBusy | io::ErrorKind::AlreadyExists
+            ) =>
+        {
             ErrorCode::Conflict
         }
-        ConfigError::CommandExit {
+        ConfigError::NginxValidation(_)
+        | ConfigError::CommandExit {
             phase: "config test",
             ..
         } => ErrorCode::ConfigTestFailed,

@@ -192,6 +192,70 @@ fn account_user_param<'a>(
     Ok(user)
 }
 
+pub struct SiteCreateParams<'a> {
+    pub user: &'a str,
+    pub domain: &'a str,
+    pub aliases: Vec<String>,
+    pub php: &'a str,
+}
+
+pub fn site_create_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<SiteCreateParams<'a>, ResponseError> {
+    let (user, domain) = site_identity(params, passwd_path)?;
+    let php = params
+        .get("php")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string php parameter"))?;
+    if params.len() != 3 + usize::from(params.contains_key("aliases")) {
+        return Err(invalid(
+            "expected only user, domain, php and optional aliases",
+        ));
+    }
+    let aliases = match params.get("aliases") {
+        None => Vec::new(),
+        Some(Value::Array(aliases)) => aliases
+            .iter()
+            .map(|alias| {
+                alias
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("aliases: expected an array of domain strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid("aliases: expected an array of domain strings")),
+    };
+    Ok(SiteCreateParams {
+        user,
+        domain,
+        aliases,
+        php,
+    })
+}
+
+pub fn site_delete_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, &'a str), ResponseError> {
+    if params.len() != 2 {
+        return Err(invalid("expected only user and domain parameters"));
+    }
+    site_identity(params, passwd_path)
+}
+
+fn site_identity<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, &'a str), ResponseError> {
+    let user = account_user_param(params, passwd_path)?;
+    let domain = params
+        .get("domain")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string domain parameter"))?;
+    Ok((user, domain))
+}
+
 /// Validate a hosting account name using the agent's local passwd path.
 pub fn username_at(value: &str, passwd_path: &Path) -> Result<(), ResponseError> {
     account_name(value)?;
@@ -279,7 +343,8 @@ fn normalize_system_domain(value: &str) -> Result<String, ResponseError> {
     normalized
 }
 
-fn normalize_domain(value: &str) -> Result<String, ResponseError> {
+/// Canonicalize DNS syntax without checking the current system domain settings.
+pub fn normalize_domain(value: &str) -> Result<String, ResponseError> {
     let name = Uts46::new()
         .to_ascii(
             value.as_bytes(),
@@ -341,8 +406,8 @@ pub fn installed_php_versions(php_root: &Path) -> io::Result<Vec<String>> {
     Ok(versions)
 }
 
-/// Validate a version using the agent's local PHP installation directory.
-pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {
+/// Validate the version component of a PHP installation path.
+pub fn php_version_name(value: &str) -> Result<(), ResponseError> {
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     if value.len() > 255
         || !value
@@ -351,6 +416,12 @@ pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError>
     {
         return Err(invalid("php: expected a major.minor version"));
     }
+    Ok(())
+}
+
+/// Validate a version using the agent's local PHP installation directory.
+pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError> {
+    php_version_name(value)?;
     match fs::metadata(php_root.join(value).join("fpm")) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(invalid("php: FPM version is not installed")),

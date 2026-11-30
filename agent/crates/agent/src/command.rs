@@ -17,7 +17,7 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Command {
@@ -157,7 +157,166 @@ impl Drop for ProcessGroup {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::{
+        collections::VecDeque,
+        fs,
+        os::unix::net::UnixListener,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    use crate::{
+        config_txn::{
+            NGINX_PROBE_CONFIG, NGINX_PROBE_SOCKET, nginx_generation, nginx_probe_config,
+        },
+        fs_root::FsRoot,
+    };
+
+    pub(crate) const INITIAL_GENERATION: &str = "00000000000000000000000000000000";
+
+    pub(crate) struct HostedServices {
+        root: PathBuf,
+        nginx: std::sync::Arc<Mutex<Nginx>>,
+        probe: tokio::task::JoinHandle<()>,
+        php: Mutex<Option<UnixListener>>,
+        php_socket_unchanged: Mutex<bool>,
+    }
+
+    #[derive(Default)]
+    struct Nginx {
+        generation: String,
+        rejected_reloads: usize,
+        served: Vec<String>,
+    }
+
+    impl HostedServices {
+        pub(crate) fn new(root: &Path) -> Self {
+            use tokio::{
+                io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+                net::UnixListener,
+            };
+
+            let config = root.join(NGINX_PROBE_CONFIG.trim_start_matches('/'));
+            if !config.exists() {
+                fs::create_dir_all(config.parent().unwrap()).unwrap();
+                fs::write(config, nginx_probe_config(INITIAL_GENERATION)).unwrap();
+            }
+            let nginx = std::sync::Arc::new(Mutex::new(Nginx {
+                generation: nginx_generation(&FsRoot::new(root).unwrap()).unwrap(),
+                ..Nginx::default()
+            }));
+            let socket = root.join(NGINX_PROBE_SOCKET.trim_start_matches('/'));
+            FsRoot::new(root)
+                .unwrap()
+                .private_directory(Path::new(NGINX_PROBE_SOCKET).parent().unwrap())
+                .unwrap();
+            let listener = UnixListener::bind(socket).unwrap();
+            let state = nginx.clone();
+            let probe = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut stream = BufReader::new(stream);
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n")
+                        && stream.read_until(b'\n', &mut request).await.unwrap_or(0) > 0
+                    {
+                    }
+                    let generation = {
+                        let mut state = state.lock().unwrap();
+                        let generation = state.generation.clone();
+                        state.served.push(generation.clone());
+                        generation
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{generation}",
+                        generation.len()
+                    );
+                    let _ = stream.get_mut().write_all(response.as_bytes()).await;
+                }
+            });
+            Self {
+                root: root.to_owned(),
+                nginx,
+                probe,
+                php: Mutex::new(None),
+                php_socket_unchanged: Mutex::new(false),
+            }
+        }
+
+        pub(crate) fn reject_nginx_reloads(&self, count: usize) {
+            self.nginx.lock().unwrap().rejected_reloads = count;
+        }
+
+        pub(crate) fn served_generations(&self) -> Vec<String> {
+            self.nginx.lock().unwrap().served.clone()
+        }
+
+        pub(crate) fn keep_php_socket_state(&self) {
+            *self.php_socket_unchanged.lock().unwrap() = true;
+        }
+
+        pub(crate) fn applied(&self, command: &Command, output: &Output) -> io::Result<()> {
+            if !output.status.success()
+                || Path::new(&command.program)
+                    .file_name()
+                    .is_none_or(|name| name != "systemctl")
+            {
+                return Ok(());
+            }
+            let Some(("reload" | "try-restart" | "restart" | "stop", units)) = command
+                .args
+                .split_first()
+                .and_then(|(operation, units)| Some((operation.to_str()?, units)))
+            else {
+                return Ok(());
+            };
+            let operation = &command.args[0];
+            if units
+                .iter()
+                .any(|unit| unit == "nginx" || unit == "nginx.service")
+                && operation != "stop"
+            {
+                let mut nginx = self.nginx.lock().unwrap();
+                if operation == "reload" && nginx.rejected_reloads > 0 {
+                    nginx.rejected_reloads -= 1;
+                } else {
+                    nginx.generation =
+                        nginx_generation(&FsRoot::new(&self.root)?).map_err(io::Error::other)?;
+                }
+            }
+            for unit in units {
+                let Some(version) = unit
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("php"))
+                    .and_then(|unit| unit.strip_suffix("-fpm.service"))
+                else {
+                    continue;
+                };
+                if *self.php_socket_unchanged.lock().unwrap() {
+                    continue;
+                }
+                let mut listener = self.php.lock().unwrap();
+                let socket = self.root.join("run/php/lp-alice.sock");
+                let pool = self
+                    .root
+                    .join(format!("etc/php/{version}/fpm/pool.d/lp-alice.conf"));
+                if operation != "stop" && pool.exists() {
+                    if listener.is_none() {
+                        fs::create_dir_all(socket.parent().unwrap())?;
+                        *listener = Some(UnixListener::bind(socket)?);
+                    }
+                } else if listener.take().is_some() {
+                    fs::remove_file(socket)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for HostedServices {
+        fn drop(&mut self) {
+            self.probe.abort();
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct FakeRunner {
@@ -194,6 +353,37 @@ pub(crate) mod test_support {
                 let mut script = self.script.lock().unwrap();
                 script.calls.push(command.clone());
                 script.results.pop_front().expect("unexpected command")
+            })
+        }
+    }
+
+    pub(crate) struct HostedRunner {
+        actions: FakeRunner,
+        pub(crate) services: HostedServices,
+    }
+
+    impl HostedRunner {
+        pub(crate) fn new(root: &Path, outputs: impl IntoIterator<Item = Output>) -> Self {
+            Self {
+                actions: FakeRunner::new(outputs.into_iter().map(Ok)),
+                services: HostedServices::new(root),
+            }
+        }
+
+        pub(crate) fn calls(&self) -> Vec<Command> {
+            self.actions.calls()
+        }
+    }
+
+    impl CommandRunner for HostedRunner {
+        fn run<'a>(
+            &'a self,
+            command: &'a Command,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+            Box::pin(async move {
+                let output = self.actions.run(command).await?;
+                self.services.applied(command, &output)?;
+                Ok(output)
             })
         }
     }

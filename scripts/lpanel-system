@@ -14,6 +14,9 @@ PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 ACME_ROOT=/var/lib/lpanel/acme
 NGINX_DIR=/etc/nginx/conf.d
+NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
+NGINX_PROBE_DIR=/run/lpanel-nginx
+NGINX_UNIT_DROPIN=/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf
 NGINX_LOG_DIR=/var/log/nginx
 LE=/etc/letsencrypt/live
 SNAKE_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
@@ -235,13 +238,16 @@ account_uploads() {
 EOF
 }
 
-render_default() {  # [include_hash_bucket]
+render_default() {  # [include_hash_bucket] [probe config]
+  local probe_config="${2:-$NGINX_PROBE_CONFIG}"
   local hash_bucket=""
   if [[ "${1:-}" == include_hash_bucket ]]; then
     hash_bucket=$'# Allow hosted names up to the 253-byte DNS limit plus nginx hash entry overhead.\nserver_names_hash_bucket_size 512;\n'
   fi
   cat <<EOF
 # Managed by Lpanel (lpanel-system render) — do not edit; changes are overwritten.
+# The agent updates this file together with hosted configuration.
+include ${probe_config%.conf}.[c]onf;
 ${hash_bucket}map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
 
 # Unknown hostnames: answer ACME challenges (for hosted sites), drop everything else.
@@ -437,18 +443,108 @@ restore_file() {  # BACKUP TARGET; an absent backup means the target is new
   if [[ -f "$1" ]]; then atomic_install "$1" "$2" 0644; else rm -f -- "$2"; fi
 }
 
-cmd_cloudflare_ips() (
-  # Serialize with render so config validation/reload and cache promotion agree.
-  exec 9>"$NGINX_DIR/.lpanel-system.lock"
+render_nginx_probe() {
+  cat <<EOF
+# managed-by: lpanel
+server {
+    listen unix:$1;
+    access_log off;
+    default_type text/plain;
+    return 200 $2;
+}
+EOF
+}
+
+nginx_probe_state() {
+  local generation socket
+  if [[ ! -e "$NGINX_PROBE_CONFIG" && ! -L "$NGINX_PROBE_CONFIG" ]]; then
+    return
+  fi
+  [[ -f "$NGINX_PROBE_CONFIG" && ! -L "$NGINX_PROBE_CONFIG" ]] || return 1
+  generation="$(sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$NGINX_PROBE_CONFIG")"
+  [[ "$generation" =~ ^[a-f0-9]{32}$ ]] || return 1
+  for socket in "$NGINX_PROBE_DIR/probe.sock" /run/lpanel/nginx-probe.sock; do
+    if cmp -s "$NGINX_PROBE_CONFIG" <(render_nginx_probe "$socket" "$generation"); then
+      printf '%s %s\n' "$generation" "$socket"
+      return 0
+    fi
+  done
+  return 1
+}
+
+new_nginx_generation() {
+  local uuid
+  read -r uuid </proc/sys/kernel/random/uuid || return 1
+  uuid="${uuid//-/}"
+  [[ "$uuid" =~ ^[a-f0-9]{32}$ ]] || return 1
+  printf '%s\n' "$uuid"
+}
+
+render_nginx_probe_unit() {
+  cat <<'EOF'
+# Managed by Lpanel
+[Service]
+RuntimeDirectory=lpanel-nginx
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+KillMode=control-group
+SendSIGKILL=yes
+EOF
+}
+
+verify_nginx_probe() {
+  local expected="$1" socket="$2" generation i
+  for ((i=0; i<10; i++)); do
+    if generation="$(curl -fsS --max-time 1 --noproxy '*' --unix-socket "$socket" http://localhost/ 2>/dev/null)" &&
+       [[ "$generation" == "$expected" ]] && systemctl is-active --quiet nginx; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+restore_running_nginx() {
+  local generation="$1" socket="$2"
+  nginx -t -q && systemctl restart nginx || return 1
+  if [[ -n "$generation" ]]; then
+    verify_nginx_probe "$generation" "$socket"
+  else
+    systemctl is-active --quiet nginx
+  fi
+}
+
+lock_system_config() {
+  # Activation passes the already locked description on FD 8. Standalone
+  # renders and the timer must exclude agent transactions before changing nginx.
+  if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then
+    lock_panel_config inherited || return 1
+  else
+    lock_panel_config acquire || return 1
+  fi
+  exec 9>"$NGINX_DIR/.lpanel-system.lock" || return 1
   flock -x 9
-  secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
+}
+
+cmd_cloudflare_ips() (
   local tmp ranges old_ranges target="$NGINX_DIR/lpanel-00-realip.conf" applied=0 committed=0 reload_attempted=0
+  local probe previous_generation probe_socket generation active=0 probe_changed=0
   tmp="$(mktemp -d)"
   cleanup_cloudflare() {
+    local restore_failed=0
     if [[ $applied -eq 1 && $committed -eq 0 ]]; then
-      restore_file "$tmp/old-conf" "$target"
-      restore_file "$tmp/old-ips" "$CF_CACHE"
-      if [[ $reload_attempted -eq 1 ]] && nginx -t -q; then systemctl reload nginx || true; fi
+      restore_file "$tmp/old-conf" "$target" || restore_failed=1
+      restore_file "$tmp/old-ips" "$CF_CACHE" || restore_failed=1
+      if [[ $probe_changed -eq 1 ]]; then
+        restore_file "$tmp/old-probe" "$NGINX_PROBE_CONFIG" || restore_failed=1
+      fi
+      if [[ $reload_attempted -eq 1 && $restore_failed -eq 0 ]]; then
+        restore_running_nginx "$previous_generation" "$probe_socket" || restore_failed=1
+      fi
+    fi
+    if [[ $restore_failed -ne 0 ]]; then
+      printf '[lpanel-system] ERROR: Cloudflare rollback incomplete; backups kept in %s\n' "$tmp" >&2
+      return 1
     fi
     rm -rf -- "$tmp"
   }
@@ -459,12 +555,33 @@ cmd_cloudflare_ips() (
   fi
   printf '%s\n' "$ranges" >"$tmp/ips"
   render_cloudflare_realip "$tmp/ips" >"$tmp/conf"
-  [[ ! -e "$target" ]] || cp -p -- "$target" "$tmp/old-conf"
+  lock_system_config || return 1
+  secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
+  [[ ! -e "$target" ]] || cp -p -- "$target" "$tmp/old-conf" || return 1
   if old_ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
     printf '%s\n' "$old_ranges" >"$tmp/old-ips"
   fi
+  probe="$(nginx_probe_state)" || die "unmanaged nginx generation probe"
+  read -r previous_generation probe_socket <<<"$probe"
+  if [[ "$probe_socket" == "$NGINX_PROBE_DIR/probe.sock" ]]; then
+    private_state_dir "$NGINX_PROBE_DIR" || return 1
+  fi
+  if systemctl is-active --quiet nginx; then
+    active=1
+    [[ "$probe_socket" == "$NGINX_PROBE_DIR/probe.sock" ]] ||
+      die "nginx generation probe is unavailable; render system vhosts before refreshing Cloudflare ranges"
+    cp -p -- "$NGINX_PROBE_CONFIG" "$tmp/old-probe" || return 1
+    generation="$(new_nginx_generation)" || return 1
+    render_nginx_probe "$probe_socket" "$generation" >"$tmp/probe" || return 1
+  elif [[ $? -ne 3 ]]; then
+    die "could not determine whether nginx is active"
+  fi
   applied=1
   atomic_install "$tmp/conf" "$target" 0644 || return 1
+  if [[ $active -eq 1 ]]; then
+    probe_changed=1
+    atomic_install "$tmp/probe" "$NGINX_PROBE_CONFIG" 0644 || return 1
+  fi
   if ! nginx -t -q; then
     log "nginx rejected Cloudflare ranges; previous config and cache kept"
     return 1
@@ -473,10 +590,10 @@ cmd_cloudflare_ips() (
   if ! atomic_install "$tmp/ips" "$CF_CACHE" 0644; then
     return 1
   fi
-  if systemctl is-active --quiet nginx; then
+  if [[ $active -eq 1 ]]; then
     reload_attempted=1
-    if ! systemctl reload nginx; then
-      log "nginx reload failed; restoring previous Cloudflare config and cache"
+    if ! systemctl reload nginx || ! verify_nginx_probe "$generation" "$probe_socket"; then
+      log "nginx did not apply Cloudflare ranges; restoring previous config and cache"
       return 1
     fi
   fi
@@ -499,7 +616,8 @@ PY
 
 validate_render() {
   local stage="$1" candidate="$1/conf.d" errors="$1/nginx-test.log" n
-  shift
+  local generation="$2" probe_config="$1/candidate-probe.conf"
+  shift 2
   cp -a -- "$NGINX_DIR/." "$candidate" || return 1
   for n in "$@"; do
     rm -f -- "$candidate/$n.conf" || return 1
@@ -507,29 +625,68 @@ validate_render() {
       cp -p -- "$stage/$n.conf" "$candidate/" || return 1
     fi
   done
+  render_nginx_probe "$stage/probe.sock" "$generation" >"$probe_config" || return 1
+  render_default include_hash_bucket "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
   if test_nginx_candidate "$candidate" 2>"$errors"; then return 0; fi
   # Let nginx resolve includes and directive contexts. If an administrator
   # already set the HTTP hash bucket, retry with only their setting.
   grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$errors" || return 1
   render_default >"$stage/lpanel-00-default.conf" || return 1
-  cp -p -- "$stage/lpanel-00-default.conf" "$candidate/" || return 1
+  render_default "" "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
   test_nginx_candidate "$candidate" 2>"$errors"
 }
 
+new_nginx_conflicts() {
+  LC_ALL=C awk '
+    i = index($0, "[warn] conflicting server name ") {
+      warning = substr($0, i)
+      if (FILENAME == ARGV[1]) seen[warning]++
+      else if (seen[warning] > 0) seen[warning]--
+      else print
+    }
+  ' "$1" "$2"
+}
+
 cmd_render() (
-  exec 9>"$NGINX_DIR/.lpanel-system.lock"
-  flock -x 9
+  lock_system_config || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
   install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge"
   local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
-  local stage bak ranges n old_ranges applied=0 committed=0 cache_changed=0 reload_attempted=0 action=start downloaded=0
+  local stage bak ranges n old_ranges probe previous_generation previous_socket generation conflicts
+  local applied=0 committed=0 cache_changed=0 reload_attempted=0 action=start downloaded=0 was_active=0
+  local probe_changed=0 unit_changed=0 unit_reload_attempted=0 runtime_created=0
   stage="$(mktemp -d)"
   bak="$(mktemp -d)"
   cleanup_render() {
+    local restore_failed=0
     if [[ $applied -eq 1 && $committed -eq 0 ]]; then
-      for n in "${names[@]}"; do restore_file "$bak/$n.conf" "$NGINX_DIR/$n.conf"; done
-      if [[ $cache_changed -eq 1 ]]; then restore_file "$bak/ips" "$CF_CACHE"; fi
-      if [[ $reload_attempted -eq 1 ]] && nginx -t -q; then systemctl "$action" nginx || true; fi
+      for n in "${names[@]}"; do
+        restore_file "$bak/$n.conf" "$NGINX_DIR/$n.conf" || restore_failed=1
+      done
+      if [[ $cache_changed -eq 1 ]]; then restore_file "$bak/ips" "$CF_CACHE" || restore_failed=1; fi
+      if [[ $probe_changed -eq 1 ]]; then
+        restore_file "$bak/nginx-probe.conf" "$NGINX_PROBE_CONFIG" || restore_failed=1
+      fi
+      if [[ $unit_changed -eq 1 ]]; then
+        restore_file "$bak/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN" || restore_failed=1
+        if [[ $unit_reload_attempted -eq 1 ]]; then systemctl daemon-reload || restore_failed=1; fi
+      fi
+      if [[ $reload_attempted -eq 1 ]]; then
+        if [[ $was_active -eq 0 ]]; then
+          systemctl stop nginx || restore_failed=1
+        elif [[ $restore_failed -eq 0 ]]; then
+          private_state_dir "$NGINX_PROBE_DIR" &&
+            restore_running_nginx "$previous_generation" "$previous_socket" || restore_failed=1
+        fi
+      fi
+    fi
+    if [[ $committed -eq 0 && $runtime_created -eq 1 && $restore_failed -eq 0 && -d "$NGINX_PROBE_DIR" ]]; then
+      rm -f -- "$NGINX_PROBE_DIR/probe.sock" && rmdir -- "$NGINX_PROBE_DIR" || restore_failed=1
+    fi
+    if [[ $restore_failed -ne 0 ]]; then
+      printf '[lpanel-system] ERROR: nginx rollback incomplete; backups kept in %s\n' "$bak" >&2
+      rm -rf -- "$stage"
+      return 1
     fi
     rm -rf -- "$stage" "$bak"
   }
@@ -556,22 +713,48 @@ cmd_render() (
     render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf"
   fi
 
-  # Activation already holds this lock. A standalone render acquires it
-  # before validating so agent changes and restarts cannot race publication.
-  if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then
-    lock_panel_config inherited || return 1
-  else
-    lock_panel_config acquire || return 1
+  probe="$(nginx_probe_state)" || die "unmanaged nginx generation probe"
+  read -r previous_generation previous_socket <<<"$probe"
+  if [[ ! -e "$NGINX_PROBE_DIR" && ! -L "$NGINX_PROBE_DIR" ]]; then runtime_created=1; fi
+  if [[ "$previous_socket" == "$NGINX_PROBE_DIR/probe.sock" ]]; then
+    private_state_dir "$NGINX_PROBE_DIR" || return 1
   fi
-  if ! validate_render "$stage" "${names[@]}"; then
+  # A render may repair an invalid live config. Use any warnings emitted
+  # before the change and still require both new configurations to pass.
+  nginx -t -q 2>"$stage/nginx-before.log" || true
+  # A certificate can change in place even when every vhost renders identically.
+  generation="$(new_nginx_generation)" || return 1
+  render_nginx_probe "$NGINX_PROBE_DIR/probe.sock" "$generation" >"$stage/nginx-probe.conf" || return 1
+  render_nginx_probe_unit >"$stage/nginx-probe-unit.conf" || return 1
+  if ! validate_render "$stage" "$generation" "${names[@]}"; then
     if [[ -f "$stage/nginx-test.log" ]]; then cat "$stage/nginx-test.log" >&2; fi
     die "could not validate the nginx candidate; live config kept"
   fi
+  conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
+  if [[ -n "$conflicts" ]]; then
+    printf '%s\n' "$conflicts" >&2
+    die "nginx candidate introduces conflicting server names"
+  fi
 
   for n in "${names[@]}"; do
-    [[ ! -f "$NGINX_DIR/$n.conf" ]] || cp -p "$NGINX_DIR/$n.conf" "$bak/"
+    [[ ! -f "$NGINX_DIR/$n.conf" ]] || cp -p "$NGINX_DIR/$n.conf" "$bak/" || return 1
   done
+  [[ ! -f "$NGINX_PROBE_CONFIG" ]] || cp -p -- "$NGINX_PROBE_CONFIG" "$bak/nginx-probe.conf" || return 1
+  [[ ! -f "$NGINX_UNIT_DROPIN" ]] || cp -p -- "$NGINX_UNIT_DROPIN" "$bak/nginx-probe-unit.conf" || return 1
+  if systemctl is-active --quiet nginx; then
+    was_active=1
+    action=reload
+  elif [[ $? -ne 3 ]]; then
+    die "could not determine whether nginx is active"
+  fi
   applied=1
+  private_state_dir "$NGINX_PROBE_DIR" || return 1
+  if ! cmp -s "$stage/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN"; then
+    # Make the probe directory available on the next boot before publishing its listener.
+    install -d -m 0755 "$(dirname "$NGINX_UNIT_DROPIN")" || return 1
+    unit_changed=1
+    atomic_install "$stage/nginx-probe-unit.conf" "$NGINX_UNIT_DROPIN" 0644 || return 1
+  fi
   for n in "${names[@]}"; do
     if [[ -f "$stage/$n.conf" ]]; then
       atomic_install "$stage/$n.conf" "$NGINX_DIR/$n.conf" 0644 || return 1
@@ -579,9 +762,16 @@ cmd_render() (
       rm -f -- "$NGINX_DIR/$n.conf" || return 1
     fi
   done
+  probe_changed=1
+  atomic_install "$stage/nginx-probe.conf" "$NGINX_PROBE_CONFIG" 0644 || return 1
   if ! nginx -t -q 2>"$stage/nginx-test.log"; then
     cat "$stage/nginx-test.log" >&2
     die "nginx rejected the new config; restoring previous config"
+  fi
+  conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
+  if [[ -n "$conflicts" ]]; then
+    printf '%s\n' "$conflicts" >&2
+    die "new nginx config introduces conflicting server names"
   fi
   if [[ $downloaded -eq 1 ]]; then
     if old_ranges="$(cloudflare_cidrs "$CF_CACHE")"; then printf '%s\n' "$old_ranges" >"$bak/ips"; fi
@@ -589,10 +779,19 @@ cmd_render() (
     cache_changed=1
     atomic_install "$stage/ips" "$CF_CACHE" 0644 || return 1
   fi
-  if systemctl is-active --quiet nginx; then action=reload; fi
+  if [[ $unit_changed -eq 1 ]]; then
+    unit_reload_attempted=1
+    systemctl daemon-reload || return 1
+  fi
+  if [[ $was_active -eq 1 && ( "$previous_socket" != "$NGINX_PROBE_DIR/probe.sock" || $unit_changed -eq 1 ) ]]; then
+    action=restart
+  fi
   reload_attempted=1
   if ! systemctl "$action" nginx; then
     die "nginx $action failed; restoring previous config"
+  fi
+  if ! verify_nginx_probe "$generation" "$NGINX_PROBE_DIR/probe.sock"; then
+    die "nginx did not serve the probe generation; restoring previous config"
   fi
   committed=1
   update_postfix_tls
@@ -610,7 +809,7 @@ points_here() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | 
 
 cmd_ssl() {
   local ip; ip="$(public_ip)"
-  cmd_render   # make sure the ACME location and global real IP config are served
+  cmd_render || return 1   # make sure the ACME location and global real IP config are served
 
   local email_args=(--register-unsafely-without-email)
   [[ -n "${LPANEL_ADMIN_EMAIL:-}" ]] && email_args=(--email "$LPANEL_ADMIN_EMAIL")
@@ -660,7 +859,7 @@ cmd_ssl() {
     fi
     rm -f -- "$err"
   done
-  cmd_render
+  cmd_render || return 1
   return $failed
 }
 

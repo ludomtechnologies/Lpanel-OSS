@@ -56,6 +56,7 @@ type CommandHook = (&'static str, fn(&Path) -> io::Result<()>);
 
 struct ShadowRunner {
     fake: FakeRunner,
+    services: crate::command::test_support::HostedServices,
     root: PathBuf,
     interrupt_after: Mutex<Option<&'static str>>,
     after_command: Mutex<Option<CommandHook>>,
@@ -83,6 +84,7 @@ impl CommandRunner for ShadowRunner {
                 });
             }
             let mut output = self.fake.run(command).await?;
+            self.services.applied(command, &output)?;
             if command.program == "/usr/bin/systemctl" && command.args[0] == "show" {
                 let properties: &[u8] = match output.status.code() {
                     Some(0) => b"ActiveState=active\nJob=\n",
@@ -91,6 +93,9 @@ impl CommandRunner for ShadowRunner {
                 };
                 output.status = ExitStatus::from_raw(0);
                 output.stdout = properties.to_vec();
+                output
+                    .stdout
+                    .extend_from_slice(b"Type=notify\nNotifyAccess=main\n");
                 return Ok(output);
             }
             let passwd = self.root.join("etc/passwd");
@@ -206,6 +211,7 @@ impl Fixture {
         fs::set_permissions(file("etc/shadow"), fs::Permissions::from_mode(0o640)).unwrap();
         let runner = Arc::new(ShadowRunner {
             root: root.path().to_owned(),
+            services: crate::command::test_support::HostedServices::new(root.path()),
             interrupt_after: Mutex::new(None),
             after_command: Mutex::new(None),
             worker_probe_status: Mutex::new(1),
@@ -464,7 +470,7 @@ async fn create_retry_repairs_partial_passwd() {
 
 #[tokio::test]
 async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
-    let fixture = Fixture::new([0; 9]);
+    let fixture = Fixture::new([0; 11]);
     fixture.create().await;
     fixture.site();
     let legacy = fixture.path("/etc/nginx/lpanel/sites/legacy.com.conf");
@@ -475,6 +481,10 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     assert_eq!(
         fixture.call("account.suspend", user.clone()).await["result"]["suspended"],
         true
+    );
+    assert_eq!(
+        fixture.calls()[4],
+        ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
     assert!(!fixture.path(SITE).exists());
     assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
@@ -504,7 +514,7 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
 
 #[tokio::test]
 async fn bad_config_restores_the_vhost_record_and_account_expiry() {
-    let fixture = Fixture::new([0, 0, 1, 0]);
+    let fixture = Fixture::new([0, 0, 1, 0, 0, 0, 0]);
     fixture.create().await;
     fixture.site();
     let original_record = fs::read(fixture.path(RECORD)).unwrap();
@@ -521,13 +531,14 @@ async fn bad_config_restores_the_vhost_record_and_account_expiry() {
     let calls = fixture.calls();
     assert_eq!(calls[2], ["/usr/sbin/nginx", "-t"]);
     assert_eq!(calls[3], ["/usr/sbin/nginx", "-t"]);
+    assert_eq!(calls.len(), 4);
     assert_eq!(fixture.expiry(), previous_expiry);
 }
 
 #[tokio::test]
-async fn suspension_requires_nginx_to_finish_restarting_and_stay_active() {
+async fn suspension_requires_a_settled_active_nginx_after_restart() {
     for unconfirmed in [1, 2] {
-        let fixture = Fixture::new([0, 0, 0, 0, unconfirmed, 0, 0, 0, 0]);
+        let fixture = Fixture::new([0, 0, 0, 0, 0, unconfirmed, 0, 0, 0, 0]);
         fixture.create().await;
         fixture.site();
         let record = fs::read(fixture.path(RECORD)).unwrap();
@@ -541,17 +552,11 @@ async fn suspension_requires_nginx_to_finish_restarting_and_stay_active() {
             "{reply}"
         );
         let calls = fixture.calls();
-        assert_eq!(
-            calls[3],
-            ["/usr/bin/systemctl", "try-restart", "--", "nginx.service"]
-        );
-        assert_eq!(calls[4][1], "show");
-        assert_eq!(calls[6][1], "show");
-        assert_eq!(
-            calls[7],
-            ["/usr/bin/systemctl", "restart", "--", "nginx.service"]
-        );
-        assert_eq!(calls[8][1], "show");
+        assert_eq!(calls[4], ["/usr/bin/systemctl", "restart", "nginx.service"]);
+        assert_eq!(calls[5][1], "show");
+        assert_eq!(calls[7][1], "show");
+        assert_eq!(calls[8], ["/usr/bin/systemctl", "reload", "nginx.service"]);
+        assert_eq!(calls[9][1], "show");
         assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
         assert!(!fixture.path(DISABLED).exists());
         assert_eq!(fixture.expiry(), shadow_line(""));
@@ -561,8 +566,8 @@ async fn suspension_requires_nginx_to_finish_restarting_and_stay_active() {
 }
 
 #[tokio::test]
-async fn rollback_waits_for_an_outstanding_nginx_job_before_restarting() {
-    let fixture = Fixture::new([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+async fn rollback_defers_to_recovery_if_nginx_has_an_outstanding_job() {
+    let fixture = Fixture::new([0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
     fixture.create().await;
     fixture.site();
     let reply = fixture
@@ -570,8 +575,8 @@ async fn rollback_waits_for_an_outstanding_nginx_job_before_restarting() {
         .await;
 
     assert!(reply["error"].is_object(), "{reply}");
-    assert_eq!(fixture.calls().len(), 7);
-    assert_eq!(fixture.calls()[6][1], "show");
+    assert_eq!(fixture.calls().len(), 8);
+    assert_eq!(fixture.calls()[7][1], "show");
     assert_eq!(fs::read(fixture.path(SITE)).unwrap(), USER_CONFIG);
     assert_eq!(fixture.expiry(), shadow_line(""));
     assert_eq!(fixture.ops.fs.journals().unwrap().len(), 1);
@@ -579,17 +584,17 @@ async fn rollback_waits_for_an_outstanding_nginx_job_before_restarting() {
     let report = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert!(report.service_errors.is_empty());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
-    assert_eq!(fixture.calls()[8][1], "show");
+    assert_eq!(fixture.calls()[9][1], "show");
     assert_eq!(
-        fixture.calls()[9],
+        fixture.calls()[10],
         ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
-    assert_eq!(fixture.calls()[10][1], "show");
+    assert_eq!(fixture.calls()[11][1], "show");
 }
 
 #[tokio::test]
 async fn suspension_keeps_nginx_off_if_it_was_inactive() {
-    let fixture = Fixture::new([0, 3, 0, 0, 2]);
+    let fixture = Fixture::new([0, 3, 0, 2]);
     fixture.create().await;
     fixture.site();
     let reply = fixture
@@ -597,8 +602,9 @@ async fn suspension_keeps_nginx_off_if_it_was_inactive() {
         .await;
 
     assert_eq!(reply["result"]["suspended"], true, "{reply}");
-    assert_eq!(fixture.calls()[3][1], "try-restart");
-    assert_eq!(fixture.calls()[4][1], "show");
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3][1], "show");
     assert!(fixture.path(DISABLED).exists());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }
@@ -720,7 +726,7 @@ async fn startup_recovers_interrupted_suspend_with_a_site() {
 
 #[tokio::test]
 async fn suspend_does_not_overwrite_an_expiry_changed_during_config_staging() {
-    let fixture = Fixture::new([0; 3]);
+    let fixture = Fixture::new([0; 6]);
     fixture.create().await;
     fixture.site();
     *fixture.runner.after_command.lock().unwrap() = Some(("/usr/bin/systemctl", |root| {
@@ -872,7 +878,7 @@ async fn unsuspend_never_publishes_shadow_before_its_receipt_is_durable() {
 
 #[tokio::test]
 async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure() {
-    let fixture = Fixture::new([0; 24]);
+    let fixture = Fixture::new([0; 29]);
     fixture.create().await;
     fixture.site();
     fs::rename(fixture.path(SITE), fixture.path(DISABLED)).unwrap();
@@ -905,39 +911,28 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
     assert!(outside.is_file());
     let calls = fixture.calls();
     assert_eq!(calls[4], ["/usr/sbin/php-fpm8.3", "-t"]);
+    assert_eq!(calls[6], ["/usr/bin/systemctl", "restart", "nginx.service"]);
+    assert_eq!(calls[7][1], "show");
     assert_eq!(
-        calls[5],
-        ["/usr/bin/systemctl", "try-restart", "--", "nginx.service"]
-    );
-    assert_eq!(calls[6][1], "show");
-    assert_eq!(
-        calls[7],
-        [
-            "/usr/bin/systemctl",
-            "try-restart",
-            "--",
-            "php8.3-fpm.service"
-        ]
-    );
-    assert_eq!(calls[8][1], "show");
-    assert_eq!(calls[9], ["/usr/sbin/nginx", "-t"]);
-    assert_eq!(calls[10], ["/usr/sbin/php-fpm8.3", "-t"]);
-    assert_eq!(calls[11][1], "show");
-    assert_eq!(
-        calls[12],
-        ["/usr/bin/systemctl", "restart", "--", "nginx.service"]
-    );
-    assert_eq!(calls[13][1], "show");
-    assert_eq!(
-        calls[14],
+        calls[9],
         ["/usr/bin/systemctl", "restart", "--", "php8.3-fpm.service"]
     );
-    assert_eq!(calls.len(), 24);
+    assert_eq!(calls[10][1], "show");
+    assert_eq!(calls[11], ["/usr/sbin/nginx", "-t"]);
+    assert_eq!(calls[12], ["/usr/sbin/php-fpm8.3", "-t"]);
+    assert_eq!(calls[13][1], "show");
+    assert_eq!(calls[14], ["/usr/bin/systemctl", "reload", "nginx.service"]);
+    assert_eq!(calls[15][1], "show");
+    assert_eq!(
+        calls[17],
+        ["/usr/bin/systemctl", "reload", "php8.3-fpm.service"]
+    );
+    assert_eq!(calls.len(), 29);
 }
 
 #[tokio::test]
-async fn pending_php_fpm_job_prevents_deletion_even_after_try_restart_returns() {
-    let fixture = Fixture::new([0, 0, 0, 0, 1, 0, 0, 0]);
+async fn pending_php_fpm_job_prevents_deletion_even_after_restart_returns() {
+    let fixture = Fixture::new([0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
     fixture.create().await;
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
 
@@ -949,9 +944,9 @@ async fn pending_php_fpm_job_prevents_deletion_even_after_try_restart_returns() 
         "service php8.3-fpm.service has no confirmed restart completion"
     );
     let calls = fixture.calls();
-    assert_eq!(calls[3][1], "try-restart");
-    assert_eq!(calls[4][1], "show");
-    assert_eq!(calls[6][1], "restart");
+    assert_eq!(calls[4][1], "restart");
+    assert_eq!(calls[5][1], "show");
+    assert_eq!(calls[8][1], "reload");
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
     assert!(fixture.path(HOME).is_dir());
     assert_eq!(fs::read(fixture.path(POOL)).unwrap(), b"[alice]\n");
@@ -959,12 +954,13 @@ async fn pending_php_fpm_job_prevents_deletion_even_after_try_restart_returns() 
 }
 
 #[tokio::test]
-async fn inactive_php_fpm_after_successful_restart_keeps_recovery_pending() {
+async fn failed_php_fpm_restart_keeps_recovery_pending_until_retry() {
     let fixture = Fixture::new([
-        0, 0, 0, 0, 0, // Create and apply the pool removal.
-        0, 0, 3, // Live rollback validates, restarts and finds PHP-FPM inactive.
-        0, 3, 0, 3, // Startup also restarts successfully but finds it inactive.
-        0, 3, 0, 0, // A subsequent startup confirms that the service is active.
+        0, 0, 0, 0, 0, 0, // Create and apply the pool removal.
+        0, 0, 0, 2, // Live rollback validates, reloads and finds PHP-FPM inactive.
+        0, 2, // Fallback restart still leaves PHP-FPM inactive.
+        0, 2, 1, // First startup finds PHP-FPM inactive, but restart fails.
+        0, 2, 0, 0, // Next startup restarts PHP-FPM and verifies it.
     ]);
     fixture.create().await;
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
@@ -985,7 +981,11 @@ async fn inactive_php_fpm_after_successful_restart_keeps_recovery_pending() {
 
     let startup = crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
     assert_eq!(startup.service_errors[0].service, "php8.3-fpm.service");
-    assert!(startup.service_errors[0].message.contains("inactive"));
+    assert!(startup.service_errors[0].message.contains("service apply"));
+    assert_eq!(
+        fixture.calls().last().unwrap(),
+        &["/usr/bin/systemctl", "restart", "php8.3-fpm.service"]
+    );
     assert_eq!(fixture.ops.fs.journals().unwrap(), [journal]);
     assert_eq!(fs::read(fixture.path(POOL)).unwrap(), b"[alice]\n");
 
@@ -1049,7 +1049,7 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
 
 #[tokio::test]
 async fn released_uid_has_no_accessible_home_even_if_deletion_is_interrupted() {
-    let fixture = Fixture::new([0, 0, 0, 0, 0]);
+    let fixture = Fixture::new([0; 6]);
     fixture.create().await;
     fixture.site();
     fs::write(fixture.path("/home/alice/web/private.txt"), b"tenant data").unwrap();
@@ -1091,12 +1091,12 @@ async fn released_uid_has_no_accessible_home_even_if_deletion_is_interrupted() {
     );
     assert!(!fixture.path(QUARANTINE).exists());
     assert!(!fixture.path(RECORD).exists());
-    assert_eq!(fixture.calls().len(), 5);
+    assert_eq!(fixture.calls().len(), 6);
 }
 
 #[tokio::test]
 async fn startup_rolls_back_interrupted_deletion_after_partial_database_write() {
-    let fixture = Fixture::new([0; 9]);
+    let fixture = Fixture::new([0; 10]);
     fixture.create().await;
     fixture.site();
     let record = fs::read(fixture.path(RECORD)).unwrap();
@@ -1122,7 +1122,7 @@ async fn startup_rolls_back_interrupted_deletion_after_partial_database_write() 
     assert!(fixture.path(HOME).is_dir());
     assert!(!fixture.path(QUARANTINE).exists());
     assert_eq!(
-        fixture.calls()[7],
+        fixture.calls()[8],
         ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
 }
@@ -1225,7 +1225,7 @@ async fn create_skips_ids_in_a_legacy_deletion_record() {
 
 #[tokio::test]
 async fn deletion_does_not_release_uid_when_home_cannot_be_quarantined() {
-    let fixture = Fixture::new([0; 9]);
+    let fixture = Fixture::new([0; 10]);
     fixture.create().await;
     fixture.site();
     symlink(fixture.path("/etc"), fixture.path("/home/.lpanel-deleting")).unwrap();
@@ -1459,7 +1459,7 @@ async fn delete_can_clean_a_creating_account_in_each_partial_state() {
 
 #[tokio::test]
 async fn rollback_attempts_configs_pool_and_unix_identity_despite_a_failed_home_restore() {
-    let fixture = Fixture::new([0; 9]);
+    let fixture = Fixture::new([0; 11]);
     fixture.create().await;
     fixture.site();
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
@@ -1524,7 +1524,7 @@ async fn rollback_attempts_configs_pool_and_unix_identity_despite_a_failed_home_
 
 #[tokio::test]
 async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restore_fails() {
-    let fixture = Fixture::new([0; 17]);
+    let fixture = Fixture::new([0; 19]);
     fixture.create().await;
     fixture.site();
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
@@ -1562,7 +1562,7 @@ async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restor
             .iter()
             .any(|error| error.message.contains(HOME))
     );
-    assert_eq!(fixture.calls().len(), 9);
+    assert_eq!(fixture.calls().len(), 11);
 
     fs::remove_file(fixture.path(HOME)).unwrap();
     assert!(
@@ -1574,11 +1574,11 @@ async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restor
     assert!(fixture.path(HOME).is_dir());
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_eq!(
-        fixture.calls()[12],
+        fixture.calls()[14],
         ["/usr/bin/systemctl", "restart", "nginx.service"]
     );
     assert_eq!(
-        fixture.calls()[15],
+        fixture.calls()[17],
         ["/usr/bin/systemctl", "restart", "php8.3-fpm.service"]
     );
 }
@@ -1609,7 +1609,7 @@ async fn creating_home_left_by_quota_failure_can_be_deleted() {
 
 #[tokio::test]
 async fn failed_config_validation_never_rewrites_unix_databases() {
-    let fixture = Fixture::new([0, 0, 1, 0]);
+    let fixture = Fixture::new([0, 0, 1, 0, 0, 0, 0]);
     fixture.create().await;
     fixture.site();
     *fixture.runner.after_command.lock().unwrap() = Some(("/usr/sbin/nginx", |root| {
@@ -1899,7 +1899,7 @@ async fn deletion_refuses_to_remove_a_private_group_with_other_members() {
 
 #[tokio::test]
 async fn deletion_retires_late_subordinate_grants_under_the_database_locks() {
-    let fixture = Fixture::new([0; 6]);
+    let fixture = Fixture::new([0; 7]);
     fixture.create().await;
     fixture.site();
     let start = account_owner().uid + 1;
@@ -2083,7 +2083,7 @@ async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
         ("nginx.service", vec![0, 0, 0, 1, 0, 0, 0]),
     ] {
         let mut fixture = Fixture::new(
-            [0; 9]
+            [0; 11]
                 .into_iter()
                 .chain(recovery_codes.clone())
                 .chain(recovery_codes)
@@ -2150,8 +2150,13 @@ async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
             fixture.calls().last().unwrap(),
             &[
                 "/usr/bin/systemctl",
-                "is-active",
-                "--quiet",
+                "show",
+                "--all",
+                "--property=Job",
+                "--property=ActiveState",
+                "--property=Type",
+                "--property=NotifyAccess",
+                "--",
                 "php8.3-fpm.service"
             ]
         );
@@ -2160,7 +2165,7 @@ async fn failed_recovery_service_keeps_deletion_journal_until_retry_succeeds() {
 
 #[tokio::test]
 async fn missing_required_home_keeps_recovery_pending_without_reactivating_services() {
-    let fixture = Fixture::new([0; 9]);
+    let fixture = Fixture::new([0; 11]);
     fixture.create().await;
     fixture.site();
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
@@ -2201,7 +2206,7 @@ async fn missing_required_home_keeps_recovery_pending_without_reactivating_servi
 
 #[tokio::test]
 async fn deletion_rollback_clears_journal_for_ready_account_with_no_home() {
-    let fixture = Fixture::new([0; 13]);
+    let fixture = Fixture::new([0; 15]);
     fixture.create().await;
     fixture.site();
     fs::remove_dir_all(fixture.path(HOME)).unwrap();

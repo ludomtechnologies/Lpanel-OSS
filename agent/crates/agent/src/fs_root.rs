@@ -29,6 +29,10 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+mod site;
+
+pub(crate) use site::{SiteDocroot, SitePublication};
+
 const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
 const DELETING_HOMES: &str = "/home/.lpanel-deleting";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
@@ -52,6 +56,8 @@ pub struct FsRoot {
     root: Arc<File>,
     #[cfg(test)]
     account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
+    #[cfg(test)]
+    site_publication: Arc<std::sync::Mutex<Option<site::SitePublicationHook>>>,
 }
 
 #[cfg(test)]
@@ -90,6 +96,8 @@ impl FsRoot {
             root: Arc::new(open(root, DIRECTORY, Mode::empty())?.into()),
             #[cfg(test)]
             account_database_write: Arc::default(),
+            #[cfg(test)]
+            site_publication: Arc::default(),
         })
     }
 

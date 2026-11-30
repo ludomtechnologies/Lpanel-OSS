@@ -12,6 +12,7 @@ use ring::digest::{SHA256, digest};
 use crate::{fs_root::FsRoot, system_info::PHP_ROOT};
 
 pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
+pub(crate) const POOL_MARKER: &[u8] = b"; managed-by: lpanel\n";
 pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 const ACCESS_LOG_SUFFIX: &str = ".access.log";
 const NAME_MAX: usize = 255;
@@ -48,7 +49,7 @@ impl<'a> SiteTemplates<'a> {
         Self::with_system_domains(fs, user, domain, aliases, php, |name| env::var(name))
     }
 
-    fn with_system_domains(
+    pub(crate) fn with_system_domains(
         fs: &'a FsRoot,
         user: &'a str,
         domain: &str,
@@ -80,15 +81,13 @@ impl<'a> SiteTemplates<'a> {
                 format!("cannot inspect hosted TLS files: {error}"),
             )
         })?;
-        let config_stem = file_stem(&self.domain, ".conf");
         let log_stem = file_stem(&self.domain, ACCESS_LOG_SUFFIX);
-        let home = self.home();
         let context = context! {
             user => self.user,
             domain => &self.domain,
             aliases => &self.aliases,
             tls_dir => has_tls.then_some(tls_dir),
-            docroot => format!("{home}/web/{}/public_html", self.domain),
+            docroot => docroot(self.user, &self.domain),
             socket => self.socket(),
             access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
             error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
@@ -107,7 +106,7 @@ impl<'a> SiteTemplates<'a> {
             .and_then(|template| template.render(context))
             .map_err(render_error)?;
         Ok(RenderedConfig {
-            path: Path::new(SITES_DIR).join(format!("{config_stem}.conf")),
+            path: vhost_path(&self.domain),
             contents,
         })
     }
@@ -120,12 +119,17 @@ impl<'a> SiteTemplates<'a> {
             )
             .map_err(render_error)?;
         Ok(RenderedConfig {
-            path: Path::new(PHP_ROOT)
-                .join(self.php)
-                .join("fpm/pool.d")
-                .join(format!("lp-{}.conf", self.user)),
+            path: pool_path(self.user, self.php),
             contents,
         })
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.domain.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 
     fn home(&self) -> String {
@@ -150,6 +154,21 @@ impl<'a> SiteTemplates<'a> {
         }
         Ok(true)
     }
+}
+
+pub(crate) fn docroot(user: &str, domain: &str) -> String {
+    format!("/home/{user}/web/{domain}/public_html")
+}
+
+pub(crate) fn vhost_path(domain: &str) -> PathBuf {
+    Path::new(SITES_DIR).join(format!("{}.conf", file_stem(domain, ".conf")))
+}
+
+pub(crate) fn pool_path(user: &str, php: &str) -> PathBuf {
+    Path::new(PHP_ROOT)
+        .join(php)
+        .join("fpm/pool.d")
+        .join(format!("lp-{user}.conf"))
 }
 
 fn template_environment() -> Environment<'static> {

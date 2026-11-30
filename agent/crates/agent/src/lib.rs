@@ -4,6 +4,7 @@ pub mod config_txn;
 pub mod fs_root;
 mod operations;
 mod pki;
+mod site;
 mod system_info;
 pub mod templates;
 

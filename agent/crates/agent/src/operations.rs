@@ -13,7 +13,7 @@ use crate::{
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    pki,
+    pki, site,
     system_info::{self, PHP_ROOT},
 };
 
@@ -88,6 +88,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("account.delete", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Delete, params, deadline))
+    }),
+    ("site.create", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
+    }),
+    ("site.delete", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
     }),
 ];
 
@@ -326,7 +332,7 @@ pub(crate) async fn restart_has_settled(
     unit: &str,
     allow_failed: bool,
 ) -> bool {
-    match settled_service_state(runner, unit).await {
+    match settled_service_state(runner, unit, false).await {
         Some(ServiceState::Active | ServiceState::Inactive) => true,
         Some(ServiceState::Failed) => allow_failed,
         None => false,
@@ -343,19 +349,28 @@ pub(crate) enum ServiceState {
 pub(crate) async fn settled_service_state(
     runner: &dyn CommandRunner,
     unit: &str,
+    require_main_notify: bool,
 ) -> Option<ServiceState> {
     // systemctl may exit normally with a failure before the unit settles.
-    let command = Command::new(SYSTEMCTL, JOB_PROBE_TIMEOUT).args([
+    let mut command = Command::new(SYSTEMCTL, JOB_PROBE_TIMEOUT).args([
         "show",
         "--all",
         "--property=Job",
         "--property=ActiveState",
-        "--",
-        unit,
     ]);
+    if require_main_notify {
+        command = command.args(["--property=Type", "--property=NotifyAccess"]);
+    }
+    command = command.args(["--", unit]);
     let output = runner.run(&command).await.ok()?;
     let properties = std::str::from_utf8(&output.stdout).ok()?;
     if !output.status.success() || !properties.lines().any(|line| line == "Job=") {
+        return None;
+    }
+    if require_main_notify
+        && (!properties.lines().any(|line| line == "Type=notify")
+            || !properties.lines().any(|line| line == "NotifyAccess=main"))
+    {
         return None;
     }
     match properties
