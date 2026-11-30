@@ -106,8 +106,7 @@ fn prepare(
         files,
         reloads,
         &[command("nginx", &["-t"])],
-        None,
-        None,
+        JournalEffects::default(),
         deadline,
     )?;
     for service in journal.services.iter_mut().flatten() {
@@ -115,7 +114,7 @@ fn prepare(
     }
     let bytes = journal.encode(fs, Path::new(JOURNAL_DIR))?;
     let path = fs
-        .create_journal(&bytes)
+        .create_journal(&bytes, false)
         .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
     Ok((path, journal))
 }
@@ -625,6 +624,67 @@ async fn rejects_a_journal_whose_updated_record_would_exceed_the_read_limit() {
     assert!(runner.calls().is_empty());
     assert!(fixture.fs.journals().unwrap().is_empty());
     fixture.assert_restored();
+}
+
+#[test]
+fn full_rewrite_of_40000_site_and_pool_pairs_has_a_replayable_journal() {
+    let fixture = Fixture::new();
+    let boot_id = fixture.path(BOOT_ID_PATH);
+    fs::create_dir_all(boot_id.parent().unwrap()).unwrap();
+    fs::write(boot_id, "b66b4bd0-60ce-4faf-ad43-d364c421a621\n").unwrap();
+    let mut txn = ConfigTxn::for_rebuild(fixture.fs.clone());
+    let mut vhosts = Vec::new();
+    let mut pools = Vec::new();
+    for index in 0..40_000 {
+        let vhost = format!("{SITES_DIR}/site{index:05}.hosting.example.com.conf");
+        let pool = pool_path(&format!("tenant{index:05}"), "8.3");
+        for path in [Path::new(&vhost), pool.as_path()] {
+            fs::write(fixture.path(path.to_str().unwrap()), []).unwrap();
+            txn.stage(path, b"updated config", 0o644, fixture.owner)
+                .unwrap();
+        }
+        vhosts.push(vhost);
+        pools.push(pool);
+    }
+    txn.test(crate::site::php_test("8.3"));
+    txn.test(command("/usr/sbin/nginx", &["-t"]));
+    txn.reload_for(crate::site::php_command("restart", "8.3"), pools)
+        .unwrap();
+    txn.reload_for(crate::site::nginx_command("restart"), vhosts)
+        .unwrap();
+    fs::write(
+        fixture.path(NGINX_PROBE_CONFIG),
+        nginx_probe_config(crate::command::test_support::INITIAL_GENERATION),
+    )
+    .unwrap();
+    txn.stage_nginx_probe().unwrap();
+    let mut journal = plan_journal(
+        &fixture.fs,
+        &txn.files,
+        &txn.reloads,
+        &txn.tests,
+        JournalEffects {
+            rebuild: true,
+            ..JournalEffects::default()
+        },
+        Instant::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+    assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+
+    let bytes = journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap();
+    assert!(bytes.len() > MAX_JOURNAL_BYTES);
+    let path = fixture.fs.create_journal(&bytes, true).unwrap();
+    journal.backups_ready = true;
+    journal.phase = Phase::Applied;
+    journal.reloads_started = Some(journal.reloads.len());
+    for service in journal.services.iter_mut().flatten() {
+        service.was_active = Some(true);
+    }
+    journal.store(&fixture.fs, &path).unwrap();
+    let recovered = Journal::load(&fixture.fs, &path).unwrap();
+    assert_eq!(recovered.written_backups().len(), 80_001);
+    assert_eq!(recovered.started(), 2);
 }
 
 #[tokio::test]
@@ -1891,6 +1951,40 @@ async fn legacy_journals_use_enabled_state_only_when_activity_was_not_recorded()
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn expiration_during_commit_guard_write_keeps_the_active_journal() {
+    let fixture = Fixture::new();
+    let (path, journal) = applied(&fixture);
+    let guard = path.with_extension(COMMIT_GUARD_EXTENSION);
+    let fs = fixture.fs.clone();
+    let (durable, wait_durable) = tokio::sync::oneshot::channel();
+    let (resume, wait_resume) = std::sync::mpsc::channel();
+    let expires = Instant::now() + TIMEOUT;
+    let commit = spawn_blocking(move || {
+        commit_guarded(
+            expires,
+            || {
+                journal.store(&fs, &guard)?;
+                durable.send(()).unwrap();
+                wait_resume.recv().unwrap();
+                Ok(())
+            },
+            || remove_journal(&fs, &path),
+        )
+    });
+    wait_durable.await.unwrap();
+    tokio::time::advance(TIMEOUT).await;
+    resume.send(()).unwrap();
+    assert!(matches!(commit.await.unwrap(), Err(ConfigError::TimedOut)));
+    assert_eq!(fixture.fs.journals().unwrap().len(), 2);
+
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    let report = recover(fixture.fs.clone(), runner).await;
+    assert!(report.service_errors.is_empty(), "{report:?}");
+    fixture.assert_restored();
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn failed_commit_retains_a_replayable_journal_if_live_restore_is_incomplete() {
     let fixture = Fixture::new();
@@ -2464,14 +2558,19 @@ async fn account_deletion_never_rolls_back_after_commit_unlink_sync_fails() {
                 &txn.files,
                 &[],
                 &[],
-                None,
-                Some(deletion),
+                JournalEffects {
+                    account_deletion: Some(deletion),
+                    ..Default::default()
+                },
                 deadline(),
             )
             .unwrap();
             let path = fixture
                 .fs
-                .create_journal(&journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap())
+                .create_journal(
+                    &journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap(),
+                    false,
+                )
                 .unwrap();
             journal = install(
                 &fixture.fs,
@@ -2550,14 +2649,19 @@ async fn required_home_is_checked_even_before_the_unix_deletion_phase() {
             &txn.files,
             &[],
             &[],
-            None,
-            Some(deletion),
+            JournalEffects {
+                account_deletion: Some(deletion),
+                ..Default::default()
+            },
             deadline(),
         )
         .unwrap();
         let path = fixture
             .fs
-            .create_journal(&journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap())
+            .create_journal(
+                &journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap(),
+                false,
+            )
             .unwrap();
         if applied {
             journal = install(

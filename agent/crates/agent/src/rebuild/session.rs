@@ -22,7 +22,7 @@ pub(super) const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<Option<Session>>);
 
-struct Session {
+pub(super) struct Session {
     id: String,
     expires: Instant,
     chunks: u32,
@@ -97,14 +97,18 @@ impl Sessions {
         deadline: Instant,
     ) -> Result<Arc<RebuildState>, ResponseError> {
         let mut active = self.lock(deadline).await?;
-        let session = find(&mut active, id)?;
-        if session.next_index != session.chunks {
-            return Err(ResponseError::new(
-                ErrorCode::Conflict,
-                "rebuild session is incomplete",
-            ));
-        }
-        Ok(session.state.clone())
+        Ok(complete_session(&mut active, id)?.state.clone())
+    }
+
+    // Prevent a replacement between the final session check and commit.
+    pub(super) async fn pin(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<(MutexGuard<'_, Option<Session>>, Instant), ResponseError> {
+        let mut active = self.lock(deadline).await?;
+        let expires = complete_session(&mut active, id)?.expires;
+        Ok((active, expires))
     }
 
     async fn lock(
@@ -119,6 +123,20 @@ impl Sessions {
         }
         Ok(active)
     }
+}
+
+fn complete_session<'a>(
+    active: &'a mut Option<Session>,
+    id: &str,
+) -> Result<&'a Session, ResponseError> {
+    let session = find(active, id)?;
+    if session.next_index != session.chunks {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "rebuild session is incomplete",
+        ));
+    }
+    Ok(session)
 }
 
 fn find<'a>(active: &'a mut Option<Session>, id: &str) -> Result<&'a mut Session, ResponseError> {

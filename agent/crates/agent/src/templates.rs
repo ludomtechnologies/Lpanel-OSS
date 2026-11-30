@@ -121,6 +121,10 @@ impl<'a> SiteTemplates<'a> {
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.domain.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
+
+    pub(crate) fn into_names(self) -> (String, Vec<String>) {
+        (self.domain, self.aliases)
+    }
 }
 
 // Callers supply names already validated by the protocol or SiteTemplates.

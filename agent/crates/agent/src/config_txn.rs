@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     future::Future,
     io::{self, Read, Write},
@@ -34,14 +34,16 @@ use crate::{
     account::{self, AccountDeletion, ExpiryWrite, LoginExpiry},
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
-        Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES, Owner,
-        RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication, file_path,
+        Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES,
+        MAX_REBUILD_JOURNAL_BYTES, Owner, RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
+        file_path,
     },
     operations::{ServiceState, settled_service_state},
     templates::{MANAGED_MARKER, SITES_DIR, pool_path},
 };
 
 mod php_switch;
+mod rebuild_php;
 mod unix_listener;
 
 #[cfg(test)]
@@ -49,12 +51,15 @@ pub(crate) use php_switch::{PHP_PROBE_REQUEST, PROBE_DIR as PHP_PROBE_DIR};
 use php_switch::{
     php_service_version, probe_config_path, require_php_boot_enablement, restore_php_switch,
 };
+#[cfg(test)]
+pub(crate) use rebuild_php::BOOT_ID_PATH;
 
 const JOURNAL_VERSION: u32 = 3;
 const LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 4;
 const ACCOUNT_DELETION_JOURNAL_VERSION: u32 = 6;
 const LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 7;
 const SITE_DOCROOT_JOURNAL_VERSION: u32 = 8;
+const RESTORED_CONFIG_TEST: &str = "restored config test";
 pub(crate) const NGINX_PROBE_CONFIG: &str = "/etc/nginx/lpanel/nginx-probe.conf";
 pub(crate) const NGINX_PROBE_SOCKET: &str = "/run/lpanel-nginx/probe.sock";
 const LEGACY_NGINX_PROBE_SOCKET: &str = "/run/lpanel/nginx-probe.sock";
@@ -282,16 +287,53 @@ struct StagedFile {
 }
 
 struct StagedContent {
-    bytes: Vec<u8>,
+    source: StagedSource,
     mode: u32,
     owner: Owner,
 }
 
+type ConfigRenderer = Box<dyn Fn(&FsRoot) -> io::Result<Vec<u8>> + Send + Sync>;
+
+enum StagedSource {
+    Bytes(Vec<u8>),
+    Render(ConfigRenderer),
+}
+
+impl StagedContent {
+    fn bytes<'a>(&'a self, fs: &FsRoot) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+        match &self.source {
+            StagedSource::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+            StagedSource::Render(render) => render(fs).map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn saved_bytes<'a>(
+        &'a self,
+        fs: &FsRoot,
+        path: &Path,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, ConfigError> {
+        self.bytes(fs).map_err(|source| ConfigError::File {
+            action: "render saved configuration",
+            path: path.to_owned(),
+            source,
+        })
+    }
+}
+
 impl StagedFile {
+    fn render(&mut self, fs: &FsRoot) -> io::Result<()> {
+        if let Some(content) = &mut self.content
+            && let StagedSource::Render(render) = &content.source
+        {
+            content.source = StagedSource::Bytes(render(fs)?);
+        }
+        Ok(())
+    }
+
     fn write(&self, fs: &FsRoot, backup: &Backup) -> io::Result<()> {
         match &self.content {
             Some(content) => {
-                fs.write_backed_up(backup, &content.bytes, content.mode, content.owner)
+                fs.write_backed_up(backup, &content.bytes(fs)?, content.mode, content.owner)
             }
             None => fs.remove_backed_up(backup),
         }
@@ -331,7 +373,7 @@ enum Phase {
     PublishingSite,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournalCommand {
     program: Vec<u8>,
@@ -543,20 +585,25 @@ struct Journal {
         skip_serializing_if = "std::ops::Not::not"
     )]
     nginx_alias_update: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rebuild: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuild_progress: Option<rebuild_php::Progress>,
 }
 
 impl Journal {
     fn is_offline_config_write(&self) -> bool {
         self.version == JOURNAL_VERSION
             && self.reloads.is_empty()
-            && match self.backups.as_slice() {
-                [vhost] => is_disabled_vhost(vhost.path()),
-                [destination, source] => {
-                    is_disabled_php_switch(destination.path(), source.path())
-                        || is_php_pool_disable(destination.path(), source.path())
-                }
-                _ => false,
-            }
+            && (self.rebuild
+                || match self.backups.as_slice() {
+                    [vhost] => is_disabled_vhost(vhost.path()),
+                    [destination, source] => {
+                        is_disabled_php_switch(destination.path(), source.path())
+                            || is_php_pool_disable(destination.path(), source.path())
+                    }
+                    _ => false,
+                })
     }
 
     fn has_nginx_probe(&self) -> bool {
@@ -610,8 +657,9 @@ impl Journal {
     fn uses_verified_apply(&self, command: &JournalCommand, service: &JournalService) -> bool {
         self.requires_confirmed_restart(command, service)
             || command.affects_service(service)
-                && (self.account_deletion.is_some() || command.php_pool.is_some())
-                && command.php_pools(service).next().is_some()
+                && (self.rebuild && php_service_version(&service.unit).is_some()
+                    || (self.account_deletion.is_some() || command.php_pool.is_some())
+                        && command.php_pools(service).next().is_some())
     }
 
     fn can_reload(&self, command: &JournalCommand, failures: &[ConfigError]) -> bool {
@@ -635,7 +683,12 @@ impl Journal {
         let result = (|| {
             self.validate(fs)?;
             let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-            if bytes.len() > MAX_JOURNAL_BYTES {
+            let limit = if self.rebuild {
+                MAX_REBUILD_JOURNAL_BYTES
+            } else {
+                MAX_JOURNAL_BYTES
+            };
+            if bytes.len() > limit {
                 return Err(io::Error::other("transaction journal exceeds size limit"));
             }
             Ok(bytes)
@@ -653,8 +706,11 @@ impl Journal {
             if path.parent() != Some(Path::new(JOURNAL_DIR)) || file_path(path)? != path {
                 return Err(io::Error::other("invalid journal location"));
             }
-            let journal: Self =
-                serde_json::from_slice(&fs.read_journal(path)?).map_err(io::Error::other)?;
+            let bytes = fs.read_journal(path)?;
+            let journal: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if !journal.rebuild && bytes.len() > MAX_JOURNAL_BYTES {
+                return Err(io::Error::other("transaction journal exceeds size limit"));
+            }
             journal.validate(fs)?;
             Ok(journal)
         })();
@@ -703,6 +759,10 @@ impl Journal {
         let has_site = self.site_docroot.is_some();
         let started = self.started();
         if !valid_version
+            || self.rebuild
+                && (self.version != JOURNAL_VERSION
+                    || self.php_pool_switch
+                    || self.nginx_alias_update)
             || has_expiry
                 != matches!(
                     self.version,
@@ -798,6 +858,14 @@ impl Journal {
             }
         }
         let expected = services_for(&self.reloads)?;
+        if self.rebuild && !valid_rebuild_commands(&self.reloads, &expected) {
+            return Err(io::Error::other("invalid rebuild service order"));
+        }
+        if let Some(progress) = &self.rebuild_progress
+            && (!self.rebuild || !progress.is_valid(self.reloads.len()))
+        {
+            return Err(io::Error::other("invalid rebuild service progress"));
+        }
         if self.php_pool_switch {
             // The optional probe pools precede the destination write and
             // deferred source removal.
@@ -882,6 +950,7 @@ impl Journal {
 pub struct ConfigTxn {
     fs: FsRoot,
     files: Vec<StagedFile>,
+    staged_paths: std::collections::HashSet<PathBuf>,
     tests: Vec<Command>,
     reloads: Vec<Reload>,
     login_expiry: Option<LoginExpiry>,
@@ -889,9 +958,12 @@ pub struct ConfigTxn {
     site_docroot: Option<SiteDocroot>,
     require_active_services: bool,
     existing_php_pool: Option<String>,
-    uninstalled_php_pool: Option<(String, String)>,
+    uninstalled_php_pools: Vec<(String, String)>,
+    uninstalled_php_versions: BTreeSet<String>,
+    rebuild_php_destinations: BTreeSet<String>,
     php_pool_switch: bool,
     nginx_alias_update: bool,
+    rebuild: bool,
 }
 
 pub(crate) struct ConfigGuard {
@@ -924,6 +996,7 @@ impl ConfigTxn {
         Self {
             fs,
             files: Vec::new(),
+            staged_paths: Default::default(),
             tests: Vec::new(),
             reloads: Vec::new(),
             login_expiry: None,
@@ -931,10 +1004,23 @@ impl ConfigTxn {
             site_docroot: None,
             require_active_services: false,
             existing_php_pool: None,
-            uninstalled_php_pool: None,
+            uninstalled_php_pools: Vec::new(),
+            uninstalled_php_versions: BTreeSet::new(),
+            rebuild_php_destinations: BTreeSet::new(),
             php_pool_switch: false,
             nginx_alias_update: false,
+            rebuild: false,
         }
+    }
+
+    pub(crate) fn for_rebuild(fs: FsRoot) -> Self {
+        let mut txn = Self::new(fs);
+        txn.rebuild = true;
+        txn
+    }
+
+    pub(crate) fn require_rebuild_php_destination(&mut self, version: &str) {
+        self.rebuild_php_destinations.insert(version.to_owned());
     }
 
     pub fn stage(
@@ -947,7 +1033,24 @@ impl ConfigTxn {
         self.stage_file(
             path.as_ref(),
             Some(StagedContent {
-                bytes: bytes.into(),
+                source: StagedSource::Bytes(bytes.into()),
+                mode,
+                owner,
+            }),
+        )
+    }
+
+    pub(crate) fn stage_rendered(
+        &mut self,
+        path: &Path,
+        render: impl Fn(&FsRoot) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        self.stage_file(
+            path,
+            Some(StagedContent {
+                source: StagedSource::Render(Box::new(render)),
                 mode,
                 owner,
             }),
@@ -960,7 +1063,7 @@ impl ConfigTxn {
 
     fn stage_file(&mut self, path: &Path, content: Option<StagedContent>) -> io::Result<()> {
         let path = file_path(path)?;
-        if self.files.iter().any(|file| file.path == path) {
+        if !self.staged_paths.insert(path.clone()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "file is already staged",
@@ -1062,11 +1165,7 @@ impl ConfigTxn {
             .into_iter()
             .map(|path| file_path(path.as_ref()))
             .collect::<io::Result<Vec<_>>>()?;
-        if paths.is_empty()
-            || !paths
-                .iter()
-                .all(|path| self.files.iter().any(|f| f.path == *path))
-        {
+        if paths.is_empty() || !paths.iter().all(|path| self.staged_paths.contains(path)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "reload dependencies must identify staged files",
@@ -1102,7 +1201,11 @@ impl ConfigTxn {
     }
 
     pub(crate) fn check_uninstalled_php_pool(&mut self, user: &str, version: String) {
-        self.uninstalled_php_pool = Some((user.to_owned(), version));
+        self.uninstalled_php_pools.push((user.to_owned(), version));
+    }
+
+    pub(crate) fn check_uninstalled_php_version(&mut self, version: &str) {
+        self.uninstalled_php_versions.insert(version.to_owned());
     }
 
     #[cfg(test)]
@@ -1137,11 +1240,14 @@ impl ConfigTxn {
     }
 
     fn check_commands(&self) -> Result<(), ConfigError> {
+        if self.rebuild && self.tests.is_empty() && self.reloads.is_empty() {
+            return Ok(());
+        }
         if self.disabled_vhost().is_some()
             || self.disabled_php_switch().is_some()
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
-                && self.uninstalled_php_pool.is_some()
+                && !self.uninstalled_php_pools.is_empty()
                 && matches!(self.files.as_slice(), [saved, live]
                     if saved.content.is_some() && live.content.is_none()
                         && is_php_pool_disable(&saved.path, &live.path)))
@@ -1170,30 +1276,32 @@ impl ConfigTxn {
         Ok(())
     }
 
-    fn disabled_vhost(&self) -> Option<&StagedContent> {
+    fn disabled_vhost(&self) -> Option<(&Path, &StagedContent)> {
         match self.files.as_slice() {
             [file]
-                if self.tests.is_empty()
+                if !self.rebuild
+                    && self.tests.is_empty()
                     && self.reloads.is_empty()
                     && is_disabled_vhost(&file.path) =>
             {
-                file.content.as_ref()
+                Some((&file.path, file.content.as_ref()?))
             }
             _ => None,
         }
     }
 
-    fn disabled_php_switch(&self) -> Option<(&str, &StagedContent)> {
+    fn disabled_php_switch(&self) -> Option<(&str, &Path, &StagedContent)> {
         let [destination, source] = self.files.as_slice() else {
             return None;
         };
-        if self.tests.is_empty()
+        if !self.rebuild
+            && self.tests.is_empty()
             && self.reloads.is_empty()
             && source.content.is_none()
             && is_disabled_php_switch(&destination.path, &source.path)
         {
             let (version, _) = disabled_php_pool(&destination.path)?;
-            return Some((version, destination.content.as_ref()?));
+            return Some((version, &destination.path, destination.content.as_ref()?));
         }
         None
     }
@@ -1231,7 +1339,21 @@ impl ConfigTxn {
         health: &RecoveryHealth,
         finish_commit: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
     ) -> Result<(), ConfigError> {
-        if let Some((version, pool)) = self.disabled_php_switch() {
+        if self.rebuild {
+            for file in &self.files {
+                check_deadline(deadline)?;
+                if let Some(content) = &file.content {
+                    let bytes = || content.saved_bytes(&self.fs, &file.path);
+                    if is_disabled_vhost(&file.path) {
+                        check_disabled_vhost(&self.fs, runner, &bytes()?, deadline).await?;
+                    } else if let Some((version, _)) = disabled_php_pool(&file.path) {
+                        check_disabled_php_pool(&self.fs, runner, version, &bytes()?, deadline)
+                            .await?;
+                    }
+                }
+            }
+        }
+        if let Some((version, path, pool)) = self.disabled_php_switch() {
             require_php_boot_enablement(
                 runner,
                 &format!("php{version}-fpm.service"),
@@ -1239,27 +1361,38 @@ impl ConfigTxn {
                 deadline,
             )
             .await?;
-            check_disabled_php_pool(&self.fs, runner, version, &pool.bytes, deadline).await?;
+            check_disabled_php_pool(
+                &self.fs,
+                runner,
+                version,
+                &pool.saved_bytes(&self.fs, path)?,
+                deadline,
+            )
+            .await?;
         }
-        if let Some(vhost) = self.disabled_vhost().or_else(|| {
+        if let Some((path, vhost)) = self.disabled_vhost().or_else(|| {
             self.nginx_alias_update
                 .then(|| {
                     self.files
                         .iter()
                         .find(|file| is_disabled_vhost(&file.path))
-                        .and_then(|file| file.content.as_ref())
+                        .and_then(|file| Some((file.path.as_path(), file.content.as_ref()?)))
                 })
                 .flatten()
         }) {
-            check_disabled_vhost(&self.fs, runner, &vhost.bytes, deadline).await?;
+            check_disabled_vhost(
+                &self.fs,
+                runner,
+                &vhost.saved_bytes(&self.fs, path)?,
+                deadline,
+            )
+            .await?;
         }
         let nginx_generation = if self.disabled_vhost().is_some() {
             None
-        } else if self
-            .files
-            .iter()
-            .any(|file| file.path.starts_with("/etc/nginx"))
-        {
+        } else if self.files.iter().any(|file| {
+            file.path.starts_with("/etc/nginx") && !(self.rebuild && is_disabled_vhost(&file.path))
+        }) {
             if !self
                 .tests
                 .iter()
@@ -1277,6 +1410,7 @@ impl ConfigTxn {
         let Self {
             fs,
             files,
+            staged_paths: _,
             tests,
             reloads,
             login_expiry,
@@ -1284,16 +1418,22 @@ impl ConfigTxn {
             site_docroot,
             require_active_services,
             existing_php_pool,
-            uninstalled_php_pool,
+            uninstalled_php_pools,
+            uninstalled_php_versions,
+            rebuild_php_destinations,
             php_pool_switch,
             nginx_alias_update,
+            rebuild,
         } = self;
-        if let Some((user, version)) = uninstalled_php_pool {
+        for (user, version) in uninstalled_php_pools {
             match php_socket_listening(&fs, &user, deadline).await? {
                 Some(false) => (),
                 Some(true) => return Err(ConfigError::PhpUninstalledRunning(version)),
                 None => return Err(ConfigError::TimedOut),
             }
+        }
+        for version in uninstalled_php_versions {
+            rebuild_php::check_uninstalled_version(runner, &version, deadline).await?;
         }
         check_deadline(deadline)?;
         let prepare_fs = fs.clone();
@@ -1305,8 +1445,11 @@ impl ConfigTxn {
                 &files,
                 &prepare_reloads,
                 &prepare_tests,
-                login_expiry,
-                account_deletion,
+                JournalEffects {
+                    login_expiry,
+                    account_deletion,
+                    rebuild,
+                },
                 deadline,
             )?;
             journal.php_pool_switch = php_pool_switch;
@@ -1331,9 +1474,34 @@ impl ConfigTxn {
                 };
             nginx_conflicts(&output)?
         } else {
-            snapshot_services(&mut journal, runner, deadline).await?;
             HashMap::new()
         };
+        if !site_transaction || rebuild {
+            snapshot_services(&mut journal, runner, deadline).await?;
+        }
+        if rebuild {
+            let staged_writes: HashSet<_> = files
+                .iter()
+                .filter(|file| file.content.is_some())
+                .map(|file| file.path.as_path())
+                .collect();
+            for (command, service) in journal
+                .reloads
+                .iter()
+                .zip(journal.services.iter().flatten())
+            {
+                if let Some(version) = php_service_version(&service.unit)
+                    && (rebuild_php_destinations.contains(version)
+                        || service.was_active == Some(false)
+                            && command
+                                .php_pools(service)
+                                .any(|(path, _)| staged_writes.contains(path)))
+                {
+                    require_php_boot_enablement(runner, &service.unit, service.timeout, deadline)
+                        .await?;
+                }
+            }
+        }
         if php_pool_switch {
             let Some([_, destination]) = journal.services.as_deref() else {
                 return Err(ConfigError::MissingCommand("PHP-FPM switch services"));
@@ -1348,7 +1516,7 @@ impl ConfigTxn {
         let (path, journal) = spawn_blocking(move || {
             let bytes = journal.encode(&publish_fs, Path::new(JOURNAL_DIR))?;
             let path = publish_fs
-                .create_journal(&bytes)
+                .create_journal(&bytes, journal.rebuild)
                 .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
             Ok::<_, ConfigError>((path, journal))
         })
@@ -1422,10 +1590,15 @@ impl ConfigTxn {
             if let Some(user) = &existing_php_pool {
                 verify_php_socket(&fs, user, true, deadline).await?;
             }
-            if site_transaction {
+            if site_transaction && !rebuild {
                 snapshot_services(&mut journal, runner, deadline).await?;
             }
-            for (index, reload) in reloads.iter().enumerate() {
+            let mut first_reload = 0;
+            if rebuild {
+                first_reload = rebuild_php::service_count(&journal);
+                journal = rebuild_php::apply(&fs, &path, runner, journal, deadline).await?;
+            }
+            for (index, reload) in reloads.iter().enumerate().skip(first_reload) {
                 check_deadline(deadline)?;
                 journal.reloads_started = Some(index + 1);
                 // Wait for the journal write even when the deadline expires.
@@ -1652,9 +1825,11 @@ impl ConfigTxn {
         let guard_path = path.with_extension(COMMIT_GUARD_EXTENSION);
         let commit_guard_path = guard_path.clone();
         let result = spawn_blocking(move || {
-            let result = journal
-                .store(&commit_fs, &commit_guard_path)
-                .and_then(|()| finish_commit(&commit_fs, &commit_path));
+            let result = commit_guarded(
+                deadline,
+                || journal.store(&commit_fs, &commit_guard_path),
+                || finish_commit(&commit_fs, &commit_path),
+            );
             (journal, result)
         })
         .await;
@@ -1693,6 +1868,16 @@ impl ConfigTxn {
     }
 }
 
+fn commit_guarded(
+    deadline: Instant,
+    store_guard: impl FnOnce() -> Result<(), ConfigError>,
+    finish_commit: impl FnOnce() -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    store_guard()?;
+    check_deadline(deadline)?;
+    finish_commit()
+}
+
 fn check_deadline(deadline: Instant) -> Result<(), ConfigError> {
     if Instant::now() >= deadline {
         return Err(ConfigError::TimedOut);
@@ -1700,17 +1885,38 @@ fn check_deadline(deadline: Instant) -> Result<(), ConfigError> {
     Ok(())
 }
 
+#[derive(Default)]
+struct JournalEffects {
+    login_expiry: Option<LoginExpiry>,
+    account_deletion: Option<AccountDeletion>,
+    rebuild: bool,
+}
+
 fn plan_journal(
     fs: &FsRoot,
     files: &[StagedFile],
     reloads: &[Reload],
     validators: &[Command],
-    login_expiry: Option<LoginExpiry>,
-    account_deletion: Option<AccountDeletion>,
+    effects: JournalEffects,
     deadline: Instant,
 ) -> Result<Journal, ConfigError> {
-    let mut backups = Vec::new();
-    for file in files {
+    let JournalEffects {
+        login_expiry,
+        account_deletion,
+        rebuild,
+    } = effects;
+    let directory = Path::new(JOURNAL_DIR);
+    let snapshot_group = if rebuild {
+        let mut id = [0; 16];
+        SystemRandom::new().fill(&mut id).map_err(|_| {
+            journal_error(directory, io::Error::other("random generation unavailable"))
+        })?;
+        Some(format!("rebuild-{}", HEXLOWER.encode(&id)))
+    } else {
+        None
+    };
+    let mut backups = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
         check_deadline(deadline)?;
         if file.path.starts_with(JOURNAL_DIR) || file.path.starts_with("/var/lib/lpanel/backups") {
             return Err(journal_error(
@@ -1719,22 +1925,29 @@ fn plan_journal(
             ));
         }
         backups.push(
-            fs.plan_backup(&file.path)
-                .map_err(|source| ConfigError::File {
-                    action: "plan backup",
-                    path: file.path.clone(),
-                    source,
-                })?,
+            match &snapshot_group {
+                Some(group) => fs.plan_rebuild_backup(&file.path, group, index),
+                None => fs.plan_backup(&file.path),
+            }
+            .map_err(|source| ConfigError::File {
+                action: "plan backup",
+                path: file.path.clone(),
+                source,
+            })?,
         );
     }
     check_deadline(deadline)?;
-    let directory = Path::new(JOURNAL_DIR);
     let commands: Vec<_> = reloads.iter().map(JournalCommand::from_reload).collect();
     let mut services =
         services_for(&commands).map_err(|source| journal_error(directory, source))?;
     for service in &mut services {
         service.was_active = Some(false);
     }
+    let rebuild_progress = if rebuild && !services.is_empty() {
+        Some(rebuild_php::Progress::new(fs, services.len())?)
+    } else {
+        None
+    };
     let mut journal = Journal {
         version: if account_deletion.is_some() {
             ACCOUNT_DELETION_JOURNAL_VERSION
@@ -1763,6 +1976,8 @@ fn plan_journal(
         site_publication: None,
         php_pool_switch: false,
         nginx_alias_update: false,
+        rebuild,
+        rebuild_progress,
     };
     // Check the full command and backup record before copying snapshots or
     // writing live files. Operation-specific records are checked on publish.
@@ -1785,6 +2000,11 @@ fn install(
     backup: impl Fn(&FsRoot, &Backup) -> io::Result<()>,
     write: impl Fn(&StagedFile, &FsRoot, &Backup) -> io::Result<()>,
 ) -> Result<Journal, ConfigError> {
+    if journal.rebuild {
+        check_deadline(deadline)?;
+        fs.create_rebuild_snapshots(&journal.backups)
+            .map_err(|source| journal_error(path, source))?;
+    }
     for entry in &journal.backups {
         check_deadline(deadline)?;
         backup(fs, entry).map_err(|source| ConfigError::File {
@@ -1794,11 +2014,12 @@ fn install(
         })?;
     }
     journal.backups_ready = true;
-    if journal.has_nginx_probe()
-        || journal
-            .reloads
-            .iter()
-            .any(|reload| reload.php_pool.is_some())
+    if !journal.rebuild
+        && (journal.has_nginx_probe()
+            || journal
+                .reloads
+                .iter()
+                .any(|reload| reload.php_pool.is_some()))
     {
         journal.writes_started = Some(0);
     }
@@ -1809,7 +2030,13 @@ fn install(
             .map_err(|source| site_file_error(site, "stage site docroot", source))?;
     }
     let mut probe = None;
-    for (index, file) in files.into_iter().enumerate() {
+    for (index, mut file) in files.into_iter().enumerate() {
+        check_deadline(deadline)?;
+        file.render(fs).map_err(|source| ConfigError::File {
+            action: "render rebuilt configuration",
+            path: file.path.clone(),
+            source,
+        })?;
         record_write(fs, path, &mut journal, index + 1, deadline)?;
         let backup = &journal.backups[index];
         let result = if file.path == Path::new(NGINX_PROBE_CONFIG) {
@@ -1915,11 +2142,15 @@ fn restore(
         if journal.may_have_written(probe.path())
             && let Err(source) = fs.remove_backed_up(probe)
         {
-            return Err(ConfigError::File {
+            let error = ConfigError::File {
                 action: "invalidate nginx generation",
                 path: probe.path().to_owned(),
                 source,
-            });
+            };
+            if !journal.rebuild {
+                return Err(error);
+            }
+            failures.push(error);
         }
     }
     for backup in journal.written_backups().iter().rev() {
@@ -1966,8 +2197,8 @@ async fn validate_restored_config(
     runner: &dyn CommandRunner,
     journal: &Journal,
 ) -> Vec<ConfigError> {
-    if journal.php_pool_switch || journal.is_offline_config_write() {
-        // A PHP switch validates each restored service before applying it.
+    if journal.rebuild || journal.php_pool_switch || journal.is_offline_config_write() {
+        // A rebuild or PHP switch validates each restored service independently.
         // An offline vhost is outside the live nginx configuration.
         return Vec::new();
     }
@@ -2001,12 +2232,10 @@ async fn validate_restored_command(
     if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
         prepare_nginx_probe_directory(fs)?;
     }
-    run(runner, command, "restored config test")
-        .await
-        .map(|_| ())
+    run(runner, command, RESTORED_CONFIG_TEST).await.map(|_| ())
 }
 
-async fn validate_unsuspend_restore(
+async fn validate_restored_service(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     journal: &Journal,
@@ -2124,9 +2353,21 @@ async fn rollback_loaded(
     }
     let mut reload_failures = Vec::new();
     let mut restoration_errors = failures.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let mut journal = Arc::new(journal);
     if journal.backups_ready {
         let mut report = RecoveryReport::default();
-        reload_failures.extend(
+        let service_failures = if journal.rebuild {
+            reapply_rebuild_services(
+                fs,
+                path,
+                runner,
+                &mut journal,
+                &failures,
+                Some(attempted),
+                &mut report,
+            )
+            .await
+        } else {
             reapply_verified_services(
                 fs,
                 runner,
@@ -2135,10 +2376,16 @@ async fn rollback_loaded(
                 Some(attempted),
                 &mut report,
             )
-            .await,
-        );
+            .await
+        };
+        reload_failures.extend(service_failures);
         health.record(report).await;
-        if failures.is_empty() && !reload_failures.is_empty() {
+        let retry_needed = if journal.rebuild {
+            !failures.is_empty() || !reload_failures.is_empty()
+        } else {
+            failures.is_empty() && !reload_failures.is_empty()
+        };
+        if retry_needed {
             health.0.retry.notify_one();
         }
     }
@@ -2441,27 +2688,40 @@ async fn recover_inner(
             failures.extend(validate_restored_config(fs, path, runner, &journal).await);
         }
         let restored = failures.is_empty();
+        let rebuild = journal.rebuild;
         if journal.backups_ready {
-            let service_failures =
-                reconcile_services(fs, runner, &journal, report, &failures).await;
+            let service_failures = if rebuild {
+                reapply_rebuild_services(
+                    fs,
+                    path,
+                    runner,
+                    &mut Arc::new(journal),
+                    &failures,
+                    None,
+                    report,
+                )
+                .await
+            } else {
+                reconcile_services(fs, runner, &journal, report, &failures).await
+            };
             failures.extend(service_failures);
         }
         if !failures.is_empty() {
-            if restored {
-                // Service failures are already in the health report. Leave the
-                // journal replayable and allow startup to serve health RPCs.
+            if !restored {
+                record_service_error(
+                    report,
+                    "account/configuration rollback",
+                    failures
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                );
+            }
+            if restored || rebuild {
                 service_recovery_pending = Some(ConfigError::ServiceRecoveryPending(path.clone()));
                 continue;
             }
-            record_service_error(
-                report,
-                "account/configuration rollback",
-                failures
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
             for failure in &failures {
                 tracing::error!(%failure, journal = %path.display(), "configuration recovery failed; repair the targets, backups, restored configuration or affected services; retain this journal and its snapshots");
             }
@@ -2534,6 +2794,29 @@ fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {
         }
     }
     Ok(services)
+}
+
+fn valid_rebuild_commands(reloads: &[JournalCommand], services: &[JournalService]) -> bool {
+    // The rebuild replaces all affected PHP services as a group, then nginx.
+    reloads.len() == services.len()
+        && reloads
+            .iter()
+            .zip(services)
+            .enumerate()
+            .all(|(index, (command, service))| {
+                let restart = command
+                    .args
+                    .first()
+                    .is_some_and(|operation| operation == b"restart");
+                command.program == b"/usr/bin/systemctl"
+                    && command.paths.is_some()
+                    && command.php_pool.is_none()
+                    && command.affects_service(service)
+                    && (php_service_version(&service.unit).is_some() && restart
+                        || service.is_nginx()
+                            && index + 1 == services.len()
+                            && (command.is_reload() || restart))
+            })
 }
 
 async fn stop_started_services(
@@ -2814,17 +3097,7 @@ impl JournalService {
             if state != ServiceState::Active {
                 return Ok(());
             }
-            run_before_deadline(
-                runner,
-                &self.command("stop"),
-                "nginx rollback stop",
-                deadline,
-            )
-            .await?;
-            return match restart_state(runner, &self.unit, deadline).await? {
-                ServiceState::Inactive | ServiceState::Failed => Ok(()),
-                _ => Err(ConfigError::ServiceUnsettled(self.unit.clone())),
-            };
+            return self.stop_nginx(runner, deadline).await;
         }
 
         if self.was_active != Some(true) && state != ServiceState::Active {
@@ -2857,6 +3130,24 @@ impl JournalService {
                 }
                 apply("restart", Instant::now() + self.timeout).await
             }
+        }
+    }
+
+    async fn stop_nginx(
+        &self,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        run_before_deadline(
+            runner,
+            &self.command("stop"),
+            "nginx rollback stop",
+            deadline,
+        )
+        .await?;
+        match restart_state(runner, &self.unit, deadline).await? {
+            ServiceState::Inactive | ServiceState::Failed => Ok(()),
+            _ => Err(ConfigError::ServiceUnsettled(self.unit.clone())),
         }
     }
 }
@@ -3202,7 +3493,7 @@ async fn reapply_verified_services(
         }
         if unsuspend
             && !keep_inactive
-            && let Err(error) = validate_unsuspend_restore(fs, runner, journal, service).await
+            && let Err(error) = validate_restored_service(fs, runner, journal, service).await
         {
             record_service_error(report, &service.unit, error.to_string());
             errors.push(error);
@@ -3259,6 +3550,147 @@ async fn reapply_verified_services(
         }
     }
     errors
+}
+
+struct RebuildRecovery<'a> {
+    fs: &'a FsRoot,
+    path: &'a Path,
+    report: &'a mut RecoveryReport,
+    errors: Vec<ConfigError>,
+}
+
+impl RebuildRecovery<'_> {
+    fn failed(&mut self, service: &str, error: ConfigError) {
+        record_service_error(self.report, service, error.to_string());
+        self.errors.push(error);
+    }
+
+    async fn checkpoint(
+        &mut self,
+        journal: &mut Arc<Journal>,
+        index: usize,
+        next: rebuild_php::UnitProgress,
+    ) {
+        let previous = rebuild_php::state(journal, index);
+        let result = async {
+            rebuild_php::set_state(self.path, mutable_journal(journal, self.path)?, index, next)?;
+            let fs = self.fs.clone();
+            let path = self.path.to_owned();
+            let snapshot = journal.clone();
+            spawn_blocking(move || snapshot.store(&fs, &path)).await?
+        }
+        .await;
+        if let Err(error) = result {
+            if next == rebuild_php::UnitProgress::NeedsStart {
+                // A retry must be able to recognize the restored master if
+                // the process exits immediately after starting it.
+                if let Some(journal) = Arc::get_mut(journal) {
+                    let _ = rebuild_php::set_state(self.path, journal, index, previous);
+                }
+            }
+            let service = &journal.services.as_deref().unwrap_or_default()[index];
+            self.failed(&service.unit, error);
+        }
+    }
+}
+
+fn mutable_journal<'a>(
+    journal: &'a mut Arc<Journal>,
+    path: &Path,
+) -> Result<&'a mut Journal, ConfigError> {
+    Arc::get_mut(journal)
+        .ok_or_else(|| journal_error(path, io::Error::other("rebuild journal is in use")))
+}
+
+async fn reapply_rebuild_services(
+    fs: &FsRoot,
+    path: &Path,
+    runner: &dyn CommandRunner,
+    journal: &mut Arc<Journal>,
+    failures: &[ConfigError],
+    attempted: Option<&[JournalCommand]>,
+    report: &mut RecoveryReport,
+) -> Vec<ConfigError> {
+    use rebuild_php::UnitProgress;
+
+    let mut recovery = RebuildRecovery {
+        fs,
+        path,
+        report,
+        errors: Vec::new(),
+    };
+    if let Err(error) = mutable_journal(journal, path)
+        .and_then(|journal| rebuild_php::prepare_recovery(fs, journal, attempted))
+    {
+        recovery.failed("lpanel-agent", error);
+    }
+    rebuild_php::restore(runner, journal, failures, &mut recovery).await;
+    if let Some((index, (command, nginx))) = journal
+        .reloads
+        .iter()
+        .zip(journal.services.iter().flatten())
+        .enumerate()
+        .last()
+        && nginx.is_nginx()
+        && rebuild_php::state(journal, index) != UnitProgress::Restored
+        && (rebuild_php::state(journal, index) == UnitProgress::StartAttempted
+            || attempted.map_or_else(
+                || journal.started() > index,
+                |commands| {
+                    commands
+                        .iter()
+                        .any(|command| command.affects_service(nginx))
+                },
+            ))
+    {
+        let files_restored = journal.can_reload(command, failures);
+        let result = async {
+            if !files_restored {
+                return Err(ConfigError::NginxValidation(
+                    "configuration files were not restored",
+                ));
+            }
+            if nginx.was_active != Some(false) {
+                validate_restored_service(fs, runner, journal, nginx).await?;
+            }
+            nginx.restore_nginx(fs, runner, false, false, false).await
+        }
+        .await;
+        if let Err(error) = result {
+            // An invalid previous config may still be serving its original
+            // generation. Keep it running only if that generation is verified.
+            let result = async {
+                if nginx.settled_restart_state(runner).await? != ServiceState::Active {
+                    return Ok(());
+                }
+                if files_restored
+                    && nginx.was_active != Some(false)
+                    && let Ok((generation, socket)) = read_nginx_probe(fs)
+                    && verify_nginx_generation(
+                        fs,
+                        socket,
+                        &generation,
+                        Instant::now() + Duration::from_millis(250),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                nginx
+                    .stop_nginx(runner, Instant::now() + nginx.timeout)
+                    .await
+            }
+            .await;
+            let error = with_rollback(error, result.err().into_iter().collect());
+            recovery.failed(&nginx.unit, error);
+        } else {
+            recovery
+                .checkpoint(journal, index, UnitProgress::Restored)
+                .await;
+        }
+    }
+    recovery.errors
 }
 
 async fn verify_php_recovery(

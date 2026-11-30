@@ -17,15 +17,18 @@ use tokio::{
 };
 
 use crate::{
-    account::verify_rebuild_accounts,
-    config_txn::CONFIG_LOCK,
+    account::{config_error, verify_rebuild_accounts},
+    config_txn::{CONFIG_LOCK, ConfigError, ConfigGuard, ConfigTxn},
     fs_root::FsRoot,
     operations::{Operations, timed_out},
-    site::{hosted_names_overlap, server_names},
+    site::{
+        agent_owner, hosted_names_overlap, nginx_command, php_binary_exists, php_command, php_test,
+        server_names, test_nginx,
+    },
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, RenderedConfig, SITES_DIR, SiteTemplates, pool_directory,
-        vhost_owned_by,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SiteTemplates, pool_directory, pool_path,
+        render_php_pool, render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -41,15 +44,34 @@ pub(crate) async fn dispatch(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let input = validate::rebuild_input_params(params)?;
-    let fs = ops.fs.clone();
-    let lock = timeout_at(deadline, CONFIG_LOCK.lock())
-        .await
-        .map_err(|_| timed_out())?;
+    dispatch_with_env(ops, params, deadline, |key| env::var(key)).await
+}
+
+async fn dispatch_with_env(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<Value, ResponseError> {
+    let (dry_run, input) = validate::rebuild_input_params(params)?;
     let (state, session_id) = match input {
         RebuildInput::Inline(state) => (Arc::new(state), None),
         RebuildInput::Session(id) => (ops.rebuild_sessions.complete(id, deadline).await?, Some(id)),
     };
+    if !dry_run {
+        return apply(
+            ops.clone(),
+            state,
+            session_id.map(str::to_owned),
+            deadline,
+            read_env,
+        )
+        .await;
+    }
+    let fs = ops.fs.clone();
+    let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        .await
+        .map_err(|_| timed_out())?;
     let result = timeout_at(
         deadline,
         spawn_blocking(move || {
@@ -60,7 +82,7 @@ pub(crate) async fn dispatch(
                 }
                 fs_error(error)
             })?;
-            plan(&fs, &state, deadline, |key| env::var(key))
+            Ok::<_, ResponseError>(plan(&fs, &state, deadline, read_env)?.response())
         }),
     )
     .await
@@ -73,29 +95,97 @@ pub(crate) async fn dispatch(
     Ok(result)
 }
 
+async fn apply(
+    ops: Operations,
+    state: Arc<RebuildState>,
+    session_id: Option<String>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<Value, ResponseError> {
+    // Keep both configuration locks through rollback, even if the RPC times out.
+    tokio::spawn(async move {
+        let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+            .await
+            .map_err(config_error)?;
+        let session = match session_id {
+            Some(id) => Some(ops.rebuild_sessions.pin(&id, deadline).await?),
+            None => None,
+        };
+        let deadline = session
+            .as_ref()
+            .map_or(deadline, |(_, expires)| deadline.min(*expires));
+        let fs = ops.fs.clone();
+        let (result, prepared) = spawn_blocking(move || {
+            let plan = plan(&fs, &state, deadline, read_env)?;
+            let result = plan.response();
+            Ok::<_, ResponseError>((result, plan.prepare(&fs, deadline)?))
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))??;
+        if let Some(txn) = prepared {
+            txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
+                .await
+                .map_err(|error| match error {
+                    ConfigError::PhpDestinationDisabled(_) => {
+                        ResponseError::new(ErrorCode::Conflict, error.to_string())
+                    }
+                    _ => config_error(error),
+                })?;
+        } else {
+            check_deadline(deadline)?;
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))?
+}
+
 #[derive(Default)]
 struct Desired<'a> {
-    files: BTreeMap<PathBuf, DesiredFile<'a>>,
+    files: BTreeMap<PathBuf, DesiredFile>,
     names: HashSet<String>,
     pool_users: HashSet<&'a str>,
 }
 
-struct DesiredFile<'a> {
-    contents: String,
-    vhost_owner: Option<&'a str>,
+enum DesiredFile {
+    Vhost {
+        site: Arc<HostedSite>,
+        suspended: bool,
+    },
+    Pool {
+        user: String,
+        php: String,
+    },
 }
 
-impl<'a> Desired<'a> {
-    fn add(
-        &mut self,
-        config: RenderedConfig,
-        vhost_owner: Option<&'a str>,
-    ) -> Result<(), ResponseError> {
-        let file = DesiredFile {
-            contents: config.contents,
-            vhost_owner,
+struct HostedSite {
+    user: String,
+    domain: String,
+    aliases: Vec<String>,
+}
+
+impl DesiredFile {
+    fn render(&self, fs: &FsRoot) -> Result<String, ResponseError> {
+        let config = match self {
+            Self::Vhost { site, suspended } => {
+                render_vhost(fs, &site.user, &site.domain, &site.aliases, *suspended)?
+            }
+            Self::Pool { user, php } => render_php_pool(user, php)?,
         };
-        if self.files.insert(config.path, file).is_some() {
+        Ok(config.contents)
+    }
+
+    fn vhost_owner(&self) -> Option<&str> {
+        match self {
+            Self::Vhost { site, .. } => Some(&site.user),
+            Self::Pool { .. } => None,
+        }
+    }
+}
+
+impl Desired<'_> {
+    fn add(&mut self, path: PathBuf, file: DesiredFile) -> Result<(), ResponseError> {
+        if self.files.insert(path, file).is_some() {
             return Err(ResponseError::new(
                 ErrorCode::Validation,
                 "duplicate configuration path",
@@ -105,7 +195,7 @@ impl<'a> Desired<'a> {
     }
 }
 
-fn render_desired<'a>(
+fn index_desired<'a>(
     fs: &FsRoot,
     state: &'a RebuildState,
     deadline: Instant,
@@ -145,11 +235,17 @@ fn render_desired<'a>(
         }
         match *account_php {
             None => {
-                let mut pool = templates.render_pool()?;
+                let mut pool = pool_path(&site.user, &site.php);
                 if *suspended {
-                    pool.path.set_extension("off");
+                    pool.set_extension("off");
                 }
-                desired.add(pool, None)?;
+                desired.add(
+                    pool,
+                    DesiredFile::Pool {
+                        user: site.user.clone(),
+                        php: site.php.clone(),
+                    },
+                )?;
                 desired.pool_users.insert(&site.user);
                 *account_php = Some(site.php.as_str());
             }
@@ -161,23 +257,42 @@ fn render_desired<'a>(
                 ));
             }
         }
-        let mut normal = templates.render_vhost(false)?;
+        let (domain, aliases) = templates.into_names();
+        let mut normal = vhost_path(&domain);
+        let hosted = Arc::new(HostedSite {
+            user: site.user.clone(),
+            domain,
+            aliases,
+        });
         if *suspended {
-            desired.add(templates.render_vhost(true)?, Some(&site.user))?;
-            normal.path.set_extension("off");
+            desired.add(
+                normal.clone(),
+                DesiredFile::Vhost {
+                    site: hosted.clone(),
+                    suspended: true,
+                },
+            )?;
+            normal.set_extension("off");
         }
-        desired.add(normal, Some(&site.user))?;
+        desired.add(
+            normal,
+            DesiredFile::Vhost {
+                site: hosted,
+                suspended: false,
+            },
+        )?;
     }
     Ok(desired)
 }
 
 #[derive(Default)]
 struct Plan {
-    change: Vec<PathBuf>,
+    create: BTreeMap<PathBuf, DesiredFile>,
+    change: BTreeMap<PathBuf, DesiredFile>,
     delete: Vec<PathBuf>,
     unmanaged: Vec<String>,
     retained_vhosts: Vec<PathBuf>,
-    changed_vhosts: BTreeMap<PathBuf, String>,
+    retained_live_pools: BTreeMap<String, (PathBuf, DesiredFile)>,
 }
 
 #[derive(Clone, Copy)]
@@ -191,8 +306,8 @@ fn plan(
     state: &RebuildState,
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
-) -> Result<Value, ResponseError> {
-    let mut desired = render_desired(fs, state, deadline, read_env)?;
+) -> Result<Plan, ResponseError> {
+    let mut desired = index_desired(fs, state, deadline, read_env)?;
     let mut plan = Plan::default();
     plan.compare_directory(
         fs,
@@ -217,16 +332,23 @@ fn plan(
             )?;
         }
     }
-    if !plan.delete.is_empty() {
+    plan.create = desired.files;
+    // Check that each new config can render without holding all the rendered text.
+    for file in plan.create.values() {
+        check_deadline(deadline)?;
+        file.render(fs)?;
+    }
+    if plan
+        .delete
+        .iter()
+        .any(|path| path.parent() == Some(Path::new(SITES_DIR)))
+    {
         let rendered_vhosts = plan
-            .changed_vhosts
+            .create
             .iter()
-            .map(|(path, contents)| (path.as_path(), contents.as_str()))
-            .chain(desired.files.iter().filter_map(|(path, file)| {
-                file.vhost_owner
-                    .is_some()
-                    .then_some((path.as_path(), file.contents.as_str()))
-            }))
+            .chain(&plan.change)
+            .filter(|(_, file)| file.vhost_owner().is_some())
+            .map(|(path, file)| (path.as_path(), file))
             .collect();
         nginx::check_includes(
             fs,
@@ -237,15 +359,118 @@ fn plan(
         )?;
     }
     check_deadline(deadline)?;
-    Ok(json!({
-        "create": desired.files.into_keys().collect::<Vec<_>>(),
-        "change": plan.change,
-        "delete": plan.delete,
-        "unmanaged": plan.unmanaged,
-    }))
+    Ok(plan)
 }
 
 impl Plan {
+    fn response(&self) -> Value {
+        json!({
+            "create": self.create.keys().collect::<Vec<_>>(),
+            "change": self.change.keys().collect::<Vec<_>>(),
+            "delete": self.delete,
+            "unmanaged": self.unmanaged,
+        })
+    }
+
+    fn prepare(self, fs: &FsRoot, deadline: Instant) -> Result<Option<ConfigTxn>, ResponseError> {
+        if self.create.is_empty() && self.change.is_empty() && self.delete.is_empty() {
+            return Ok(None);
+        }
+        let mut txn = ConfigTxn::for_rebuild(fs.clone());
+        let mut nginx = Vec::new();
+        let mut php = BTreeMap::<String, (Vec<PathBuf>, bool)>::new();
+        let mut live_removals = HashSet::new();
+        for path in &self.delete {
+            check_deadline(deadline)?;
+            if let Some((version, user)) = live_pool(path)
+                && php_binary_exists(fs, version)?
+            {
+                live_removals.insert(user.to_owned());
+            }
+        }
+        // A correctly rendered destination still needs to take over the
+        // listener if deleting a live pool from another installed version.
+        let retained_destinations = self
+            .retained_live_pools
+            .into_iter()
+            .filter(|(user, _)| live_removals.contains(user))
+            .map(|(_, (path, file))| (path, Some(file), false));
+        let configs = self
+            .create
+            .into_iter()
+            .map(|(path, file)| (path, Some(file), true))
+            .chain(
+                self.change
+                    .into_iter()
+                    .map(|(path, file)| (path, Some(file), false)),
+            )
+            .chain(retained_destinations)
+            .chain(self.delete.into_iter().map(|path| (path, None, false)));
+        for (path, file, creating) in configs {
+            check_deadline(deadline)?;
+            let removing = file.is_none();
+            if !removing
+                && let Some((version, user)) = live_pool(&path)
+                && (creating || live_removals.contains(user))
+            {
+                txn.require_rebuild_php_destination(version);
+            }
+            match file {
+                Some(file) => txn.stage_rendered(
+                    &path,
+                    move |fs| {
+                        file.render(fs)
+                            .map(String::into_bytes)
+                            .map_err(|error| io::Error::other(error.message))
+                    },
+                    0o644,
+                    agent_owner(),
+                ),
+                None => txn.stage_removal(&path),
+            }
+            .map_err(fs_error)?;
+            if path.parent() == Some(Path::new(SITES_DIR)) {
+                if is_live_vhost(&path) {
+                    nginx.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "conf") {
+                let version = path
+                    .ancestors()
+                    .nth(3)
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| fs_error(io::Error::other("invalid rebuild pool path")))?;
+                if !php_binary_exists(fs, version)? {
+                    if removing && live_pool(&path).is_some() {
+                        txn.check_uninstalled_php_version(version);
+                        continue;
+                    }
+                    return Err(ResponseError::new(
+                        ErrorCode::Conflict,
+                        format!("cannot validate PHP-FPM pool {}", path.display()),
+                    ));
+                }
+                let (paths, has_removals) = php.entry(version.to_owned()).or_default();
+                paths.push(path);
+                *has_removals |= removing;
+            }
+        }
+        for (version, (mut paths, has_removals)) in php {
+            if has_removals {
+                paths.extend(txn.stage_php_probe(&version).map_err(fs_error)?);
+            }
+            txn.test(php_test(&version));
+            txn.reload_for(php_command("restart", &version), paths)
+                .map_err(fs_error)?;
+        }
+        if !nginx.is_empty() {
+            txn.reload_for(nginx_command("reload"), nginx)
+                .map_err(fs_error)?;
+            test_nginx(&mut txn);
+        }
+        Ok(Some(txn))
+    }
+
     fn compare_directory(
         &mut self,
         fs: &FsRoot,
@@ -293,24 +518,25 @@ impl Plan {
                 if header.starts_with(marker)
                     || candidate
                         .as_ref()
-                        .and_then(|candidate| candidate.vhost_owner)
+                        .and_then(DesiredFile::vhost_owner)
                         .is_some_and(|user| vhost_owned_by(header, user))
                 {
                     match candidate {
                         Some(candidate) => {
-                            let contents = candidate.contents.as_bytes();
+                            let rendered = candidate.render(fs)?;
+                            let contents = rendered.as_bytes();
                             let mut existing = Vec::new();
                             file.take(contents.len() as u64 + 1)
                                 .read_to_end(&mut existing)
                                 .map_err(fs_error)?;
                             if existing != contents {
-                                if candidate.vhost_owner.is_some() {
-                                    self.changed_vhosts.insert(path.clone(), candidate.contents);
-                                }
-                                self.change.push(path);
+                                self.change.insert(path, candidate);
                             } else if matches!(kind, ConfigKind::Vhost) && extension == Some("conf")
                             {
                                 self.retained_vhosts.push(path);
+                            } else if let Some((_, user)) = live_pool(&path) {
+                                self.retained_live_pools
+                                    .insert(user.to_owned(), (path, candidate));
                             }
                         }
                         None => self.delete.push(path),
@@ -352,6 +578,26 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+fn is_live_vhost(path: &Path) -> bool {
+    path.parent() == Some(Path::new(SITES_DIR))
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "conf")
+}
+
+fn live_pool(path: &Path) -> Option<(&str, &str)> {
+    let version = path.ancestors().nth(3)?.file_name()?.to_str()?;
+    let user = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("lp-")?
+        .strip_suffix(".conf")?;
+    (validate::php_version_name(version).is_ok()
+        && validate::account_name(user).is_ok()
+        && path == pool_path(user, version))
+    .then_some((version, user))
 }
 
 fn config_names(fs: &FsRoot, directory: &Path) -> Result<Vec<std::ffi::OsString>, ResponseError> {

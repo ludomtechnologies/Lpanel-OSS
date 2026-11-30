@@ -10,7 +10,7 @@ use lpanel_proto::{ErrorCode, ResponseError};
 use nix::libc;
 use tokio::time::Instant;
 
-use super::{check_deadline, config_names};
+use super::{DesiredFile, check_deadline, config_names};
 use crate::fs_root::{FsRoot, file_path};
 
 const MAIN_CONFIG: &str = "/etc/nginx/nginx.conf";
@@ -20,7 +20,7 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub(super) fn check_includes(
     fs: &FsRoot,
     retained: &[PathBuf],
-    rendered: &BTreeMap<&Path, &str>,
+    rendered: &BTreeMap<&Path, &DesiredFile>,
     deletions: &[PathBuf],
     deadline: Instant,
 ) -> Result<(), ResponseError> {
@@ -67,8 +67,10 @@ pub(super) fn check_includes(
             continue;
         }
         let disk_contents;
+        let rendered_contents;
         let contents = if let Some(contents) = rendered.get(target.as_path()) {
-            contents.as_bytes()
+            rendered_contents = contents.render(fs)?;
+            rendered_contents.as_bytes()
         } else {
             disk_contents = read_config(fs, &target)?;
             &disk_contents

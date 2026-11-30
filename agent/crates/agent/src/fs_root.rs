@@ -34,11 +34,16 @@ mod site;
 pub(crate) use site::{SiteDocroot, SitePublication};
 
 const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
+const CONFIG_BACKUPS: &str = "/var/lib/lpanel/backups/config";
 const DELETING_HOMES: &str = "/home/.lpanel-deleting";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
 pub(crate) const RESTART_GUARD_EXTENSION: &str = "restart";
 pub(crate) const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
+// A rebuild expands the 16 MiB desired state into full paths, backup records,
+// and service dependencies, including separate live and saved vhosts.
+pub(crate) const MAX_REBUILD_JOURNAL_BYTES: usize = 256 * 1024 * 1024;
+const REBUILD_JOURNAL_PREFIX: &str = ".pending-rebuild-";
 const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
@@ -186,10 +191,31 @@ impl FsRoot {
     }
 
     pub(crate) fn plan_backup(&self, path: &Path) -> io::Result<Backup> {
+        self.plan_backup_with(path, |name| self.backup_path(name))
+    }
+
+    pub(crate) fn plan_rebuild_backup(
+        &self,
+        path: &Path,
+        snapshot_group: &str,
+        index: usize,
+    ) -> io::Result<Backup> {
+        self.plan_backup_with(path, |_| {
+            Ok(Path::new(CONFIG_BACKUPS)
+                .join(snapshot_group)
+                .join(index.to_string()))
+        })
+    }
+
+    fn plan_backup_with(
+        &self,
+        path: &Path,
+        snapshot_path: impl FnOnce(&OsStr) -> io::Result<PathBuf>,
+    ) -> io::Result<Backup> {
         let path = file_path(path)?;
         let target = self.target(&path)?;
         let previous = if target.exists_regular()? {
-            Some(self.backup_path(&target.name)?)
+            Some(snapshot_path(&target.name)?)
         } else {
             None
         };
@@ -200,6 +226,19 @@ impl FsRoot {
             directory_dev: directory.dev(),
             directory_ino: directory.ino(),
         })
+    }
+
+    pub(crate) fn create_rebuild_snapshots(&self, backups: &[Backup]) -> io::Result<()> {
+        let Some(path) = backups.iter().find_map(|backup| backup.previous.as_deref()) else {
+            return Ok(());
+        };
+        let group = path
+            .parent()
+            .and_then(Path::file_name)
+            .ok_or_else(not_regular)?;
+        let config = self.backup_directory()?;
+        mkdirat(&config, group, Mode::S_IRWXU)?;
+        config.sync_all()
     }
 
     pub(crate) fn copy_backup(&self, backup: &Backup) -> io::Result<()> {
@@ -274,8 +313,9 @@ impl FsRoot {
             return Err(io::Error::other("noncanonical backup target"));
         }
         if let Some(path) = &backup.previous {
-            let base = Path::new(BACKUP_PARENT).join("config");
-            let relative = path.strip_prefix(base).map_err(io::Error::other)?;
+            let relative = path
+                .strip_prefix(CONFIG_BACKUPS)
+                .map_err(io::Error::other)?;
             if file_path(path)? != *path || relative.components().count() != 2 {
                 return Err(io::Error::other("invalid snapshot path"));
             }
@@ -309,7 +349,7 @@ impl FsRoot {
         })
     }
 
-    fn backup_path(&self, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    fn backup_directory(&self) -> io::Result<File> {
         let parent = self.directory(Path::new(BACKUP_PARENT))?;
         check_directory(&parent, 0o077)?;
         match mkdirat(&parent, "config", Mode::S_IRWXU) {
@@ -319,6 +359,11 @@ impl FsRoot {
         }
         let config = File::from(openat(&parent, "config", DIRECTORY, Mode::empty())?);
         check_directory(&config, 0o077)?;
+        Ok(config)
+    }
+
+    fn backup_path(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let config = self.backup_directory()?;
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -335,10 +380,7 @@ impl FsRoot {
         File::open(snapshot.path())?.sync_all()?;
         config.sync_all()?;
         let _ = snapshot.keep();
-        Ok(Path::new(BACKUP_PARENT)
-            .join("config")
-            .join(snapshot_name)
-            .join(name))
+        Ok(Path::new(CONFIG_BACKUPS).join(snapshot_name).join(name))
     }
 
     pub(crate) fn trusted_directory(&self, path: &Path) -> io::Result<File> {
@@ -638,10 +680,14 @@ impl FsRoot {
         Ok(paths)
     }
 
-    pub(crate) fn create_journal(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+    pub(crate) fn create_journal(&self, bytes: &[u8], rebuild: bool) -> io::Result<PathBuf> {
         let directory = self.journal_directory()?;
         let mut temporary = tempfile::Builder::new()
-            .prefix(".pending-")
+            .prefix(if rebuild {
+                REBUILD_JOURNAL_PREFIX
+            } else {
+                ".pending-"
+            })
             .tempfile_in(directory_path(&directory))?;
         temporary
             .as_file()
@@ -665,6 +711,14 @@ impl FsRoot {
 
     pub(crate) fn read_journal(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.journal_directory()?;
+        let limit = if path.file_name().is_some_and(|name| {
+            name.as_encoded_bytes()
+                .starts_with(REBUILD_JOURNAL_PREFIX.as_bytes())
+        }) {
+            MAX_REBUILD_JOURNAL_BYTES
+        } else {
+            MAX_JOURNAL_BYTES
+        };
         let source = self
             .target(path)?
             .open_existing()?
@@ -672,7 +726,7 @@ impl FsRoot {
         let metadata = source.metadata()?;
         if metadata.uid() != geteuid().as_raw()
             || metadata.mode() & 0o7777 != 0o600
-            || metadata.len() > MAX_JOURNAL_BYTES as u64
+            || metadata.len() > limit as u64
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -680,10 +734,8 @@ impl FsRoot {
             ));
         }
         let mut bytes = Vec::new();
-        source
-            .take(MAX_JOURNAL_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_JOURNAL_BYTES {
+        source.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
             return Err(io::Error::other("transaction journal exceeds size limit"));
         }
         Ok(bytes)

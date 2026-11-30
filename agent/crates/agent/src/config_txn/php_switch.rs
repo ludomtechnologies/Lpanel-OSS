@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
     io,
     os::unix::fs::FileExt,
@@ -8,7 +9,8 @@ use std::{
 
 use super::{
     Command, ConfigError, ConfigTxn, FsRoot, Journal, JournalCommand, JournalService, Owner,
-    RecoveryReport, record_service_error, run_before_deadline, unix_listener::listening_inode,
+    RecoveryReport, record_service_error, run_before_deadline,
+    unix_listener::{ListenerInventory, listener_inventory},
     wait_for_service,
 };
 use crate::{command::CommandRunner, operations::systemd_job_pending};
@@ -163,7 +165,7 @@ impl JournalService {
         }
     }
 
-    async fn php_master(
+    pub(super) async fn php_master(
         &self,
         runner: &dyn CommandRunner,
         deadline: Instant,
@@ -345,54 +347,93 @@ impl JournalService {
 }
 
 #[derive(Clone, Copy)]
-enum Listener {
+pub(super) enum Listener {
     ServingFrom(i32),
     ReleasedBy(i32),
     AvailableTo(Option<i32>),
 }
 
-async fn verify_php_listener(
+pub(super) async fn verify_php_listener(
     fs: &FsRoot,
     user: &str,
     expected: Listener,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    let path = Path::new("/run/php").join(format!("lp-{user}.sock"));
-    let target = fs.system_path("/run/php").join(format!("lp-{user}.sock"));
-    let inspect_error = |source| ConfigError::File {
-        action: "inspect PHP-FPM listeners",
-        path: path.clone(),
-        source,
+    verify_php_listeners(fs, std::iter::once((user, expected)), deadline).await
+}
+
+pub(super) async fn verify_php_listeners<'a>(
+    fs: &FsRoot,
+    listeners: impl Iterator<Item = (&'a str, Listener)> + Clone,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    verify_php_listeners_with(fs, listeners, deadline, listener_inventory, |pid| {
+        master_listener_inodes(fs, pid)
+    })
+    .await
+}
+
+async fn verify_php_listeners_with<'a>(
+    fs: &FsRoot,
+    listeners: impl Iterator<Item = (&'a str, Listener)> + Clone,
+    deadline: Instant,
+    inventory: impl AsyncFn() -> io::Result<ListenerInventory>,
+    master_inodes: impl Fn(i32) -> io::Result<HashSet<u32>>,
+) -> Result<(), ConfigError> {
+    let Some(first) = listeners.clone().next() else {
+        return Ok(());
     };
+    let directory = fs.system_path("/run/php");
     loop {
-        let master = match expected {
-            Listener::ServingFrom(pid) | Listener::ReleasedBy(pid) => Some(pid),
-            Listener::AvailableTo(pid) => pid,
-        };
-        let ready = match timeout_at(deadline, listening_inode(&target)).await {
-            Ok(Ok(listener)) => {
-                let owned = if let Some((pid, inode)) = master.zip(listener) {
-                    master_has_listener(fs, pid, inode).map_err(inspect_error)?
-                } else {
-                    false
-                };
-                match expected {
-                    Listener::ServingFrom(_) => owned,
-                    Listener::ReleasedBy(_) => !owned,
-                    Listener::AvailableTo(_) => listener.is_none() || owned,
+        let mut pending = first;
+        match timeout_at(deadline, inventory()).await {
+            Ok(Ok(inventory)) => {
+                let mut masters = HashMap::<i32, HashSet<u32>>::new();
+                let mut ready = true;
+                for (user, expected) in listeners.clone() {
+                    let inspect_error = |source| listener_inspection_error(user, source);
+                    let listener = inventory
+                        .inode(&directory.join(format!("lp-{user}.sock")))
+                        .map_err(inspect_error)?;
+                    let master = match expected {
+                        Listener::ServingFrom(pid) | Listener::ReleasedBy(pid) => Some(pid),
+                        Listener::AvailableTo(pid) => pid,
+                    };
+                    let owned = if let Some((pid, inode)) = master.zip(listener) {
+                        let descriptors = match masters.entry(pid) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                entry.insert(master_inodes(pid).map_err(inspect_error)?)
+                            }
+                        };
+                        descriptors.contains(&inode)
+                    } else {
+                        false
+                    };
+                    let matches = match expected {
+                        Listener::ServingFrom(_) => owned,
+                        Listener::ReleasedBy(_) => !owned,
+                        Listener::AvailableTo(_) => listener.is_none() || owned,
+                    };
+                    if !matches || Instant::now() >= deadline {
+                        pending = (user, expected);
+                        ready = false;
+                        break;
+                    }
+                }
+                if ready {
+                    return Ok(());
                 }
             }
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => false,
-            Ok(Err(error)) => return Err(inspect_error(error)),
-            Err(_) => false,
-        };
-        if ready {
-            return Ok(());
+            Ok(Err(error)) if error.kind() != io::ErrorKind::Interrupted => {
+                return Err(listener_inspection_error(first.0, error));
+            }
+            _ => (),
         }
         if !wait_for_service(deadline).await {
             return Err(ConfigError::PhpSocketState {
-                path,
-                expected: match expected {
+                path: pool_socket_path(pending.0),
+                expected: match pending.1 {
                     Listener::ServingFrom(_) => "listening under the expected PHP-FPM master",
                     Listener::ReleasedBy(_) => "released by the PHP-FPM master",
                     Listener::AvailableTo(_) => "available to the source PHP-FPM master",
@@ -402,23 +443,42 @@ async fn verify_php_listener(
     }
 }
 
-fn master_has_listener(fs: &FsRoot, pid: i32, inode: u32) -> io::Result<bool> {
+fn pool_socket_path(user: &str) -> PathBuf {
+    Path::new("/run/php").join(format!("lp-{user}.sock"))
+}
+
+fn listener_inspection_error(user: &str, source: io::Error) -> ConfigError {
+    ConfigError::File {
+        action: "inspect PHP-FPM listeners",
+        path: pool_socket_path(user),
+        source,
+    }
+}
+
+fn master_listener_inodes(fs: &FsRoot, pid: i32) -> io::Result<HashSet<u32>> {
     let descriptors = fs.system_path("/proc").join(pid.to_string()).join("fd");
+    let mut sockets = HashSet::new();
     let entries = match fs::read_dir(descriptors) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(sockets),
         Err(error) => return Err(error),
     };
-    let socket = format!("socket:[{inode}]");
     for entry in entries {
         match fs::read_link(entry?.path()) {
-            Ok(target) if target == Path::new(&socket) => return Ok(true),
-            Ok(_) => (),
+            Ok(target) => {
+                if let Some(inode) = target
+                    .to_str()
+                    .and_then(|target| target.strip_prefix("socket:[")?.strip_suffix(']'))
+                    .and_then(|inode| inode.parse().ok())
+                {
+                    sockets.insert(inode);
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
     }
-    Ok(false)
+    Ok(sockets)
 }
 
 // FPM only populates the ping URI when SCRIPT_FILENAME is present. Use a
@@ -520,10 +580,68 @@ pub(super) async fn restore_php_switch(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::process::ExitStatusExt, process::Output, time::Duration};
+    use std::{
+        cell::Cell,
+        fs,
+        os::unix::{net::UnixListener, process::ExitStatusExt},
+        process::Output,
+        time::Duration,
+    };
 
     use super::*;
     use crate::command::{Command, test_support::HostedRunner};
+
+    #[tokio::test]
+    async fn verifies_many_pools_with_one_inventory_and_descriptor_scan_per_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let directory = root.path().join("run/php");
+        fs::create_dir_all(&directory).unwrap();
+        let users = (0..96)
+            .map(|index| format!("tenant{index}"))
+            .collect::<Vec<_>>();
+        let sockets = users
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("removed"))
+            .map(|user| UnixListener::bind(directory.join(format!("lp-{user}.sock"))).unwrap())
+            .collect::<Vec<_>>();
+        let inodes = sockets[..users.len()]
+            .iter()
+            .map(|socket| nix::sys::stat::fstat(socket).unwrap().st_ino as u32)
+            .collect::<Vec<_>>();
+        let inventories = Cell::new(0);
+        let scans = Cell::new(0);
+        let master = 123;
+        verify_php_listeners_with(
+            &fs,
+            users
+                .iter()
+                .map(|user| (user.as_str(), Listener::ServingFrom(master)))
+                .chain(std::iter::once(("removed", Listener::ReleasedBy(master)))),
+            Instant::now() + Duration::from_secs(3),
+            async || {
+                inventories.set(inventories.get() + 1);
+                listener_inventory().await
+            },
+            |pid| {
+                assert_eq!(pid, master);
+                assert_eq!(scans.get() + 1, inventories.get());
+                scans.set(scans.get() + 1);
+                // Simulate the last pool becoming ready after the first pass.
+                let count = if scans.get() == 1 {
+                    inodes.len() - 1
+                } else {
+                    inodes.len()
+                };
+                Ok(inodes[..count].iter().copied().collect())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inventories.get(), 2);
+        assert_eq!(scans.get(), 2);
+    }
 
     #[tokio::test]
     async fn source_restore_requires_a_working_worker_even_after_systemd_start_succeeds() {

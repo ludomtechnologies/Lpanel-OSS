@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -15,19 +16,26 @@ const TCP_LISTEN: u8 = 10;
 const UDIAG_SHOW_VFS: u32 = 2;
 const UNIX_DIAG_VFS: u16 = 1;
 
-/// Get the kernel socket inode backing this pathname, independently of the
-/// accept queue. The VFS device and inode identify the bound file. Socket
-/// names from /proc/net/unix can contain unescaped data from other users.
-pub(super) async fn listening_inode(path: &Path) -> io::Result<Option<u32>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => metadata,
-        Ok(_) => return Err(io::Error::other("PHP-FPM socket path is not a socket")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // unix_diag_vfs uses the kernel dev_t encoding, with 20 minor bits.
-    let device = libc::major(metadata.dev()) << 20 | libc::minor(metadata.dev());
-    let vfs = (metadata.ino() as u32, device);
+#[derive(Default)]
+pub(super) struct ListenerInventory(HashMap<(u32, u32), u32>);
+
+impl ListenerInventory {
+    /// Match by the bound file's VFS identity. Socket names in /proc/net/unix
+    /// can contain unescaped data from other users.
+    pub(super) fn inode(&self, path: &Path) -> io::Result<Option<u32>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => metadata,
+            Ok(_) => return Err(io::Error::other("PHP-FPM socket path is not a socket")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // unix_diag_vfs uses the kernel dev_t encoding, with 20 minor bits.
+        let device = libc::major(metadata.dev()) << 20 | libc::minor(metadata.dev());
+        Ok(self.0.get(&(metadata.ino() as u32, device)).copied())
+    }
+}
+
+pub(super) async fn listener_inventory() -> io::Result<ListenerInventory> {
     // SAFETY: OwnedFd holds the unique, nonblocking socket descriptor until
     // AsyncFd deregisters it. The I/O callbacks only borrow the descriptor.
     let socket = unsafe { AsyncFd::register(diag_socket()?)? };
@@ -68,6 +76,7 @@ pub(super) async fn listening_inode(path: &Path) -> io::Result<Option<u32>> {
         })
         .await?;
 
+    let mut inventory = ListenerInventory::default();
     let mut buffer = vec![0; 65536];
     loop {
         let len = socket
@@ -93,14 +102,14 @@ pub(super) async fn listening_inode(path: &Path) -> io::Result<Option<u32>> {
                     let status = message.get(..4).ok_or_else(malformed)?;
                     let status = word(status, 0) as i32;
                     return if status == 0 {
-                        Ok(None)
+                        Ok(inventory)
                     } else {
                         Err(io::Error::from_raw_os_error(status.saturating_neg()))
                     };
                 }
                 kind if kind == i32::from(SOCK_DIAG_BY_FAMILY) => {
-                    if let Some(inode) = message_inode(message, vfs)? {
-                        return Ok(Some(inode));
+                    if let Some((vfs, inode)) = message_inode(message)? {
+                        inventory.0.insert(vfs, inode);
                     }
                 }
                 _ => return Err(malformed()),
@@ -112,7 +121,9 @@ pub(super) async fn listening_inode(path: &Path) -> io::Result<Option<u32>> {
     }
 }
 
-fn message_inode(message: &[u8], vfs: (u32, u32)) -> io::Result<Option<u32>> {
+type ListenerIdentity = ((u32, u32), u32);
+
+fn message_inode(message: &[u8]) -> io::Result<Option<ListenerIdentity>> {
     let (socket, mut attrs) = message.split_at_checked(16).ok_or_else(malformed)?;
     if socket[0] != libc::AF_UNIX as u8
         || socket[1] != libc::SOCK_STREAM as u8
@@ -126,7 +137,7 @@ fn message_inode(message: &[u8], vfs: (u32, u32)) -> io::Result<Option<u32>> {
             .get(..length.checked_sub(4).ok_or_else(malformed)?)
             .ok_or_else(malformed)?;
         if halfword(header, 2) == UNIX_DIAG_VFS && attr.len() == 8 {
-            return Ok(((word(attr, 0), word(attr, 4)) == vfs).then(|| word(socket, 4)));
+            return Ok(Some(((word(attr, 0), word(attr, 4)), word(socket, 4))));
         }
         attrs = attrs
             .get(length.next_multiple_of(4)..)
@@ -229,10 +240,16 @@ mod tests {
         let _busy = UnixStream::connect(&path).unwrap();
 
         let inode = nix::sys::stat::fstat(&listener).unwrap().st_ino as u32;
-        assert_eq!(listening_inode(&path).await.unwrap(), Some(inode));
+        assert_eq!(
+            listener_inventory().await.unwrap().inode(&path).unwrap(),
+            Some(inode)
+        );
         drop(listener);
         assert!(path.exists());
-        assert_eq!(listening_inode(&path).await.unwrap(), None);
+        assert_eq!(
+            listener_inventory().await.unwrap().inode(&path).unwrap(),
+            None
+        );
         drop(previous);
     }
 }

@@ -51,16 +51,6 @@ pub struct RebuildSite {
     pub aliases: Vec<String>,
 }
 
-pub fn rebuild_params(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
-    rebuild_dry_run(params)?;
-    if params.len() != 3 {
-        return Err(invalid(
-            "expected only dry_run, accounts and sites parameters",
-        ));
-    }
-    rebuild_state(params)
-}
-
 pub enum RebuildInput<'a> {
     Inline(RebuildState),
     Session(&'a str),
@@ -68,15 +58,26 @@ pub enum RebuildInput<'a> {
 
 pub fn rebuild_input_params(
     params: &Map<String, Value>,
-) -> Result<RebuildInput<'_>, ResponseError> {
-    if !params.contains_key("session_id") {
-        return rebuild_params(params).map(RebuildInput::Inline);
+) -> Result<(bool, RebuildInput<'_>), ResponseError> {
+    let dry_run = match params.get("dry_run") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid("dry_run: expected a boolean"))?,
+        None => false,
+    };
+    let fields = params.len() - usize::from(params.contains_key("dry_run"));
+    if params.contains_key("session_id") {
+        if fields != 1 {
+            return Err(invalid("expected only session_id and optional dry_run"));
+        }
+        return Ok((dry_run, RebuildInput::Session(rebuild_session_id(params)?)));
     }
-    rebuild_dry_run(params)?;
-    if params.len() != 2 {
-        return Err(invalid("expected only dry_run and session_id parameters"));
+    if fields != 2 {
+        return Err(invalid(
+            "expected only accounts, sites and optional dry_run",
+        ));
     }
-    rebuild_session_id(params).map(RebuildInput::Session)
+    Ok((dry_run, RebuildInput::Inline(rebuild_state(params)?)))
 }
 
 pub fn rebuild_begin_params(params: &Map<String, Value>) -> Result<u32, ResponseError> {
@@ -116,13 +117,6 @@ pub fn rebuild_append_params(
         php_version_name(&site.php)?;
     }
     Ok((session_id, index, state))
-}
-
-fn rebuild_dry_run(params: &Map<String, Value>) -> Result<(), ResponseError> {
-    if params.get("dry_run").and_then(Value::as_bool) != Some(true) {
-        return Err(invalid("system.rebuild requires dry_run: true"));
-    }
-    Ok(())
 }
 
 fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError> {

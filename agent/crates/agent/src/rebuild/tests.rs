@@ -15,6 +15,8 @@ use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth, fs_ro
 
 use super::*;
 
+mod apply;
+
 const VHOST: &str = "/etc/nginx/lpanel/sites/example.com.conf";
 const SAVED_VHOST: &str = "/etc/nginx/lpanel/sites/example.com.off";
 const POOL: &str = "/etc/php/8.3/fpm/pool.d/lp-alice.conf";
@@ -74,8 +76,12 @@ impl Fixture {
     }
 
     fn plan(&self, input: Value) -> Result<Value, ResponseError> {
-        let input = validate::rebuild_params(input.as_object().unwrap())?;
-        plan(&self.fs, &input, deadline(), system_domains)
+        let (_, RebuildInput::Inline(input)) =
+            validate::rebuild_input_params(input.as_object().unwrap())?
+        else {
+            unreachable!()
+        };
+        Ok(plan(&self.fs, &input, deadline(), system_domains)?.response())
     }
 
     fn seed_current_configs(&self, suspended: bool) {
@@ -569,7 +575,7 @@ fn reports_unmanaged_destination_and_wildcard_conflicts() {
 }
 
 #[tokio::test]
-async fn requires_explicit_dry_run_and_leaves_pending_recovery_alone() {
+async fn rejects_non_boolean_dry_run_and_preview_leaves_pending_recovery_alone() {
     let fixture = Fixture::new(false);
     let runner = Arc::new(FakeRunner::new([]));
     let ops = Operations::new(
@@ -577,17 +583,11 @@ async fn requires_explicit_dry_run_and_leaves_pending_recovery_alone() {
         runner.clone(),
         RecoveryHealth::default(),
     );
-    let mut input = json!({"accounts":[], "sites":[]});
+    let mut input = json!({"dry_run": "true", "accounts":[], "sites":[]});
     let error = dispatch(&ops, input.as_object().unwrap(), deadline())
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Validation));
-    input["dry_run"] = json!(false);
-    let error = dispatch(&ops, input.as_object().unwrap(), deadline())
-        .await
-        .unwrap_err();
-    assert!(matches!(error.code, ErrorCode::Validation));
-
     fixture
         .fs
         .private_directory(Path::new(JOURNAL_DIR))
@@ -710,7 +710,11 @@ async fn chunked_state_larger_than_one_line_matches_the_inline_plan() {
         .complete(&id, deadline())
         .await
         .unwrap();
-    let inline = validate::rebuild_params(inline.as_object().unwrap()).unwrap();
+    let (_, RebuildInput::Inline(inline)) =
+        validate::rebuild_input_params(inline.as_object().unwrap()).unwrap()
+    else {
+        unreachable!()
+    };
     // Run the large comparison on the isolated fixture without holding the
     // process-wide lock used by the timing-sensitive config transaction tests.
     let preview_state = |state| {
@@ -721,6 +725,7 @@ async fn chunked_state_larger_than_one_line_matches_the_inline_plan() {
             system_domains,
         )
         .unwrap()
+        .response()
     };
     let preview = preview_state(&state);
     let expected = preview_state(&inline);
@@ -764,6 +769,13 @@ async fn gaps_duplicates_and_replaced_ids_cannot_produce_a_plan() {
         ErrorCode::Conflict,
         "incomplete",
     );
+    assert_error(
+        rpc(&mut client, "system.rebuild", json!({"session_id": id})).await,
+        ErrorCode::Conflict,
+        "incomplete",
+    );
+    assert_eq!(fs::read(fixture.path(stale)).unwrap(), MANAGED_MARKER);
+    assert!(!fixture.path(JOURNAL_DIR).exists());
     assert_eq!(
         result(rpc(&mut client, "system.rebuild_append", chunk(&id, 1)).await),
         json!({"next_index": 2})
@@ -800,7 +812,15 @@ async fn gaps_duplicates_and_replaced_ids_cannot_produce_a_plan() {
 
 #[tokio::test(start_paused = true)]
 async fn expiry_is_measured_from_begin_even_after_a_successful_append() {
-    let sessions = Sessions::default();
+    let fixture = Fixture::new(false);
+    let stale = "/etc/nginx/lpanel/sites/stale.example.com.off";
+    fixture.write(stale, MANAGED_MARKER);
+    let ops = Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    );
+    let sessions = &ops.rebuild_sessions;
     let params = json!({"chunks": 1});
     let started = sessions
         .begin(params.as_object().unwrap(), deadline())
@@ -813,6 +833,16 @@ async fn expiry_is_measured_from_begin_even_after_a_successful_append() {
     sessions.append(chunk, deadline()).await.unwrap();
     assert!(sessions.complete(id, deadline()).await.is_ok());
     tokio::time::advance(Duration::from_secs(1)).await;
+    let apply = json!({"session_id": id});
+    assert!(matches!(
+        dispatch(&ops, apply.as_object().unwrap(), deadline()).await,
+        Err(ResponseError {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    assert_eq!(fs::read(fixture.path(stale)).unwrap(), MANAGED_MARKER);
+    assert!(!fixture.path(JOURNAL_DIR).exists());
     assert!(matches!(
         sessions.complete(id, deadline()).await,
         Err(ResponseError {

@@ -710,7 +710,7 @@ fn has_pool_marker(file: File) -> io::Result<bool> {
     Ok(BufReader::new(file).fill_buf()?.starts_with(POOL_MARKER))
 }
 
-fn test_nginx(txn: &mut ConfigTxn) {
+pub(crate) fn test_nginx(txn: &mut ConfigTxn) {
     txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
 }
 
@@ -719,7 +719,7 @@ fn add_nginx_apply(txn: &mut ConfigTxn, path: &Path, operation: &str) -> Result<
         .map_err(fs_error)
 }
 
-fn nginx_command(operation: &str) -> Command {
+pub(crate) fn nginx_command(operation: &str) -> Command {
     Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "nginx.service"])
 }
 
@@ -728,11 +728,11 @@ fn add_php_apply(txn: &mut ConfigTxn, pool: &Path, php: &str) -> Result<(), Resp
     apply_php_pool(txn, pool, php, "restart", None)
 }
 
-fn php_test(php: &str) -> Command {
+pub(crate) fn php_test(php: &str) -> Command {
     Command::new(format!("/usr/sbin/php-fpm{php}"), CONFIG_TIMEOUT).args(["-t"])
 }
 
-fn php_binary_exists(fs: &FsRoot, php: &str) -> Result<bool, ResponseError> {
+pub(crate) fn php_binary_exists(fs: &FsRoot, php: &str) -> Result<bool, ResponseError> {
     fs.system_path("/usr/sbin")
         .join(format!("php-fpm{php}"))
         .try_exists()
@@ -750,12 +750,12 @@ fn apply_php_pool(
         .map_err(fs_error)
 }
 
-fn php_command(operation: &str, php: &str) -> Command {
+pub(crate) fn php_command(operation: &str, php: &str) -> Command {
     let unit = format!("php{php}-fpm.service");
     Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "--", &unit])
 }
 
-fn agent_owner() -> Owner {
+pub(crate) fn agent_owner() -> Owner {
     Owner {
         uid: geteuid().as_raw(),
         gid: getegid().as_raw(),
