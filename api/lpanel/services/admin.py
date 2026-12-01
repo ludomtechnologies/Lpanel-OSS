@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.db import create_db_engine
 from lpanel.models import User
+from lpanel.services.audit import audit
 from lpanel.services.auth import password_hasher
 
 
@@ -20,12 +21,13 @@ def create_admin(db_url: str, username: str, email: str | None, password: str) -
 
     engine = create_db_engine(db_url)
     with Session(engine) as session, session.begin():
-        session.add(
-            User(
-                username=username,
-                email=email,
-                password_hash=password_hasher.hash(password),
-                role="admin",
-                name=username,
-            )
+        user = User(
+            username=username,
+            email=email,
+            password_hash=password_hasher.hash(password),
+            role="admin",
+            name=username,
         )
+        session.add(user)
+        session.flush()
+        audit(session, "admin.create", f"user:{user.id}")

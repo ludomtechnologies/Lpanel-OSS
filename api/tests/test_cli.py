@@ -54,7 +54,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0002\n"
+    assert heads.stdout == "0003\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -127,12 +127,21 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0002"
+    assert db.current_revision(db_url) == "0003"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
         ).fetchone()
         assert PasswordHasher().verify(password_hash, "existing-password")
+        (action, target, actor, details) = connection.execute(
+            "SELECT action, target, user_id, details FROM audit_log"
+        ).fetchone()
+        assert (action, target, actor, details) == (
+            "admin.create",
+            "user:1",
+            None,
+            "{}",
+        )
 
 
 def test_admin_create_reads_stdin_and_rejects_duplicates(db_path: Path) -> None:

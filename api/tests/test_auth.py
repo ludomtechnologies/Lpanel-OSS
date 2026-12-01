@@ -30,6 +30,8 @@ from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth
 from lpanel.services.admin import create_admin
 
+auth_audit_rows = select(AuditLog).where(AuditLog.action.startswith("auth."))
+
 
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
@@ -164,7 +166,7 @@ def test_session_cookies_logout_and_audit(settings: Settings) -> None:
         )
 
     with Session(create_db_engine(settings.db_url)) as db:
-        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        rows = db.scalars(auth_audit_rows.order_by(AuditLog.id)).all()
         attempt, logged_in, logged_out = rows
         assert [row.action for row in rows] == [
             "auth.login_attempt",
@@ -252,7 +254,7 @@ def test_login_rate_limit_per_ip(
         assert response.headers["retry-after"] == "900"
 
     with Session(create_db_engine(settings.db_url)) as db:
-        rows = db.scalars(select(AuditLog)).all()
+        rows = db.scalars(auth_audit_rows).all()
         assert len(rows) == 5
         assert all(
             (row.action, row.target, row.ip, row.user_id, row.details)
@@ -346,7 +348,7 @@ def test_installed_proxy_and_health_listeners(
         os.umask(original_umask)
     assert not proxy_socket.exists()
     with Session(create_db_engine(settings.db_url)) as db:
-        assert [row.ip for row in db.scalars(select(AuditLog))] == ["192.0.2.10"] * 5
+        assert [row.ip for row in db.scalars(auth_audit_rows)] == ["192.0.2.10"] * 5
 
 
 @pytest.mark.parametrize("content_length", [None, AUTH_BODY_LIMIT + 1, 1])
@@ -413,7 +415,7 @@ def test_email_requests_audit_attempts_without_issuing_token(
         assert (response.status_code, response.content) == (202, b"")
 
     with Session(create_db_engine(settings.db_url)) as db:
-        row = db.scalars(select(AuditLog)).one()
+        row = db.scalars(auth_audit_rows).one()
         assert (row.action, row.target, row.ip, row.user_id, row.details) == (
             f"auth.{action}_attempt",
             "auth:client",
@@ -459,7 +461,8 @@ def test_auth_request_rolls_back_when_attempt_audit_fails(
         assert response.status_code == 500
 
     with Session(create_db_engine(settings.db_url)) as db:
-        for model in (AuthAttempt, AuditLog, LoginSession, EmailToken, OutboxEmail):
+        assert db.scalar(auth_audit_rows) is None
+        for model in (AuthAttempt, LoginSession, EmailToken, OutboxEmail):
             assert db.execute(select(model)).first() is None
 
 

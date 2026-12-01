@@ -13,8 +13,9 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
-from lpanel.models import AuditLog, AuthAttempt, EmailToken, OutboxEmail, User
+from lpanel.models import AuthAttempt, EmailToken, OutboxEmail, User
 from lpanel.models import Session as LoginSession
+from lpanel.services.audit import audit
 
 Role = Literal["admin", "client"]
 EmailPurpose = Literal["verify", "reset"]
@@ -82,7 +83,7 @@ def charge_attempt(
         AuthAttempt(scope=scope, subject=subject, attempted_at=now)
         for scope, subject in buckets
     )
-    db.add(AuditLog(action=f"auth.{action}_attempt", target=f"auth:{role}", ip=ip))
+    audit(db, f"auth.{action}_attempt", f"auth:{role}", ip=ip)
 
 
 @contextmanager
@@ -100,7 +101,7 @@ def cancel_sessions(db: Session, user_id: int) -> None:
 
 
 def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
-    db.add(AuditLog(user_id=user_id, action=action, target=f"user:{user_id}", ip=ip))
+    audit(db, action, f"user:{user_id}", user_id=user_id, ip=ip)
 
 
 def login(

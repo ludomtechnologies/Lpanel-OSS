@@ -249,7 +249,7 @@ Added in M12–M17:
   argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use). Admin login is allowed only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`; session cookies are host-only per domain (no `Domain` attribute), `HttpOnly; Secure; SameSite=Lax`. The API itself rejects `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`, even with a valid admin session.
   *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, reset-token reuse, each role trying to log in on the wrong domain, host-only cookie attributes, and admin API requests with a valid admin session but the wrong Host.
 
-- [ ] **T5.4 Jobs and audit log**
+- [x] **T5.4 Jobs and audit log**
   A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
 
 - [ ] **T5.5 Mailer**
@@ -657,3 +657,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T5.3 review) P3 — Add bounded cleanup for expired SQLite sessions.
 - (from T5.3 review) P3 — Add bounded cleanup for expired SQLite email tokens.
 - (from T5.3 fix) P3: the two Argon2 slots refuse immediately when busy; a distributed flood of logins can make legitimate logins return 503. Queue briefly (bounded wait) and prefer sessions with valid prior cookies (services/auth.py ~27).
+- (from T5.4 review) P3 — Idle job polls take SQLite's write lock even when the queue is empty. Check for queued jobs with a read-only query before attempting the atomic claim.
+- (from T5.4 review) P3 — Give a completed job's result write a bounded retry window during graceful shutdown so a transient SQLite error does not discard the result.
+- (from T5.4 review) P3 — Bound the API shutdown wait for stuck job handlers while preserving exclusive worker ownership during cleanup.

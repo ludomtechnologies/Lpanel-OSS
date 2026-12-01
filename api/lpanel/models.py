@@ -180,6 +180,9 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL"), index=True
+    )
     kind: Mapped[str]
     params: Mapped[dict[str, object]] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(

@@ -1,4 +1,7 @@
+import asyncio
 import sys
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -9,18 +12,37 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
-from lpanel.db import create_db_engine
+from lpanel.db import create_db_engine, db_path
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client
 from lpanel.routers.dependencies import has_host
+from lpanel.services.jobs import JobHandler, run_worker
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    job_handlers: Mapping[str, JobHandler] | None = None,
+) -> FastAPI:
     settings = Settings() if settings is None else settings
-    app = FastAPI(title="Lpanel")
+    engine = create_db_engine(settings.db_url)
+    database_path = db_path(settings.db_url)
+    handlers = dict(job_handlers or {})
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        stop = asyncio.Event()
+        worker = asyncio.create_task(run_worker(engine, database_path, handlers, stop))
+        try:
+            yield
+        finally:
+            stop.set()
+            await worker
+
+    app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
     app.state.agent = AgentClient(settings.agent_socket)
-    app.state.db = create_db_engine(settings.db_url)
+    app.state.db = engine
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)

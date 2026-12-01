@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import NullPool
 
 
-def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") -> Engine:
+def db_path(db_url: str) -> Path:
     url = make_url(db_url)
     if (
         url.drivername != "sqlite"
@@ -22,11 +22,14 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
         or url.query
     ):
         raise ValueError("LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)")
+    return Path(url.database).absolute()
 
+
+def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") -> Engine:
     engine = create_engine(
         URL.create(
             "sqlite",
-            database=Path(url.database).absolute().as_uri(),
+            database=db_path(db_url).as_uri(),
             query={"uri": "true", "mode": mode},
         ),
         connect_args={
