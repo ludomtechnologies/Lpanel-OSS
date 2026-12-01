@@ -590,6 +590,14 @@ pub(super) fn lock_site_job(fs: &FsRoot, user: &str, domain: &str) -> io::Result
     fs.lock_app_schedule(&account_dir(user).join(state::site_key(user, domain)))
 }
 
+pub(super) fn schedule_busy(error: io::Error) -> ResponseError {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        ResponseError::new(ErrorCode::Conflict, "site app command is busy")
+    } else {
+        fs_error(error)
+    }
+}
+
 pub(super) fn site_unit(user: &str, domain: &str) -> String {
     Pending::unit(&state::site_key(user, domain))
 }

@@ -26,7 +26,9 @@ use tokio::{
 };
 
 use super::{
-    ScopedCommand, VENDOR_DOWNLOAD_OWNER, check_deadline, fs_error, schedule, state::Installed,
+    Pending, ScopedCommand, VENDOR_DOWNLOAD_OWNER, check_deadline, fs_error,
+    schedule::{self, schedule_busy},
+    state::Installed,
 };
 use crate::{
     account::config_error,
@@ -248,12 +250,15 @@ fn not_installed() -> ResponseError {
     ResponseError::new(ErrorCode::NotFound, "WordPress installation not found")
 }
 
-fn schedule_busy(error: std::io::Error) -> ResponseError {
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        ResponseError::new(ErrorCode::Conflict, "site app command is busy")
-    } else {
-        fs_error(error)
+pub(super) fn check_update_recovery(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<(), ResponseError> {
+    if UpdateRecord::load(fs, user)?.is_some_and(|record| record.domain == domain) {
+        return Err(update_conflict("WordPress update recovery is pending"));
     }
+    Ok(())
 }
 
 pub(super) async fn run_update(
@@ -268,6 +273,11 @@ pub(super) async fn run_update(
     check_download_identity(site.owner)?;
     if UpdateRecord::load(fs, &app.user)?.is_some() {
         return Err(update_conflict("WordPress update recovery is pending"));
+    }
+    if Pending::load(fs, &app.user)?.is_some_and(|record| {
+        record.site.domain == app.domain && !record.committed && record.update_database.is_some()
+    }) {
+        return Err(update_conflict("Joomla update recovery is pending"));
     }
     let workspace =
         Workspace::create(fs, &database::new_operation_lock()?, site.owner).map_err(fs_error)?;

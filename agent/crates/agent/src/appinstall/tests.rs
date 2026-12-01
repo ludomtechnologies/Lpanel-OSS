@@ -1486,6 +1486,10 @@ async fn joomla_update_publishes_verified_files_and_database_for_existing_instal
                 .await
                 .unwrap_err();
         assert!(matches!(error.code, ErrorCode::NotFound));
+        let site_lock = schedule::lock_site_job(&fixture.ops.fs, "alice", "example.com").unwrap();
+        let error = update_joomla(&fixture, path).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        drop(site_lock);
         assert_eq!(
             update_joomla(&fixture, path).await.unwrap(),
             json!({"app": "joomla", "path": path, "updated": true, "version": "5.4.11"})

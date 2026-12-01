@@ -1571,8 +1571,14 @@ async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
     txn.test(command("nginx", &["-t"]));
     txn.reload(command("systemctl", &["reload", "nginx"]));
     let runner = Arc::new(PausedTest::default());
-    let caller = tokio::spawn(txn.apply(runner.clone(), deadline(), RecoveryHealth::default()));
-    tokio::time::timeout(TIMEOUT, runner.started.notified())
+    // Other fixture transactions share CONFIG_LOCK during a parallel test run.
+    let wait = Duration::from_secs(60);
+    let caller = tokio::spawn(txn.apply(
+        runner.clone(),
+        Instant::now() + wait,
+        RecoveryHealth::default(),
+    ));
+    tokio::time::timeout(wait, runner.started.notified())
         .await
         .unwrap();
     assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
@@ -1581,7 +1587,7 @@ async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
     runner.resume.notify_one();
 
     // The next waiter can acquire the lock only after rollback releases it.
-    let _lock = tokio::time::timeout(TIMEOUT, CONFIG_LOCK.lock())
+    let _lock = tokio::time::timeout(wait, CONFIG_LOCK.lock())
         .await
         .unwrap();
     fixture.assert_restored();

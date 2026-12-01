@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use super::{
     CLEANUP_TIMEOUT, Download, Pending, ScopedCommand, check_deadline, env_arg, fs_error,
-    recipe::ChecksumFormat, rollback_error, state,
+    recipe::ChecksumFormat, rollback_error, schedule, state, wordpress,
 };
 use crate::{
     account::config_error,
@@ -59,6 +59,10 @@ async fn update_install(
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
     let _account = ops.lock_account_database(user, deadline).await?;
+    // A WordPress install beneath this root could otherwise change while Joomla
+    // copies and replaces the tree. Recovery holds this same site lock.
+    let _site = schedule::lock_site_job(fs, user, domain).map_err(schedule::schedule_busy)?;
+    wordpress::check_update_recovery(fs, user, domain)?;
     let _database = timeout_at(deadline, ops.database_service.read())
         .await
         .map_err(|_| timed_out())?;
