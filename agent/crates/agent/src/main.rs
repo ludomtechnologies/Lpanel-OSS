@@ -113,6 +113,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::unmount_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());
         }
+        Some(action) if action == "appinstall-cron" => {
+            lpanel_agent::run_appinstall_cron(lpanel_agent::fs_root::FsRoot::from_env()?).await?;
+            return Ok(());
+        }
         _ => (),
     }
 

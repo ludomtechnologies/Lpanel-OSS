@@ -460,9 +460,10 @@ Added in M12–M17:
   Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Recipes run both tools as the site's user.
   The agent stages both verified releases before taking the shared configuration lock. One ConfigTxn backs up the tool links, switches both releases, runs both version checks as an unprivileged user and commits. Failed publication and startup recovery restore the old links or remove links created by a first install. Panel activation uses the same lock and refuses to proceed while a journal is pending. If a version feed fails, verified installed versions are returned with a warning.
 
-- [ ] **T14.2 Recipe engine (agent)**
+- [x] **T14.2 Recipe engine (agent)**
   Declarative recipes in `agent/crates/agent/recipes/<app>.toml` with these step kinds: `download` (url plus checksum source), `extract`, `create_database`, `run` (argv only, as the site user, with time and memory limits via `systemd-run --scope`), `write_file` (templated), `set_docroot`, `cron`, `cleanup`.
   Op `appinstall.run {site_id, app, version, path, db_name, admin_user, admin_email, locale}` takes the admin password on stdin and streams progress events. On failure, everything the recipe created (files, database, database user) is rolled back.
+  Vendor downloads run in a limited unprivileged scope and land in protected staging files for checksum verification. The agent syncs the staged tree, validates the rendered nginx configuration, exchanges the tree, and verifies the reload in one transaction with the install manifest. Recipes with a narrower document root use a project directory next to `public_html` so retiring workers cannot serve private files. Rollback uses directory identities to restore the old root, and committed installs preserve displaced roots in the account quarantine. Database compensation uses a durable ownership receipt, runs outside the configuration lock with a deadline, and retries in the background. Cron rechecks eligibility under the lifecycle lock, retries contention within the minute, checkpoints each command, coalesces missed runs, and dispatches sites round-robin with one job per site. Account deletion removes its manifests.
 
 - [ ] **T14.3 WordPress recipe**
   `wp core download --version=<v> --locale=<l>`, `wp core verify-checksums`, `wp config create` (database, salts, `DB_HOST` = `localhost`, or the main server's private IP for load-balanced sites), `wp core install`, `FS_METHOD=direct`, a secure `wp-config.php` mode. On OpenLiteSpeed servers, also install and activate the LiteSpeed Cache plugin. Updates use `wp core update` and `wp plugin update --all` on demand or on a schedule set by the client.
@@ -684,4 +685,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
 - (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
-- (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.
+- (from T14.1 review, resolved in T14.2) P3 — `tools.ensure` and `appinstall.run` use dedicated AgentClient timeouts that cover installation and cleanup.
+- (from T14.2 review, resolved in T14.2) P3 — Scheduled jobs log failures when collected during the batch and at its end.
+- (from T14.2 review, resolved in T14.2) P3 — Forced account deletion removes the account’s app manifests.
+- (from T14.2 review) P3 — When `site.create` reuses a retained quick-app tree with a narrowed document root, return the resolved root used by the nginx vhost.

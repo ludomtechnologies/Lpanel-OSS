@@ -1,0 +1,418 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use lpanel_proto::ResponseError;
+use nix::fcntl::Flock;
+use tokio::{task::JoinSet, time::Instant};
+
+use super::{
+    Pending, ScopedCommand, fs_error,
+    state::{self, Installed},
+};
+use crate::{
+    command::RealRunner,
+    fs_root::{FsRoot, appinstall::app_root},
+    operations::{Operations, ServiceState, timed_out, transient_service_state},
+    site,
+};
+
+const DIRECTORY: &str = "/var/lib/lpanel-agent/app-cron";
+const LEGACY_CURSOR: &str = "/var/lib/lpanel-agent/app-cron/next-minute";
+const CONCURRENCY: usize = 8;
+const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+type Checkpoint = HashMap<String, [Option<u64>; 4]>;
+
+pub(super) fn current_minute() -> Result<u64, ResponseError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| fs_error(io::Error::other(error)))?
+        .as_secs()
+        / 60)
+}
+
+pub(crate) async fn tick(fs: FsRoot) -> Result<(), ResponseError> {
+    let ops = Operations::new(fs, Arc::new(RealRunner), Default::default());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| fs_error(io::Error::other(error)))?;
+    let until_next_minute = Duration::from_secs(60)
+        - (Duration::from_secs(now.as_secs() % 60)
+            + Duration::from_nanos(now.subsec_nanos().into()));
+    tick_before(&ops, now.as_secs() / 60, Instant::now() + until_next_minute).await
+}
+
+#[cfg(test)]
+pub(super) async fn tick_at(ops: &Operations, now: u64) -> Result<(), ResponseError> {
+    tick_before(ops, now, Instant::now() + Duration::from_secs(10)).await
+}
+
+async fn tick_before(ops: &Operations, now: u64, launch_by: Instant) -> Result<(), ResponseError> {
+    let fs = &ops.fs;
+    let _tick = match fs.lock_app_schedule(Path::new(DIRECTORY)) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let schedules = loop {
+        match fs.lock_configuration_for_read() {
+            Ok(_lock) => break schedules_by_site(fs)?,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= launch_by {
+                    tracing::warn!("app schedules deferred while the configuration lock is busy");
+                    return Ok(());
+                }
+                wait_for_launch(launch_by).await;
+            }
+            Err(error) => return Err(fs_error(error)),
+        }
+    };
+    let legacy = legacy_cursor(fs)?;
+    let mut ready = Vec::new();
+    for ((user, domain), apps) in schedules {
+        match SiteJobs::plan(fs, user, domain, &apps, now, legacy) {
+            Ok(site) if !site.due.is_empty() => ready.push(site),
+            Ok(_) => (),
+            Err(error) => tracing::warn!(error = %error.message, "cannot plan app schedules"),
+        }
+    }
+    ready.sort_by_key(SiteJobs::last_run);
+    let mut ready = VecDeque::from(ready);
+    let mut running = JoinSet::new();
+
+    // Each site has one slot. Give waiting sites a turn before returning
+    // to a site with additional jobs, and start with the longest waiting.
+    loop {
+        while running.len() < CONCURRENCY && Instant::now() < launch_by {
+            let Some(site) = ready.pop_front() else {
+                break;
+            };
+            let ops = ops.clone();
+            running.spawn(async move { site.run_next(&ops, launch_by).await });
+        }
+        match running.join_next().await {
+            Some(Ok(Ok(Some(site)))) => ready.push_back(site),
+            Some(Ok(Ok(None))) => (),
+            Some(Ok(Err(error))) => {
+                tracing::warn!(error = %error.message, "app schedule worker failed");
+            }
+            Some(Err(error)) => tracing::warn!(%error, "app schedule worker failed"),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+type Sites = BTreeMap<(String, String), Vec<Arc<Installed>>>;
+
+fn schedules_by_site(fs: &FsRoot) -> Result<Sites, ResponseError> {
+    let mut sites = Sites::new();
+    for directory in state::manifest_directories(fs)? {
+        for app in read_schedules(fs, &directory) {
+            sites
+                .entry((app.user.clone(), app.domain.clone()))
+                .or_default()
+                .push(app);
+        }
+    }
+    Ok(sites)
+}
+
+fn read_schedules(fs: &FsRoot, directory: &Path) -> Vec<Arc<Installed>> {
+    let paths = match state::records(fs, directory) {
+        Ok(paths) => paths,
+        Err(error) => {
+            tracing::warn!(path = %directory.display(), error = %error.message, "cannot list app schedules");
+            return Vec::new();
+        }
+    };
+    paths.into_iter().filter_map(|path| match state::read(fs, &path) {
+        Ok(Some(app)) if !app.cron.is_empty() => Some(Arc::new(app)),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error.message, "cannot read app schedule");
+            None
+        }
+    }).collect()
+}
+
+struct Due {
+    app: Arc<Installed>,
+    index: usize,
+    minute: u64,
+}
+
+enum Launch {
+    Attempted,
+    Stale,
+    Changed(Vec<Arc<Installed>>),
+    Deferred,
+}
+
+pub(super) struct SiteJobs {
+    user: String,
+    domain: String,
+    now: u64,
+    legacy: Option<u64>,
+    checkpoint: Checkpoint,
+    due: VecDeque<Due>,
+}
+
+impl SiteJobs {
+    pub(super) fn plan(
+        fs: &FsRoot,
+        user: String,
+        domain: String,
+        apps: &[Arc<Installed>],
+        now: u64,
+        legacy: Option<u64>,
+    ) -> Result<Self, ResponseError> {
+        let mut checkpoint = read_checkpoint(fs, &user, &domain)?;
+        let installed: HashSet<_> = apps.iter().map(|app| &app.id).collect();
+        checkpoint.retain(|id, _| installed.contains(id));
+        let mut due = Vec::new();
+        for app in apps {
+            let first = match (app.scheduled_from, legacy) {
+                (Some(first), Some(cursor)) => first.max(cursor),
+                (Some(first), None) | (None, Some(first)) => first,
+                // Older manifests without a start minute can run the latest due occurrence.
+                (None, None) => 0,
+            };
+            let attempts = checkpoint.entry(app.id.clone()).or_default();
+            for (index, cron) in app.cron.iter().enumerate() {
+                let interval = u64::from(cron.every_minutes);
+                let minute = now - now % interval;
+                if minute >= first && attempts[index].is_none_or(|last| minute > last) {
+                    due.push(Due {
+                        app: app.clone(),
+                        index,
+                        minute,
+                    });
+                }
+            }
+        }
+        // Coalesce missed occurrences to the latest due minute for each job.
+        due.sort_by(|left, right| {
+            let priority = |job: &Due| (checkpoint[&job.app.id][job.index], job.index);
+            priority(left)
+                .cmp(&priority(right))
+                .then_with(|| left.app.id.cmp(&right.app.id))
+        });
+        Ok(Self {
+            user,
+            domain,
+            now,
+            legacy,
+            checkpoint,
+            due: due.into(),
+        })
+    }
+
+    fn last_run(&self) -> Option<u64> {
+        self.checkpoint.values().flatten().flatten().copied().max()
+    }
+
+    pub(super) async fn run_next(
+        mut self,
+        ops: &Operations,
+        launch_by: Instant,
+    ) -> Result<Option<Self>, ResponseError> {
+        let Some(job) = self.due.pop_front() else {
+            return Ok(None);
+        };
+        let launch = run_job(ops, &job, launch_by).await.inspect_err(|error| {
+            tracing::warn!(user = %self.user, domain = %self.domain, error = %error.message, "cannot launch app schedule");
+        })?;
+        match launch {
+            Launch::Attempted => {
+                self.checkpoint.entry(job.app.id.clone()).or_default()[job.index] =
+                    Some(job.minute);
+                let bytes =
+                    serde_json::to_vec(&self.checkpoint).map_err(|error| fs_error(error.into()))?;
+                ops.fs
+                    .write_atomic(
+                        checkpoint_path(&self.user, &self.domain),
+                        &bytes,
+                        0o600,
+                        site::agent_owner(),
+                    )
+                    .map_err(fs_error)?;
+            }
+            Launch::Stale => (),
+            Launch::Changed(apps) => {
+                self = Self::plan(
+                    &ops.fs,
+                    self.user,
+                    self.domain,
+                    &apps,
+                    self.now,
+                    self.legacy,
+                )?;
+            }
+            Launch::Deferred => {
+                self.due.push_front(job);
+                wait_for_launch(launch_by).await;
+            }
+        }
+        Ok((!self.due.is_empty()).then_some(self))
+    }
+}
+
+async fn wait_for_launch(deadline: Instant) {
+    tokio::time::sleep_until(deadline.min(Instant::now() + RETRY_DELAY)).await;
+}
+
+fn legacy_cursor(fs: &FsRoot) -> Result<Option<u64>, ResponseError> {
+    let file = match fs.open_trusted_file(Path::new(LEGACY_CURSOR), 0o077) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let mut contents = String::new();
+    file.take(21)
+        .read_to_string(&mut contents)
+        .map_err(fs_error)?;
+    contents
+        .parse()
+        .map(Some)
+        .map_err(|error| fs_error(io::Error::other(error)))
+}
+
+fn account_dir(user: &str) -> PathBuf {
+    Path::new(DIRECTORY).join("accounts").join(user)
+}
+
+fn checkpoint_path(user: &str, domain: &str) -> PathBuf {
+    account_dir(user).join(format!("{}.json", state::site_key(user, domain)))
+}
+
+fn read_checkpoint(fs: &FsRoot, user: &str, domain: &str) -> Result<Checkpoint, ResponseError> {
+    for path in [
+        checkpoint_path(user, domain),
+        account_dir(user).join("checkpoint.json"),
+    ] {
+        match fs.open_trusted_file(&path, 0o077) {
+            Ok(file) => {
+                return serde_json::from_reader(file).map_err(|error| fs_error(error.into()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(fs_error(error)),
+        }
+    }
+    Ok(Checkpoint::new())
+}
+
+// Site deletion and account suspension/deletion use this same lock to
+// serialize against cron scope creation.
+pub(crate) async fn lock_schedule_account(
+    fs: &FsRoot,
+    user: &str,
+    deadline: Instant,
+) -> Result<Flock<File>, ResponseError> {
+    let directory = account_dir(user);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        match fs.lock_app_schedule(&directory) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(50)))
+                    .await;
+            }
+            Err(error) => return Err(fs_error(error)),
+        }
+    }
+}
+
+async fn run_job(ops: &Operations, job: &Due, launch_by: Instant) -> Result<Launch, ResponseError> {
+    let app = &job.app;
+    let fs = &ops.fs;
+    let unit = Pending::unit(&state::site_key(&app.user, &app.domain));
+    // A previous invocation may have exited before verifying scope shutdown.
+    if !matches!(
+        transient_service_state(ops.runner.as_ref(), &unit).await,
+        Some(ServiceState::Inactive | ServiceState::Failed)
+    ) {
+        return Ok(Launch::Deferred);
+    }
+    let account = match fs.lock_app_schedule_for_launch(&account_dir(&app.user)) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let config = match fs.lock_configuration_for_read() {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
+        Err(error) => return Err(fs_error(error)),
+    };
+    if state::read(fs, &app.file())?.as_ref() != Some(app.as_ref()) {
+        return Ok(Launch::Changed(read_schedules(
+            fs,
+            &state::site_dir(&app.user, &app.domain),
+        )));
+    }
+    let Ok((site, _)) = site::active_app_site(fs, &app.user, &app.domain) else {
+        return Ok(Launch::Stale);
+    };
+    if site.app_site_identity(fs).ok() != Some(app.site) {
+        return Ok(Launch::Stale);
+    }
+    let root = app_root(app.project.as_deref(), app.base.as_deref());
+    let workdir = match site.app_workdir(fs, &app.path, &root) {
+        Ok(workdir) => workdir,
+        Err(error) => {
+            tracing::warn!(user = %app.user, domain = %app.domain, %error, "cannot open app schedule working directory");
+            return Ok(Launch::Stale);
+        }
+    };
+    let home = site.app_home(fs).map_err(fs_error)?;
+    let command = ScopedCommand {
+        workdir: &workdir,
+        home: &home,
+        owner: site.owner,
+        argv: app.cron[job.index].argv.iter().map(Into::into).collect(),
+        input: None,
+        output: None,
+        seconds: 30,
+        memory: 256,
+        cleanup_timeout: Duration::from_secs(10),
+    };
+    drop(config);
+    if Instant::now() >= launch_by {
+        return Ok(Launch::Deferred);
+    }
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut unsettled = false;
+    let run = command.run(ops, deadline, &unit, &mut unsettled);
+    tokio::pin!(run);
+    let started = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if transient_service_state(ops.runner.as_ref(), &unit).await
+                == Some(ServiceState::Active)
+            {
+                break;
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = &mut run => result,
+        () = started => {
+            // The scope exists. Lifecycle operations may proceed while the
+            // command runs, and this worker still owns the site's slot.
+            drop(account);
+            run.await
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(user = %app.user, domain = %app.domain, error = %error.message, "app schedule failed");
+    }
+    Ok(Launch::Attempted)
+}

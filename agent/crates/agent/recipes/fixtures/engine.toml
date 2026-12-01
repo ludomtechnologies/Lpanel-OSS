@@ -1,0 +1,35 @@
+[[steps]]
+kind = "download"
+url = "https://downloads.example.net/{{ version }}/fixture.tar.gz"
+checksum_url = "https://downloads.example.net/{{ version }}/fixture.tar.gz.sha256"
+
+[[steps]]
+kind = "extract"
+strip_components = 1
+
+[[steps]]
+kind = "create_database"
+
+[[steps]]
+kind = "write_file"
+path = ".env"
+private = true
+contents = "DB_PASSWORD={{ db_password }}"
+
+[[steps]]
+kind = "run"
+argv = ["/usr/bin/php", "install.php", "--user={{ admin_user }}"]
+stdin = "{{ admin_password }}\n"
+
+[[steps]]
+kind = "set_docroot"
+path = "public"
+
+[[steps]]
+kind = "cron"
+every_minutes = 1
+argv = ["/usr/bin/php", "artisan", "schedule:run"]
+
+[[steps]]
+kind = "cleanup"
+path = "installation"

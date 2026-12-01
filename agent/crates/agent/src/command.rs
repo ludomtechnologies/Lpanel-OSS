@@ -1,9 +1,11 @@
 use std::{
     ffi::OsString,
+    fs::File,
     future::Future,
     io,
     pin::Pin,
     process::{ExitStatus, Output, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,10 +14,11 @@ use nix::{
     unistd::Pid,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process,
     time::timeout,
 };
+use zeroize::Zeroizing;
 
 pub(crate) const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
@@ -25,6 +28,29 @@ pub struct Command {
     pub args: Vec<OsString>,
     pub timeout: Duration,
     wait_for_exit_on_failure: bool,
+    input: Option<CommandInput>,
+    output_file: Option<CommandOutputFile>,
+    clear_environment: bool,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct CommandInput(Arc<Zeroizing<Vec<u8>>>);
+
+#[derive(Clone, Debug)]
+struct CommandOutputFile(Arc<File>);
+
+impl PartialEq for CommandOutputFile {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CommandOutputFile {}
+
+impl std::fmt::Debug for CommandInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[redacted]")
+    }
 }
 
 impl Command {
@@ -34,6 +60,9 @@ impl Command {
             args: Vec::new(),
             timeout,
             wait_for_exit_on_failure: false,
+            input: None,
+            output_file: None,
+            clear_environment: false,
         }
     }
 
@@ -45,6 +74,26 @@ impl Command {
     pub(crate) fn wait_for_exit_on_failure(mut self) -> Self {
         self.wait_for_exit_on_failure = true;
         self
+    }
+
+    pub(crate) fn clear_environment(mut self) -> Self {
+        self.clear_environment = true;
+        self
+    }
+
+    pub(crate) fn input(mut self, bytes: Zeroizing<Vec<u8>>) -> Self {
+        self.input = Some(CommandInput(Arc::new(bytes)));
+        self
+    }
+
+    pub(crate) fn with_output_file(mut self, file: File) -> Self {
+        self.output_file = Some(CommandOutputFile(Arc::new(file)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output_file(&self) -> Option<&File> {
+        self.output_file.as_ref().map(|file| file.0.as_ref())
     }
 }
 
@@ -65,25 +114,48 @@ impl CommandRunner for RealRunner {
         command: &'a Command,
     ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
         Box::pin(async move {
-            let mut child = process::Command::new(&command.program)
+            let mut process = process::Command::new(&command.program);
+            if command.clear_environment {
+                process.env_clear();
+            }
+            let stdout = match &command.output_file {
+                Some(file) => Stdio::from(file.0.try_clone()?),
+                None => Stdio::piped(),
+            };
+            let mut child = process
                 .args(&command.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
+                .stdin(if command.input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(stdout)
                 .stderr(Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true)
                 .spawn()?;
             let mut group = ProcessGroup(child.id().map(|id| Pid::from_raw(id as i32)));
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
+            let stdout = child.stdout.take();
             let stderr = child
                 .stderr
                 .take()
                 .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
+            let stdin = child.stdin.take();
             let output = timeout(command.timeout, async {
-                let (stdout, stderr) = tokio::try_join!(capture(stdout), capture(stderr))?;
+                let write_input = async {
+                    if let (Some(mut stdin), Some(input)) = (stdin, &command.input) {
+                        stdin.write_all(&input.0).await?;
+                    }
+                    Ok(())
+                };
+                let read_output = async {
+                    match stdout {
+                        Some(stdout) => capture(stdout).await,
+                        None => Ok(Vec::new()),
+                    }
+                };
+                let (stdout, stderr, ()) =
+                    tokio::try_join!(read_output, capture(stderr), write_input)?;
                 // Reap only after the pipes close. A descendant may still
                 // hold them open after the original process has exited.
                 let status = child.wait().await?;
@@ -511,6 +583,17 @@ mod tests {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn supplies_stdin_without_exposing_it_in_debug_output() {
+        let password = b"an example private value";
+        let command = Command::new("/usr/bin/cat", Duration::from_secs(5))
+            .input(Zeroizing::new(password.to_vec()));
+        assert!(!format!("{command:?}").contains("an example private value"));
+        let output = RealRunner.run(&command).await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, password);
     }
 
     #[tokio::test]

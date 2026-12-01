@@ -1,0 +1,339 @@
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, DbIdentity},
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::{
+    task::{JoinSet, spawn_blocking},
+    time::{Instant, timeout_at},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    account::config_error,
+    config_txn::{ConfigGuard, stop_transient_unit},
+    database,
+    fs_root::{
+        FsRoot, SiteDocroot,
+        appinstall::{Destination, Publication, Workspace, app_root},
+    },
+    operations::{Operations, timed_out},
+    site::agent_owner,
+};
+
+use super::{CLEANUP_TIMEOUT, fs_error, state};
+
+const DIRECTORY: &str = "/var/lib/lpanel-agent/app-install-pending";
+const MAX_BYTES: u64 = 4096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pending {
+    pub id: String,
+    pub site: SiteDocroot,
+    pub path: String,
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub database: Option<PendingDatabase>,
+    pub publication: Option<Publication>,
+    pub scope: Option<String>,
+    pub committed: bool,
+    #[serde(default)]
+    pub transactional: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingDatabase {
+    pub name: String,
+    #[serde(
+        rename = "password",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_legacy_password",
+        deserialize_with = "deserialize_legacy_password"
+    )]
+    pub legacy_password: Option<Zeroizing<String>>,
+}
+
+fn serialize_legacy_password<S: Serializer>(
+    password: &Option<Zeroizing<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    password
+        .as_deref()
+        .map(String::as_str)
+        .serialize(serializer)
+}
+
+fn deserialize_legacy_password<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    String::deserialize(deserializer).map(|password| Some(Zeroizing::new(password)))
+}
+
+impl Pending {
+    pub fn store(&self, fs: &FsRoot) -> Result<(), ResponseError> {
+        fs.durable_private_directory(Path::new(DIRECTORY))
+            .map_err(fs_error)?;
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(self).map_err(|error| fs_error(error.into()))?);
+        fs.write_atomic(
+            Self::record_path(&self.site.user),
+            &bytes,
+            0o600,
+            agent_owner(),
+        )
+        .map_err(fs_error)
+    }
+
+    pub fn load(fs: &FsRoot, user: &str) -> Result<Option<Self>, ResponseError> {
+        let file = match fs.open_trusted_file(&Self::record_path(user), 0o077) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(fs_error(error)),
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(fs_error)?;
+        let invalid =
+            || ResponseError::new(ErrorCode::Internal, "invalid quick app recovery record");
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(invalid());
+        }
+        let record: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        record.site.validate().map_err(|_| invalid())?;
+        validate::appinstall_path(&record.path).map_err(|_| invalid())?;
+        if record
+            .base
+            .as_deref()
+            .is_some_and(|base| !super::recipe::relative_path(base) || record.path == "/")
+            || record.site.user != user
+            || !database::valid_operation_lock(&record.id)
+            || record.project.as_ref().is_some_and(|project| {
+                !database::valid_operation_lock(project)
+                    || if record.path == "/" {
+                        project != &record.id
+                    } else {
+                        record.base.is_none()
+                    }
+            })
+            || record
+                .scope
+                .as_deref()
+                .is_some_and(|id| !database::valid_operation_lock(id))
+            || record.database.as_ref().is_some_and(|db| {
+                validate::db_identifier(user, &db.name).is_err()
+                    || db
+                        .legacy_password
+                        .as_ref()
+                        .is_some_and(|password| !database::valid_operation_lock(password))
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(Some(record))
+    }
+
+    pub fn unit(id: &str) -> String {
+        format!("lpanel-appinstall-{id}.scope")
+    }
+
+    fn record_path(user: &str) -> PathBuf {
+        Path::new(DIRECTORY).join(format!("{user}.json"))
+    }
+
+    pub fn publication_committed(fs: &FsRoot, user: &str, id: &str) -> Result<bool, ResponseError> {
+        let committed =
+            Self::load(fs, user)?.is_some_and(|record| record.committed && record.id == id);
+        if committed {
+            fs.private_directory(Path::new(DIRECTORY))
+                .and_then(|directory| directory.sync_all())
+                .map_err(fs_error)?;
+        }
+        Ok(committed)
+    }
+
+    // The config guard keeps the manifest stable while deciding the outcome.
+    // A file error returned after that decision still permits database rollback.
+    pub fn settle_publication(
+        &mut self,
+        fs: &FsRoot,
+        live: Option<(&Workspace, &Destination)>,
+    ) -> Result<Option<ResponseError>, ResponseError> {
+        let Some(mut publication) = self.publication.clone().filter(|_| !self.committed) else {
+            return Ok(None);
+        };
+        if !fs.journals().map_err(fs_error)?.is_empty() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "configuration recovery is pending",
+            ));
+        }
+        let state_path = state::install_file(&self.site.user, &self.site.domain, &self.path);
+        if state::read(fs, &state_path)?.is_some_and(|state| state.id == self.id) {
+            // site.delete can remove the manifest once the guard is released.
+            self.committed = true;
+        } else if !self.transactional {
+            let files = (|| {
+                let recovered;
+                let workspace = if let Some((workspace, _)) = live {
+                    workspace
+                } else {
+                    recovered = Workspace::open(fs, &self.id)?.ok_or_else(|| {
+                        io::Error::other("application staging directory is missing during recovery")
+                    })?;
+                    &recovered
+                };
+                if workspace.prepare_rollback(&mut publication)? {
+                    self.publication = Some(publication.clone());
+                    self.store(fs)
+                        .map_err(|error| io::Error::other(error.message))?;
+                }
+                if let Some((workspace, target)) = live {
+                    return workspace.unpublish(target, &publication, &self.site.user);
+                }
+                let root = app_root(self.project.as_deref(), self.base.as_deref());
+                workspace.recover_publication(fs, &self.site, &self.path, &root, &publication)
+            })();
+            if let Err(error) = files {
+                // The manifest proves rollback is required. Keep the file
+                // recovery record and still compensate the owned database.
+                return Ok(Some(fs_error(error)));
+            }
+        }
+        self.publication = None;
+        self.store(fs)?;
+        Ok(None)
+    }
+
+    // The caller holds the account database lock. Database compensation and
+    // recursive staging cleanup run after the configuration guard is released.
+    pub async fn finish(
+        self,
+        ops: &Operations,
+        file_error: Option<ResponseError>,
+    ) -> Result<bool, ResponseError> {
+        let fs = &ops.fs;
+        if self.publication.is_some() && !self.committed && file_error.is_none() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "quick app publication recovery is pending",
+            ));
+        }
+        if let Some(id) = &self.scope {
+            stop_transient_unit(
+                ops.runner.as_ref(),
+                &Self::unit(id),
+                Instant::now() + CLEANUP_TIMEOUT,
+            )
+            .await
+            .map_err(config_error)?;
+        }
+        let database = if let Some(db) = &self.database {
+            database::app_database(
+                ops,
+                &DbIdentity {
+                    name: &db.name,
+                    db_user: &db.name,
+                },
+                &self.id,
+                database::AppDatabaseAction::Finish {
+                    committed: self.committed,
+                    legacy: db.legacy_password.is_some(),
+                },
+                Instant::now() + CLEANUP_TIMEOUT,
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        if let Some(error) = file_error {
+            return Err(error);
+        }
+        database?;
+        if let Some(workspace) = Workspace::open(fs, &self.id).map_err(fs_error)? {
+            let committed_user = self.committed.then(|| self.site.user.clone());
+            spawn_blocking(move || {
+                workspace.discard(Instant::now() + CLEANUP_TIMEOUT, committed_user.as_deref())
+            })
+            .await
+            .map_err(|error| fs_error(error.into()))?
+            .map_err(fs_error)?;
+        }
+        fs.remove_file(&Self::record_path(&self.site.user))
+            .map_err(fs_error)?;
+        Ok(self.committed)
+    }
+
+    pub async fn recover(
+        mut self,
+        ops: &Operations,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let file_error = if self.publication.is_some() && !self.committed {
+            let _guard =
+                ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                    .await
+                    .map_err(config_error)?;
+            self.settle_publication(&ops.fs, None)?
+        } else {
+            None
+        };
+        self.finish(ops, file_error).await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn recover_all(ops: &Operations) -> Result<(), ResponseError> {
+    let users = match ops.fs.protected_names(Path::new(DIRECTORY)) {
+        Ok(names) => names,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let mut users = users
+        .iter()
+        .filter_map(|name| name.to_str()?.strip_suffix(".json"))
+        .filter(|user| validate::account_name(user).is_ok());
+    let mut retries = JoinSet::new();
+    loop {
+        while retries.len() < 8 {
+            let Some(user) = users.next() else { break };
+            let user = user.to_owned();
+            let ops = ops.clone();
+            retries.spawn(async move {
+                if let Err(error) = recover_account(&ops, &user).await {
+                    tracing::warn!(user, error = %error.message, "quick app recovery pending");
+                }
+            });
+        }
+        match retries.join_next().await {
+            Some(Ok(())) => (),
+            Some(Err(error)) => tracing::warn!(%error, "quick app recovery task failed"),
+            None => return Ok(()),
+        }
+    }
+}
+
+async fn recover_account(ops: &Operations, user: &str) -> Result<(), ResponseError> {
+    // Do not queue behind active installations or delay ordinary requests.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let _account = ops.lock_account_database(user, deadline).await?;
+    let _database = timeout_at(deadline, ops.database_service.read())
+        .await
+        .map_err(|_| timed_out())?;
+    if let Some(record) = Pending::load(&ops.fs, user)? {
+        record
+            .recover(ops, Instant::now() + Duration::from_secs(10))
+            .await?;
+    }
+    Ok(())
+}

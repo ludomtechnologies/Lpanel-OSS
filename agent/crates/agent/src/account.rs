@@ -136,6 +136,11 @@ async fn dispatch_with_quota(
         {
             return Err(conflict("account deletion is pending"));
         }
+        let _schedules = if matches!(action, Action::Suspend | Action::Delete) {
+            Some(crate::appinstall::lock_schedule_account(&ops.fs, &user, deadline).await?)
+        } else {
+            None
+        };
         // Take the account lock first so a database wait cannot hold the
         // configuration guard. It also serializes login unlock with deletion.
         let _database = if matches!(action, Action::Create | Action::Delete) {
@@ -469,6 +474,7 @@ impl AccountOperation<'_> {
             return Err(conflict("account still has hosted sites"));
         }
         let mut txn = ConfigTxn::new(fs.clone());
+        crate::appinstall::stage_account_removal(fs, &mut txn, self.user)?;
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
@@ -870,7 +876,7 @@ fn verify_owner(current: Option<Owner>, expected: Owner) -> Result<(), ResponseE
     }
 }
 
-fn web_group(fs: &FsRoot) -> Result<u32, ResponseError> {
+pub(crate) fn web_group(fs: &FsRoot) -> Result<u32, ResponseError> {
     let entry = local_entry(fs, "/etc/group", "www-data")?;
     entry
         .as_deref()

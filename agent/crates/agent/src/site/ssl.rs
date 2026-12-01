@@ -430,6 +430,7 @@ impl Site {
             .lines()
             .any(|line| line.split_whitespace().next() == Some("ssl_certificate"));
         let vhost = render_vhost_with_tls(
+            fs,
             &self.user,
             domain,
             &self.names[1..],
@@ -484,11 +485,12 @@ impl Site {
         .map_err(fs_error)?;
         let mut paths = vec![cert_path, key_path];
         if self.live {
-            let live = render_vhost_with_tls(&self.user, domain, aliases, self.suspended, true)?;
+            let live =
+                render_vhost_with_tls(fs, &self.user, domain, aliases, self.suspended, true)?;
             paths.push(stage_vhost(&mut txn, live)?);
         }
         if self.suspended || !self.live {
-            let mut saved = render_vhost_with_tls(&self.user, domain, aliases, false, true)?;
+            let mut saved = render_vhost_with_tls(fs, &self.user, domain, aliases, false, true)?;
             saved.path.set_extension("off");
             txn.stage_saved_vhost_with_live_dependencies(
                 &saved.path,

@@ -31,6 +31,7 @@ pub(crate) struct FakeSession {
     pub(crate) statements: Vec<String>,
     pub(crate) name_queries: Vec<String>,
     pub(crate) operation_locks: Vec<String>,
+    pub(crate) busy_operation_lock: Option<usize>,
     list_rows: Vec<(&'static str, &'static str)>,
     pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
     pub(crate) schema: bool,
@@ -50,9 +51,22 @@ pub(crate) struct FakeSession {
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     bravo: bool,
+    quick_app: bool,
+    pub(crate) quick_app_password: Option<String>,
 }
 
 impl FakeSession {
+    pub(crate) fn quick_app(provisioned: bool) -> Self {
+        Self {
+            quick_app: true,
+            ..if provisioned {
+                Self::provisioned()
+            } else {
+                Self::default()
+            }
+        }
+    }
+
     pub(crate) fn provisioned() -> Self {
         Self {
             schema: true,
@@ -67,6 +81,22 @@ impl FakeSession {
 impl SqlSession for FakeSession {
     async fn execute(&mut self, sql: &str) -> Result<(), Error> {
         self.statements.push(sql.to_owned());
+        let quick_app_sql;
+        let sql = if self.quick_app {
+            quick_app_sql = sql.replace("alice_store`@'localhost'", "alice_app`@'localhost'");
+            if let Some((_, password)) = quick_app_sql
+                .strip_prefix("CREATE USER ")
+                .and_then(|sql| sql.split_once(" IDENTIFIED BY '"))
+                && let Some(password) = password.strip_suffix("' ACCOUNT LOCK")
+            {
+                self.quick_app_password = Some(password.to_owned());
+                CREATE_USER
+            } else {
+                &quick_app_sql
+            }
+        } else {
+            sql
+        };
         let bravo_sql;
         let sql = if self.bravo {
             bravo_sql = sql.replace("bravo", "alice");
@@ -139,6 +169,15 @@ impl SqlSession for FakeSession {
     }
 
     async fn predicate(&mut self, sql: &str) -> Result<bool, Error> {
+        let quick_app_sql;
+        let sql = if self.quick_app {
+            quick_app_sql = sql
+                .replace("User = 'alice_store'", "User = 'alice_app'")
+                .replace("USER = 'alice_store'", "USER = 'alice_app'");
+            &quick_app_sql
+        } else {
+            sql
+        };
         let bravo_sql;
         let sql = if self.bravo {
             bravo_sql = sql
@@ -219,7 +258,7 @@ impl SqlSession for FakeSession {
                 if let Some(on_lock) = self.on_operation_lock.take() {
                     on_lock();
                 }
-                !self.lock_busy
+                !self.lock_busy && self.busy_operation_lock != Some(self.operation_locks.len())
             }
             "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = 'alice_app' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')" =>
             {
@@ -303,7 +342,9 @@ impl SqlSession for FakeSession {
         password: &str,
         _: Instant,
     ) -> Result<bool, ResponseError> {
-        Ok(self.login && !self.locked && password == PASSWORD)
+        Ok(self.login
+            && !self.locked
+            && password == self.quick_app_password.as_deref().unwrap_or(PASSWORD))
     }
 }
 
@@ -370,7 +411,7 @@ fn state_dir() -> (tempfile::TempDir, FsRoot) {
 async fn creates_a_local_user_with_an_exact_database_grant() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::default();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
     assert_eq!(session.statements, [CREATE_DB, CREATE_USER, GRANT, UNLOCK]);
@@ -389,7 +430,7 @@ async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
             grants: HashSet::from([("other_app", pattern)]),
             ..FakeSession::default()
         };
-        let error = create_database(&fs, &mut session, &db, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &db, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -530,12 +571,19 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
 async fn a_completed_create_can_be_acknowledged_again_with_the_same_credentials() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::provisioned();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
-    let error = create_database(&fs, &mut session, &DB, "a different password", deadline())
-        .await
-        .unwrap_err();
+    let error = create_database(
+        &fs,
+        &mut session,
+        &DB,
+        "a different password",
+        None,
+        deadline(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
     assert!(session.statements.is_empty());
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
@@ -558,7 +606,7 @@ async fn create_preserves_preexisting_schemas_logins_and_grants() {
             ..FakeSession::default()
         },
     ] {
-        let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -578,7 +626,7 @@ async fn a_duplicate_create_does_not_clean_up_the_conflicting_resource() {
             rejected: Some((sql, code)),
             ..FakeSession::default()
         };
-        create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert_eq!(session.statements, expected);
@@ -593,7 +641,7 @@ async fn a_failed_grant_removes_the_new_login_and_database() {
         rejected: Some((GRANT, 1144)),
         ..FakeSession::default()
     };
-    let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "could not grant database privileges");
@@ -611,7 +659,7 @@ async fn a_grant_returning_after_the_deadline_is_rolled_back() {
         slow_statement: Some(GRANT),
         ..FakeSession::default()
     };
-    let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "request timed out");
@@ -642,7 +690,7 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
             lose_reply: Some(sql),
             ..FakeSession::default()
         };
-        let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(
@@ -669,7 +717,7 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
         recover(&reopened, &mut session).await.unwrap();
         assert_eq!(session.statements, rollback);
         assert!(!session.login && !session.schema && session.grants.is_empty());
-        create_database(&reopened, &mut session, &DB, PASSWORD, deadline())
+        create_database(&reopened, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap();
         assert!(Pending::load(&reopened, "alice").unwrap().is_none());
@@ -683,7 +731,7 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
         lose_reply: Some(UNLOCK),
         ..FakeSession::default()
     };
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(
@@ -694,7 +742,7 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
 
     session.statements.clear();
     recover(&fs, &mut session).await.unwrap();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
     assert_eq!(session.statements, [UNLOCK]);

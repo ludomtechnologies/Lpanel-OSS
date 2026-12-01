@@ -205,6 +205,100 @@ pub fn stable_release_version(version: &str) -> Result<(), ResponseError> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallSite {
+    pub user: String,
+    pub domain: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallParams {
+    pub site_id: AppInstallSite,
+    pub app: String,
+    pub version: String,
+    pub path: String,
+    pub db_name: String,
+    pub admin_user: String,
+    pub admin_email: String,
+    pub locale: String,
+}
+
+pub fn appinstall_params(
+    params: Map<String, Value>,
+    passwd_path: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppInstallParams, ResponseError> {
+    if !params.get("site_id").is_some_and(Value::is_object) {
+        return Err(invalid(
+            "site_id: expected an object containing user and domain",
+        ));
+    }
+    let mut input: AppInstallParams = serde_json::from_value(Value::Object(params))
+        .map_err(|_| invalid("invalid appinstall.run parameters"))?;
+    username_at(&input.site_id.user, passwd_path)?;
+    input.site_id.domain = domain_with_env(&input.site_id.domain, read_env)?;
+    if !matches!(input.app.as_str(), "wordpress" | "laravel" | "joomla") {
+        return Err(invalid("app: unknown quick app"));
+    }
+    stable_release_version(&input.version)?;
+    appinstall_path(&input.path)?;
+    db_identifier(&input.site_id.user, &input.db_name)?;
+    if !short_token(&input.admin_user, 60, b"_.-")
+        || !input.admin_user.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(invalid("admin_user: invalid account name"));
+    }
+    let (local, domain) = input.admin_email.split_once('@').unwrap_or_default();
+    if input.admin_email.len() > 254
+        || !short_token(local, 64, b"_.+-")
+        || !local.as_bytes()[0].is_ascii_alphanumeric()
+        || normalize_domain(domain).as_deref().ok() != Some(domain)
+    {
+        return Err(invalid("admin_email: invalid email address"));
+    }
+    if !short_token(&input.locale, 32, b"_-") || !input.locale.as_bytes()[0].is_ascii_alphabetic() {
+        return Err(invalid("locale: invalid locale"));
+    }
+    Ok(input)
+}
+
+pub fn appinstall_path(path: &str) -> Result<(), ResponseError> {
+    if path == "/" {
+        return Ok(());
+    }
+    let valid = path.strip_prefix('/').is_some_and(|relative| {
+        relative.len() <= 200
+            && relative.split('/').all(|part| {
+                short_token(part, 64, b"_-") && part.as_bytes()[0].is_ascii_alphanumeric()
+            })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid("path: expected / or an absolute URL subfolder"))
+    }
+}
+
+pub fn appinstall_password(password: &str) -> Result<(), ResponseError> {
+    if (12..=128).contains(&password.len()) && !password.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(invalid(
+            "admin password: expected 12–128 bytes without control characters",
+        ))
+    }
+}
+
+fn short_token(value: &str, max: usize, extra: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+}
+
 pub fn ca_pin_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "pki.ca_pin requires an empty params object")
 }

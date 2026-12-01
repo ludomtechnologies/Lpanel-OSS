@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 pub(crate) mod acme;
+pub(crate) mod appinstall;
 mod phpmyadmin;
 mod site;
 

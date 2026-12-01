@@ -208,6 +208,12 @@ async fn dispatch_with_env(
     // Keep discovery, validation and mutation serialized with account ops and
     // activation. Losing the RPC waiter must leave rollback running.
     tokio::spawn(async move {
+        let _schedules = if matches!(action, Action::Delete) {
+            let (user, _) = validate::site_delete_params(&params, &fs.system_path("/etc/passwd"))?;
+            Some(crate::appinstall::lock_schedule_account(&fs, user, deadline).await?)
+        } else {
+            None
+        };
         let guard = ConfigGuard::acquire(&fs, runner.as_ref(), deadline, &recovery)
             .await
             .map_err(config_error)?;
@@ -332,6 +338,7 @@ fn prepare_delete(
         paths.push(page.path.clone());
     }
     ssl::stage_removal(fs, &mut txn, domain, &mut paths)?;
+    crate::appinstall::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
@@ -725,7 +732,11 @@ pub(crate) fn test_nginx(txn: &mut ConfigTxn) {
     txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
 }
 
-fn add_nginx_apply(txn: &mut ConfigTxn, path: &Path, operation: &str) -> Result<(), ResponseError> {
+pub(crate) fn add_nginx_apply(
+    txn: &mut ConfigTxn,
+    path: &Path,
+    operation: &str,
+) -> Result<(), ResponseError> {
     txn.reload_for(nginx_command(operation), [path])
         .map_err(fs_error)
 }
@@ -783,4 +794,45 @@ fn fs_error(error: io::Error) -> ResponseError {
 
 fn conflict(message: &str) -> ResponseError {
     ResponseError::new(ErrorCode::Conflict, message)
+}
+
+pub(crate) fn active_app_site(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
+    let (owner, web_gid) = site_owner(fs, user)?;
+    let path = vhost_path(domain);
+    let file = fs.open_trusted_file(&path, 0o022).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ResponseError::new(ErrorCode::NotFound, "managed site was not found")
+        } else {
+            fs_error(error)
+        }
+    })?;
+    let vhost = read_vhost(file, path, Some(user))?;
+    if !vhost.managed
+        || vhost.owner.as_deref() != Some(user)
+        || vhost.suspended
+        || vhost.names.first().map(String::as_str) != Some(domain)
+    {
+        return Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "managed site was not found",
+        ));
+    }
+    for name in &vhost.names {
+        if validate::normalize_domain(name).as_deref().ok() != Some(name) {
+            return Err(conflict("managed site has noncanonical server names"));
+        }
+    }
+    Ok((
+        SiteDocroot {
+            user: user.to_owned(),
+            domain: domain.to_owned(),
+            owner,
+            web_gid,
+        },
+        vhost.names,
+    ))
 }

@@ -221,3 +221,59 @@ def test_request_limit_and_large_response(fake_agent: FakeAgent) -> None:
 
     asyncio.run(exercise())
     assert len(fake_agent.calls) == 1
+
+
+def test_appinstall_streams_progress_and_sends_password_separately(
+    tmp_path: Path,
+) -> None:
+    password = "example secure password"
+    socket_path = tmp_path / "agent.sock"
+    events: list[tuple[int, str]] = []
+
+    async def progress(step: int, kind: str) -> None:
+        events.append((step, kind))
+
+    async def exercise() -> None:
+        connection: asyncio.Future[
+            tuple[asyncio.StreamReader, asyncio.StreamWriter]
+        ] = asyncio.get_running_loop().create_future()
+
+        def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            connection.set_result((reader, writer))
+
+        async with (
+            await asyncio.start_unix_server(accept, socket_path),
+            asyncio.TaskGroup() as tasks,
+        ):
+            call = tasks.create_task(
+                AgentClient(socket_path).call(
+                    "appinstall.run",
+                    {"app": "wordpress"},
+                    stdin=password,
+                    on_progress=progress,
+                )
+            )
+            reader, writer = await connection
+            try:
+                request = json.loads(await reader.readline())
+                assert request["params"] == {"app": "wordpress"}
+                assert await reader.readline() == password.encode() + b"\n"
+                request_id = request["id"]
+                event = {
+                    "id": request_id,
+                    "event": "progress",
+                    "step": 1,
+                    "kind": "run",
+                }
+                reply = {"id": request_id, "ok": True, "result": {"app": "wordpress"}}
+                writer.write(json.dumps(event).encode() + b"\n")
+                await writer.drain()
+                writer.write(json.dumps(reply).encode() + b"\n")
+                await writer.drain()
+                assert await call == {"app": "wordpress"}
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    asyncio.run(exercise())
+    assert events == [(1, "run")]

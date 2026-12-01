@@ -143,15 +143,32 @@ pub(crate) fn render_vhost(
             format!("cannot inspect hosted TLS files: {error}"),
         )
     })?;
-    render_vhost_with_tls(user, domain, aliases, suspended, has_tls)
+    render_vhost_with_tls(fs, user, domain, aliases, suspended, has_tls)
 }
 
 pub(crate) fn render_vhost_with_tls(
+    fs: &FsRoot,
     user: &str,
     domain: &str,
     aliases: &[String],
     suspended: bool,
     has_tls: bool,
+) -> Result<RenderedConfig, ResponseError> {
+    let root = if suspended {
+        docroot(user, domain)
+    } else {
+        crate::appinstall::docroot(fs, user, domain)?
+    };
+    render_vhost_with_root(user, domain, aliases, suspended, has_tls, &root)
+}
+
+pub(crate) fn render_vhost_with_root(
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    has_tls: bool,
+    root: &str,
 ) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
@@ -160,7 +177,7 @@ pub(crate) fn render_vhost_with_tls(
         domain => domain,
         aliases => aliases,
         tls_dir => has_tls.then(|| certificate_dir(domain).display().to_string()),
-        docroot => docroot(user, domain),
+        docroot => root,
         socket => php_socket(user),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),

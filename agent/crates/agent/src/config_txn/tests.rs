@@ -670,7 +670,7 @@ async fn startup_reconciles_written_nginx_config_without_an_apply_command() {
         } else {
             let health = RecoveryHealth::default();
             assert!(
-                rollback(&fixture.fs, &path, runner.as_ref(), &health, &[])
+                rollback(&fixture.fs, &path, runner.as_ref(), &health, &[], None)
                     .await
                     .is_empty()
             );
@@ -1092,9 +1092,16 @@ async fn storage_full_during_later_write_restores_independent_bytes() {
     );
     let runner = FakeRunner::new([Ok(output(0))]);
     assert!(
-        rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default(), &[])
-            .await
-            .is_empty()
+        rollback(
+            &fixture.fs,
+            &path,
+            &runner,
+            &RecoveryHealth::default(),
+            &[],
+            None
+        )
+        .await
+        .is_empty()
     );
     assert_eq!(runner.calls(), [command("nginx", &["-t"])]);
     fixture.assert_restored();
@@ -1142,7 +1149,7 @@ async fn replacing_a_directory_after_backup_cannot_redirect_a_live_write() {
 
     let runner = FakeRunner::default();
     assert!(
-        matches!(rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default(), &[]).await.as_slice(),
+        matches!(rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default(), &[], None).await.as_slice(),
         [ConfigError::File { action: "restore", path, .. }] if path == Path::new(PHP))
     );
     assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), OLD_NGINX);
@@ -2790,9 +2797,16 @@ async fn deadline_is_checked_before_every_backup_and_write_with_slow_filesystem_
         assert!(!fixture.path(NEW_SITE).exists());
         let runner = FakeRunner::new((0..usize::from(!slow_backup)).map(|_| Ok(output(0))));
         assert!(
-            rollback(&fixture.fs, &path, &runner, &RecoveryHealth::default(), &[])
-                .await
-                .is_empty()
+            rollback(
+                &fixture.fs,
+                &path,
+                &runner,
+                &RecoveryHealth::default(),
+                &[],
+                None
+            )
+            .await
+            .is_empty()
         );
         assert_eq!(runner.calls().len(), usize::from(!slow_backup));
         fixture.assert_restored();
