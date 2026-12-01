@@ -254,8 +254,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_orders_get"];
+        /** List Orders */
+        get: operations["list_orders_api_admin_orders_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -273,8 +273,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Decide */
-        post: operations["decide_api_admin_orders__id__approve_post"];
+        /** Approve Order */
+        post: operations["approve_order_api_admin_orders__id__approve_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -290,8 +290,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Decide */
-        post: operations["decide_api_admin_orders__id__reject_post"];
+        /** Reject Order */
+        post: operations["reject_order_api_admin_orders__id__reject_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -569,6 +569,23 @@ export interface paths {
         put?: never;
         /** Check Update */
         post: operations["check_update_api_admin_updates_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/confirm-order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Order */
+        post: operations["confirm_order_api_auth_confirm_order_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1482,11 +1499,20 @@ export interface components {
         OrderDecision: {
             /** Admin Note */
             admin_note?: string | null;
+            /** Revision */
+            revision: number;
+        };
+        /** OrderProvisionJob */
+        OrderProvisionJob: {
+            /** Job Id */
+            job_id: string;
         };
         /** OrderView */
         OrderView: {
             /** Admin Note */
             admin_note: string | null;
+            /** Confirmed At */
+            confirmed_at: string | null;
             /**
              * Created At
              * Format: date-time
@@ -1498,6 +1524,10 @@ export interface components {
             plan_id: number;
             /** Primary Domain */
             primary_domain: string;
+            /** Provision Error */
+            provision_error?: string | null;
+            /** Revision */
+            revision: number;
             /**
              * Status
              * @enum {string}
@@ -1758,8 +1788,12 @@ export interface components {
         PublicSiteView: {
             /** Brand Name */
             brand_name: string;
+            /** Csrf Token */
+            csrf_token: string | null;
             /** Panel Url */
             panel_url: string | null;
+            /** Signups Open */
+            signups_open: boolean;
         };
         /** QueuedJob */
         QueuedJob: {
@@ -1817,11 +1851,8 @@ export interface components {
             honeypot?: string;
             /** Name */
             name: string;
-            /**
-             * Password
-             * Format: password
-             */
-            password: string;
+            /** Password */
+            password?: string | null;
             /** Plan Slug */
             plan_slug: string;
             /** Primary Domain */
@@ -1976,6 +2007,16 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** VerifyEmailRequest */
+        VerifyEmailRequest: {
+            /** Password */
+            password?: string | null;
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
         };
     };
     responses: never;
@@ -2557,7 +2598,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_orders_get: {
+    list_orders_api_admin_orders_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2577,7 +2618,7 @@ export interface operations {
             };
         };
     };
-    decide_api_admin_orders__id__approve_post: {
+    approve_order_api_admin_orders__id__approve_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -2598,8 +2639,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["QueuedJob"];
+                    "application/json": components["schemas"]["OrderProvisionJob"];
                 };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Order changed or is ineligible for approval */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -2612,7 +2669,7 @@ export interface operations {
             };
         };
     };
-    decide_api_admin_orders__id__reject_post: {
+    reject_order_api_admin_orders__id__reject_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -2629,6 +2686,13 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Order changed or was already decided */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3271,6 +3335,37 @@ export interface operations {
             };
         };
     };
+    confirm_order_api_auth_confirm_order_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     csrf_api_auth_csrf_get: {
         parameters: {
             query?: never;
@@ -3448,7 +3543,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TokenRequest"];
+                "application/json": components["schemas"]["VerifyEmailRequest"];
             };
         };
         responses: {
@@ -3949,8 +4044,8 @@ export interface operations {
     signup_api_public_signup_post: {
         parameters: {
             query?: never;
-            header: {
-                "X-CSRF-Token": string;
+            header?: {
+                "X-CSRF-Token"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -3966,8 +4061,15 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
+                content?: never;
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

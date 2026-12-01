@@ -79,6 +79,9 @@ class EmailToken(Base):
     token_hash: Mapped[str] = mapped_column(unique=True)
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None]
+    signup_details: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
 
 
 class AuthAttempt(Base):
@@ -136,10 +139,15 @@ class Order(Base):
         server_default="pending",
     )
     admin_note: Mapped[str | None]
+    provision_error: Mapped[str | None]
+    confirmed_at: Mapped[datetime | None]
+    revision: Mapped[int] = mapped_column(server_default="1")
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
     decided_at: Mapped[datetime | None]
+
+    __mapper_args__ = {"version_id_col": revision}  # noqa: RUF012 - SQLAlchemy mapper config
 
 
 class Account(Base):

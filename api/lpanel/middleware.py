@@ -14,6 +14,7 @@ PLAN_BODY_LIMIT = 16 * 1024
 REBUILD_BODY_LIMIT = 1024
 PLANS_PATH = "/api/admin/plans"
 REBUILD_PATH = "/api/admin/system/rebuild"
+SIGNUP_PATH = "/api/public/signup"
 
 
 class PanelIngress:
@@ -55,6 +56,18 @@ class PanelIngress:
         route_path = path.removesuffix("/")
         if path == "/api/auth" or path.startswith("/api/auth/"):
             limit, too_large = AUTH_BODY_LIMIT, "Auth request too large."
+        elif method == "POST" and route_path == SIGNUP_PATH:
+            content_types = headers.getlist("content-type")
+            if (
+                len(content_types) != 1
+                or content_types[0].partition(";")[0].strip().lower()
+                != "application/json"
+            ):
+                await self.reject(
+                    scope, receive, send, 415, "Expected application/json."
+                )
+                return
+            limit, too_large = AUTH_BODY_LIMIT, "Signup request too large."
         elif path == "/api/admin/accounts" or path.startswith("/api/admin/accounts/"):
             limit, too_large = ACCOUNT_BODY_LIMIT, "Account request too large."
         elif path == "/api/admin/sites" or path.startswith("/api/admin/sites/"):

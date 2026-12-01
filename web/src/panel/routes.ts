@@ -8,3 +8,16 @@ export const clientRoutes = [
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] satisfies RouteRecordRaw[]
+
+export const verifyEmailRoute = {
+  path: '/verify-email',
+  name: 'verify-email',
+  meta: { public: true },
+  component: () => import('./views/VerifyEmailView.vue'),
+} satisfies RouteRecordRaw
+
+export const confirmOrderRoute = {
+  ...verifyEmailRoute,
+  path: '/confirm-order',
+  name: 'confirm-order',
+} satisfies RouteRecordRaw

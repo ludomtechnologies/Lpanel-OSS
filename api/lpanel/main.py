@@ -14,14 +14,14 @@ from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseService
-from lpanel.middleware import PanelIngress
+from lpanel.middleware import SIGNUP_PATH, PanelIngress
 from lpanel.routers import admin, auth, client, public
 from lpanel.routers.dependencies import (
     LicenseRestricted,
     LicenseRestrictionResponse,
     has_host,
 )
-from lpanel.services import mailer, ssl
+from lpanel.services import mailer, orders, ssl
 from lpanel.services.jobs import JobHandler, run_worker
 
 JOB_SHUTDOWN_GRACE = 5.0
@@ -37,9 +37,14 @@ def create_app(
     database_path = db_path(settings.db_url)
     agent = AgentClient(settings.agent_socket)
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
-    handlers: dict[str, JobHandler] = {ssl.ISSUE: partial(ssl.issue, agent, engine)}
-    handlers.update(job_handlers or {})
     licensing = LicenseService(settings, engine, agent)
+    handlers: dict[str, JobHandler] = {
+        ssl.ISSUE: partial(ssl.issue, agent, engine),
+        orders.PROVISION: partial(
+            orders.provision, agent, engine, database_path, settings, licensing
+        ),
+    }
+    handlers.update(job_handlers or {})
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -51,7 +56,8 @@ def create_app(
                 handlers,
                 stop,
                 recovery_handlers={
-                    ssl.ISSUE: partial(ssl.recover, recovery_agent, engine)
+                    ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
+                    orders.PROVISION: partial(orders.recover, engine),
                 },
             )
         )
@@ -63,8 +69,8 @@ def create_app(
             yield
         finally:
             stop.set()
-            # Give the current job time to finish. Cancellation closes the
-            # SSL RPC and leaves the running job for startup reconciliation.
+            # Give the current job time to finish. A cancelled job that is
+            # still marked running is reconciled at startup.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
             try:
                 async with grace:
@@ -97,8 +103,12 @@ def create_app(
                 {"detail": "Administrator host required."}, status_code=403
             )
         response = await call_next(request)
-        if path == "/api/public/plans" or path.startswith(
-            ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/plans/")
+        if (
+            path.removesuffix("/") == SIGNUP_PATH
+            or path == "/api/public/plans"
+            or path.startswith(
+                ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/plans/")
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
         return response

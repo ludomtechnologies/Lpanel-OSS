@@ -59,6 +59,10 @@ class PasswordResetRequest(TokenRequest):
     password: SecretStr = Field(min_length=1, max_length=1024)
 
 
+class VerifyEmailRequest(TokenRequest):
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
+
+
 def set_auth_cookie(response: Response, key: str, value: str) -> None:
     response.set_cookie(
         key,
@@ -165,10 +169,38 @@ def forgot_password(
 
 @router.post("/verify-email", status_code=204, dependencies=[CsrfCheck])
 def verify_email(
+    data: VerifyEmailRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    if role == "client" and data.password is None:
+        raise HTTPException(422, "Set a password to verify your email.")
+    try:
+        redeemed = auth.redeem_email_token(
+            db,
+            role,
+            data.token.get_secret_value(),
+            client_ip(request),
+            purpose="verify",
+            password=data.password.get_secret_value() if data.password else None,
+        )
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if not redeemed:
+        raise HTTPException(400, "Invalid or expired email token.")
+    return Response(status_code=204)
+
+
+@router.post("/confirm-order", status_code=204, dependencies=[CsrfCheck])
+def confirm_order(
     data: TokenRequest, request: Request, role: AuthHost, db: Db
 ) -> Response:
     if not auth.redeem_email_token(
-        db, role, data.token.get_secret_value(), client_ip(request)
+        db,
+        role,
+        data.token.get_secret_value(),
+        client_ip(request),
+        purpose="verify",
+        password=None,
+        confirm_order=True,
     ):
         raise HTTPException(400, "Invalid or expired email token.")
     return Response(status_code=204)
@@ -184,6 +216,7 @@ def reset_password(
             role,
             data.token.get_secret_value(),
             client_ip(request),
+            purpose="reset",
             password=data.password.get_secret_value(),
         )
     except auth.PasswordHashBusy:

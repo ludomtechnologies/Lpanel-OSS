@@ -181,6 +181,8 @@ def test_app_delivers_redeemable_auth_email(
         link = next(line for line in text.splitlines() if line.startswith("https://"))
         assert f'href="{link}"' in html
         assert ("administrator" if role == "admin" else "&lt;User&gt;") in html
+        if role == "client":
+            assert "set your password" in text and "set your password" in html
         url = urlsplit(link)
         assert (url.scheme, url.netloc, url.path, url.query) == (
             "https",
@@ -189,9 +191,7 @@ def test_app_delivers_redeemable_auth_email(
             "",
         )
         [token] = parse_qs(url.fragment)["token"]
-        payload = {"token": token}
-        if action_path == "reset-password":
-            payload["password"] = "new-password"
+        payload = {"token": token, "password": "new-password"}
         assert (
             client.post(
                 f"/api/auth/{action_path}", json=payload, headers=csrf
@@ -206,6 +206,50 @@ def test_app_delivers_redeemable_auth_email(
     with Session(db.create_db_engine(settings.db_url)) as session:
         stored = session.scalars(select(EmailToken)).one()
         assert stored.token_hash == auth.token_hash(token)
+
+
+@pytest.mark.parametrize("confirm_only", [False, True])
+def test_signup_mail_identifies_order_and_confirmation_action(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path, confirm_only: bool
+) -> None:
+    email = "client@example.test"
+    domain = "hosted.example.test"
+    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        client = User(
+            email=email,
+            name="Client",
+            password_hash="unused",
+            role="client",
+            email_verified_at=auth.utcnow() if confirm_only else None,
+        )
+        session.add(client)
+        session.flush()
+        auth.queue_email_token(
+            session,
+            settings,
+            client,
+            "verify",
+            signup=auth.SignupDetails(
+                order_id=1,
+                name=client.name,
+                plan_id=2,
+                primary_domain=domain,
+                plan_name="Starter (starter)",
+                confirm_only=confirm_only,
+            ),
+        )
+    assert process(settings, tmp_path / "mail.lock")
+    _, _, message = smtp.attempts.get_nowait()
+    text = message.get_body(preferencelist=("plain",)).get_content()
+    html = message.get_body(preferencelist=("html",)).get_content()
+    for body in (text, html):
+        assert f"Domain: {domain}" in body
+        assert "Plan: Starter (starter)" in body
+        assert ("set your password" in body) is not confirm_only
+    action = "confirm-order" if confirm_only else "verify-email"
+    link = next(line for line in text.splitlines() if line.startswith("https://"))
+    assert link.startswith(f"https://{settings.panel_domain}/{action}#token=")
+    assert f'href="{link}"' in html
 
 
 @pytest.mark.parametrize(

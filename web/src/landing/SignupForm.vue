@@ -3,7 +3,6 @@ import { onScopeDispose, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { ApiError } from '../shared/api/panel'
-import { MAX_PASSWORD_LENGTH } from '../shared/validation'
 import { useLandingApi } from './api'
 
 const { slug, csrfToken } = defineProps<{ slug: string; csrfToken: string }>()
@@ -11,7 +10,6 @@ const api = useLandingApi()
 const router = useRouter()
 const name = ref('')
 const email = ref('')
-const password = ref('')
 const primaryDomain = ref('')
 const honeypot = ref('')
 const pending = ref(false)
@@ -34,12 +32,8 @@ function signupError(failure: unknown) {
 async function submit() {
   if (pending.value) return
   error.value = ''
-  if (!name.value || !email.value || !password.value || !primaryDomain.value) {
+  if (!name.value || !email.value || !primaryDomain.value) {
     error.value = 'Fill in all required fields.'
-    return
-  }
-  if ([...password.value].length > MAX_PASSWORD_LENGTH) {
-    error.value = 'Use 1,024 characters or fewer for your password.'
     return
   }
   pending.value = true
@@ -47,13 +41,11 @@ async function submit() {
     await api.signup({
       name: name.value,
       email: email.value,
-      password: password.value,
       primary_domain: primaryDomain.value,
       plan_slug: slug,
       honeypot: honeypot.value,
     }, csrfToken, controller.signal)
     if (controller.signal.aborted) return
-    password.value = ''
     await router.replace({ name: 'check-email' })
   } catch (failure) {
     if (!controller.signal.aborted) error.value = signupError(failure)
@@ -72,9 +64,6 @@ async function submit() {
       </label>
       <label class="field">Email address
         <input v-model.trim="email" type="email" autocomplete="email" maxlength="254" required>
-      </label>
-      <label class="field">Password
-        <input v-model="password" type="password" autocomplete="new-password" required>
       </label>
       <label class="field">Primary domain
         <input

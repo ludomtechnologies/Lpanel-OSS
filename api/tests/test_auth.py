@@ -581,7 +581,10 @@ def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> 
             == 202
         )
         token = {"token": mail_token(settings, "verify_email")}
-        assert client.post("/api/auth/verify-email", json=token).status_code == 403
+        credentials = token | {"password": "mailbox-owner-password"}
+        assert (
+            client.post("/api/auth/verify-email", json=credentials).status_code == 403
+        )
         assert (
             admin.post(
                 "/api/auth/verify-email", json=token, headers=csrf(admin)
@@ -600,16 +603,26 @@ def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> 
             client.post(
                 "/api/auth/verify-email", json=token, headers=csrf(client)
             ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/auth/verify-email", json=credentials, headers=csrf(client)
+            ).status_code
             == 204
         )
         assert (
             client.post(
-                "/api/auth/verify-email", json=token, headers=csrf(client)
+                "/api/auth/verify-email", json=credentials, headers=csrf(client)
             ).status_code
             == 400
         )
         assert (
             login(client, "customer@example.test", "customer-password").status_code
+            == 401
+        )
+        assert (
+            login(client, "customer@example.test", credentials["password"]).status_code
             == 200
         )
 
@@ -715,11 +728,8 @@ def test_invalid_email_token_never_starts_write_transaction(
         if statement == "BEGIN IMMEDIATE":
             write_transactions += 1
 
-    payload = {"token": token}
-    path = "verify-email"
-    if kind == "reset":
-        path = "reset-password"
-        payload["password"] = "new-password"
+    payload = {"token": token, "password": "new-password"}
+    path = "reset-password" if kind == "reset" else "verify-email"
     with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
         headers = csrf(client)
         response = client.post(f"/api/auth/{path}", json=payload, headers=headers)

@@ -1,3 +1,5 @@
 Hello{% if name %} {{ name }}{% endif %},
 
 Your hosting order for {{ primary_domain }} was rejected.
+
+To request a replacement, submit the signup form again with this email address.

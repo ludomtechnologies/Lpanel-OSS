@@ -230,6 +230,8 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert landing.get("/api/public/site").json() == {
         "brand_name": "Example Hosting",
         "panel_url": "https://panel.example.test/",
+        "signups_open": False,
+        "csrf_token": None,
     }
 
 
@@ -447,7 +449,11 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
             )
         )
-        db.add(Order(user_id=1, plan_id=1, primary_domain="client.test"))
+        db.execute(
+            text(
+                "INSERT INTO orders (user_id, plan_id, primary_domain) VALUES (1, 1, 'client.test')"
+            )
+        )
 
     migrate(settings.db_url)
 

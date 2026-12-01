@@ -642,7 +642,7 @@ def test_namespace_check_scales_to_thousands_of_aliases(
         account = db.get(Account, 1)
         assert account is not None
         start = perf_counter()
-        sites._check_names(db, account, "new.example", names, settings)
+        sites._check_names(db, account.owner_user_id, "new.example", names, settings)
         elapsed = perf_counter() - start
         assert elapsed < 0.5, f"Namespace check under write lock took {elapsed:.3f}s"
 
@@ -676,15 +676,15 @@ def test_site_namespace_migration_indexes_live_and_pending_names(
             "pending.example",
         ):
             with pytest.raises(sites.SiteConflict):
-                sites._check_names(db, account, domain, [], settings)
+                sites._check_names(db, account.owner_user_id, domain, [], settings)
         site = db.get(Site, 1)
         assert site is not None
         site.pending_operation = None
         db.flush()
-        sites._check_names(db, account, "pending.example", [], settings)
+        sites._check_names(db, account.owner_user_id, "pending.example", [], settings)
         db.delete(site)
         db.flush()
-        sites._check_names(db, account, "legacy.example", [], settings)
+        sites._check_names(db, account.owner_user_id, "legacy.example", [], settings)
 
 
 def test_site_routes_require_admin_host_role_and_csrf(

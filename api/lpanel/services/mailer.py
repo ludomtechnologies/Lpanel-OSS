@@ -143,6 +143,8 @@ def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMes
         raise MailError("Email template context is invalid.")
     context = {"name": "", **email.context}
     path = AUTH_PATHS.get(email.template)
+    if email.template == "verify_email" and context.get("confirm_order") is True:
+        path = "confirm-order"
     if path is not None:
         context["action_url"] = _auth_url(settings, context, path)
     if email.template == "order_approved":
