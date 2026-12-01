@@ -27,7 +27,7 @@ from lpanel.agent import (
 from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import Account, Certificate, Site, SiteIdSequence, SiteName
-from lpanel.services import accounts
+from lpanel.services import accounts, hosted_config
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -181,7 +181,10 @@ def _require_no_pending(
 def _lock_site(db: Session, database_path: Path, site_id: int) -> Iterator[None]:
     with db.begin():
         account_id = get(db, site_id).account_id
-    with accounts.lock_existing(db, database_path, account_id):
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(db, database_path, account_id),
+    ):
         yield
 
 
@@ -283,13 +286,16 @@ def create(
     domain: str,
     aliases: list[str],
     php_version: str,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
     _check_php_version(php_version)
-    with accounts.lock_existing(db, database_path, account_id):
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(db, database_path, account_id),
+    ):
         with write_transaction(db):
             account = accounts.get(db, account_id)
             accounts.require_available(account)
@@ -385,8 +391,8 @@ def delete(
     site_id: int,
     *,
     database_path: Path,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> None:
     op = "site.delete"
     target = f"site:{site_id}"

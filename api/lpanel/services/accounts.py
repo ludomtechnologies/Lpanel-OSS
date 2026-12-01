@@ -1,6 +1,7 @@
 import asyncio
 import fcntl
 import os
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from hashlib import sha256
@@ -31,7 +32,10 @@ from lpanel.models import (
     Site,
     User,
 )
+from lpanel.services import hosted_config
 from lpanel.services.audit import audit
+
+USERNAME_PATTERN = r"^[a-z][a-z0-9]{2,31}$"
 
 
 class AccountNotFound(Exception):
@@ -124,10 +128,12 @@ def create(
     owner_user_id: int,
     plan_id: int,
     username: str,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> Account:
-    with _account_lock(database_path, username):
+    if re.fullmatch(USERNAME_PATTERN, username) is None:
+        raise AccountValidationError("Invalid account username.")
+    with hosted_config.lock(db, database_path), _account_lock(database_path, username):
         with write_transaction(db):
             fence = db.get(AccountCreateFence, username)
             if fence is not None:
@@ -262,8 +268,8 @@ def delete(
     account_id: int,
     *,
     database_path: Path,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> None:
     pending_action = Database.pending_operation["action"].as_string()
     unconfirmed_create = or_(
@@ -273,7 +279,10 @@ def delete(
             Database.pending_operation["request_id"].as_string().is_not(None),
         ),
     )
-    with lock_existing(db, database_path, account_id):
+    with (
+        hosted_config.lock(db, database_path),
+        lock_existing(db, database_path, account_id),
+    ):
         with write_transaction(db):
             account = get(db, account_id)
             if (
@@ -365,8 +374,8 @@ def suspend(
     account_id: int,
     *,
     database_path: Path,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> Account:
     return _set_suspended(
         db,
@@ -406,10 +415,13 @@ def _set_suspended(
     *,
     database_path: Path,
     suspended: bool,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
 ) -> Account:
-    with lock_existing(db, database_path, account_id):
+    with (
+        hosted_config.lock(db, database_path),
+        lock_existing(db, database_path, account_id),
+    ):
         op = "account.suspend" if suspended else "account.unsuspend"
         with write_transaction(db):
             account = get(db, account_id)

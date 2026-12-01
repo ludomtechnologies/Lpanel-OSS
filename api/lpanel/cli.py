@@ -1,32 +1,100 @@
+import asyncio
 import grp
 import json
 import os
 import pwd
 import socket
 import sys
-from time import monotonic, sleep
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
 
 import typer
 import uvicorn
 from alembic.util import CommandError
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import ValidationError
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from lpanel import db
+from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
+from lpanel.environment import read_environment_file
+from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.main import create_app
-from lpanel.services import mailer
-from lpanel.services.admin import create_admin
+from lpanel.services import accounts, databases, mailer, plans, sites, ssl, system
+from lpanel.services.admin import create_admin, reset_password
+from lpanel.services.hosted_config import HostedConfigConflict
 
 app = typer.Typer(help="Lpanel control panel commands.")
-db_app = typer.Typer(help="Manage the panel database.")
+db_app = typer.Typer(help="Manage panel schema and hosted databases.")
 admin_app = typer.Typer(help="Manage panel administrators.")
-ssl = typer.Typer(help="Manage hosted-site certificates.")
+plan_app = typer.Typer(help="Manage hosting plans.")
+account_app = typer.Typer(help="Manage hosting accounts.")
+site_app = typer.Typer(help="Manage hosted sites.")
+ssl_app = typer.Typer(help="Manage hosted-site certificates.")
 mail_app = typer.Typer(help="Check the panel mail relay.")
 app.add_typer(db_app, name="db")
 app.add_typer(admin_app, name="admin")
-app.add_typer(ssl, name="ssl")
+app.add_typer(plan_app, name="plan")
+app.add_typer(account_app, name="account")
+app.add_typer(site_app, name="site")
+app.add_typer(ssl_app, name="ssl")
 app.add_typer(mail_app, name="mail")
+
+ResourceId = Annotated[int, typer.Argument(min=1, max=2**63 - 1)]
+ReferenceId = Annotated[int, typer.Option(min=1, max=2**63 - 1)]
+_PANEL_CONFIG_DIR = Path("/etc/lpanel")
+
+
+class ProvisioningSettings(Settings):
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        try:
+            _PANEL_CONFIG_DIR.lstat()
+        except FileNotFoundError:
+            return (init_settings, env_settings)
+
+        # Follow the API unit's EnvironmentFile order. An interactive shell
+        # must not override the installed panel's database or agent socket.
+        installed = read_environment_file(_PANEL_CONFIG_DIR / "lpanel.conf")
+        installed.update(read_environment_file(_PANEL_CONFIG_DIR / "secrets.env"))
+        variables: dict[str, str] = {}
+        for key, value in installed.items():
+            name = key.lower()
+            if name.startswith("lpanel_"):
+                if name in variables:
+                    raise ValueError("Ambiguous panel setting name")
+                variables[name] = value
+        if "lpanel_db_url" in variables:
+            db.db_path(variables["lpanel_db_url"], require_absolute=True)
+
+        source = EnvSettingsSource(settings_cls)
+        source.env_vars = variables
+        return (init_settings, source)
+
+
+@dataclass(frozen=True)
+class _Panel:
+    settings: Settings
+    session: Session
+    agent: AgentClient
+    database_path: Path
 
 
 class MailCommandSettings(Settings):
@@ -53,6 +121,63 @@ def _prepare_db_access() -> None:
 def _fail(message: str) -> typer.Exit:
     typer.echo(message, err=True)
     return typer.Exit(1)
+
+
+def _provisioning_settings() -> Settings:
+    _prepare_db_access()
+    try:
+        return ProvisioningSettings()
+    except (OSError, SQLAlchemyError, ValueError):
+        raise ValueError("Could not load the panel configuration.") from None
+
+
+@contextmanager
+def _panel_session(*, creating: bool = False) -> Iterator[_Panel]:
+    try:
+        settings = _provisioning_settings()
+        engine = db.create_db_engine(settings.db_url)
+        agent = AgentClient(settings.agent_socket)
+        if creating:
+            LicenseService(settings, engine, agent).require_active()
+        with Session(engine, expire_on_commit=False) as session:
+            yield _Panel(settings, session, agent, db.db_path(settings.db_url))
+    except LicenseRestricted as exc:
+        raise _fail(f"license_restricted: {exc}") from None
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            field = ".".join(map(str, error["loc"]))
+            typer.echo(f"{field}: {error['msg']}", err=True)
+        raise typer.Exit(1) from None
+    except HostedConfigConflict as exc:
+        raise _fail(str(exc)) from None
+    except AgentError as exc:
+        raise _fail(
+            f"The agent could not complete the operation ({exc.code})."
+        ) from None
+    except SQLAlchemyError:
+        raise _fail("The panel database operation failed.") from None
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        accounts.AccountNotFound,
+        accounts.AccountConflict,
+        accounts.AccountValidationError,
+        sites.SiteNotFound,
+        sites.SiteConflict,
+        sites.SiteValidationError,
+        databases.DatabaseNotFound,
+        databases.DatabaseConflict,
+        databases.DatabaseValidationError,
+        plans.PlanConflict,
+    ) as exc:
+        raise _fail(str(exc)) from None
+
+
+def _read_admin_password(password_stdin: bool) -> str:
+    if not password_stdin:
+        raise typer.BadParameter("Use --password-stdin to provide the password.")
+    return sys.stdin.readline(1026).removesuffix("\n").removesuffix("\r")
 
 
 @app.callback()
@@ -133,17 +258,278 @@ def admin_create(
     password_stdin: bool = typer.Option(False, "--password-stdin"),
 ) -> None:
     """Create an administrator account."""
-    if not password_stdin:
-        raise typer.BadParameter("Use --password-stdin to provide the password.")
     try:
-        _prepare_db_access()
-        password = sys.stdin.readline(1026).removesuffix("\n").removesuffix("\r")
-        create_admin(Settings().db_url, username, email, password)
+        settings = _provisioning_settings()
+        LicenseService(
+            settings,
+            db.create_db_engine(settings.db_url),
+            AgentClient(settings.agent_socket),
+        ).require_active()
+        create_admin(
+            settings.db_url, username, email, _read_admin_password(password_stdin)
+        )
+    except LicenseRestricted as exc:
+        raise _fail(f"license_restricted: {exc}") from None
     except IntegrityError:
         raise _fail("An account already uses that username or email address.") from None
     except (OSError, RuntimeError, SQLAlchemyError, ValueError) as exc:
         raise _fail(f"Could not create the administrator. {exc}") from None
     typer.echo("Administrator created.")
+
+
+@admin_app.command("reset-password")
+def admin_reset_password(
+    username: str = typer.Option(..., "--username"),
+    password_stdin: bool = typer.Option(False, "--password-stdin"),
+) -> None:
+    """Replace an administrator password and revoke outstanding sessions and reset links."""
+    with _panel_session() as panel:
+        reset_password(panel.session, username, _read_admin_password(password_stdin))
+    typer.echo("Administrator password reset.")
+
+
+@plan_app.command("list")
+def plan_list() -> None:
+    """List hosting plans and their IDs."""
+    with _panel_session() as panel:
+        for plan in plans.list_plans(panel.session):
+            typer.echo(f"{plan.id}\t{plan.slug}\t{plan.name}")
+
+
+@plan_app.command("add")
+def plan_add(
+    slug: Annotated[str, typer.Option()],
+    name: Annotated[str, typer.Option()],
+    price_cents: Annotated[int, typer.Option()],
+    currency: Annotated[str, typer.Option()],
+    period: Annotated[str, typer.Option(help="monthly or yearly")],
+    disk_mb: Annotated[int, typer.Option()],
+    bandwidth_gb: Annotated[int, typer.Option()],
+    max_sites: Annotated[int, typer.Option()],
+    max_databases: Annotated[int, typer.Option()],
+    description: Annotated[str, typer.Option()] = "",
+    feature: Annotated[
+        list[str] | None, typer.Option(help="Repeat for each feature.")
+    ] = None,
+    public: Annotated[bool, typer.Option("--public")] = False,
+    sort_order: Annotated[int, typer.Option()] = 0,
+) -> None:
+    """Create a hosting plan."""
+    with _panel_session(creating=True) as panel:
+        data = plans.PlanCreate.model_validate(
+            {
+                "slug": slug,
+                "name": name,
+                "price_cents": price_cents,
+                "currency": currency,
+                "period": period,
+                "disk_mb": disk_mb,
+                "bandwidth_gb": bandwidth_gb,
+                "max_sites": max_sites,
+                "max_databases": max_databases,
+                "description": description,
+                "features": feature or [],
+                "is_public": public,
+                "sort_order": sort_order,
+            }
+        )
+        plan = plans.create_plan(panel.session, data, None, None)
+        typer.echo(f"Plan {plan.id} created.")
+
+
+@account_app.command("add")
+def account_add(
+    username: Annotated[str, typer.Option()],
+    owner_user_id: ReferenceId,
+    plan_id: ReferenceId,
+) -> None:
+    """Provision a hosting account for an existing client."""
+    with _panel_session(creating=True) as panel:
+        account = accounts.create(
+            panel.session,
+            panel.agent,
+            database_path=panel.database_path,
+            owner_user_id=owner_user_id,
+            plan_id=plan_id,
+            username=username,
+            user_id=None,
+            ip=None,
+        )
+        typer.echo(f"Account {account.id} created.")
+
+
+@account_app.command("list")
+def account_list() -> None:
+    """List hosting accounts and their IDs."""
+    with _panel_session() as panel:
+        for account in accounts.list_accounts(panel.session):
+            typer.echo(f"{account.id}\t{account.username}\t{account.lifecycle_status}")
+
+
+@account_app.command("suspend")
+def account_suspend(account_id: ResourceId) -> None:
+    """Suspend a hosting account."""
+    with _panel_session() as panel:
+        accounts.suspend(
+            panel.session,
+            panel.agent,
+            account_id,
+            database_path=panel.database_path,
+            user_id=None,
+            ip=None,
+        )
+    typer.echo(f"Account {account_id} suspended.")
+
+
+@account_app.command("delete")
+def account_delete(account_id: ResourceId) -> None:
+    """Delete a hosting account and its resources."""
+    with _panel_session() as panel:
+        accounts.delete(
+            panel.session,
+            panel.agent,
+            account_id,
+            database_path=panel.database_path,
+            user_id=None,
+            ip=None,
+        )
+    typer.echo(f"Account {account_id} deleted.")
+
+
+@site_app.command("add")
+def site_add(
+    account_id: ReferenceId,
+    domain: Annotated[str, typer.Option()],
+    php_version: Annotated[str, typer.Option()],
+    alias: Annotated[
+        list[str] | None, typer.Option(help="Repeat for each alias.")
+    ] = None,
+) -> None:
+    """Create a hosted site."""
+    with _panel_session(creating=True) as panel:
+        site = sites.create(
+            panel.session,
+            panel.agent,
+            database_path=panel.database_path,
+            settings=panel.settings,
+            account_id=account_id,
+            domain=domain,
+            aliases=alias or [],
+            php_version=php_version,
+            user_id=None,
+            ip=None,
+        )
+        typer.echo(f"Site {site.id} created.")
+
+
+@site_app.command("list")
+def site_list() -> None:
+    """List hosted sites and their IDs."""
+    with _panel_session() as panel:
+        for site in sites.list_sites(panel.session):
+            typer.echo(
+                f"{site.id}\t{site.domain}\t{site.account_id}\t{site.php_version}"
+            )
+
+
+@site_app.command("delete")
+def site_delete(site_id: ResourceId) -> None:
+    """Delete a hosted site."""
+    with _panel_session() as panel:
+        sites.delete(
+            panel.session,
+            panel.agent,
+            site_id,
+            database_path=panel.database_path,
+            user_id=None,
+            ip=None,
+        )
+    typer.echo(f"Site {site_id} deleted.")
+
+
+@db_app.command("add")
+def database_add(
+    account_id: ReferenceId,
+    name: Annotated[str, typer.Option(help="Full database name with account prefix.")],
+    db_user: Annotated[
+        str, typer.Option(help="Full database login with account prefix.")
+    ],
+    password_stdin: Annotated[
+        bool, typer.Option(help="Read the password from stdin.")
+    ] = False,
+) -> None:
+    """Create a hosted database and generate its password by default."""
+    with _panel_session(creating=True) as panel:
+        password = (
+            sys.stdin.readline(130).removesuffix("\n").removesuffix("\r")
+            if password_stdin
+            else None
+        )
+        database, generated_password = databases.create(
+            panel.session,
+            panel.agent,
+            database_path=panel.database_path,
+            account_id=account_id,
+            name=name,
+            db_user=db_user,
+            password=password,
+            secret_key=panel.settings.secret_key.get_secret_value(),
+            user_id=None,
+            ip=None,
+        )
+        typer.echo(f"Database {database.id} created.")
+        if generated_password is not None:
+            typer.echo(f"Password: {generated_password}")
+
+
+@db_app.command("list")
+def database_list() -> None:
+    """List hosted databases and their IDs."""
+    with _panel_session() as panel:
+        for database in databases.list_databases(panel.session):
+            typer.echo(
+                f"{database.id}\t{database.name}\t{database.db_user}\t{database.account_id}"
+            )
+
+
+@db_app.command("delete")
+def database_delete(database_id: ResourceId) -> None:
+    """Delete a hosted database and its login."""
+    with _panel_session() as panel:
+        databases.delete(
+            panel.session,
+            panel.agent,
+            database_id,
+            database_path=panel.database_path,
+            user_id=None,
+            ip=None,
+        )
+    typer.echo(f"Database {database_id} deleted.")
+
+
+@ssl_app.command("issue")
+def ssl_issue(site_id: ResourceId) -> None:
+    """Queue certificate issuance for a hosted site."""
+    with _panel_session(creating=True) as panel:
+        job = ssl.enqueue_issue(panel.session, site_id, None, None)
+        if job is None:
+            raise _fail("Site not found or unavailable for certificate issuance.")
+        typer.echo(f"Certificate issuance queued as job {job.id}.")
+
+
+@app.command()
+def rebuild(dry_run: Annotated[bool, typer.Option("--dry-run")] = False) -> None:
+    """Rebuild hosted-site configuration from the panel database."""
+    with _panel_session() as panel:
+        result = system.rebuild(
+            panel.session,
+            panel.agent,
+            database_path=panel.database_path,
+            dry_run=dry_run,
+            user_id=None,
+            ip=None,
+        )
+    typer.echo(result.model_dump_json())
 
 
 @mail_app.command("test")
@@ -201,59 +587,21 @@ def doctor() -> None:
 
 
 class _RenewalSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="LPANEL_")
+    model_config = SettingsConfigDict(
+        env_prefix="LPANEL_", env_file="/etc/lpanel/lpanel.conf", extra="ignore"
+    )
 
-    agent_socket: str = "/run/lpanel/agent.sock"
+    agent_socket: Path = Path("/run/lpanel/agent.sock")
 
 
-@ssl.command()
+@ssl_app.command()
 def renew() -> None:
     """Renew hosted-site certificates due within 30 days."""
-    request_id = "ssl-renew"
-    request = {"id": request_id, "op": "ssl.renew_due", "params": {}}
-    socket_path = _RenewalSettings().agent_socket
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(30)
-            deadline = monotonic() + 30
-            while True:
-                try:
-                    client.connect(socket_path)
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    # systemd can start this command before the agent binds its socket.
-                    if monotonic() >= deadline:
-                        raise
-                    sleep(0.25)
-            client.sendall(json.dumps(request).encode() + b"\n")
-            # The agent bounds each order independently and replies after the batch.
-            client.settimeout(None)
-            with client.makefile("rb") as stream:
-                line = stream.readline()
-            if not line.endswith(b"\n"):
-                raise ValueError("incomplete agent response")
-            reply: object = json.loads(line)
-    except (OSError, ValueError) as error:
-        typer.echo(f"Certificate renewal failed: {error}", err=True)
-        raise typer.Exit(1) from error
-
-    if isinstance(reply, dict) and reply.get("id") == request_id:
-        if reply.get("ok") is False and isinstance(
-            agent_error := reply.get("error"), dict
-        ):
-            typer.echo(
-                f"Certificate renewal failed: {agent_error.get('message')}", err=True
-            )
-            raise typer.Exit(1)
-        if reply.get("ok") is True and isinstance(result := reply.get("result"), dict):
-            results = result.get("results")
-            if isinstance(results, list) and all(
-                isinstance(item, dict) and item.get("status") in ("renewed", "failed")
-                for item in results
-            ):
-                typer.echo(json.dumps(result))
-                if any(item["status"] == "failed" for item in results):
-                    raise typer.Exit(1)
-                return
-    typer.echo("Certificate renewal failed: invalid agent response", err=True)
-    raise typer.Exit(1)
+        agent = AgentClient(_RenewalSettings().agent_socket, timeout=30)
+        result, failed = asyncio.run(ssl.renew_due(agent))
+    except (OSError, ValueError, AgentError) as exc:
+        raise _fail(f"Certificate renewal failed: {exc}") from None
+    typer.echo(json.dumps(result))
+    if failed:
+        raise typer.Exit(1)

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -9,9 +10,18 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentClient, AgentProtocolError, AgentValidationError
+from lpanel.agent import (
+    AgentClient,
+    AgentConnectionError,
+    AgentError,
+    AgentProtocolError,
+    AgentTimeoutError,
+    AgentValidationError,
+)
 from lpanel.license import release_version
 from lpanel.models import Account, Site
+from lpanel.services import hosted_config
+from lpanel.services.audit import audit
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
@@ -163,7 +173,7 @@ async def call_agent[T: BaseModel](
         raise AgentProtocolError(f"Invalid response from {op}.") from None
 
 
-def rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
+def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
     chunks: list[dict[str, list[JsonValue]]] = []
     chunk: dict[str, list[JsonValue]] = {"accounts": [], "sites": []}
     empty_bytes = len(b'{"accounts":[],"sites":[]}')
@@ -191,9 +201,18 @@ def rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
             )
         chunk[kind].append(entry)
 
-    # Both queries must read the same SQLite snapshot. Finish the transaction
-    # before contacting the agent, which can spend time validating or reloading.
+    # Read one SQLite snapshot under the hosted configuration lock. Release
+    # the SQLite transaction before waiting on the agent.
     with db.begin():
+        if (
+            db.scalar(
+                select(Site.id).where(Site.pending_operation.is_not(None)).limit(1)
+            )
+            is not None
+        ):
+            raise hosted_config.HostedConfigConflict(
+                "Retry or reconcile pending site operations before rebuilding."
+            )
         accounts = select(Account.username, Account.status).order_by(Account.id)
         for user, status in db.execute(accounts).yield_per(1000):
             append("accounts", {"user": user, "suspended": status == "suspended"})
@@ -212,29 +231,66 @@ def rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
     return chunks
 
 
-async def rebuild(
-    agent: AgentClient, chunks: list[dict[str, list[JsonValue]]], dry_run: bool
+def rebuild(
+    db: Session,
+    agent: AgentClient,
+    *,
+    database_path: Path,
+    dry_run: bool,
+    user_id: int | None,
+    ip: str | None,
 ) -> RebuildPlan:
-    if len(chunks) == 1:
-        return await call_agent(
-            agent, "system.rebuild", RebuildPlan, {**chunks[0], "dry_run": dry_run}
-        )
+    with hosted_config.lock(db, database_path, rebuild=True):
+        chunks = _rebuild_chunks(db)
+        with db.begin():
+            audit(
+                db,
+                "system.rebuild",
+                "system",
+                user_id=user_id,
+                ip=ip,
+                details={"dry_run": dry_run},
+            )
+        return asyncio.run(_apply_rebuild(db, agent, chunks, dry_run))
 
-    session = await call_agent(
-        agent, "system.rebuild_begin", RebuildSession, {"chunks": len(chunks)}
-    )
-    for index, chunk in enumerate(chunks):
-        reply = await call_agent(
-            agent,
-            "system.rebuild_append",
-            RebuildAppend,
-            {**chunk, "session_id": session.session_id, "index": index},
+
+async def _apply_rebuild(
+    db: Session,
+    agent: AgentClient,
+    chunks: list[dict[str, list[JsonValue]]],
+    dry_run: bool,
+) -> RebuildPlan:
+    params: dict[str, JsonValue] = {"dry_run": dry_run}
+    if len(chunks) == 1:
+        params.update(chunks[0])
+    else:
+        session = await call_agent(
+            agent, "system.rebuild_begin", RebuildSession, {"chunks": len(chunks)}
         )
-        if reply.next_index != index + 1:
-            raise AgentProtocolError("Unexpected rebuild chunk acknowledgement.")
-    return await call_agent(
-        agent,
-        "system.rebuild",
-        RebuildPlan,
-        {"session_id": session.session_id, "dry_run": dry_run},
-    )
+        for index, chunk in enumerate(chunks):
+            reply = await call_agent(
+                agent,
+                "system.rebuild_append",
+                RebuildAppend,
+                {**chunk, "session_id": session.session_id, "index": index},
+            )
+            if reply.next_index != index + 1:
+                raise AgentProtocolError("Unexpected rebuild chunk acknowledgement.")
+        params["session_id"] = session.session_id
+
+    if dry_run:
+        return await call_agent(agent, "system.rebuild", RebuildPlan, params)
+
+    params["dispatch_deadline_ns"] = hosted_config.record_dispatch(db, agent.timeout)
+    try:
+        result = await call_agent(agent, "system.rebuild", RebuildPlan, params)
+    except AgentError as error:
+        # A correlated agent error settles the request. An interrupted or
+        # unreadable reply leaves the deadline in place.
+        if error.before_dispatch or not isinstance(
+            error, (AgentConnectionError, AgentProtocolError, AgentTimeoutError)
+        ):
+            hosted_config.clear_dispatch(db)
+        raise
+    hosted_config.clear_dispatch(db)
+    return result

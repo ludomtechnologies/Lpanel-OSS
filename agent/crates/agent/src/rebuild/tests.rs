@@ -126,6 +126,51 @@ fn desired(suspended: bool) -> Value {
     })
 }
 
+#[tokio::test]
+async fn expired_rebuild_cannot_apply_after_waiting_for_config_lock() {
+    let fixture = Fixture::new(false);
+    let ops = Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::default()),
+        RecoveryHealth::default(),
+    );
+    let lock = CONFIG_LOCK.lock().await;
+    let monotonic_ns = || {
+        let now = clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap();
+        now.tv_sec() as u64 * 1_000_000_000 + now.tv_nsec() as u64
+    };
+    let mut params = desired(false);
+    params["dry_run"] = json!(false);
+    params["dispatch_deadline_ns"] = json!(monotonic_ns() + 50_000_000);
+
+    let current = params.as_object().unwrap();
+    let error = dispatch_with_env(&ops, current, deadline(), system_domains)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Internal));
+    assert_eq!(error.message, "request timed out");
+    drop(lock);
+
+    let error = dispatch_with_env(&ops, current, deadline(), system_domains)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Internal));
+    assert_eq!(error.message, "request timed out");
+    assert!(!fixture.path(VHOST).exists());
+    assert!(!fixture.path(POOL).exists());
+
+    fixture.seed_current_configs(false);
+    params["dispatch_deadline_ns"] = json!(monotonic_ns() + 5_000_000_000);
+    let current = params.as_object().unwrap();
+    let result = dispatch_with_env(&ops, current, deadline(), system_domains)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"create": [], "change": [], "delete": [], "unmanaged": []})
+    );
+}
+
 #[test]
 fn matching_active_and_suspended_configs_are_no_ops() {
     for suspended in [false, true] {

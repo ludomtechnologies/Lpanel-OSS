@@ -50,6 +50,10 @@ class LicenseStatus(BaseModel):
     message: str
 
 
+class LicenseRestricted(Exception):
+    pass
+
+
 class LicenseService:
     def __init__(self, settings: Settings, engine: Engine, agent: AgentClient) -> None:
         self.settings = settings
@@ -120,6 +124,11 @@ class LicenseService:
             checked_at=self.checked_at,
             message=message,
         )
+
+    def require_active(self) -> None:
+        status = self.status()
+        if status.state == "restricted":
+            raise LicenseRestricted(status.message)
 
     def publish(self) -> LicenseStatus:
         status = self.status()

@@ -4,6 +4,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,14 +15,44 @@ from fastapi import FastAPI
 from typer.testing import CliRunner
 
 from lpanel import cli, db
+from lpanel.environment import read_environment_file
 
 runner = CliRunner()
+
+
+def test_environment_file_uses_systemd_quoting(tmp_path: Path) -> None:
+    config = tmp_path / "lpanel.conf"
+    config.write_bytes(
+        b"# comment with =\r\n"
+        b" ; comment with =\n"
+        b"line without an assignment\n"
+        b"OLD=previous\n"
+        b"OLD=replaced\n"
+        b"EMPTY=\n"
+        b" LEADING \t=  a  b'c' # literal  \r\n"
+        b"UNQUOTED=before\\\n after\\!\\ \n"
+        b"SINGLE='${DB_DIR} \\n\r\nnext'  \n"
+        b'DOUBLE="${DB_DIR} \\$ \\q \\" \\\\ \\` \\\nnext"\n'
+        b"""PARTS='first' " second" third"""
+    )
+
+    assert read_environment_file(config) == {
+        "OLD": "replaced",
+        "EMPTY": "",
+        "LEADING": "a  b'c' # literal",
+        "UNQUOTED": "before after! ",
+        "SINGLE": "${DB_DIR} \\n\r\nnext",
+        "DOUBLE": '${DB_DIR} $ \\q " \\ ` next',
+        "PARTS": "first secondthird",
+    }
 
 
 @pytest.fixture
 def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     db_file = tmp_path / "panel % db.sqlite3"
+    monkeypatch.setattr(cli, "_PANEL_CONFIG_DIR", tmp_path / "etc-lpanel")
     monkeypatch.setenv("LPANEL_DB_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("LPANEL_LICENSE_DEV", "1")
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
     original_umask = os.umask(0o022)
     try:
@@ -54,7 +85,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0012\n"
+    assert heads.stdout == "0013\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -83,6 +114,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "account_id_sequence",
             "pending_account_creates",
             "account_create_fences",
+            "rebuild_dispatch",
             "sites",
             "site_id_sequence",
             "site_names",
@@ -132,7 +164,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0012"
+    assert db.current_revision(db_url) == "0013"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -163,7 +195,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0012"
+    assert db.current_revision(db_url) == "0013"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
@@ -229,6 +261,67 @@ def test_admin_create_requires_stdin_password(db_path: Path) -> None:
     )
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("SELECT count(*) FROM users").fetchone() == (0,)
+
+
+def test_admin_reset_password_revokes_credentials_under_restriction(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
+    args = ["--username", "Admin", "--password-stdin"]
+    created = runner.invoke(cli.app, ["admin", "create", *args], input="old-password\n")
+    assert created.exit_code == 0, created.output
+
+    expires = datetime.now() + timedelta(hours=1)
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO sessions"
+            " (user_id, token_hash, csrf_token, ip, user_agent, expires_at)"
+            " VALUES (1, 'session', 'csrf', '127.0.0.1', 'browser', ?)",
+            (expires.isoformat(),),
+        )
+        connection.execute(
+            "INSERT INTO email_tokens (user_id, kind, token_hash, expires_at)"
+            " VALUES (1, 'reset', 'reset-token', ?), (1, 'verify', 'verify-token', ?)",
+            (expires.isoformat(), expires.isoformat()),
+        )
+        connection.execute(
+            "INSERT INTO users (username, email, name, role, password_hash)"
+            " VALUES ('client', 'client@example.test', 'Client', 'client', 'untouched')"
+        )
+
+    monkeypatch.setenv("LPANEL_LICENSE_DEV", "0")
+    monkeypatch.setenv(
+        "LPANEL_LICENSE_TOKEN_FILE", str(db_path.parent / "missing.token")
+    )
+    missing = runner.invoke(
+        cli.app,
+        ["admin", "reset-password", "--username", "client", "--password-stdin"],
+        input="new-password\n",
+    )
+    assert missing.exit_code == 1
+    assert "Administrator not found" in missing.stderr
+    result = runner.invoke(
+        cli.app, ["admin", "reset-password", *args], input="new-password \n"
+    )
+    assert result.exit_code == 0, result.output
+    assert "new-password" not in result.output
+
+    with closing(sqlite3.connect(db_path)) as connection:
+        (password_hash,) = connection.execute(
+            "SELECT password_hash FROM users WHERE role = 'admin'"
+        ).fetchone()
+        assert PasswordHasher().verify(password_hash, "new-password ")
+        assert connection.execute(
+            "SELECT password_hash FROM users WHERE role = 'client'"
+        ).fetchone() == ("untouched",)
+        assert connection.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert connection.execute(
+            "SELECT kind, used_at IS NOT NULL FROM email_tokens ORDER BY kind"
+        ).fetchall() == [("reset", 1), ("verify", 0)]
+        assert connection.execute(
+            "SELECT target, user_id, ip, details FROM audit_log"
+            " WHERE action = 'admin.reset_password'"
+        ).fetchone() == ("user:1", None, None, "{}")
 
 
 @pytest.mark.parametrize(

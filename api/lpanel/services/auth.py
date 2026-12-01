@@ -94,6 +94,28 @@ def cancel_sessions(db: Session, user_id: int) -> None:
     db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
 
 
+def _consume_email_tokens(
+    db: Session, user_id: int, purpose: EmailPurpose, now: datetime
+) -> None:
+    db.execute(
+        update(EmailToken)
+        .where(
+            EmailToken.user_id == user_id,
+            EmailToken.kind == purpose,
+            EmailToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+
+
+def replace_password(
+    db: Session, user: User, password_hash: str, now: datetime
+) -> None:
+    user.password_hash = password_hash
+    cancel_sessions(db, user.id)
+    _consume_email_tokens(db, user.id, "reset", now)
+
+
 def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
     audit(db, action, f"user:{user_id}", user_id=user_id, ip=ip)
 
@@ -288,17 +310,8 @@ def redeem_email_token(
             return False
         if password is None:
             user.email_verified_at = user.email_verified_at or now
+            _consume_email_tokens(db, user.id, purpose, now)
         else:
-            user.password_hash = new_hash
-            cancel_sessions(db, user.id)
-        db.execute(
-            update(EmailToken)
-            .where(
-                EmailToken.user_id == user.id,
-                EmailToken.kind == purpose,
-                EmailToken.used_at.is_(None),
-            )
-            .values(used_at=now)
-        )
+            replace_password(db, user, new_hash, now)
         record_auth_action(db, f"auth.{purpose}", user.id, ip)
     return True

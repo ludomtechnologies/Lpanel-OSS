@@ -4,12 +4,14 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
     validate::{self, RebuildInput, RebuildState},
 };
+use nix::time::{ClockId, clock_gettime};
 use serde_json::{Map, Value, json};
 use tokio::{
     task::spawn_blocking,
@@ -53,7 +55,23 @@ pub(crate) async fn dispatch_with_env(
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Value, ResponseError> {
-    let (dry_run, input) = validate::rebuild_input_params(params)?;
+    let mut params = params.clone();
+    let deadline = match validate::take_dispatch_deadline(&mut params)? {
+        Some(cutoff) => {
+            // A client can release its lock before the agent starts the RPC.
+            // Cap the whole apply, including the wait for the config lock.
+            let start = Instant::now();
+            let now =
+                clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
+            let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
+            let remaining = Duration::from_nanos(cutoff)
+                .checked_sub(now)
+                .ok_or_else(timed_out)?;
+            start + remaining.min(deadline.saturating_duration_since(start))
+        }
+        None => deadline,
+    };
+    let (dry_run, input) = validate::rebuild_input_params(&params)?;
     let (state, session_id) = match input {
         RebuildInput::Inline(state) => (Arc::new(state), None),
         RebuildInput::Session(id) => (ops.rebuild_sessions.complete(id, deadline).await?, Some(id)),

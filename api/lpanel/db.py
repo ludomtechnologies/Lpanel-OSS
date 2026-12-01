@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 
-def db_path(db_url: str) -> Path:
+def db_path(db_url: str, *, require_absolute: bool = False) -> Path:
     url = make_url(db_url)
     if (
         url.drivername != "sqlite"
@@ -25,7 +25,10 @@ def db_path(db_url: str) -> Path:
         or url.query
     ):
         raise ValueError("LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)")
-    return Path(url.database).absolute()
+    path = Path(url.database)
+    if require_absolute and not path.is_absolute():
+        raise ValueError("Installed LPANEL_DB_URL must use an absolute SQLite path")
+    return path.absolute()
 
 
 def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") -> Engine:

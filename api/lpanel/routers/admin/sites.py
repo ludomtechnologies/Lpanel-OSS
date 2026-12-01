@@ -264,7 +264,7 @@ def set_aliases(
     responses={402: {"model": LicenseRestrictionResponse}},
 )
 def request_ssl(id: SiteId, request: Request, db: Db, user: Admin) -> JobView:
-    job = enqueue_issue(db, id, user, client_ip(request))
+    job = enqueue_issue(db, id, user.id, client_ip(request))
     if job is None:
         raise HTTPException(404, "Site not found.")
     return JobView.model_validate(job)

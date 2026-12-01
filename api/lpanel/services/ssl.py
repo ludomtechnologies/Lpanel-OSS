@@ -8,7 +8,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
-from lpanel.models import Account, Certificate, Job, Site, User
+from lpanel.models import Account, Certificate, Job, Site
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
 ISSUE = "ssl.issue"
@@ -56,7 +56,9 @@ def find_target(db: Session, site_id: int) -> IssueTarget | None:
     )
 
 
-def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
+def enqueue_issue(
+    db: Session, site_id: int, user_id: int | None, ip: str | None
+) -> Job | None:
     with db.begin():
         db.connection(execution_options={"sqlite_begin_immediate": True})
         target = find_target(db, site_id)
@@ -75,9 +77,24 @@ def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
         for pending in candidates:
             if all(pending.params.get(key) == value for key, value in params.items()):
                 return pending
-        # This job belongs to the administrator workflow.
         params["attempt_id"] = uuid4().hex
-        return enqueue(db, ISSUE, params, user_id=user.id, ip=ip)
+        return enqueue(db, ISSUE, params, user_id=user_id, ip=ip)
+
+
+async def renew_due(agent: AgentClient) -> tuple[dict[str, JsonValue], bool]:
+    # The agent bounds each order independently and replies after the batch.
+    reply = await agent.call("ssl.renew_due", response_timeout=float("inf"))
+    if isinstance(reply, dict):
+        results = reply.get("results")
+        if isinstance(results, list) and all(
+            isinstance(item, dict) and item.get("status") in ("renewed", "failed")
+            for item in results
+        ):
+            return reply, any(
+                isinstance(item, dict) and item["status"] == "failed"
+                for item in results
+            )
+    raise AgentProtocolError("invalid agent response")
 
 
 def target_is_current(engine: Engine, target: IssueTarget) -> bool:

@@ -13,14 +13,10 @@ from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
-from lpanel.license.service import LicenseService
+from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client, public
-from lpanel.routers.dependencies import (
-    LicenseRestricted,
-    LicenseRestrictionResponse,
-    has_host,
-)
+from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import mailer, ssl
 from lpanel.services.jobs import JobHandler, run_worker
 

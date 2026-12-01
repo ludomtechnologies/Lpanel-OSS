@@ -37,7 +37,7 @@ class AccountCreate(BaseModel):
 
     owner_user_id: ReferenceId
     plan_id: ReferenceId
-    username: str = Field(pattern=r"^[a-z][a-z0-9]{2,31}$")
+    username: str = Field(pattern=accounts.USERNAME_PATTERN)
 
 
 class AccountUpdate(BaseModel):

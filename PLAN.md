@@ -297,7 +297,7 @@ Added in M12–M17:
 
 ## M7 — CLI
 
-- [ ] **T7.1a CLI: provisioning commands**
+- [x] **T7.1a CLI: provisioning commands**
   Typer CLI, runs as root, same service layer as the API: `admin create|reset-password`, `plan list|add`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `rebuild`. Keep existing commands working.
   *Done when:* each command has a test against FakeAgent and the service layer, including license-restricted (402-equivalent) refusals for create commands.
 
@@ -763,3 +763,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.3 review, for T12.1) Apply restricted-license enforcement to database creation.
 - (from T6.3 review, resolved in lane B fix) **P2 — Administrators cannot rotate database credentials while an account is suspended.** `reset-password` returns `409` before calling the agent. Suspension disables hosted sites and the Unix login while the MariaDB login stays usable. An administrator responding to leaked credentials must reactivate the hosted sites to rotate the password through the panel. Allow password rotation while suspended and keep the account-deletion guard. [API suspension check](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/databases.py:394) · [Agent suspension behavior](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/account.rs:359) · [T6.3 requirements](/root/LPanel/lanes/api/Lpanel-OSS/PLAN.md:269)
 - (from T6.3 review) **P3 — Account cleanup can leave orphaned provisioning receipts.** When the schema is already gone and its login remains, account cleanup drops the login but clears receipts only for schemas in its inventory. Remove receipts for the account namespace when cleanup finishes. The read-only workspace prevented adding this T6.3 follow-up to `PLAN.md`. [database.rs:876](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:876) · [database.rs:898](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:898) · [MariaDB `DROP DATABASE`](https://mariadb.com/docs/server/reference/sql-statements/data-definition/drop/drop-database)
+- (from T7.1a review) P3 — Escape tabs and newlines in `plan list` names so each plan occupies one row.
+- (from T7.1a review) P3 — Use the installed settings loader for manual `ssl renew` so systemd quoting and `secrets.env` overrides resolve the same agent socket as provisioning.
+- (from T7.1a review) **P2 — The account-deletion test supplies an incomplete agent reply.** The fixture returns only `{"deleted": true}`, while the service also requires the matching `user` field. An in-memory CLI check confirmed exit code 1 with the fixture reply and exit code 0 with the real agent’s reply shape. Add `"user": "tenant"` to the fixture so the test covers successful deletion. [test_cli_provisioning.py](/root/LPanel/lanes/cli/Lpanel-OSS/api/tests/test_cli_provisioning.py:148), [accounts.py](/root/LPanel/lanes/cli/Lpanel-OSS/api/lpanel/services/accounts.py:326), [account.rs](/root/LPanel/lanes/cli/Lpanel-OSS/agent/crates/agent/src/account.rs:649)

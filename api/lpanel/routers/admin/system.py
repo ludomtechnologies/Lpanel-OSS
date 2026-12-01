@@ -6,7 +6,13 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from lpanel.models import User
-from lpanel.routers.dependencies import Agent, Db, client_ip, require_admin
+from lpanel.routers.dependencies import (
+    Agent,
+    DatabasePath,
+    Db,
+    client_ip,
+    require_admin,
+)
 from lpanel.services import system
 from lpanel.services.audit import audit
 
@@ -60,25 +66,22 @@ async def restart_service(
 
 
 @router.post("/system/rebuild")
-async def rebuild(
+def rebuild(
     agent: Agent,
     db: Db,
+    database_path: DatabasePath,
     user: Admin,
     request: Request,
     body: RebuildRequest | None = None,
 ) -> system.RebuildPlan:
-    dry_run = body.dry_run if body else False
-    chunks = await run_in_threadpool(system.rebuild_chunks, db)
-    await run_in_threadpool(
-        record_request,
+    return system.rebuild(
         db,
-        "system.rebuild",
-        "system",
-        user.id,
-        client_ip(request),
-        {"dry_run": dry_run},
+        agent,
+        database_path=database_path,
+        dry_run=body.dry_run if body else False,
+        user_id=user.id,
+        ip=client_ip(request),
     )
-    return await system.rebuild(agent, chunks, dry_run)
 
 
 @router.get("/updates")
