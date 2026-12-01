@@ -1,7 +1,7 @@
 from secrets import token_urlsafe
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from lpanel.routers.auth import set_auth_cookie, too_many_attempts
@@ -10,13 +10,13 @@ from lpanel.routers.dependencies import (
     CSRF_HEADER,
     Db,
     LicenseRestrictionResponse,
-    check_csrf,
     client_ip,
     get_settings,
     has_host,
+    require_csrf,
     require_license_active,
 )
-from lpanel.routers.plans import PublicPlanView
+from lpanel.routers.plans import PublicPlanDetailView, PublicPlanView
 from lpanel.services import auth, orders, plans, sites
 from lpanel.services.plans import Slug
 
@@ -38,6 +38,7 @@ class SignupRequest(BaseModel):
     # Older landing pages may still send this field.
     password: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
     plan_slug: Slug
+    plan_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     primary_domain: str = Field(min_length=1, max_length=253)
     honeypot: str = Field(default="", max_length=1024)
 
@@ -63,12 +64,18 @@ def list_plans(db: Db) -> list[PublicPlanView]:
     ]
 
 
-@router.get("/plans/{slug}")
-def get_plan(slug: str, db: Db) -> PublicPlanView:
+@router.get("/plans/{slug}", response_model_exclude_none=True)
+def get_plan(slug: str, request: Request, db: Db) -> PublicPlanDetailView:
     plan = plans.find_public_plan(db, slug)
     if plan is None:
         raise HTTPException(404, "Plan not found.")
-    return PublicPlanView.model_validate(plan)
+    secret = get_settings(request).secret_key.get_secret_value()
+    return PublicPlanDetailView(
+        **PublicPlanView.model_validate(plan).model_dump(),
+        signup_revision=plans.PlanSnapshot.model_validate(plan).signup_revision(secret)
+        if secret
+        else None,
+    )
 
 
 @router.get("/site")
@@ -95,20 +102,23 @@ def get_site(request: Request, response: Response) -> PublicSiteView:
     status_code=202,
     response_class=Response,
     responses={402: {"model": LicenseRestrictionResponse}},
+    dependencies=[Depends(require_csrf)],
 )
 def signup(
     data: SignupRequest,
     request: Request,
     db: Db,
-    csrf_header: Annotated[str | None, Header(alias=CSRF_HEADER)] = None,
+    _csrf_header: Annotated[str, Header(alias=CSRF_HEADER)],
 ) -> Response:
     settings = get_settings(request)
+    # T12.2 merge hook: use require_signups_open for the signup setting here.
     if not has_host(request, settings.landing_domain) or not settings.signups_open:
         raise HTTPException(403, "Signups are closed on this host.")
-    if not csrf_header:
-        raise HTTPException(403, "Invalid CSRF token.")
-    check_csrf(request)
     require_license_active(request)
+    if not settings.smtp_from.strip():
+        raise HTTPException(
+            503, "Signup email is unavailable because no sender is configured."
+        )
     if not settings.secret_key.get_secret_value() or not settings.panel_domain:
         raise HTTPException(503, "Email verification is unavailable.")
     try:
@@ -118,6 +128,7 @@ def signup(
             name=data.name,
             email=data.email,
             plan_slug=data.plan_slug,
+            plan_revision=data.plan_revision,
             domain=data.primary_domain,
             honeypot=data.honeypot,
             ip=client_ip(request),
@@ -126,6 +137,8 @@ def signup(
         raise too_many_attempts() from None
     except orders.OrderNotFound as exc:
         raise HTTPException(404, str(exc)) from None
+    except orders.OrderConflict as exc:
+        raise HTTPException(409, str(exc)) from None
     except sites.SiteValidationError as exc:
         raise HTTPException(422, str(exc)) from None
     return Response(status_code=202)

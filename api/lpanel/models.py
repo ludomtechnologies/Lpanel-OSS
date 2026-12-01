@@ -84,6 +84,18 @@ class EmailToken(Base):
     )
 
 
+class PendingSignup(Base):
+    __tablename__ = "pending_signups"
+
+    email: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    primary_domain: Mapped[str]
+    plan_snapshot: Mapped[dict[str, object]] = mapped_column(JSON)
+    confirm_only: Mapped[bool]
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class AuthAttempt(Base):
     __tablename__ = "auth_attempts"
     __table_args__ = (Index("ix_auth_attempts_bucket", "scope", "subject"),)

@@ -25,6 +25,7 @@ const starter: PublicPlan = {
 const plus: PublicPlan = {
   ...starter, slug: 'plus', name: 'Plus', price_cents: 12500, period: 'yearly', max_sites: 5,
 }
+const planRevision = 'a'.repeat(64)
 const signup = {
   name: 'Alice Example', email: 'alice@example.test',
   primary_domain: 'my-site.example.test', honeypot: '',
@@ -107,7 +108,7 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   const { root, router, requests } = await mountLanding('/signup/plus', (request) => {
     if (request.method === 'POST') return new Response(null, { status: 202 })
     expect(new URL(request.url).pathname).toBe('/api/public/plans/plus')
-    return Response.json(plus)
+    return Response.json({ ...plus, signup_revision: planRevision })
   })
 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
@@ -133,14 +134,14 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   expect(post.mode).toBe('same-origin')
   expect(post.headers.get('Content-Type')).toBe('application/json')
   expect(post.headers.get('X-CSRF-Token')).toBe(site.csrf_token)
-  expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus' })
+  expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus', plan_revision: planRevision })
 })
 
 test('signup shows a rate-limit error without rendering the raw response', async () => {
   const rawError = 'Internal rate-limit details'
   const { root, router } = await mountLanding('/signup/starter', (request) => request.method === 'POST'
     ? Response.json({ detail: rawError }, { status: 429 })
-    : Response.json(starter))
+    : Response.json({ ...starter, signup_revision: planRevision }))
 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
   const [form] = root.findAll('form')

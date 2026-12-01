@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from hmac import digest
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated, Literal
 
@@ -38,6 +39,28 @@ def _validate_text(value: str) -> str:
 
 
 PlanText = Annotated[str, AfterValidator(_validate_text)]
+
+
+class PlanTerms(BaseModel):
+    model_config = ConfigDict(from_attributes=True, strict=True)
+
+    slug: str
+    name: str
+    price_cents: int
+    currency: str
+    period: PlanPeriod
+    disk_mb: int
+    bandwidth_gb: int
+    max_sites: int
+    max_databases: int
+
+
+class PlanSnapshot(PlanTerms):
+    id: int
+
+    def signup_revision(self, secret: str) -> str:
+        message = f"lpanel-signup-plan:{self.model_dump_json()}"
+        return digest(secret.encode(), message.encode(), "sha256").hex()
 
 
 class PlanCreate(BaseModel):

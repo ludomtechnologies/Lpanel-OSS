@@ -245,9 +245,11 @@ def create(
                 agent.call("account.create", {"user": username, "disk_mb": disk_mb})
             )
         except AgentError as error:
-            if new_intent and error.before_dispatch and job is None:
+            if new_intent and error.before_dispatch:
                 with write_transaction(db):
                     db.delete(pending)
+                    if job is not None:
+                        job.params = {**job.params, "account_id": None}
             raise
         if not isinstance(result, dict) or result.get("user") != username:
             raise AgentProtocolError("Agent did not confirm account creation.")

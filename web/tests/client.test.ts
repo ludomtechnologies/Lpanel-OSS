@@ -15,6 +15,9 @@ import { renderer, TestNode } from './renderer'
 
 const origin = 'https://panel.example.test'
 const plan = { slug: 'starter', name: 'Starter', disk_mb: 512, bandwidth_gb: 10, max_sites: 2, max_databases: 1 }
+const signupReview = {
+  ...plan, currency: 'EUR', price_cents: 1200, period: 'yearly', primary_domain: 'my-site.example.test', confirm_only: false,
+}
 const account = { id: 7, username: 'alice', status: 'active', plan, site_count: 1, database_count: 0 }
 const user = { id: 1, role: 'client', name: 'Alice', email: 'alice@example.test', username: null, email_verified_at: null }
 const otherUser = { ...user, id: 2, email: 'other@example.test' }
@@ -99,21 +102,43 @@ test('a guest can set a password using the email verification link', async () =>
 
 test('a replacement order confirmation sends only the token and clears it from the URL', async () => {
   const token = 'b'.repeat(64)
-  const { root, requests, router } = await mountPanel(`/confirm-order#token=${token}`, (request) => {
+  const { root, requests, router } = await mountPanel(`/confirm-order#signup=${token}`, (request) => {
+    if (request.url === `${origin}/api/auth/signup-details`) {
+      return Response.json({ ...signupReview, confirm_only: true })
+    }
     expect(request.url).toBe(`${origin}/api/auth/confirm-order`)
     return new Response(null, { status: 204 })
   })
-  expect(requests).toHaveLength(0)
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
   const [form] = root.findAll('form')
   expect(form.findAll('input')).toHaveLength(0)
-  expect(form.content).toContain('Confirm the domain and plan shown in your email.')
+  for (const term of ['my-site.example.test', 'Starter (starter)', 'EUR 12.00 / year', '512 MB', '10 GB']) {
+    expect(form.content).toContain(term)
+  }
   submit(form)
   await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/confirm-order'))
   expect(root.content).toContain('Your order was confirmed and is awaiting review.')
-  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
-  const [, post] = requests
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST', 'GET', 'POST'])
+  const [, details, , post] = requests
+  expect(await details.json()).toEqual({ token })
   expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await post.json()).toEqual({ token })
+})
+
+test('an initial signup displays the reviewed terms and asks for a fresh signup after a plan edit', async () => {
+  const token = 'c'.repeat(64)
+  const { root } = await mountPanel(`/verify-email#signup=${token}`, (request) => {
+    if (request.url === `${origin}/api/auth/signup-details`) return Response.json(signupReview)
+    expect(request.url).toBe(`${origin}/api/auth/verify-email`)
+    return Response.json({ detail: 'Plan changed.' }, { status: 409 })
+  })
+  await vi.waitFor(() => expect(root.content).toContain('EUR 12.00 / year'))
+  const [form] = root.findAll('form')
+  fillInput(form.findAll('input')[0], 'mailbox-owner-password')
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Sign up again.'))
+  expect(root.findAll('form')).toHaveLength(0)
 })
 
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {

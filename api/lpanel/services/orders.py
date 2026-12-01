@@ -1,12 +1,15 @@
 import asyncio
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
-from secrets import token_hex
+from secrets import compare_digest, token_hex
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError
@@ -15,10 +18,12 @@ from lpanel.db import write_transaction
 from lpanel.license.service import LicenseService
 from lpanel.models import (
     Account,
+    AuditLog,
     Job,
     Order,
     OutboxEmail,
     PendingAccountCreate,
+    PendingSignup,
     Plan,
     Site,
     User,
@@ -27,6 +32,7 @@ from lpanel.services import accounts, auth, jobs, mailer, plans, sites, system
 from lpanel.services.audit import audit
 
 PROVISION = "order.provision"
+SIGNUP_PURGE_INTERVAL = 60.0
 logger = logging.getLogger(__name__)
 
 
@@ -36,6 +42,11 @@ class OrderNotFound(Exception):
 
 class OrderConflict(Exception):
     pass
+
+
+class SignupReview(plans.PlanTerms):
+    primary_domain: str
+    confirm_only: bool
 
 
 class ProvisionRequest(BaseModel):
@@ -69,6 +80,7 @@ def signup(
     name: str,
     email: str,
     plan_slug: str,
+    plan_revision: str | None,
     domain: str,
     honeypot: str,
     ip: str,
@@ -82,46 +94,183 @@ def signup(
         plan = plans.find_public_plan(db, plan_slug)
         if plan is None:
             raise OrderNotFound("Plan not found.")
+        snapshot = plans.PlanSnapshot.model_validate(plan)
+        if plan_revision is not None and not compare_digest(
+            snapshot.signup_revision(settings.secret_key.get_secret_value()),
+            plan_revision,
+        ):
+            raise OrderConflict(
+                "This plan changed. Reload and review it before signing up."
+            )
         user = db.scalar(select(User).where(User.email == email))
-        if user is None:
-            user = User(email=email, password_hash="!", name=name, role="client")
-            db.add(user)
-            db.flush()
-        elif user.role != "client" or user.status != "active":
+        order = _latest_signup_order(db, user)
+        if not _signup_eligible(db, user, order):
             return
-        order = db.scalar(
-            select(Order)
-            .where(Order.user_id == user.id)
-            .order_by(Order.id.desc())
-            .limit(1)
-        )
-        confirm_only = user.email_verified_at is not None
-        if order is None and confirm_only:
-            return
-        if order is None or order.status == "rejected":
-            order = Order(user_id=user.id, plan_id=plan.id, primary_domain=domain)
-            db.add(order)
-            db.flush()
-            action = "order.signup"
-        elif order.status == "pending" and order.confirmed_at is None:
-            action = "order.signup_verification_requested"
-        else:
-            return
-        auth.queue_email_token(
+        confirm_only = user is not None and user.email_verified_at is not None
+        digest, expires = auth.queue_token_message(
             db,
             settings,
-            user,
+            email,
+            settings.panel_domain,
             "verify",
-            signup=auth.SignupDetails(
-                order_id=order.id,
-                name=name,
-                plan_id=plan.id,
-                primary_domain=domain,
-                plan_name=f"{plan.name} ({plan.slug})",
-                confirm_only=confirm_only,
-            ),
+            {
+                "name": name,
+                "primary_domain": domain,
+                "plan_name": f"{snapshot.name} ({snapshot.slug})",
+                "confirm_order": confirm_only,
+                "set_password": not confirm_only,
+                "signup": True,
+            },
         )
-        audit(db, action, f"order:{order.id}", user_id=user.id, ip=ip)
+        db.merge(
+            PendingSignup(
+                email=email,
+                name=name,
+                primary_domain=domain,
+                plan_snapshot=snapshot.model_dump(),
+                confirm_only=confirm_only,
+                token_hash=digest,
+                expires_at=expires,
+            )
+        )
+        audit(db, "order.signup_requested", "signup", ip=ip)
+
+
+def _latest_signup_order(db: Session, user: User | None) -> Order | None:
+    if user is None:
+        return None
+    return db.scalar(
+        select(Order).where(Order.user_id == user.id).order_by(Order.id.desc()).limit(1)
+    )
+
+
+def _signup_eligible(db: Session, user: User | None, order: Order | None) -> bool:
+    if user is None:
+        return True
+    if user.role != "client" or user.status != "active":
+        return False
+    if order is not None:
+        return order.status == "rejected" or (
+            order.status == "pending" and order.confirmed_at is None
+        )
+    if user.email_verified_at is None:
+        return True
+    # A legacy signup may have verified its mailbox after migration removed its
+    # unconfirmed order. Let the mailbox owner submit a new order in that case.
+    return (
+        db.scalar(
+            select(AuditLog.id)
+            .where(AuditLog.user_id == user.id, AuditLog.action == "order.signup")
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _pending_signup(db: Session, token: str) -> PendingSignup | None:
+    return db.scalar(
+        select(PendingSignup).where(PendingSignup.token_hash == auth.token_hash(token))
+    )
+
+
+def has_pending_signup(db: Session, token: str) -> bool:
+    with db.begin():
+        return _pending_signup(db, token) is not None
+
+
+def signup_review(db: Session, token: str) -> SignupReview | None:
+    with db.begin():
+        pending = _pending_signup(db, token)
+        if pending is None or pending.expires_at <= auth.utcnow():
+            return None
+        return SignupReview(
+            **plans.PlanTerms.model_validate(pending.plan_snapshot).model_dump(),
+            primary_domain=pending.primary_domain,
+            confirm_only=pending.confirm_only,
+        )
+
+
+def confirm_signup(
+    db: Session,
+    token: str,
+    ip: str,
+    *,
+    password: str | None,
+    authorize: Callable[[], None],
+) -> Literal["unknown", "invalid", "changed", "confirmed"]:
+    # Hold the write lock from lookup through consumption so only the request
+    # that can consume this link can spend an Argon2 slot.
+    with write_transaction(db):
+        now = auth.utcnow()
+        pending = _pending_signup(db, token)
+        auth.charge_attempt(
+            db, "confirm_signup", "client", ip, pending.email if pending else None, now
+        )
+        if pending is None:
+            return "unknown"
+        if pending.expires_at <= now or pending.confirm_only != (password is None):
+            return "invalid"
+        snapshot = plans.PlanSnapshot.model_validate(pending.plan_snapshot)
+        plan = db.get(Plan, snapshot.id)
+        if (
+            plan is None
+            or not plan.is_public
+            or plans.PlanSnapshot.model_validate(plan) != snapshot
+        ):
+            return "changed"
+        user = db.scalar(select(User).where(User.email == pending.email))
+        order = _latest_signup_order(db, user)
+        verified = user is not None and user.email_verified_at is not None
+        if verified != pending.confirm_only or not _signup_eligible(db, user, order):
+            return "invalid"
+        authorize()
+        # Consume the link before hashing. A failed confirmation rolls this back.
+        db.delete(pending)
+        db.flush()
+        if password is not None:
+            with auth.password_hash_slot():
+                password_hash = auth.password_hasher.hash(password)
+            if user is None:
+                user = User(email=pending.email, role="client")
+                db.add(user)
+            user.password_hash = password_hash
+            user.name = pending.name
+            user.email_verified_at = now
+            db.flush()
+            auth.invalidate_client_credentials(db, user.id, now)
+            auth.record_auth_action(db, "auth.verify", user.id, ip)
+        assert user is not None
+        if order is None or order.status == "rejected":
+            order = Order(user_id=user.id)
+            db.add(order)
+        order.plan_id = snapshot.id
+        order.primary_domain = pending.primary_domain
+        order.confirmed_at = now
+        db.flush()
+        audit(db, "order.confirm", f"order:{order.id}", user_id=user.id, ip=ip)
+    return "confirmed"
+
+
+def purge_expired_signups(engine: Engine) -> None:
+    expired = PendingSignup.expires_at <= auth.utcnow()
+    with Session(engine) as db:
+        with db.begin():
+            due = db.scalar(select(PendingSignup.email).where(expired).limit(1))
+        if due is not None:
+            with write_transaction(db):
+                db.execute(delete(PendingSignup).where(expired))
+
+
+async def run_signup_cleanup(engine: Engine, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(purge_expired_signups, engine)
+        except SQLAlchemyError:
+            logger.warning(
+                "Could not purge expired signups. Retrying on the next interval."
+            )
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=SIGNUP_PURGE_INTERVAL)
 
 
 def list_orders(db: Session) -> Sequence[Order]:

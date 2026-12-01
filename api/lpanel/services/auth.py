@@ -9,13 +9,12 @@ from typing import Literal
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
-from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import AuthAttempt, EmailToken, Order, OutboxEmail, Plan, User
+from lpanel.models import AuthAttempt, EmailToken, OutboxEmail, User
 from lpanel.models import Session as LoginSession
 from lpanel.services.audit import audit
 
@@ -43,17 +42,6 @@ class PasswordHashBusy(Exception):
     pass
 
 
-class SignupDetails(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    order_id: int
-    name: str
-    plan_id: int
-    primary_domain: str
-    plan_name: str | None = None
-    confirm_only: bool = False
-
-
 def utcnow() -> datetime:
     # SQLite's DateTime columns store naive UTC.
     return datetime.now(UTC).replace(tzinfo=None)
@@ -64,14 +52,13 @@ def token_hash(token: str) -> str:
 
 
 def charge_attempt(
-    db: Session, action: str, role: Role, ip: str, identity: str, now: datetime
+    db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
 ) -> None:
     # The caller holds SQLite's write lock across the checks and all inserts.
     cutoff = now - RATE_WINDOW
-    buckets = (
-        (f"{role}:{action}:ip", ip),
-        (f"{role}:{action}:identity", token_hash(identity)),
-    )
+    buckets = [(f"{role}:{action}:ip", ip)]
+    if identity is not None:
+        buckets.append((f"{role}:{action}:identity", token_hash(identity)))
     for scope, subject in buckets:
         count = db.scalar(
             select(func.count())
@@ -211,47 +198,55 @@ def email_token_for_delivery(secret_key: str, nonce: str) -> str:
     ).hex()
 
 
-def queue_email_token(
+def queue_token_message(
     db: Session,
     settings: Settings,
-    user: User,
+    email: str,
+    domain: str,
     purpose: EmailPurpose,
-    *,
-    signup: SignupDetails | None = None,
-) -> None:
+    context: dict[str, object],
+) -> tuple[str, datetime]:
     secret_key = settings.secret_key.get_secret_value()
-    domain = settings.admin_domain if user.role == "admin" else settings.panel_domain
-    if not secret_key or not domain or user.email is None:
+    if not secret_key or not domain:
         raise ValueError("Email token delivery is not configured for this user.")
     nonce = token_urlsafe(32)
     expires = utcnow() + EMAIL_TOKEN_LIFETIME
-    db.add(
-        EmailToken(
-            user_id=user.id,
-            kind=purpose,
-            token_hash=token_hash(email_token_for_delivery(secret_key, nonce)),
-            expires_at=expires,
-            signup_details=signup.model_dump() if signup is not None else None,
-        )
-    )
     # The mail worker can derive the bearer from the nonce and the panel secret.
     db.add(
         OutboxEmail(
-            to=user.email,
+            to=email,
             template="verify_email" if purpose == "verify" else "password_reset",
             context={
-                "name": signup.name if signup is not None else user.name,
-                "primary_domain": signup.primary_domain if signup is not None else None,
-                "plan_name": signup.plan_name if signup is not None else None,
-                "confirm_order": signup is not None and signup.confirm_only,
-                "set_password": purpose == "verify"
-                and user.role == "client"
-                and user.email_verified_at is None,
+                **context,
                 "panel_url": f"https://{domain}",
                 "token_nonce": nonce,
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
             },
         )
+    )
+    return token_hash(email_token_for_delivery(secret_key, nonce)), expires
+
+
+def queue_email_token(
+    db: Session, settings: Settings, user: User, purpose: EmailPurpose
+) -> None:
+    if user.email is None:
+        raise ValueError("Email token delivery is not configured for this user.")
+    digest, expires = queue_token_message(
+        db,
+        settings,
+        user.email,
+        settings.admin_domain if user.role == "admin" else settings.panel_domain,
+        purpose,
+        {
+            "name": user.name,
+            "set_password": purpose == "verify"
+            and user.role == "client"
+            and user.email_verified_at is None,
+        },
+    )
+    db.add(
+        EmailToken(user_id=user.id, kind=purpose, token_hash=digest, expires_at=expires)
     )
 
 
@@ -287,8 +282,6 @@ def find_email_token(
     token: str,
     purpose: EmailPurpose,
     now: datetime,
-    *,
-    confirm_order: bool,
 ) -> tuple[User, EmailToken] | None:
     query = (
         select(User, EmailToken)
@@ -296,54 +289,28 @@ def find_email_token(
         .where(
             EmailToken.token_hash == token_hash(token),
             EmailToken.kind == purpose,
+            EmailToken.signup_details.is_(None),
             EmailToken.used_at.is_(None),
             EmailToken.expires_at > now,
             User.role == role,
             User.status == "active",
         )
     )
-    if purpose == "verify" and not confirm_order:
+    if purpose == "verify":
         query = query.where(User.email_verified_at.is_(None))
     elif role == "client":
         query = query.where(User.email_verified_at.is_not(None))
     row = db.execute(query).one_or_none()
-    if row is None:
-        return None
-    user, stored_token = row
-    signup = stored_token.signup_details
-    if confirm_order != (
-        isinstance(signup, dict) and signup.get("confirm_only") is True
-    ):
-        return None
-    return user, stored_token
+    return (row[0], row[1]) if row else None
 
 
-def _apply_signup(
-    db: Session, user: User, data: dict[str, object], now: datetime, ip: str
-) -> bool:
-    try:
-        signup = SignupDetails.model_validate(data)
-    except ValidationError:
-        return False
-    order = db.get(Order, signup.order_id)
-    if order is None or order.user_id != user.id:
-        return False
-    if order.status == "rejected" or not signup.plan_name:
-        # Rejected orders and older links that did not identify a plan can only
-        # verify a mailbox.
-        return not signup.confirm_only
-    if order.status != "pending" or order.confirmed_at is not None:
-        return False
-    plan = db.get(Plan, signup.plan_id)
-    if plan is None or not plan.is_public:
-        return False
-    order.plan_id = signup.plan_id
-    order.primary_domain = signup.primary_domain
-    order.confirmed_at = now
-    if not signup.confirm_only:
-        user.name = signup.name
-    audit(db, "order.confirm", f"order:{order.id}", user_id=user.id, ip=ip)
-    return True
+def invalidate_client_credentials(db: Session, user_id: int, now: datetime) -> None:
+    cancel_sessions(db, user_id)
+    db.execute(
+        update(EmailToken)
+        .where(EmailToken.user_id == user_id, EmailToken.used_at.is_(None))
+        .values(used_at=now)
+    )
 
 
 def redeem_email_token(
@@ -354,21 +321,13 @@ def redeem_email_token(
     *,
     purpose: EmailPurpose,
     password: str | None,
-    confirm_order: bool = False,
 ) -> bool:
-    if confirm_order and (role != "client" or purpose != "verify"):
-        return False
-    requires_password = purpose == "reset" or (role == "client" and not confirm_order)
+    requires_password = purpose == "reset" or role == "client"
     if requires_password != (password is not None):
         return False
     # Release the read transaction before hashing or acquiring the write lock.
     with db.begin():
-        if (
-            find_email_token(
-                db, role, token, purpose, utcnow(), confirm_order=confirm_order
-            )
-            is None
-        ):
+        if find_email_token(db, role, token, purpose, utcnow()) is None:
             return False
     new_hash = None
     if password is not None:
@@ -377,25 +336,18 @@ def redeem_email_token(
 
     with write_transaction(db):
         now = utcnow()
-        found = find_email_token(
-            db, role, token, purpose, now, confirm_order=confirm_order
-        )
+        found = find_email_token(db, role, token, purpose, now)
         if found is None:
             return False
-        user, stored_token = found
+        user, _ = found
         if purpose == "verify":
-            if stored_token.signup_details is not None and not _apply_signup(
-                db, user, stored_token.signup_details, now, ip
-            ):
-                return False
-            if not confirm_order:
-                user.email_verified_at = now
+            user.email_verified_at = now
         if new_hash is not None:
             user.password_hash = new_hash
             cancel_sessions(db, user.id)
         kinds = (
             ("verify", "reset")
-            if purpose == "verify" and role == "client" and not confirm_order
+            if purpose == "verify" and role == "client"
             else (purpose,)
         )
         db.execute(
@@ -407,6 +359,5 @@ def redeem_email_token(
             )
             .values(used_at=now)
         )
-        if not confirm_order:
-            record_auth_action(db, f"auth.{purpose}", user.id, ip)
+        record_auth_action(db, f"auth.{purpose}", user.id, ip)
     return True

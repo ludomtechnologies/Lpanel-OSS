@@ -694,6 +694,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/signup-details": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Signup Details */
+        post: operations["signup_details_api_auth_signup_details_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/verify-email": {
         parameters: {
             query?: never;
@@ -1740,6 +1757,36 @@ export interface components {
             /** Slug */
             slug: string;
         };
+        /** PublicPlanDetailView */
+        PublicPlanDetailView: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Currency */
+            currency: string;
+            /** Description */
+            description: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Features */
+            features: string[];
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Signup Revision */
+            signup_revision?: string | null;
+            /** Slug */
+            slug: string;
+        };
         /** PublicPlanView */
         PublicPlanView: {
             /** Bandwidth Gb */
@@ -1853,10 +1900,40 @@ export interface components {
             name: string;
             /** Password */
             password?: string | null;
+            /** Plan Revision */
+            plan_revision?: string | null;
             /** Plan Slug */
             plan_slug: string;
             /** Primary Domain */
             primary_domain: string;
+        };
+        /** SignupReview */
+        SignupReview: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Confirm Only */
+            confirm_only: boolean;
+            /** Currency */
+            currency: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Primary Domain */
+            primary_domain: string;
+            /** Slug */
+            slug: string;
         };
         /** SiteAliases */
         SiteAliases: {
@@ -2012,6 +2089,11 @@ export interface components {
         VerifyEmailRequest: {
             /** Password */
             password?: string | null;
+            /**
+             * Signup
+             * @default false
+             */
+            signup?: boolean;
             /**
              * Token
              * Format: password
@@ -3534,6 +3616,39 @@ export interface operations {
             };
         };
     };
+    signup_details_api_auth_signup_details_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignupReview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     verify_email_api_auth_verify_email_post: {
         parameters: {
             query?: never;
@@ -4027,7 +4142,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublicPlanView"];
+                    "application/json": components["schemas"]["PublicPlanDetailView"];
                 };
             };
             /** @description Validation Error */
@@ -4044,8 +4159,8 @@ export interface operations {
     signup_api_public_signup_post: {
         parameters: {
             query?: never;
-            header?: {
-                "X-CSRF-Token"?: string | null;
+            header: {
+                "X-CSRF-Token": string;
             };
             path?: never;
             cookie?: never;

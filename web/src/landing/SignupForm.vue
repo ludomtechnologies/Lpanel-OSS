@@ -5,7 +5,11 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '../shared/api/panel'
 import { useLandingApi } from './api'
 
-const { slug, csrfToken } = defineProps<{ slug: string; csrfToken: string }>()
+const { slug, planRevision, csrfToken } = defineProps<{
+  slug: string
+  planRevision: string
+  csrfToken: string
+}>()
 const api = useLandingApi()
 const router = useRouter()
 const name = ref('')
@@ -22,8 +26,10 @@ function signupError(failure: unknown) {
     switch (failure.status) {
       case 403: return 'Could not verify the signup request. Reload the page and try again.'
       case 404: return 'This plan is no longer available.'
+      case 409: return 'This plan changed. Reload the page and review it before signing up.'
       case 422: return 'Check your signup details and try again.'
       case 429: return 'Too many signup attempts. Try again later.'
+      case 503: return failure.message || 'Signup email is currently unavailable.'
     }
   }
   return 'Could not submit your signup. Please try again.'
@@ -43,6 +49,7 @@ async function submit() {
       email: email.value,
       primary_domain: primaryDomain.value,
       plan_slug: slug,
+      plan_revision: planRevision,
       honeypot: honeypot.value,
     }, csrfToken, controller.signal)
     if (controller.signal.aborted) return

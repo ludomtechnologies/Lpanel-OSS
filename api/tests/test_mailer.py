@@ -25,9 +25,9 @@ from typer.testing import CliRunner
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.main import create_app
-from lpanel.models import EmailToken, OutboxEmail, User
+from lpanel.models import EmailToken, Order, OutboxEmail, Plan, User
 from lpanel.routers.dependencies import CSRF_HEADER
-from lpanel.services import auth, mailer
+from lpanel.services import auth, mailer, orders
 from lpanel.services.admin import create_admin
 
 
@@ -214,29 +214,50 @@ def test_signup_mail_identifies_order_and_confirmation_action(
 ) -> None:
     email = "client@example.test"
     domain = "hosted.example.test"
-    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
-        client = User(
-            email=email,
-            name="Client",
-            password_hash="unused",
-            role="client",
-            email_verified_at=auth.utcnow() if confirm_only else None,
-        )
-        session.add(client)
-        session.flush()
-        auth.queue_email_token(
+    with Session(db.create_db_engine(settings.db_url)) as session:
+        with session.begin():
+            plan = Plan(
+                slug="starter",
+                name="Starter",
+                description="",
+                price_cents=0,
+                currency="USD",
+                period="monthly",
+                disk_mb=500,
+                bandwidth_gb=4,
+                max_sites=1,
+                max_databases=0,
+                is_public=True,
+            )
+            session.add(plan)
+            if confirm_only:
+                user = User(
+                    email=email,
+                    name="Client",
+                    password_hash="unused",
+                    role="client",
+                    email_verified_at=auth.utcnow(),
+                )
+                session.add(user)
+                session.flush()
+                session.add(
+                    Order(
+                        user_id=user.id,
+                        plan_id=plan.id,
+                        primary_domain=domain,
+                        status="rejected",
+                    )
+                )
+        orders.signup(
             session,
             settings,
-            client,
-            "verify",
-            signup=auth.SignupDetails(
-                order_id=1,
-                name=client.name,
-                plan_id=2,
-                primary_domain=domain,
-                plan_name="Starter (starter)",
-                confirm_only=confirm_only,
-            ),
+            name="Client",
+            email=email,
+            plan_slug="starter",
+            plan_revision=None,
+            domain=domain,
+            honeypot="",
+            ip="192.0.2.1",
         )
     assert process(settings, tmp_path / "mail.lock")
     _, _, message = smtp.attempts.get_nowait()
@@ -248,7 +269,7 @@ def test_signup_mail_identifies_order_and_confirmation_action(
         assert ("set your password" in body) is not confirm_only
     action = "confirm-order" if confirm_only else "verify-email"
     link = next(line for line in text.splitlines() if line.startswith("https://"))
-    assert link.startswith(f"https://{settings.panel_domain}/{action}#token=")
+    assert link.startswith(f"https://{settings.panel_domain}/{action}#signup=")
     assert f'href="{link}"' in html
 
 

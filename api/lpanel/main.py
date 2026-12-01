@@ -65,6 +65,7 @@ def create_app(
             mailer.supervise_worker(engine, database_path, settings, stop)
         )
         license_worker = asyncio.create_task(licensing.run(stop))
+        signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
         try:
             yield
         finally:
@@ -79,7 +80,7 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
-                await asyncio.gather(mail_worker, license_worker)
+                await asyncio.gather(mail_worker, license_worker, signup_cleanup)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
