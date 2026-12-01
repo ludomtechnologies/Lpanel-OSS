@@ -1,0 +1,69 @@
+from datetime import datetime
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
+
+from lpanel.models import Plan, User
+from lpanel.routers.dependencies import Db, client_ip, require_admin
+from lpanel.routers.plans import PublicPlanView
+from lpanel.services import plans
+
+PLAN_BODY_LIMIT = 16 * 1024
+
+router = APIRouter(prefix="/plans")
+PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]
+AdminUser = Annotated[User, Depends(require_admin)]
+
+
+class AdminPlanView(PublicPlanView):
+    id: int
+    is_public: bool
+    sort_order: int
+    created_at: datetime
+
+
+@router.get("", dependencies=[Depends(require_admin)])
+def list_plans(db: Db) -> list[AdminPlanView]:
+    return [AdminPlanView.model_validate(plan) for plan in plans.list_plans(db)]
+
+
+@router.get("/{id}", dependencies=[Depends(require_admin)])
+def get_plan(id: PlanId, db: Db) -> AdminPlanView:
+    plan = db.get(Plan, id)
+    if plan is None:
+        raise HTTPException(404, "Plan not found.")
+    return AdminPlanView.model_validate(plan)
+
+
+@router.post("", status_code=201, max_body_size=PLAN_BODY_LIMIT)
+def create_plan(
+    data: plans.PlanCreate, request: Request, db: Db, user: AdminUser
+) -> AdminPlanView:
+    try:
+        plan = plans.create_plan(db, data, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return AdminPlanView.model_validate(plan)
+
+
+@router.patch("/{id}", max_body_size=PLAN_BODY_LIMIT)
+def update_plan(
+    id: PlanId, data: plans.PlanUpdate, request: Request, db: Db, user: AdminUser
+) -> AdminPlanView:
+    try:
+        plan = plans.update_plan(db, id, data, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if plan is None:
+        raise HTTPException(404, "Plan not found.")
+    return AdminPlanView.model_validate(plan)
+
+
+@router.delete("/{id}", status_code=204)
+def delete_plan(id: PlanId, request: Request, db: Db, user: AdminUser) -> None:
+    try:
+        deleted = plans.delete_plan(db, id, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "Plan not found.")

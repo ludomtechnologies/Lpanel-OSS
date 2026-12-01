@@ -11,6 +11,7 @@ const schema = execFileSync('uv', [
 
 const types = await openapiTS(JSON.parse(schema), {
   alphabetize: true,
+  defaultNonNullable: false,
   transform(parameter, { path }) {
     // A URL can carry the full integer as decimal text without rounding it in JavaScript.
     if (path?.includes('/parameters/path/') && parameter.type === 'integer' && parameter.maximum > Number.MAX_SAFE_INTEGER) {

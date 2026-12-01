@@ -77,6 +77,7 @@ class AuthAttempt(Base):
 
 class Plan(Base):
     __tablename__ = "plans"
+    __table_args__ = ({"sqlite_autoincrement": True},)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     slug: Mapped[str] = mapped_column(unique=True)

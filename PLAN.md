@@ -280,7 +280,7 @@ Added in M12–M17:
 - [ ] **T6.5 System and updates API (admin)**
   System info, service status and restart, `POST /api/admin/system/rebuild`. Updates: `GET /api/admin/updates` returns `update-status.json` plus the current version. `POST /api/admin/updates/check` calls agent `update.check`. `POST /api/admin/updates/apply` calls agent `update.apply`. The UI then polls `/api/health` until the version changes.
 
-- [ ] **T6.6 Plans API**
+- [x] **T6.6 Plans API**
   Admin CRUD under `/api/admin/plans`. `GET /api/public/plans` and `GET /api/public/plans/{slug}` return only `is_public` plans, ordered by `sort_order`, without internal fields. `GET /api/public/site` returns the brand name and the panel URL for the landing page.
 
 - [ ] **T6.7 Signup and orders**
@@ -685,3 +685,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.4) Reconcile the site API's recorded certificate status with certificates installed or renewed directly by the agent, including scheduled renewal and alias-driven reissuance.
 - (from T6.4 review, for T6.2) **P3 — A same-second site replacement can inherit an old SSL job.** Give recreated sites a non-reusable identity when adding site creation and deletion.
 - (from T6.4 review) **P3 — Reconciliation discards the original issuance error.** Preserve the sanitized error when receipt recovery confirms that the agent did not install a certificate for the job.
+- (from T6.6 review) **P3 — JavaScript clients can round large plan values.** The generated TypeScript types use `number` for prices, quotas, and sort orders that can exceed `Number.MAX_SAFE_INTEGER` in magnitude. Use JavaScript-safe bounds or transport larger values as decimal strings.
+- (from T6.6 review) **P3 — Migration 0006 fails on legacy JSON null in plan features.** Handle unexpected JSON shapes explicitly and identify the affected plan in the migration error.

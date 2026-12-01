@@ -15,7 +15,7 @@ from lpanel.agent import AgentClient
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.middleware import PanelIngress
-from lpanel.routers import admin, auth, client
+from lpanel.routers import admin, auth, client, public
 from lpanel.routers.dependencies import has_host
 from lpanel.services import mailer, ssl
 from lpanel.services.jobs import JobHandler, run_worker
@@ -76,6 +76,7 @@ def create_app(
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
+    app.include_router(public.router)
 
     @app.middleware("http")
     async def protect_panel_api(
@@ -89,7 +90,9 @@ def create_app(
                 {"detail": "Administrator host required."}, status_code=403
             )
         response = await call_next(request)
-        if path.startswith(("/api/auth/", "/api/admin/", "/api/client/")):
+        if path == "/api/public/plans" or path.startswith(
+            ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/plans/")
+        ):
             response.headers["Cache-Control"] = "no-store"
         return response
 
