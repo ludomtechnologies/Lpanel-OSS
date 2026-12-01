@@ -1,0 +1,3924 @@
+use std::{
+    collections::HashMap,
+    future::Future,
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt, chown, symlink},
+        process::ExitStatusExt,
+    },
+    path::PathBuf,
+    pin::Pin,
+    process::{ExitStatus, Output},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use lpanel_proto::validate::{
+    AppInstallSchedule, AppInstallSite, AppInstallTarget, WordPressSchedule,
+};
+use nix::unistd::geteuid;
+use ring::digest::digest;
+use tokio::sync::{Notify, oneshot};
+
+use super::*;
+use crate::{
+    command::{CommandRunner, RealRunner, test_support::HostedServices},
+    database::tests::FakeSession,
+    fs_root::FsRoot,
+};
+
+const PASSWORD: &str = "a password for tests";
+const ARCHIVE: &[u8] = b"fake release archive";
+const DOCROOT: &str = "home/alice/web/example.com/public_html";
+const SITE: &str = "home/alice/web/example.com";
+const VHOST: &str = "etc/nginx/lpanel/sites/example.com.conf";
+const RECIPE: &str = include_str!("../../recipes/fixtures/engine.toml");
+const PLAN_LIMITS: lpanel_proto::validate::AppQueueLimits =
+    lpanel_proto::validate::AppQueueLimits {
+        memory_mb: 192,
+        cpu_percent: 40,
+        tasks_max: 19,
+    };
+const CORE_ZIP_URL: &str = "https://downloads.wordpress.org/release/fr_FR/wordpress-7.1.zip";
+const PLUGIN_ZIP_URL: &str = "https://downloads.wordpress.org/plugin/litespeed-cache.7.9.4.zip";
+const PLUGIN_CHECKSUM_URL: &str =
+    "https://downloads.wordpress.org/plugin-checksums/litespeed-cache/7.9.4.json";
+const CORE_ZIP: &[u8] = b"fixture core zip";
+const PLUGIN_FILE: &str = "litespeed-cache/litespeed-cache.php";
+const PLUGIN_ZIP: &[u8] = b"fixture plugin zip";
+const PACKAGE_MANIFEST: &[u8] = b"fixture plugin manifest";
+const WORDPRESS_ARCHIVE_URL: &str = "https://fr.wordpress.org/wordpress-7.0-fr_FR.tar.gz";
+const LONG_WORDPRESS_PATH: &str = concat!(
+    "wp-includes/blocks/fixture/",
+    "a-very-long-wordpress-core-filename-that-must-be-kept-in-full-during-tar-extraction.php"
+);
+
+fn wordpress_archive() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let root = tempfile::tempdir().unwrap();
+        let wordpress = root.path().join("wordpress");
+        let long_path = wordpress.join(LONG_WORDPRESS_PATH);
+        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
+        fs::write(long_path, b"long filename fixture").unwrap();
+        fs::write(wordpress.join("index.php"), b"fixture").unwrap();
+        fs::create_dir_all(wordpress.join("wp-content/plugins")).unwrap();
+        fs::write(wordpress.join("wp-content/index.php"), b"bundled content").unwrap();
+        let archive = std::process::Command::new("/usr/bin/tar")
+            .args([
+                "--format=pax",
+                "--create",
+                "--gzip",
+                "--file=-",
+                "wordpress",
+            ])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(archive.status.success());
+        archive.stdout
+    })
+}
+const JOOMLA_VERSION: &str = "5.4.10";
+const JOOMLA_ARCHIVE: &str = "Joomla_5.4.10-Stable-Full_Package.tar.gz";
+const JOOMLA_URL: &str = "https://github.com/joomla/joomla-cms/releases/download/5.4.10/Joomla_5.4.10-Stable-Full_Package.tar.gz";
+
+#[derive(Clone, Copy, Default)]
+enum Failure {
+    #[default]
+    None,
+    Checksum,
+    JoomlaInstall,
+    JoomlaMissingAdmin,
+    JoomlaUpdate,
+    JoomlaUpdateNoCompletion,
+    JoomlaUpdateChecksum,
+    JoomlaPublish,
+    JoomlaPrivatePaths,
+    Nginx,
+    WriterSymlink,
+    LaravelMigration,
+    LaravelPlatform,
+    WordPressArchiveChecksum,
+    WordPressMissingChecksum,
+    WordPressFilesChecksum,
+    CoreZipMismatch,
+    PluginZipMismatch,
+    UntrustedPluginOffer,
+    MixedPluginOffers,
+    DatabaseUpgradeTimeout,
+    ExtractedPluginMismatch,
+    CoreScopeUnsettled,
+}
+
+struct Runner {
+    services: HostedServices,
+    root: PathBuf,
+    calls: Mutex<Vec<Command>>,
+    cron_gate: Mutex<Option<CronGate>>,
+    reload_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    cron_scope_active: AtomicBool,
+    queue: Mutex<FakeArtisan>,
+    scheduler: Mutex<FakeArtisan>,
+    queue_stop_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    wordpress_update_started: Mutex<Option<oneshot::Sender<()>>>,
+    wordpress_probe_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    expect_wordpress_schedule_lock: AtomicBool,
+    wordpress_stop_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    wordpress_stopped: Notify,
+    refuse_scope_stop: AtomicBool,
+    failure: Failure,
+    joomla_database: Mutex<Vec<u8>>,
+    restore_blocked: AtomicBool,
+}
+
+#[derive(Default)]
+struct FakeArtisan {
+    hold_workers: bool,
+    start_times_out: bool,
+    stop_fails: bool,
+    active: HashMap<String, PathBuf>,
+    launches: usize,
+}
+
+struct CronGate {
+    site: &'static str,
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+impl Runner {
+    fn artisan_jobs(&self, unit: &str) -> Option<&Mutex<FakeArtisan>> {
+        if unit.starts_with("lpanel-queue-") || unit.starts_with("lpanel-laravel-queue-") {
+            Some(&self.queue)
+        } else if unit.starts_with("lpanel-laravel-schedule-") {
+            Some(&self.scheduler)
+        } else {
+            None
+        }
+    }
+
+    fn check_php_config(&self, argv: &[&str]) {
+        let php = argv
+            .iter()
+            .position(|arg| *arg == "/usr/bin/php8.3")
+            .unwrap();
+        assert_eq!(argv[php + 1], "-c");
+        assert_eq!(
+            Path::new(argv[php + 2]),
+            self.root.join("etc/php/8.3/fpm/php.ini")
+        );
+        let scan = format!(
+            "PHP_INI_SCAN_DIR={}",
+            self.root.join("etc/php/8.3/fpm/conf.d").display()
+        );
+        assert!(
+            argv.iter()
+                .any(|arg| arg.strip_prefix("--setenv=").unwrap_or(arg) == scan)
+        );
+        assert!(!argv.contains(&"/usr/bin/php"));
+    }
+
+    fn checking_new_project(&self, published: bool) -> bool {
+        let path = self
+            .root
+            .join("var/lib/lpanel-agent/app-install-pending/alice.json");
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        let pending: Value = serde_json::from_slice(&bytes).unwrap();
+        let Some(id) = pending["project"]
+            .as_str()
+            .filter(|_| pending["path"] == "/")
+        else {
+            return false;
+        };
+        let project = format!(".lpanel-app-{id}");
+        let Ok(vhost) = fs::read_to_string(self.root.join(VHOST)) else {
+            return false;
+        };
+        let uses_project = vhost.contains(&format!("/{project}/public;"));
+        if uses_project {
+            assert_eq!(self.root.join(SITE).join(&project).exists(), published);
+            assert!(!self.root.join(DOCROOT).join("public/index.php").exists());
+        }
+        uses_project
+    }
+}
+
+impl CommandRunner for Runner {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(command.clone());
+            let argv: Vec<_> = command
+                .args
+                .iter()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            let mut output = Output {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            match command.program.to_str().unwrap() {
+                "/usr/bin/systemd-run"
+                    if !argv.contains(&"--scope") && argv.contains(&"schedule:run") =>
+                {
+                    let workdir = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--working-directory="))
+                        .unwrap();
+                    let owner = fs::metadata(workdir)?;
+                    assert!(argv.contains(&format!("--uid={}", owner.uid()).as_str()));
+                    assert!(argv.contains(&format!("--gid={}", owner.gid()).as_str()));
+                    assert!(argv.contains(&"--property=NoNewPrivileges=yes"));
+                    assert!(argv.contains(&"--property=MemoryMax=192M"));
+                    assert!(argv.contains(&"--property=CPUQuota=40%"));
+                    assert!(argv.contains(&"--property=TasksMax=19"));
+                    assert!(argv.contains(&"--property=Type=exec"));
+                    assert!(argv.contains(&"--property=ExitType=cgroup"));
+                    self.check_php_config(&argv);
+                    let unit = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--unit="))
+                        .unwrap();
+                    let gate = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--property=ConditionPathExists="))
+                        .map(PathBuf::from)
+                        .unwrap();
+                    assert!(gate.is_file());
+                    assert!(Path::new(workdir).join(".env").is_file());
+                    let mut jobs = self.artisan_jobs(unit).unwrap().lock().unwrap();
+                    jobs.launches += 1;
+                    if jobs.hold_workers || jobs.start_times_out {
+                        jobs.active.insert(unit.to_owned(), gate);
+                    }
+                    if jobs.start_times_out {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "start outcome unknown",
+                        ));
+                    }
+                }
+                "/usr/bin/systemd-run" => {
+                    let cwd = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--chdir="))
+                        .unwrap();
+                    let cwd = Path::new(cwd);
+                    assert!(argv.contains(&"--scope"));
+                    assert!(argv.contains(&"--no-new-privs"));
+                    assert!(argv.contains(&"--clear-groups"));
+                    assert!(argv.iter().any(|arg| arg.starts_with("--reuid=")));
+                    assert!(
+                        argv.iter()
+                            .any(|arg| arg.starts_with("--property=MemoryMax="))
+                    );
+                    assert!(
+                        argv.iter()
+                            .any(|arg| arg.starts_with("--property=RuntimeMaxSec="))
+                    );
+                    // These are accepted by Bookworm's systemd 252 scope API.
+                    assert_eq!(
+                        argv.iter()
+                            .filter_map(|arg| arg.strip_prefix("--property=")?.split_once('='))
+                            .map(|(name, _)| name)
+                            .collect::<Vec<_>>(),
+                        ["MemoryMax", "RuntimeMaxSec", "TasksMax", "TimeoutStopSec"]
+                    );
+                    assert!(!format!("{command:?}").contains(PASSWORD));
+                    if argv.contains(&"/usr/bin/curl") {
+                        use std::io::Write as _;
+                        assert!(argv.contains(&"--max-time"));
+                        let mut file = command.output_file().unwrap();
+                        let url = *argv.last().unwrap();
+                        let expected = if matches!(self.failure, Failure::Checksum) {
+                            HEXLOWER.encode(&[0; 32])
+                        } else {
+                            HEXLOWER.encode(digest(&SHA256, ARCHIVE).as_ref())
+                        };
+                        if url.starts_with("https://api.wordpress.org/")
+                            || url.starts_with("https://downloads.wordpress.org/")
+                        {
+                            let may_download_as_site = url == CORE_ZIP_URL || url == PLUGIN_ZIP_URL;
+                            let vendor = argv.contains(&"--reuid=65534");
+                            if may_download_as_site && !vendor {
+                                let owner = fs::metadata(self.root.join(DOCROOT))?;
+                                assert!(
+                                    argv.contains(&format!("--reuid={}", owner.uid()).as_str())
+                                );
+                                assert!(
+                                    argv.contains(&format!("--regid={}", owner.gid()).as_str())
+                                );
+                            } else {
+                                assert!(vendor);
+                                assert!(argv.contains(&"--regid=65534"));
+                            }
+                            assert!(!argv.contains(&"--location"));
+                            assert_eq!(cwd, Path::new("/"));
+                            if url.starts_with("https://api.wordpress.org/core/version-check/1.7/")
+                            {
+                                assert_eq!(
+                                    url,
+                                    "https://api.wordpress.org/core/version-check/1.7/?version=7.0&locale=fr_FR"
+                                );
+                                write!(
+                                    file,
+                                    "{}",
+                                    json!({"offers": [{
+                                        "response": "upgrade", "locale": "fr_FR", "version": "7.1",
+                                        "download": CORE_ZIP_URL
+                                    }]})
+                                )?;
+                            } else if url.starts_with("https://api.wordpress.org/plugins/info/1.2/")
+                            {
+                                write!(
+                                    file,
+                                    "{}",
+                                    json!({
+                                        "slug": "litespeed-cache", "version": "7.9.4",
+                                        "download_link": PLUGIN_ZIP_URL,
+                                    })
+                                )?;
+                            } else if url == format!("{CORE_ZIP_URL}.sha1") {
+                                let sum = digest(&SHA1_FOR_LEGACY_USE_ONLY, CORE_ZIP);
+                                writeln!(file, "{}", HEXLOWER.encode(sum.as_ref()))?;
+                            } else if url == CORE_ZIP_URL {
+                                assert!(!vendor);
+                                file.write_all(CORE_ZIP)?;
+                                if matches!(self.failure, Failure::CoreZipMismatch) {
+                                    file.write_all(b"tampered")?;
+                                }
+                            } else if url == PLUGIN_CHECKSUM_URL {
+                                file.write_all(PACKAGE_MANIFEST)?;
+                            } else {
+                                assert_eq!(url, PLUGIN_ZIP_URL);
+                                file.write_all(PLUGIN_ZIP)?;
+                            }
+                            return Ok(output);
+                        }
+                        if !url.starts_with(WORDPRESS_ARCHIVE_URL) {
+                            let owner = fs::metadata(self.root.join(DOCROOT))?;
+                            assert!(argv.contains(&format!("--reuid={}", owner.uid()).as_str()));
+                            assert!(argv.contains(&format!("--regid={}", owner.gid()).as_str()));
+                        }
+                        if url.starts_with(WORDPRESS_ARCHIVE_URL) {
+                            assert!(argv.contains(&"--reuid=65534"));
+                            assert!(argv.contains(&"--regid=65534"));
+                            if url == format!("{WORDPRESS_ARCHIVE_URL}.sha1") {
+                                assert!(argv.contains(&"--fsize=8192:8192"));
+                                if matches!(self.failure, Failure::WordPressMissingChecksum) {
+                                    output.status = ExitStatus::from_raw(22 << 8);
+                                } else {
+                                    let sum =
+                                        digest(&SHA1_FOR_LEGACY_USE_ONLY, wordpress_archive());
+                                    writeln!(file, "{}", HEXLOWER.encode(sum.as_ref()))?;
+                                }
+                            } else {
+                                assert_eq!(url, WORDPRESS_ARCHIVE_URL);
+                                assert!(argv.contains(&"--fsize=134217728:134217728"));
+                                file.write_all(wordpress_archive())?;
+                                if matches!(self.failure, Failure::WordPressArchiveChecksum) {
+                                    file.write_all(b"changed archive bytes")?;
+                                }
+                            }
+                        } else if url.ends_with(".sha256") {
+                            assert!(argv.contains(&"--fsize=8192:8192"));
+                            writeln!(file, "{expected} *fixture.tar.gz")?;
+                        } else if url.starts_with("https://api.github.com") {
+                            assert!(argv.contains(&"--fsize=131072:131072"));
+                            let release = if url.ends_with("/5.4.11") {
+                                let mut release: Value = serde_json::from_str(include_str!(
+                                    "../../recipes/fixtures/joomla-update-release.json"
+                                ))
+                                .unwrap();
+                                let digest =
+                                    if matches!(self.failure, Failure::JoomlaUpdateChecksum) {
+                                        "0".repeat(64)
+                                    } else {
+                                        expected
+                                    };
+                                release["assets"][0]["digest"] = json!(format!("sha256:{digest}"));
+                                release
+                            } else {
+                                assert_eq!(
+                                    url,
+                                    "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10"
+                                );
+                                json!({
+                                    "draft": false,
+                                    "prerelease": false,
+                                    "assets": [{
+                                        "name": JOOMLA_ARCHIVE,
+                                        "browser_download_url": JOOMLA_URL,
+                                        "digest": format!("sha256:{expected}"),
+                                    }],
+                                })
+                            };
+                            write!(file, "{release}")?;
+                        } else {
+                            assert!(argv.contains(&"--fsize=134217728:134217728"));
+                            assert!(
+                                url == JOOMLA_URL
+                                    || url.ends_with("/fixture.tar.gz")
+                                    || url.ends_with("/Joomla_5.4.11-Stable-Update_Package.zip")
+                            );
+                            file.write_all(ARCHIVE)?;
+                        }
+                    } else if argv.contains(&"/usr/bin/tar") {
+                        let index = argv.iter().position(|arg| *arg == "/usr/bin/tar").unwrap();
+                        let archive =
+                            argv[argv.iter().position(|arg| *arg == "--file").unwrap() + 1];
+                        let bytes = fs::read(archive)?;
+                        if bytes.as_slice() != ARCHIVE {
+                            assert_eq!(bytes, wordpress_archive());
+                            let owner = fs::metadata(cwd)?;
+                            let archive_stat = fs::metadata(archive)?;
+                            let staging = Path::new(archive).parent().unwrap();
+                            assert_eq!(staging, cwd.parent().unwrap());
+                            assert_eq!(archive_stat.uid(), geteuid().as_raw());
+                            assert_eq!(archive_stat.gid(), owner.gid());
+                            assert_eq!(archive_stat.mode() & 0o777, 0o440);
+                            assert_eq!(fs::metadata(staging)?.mode() & 0o777, 0o710);
+                            assert!(argv.contains(&format!("--reuid={}", owner.uid()).as_str()));
+                            assert!(argv.contains(&"--strip-components=1"));
+                            assert!(
+                                std::process::Command::new(argv[index])
+                                    .args(&argv[index + 1..])
+                                    .current_dir(cwd)
+                                    .status()?
+                                    .success()
+                            );
+                            return Ok(output);
+                        }
+                        let commands = self.calls.lock().unwrap();
+                        if let Some(download) = commands.iter().find(|command| {
+                            command.args.last().is_some_and(|arg| arg == JOOMLA_URL)
+                        }) {
+                            use std::os::unix::fs::FileExt;
+
+                            // Even a writer holding the old download descriptor cannot
+                            // replace the verified bytes that extraction opens.
+                            let download = download.output_file().unwrap();
+                            download.write_all_at(b"changed release archive", 0)?;
+                            let verified = fs::metadata(archive)?;
+                            assert_ne!(verified.ino(), download.metadata()?.ino());
+                            assert_eq!(verified.uid(), geteuid().as_raw());
+                            assert_eq!(verified.mode() & 0o777, 0o440);
+                        }
+                        assert_eq!(fs::read(archive)?, ARCHIVE);
+                        fs::create_dir(cwd.join("public"))?;
+                        if geteuid().is_root() {
+                            let owner = fs::metadata(cwd)?;
+                            chown(cwd.join("public"), Some(owner.uid()), Some(owner.gid()))?;
+                        }
+                        fs::write(cwd.join("public/index.php"), b"fixture")?;
+                        fs::create_dir(cwd.join("installation"))?;
+                        if matches!(self.failure, Failure::WriterSymlink) {
+                            symlink(self.root.join("outside"), cwd.join(".env"))?;
+                        }
+                    } else if argv
+                        .iter()
+                        .any(|arg| arg.ends_with("/laravel-composer.php"))
+                    {
+                        let project_args = &argv[argv.len() - 3..];
+                        assert_eq!(project_args[1], "^12.0");
+                        assert_eq!(project_args[2], "8.3");
+                        self.check_php_config(&argv);
+                        let launcher = Path::new(project_args[0]);
+                        assert_eq!(launcher.parent(), cwd.parent());
+                        assert_eq!(fs::metadata(launcher)?.mode() & 0o777, 0o440);
+                        assert_eq!(
+                            fs::read(launcher)?,
+                            include_bytes!("../../recipes/laravel-composer.php")
+                        );
+                        if matches!(self.failure, Failure::LaravelPlatform) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                            output.stderr = b"PHP platform requirement failed".to_vec();
+                            return Ok(output);
+                        }
+                        fs::create_dir(cwd.join("public"))?;
+                        if geteuid().is_root() {
+                            let owner = fs::metadata(cwd)?;
+                            chown(cwd.join("public"), Some(owner.uid()), Some(owner.gid()))?;
+                        }
+                        fs::write(cwd.join("public/index.php"), b"laravel")?;
+                        output.stdout = b"LPANEL_LARAVEL_VERSION=v12.0.1\n".to_vec();
+                    } else if argv.contains(&"/usr/bin/cp") {
+                        let source = Path::new(argv[argv.len() - 2]);
+                        copy_tree(source, cwd)?;
+                    } else if argv.contains(&"/usr/bin/mariadb-dump") {
+                        assert!(argv.contains(&"--single-transaction"));
+                        assert!(argv.contains(&"--add-drop-database"));
+                        assert_eq!(argv.last(), Some(&"alice_store"));
+                        let options = argv
+                            .iter()
+                            .find_map(|arg| arg.strip_prefix("--defaults-file="))
+                            .unwrap();
+                        assert!(fs::read_to_string(options)?.contains("user=alice_store"));
+                        assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
+                        command
+                            .output_file()
+                            .unwrap()
+                            .write_all(&self.joomla_database.lock().unwrap())?;
+                    } else if argv.contains(&"/usr/bin/mariadb") {
+                        assert!(argv.contains(&"--binary-mode"));
+                        assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
+                        let dump = command.input_file().unwrap();
+                        assert_eq!(dump.metadata()?.mode() & 0o777, 0o600);
+                        let mut database = self.joomla_database.lock().unwrap();
+                        database.clear();
+                        if self.restore_blocked.load(Ordering::Relaxed) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            (&*dump).read_to_end(&mut database)?;
+                        }
+                    } else if argv.contains(&"/usr/bin/rm") {
+                        fs::remove_dir(cwd.join(argv.last().unwrap()))?;
+                    } else if argv.contains(&"/usr/bin/unzip") {
+                        assert!(argv.contains(&"--reuid=65534"));
+                        let archive = Path::new(argv.last().unwrap());
+                        assert_eq!(fs::metadata(archive)?.mode() & 0o777, 0o444);
+                        assert_eq!(fs::metadata(archive)?.uid(), geteuid().as_raw());
+                        assert_eq!(archive.parent(), cwd.parent());
+                        match fs::read(archive)?.as_slice() {
+                            CORE_ZIP => {
+                                let root = cwd.join("wordpress");
+                                fs::create_dir_all(root.join("wp-includes"))?;
+                                fs::create_dir_all(root.join("wp-admin"))?;
+                                fs::create_dir_all(root.join("wp-content"))?;
+                                fs::write(root.join("index.php"), b"new core")?;
+                                fs::write(root.join("wp-includes/version.php"), b"new version")?;
+                                fs::write(root.join("wp-login.php"), b"new login")?;
+                                fs::write(
+                                    root.join("wp-content/index.php"),
+                                    b"new bundled content",
+                                )?;
+                                fs::write(root.join("wp-config.php"), b"new bundled config")?;
+                            }
+                            PLUGIN_ZIP => {
+                                let plugin = cwd.join("litespeed-cache");
+                                fs::create_dir(&plugin)?;
+                                fs::write(plugin.join("litespeed-cache.php"), b"new plugin")?;
+                            }
+                            _ => panic!("unzip received an unverified archive"),
+                        }
+                    } else if let Some(index) = argv.iter().position(|arg| *arg == "extension=zip")
+                    {
+                        assert!(argv.contains(&"--reuid=65534"));
+                        assert_eq!(cwd, Path::new("/"));
+                        assert!(argv.contains(&"-n"));
+                        assert!(argv[index + 2].contains("ZipArchive::CHECKCONS"));
+                        assert!(!argv[index + 2].contains("WP_CLI"));
+                        let archive = Path::new(argv[index + 5]);
+                        assert_eq!(fs::metadata(archive)?.mode() & 0o777, 0o444);
+                        assert_eq!(fs::metadata(archive)?.uid(), geteuid().as_raw());
+                        if argv[index + 4] == "core" {
+                            assert_eq!(fs::read(archive)?, CORE_ZIP);
+                            output.stdout =
+                                br#"["index.php","wp-admin","wp-includes","wp-login.php"]"#
+                                    .to_vec();
+                        } else if argv[index + 4] == "extracted" {
+                            let core = fs::read(archive)? == CORE_ZIP;
+                            let path = Path::new(argv[index + 6]);
+                            assert!(
+                                path.join(if core {
+                                    "wordpress/index.php"
+                                } else {
+                                    PLUGIN_FILE
+                                })
+                                .is_file()
+                            );
+                            if !core && matches!(self.failure, Failure::ExtractedPluginMismatch) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else {
+                            assert_eq!(argv[index + 4], "plugin");
+                            assert_eq!(fs::read(archive)?, PLUGIN_ZIP);
+                            assert_eq!(fs::read(argv[index + 8])?, PACKAGE_MANIFEST);
+                            if matches!(self.failure, Failure::PluginZipMismatch) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        }
+                    } else if let Some(wp) = argv
+                        .iter()
+                        .position(|arg| *arg == "/opt/lpanel/tools/bin/wp")
+                    {
+                        assert!(argv.iter().any(|arg| arg.starts_with("--reuid=")));
+                        match &argv[wp + 1..wp + 3] {
+                            ["core", "download"] | ["core", "update"] | ["plugin", "install"] => {
+                                panic!("unexpected WP-CLI file update")
+                            }
+                            ["eval", script] => {
+                                assert!(script.contains("delete_option('core_updater.lock')"));
+                                assert!(argv.contains(&"--skip-plugins"));
+                                assert_eq!(fs::read(cwd.join("index.php"))?, b"fixture");
+                            }
+                            ["core", "verify-checksums"] => {
+                                if matches!(self.failure, Failure::WordPressFilesChecksum) {
+                                    output.status = ExitStatus::from_raw(1 << 8);
+                                }
+                            }
+                            ["config", "create"] => {
+                                assert!(argv.contains(&"--exec=umask(0077);"));
+                                let password = command.stdin_bytes().unwrap();
+                                assert!(password.ends_with(b"\n"));
+                                assert!(!String::from_utf8_lossy(password).trim_end().is_empty());
+                                assert!(argv.iter().all(|arg| {
+                                    !arg.contains(String::from_utf8_lossy(password).trim_end())
+                                }));
+                                fs::write(cwd.join("wp-config.php"), b"fixture")?;
+                                if geteuid().is_root() {
+                                    let owner = fs::metadata(cwd)?;
+                                    chown(
+                                        cwd.join("wp-config.php"),
+                                        Some(owner.uid()),
+                                        Some(owner.gid()),
+                                    )?;
+                                }
+                                fs::set_permissions(
+                                    cwd.join("wp-config.php"),
+                                    fs::Permissions::from_mode(0o600),
+                                )?;
+                            }
+                            ["core", "install"] => {
+                                assert_eq!(
+                                    command.stdin_bytes().unwrap(),
+                                    format!("{PASSWORD}\n").as_bytes()
+                                );
+                            }
+                            ["core", "version"] => {
+                                if self.expect_wordpress_schedule_lock.load(Ordering::Relaxed) {
+                                    let fs = FsRoot::new(&self.root)?;
+                                    assert_eq!(
+                                        fs.lock_configuration().unwrap_err().kind(),
+                                        io::ErrorKind::WouldBlock
+                                    );
+                                }
+                                output.stdout = b"7.0\n".to_vec();
+                            }
+                            ["core", "update-db"] => {
+                                assert_eq!(fs::read(cwd.join("index.php"))?, b"new core");
+                                assert_eq!(
+                                    fs::read(cwd.join("wp-content/index.php"))?,
+                                    b"bundled content"
+                                );
+                                assert_eq!(fs::read(cwd.join("wp-config.php"))?, b"fixture");
+                                assert!(wordpress_record_path(&self.root).is_file());
+                                let started = self.wordpress_update_started.lock().unwrap().take();
+                                if matches!(self.failure, Failure::CoreScopeUnsettled) {
+                                    self.cron_scope_active.store(true, Ordering::Relaxed);
+                                    self.refuse_scope_stop.store(true, Ordering::Relaxed);
+                                }
+                                if let Some(started) = started {
+                                    self.cron_scope_active.store(true, Ordering::Relaxed);
+                                    started.send(()).unwrap();
+                                    self.wordpress_stopped.notified().await;
+                                }
+                                if matches!(
+                                    self.failure,
+                                    Failure::DatabaseUpgradeTimeout | Failure::CoreScopeUnsettled
+                                ) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "database upgrade interrupted",
+                                    ));
+                                }
+                            }
+                            ["plugin", "list"] => {
+                                let package =
+                                    if matches!(self.failure, Failure::UntrustedPluginOffer) {
+                                        "https://untrusted.example/plugin/litespeed-cache.7.9.4.zip"
+                                    } else {
+                                        PLUGIN_ZIP_URL
+                                    };
+                                let mut offers = vec![json!({
+                                    "name": "litespeed-cache", "file": "litespeed-cache/litespeed-cache.php",
+                                    "update_version": "7.9.4", "update_package": package
+                                })];
+                                if matches!(self.failure, Failure::MixedPluginOffers) {
+                                    offers.insert(0, json!({
+                                        "name": "custom-plugin", "file": "custom-plugin/custom.php",
+                                        "update_version": "1.0",
+                                        "update_package": "https://untrusted.example/custom-plugin.zip"
+                                    }));
+                                }
+                                output.stdout = serde_json::to_vec(&offers)?;
+                            }
+                            _ => (),
+                        }
+                    } else {
+                        if argv.contains(&"/usr/bin/php8.3") {
+                            self.check_php_config(&argv);
+                        } else {
+                            assert!(argv.contains(&"/usr/bin/php"));
+                        }
+                        if argv.contains(&"key:generate") {
+                            let path = cwd.join(".env");
+                            let env = fs::read_to_string(&path)?;
+                            assert!(env.lines().any(|line| line == "APP_KEY="));
+                            fs::write(path, env.replace("APP_KEY=\n", "APP_KEY=base64:test\n"))?;
+                        }
+                        if argv.contains(&"migrate") {
+                            assert!(argv.contains(&"--force"));
+                            assert!(
+                                fs::read_to_string(cwd.join(".env"))?
+                                    .contains("APP_KEY=base64:test")
+                            );
+                            if matches!(self.failure, Failure::LaravelMigration) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        }
+                        if argv.contains(&"installation/joomla.php") {
+                            assert!(cwd.join("installation").is_dir());
+                            assert!(argv.contains(&"--site-name=example.com"));
+                            assert!(argv.contains(&"--admin-user=owner"));
+                            assert!(argv.contains(&"--admin-username=owner"));
+                            assert!(argv.contains(&"--admin-email=owner@example.net"));
+                            assert!(argv.contains(&"--db-type=mysqli"));
+                            assert!(argv.contains(&"--db-host=localhost"));
+                            assert!(argv.contains(&"--db-user=alice_store"));
+                            assert!(argv.contains(&"--db-name=alice_store"));
+                            let stdin =
+                                std::str::from_utf8(command.stdin_bytes().unwrap()).unwrap();
+                            let (admin, db) =
+                                stdin.trim_end_matches('\n').split_once('\n').unwrap();
+                            assert!(admin == PASSWORD);
+                            assert!(database::valid_operation_lock(db));
+                            assert!(
+                                !argv
+                                    .iter()
+                                    .any(|arg| arg.contains(db) || arg.contains(admin))
+                            );
+                            fs::write(cwd.join("configuration.php"), b"fixture")?;
+                            for (dir, file) in [
+                                ("administrator/logs", "install.log"),
+                                ("tmp", "install.tmp"),
+                            ] {
+                                fs::create_dir_all(cwd.join(dir))?;
+                                fs::write(cwd.join(dir).join(file), b"private fixture")?;
+                            }
+                            if matches!(self.failure, Failure::JoomlaInstall) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else if argv.contains(&"core:update") {
+                            assert!(argv.contains(&"cli/joomla.php"));
+                            let adapter = argv
+                                .iter()
+                                .find_map(|arg| arg.strip_prefix("auto_prepend_file="))
+                                .unwrap();
+                            let adapter = Path::new(adapter);
+                            let workspace = adapter.parent().unwrap();
+                            assert!(
+                                fs::read_to_string(adapter)?.contains("extends UpdateCoreCommand")
+                            );
+                            assert_eq!(fs::read(cwd.join("configuration.php"))?, b"fixture");
+                            if workspace.join("joomla-target").is_file() {
+                                let archive = workspace.join("package.zip");
+                                assert_eq!(archive.metadata()?.mode() & 0o777, 0o440);
+                                assert_eq!(fs::read(archive)?, ARCHIVE);
+                                assert_eq!(fs::read(workspace.join("joomla-target"))?, b"5.4.11");
+                                assert!(workspace.join("database.sql").is_file());
+                                fs::write(cwd.join("configuration.php"), b"updated fixture")?;
+                                fs::write(cwd.join("update.php"), b"new release")?;
+                                *self.joomla_database.lock().unwrap() = b"updated schema".to_vec();
+                                match self.failure {
+                                    Failure::JoomlaUpdate => {
+                                        output.status = ExitStatus::from_raw(1 << 8)
+                                    }
+                                    Failure::JoomlaUpdateNoCompletion => (),
+                                    _ => {
+                                        output.stdout = b"LPANEL_JOOMLA_UPDATE_COMPLETE\n".to_vec()
+                                    }
+                                }
+                            } else {
+                                output.stdout = b"LPANEL_JOOMLA_TARGET=5.4.11\n".to_vec();
+                            }
+                        } else if argv.iter().any(|arg| arg.contains("user_usergroup_map")) {
+                            assert!(!cwd.join("installation").exists());
+                            assert!(cwd.join("configuration.php").is_file());
+                            assert!(argv.iter().any(|arg| arg.contains("user_usergroup_map")));
+                            assert_eq!(
+                                &argv[argv.len() - 4..],
+                                ["alice_store", "alice_store", "owner", "owner@example.net"]
+                            );
+                            let input = command.stdin_bytes().unwrap();
+                            assert!(input.starts_with(PASSWORD.as_bytes()));
+                            if matches!(self.failure, Failure::JoomlaMissingAdmin) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else if argv
+                            .iter()
+                            .any(|arg| arg.contains("JSON_UNESCAPED_SLASHES"))
+                        {
+                            output.stdout =
+                                br#"{"database":"alice_store","password":"fixture-db-password"}"#
+                                    .to_vec();
+                        } else if argv.iter().any(|arg| arg.contains("simplexml_load_file")) {
+                            assert_eq!(&argv[argv.len() - 2..], ["5.4.11", "alice_store"]);
+                            assert_eq!(
+                                fs::read(cwd.join("configuration.php"))?,
+                                b"updated fixture"
+                            );
+                        } else if let Some([_, _, script]) = argv
+                            .windows(3)
+                            .find(|args| args[..2] == ["/usr/bin/php", "-r"])
+                        {
+                            // Model the relocation without running PHP in the test suite.
+                            assert!(script.contains(r#"$private = ".lpanel-joomla""#));
+                            assert!(script.contains("mkdir($private, 0700)"));
+                            assert!(script.contains(r#""log_path" => "administrator/logs""#));
+                            assert!(script.contains(r#""tmp_path" => "tmp""#));
+                            assert!(script.contains("rename($source, $destination)"));
+                            assert!(script.contains("chmod($destination, 0700)"));
+                            assert!(
+                                script.contains(r#""__DIR__ . " . var_export($paths[$key], true)"#)
+                            );
+                            let private = cwd.join(".lpanel-joomla");
+                            fs::create_dir(&private)?;
+                            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+                            for (source, name) in [("administrator/logs", "logs"), ("tmp", "tmp")] {
+                                if name == "tmp"
+                                    && matches!(self.failure, Failure::JoomlaPrivatePaths)
+                                {
+                                    output.status = ExitStatus::from_raw(1 << 8);
+                                    break;
+                                }
+                                let destination = private.join(name);
+                                fs::rename(cwd.join(source), &destination)?;
+                                fs::set_permissions(
+                                    destination,
+                                    fs::Permissions::from_mode(0o700),
+                                )?;
+                            }
+                        } else if argv.contains(&"schedule:run") {
+                            let gate = {
+                                let mut pending = self.cron_gate.lock().unwrap();
+                                pending
+                                    .as_ref()
+                                    .is_some_and(|gate| cwd.starts_with(self.root.join(gate.site)))
+                                    .then(|| pending.take().unwrap())
+                            };
+                            if let Some(gate) = gate {
+                                gate.started.send(()).unwrap();
+                                gate.resume.await.unwrap();
+                            }
+                        }
+                    }
+                }
+                "/usr/bin/pgrep" => output.status = ExitStatus::from_raw(1 << 8),
+                "/usr/sbin/nginx" => {
+                    if self.checking_new_project(false) && matches!(self.failure, Failure::Nginx) {
+                        output.status = ExitStatus::from_raw(1 << 8);
+                    }
+                }
+                program if program.starts_with("/usr/sbin/php-fpm") => (),
+                "/usr/bin/systemd-analyze" => {
+                    assert_eq!(&argv[..2], ["verify", "--"]);
+                    for path in &argv[2..] {
+                        let contents =
+                            fs::read_to_string(self.root.join(path.trim_start_matches('/')))?;
+                        assert!(contents.contains("ExecStart=/usr/bin/php8."));
+                    }
+                }
+                "/usr/bin/systemctl"
+                    if argv[0] == "start" && argv.last().unwrap().starts_with("lpanel-queue-") =>
+                {
+                    let unit = argv.last().unwrap();
+                    let contents =
+                        fs::read_to_string(self.root.join("etc/systemd/system").join(unit))?;
+                    let project = contents
+                        .lines()
+                        .find_map(|line| line.strip_prefix("WorkingDirectory=/"))
+                        .unwrap();
+                    assert!(self.root.join(project).join(".env").is_file());
+                    let mut queue = self.queue.lock().unwrap();
+                    queue.launches += 1;
+                    queue
+                        .active
+                        .insert((*unit).to_owned(), self.root.join(project));
+                    if queue.start_times_out {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "start outcome unknown",
+                        ));
+                    }
+                }
+                "/usr/bin/systemctl" if argv[0] == "show" => {
+                    if argv
+                        .last()
+                        .is_some_and(|unit| *unit == schedule::site_unit("alice", "example.com"))
+                    {
+                        let gate = self.wordpress_probe_gate.lock().unwrap().take();
+                        if let Some((started, resume)) = gate {
+                            started.send(()).unwrap();
+                            resume.await.unwrap();
+                        }
+                    }
+                    let response = if let Some(jobs) = self.artisan_jobs(argv.last().unwrap()) {
+                        let jobs = jobs.lock().unwrap();
+                        if jobs.active.contains_key(*argv.last().unwrap()) {
+                            if jobs.start_times_out {
+                                "Job=42\nActiveState=activating\nLoadState=loaded\n".to_owned()
+                            } else {
+                                "Job=\nActiveState=active\nLoadState=loaded\n".to_owned()
+                            }
+                        } else {
+                            "Job=\nActiveState=inactive\nLoadState=not-found\n".to_owned()
+                        }
+                    } else if argv.last().unwrap().ends_with(".scope") {
+                        if self.cron_scope_active.load(Ordering::Relaxed) {
+                            "Job=\nActiveState=active\nLoadState=loaded\n".to_owned()
+                        } else {
+                            "Job=\nActiveState=inactive\nLoadState=not-found\n".to_owned()
+                        }
+                    } else {
+                        format!(
+                            "Job=\nActiveState=active\nMainPID={}\nType=notify\nNotifyAccess=main\n",
+                            std::process::id()
+                        )
+                    };
+                    output.stdout = response.into_bytes();
+                }
+                "/usr/bin/systemctl" if argv[0] == "is-enabled" => {
+                    output.stdout = b"enabled\n".to_vec();
+                }
+                "/usr/bin/systemctl" if argv[0] == "reload" => {
+                    self.checking_new_project(true);
+                    if matches!(self.failure, Failure::JoomlaPublish)
+                        && self.root.join(DOCROOT).join("cms/update.php").exists()
+                    {
+                        output.status = ExitStatus::from_raw(1 << 8);
+                    }
+                    let gate = self.reload_gate.lock().unwrap().take();
+                    if let Some((started, resume)) = gate {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                }
+                "/usr/bin/systemctl"
+                    if argv[0] == "stop" && self.artisan_jobs(argv.last().unwrap()).is_some() =>
+                {
+                    let gate = self.queue_stop_gate.lock().unwrap().take();
+                    if let Some((started, resume)) = gate {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    for &unit in &argv[2..] {
+                        let mut jobs = self.artisan_jobs(unit).unwrap().lock().unwrap();
+                        if unit.starts_with("lpanel-laravel-")
+                            && let Some(gate) = jobs.active.get(unit)
+                        {
+                            assert!(!gate.exists());
+                        }
+                        if jobs.stop_fails {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            jobs.active.remove(unit);
+                        }
+                    }
+                }
+                "/usr/bin/systemctl"
+                    if argv[0] == "stop" && argv.last().unwrap().ends_with(".scope") =>
+                {
+                    if self.refuse_scope_stop.load(Ordering::Relaxed) {
+                        output.status = ExitStatus::from_raw(1 << 8);
+                        return Ok(output);
+                    }
+                    let gate = self
+                        .cron_scope_active
+                        .load(Ordering::Relaxed)
+                        .then(|| self.wordpress_stop_gate.lock().unwrap().take())
+                        .flatten();
+                    if let Some((stopping, resume)) = gate {
+                        stopping.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    self.cron_scope_active.store(false, Ordering::Relaxed);
+                }
+                "/usr/bin/systemctl" => (),
+                _ => panic!("unexpected command {command:?}"),
+            }
+            self.services.applied(command, &output)?;
+            Ok(output)
+        })
+    }
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir(&target)?;
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    ops: Operations,
+    runner: Arc<Runner>,
+}
+
+impl Fixture {
+    fn new(failure: Failure) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        drop(fs.lock_configuration().unwrap());
+        for directory in ["home", "etc/nginx/lpanel/sites", "var/lib/lpanel/backups"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        std::fs::set_permissions(
+            root.path().join("var/lib/lpanel/backups"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        add_hosted_site(&fs, "alice", "example.com", 23001);
+        std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
+        fs.write_atomic("/usr/bin/git", b"fake git", 0o755, site::agent_owner())
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("etc/systemd/system")).unwrap();
+        let runner = Arc::new(Runner {
+            services: HostedServices::new(root.path()),
+            root: root.path().to_owned(),
+            calls: Mutex::default(),
+            cron_gate: Mutex::default(),
+            reload_gate: Mutex::default(),
+            cron_scope_active: AtomicBool::default(),
+            queue: Mutex::default(),
+            scheduler: Mutex::default(),
+            queue_stop_gate: Mutex::default(),
+            wordpress_update_started: Mutex::default(),
+            wordpress_probe_gate: Mutex::default(),
+            expect_wordpress_schedule_lock: AtomicBool::default(),
+            wordpress_stop_gate: Mutex::default(),
+            wordpress_stopped: Notify::new(),
+            refuse_scope_stop: AtomicBool::default(),
+            failure,
+            joomla_database: Mutex::new(b"original schema and rows".to_vec()),
+            restore_blocked: AtomicBool::new(false),
+        });
+        let mut ops = Operations::new(fs, runner.clone(), Default::default());
+        ops.database_session = Some(Arc::new(tokio::sync::Mutex::new(FakeSession::quick_app(
+            false,
+        ))));
+        Self { root, ops, runner }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.path().join(path)
+    }
+
+    fn manifest(&self) -> Installed {
+        state::read(
+            &self.ops.fs,
+            &state::install_file("alice", "example.com", "/"),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.at(SITE)
+            .join(app_root(self.manifest().project.as_deref(), None))
+    }
+
+    fn cron_runs(&self) -> usize {
+        self.cron_runs_in("home")
+    }
+
+    fn cron_runs_in(&self, path: &str) -> usize {
+        let home = self.at(path);
+        self.runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| {
+                command.args.iter().any(|arg| arg == "schedule:run")
+                    && command.args.iter().any(|arg| {
+                        arg.to_str()
+                            .and_then(|arg| {
+                                arg.strip_prefix("--chdir=")
+                                    .or_else(|| arg.strip_prefix("--working-directory="))
+                            })
+                            .is_some_and(|cwd| Path::new(cwd).starts_with(&home))
+                    })
+            })
+            .count()
+    }
+
+    async fn install(
+        &self,
+        progress: impl Fn(usize, &'static str) + Send + Sync,
+    ) -> Result<Value, ResponseError> {
+        install(
+            &self.ops,
+            params(),
+            Zeroizing::new(PASSWORD.to_owned()),
+            Recipe::parse(RECIPE).unwrap(),
+            progress,
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn database_present(&self) -> (bool, bool) {
+        let db = self.ops.database_session.as_ref().unwrap().lock().await;
+        (db.schema, db.login)
+    }
+
+    async fn install_laravel(&self, queue_worker: bool) -> Result<Value, ResponseError> {
+        add_php_pool(&self.ops.fs, "alice", "8.3");
+        let input = install_params("laravel", "^12.0", queue_worker).unwrap();
+        run(
+            self.ops.clone(),
+            input,
+            Zeroizing::new(PASSWORD.to_owned()),
+            |_, _| {},
+        )
+        .await
+    }
+}
+
+fn add_php_pool(fs: &FsRoot, user: &str, version: &str) {
+    let agent = site::agent_owner();
+    let config = fs.system_path("/etc/php").join(version).join("fpm");
+    std::fs::create_dir_all(config.join("conf.d")).unwrap();
+    std::fs::create_dir_all(config.join("pool.d")).unwrap();
+    for directory in ["/usr/bin", "/usr/sbin"] {
+        std::fs::create_dir_all(fs.system_path(directory)).unwrap();
+    }
+    fs.write_atomic(
+        format!("/etc/php/{version}/fpm/php.ini"),
+        b"; FPM runtime",
+        0o644,
+        agent,
+    )
+    .unwrap();
+    for program in [
+        format!("/usr/bin/php{version}"),
+        format!("/usr/sbin/php-fpm{version}"),
+    ] {
+        fs.write_atomic(program, b"fake executable", 0o755, agent)
+            .unwrap();
+    }
+    let pool = templates::render_php_pool(user, version).unwrap();
+    fs.write_atomic(pool.path, pool.contents.as_bytes(), 0o644, agent)
+        .unwrap();
+}
+
+fn add_hosted_site(fs: &FsRoot, user: &str, domain: &str, uid: u32) {
+    let agent = site::agent_owner();
+    let (owner, web_gid) = if geteuid().is_root() {
+        (Owner { uid, gid: uid }, 33)
+    } else {
+        (agent, agent.gid)
+    };
+    let append = |path: &'static str, line: &str, mode| {
+        let mut records = match std::fs::read(fs.system_path(path)) {
+            Ok(records) => records,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{error}"),
+        };
+        if path == "/etc/group" && records.is_empty() {
+            records.extend_from_slice(format!("www-data:x:{web_gid}:\n").as_bytes());
+        }
+        records.extend_from_slice(line.as_bytes());
+        fs.write_atomic(path, &records, mode, agent).unwrap();
+    };
+    append(
+        "/etc/passwd",
+        &format!(
+            "{user}:x:{}:{}:Lpanel hosting account:/home/{user}:/usr/sbin/nologin\n",
+            owner.uid, owner.gid
+        ),
+        0o644,
+    );
+    append("/etc/group", &format!("{user}:x:{}:\n", owner.gid), 0o644);
+    append(
+        "/etc/shadow",
+        &format!("{user}:!:20000:0:99999:7:::\n"),
+        0o600,
+    );
+    fs.private_directory(Path::new("/var/lib/lpanel-agent/accounts"))
+        .unwrap();
+    fs.write_atomic(
+        format!("/var/lib/lpanel-agent/accounts/{user}.json"),
+        json!({
+            "disk_mb": null,
+            "state": {"phase": "ready", "owner": owner, "suspended": false, "quota_enforced": false}
+        })
+        .to_string()
+        .as_bytes(),
+        0o600,
+        agent,
+    )
+    .unwrap();
+    fs.create_account_home(user, owner, web_gid).unwrap();
+    let site = SiteDocroot {
+        user: user.into(),
+        domain: domain.into(),
+        owner,
+        web_gid,
+    };
+    let staging = PathBuf::from(format!("/{domain}.json"));
+    site.stage(fs, &staging).unwrap();
+    site.publish(fs, &staging).unwrap();
+    let vhost =
+        templates::render_vhost(fs, user, domain, &[format!("www.{domain}")], false).unwrap();
+    fs.write_atomic(vhost.path, vhost.contents.as_bytes(), 0o644, agent)
+        .unwrap();
+}
+
+fn write_manifest(fs: &FsRoot, app: &Installed) {
+    let path = app.file();
+    fs.durable_private_directory(path.parent().unwrap())
+        .unwrap();
+    fs.write_atomic(
+        path,
+        &serde_json::to_vec(app).unwrap(),
+        0o600,
+        site::agent_owner(),
+    )
+    .unwrap();
+}
+
+fn scheduled_root(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
+    let (site, _) = site::active_app_site(fs, user, domain).unwrap();
+    Installed {
+        id: database::new_operation_lock().unwrap(),
+        user: user.into(),
+        domain: domain.into(),
+        site: site.app_site_identity(fs).unwrap(),
+        path: "/".into(),
+        project: None,
+        base: None,
+        docroot: None,
+        cron: vec![Cron {
+            every_minutes: 1,
+            argv: vec![
+                "/usr/bin/php".into(),
+                "artisan".into(),
+                "schedule:run".into(),
+            ],
+        }],
+        scheduled_from: Some(first),
+        queue_limits: None,
+        queue_worker: None,
+        wordpress: None,
+    }
+}
+
+fn scheduled_queue(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
+    add_php_pool(fs, user, "8.3");
+    std::fs::write(
+        fs.system_path("/home")
+            .join(user)
+            .join("web")
+            .join(domain)
+            .join("public_html/.env"),
+        b"QUEUE_CONNECTION=database",
+    )
+    .unwrap();
+    let mut app = scheduled_root(fs, user, domain, first);
+    app.cron[0].argv = [
+        "/usr/bin/php",
+        "artisan",
+        "queue:work",
+        "--stop-when-empty",
+        "--max-time=50",
+        "--timeout=45",
+        "--no-interaction",
+    ]
+    .map(str::to_owned)
+    .into();
+    app.queue_limits = Some(PLAN_LIMITS);
+    app
+}
+
+fn scheduled_laravel(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
+    let mut app = scheduled_queue(fs, user, domain, first);
+    app.cron.insert(
+        0,
+        Cron {
+            every_minutes: 1,
+            argv: laravel::SCHEDULE_ARGV.map(str::to_owned).into(),
+        },
+    );
+    app
+}
+
+fn params() -> AppInstallParams {
+    install_params("joomla", "1.2.3", false).unwrap()
+}
+
+fn install_params(
+    app: &str,
+    version: &str,
+    queue_worker: bool,
+) -> Result<AppInstallParams, ResponseError> {
+    install_params_with_limits(
+        app,
+        version,
+        queue_worker,
+        (app == "laravel").then_some(json!(PLAN_LIMITS)),
+    )
+}
+
+fn install_params_with_limits(
+    app: &str,
+    version: &str,
+    queue_worker: bool,
+    limits: Option<Value>,
+) -> Result<AppInstallParams, ResponseError> {
+    let vars = HashMap::from([
+        ("LPANEL_ADMIN_DOMAIN", "admin.example.net"),
+        ("LPANEL_PANEL_DOMAIN", "panel.example.net"),
+        ("LPANEL_MAIL_HOST", "mail.example.net"),
+        ("LPANEL_LANDING_DOMAIN", "example.net"),
+    ]);
+    let passwd = tempfile::NamedTempFile::new().unwrap();
+    lpanel_proto::validate::appinstall_params(
+        json!({
+            "site_id": {"user": "alice", "domain": "example.com"},
+            "app": app, "version": version, "path": "/", "db_name": "alice_store",
+            "admin_user": "owner", "admin_email": "owner@example.net", "locale": "en_US",
+            "queue_worker": queue_worker, "queue_limits": limits
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        passwd.path(),
+        |name| {
+            vars.get(name)
+                .map(|value| (*value).to_owned())
+                .ok_or(std::env::VarError::NotPresent)
+        },
+    )
+}
+
+async fn install_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
+    let mut input = params();
+    input.version = JOOMLA_VERSION.into();
+    input.path = path.into();
+    super::run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn installs_joomla_in_the_recorded_subfolder_from_the_verified_copy() {
+    let fixture = Fixture::new(Failure::None);
+    let installed = install_joomla(&fixture, "/cms").await.unwrap();
+    assert_eq!(
+        installed,
+        json!({"app": "joomla", "version": JOOMLA_VERSION, "path": "/cms", "database": "alice_store"})
+    );
+    let dir = fixture.at(DOCROOT).join("cms");
+    assert!(dir.join("configuration.php").exists());
+    assert!(!dir.join("installation").exists());
+    assert!(fixture.at(DOCROOT).join("index.html").exists());
+    assert_eq!(fixture.database_present().await, (true, true));
+
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert_eq!(
+        fs::read_dir(fixture.at("home/.lpanel-appinstall"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    let receipt = fixture
+        .root
+        .path()
+        .join(manifest.with_extension("joomla").strip_prefix("/").unwrap());
+    assert!(receipt.is_file());
+    site::dispatch(
+        &fixture.ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!receipt.exists());
+}
+
+#[tokio::test]
+async fn joomla_protects_existing_log_and_temporary_files_on_publication() {
+    for path in ["/", "/apps/cms"] {
+        let fixture = Fixture::new(Failure::None);
+        let docroot = fixture.at(DOCROOT);
+        if path != "/" {
+            fs::create_dir(docroot.join("apps")).unwrap();
+            let metadata = fs::metadata(&docroot).unwrap();
+            if geteuid().is_root() {
+                chown(
+                    docroot.join("apps"),
+                    Some(metadata.uid()),
+                    Some(metadata.gid()),
+                )
+                .unwrap();
+            }
+        }
+        install_joomla(&fixture, path).await.unwrap();
+        let dir = docroot.join(path.trim_start_matches('/'));
+        assert!(!dir.join("administrator/logs").exists());
+        assert!(!dir.join("tmp").exists());
+        let private = dir.join(".lpanel-joomla");
+        for directory in [&private, &private.join("logs"), &private.join("tmp")] {
+            assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+        for file in ["logs/install.log", "tmp/install.tmp"] {
+            assert_eq!(fs::read(private.join(file)).unwrap(), b"private fixture");
+        }
+        let vhost = fs::read_to_string(fixture.at(VHOST)).unwrap();
+        let deny_hidden = vhost.find("location ~ /\\. {\n        deny all;").unwrap();
+        assert!(deny_hidden < vhost.find("fastcgi_pass").unwrap());
+    }
+}
+
+async fn update_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
+    let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
+    let target = validate::appinstall_target(
+        params.as_object().unwrap(),
+        &fixture.ops.fs.system_path("/etc/passwd"),
+        |_| Ok("panel.example.net".into()),
+    )?;
+    super::update_target(&fixture.ops, target, Instant::now() + INSTALL_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn joomla_update_publishes_verified_files_and_database_for_existing_install() {
+    for path in ["/", "/cms"] {
+        let fixture = Fixture::new(Failure::None);
+        install_joomla(&fixture, path).await.unwrap();
+        let manifest = state::install_file("alice", "example.com", path);
+        let old_id = state::read(&fixture.ops.fs, &manifest).unwrap().unwrap().id;
+        let app = fixture.at(DOCROOT).join(path.trim_start_matches('/'));
+        fs::write(app.join("custom.txt"), b"tenant content").unwrap();
+        let wrong_recipe = AppInstallTarget {
+            site_id: wordpress_identity(),
+            path: path.into(),
+            app: Some(validate::AppUpdateRecipe::WordPress),
+        };
+        let error =
+            super::update_target(&fixture.ops, wrong_recipe, Instant::now() + INSTALL_TIMEOUT)
+                .await
+                .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::NotFound));
+        let site_lock = schedule::lock_site_job(&fixture.ops.fs, "alice", "example.com").unwrap();
+        let error = update_joomla(&fixture, path).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        drop(site_lock);
+        assert_eq!(
+            update_joomla(&fixture, path).await.unwrap(),
+            json!({"app": "joomla", "path": path, "updated": true, "version": "5.4.11"})
+        );
+        let installed = state::read(&fixture.ops.fs, &manifest).unwrap().unwrap();
+        assert_ne!(installed.id, old_id);
+        assert!(installed.is_joomla(&fixture.ops.fs).unwrap());
+        assert_eq!(
+            fs::read(app.join("configuration.php")).unwrap(),
+            b"updated fixture"
+        );
+        assert_eq!(fs::read(app.join("custom.txt")).unwrap(), b"tenant content");
+        assert_eq!(
+            *fixture.runner.joomla_database.lock().unwrap(),
+            b"updated schema"
+        );
+        assert_eq!(fixture.database_present().await, (true, true));
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_update_restores_files_and_database_after_failures() {
+    for failure in [
+        Failure::JoomlaUpdate,
+        Failure::JoomlaUpdateNoCompletion,
+        Failure::JoomlaUpdateChecksum,
+        Failure::JoomlaPublish,
+    ] {
+        let fixture = Fixture::new(failure);
+        install_joomla(&fixture, "/cms").await.unwrap();
+        let config = fixture.at(DOCROOT).join("cms/configuration.php");
+        let manifest = state::install_file("alice", "example.com", "/cms");
+        let snapshots = [
+            config.clone(),
+            fixture.at(VHOST),
+            fixture.at(manifest.strip_prefix("/").unwrap().to_str().unwrap()),
+        ]
+        .map(|file| (fs::read(&file).unwrap(), file));
+        let error = update_joomla(&fixture, "/cms").await.unwrap_err();
+        assert!(
+            matches!(error.code, ErrorCode::CommandFailed),
+            "{}",
+            error.message
+        );
+        if matches!(failure, Failure::JoomlaUpdateChecksum) {
+            assert!(error.message.contains("SHA-256 mismatch"));
+        }
+        for (bytes, file) in snapshots {
+            assert_eq!(fs::read(file).unwrap(), bytes);
+        }
+        assert!(!config.with_file_name("update.php").exists());
+        assert_eq!(
+            *fixture.runner.joomla_database.lock().unwrap(),
+            b"original schema and rows"
+        );
+        assert_eq!(fixture.database_present().await, (true, true));
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_update_retries_incomplete_database_restore() {
+    let fixture = Fixture::new(Failure::JoomlaUpdate);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    fixture
+        .runner
+        .restore_blocked
+        .store(true, Ordering::Relaxed);
+    let error = update_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(error.message.contains("rollback incomplete"));
+    assert!(fixture.runner.joomla_database.lock().unwrap().is_empty());
+    let pending = Pending::load(&fixture.ops.fs, "alice").unwrap().unwrap();
+    assert_eq!(pending.update_database.as_deref(), Some("alice_store"));
+    fixture
+        .runner
+        .restore_blocked
+        .store(false, Ordering::Relaxed);
+    recover(&fixture.ops).await;
+    assert_eq!(
+        *fixture.runner.joomla_database.lock().unwrap(),
+        b"original schema and rows"
+    );
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn joomla_update_rejects_unmanaged_path_before_running_commands() {
+    let fixture = Fixture::new(Failure::None);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    fixture.runner.calls.lock().unwrap().clear();
+    let error = update_joomla(&fixture, "/").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::NotFound));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn joomla_update_rpc_rejects_caller_supplied_package_metadata() {
+    let fixture = Fixture::new(Failure::None);
+    let request = br#"{
+        "id": "joomla-update",
+        "op": "appinstall.update",
+        "params": {
+            "site_id": {"user": "alice", "domain": "example.com"},
+            "path": "/cms",
+            "checksum_url": "https://example.net/checksum"
+        }
+    }"#;
+    let reply =
+        crate::dispatch_with_context(request, Instant::now() + INSTALL_TIMEOUT, &fixture.ops).await;
+    assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn joomla_install_rejects_bad_checksums_and_rolls_back_failed_installers() {
+    for failure in [Failure::Checksum, Failure::JoomlaInstall] {
+        let fixture = Fixture::new(failure);
+        let error = install_joomla(&fixture, "/").await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed));
+        let extracted = fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command.args.iter().any(|arg| arg == "/usr/bin/tar"));
+        assert_eq!(extracted, matches!(failure, Failure::JoomlaInstall));
+        assert_eq!(fixture.database_present().await, (false, false));
+        assert!(fixture.at(DOCROOT).join("index.html").is_file());
+        assert!(!fixture.at(DOCROOT).join("configuration.php").exists());
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_rolls_back_if_cli_writes_config_without_creating_admin() {
+    let fixture = Fixture::new(Failure::JoomlaMissingAdmin);
+    let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(!fixture.at(DOCROOT).join("cms").exists());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    assert!(state::read(&fixture.ops.fs, &manifest).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn joomla_rejects_long_password_before_starting_install() {
+    let fixture = Fixture::new(Failure::None);
+    let mut input = params();
+    input.app = "joomla".into();
+    let password = "é".repeat(36);
+    assert!(lpanel_proto::validate::appinstall_password("joomla", &password).is_ok());
+    let error = run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(format!("{password}a")),
+        |_, _| panic!("rejected password reached the recipe"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation));
+    assert!(error.message.contains("72 bytes"));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn joomla_rolls_back_if_private_path_setup_fails() {
+    let fixture = Fixture::new(Failure::JoomlaPrivatePaths);
+    let original_vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert!(!fixture.at(DOCROOT).join("cms").exists());
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), original_vhost);
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    assert!(state::read(&fixture.ops.fs, &manifest).unwrap().is_none());
+}
+
+#[test]
+fn github_checksum_requires_a_stable_release_and_exact_asset() {
+    let digest = "a".repeat(64);
+    let asset = json!({
+        "name": JOOMLA_ARCHIVE,
+        "browser_download_url": JOOMLA_URL,
+        "digest": format!("sha256:{digest}"),
+    });
+    let mut release = json!({
+        "draft": false,
+        "prerelease": false,
+        "assets": [asset],
+    });
+    let checksum =
+        |release: &Value| github_asset_checksum(&release.to_string(), JOOMLA_ARCHIVE, JOOMLA_URL);
+    assert_eq!(checksum(&release), Some(digest.clone()));
+    release["prerelease"] = json!(true);
+    assert_eq!(checksum(&release), None);
+    release["prerelease"] = json!(false);
+    release["assets"] = json!([asset, asset]);
+    assert_eq!(checksum(&release), None);
+    release["assets"] = json!([asset]);
+    release["assets"][0]["digest"] = Value::Null;
+    assert_eq!(checksum(&release), None);
+    release["body"] = json!(format!("| [GNU Zip Archive]({JOOMLA_URL}) | `{digest}` |"));
+    assert_eq!(checksum(&release), Some(digest.clone()));
+    release["body"] = json!(format!(
+        "| [GNU Zip Archive]({JOOMLA_URL}) | `{digest}` |\n| [Conflicting archive]({JOOMLA_URL}) | `{digest}` |"
+    ));
+    assert_eq!(checksum(&release), None);
+    release["assets"][0] = asset;
+    release["assets"][0]["browser_download_url"] = json!("https://example.net/other.tar.gz");
+    assert_eq!(checksum(&release), None);
+}
+
+#[tokio::test]
+async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
+    let fixture = Fixture::new(Failure::None);
+    let steps = Mutex::new(Vec::new());
+    let result = fixture
+        .install(|index, kind| steps.lock().unwrap().push((index, kind)))
+        .await
+        .unwrap();
+    assert_eq!(result["database"], "alice_store");
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            (1, "download"),
+            (2, "extract"),
+            (3, "create_database"),
+            (4, "write_file"),
+            (5, "run"),
+            (6, "set_docroot"),
+            (7, "cron"),
+            (8, "cleanup"),
+            (0, "publish"),
+        ]
+    );
+    let project = fixture.project();
+    assert_eq!(
+        fs::read(project.join("public/index.php")).unwrap(),
+        b"fixture"
+    );
+    let secret = project.join(".env");
+    assert_eq!(
+        fs::metadata(secret).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!project.join("installation").exists());
+    assert!(fixture.at(DOCROOT).join("index.html").exists());
+    assert!(!fixture.at(DOCROOT).join(".env").exists());
+    assert!(!project.starts_with(fixture.at(DOCROOT)));
+    assert_eq!(fixture.database_present().await, (true, true));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    let vhost =
+        templates::render_vhost(&fixture.ops.fs, "alice", "example.com", &[], false).unwrap();
+    let manifest = fixture.manifest();
+    let root = format!("root /{SITE}/.lpanel-app-{}/public;", manifest.id);
+    assert!(vhost.contents.contains(&root));
+    assert_eq!(manifest.cron[0].argv[2], "schedule:run");
+
+    // Alias and certificate changes can re-render the saved normal vhost
+    // while the account is suspended.
+    let record = "/var/lib/lpanel-agent/accounts/alice.json";
+    let mut account: Value =
+        serde_json::from_slice(&fs::read(fixture.at(record.trim_start_matches('/'))).unwrap())
+            .unwrap();
+    account["state"]["suspended"] = json!(true);
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            record,
+            account.to_string().as_bytes(),
+            0o600,
+            site::agent_owner(),
+        )
+        .unwrap();
+    let saved =
+        templates::render_vhost(&fixture.ops.fs, "alice", "example.com", &[], false).unwrap();
+    assert!(saved.contents.contains(&root));
+
+    let result = site::dispatch(
+        &fixture.ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    let retained = state::read(
+        &fixture.ops.fs,
+        &state::install_file("alice", "example.com", "/"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(retained.docroot.as_deref(), Some("public"));
+    assert!(retained.cron.is_empty());
+}
+
+impl Fixture {
+    async fn install_wordpress(
+        &self,
+        path: &str,
+        environment: &wordpress::InstallEnvironment,
+    ) -> Result<Value, ResponseError> {
+        let mut input = params();
+        input.app = "wordpress".into();
+        input.path = path.into();
+        input.version = "7.0".into();
+        input.locale = "fr_FR".into();
+        input.load_balanced = environment.private_ip.is_some();
+        let result = install_with_env(
+            &self.ops,
+            input,
+            Zeroizing::new(PASSWORD.into()),
+            Recipe::load("wordpress").unwrap(),
+            |_, _| (),
+            Instant::now() + INSTALL_TIMEOUT,
+            environment,
+        )
+        .await?;
+        if !environment.open_lite_speed {
+            let plugins = self
+                .at(DOCROOT)
+                .join(path.trim_start_matches('/'))
+                .join("wp-content/plugins");
+            fs::create_dir(plugins.join("litespeed-cache")).unwrap();
+            fs::write(plugins.join(PLUGIN_FILE), b"old plugin").unwrap();
+            fs::write(
+                plugins.join("litespeed-cache/removed.php"),
+                b"old plugin file",
+            )
+            .unwrap();
+        }
+        Ok(result)
+    }
+
+    fn wp_calls(&self) -> Vec<Vec<String>> {
+        self.runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| {
+                let index = command
+                    .args
+                    .iter()
+                    .position(|arg| arg == "/opt/lpanel/tools/bin/wp")?;
+                Some(
+                    command.args[index + 1..]
+                        .iter()
+                        .map(|arg| arg.to_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn wordpress_install_uses_verified_core_and_a_private_config() {
+    assert_eq!(
+        wordpress::archive_url("7.0", "en_US").unwrap(),
+        "https://wordpress.org/wordpress-7.0.tar.gz"
+    );
+    assert_eq!(
+        wordpress::archive_url("7.0", "pt_BR").unwrap(),
+        "https://br.wordpress.org/wordpress-7.0-pt_BR.tar.gz"
+    );
+    assert_eq!(
+        wordpress::archive_url("7.0", "en_GB").unwrap(),
+        "https://en-gb.wordpress.org/wordpress-7.0-en_GB.tar.gz"
+    );
+    assert_eq!(
+        wordpress::archive_url("7.0", "nl_NL_formal").unwrap(),
+        "https://downloads.wordpress.org/release/nl_NL_formal/wordpress-7.0.tar.gz"
+    );
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let calls = fixture.wp_calls();
+    assert_eq!(
+        &calls[0],
+        &[
+            "core",
+            "verify-checksums",
+            "--version=7.0",
+            "--locale=fr_FR"
+        ]
+    );
+    assert!(calls[1].iter().any(|arg| arg == "--dbhost=localhost"));
+    assert_eq!(&calls[2][..4], &["config", "set", "FS_METHOD", "direct"]);
+    assert!(
+        calls[3]
+            .iter()
+            .any(|arg| arg == "--url=http://example.com/")
+    );
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        fs::read(fixture.at(DOCROOT).join(LONG_WORDPRESS_PATH)).unwrap(),
+        b"long filename fixture"
+    );
+    assert_eq!(
+        fs::read(fixture.at(DOCROOT).join("wp-content/index.php")).unwrap(),
+        b"bundled content"
+    );
+    assert_eq!(
+        fs::metadata(fixture.at(DOCROOT).join("wp-config.php"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(fixture.manifest().wordpress.unwrap().schedule.is_none());
+    assert_eq!(fixture.database_present().await, (true, true));
+}
+
+#[tokio::test]
+async fn wordpress_install_rolls_back_when_either_checksum_check_fails() {
+    for failure in [
+        Failure::WordPressArchiveChecksum,
+        Failure::WordPressMissingChecksum,
+        Failure::WordPressFilesChecksum,
+    ] {
+        let fixture = Fixture::new(failure);
+        let error = fixture
+            .install_wordpress("/", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed));
+        if matches!(failure, Failure::WordPressFilesChecksum) {
+            assert_eq!(fixture.wp_calls().len(), 1);
+        } else {
+            assert!(fixture.wp_calls().is_empty());
+            assert!(
+                !fixture
+                    .runner
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|command| { command.args.iter().any(|arg| arg == "/usr/bin/tar") })
+            );
+        }
+        assert!(fixture.at(DOCROOT).join("index.html").exists());
+        assert!(!fixture.at(DOCROOT).join("index.php").exists());
+        assert_eq!(fixture.database_present().await, (false, false));
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn wordpress_ols_install_and_updates_share_the_verified_scoped_commands() {
+    let fixture = Fixture::new(Failure::None);
+    let environment = wordpress::InstallEnvironment {
+        open_lite_speed: true,
+        private_ip: Some("10.0.0.5".parse().unwrap()),
+    };
+    fixture
+        .install_wordpress("/blog", &environment)
+        .await
+        .unwrap();
+    let calls = fixture.wp_calls();
+    assert_eq!(&calls[4], &["plugin", "activate", "litespeed-cache"]);
+    assert_eq!(&calls[5][..4], &["config", "set", "DB_HOST", "10.0.0.5"]);
+    assert!(
+        calls[3]
+            .iter()
+            .any(|arg| arg == "--url=http://example.com/blog")
+    );
+
+    let identity = || AppInstallSite {
+        user: "alice".into(),
+        domain: "example.com".into(),
+    };
+    let target = || AppInstallTarget {
+        app: None,
+        site_id: identity(),
+        path: "/blog".into(),
+    };
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let site_lock = schedule::lock_site_job(&fixture.ops.fs, "alice", "example.com").unwrap();
+    assert!(matches!(
+        super::update_target(&fixture.ops, target(), deadline())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    ));
+    drop(site_lock);
+    super::update_target(&fixture.ops, target(), deadline())
+        .await
+        .unwrap();
+    let schedule = |value| AppInstallSchedule {
+        site_id: identity(),
+        path: "/blog".into(),
+        schedule: value,
+    };
+    let first = wordpress::set_target_schedule(
+        &fixture.ops,
+        schedule(Some(WordPressSchedule::Daily)),
+        deadline(),
+    )
+    .await
+    .unwrap()["first_run_minute"]
+        .as_u64()
+        .unwrap();
+    let fs = &fixture.ops.fs;
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    write_manifest(fs, &scheduled_laravel(fs, "bobby", "bobby.example", first));
+    fixture
+        .runner
+        .expect_wordpress_schedule_lock
+        .store(true, Ordering::Relaxed);
+    schedule::tick_at(&fixture.ops, first - 1).await.unwrap();
+    assert_eq!(fixture.wp_calls().len(), 9);
+    assert_eq!(fixture.cron_runs_in("home/bobby"), 0);
+    schedule::tick_at(&fixture.ops, first + 2).await.unwrap();
+    schedule::tick_at(&fixture.ops, first + 3).await.unwrap();
+    assert_eq!(fixture.cron_runs_in("home/bobby"), 2);
+    let calls = fixture.wp_calls();
+    for batch in [&calls[6..9], &calls[9..12]] {
+        assert_eq!(&batch[0][..2], &["core", "version"]);
+        assert_eq!(&batch[1][..2], &["core", "update-db"]);
+        assert_eq!(&batch[2][..2], &["plugin", "list"]);
+    }
+
+    wordpress::set_target_schedule(&fixture.ops, schedule(None), deadline())
+        .await
+        .unwrap();
+    schedule::tick_at(&fixture.ops, first + 1500).await.unwrap();
+    assert_eq!(fixture.wp_calls().len(), 12);
+}
+
+fn wordpress_identity() -> AppInstallSite {
+    AppInstallSite {
+        user: "alice".into(),
+        domain: "example.com".into(),
+    }
+}
+
+async fn set_wordpress_schedule(
+    fixture: &Fixture,
+    schedule: WordPressSchedule,
+) -> Result<Value, ResponseError> {
+    wordpress::set_target_schedule(
+        &fixture.ops,
+        AppInstallSchedule {
+            site_id: wordpress_identity(),
+            path: "/".into(),
+            schedule: Some(schedule),
+        },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn wordpress_schedule_restores_the_live_manifest_after_a_post_rename_error() {
+    use crate::fs_root::TransactionWrite;
+
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let first = set_wordpress_schedule(&fixture, WordPressSchedule::Daily)
+        .await
+        .unwrap()["first_run_minute"]
+        .as_u64()
+        .unwrap();
+    let manifest = fixture.manifest().file();
+    let on_disk = fixture
+        .root
+        .path()
+        .join(manifest.strip_prefix("/").unwrap());
+    let prior = fs::read(&on_disk).unwrap();
+    let fs = fixture.ops.fs.clone();
+    fixture.ops.fs.on_transaction_write(move |path, operation| {
+        if path == manifest && operation == TransactionWrite::SyncFile {
+            assert_eq!(
+                fs.lock_configuration_for_read().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let live: Value = serde_json::from_slice(&std::fs::read(&on_disk)?).unwrap();
+            assert_eq!(live["wordpress"]["schedule"], "weekly");
+            return Err(io::Error::other("injected error after schedule rename"));
+        }
+        Ok(())
+    });
+    let error = set_wordpress_schedule(&fixture, WordPressSchedule::Weekly)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("injected error after schedule rename"),
+        "{error:?}"
+    );
+    assert_eq!(fixture.manifest().encode().unwrap(), prior);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    schedule::tick_at(&fixture.ops, first).await.unwrap();
+    assert_eq!(fixture.wp_calls().len(), 7);
+}
+
+#[tokio::test]
+async fn wordpress_timer_rechecks_a_schedule_disabled_before_launch() {
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let first = set_wordpress_schedule(&fixture, WordPressSchedule::Daily)
+        .await
+        .unwrap()["first_run_minute"]
+        .as_u64()
+        .unwrap();
+    let (started, wait_for_probe) = oneshot::channel();
+    let (resume, finish_probe) = oneshot::channel();
+    *fixture.runner.wordpress_probe_gate.lock().unwrap() = Some((started, finish_probe));
+    let ops = fixture.ops.clone();
+    let tick = tokio::spawn(async move { schedule::tick_at(&ops, first).await });
+    tokio::time::timeout(Duration::from_secs(2), wait_for_probe)
+        .await
+        .unwrap()
+        .unwrap();
+    wordpress::set_target_schedule(
+        &fixture.ops,
+        AppInstallSchedule {
+            site_id: wordpress_identity(),
+            path: "/".into(),
+            schedule: None,
+        },
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    resume.send(()).unwrap();
+    tick.await.unwrap().unwrap();
+    assert_eq!(fixture.wp_calls().len(), 4);
+}
+
+async fn suspend_wordpress_account(ops: &Operations) -> Result<Value, ResponseError> {
+    crate::account::dispatch(
+        ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn manual_wordpress_update(ops: &Operations) -> Result<Value, ResponseError> {
+    super::update_target(
+        ops,
+        AppInstallTarget {
+            app: None,
+            site_id: wordpress_identity(),
+            path: "/".into(),
+        },
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn wordpress_rejects_unverified_packages_before_wp_cli_can_apply_them() {
+    for failure in [
+        Failure::CoreZipMismatch,
+        Failure::PluginZipMismatch,
+        Failure::ExtractedPluginMismatch,
+        Failure::UntrustedPluginOffer,
+    ] {
+        let fixture = Fixture::new(failure);
+        fixture
+            .install_wordpress("/", &Default::default())
+            .await
+            .unwrap();
+        assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+        let root = fixture.at(DOCROOT);
+        assert_eq!(
+            fs::read(root.join("wp-content/plugins").join(PLUGIN_FILE)).unwrap(),
+            b"old plugin"
+        );
+        assert!(
+            root.join("wp-content/plugins/litespeed-cache/removed.php")
+                .is_file()
+        );
+        if matches!(failure, Failure::CoreZipMismatch) {
+            assert_core_restored(&fixture);
+        }
+        if matches!(failure, Failure::UntrustedPluginOffer) {
+            assert!(!fixture.runner.calls.lock().unwrap().iter().any(|call| {
+                call.args
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("untrusted.example"))
+            }));
+        }
+    }
+
+    let fixture = Fixture::new(Failure::PluginZipMismatch);
+    let environment = wordpress::InstallEnvironment {
+        open_lite_speed: true,
+        private_ip: None,
+    };
+    assert!(fixture.install_wordpress("/", &environment).await.is_err());
+    assert!(fixture.wp_calls().iter().all(|argv| argv[0] != "plugin"));
+    assert!(fixture.at(DOCROOT).join("index.html").exists());
+}
+
+#[tokio::test]
+async fn wordpress_applies_verified_plugins_even_when_another_offer_is_rejected() {
+    let fixture = Fixture::new(Failure::MixedPluginOffers);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    let root = fixture.at(DOCROOT).join("wp-content/plugins");
+    assert_eq!(fs::read(root.join(PLUGIN_FILE)).unwrap(), b"new plugin");
+    assert!(!root.join("litespeed-cache/removed.php").exists());
+    assert!(!fixture.runner.calls.lock().unwrap().iter().any(|call| {
+        call.args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("untrusted.example"))
+    }));
+}
+
+fn wordpress_record_path(root: &Path) -> PathBuf {
+    root.join("var/lib/lpanel-agent/wordpress-updates/alice.json")
+}
+
+fn assert_core_restored(fixture: &Fixture) {
+    let root = fixture.at(DOCROOT);
+    assert_eq!(fs::read(root.join("index.php")).unwrap(), b"fixture");
+    assert_eq!(
+        fs::read(root.join(LONG_WORDPRESS_PATH)).unwrap(),
+        b"long filename fixture"
+    );
+    assert!(!root.join("wp-includes/partial.php").exists());
+    assert!(!root.join("wp-login.php").exists());
+    assert!(!root.join(".maintenance").exists());
+    assert_eq!(fs::read(root.join("wp-config.php")).unwrap(), b"fixture");
+    assert_eq!(
+        fs::read(root.join("wp-content/index.php")).unwrap(),
+        b"bundled content"
+    );
+}
+
+#[tokio::test]
+async fn wordpress_timeout_restores_the_core_before_returning() {
+    let fixture = Fixture::new(Failure::DatabaseUpgradeTimeout);
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert_core_restored(&fixture);
+    assert!(
+        wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(&fixture.wp_calls().last().unwrap()[0], "eval");
+}
+
+#[tokio::test]
+async fn wordpress_retries_core_recovery_after_shutdown_cannot_be_verified() {
+    let fixture = Fixture::new(Failure::CoreScopeUnsettled);
+    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+    assert!(fixture.at(DOCROOT).join("wp-login.php").is_file());
+    assert!(
+        wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
+            .unwrap()
+            .is_some()
+    );
+    assert!(suspend_wordpress_account(&fixture.ops).await.is_err());
+
+    fixture
+        .runner
+        .refuse_scope_stop
+        .store(false, Ordering::Relaxed);
+    let restarted = Operations::new(
+        fixture.ops.fs.clone(),
+        fixture.runner.clone(),
+        Default::default(),
+    );
+    wordpress::recover_interrupted(&restarted).await.unwrap();
+    assert_core_restored(&fixture);
+    assert!(
+        wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
+            .unwrap()
+            .is_none()
+    );
+    assert!(suspend_wordpress_account(&fixture.ops).await.is_ok());
+}
+
+#[tokio::test]
+async fn suspension_stops_manual_and_scheduled_wordpress_updates_before_proceeding() {
+    for scheduled in [false, true] {
+        let fixture = Fixture::new(Failure::None);
+        fs::create_dir(fixture.at("etc/php")).unwrap();
+        fixture
+            .install_wordpress("/", &Default::default())
+            .await
+            .unwrap();
+        let first = set_wordpress_schedule(&fixture, WordPressSchedule::Daily)
+            .await
+            .unwrap()["first_run_minute"]
+            .as_u64()
+            .unwrap();
+        let (started, wait_for_update) = oneshot::channel();
+        *fixture.runner.wordpress_update_started.lock().unwrap() = Some(started);
+        let (stopping, wait_for_stop) = oneshot::channel();
+        let (resume, finish_stop) = oneshot::channel();
+        *fixture.runner.wordpress_stop_gate.lock().unwrap() = Some((stopping, finish_stop));
+        let ops = fixture.ops.clone();
+        let update = tokio::spawn(async move {
+            if scheduled {
+                schedule::tick_at(&ops, first).await.map(|()| Value::Null)
+            } else {
+                manual_wordpress_update(&ops).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), wait_for_update)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(
+            schedule::lock_schedule_account(
+                &fixture.ops,
+                "alice",
+                Some("unrelated.example"),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(fixture.runner.cron_scope_active.load(Ordering::Relaxed));
+        let upload = fixture.at(DOCROOT).join("wp-content/new-upload.txt");
+        fs::write(&upload, b"new upload").unwrap();
+        let ops = fixture.ops.clone();
+        let suspension = tokio::spawn(async move { suspend_wordpress_account(&ops).await });
+        tokio::time::timeout(Duration::from_secs(2), wait_for_stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            schedule::lock_account_for_launch(&fixture.ops.fs, "alice")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(matches!(
+            manual_wordpress_update(&fixture.ops)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        ));
+        assert!(
+            !crate::account::ready_account(&fixture.ops.fs, "alice")
+                .unwrap()
+                .1
+        );
+        resume.send(()).unwrap();
+        assert!(suspension.await.unwrap().is_ok());
+        assert_eq!(
+            fs::read(fixture.at(DOCROOT).join("index.php")).unwrap(),
+            b"new core"
+        );
+        assert_eq!(fs::read(upload).unwrap(), b"new upload");
+        assert!(
+            crate::account::ready_account(&fixture.ops.fs, "alice")
+                .unwrap()
+                .1
+        );
+        assert!(
+            wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
+                .unwrap()
+                .unwrap()
+                .needs_repair
+        );
+        assert!(
+            !update.is_finished(),
+            "suspension must not wait for the launcher"
+        );
+        fixture.runner.wordpress_stopped.notify_one();
+        assert_eq!(update.await.unwrap().is_ok(), scheduled);
+        assert_eq!(
+            fixture.wp_calls().len(),
+            6,
+            "later update steps must not run"
+        );
+        wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+        assert_core_restored(&fixture);
+        assert!(
+            wordpress::UpdateRecord::load(&fixture.ops.fs, "alice")
+                .unwrap()
+                .unwrap()
+                .needs_repair
+        );
+        assert!(fixture.wp_calls().iter().all(|call| call[0] != "eval"));
+        crate::account::dispatch(
+            &fixture.ops,
+            crate::account::Action::Unsuspend,
+            json!({"user": "alice"}).as_object().unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(!fixture.runner.cron_scope_active.load(Ordering::Relaxed));
+        wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+        assert_core_restored(&fixture);
+    }
+}
+
+#[tokio::test]
+async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
+    let fixture = Fixture::new(Failure::CoreScopeUnsettled);
+    fs::create_dir_all(fixture.at("proc/self")).unwrap();
+    fs::write(
+        fixture.at("proc/self/mountinfo"),
+        "1 0 8:1 / / rw - ext4 /dev/test rw\n",
+    )
+    .unwrap();
+    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    assert!(manual_wordpress_update(&fixture.ops).await.is_err());
+
+    let docroot = fixture.at(DOCROOT);
+    fs::rename(docroot.join("wp-content"), docroot.join("wp-content-moved")).unwrap();
+    fs::create_dir(docroot.join("wp-content")).unwrap();
+    fs::write(docroot.join("wp-content/tenant.txt"), b"tenant data").unwrap();
+    fixture
+        .runner
+        .refuse_scope_stop
+        .store(false, Ordering::Relaxed);
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    let fs = &fixture.ops.fs;
+    assert!(
+        wordpress::UpdateRecord::load(fs, "alice")
+            .unwrap()
+            .unwrap()
+            .needs_repair
+    );
+    assert_eq!(
+        fs::read(docroot.join("wp-content/tenant.txt")).unwrap(),
+        b"tenant data"
+    );
+    suspend_wordpress_account(&fixture.ops).await.unwrap();
+    if !geteuid().is_root() {
+        // The unprivileged fixture shares its real group with the fake web
+        // server to create the site. Deletion only uses the fake account's
+        // private group, so give the web server its own entry for preflight.
+        let owner = site::agent_owner();
+        fs.write_atomic(
+            "/etc/group",
+            format!("www-data:x:33:\nalice:x:{}:\n", owner.gid).as_bytes(),
+            0o644,
+            owner,
+        )
+        .unwrap();
+    }
+
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Delete,
+        json!({"user": "alice", "force": true}).as_object().unwrap(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    wordpress::recover_interrupted(&fixture.ops).await.unwrap();
+    assert!(
+        wordpress::UpdateRecord::load(fs, "alice")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn suspension_fails_closed_if_an_interrupted_wordpress_scope_cannot_stop() {
+    let fixture = Fixture::new(Failure::None);
+    fs::create_dir(fixture.at("etc/php")).unwrap();
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let fs = &fixture.ops.fs;
+    let app = fixture.manifest();
+    let site = schedule::active_site(fs, &app).unwrap();
+    let home = Workspace::create(fs, &database::new_operation_lock().unwrap(), site.owner).unwrap();
+    wordpress::UpdateRecord::new(fs, &app, &site, &home)
+        .unwrap()
+        .store(fs, "alice")
+        .unwrap();
+    fixture
+        .runner
+        .cron_scope_active
+        .store(true, Ordering::Relaxed);
+    fixture
+        .runner
+        .refuse_scope_stop
+        .store(true, Ordering::Relaxed);
+    assert!(suspend_wordpress_account(&fixture.ops).await.is_err());
+    assert!(!crate::account::ready_account(fs, "alice").unwrap().1);
+    assert!(
+        wordpress::UpdateRecord::load(fs, "alice")
+            .unwrap()
+            .is_some()
+    );
+    fixture
+        .runner
+        .refuse_scope_stop
+        .store(false, Ordering::Relaxed);
+    suspend_wordpress_account(&fixture.ops).await.unwrap();
+    assert!(crate::account::ready_account(fs, "alice").unwrap().1);
+    assert!(!fixture.runner.cron_scope_active.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn laravel_publishes_only_public_and_schedules_the_opt_in_worker() {
+    for queue_worker in [false, true] {
+        let fixture = Fixture::new(Failure::None);
+        assert!(
+            fs::read_to_string(fixture.at(VHOST))
+                .unwrap()
+                .contains("try_files $uri $uri/ =404;")
+        );
+        let result = fixture.install_laravel(queue_worker).await.unwrap();
+        assert_eq!(result["version"], "12.0.1");
+        assert_eq!(fixture.manifest().queue_limits, Some(PLAN_LIMITS));
+        assert_eq!(fixture.manifest().worker_enabled(), queue_worker);
+        let project = fixture.project();
+        assert_eq!(
+            fs::read(project.join("public/index.php")).unwrap(),
+            b"laravel"
+        );
+        let root = format!("/{SITE}/.lpanel-app-{}/public;", fixture.manifest().id);
+        let config = fs::read_to_string(fixture.at(VHOST)).unwrap();
+        let rendered = templates::render_vhost_with_tls(
+            &fixture.ops.fs,
+            "alice",
+            "example.com",
+            &["alias.example.com".into()],
+            false,
+            true,
+        )
+        .unwrap();
+        for contents in [&config, &rendered.contents] {
+            assert!(contents.contains(&root));
+            assert!(contents.contains("try_files $uri $uri/ /index.php?$query_string;"));
+        }
+        let env_path = project.join(".env");
+        let env = fs::read_to_string(&env_path).unwrap();
+        assert_eq!(fs::metadata(env_path).unwrap().mode() & 0o777, 0o600);
+        for setting in [
+            "APP_ENV=production",
+            "APP_DEBUG=false",
+            "APP_URL=\"http://example.com/\"",
+            "APP_KEY=base64:test",
+            "DB_CONNECTION=mysql",
+            "DB_HOST=localhost",
+            "DB_DATABASE=alice_store",
+            "DB_USERNAME=alice_store",
+            if queue_worker {
+                "QUEUE_CONNECTION=database"
+            } else {
+                "QUEUE_CONNECTION=sync"
+            },
+        ] {
+            assert!(env.lines().any(|line| line == setting), "{setting}");
+        }
+        assert!(!env.contains(PASSWORD));
+        assert!(!project.join("public/.env").exists());
+        assert_eq!(fixture.database_present().await, (true, true));
+
+        let minute = fixture.manifest().scheduled_from.unwrap();
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+        assert_eq!(fixture.cron_runs(), 1);
+        assert_eq!(
+            fixture.runner.queue.lock().unwrap().launches,
+            usize::from(queue_worker)
+        );
+    }
+}
+
+#[tokio::test]
+async fn laravel_migration_failure_removes_database_and_staging() {
+    let fixture = Fixture::new(Failure::LaravelMigration);
+    let vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = fixture.install_laravel(true).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert!(
+        state::root_install(&fixture.ops.fs, "alice", "example.com")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), vhost);
+}
+
+#[test]
+fn composer_constraints_and_queue_workers_are_laravel_specific() {
+    assert!(install_params("laravel", ">=11.0 <13.0", true).is_ok());
+    assert!(install_params("laravel", "*", false).is_ok());
+    assert!(install_params("laravel", "--ignore-platform-reqs", false).is_err());
+    assert!(install_params("joomla", "1.2.*", false).is_err());
+    assert!(install_params("joomla", "1.2.3", true).is_err());
+}
+
+#[test]
+fn laravel_queue_requires_all_positive_plan_limits() {
+    for limits in [
+        None,
+        Some(json!({"memory_mb": 192, "cpu_percent": 40})),
+        Some(json!({"memory_mb": 0, "cpu_percent": 40, "tasks_max": 19})),
+        Some(json!({"memory_mb": 192, "cpu_percent": 0, "tasks_max": 19})),
+        Some(json!({"memory_mb": 192, "cpu_percent": 40, "tasks_max": 0})),
+    ] {
+        assert!(install_params_with_limits("laravel", "^12.0", true, limits).is_err());
+    }
+    assert!(
+        install_params_with_limits("laravel", "^12.0", false, Some(json!(PLAN_LIMITS))).is_ok()
+    );
+}
+
+#[tokio::test]
+async fn laravel_launcher_is_readable_after_dropping_privileges() {
+    let fixture = Fixture::new(Failure::None);
+    let (site, _) = site::active_app_site(&fixture.ops.fs, "alice", "example.com").unwrap();
+    let workspace = Workspace::create(
+        &fixture.ops.fs,
+        &database::new_operation_lock().unwrap(),
+        site.owner,
+    )
+    .unwrap();
+    let source = include_bytes!("../../recipes/laravel-composer.php");
+    let launcher = workspace.write_launcher(source, site.owner.gid).unwrap();
+    let metadata = fs::metadata(&launcher).unwrap();
+    assert_eq!(metadata.uid(), geteuid().as_raw());
+    assert_eq!(metadata.gid(), site.owner.gid);
+    assert_eq!(metadata.mode() & 0o777, 0o440);
+    assert!(
+        !workspace
+            .path("payload")
+            .unwrap()
+            .join("laravel-composer.php")
+            .exists()
+    );
+
+    if geteuid().is_root() {
+        fs::set_permissions(fixture.root.path(), fs::Permissions::from_mode(0o711)).unwrap();
+        for (uid, gid, readable) in [
+            (site.owner.uid, site.owner.gid, true),
+            (23002, 23002, false),
+        ] {
+            let output = RealRunner
+                .run(
+                    &Command::new("/usr/bin/setpriv", Duration::from_secs(2)).args([
+                        format!("--reuid={uid}").into(),
+                        format!("--regid={gid}").into(),
+                        "--clear-groups".into(),
+                        "--".into(),
+                        "/usr/bin/cat".into(),
+                        launcher.clone().into_os_string(),
+                    ]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.status.success(), readable);
+            if readable {
+                assert_eq!(output.stdout, source);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn laravel_missing_matching_php_cli_fails_before_running_composer() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    add_php_pool(fs, "alice", "8.3");
+    fs.remove_file(Path::new("/usr/bin/php8.3")).unwrap();
+    fs.write_atomic(
+        "/usr/bin/php",
+        b"distro default",
+        0o755,
+        site::agent_owner(),
+    )
+    .unwrap();
+    let result = run(
+        fixture.ops.clone(),
+        install_params("laravel", "^12.0", false).unwrap(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("requires PHP 8.3 CLI"));
+    assert!(
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|cmd| cmd.program != "/usr/bin/systemd-run")
+    );
+    assert_eq!(fixture.database_present().await, (false, false));
+}
+
+#[tokio::test]
+async fn laravel_platform_mismatch_fails_before_database_creation_or_publication() {
+    let fixture = Fixture::new(Failure::LaravelPlatform);
+    let vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = fixture.install_laravel(false).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), vhost);
+    assert!(
+        state::root_install(&fixture.ops.fs, "alice", "example.com")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn laravel_refuses_publication_after_a_php_pool_switch() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = fixture.ops.fs.clone();
+    add_php_pool(&fs, "alice", "8.3");
+    let vhost = std::fs::read(fixture.at(VHOST)).unwrap();
+    let result = run(
+        fixture.ops.clone(),
+        install_params("laravel", "^12.0", false).unwrap(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        move |_, step| {
+            if step == "write_file" {
+                fs.remove_file(&templates::pool_path("alice", "8.3"))
+                    .unwrap();
+                add_php_pool(&fs, "alice", "8.2");
+            }
+        },
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("version changed"));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert_eq!(std::fs::read(fixture.at(VHOST)).unwrap(), vhost);
+}
+
+#[tokio::test]
+async fn legacy_queue_without_plan_limits_stays_disabled() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let mut app = scheduled_queue(fs, "alice", "example.com", 1000);
+    app.queue_limits = None;
+    write_manifest(fs, &app);
+    schedule::tick_at(&fixture.ops, 1000).await.unwrap();
+    assert_eq!(fixture.runner.queue.lock().unwrap().launches, 0);
+}
+
+#[tokio::test]
+async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let unit = queue::unit("alice", "example.com");
+    let contents = fs::read_to_string(fixture.at("etc/systemd/system").join(unit)).unwrap();
+    for directive in [
+        "Slice=lpanel-alice.slice",
+        "MemoryMax=192M",
+        "CPUQuota=40%",
+        "TasksMax=19",
+        "Restart=always",
+        "RestartSec=5s",
+        "KillMode=mixed",
+        "TimeoutStopSec=65s",
+    ] {
+        assert!(
+            contents.lines().any(|line| line == directive),
+            "{directive}"
+        );
+    }
+    assert!(contents.contains("queue:work database --max-time=30 --timeout=45"));
+}
+
+#[tokio::test]
+async fn a_busy_queue_is_independent_of_the_shared_scheduler() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let now = fixture.manifest().scheduled_from.unwrap();
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    write_manifest(fs, &scheduled_laravel(fs, "bobby", "bobby.example", now));
+    fixture.runner.calls.lock().unwrap().clear();
+    for minute in [now, now + 1] {
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+    }
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+    assert_eq!(fixture.cron_runs_in("home/bobby"), 2);
+    let calls = fixture.runner.calls.lock().unwrap();
+    assert!(
+        !calls
+            .iter()
+            .flat_map(|cmd| &cmd.args)
+            .any(|arg| { arg.to_string_lossy().contains("lpanel-queue-") || arg == "queue:work" })
+    );
+    let queue = fixture.runner.queue.lock().unwrap();
+    assert_eq!(queue.launches, 1);
+    assert_eq!(queue.active.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_minute_schedule_has_a_full_minute_and_does_not_hold_the_tick() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1000;
+    let mut app = scheduled_laravel(fs, "alice", "example.com", now);
+    app.cron.truncate(1);
+    write_manifest(fs, &app);
+    fixture.runner.scheduler.lock().unwrap().hold_workers = true;
+
+    tokio::time::timeout(Duration::from_secs(2), schedule::tick_at(&fixture.ops, now))
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let calls = fixture.runner.calls.lock().unwrap();
+        let command = calls
+            .iter()
+            .find(|command| command.args.iter().any(|arg| arg == "schedule:run"))
+            .unwrap();
+        let runtime = command
+            .args
+            .iter()
+            .find_map(|arg| {
+                arg.to_str()?
+                    .strip_prefix("--property=RuntimeMaxSec=")?
+                    .strip_suffix('s')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap();
+        assert!(runtime > 60);
+        assert!(command.timeout <= Duration::from_secs(5));
+    }
+
+    tokio::time::advance(Duration::from_secs(50)).await;
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 1);
+    fixture.runner.scheduler.lock().unwrap().active.clear();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    schedule::tick_at(&fixture.ops, now + 1).await.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 1);
+
+    tokio::time::resume();
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(fixture.runner.scheduler.lock().unwrap().active.is_empty());
+    schedule::tick_at(&fixture.ops, now + 2).await.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_laravel_schedules_do_not_use_other_sites_launch_slots() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1000;
+    for index in 0..10 {
+        let user = format!("tenant{index}");
+        let domain = format!("tenant{index}.example");
+        add_hosted_site(fs, &user, &domain, 24000 + index);
+        write_manifest(fs, &scheduled_laravel(fs, &user, &domain, now));
+    }
+    fixture.runner.scheduler.lock().unwrap().hold_workers = true;
+    tokio::time::timeout(Duration::from_secs(2), schedule::tick_at(&fixture.ops, now))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.cron_runs(), 10);
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 10);
+}
+
+#[tokio::test]
+async fn queue_must_stop_before_suspending_and_restarts_on_unsuspend() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let unit = queue::unit("alice", "example.com");
+    let unit_path = fixture.at("etc/systemd/system").join(&unit);
+    let ops = &fixture.ops;
+    let change = |action| async move {
+        crate::account::dispatch(
+            ops,
+            action,
+            json!({"user": "alice"}).as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+    };
+    fixture.runner.queue.lock().unwrap().stop_fails = true;
+    assert!(change(crate::account::Action::Suspend).await.is_err());
+    assert!(site::active_app_site(fs, "alice", "example.com").is_ok());
+    assert!(unit_path.exists());
+
+    fixture.runner.queue.lock().unwrap().stop_fails = false;
+    let now = fixture.manifest().scheduled_from.unwrap();
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    write_manifest(fs, &scheduled_laravel(fs, "bobby", "bobby.example", now));
+    let (stopping, wait_for_stop) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.queue_stop_gate.lock().unwrap() = Some((stopping, wait_for_resume));
+    let while_draining = async {
+        wait_for_stop.await.unwrap();
+        assert!(site::active_app_site(fs, "alice", "example.com").is_ok());
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            schedule::tick_with_budget(&fixture.ops, now, Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fixture.cron_runs_in("home/bobby"), 1);
+        assert_eq!(fixture.cron_runs_in(SITE), 0);
+        resume.send(()).unwrap();
+    };
+    let (suspended, ()) = tokio::join!(change(crate::account::Action::Suspend), while_draining);
+    suspended.unwrap();
+    assert!(!unit_path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+
+    change(crate::account::Action::Unsuspend).await.unwrap();
+    assert!(unit_path.exists());
+    assert!(
+        fixture
+            .runner
+            .queue
+            .lock()
+            .unwrap()
+            .active
+            .contains_key(&unit)
+    );
+}
+
+#[tokio::test]
+async fn toggling_queue_rolls_back_a_failed_start_and_site_deletion_stops_it() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(false).await.unwrap();
+    let ops = &fixture.ops;
+    let toggle = |enabled| async move {
+        queue::set_worker_with_env(
+            ops,
+            json!({"site_id": {"user": "alice", "domain": "example.com"}, "enabled": enabled})
+                .as_object()
+                .unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            |_| Ok("system.example.test".into()),
+        )
+        .await
+    };
+    let unit = queue::unit("alice", "example.com");
+    let path = fixture.at("etc/systemd/system").join(&unit);
+    fixture.runner.queue.lock().unwrap().start_times_out = true;
+    assert!(toggle(true).await.is_err());
+    assert!(!fixture.manifest().worker_enabled());
+    assert!(!path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+
+    fixture.runner.queue.lock().unwrap().start_times_out = false;
+    toggle(true).await.unwrap();
+    assert!(path.exists());
+    assert!(fixture.manifest().worker_enabled());
+    toggle(false).await.unwrap();
+    assert!(!path.exists());
+    assert!(!fixture.manifest().worker_enabled());
+
+    toggle(true).await.unwrap();
+    site::dispatch(
+        ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+}
+
+#[tokio::test]
+async fn laravel_without_git_fails_before_recipe_side_effects() {
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .ops
+        .fs
+        .remove_file(Path::new("/usr/bin/git"))
+        .unwrap();
+    let error = fixture.install_laravel(true).await.unwrap_err();
+    assert!(error.message.contains("requires /usr/bin/git"));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert_eq!(fixture.database_present().await, (false, false));
+}
+
+#[tokio::test]
+async fn restores_root_and_database_after_nginx_validation_fails() {
+    let fixture = Fixture::new(Failure::Nginx);
+    let existing = fs::read(fixture.at(VHOST)).unwrap();
+    let placeholder = fs::read(fixture.at(&format!("{DOCROOT}/index.html"))).unwrap();
+    let failure = fixture.install(|_, _| {}).await.unwrap_err();
+    assert!(
+        matches!(failure.code, ErrorCode::ConfigTestFailed),
+        "{failure:?}"
+    );
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), existing);
+    assert_eq!(
+        fs::read(fixture.at(&format!("{DOCROOT}/index.html"))).unwrap(),
+        placeholder
+    );
+    assert!(!fixture.at(&format!("{DOCROOT}/public")).exists());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn rolls_back_publication_when_nginx_keeps_serving_the_old_generation() {
+    let fixture = Fixture::new(Failure::None);
+    let previous = fs::read(fixture.at(VHOST)).unwrap();
+    fixture.runner.services.reject_nginx_reloads(1);
+    let result = install(
+        &fixture.ops,
+        params(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        Recipe::parse(RECIPE).unwrap(),
+        |_, _| {},
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(result.unwrap_err().message.contains("expected generation"));
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), previous);
+    assert_eq!(fs::read_dir(fixture.at(SITE)).unwrap().count(), 1);
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn oversized_manifest_is_rejected_before_recipe_steps() {
+    let fixture = Fixture::new(Failure::None);
+    let large_args = std::iter::once("/usr/bin/php".to_owned())
+        .chain(std::iter::repeat_n("x".repeat(4096), 63))
+        .collect::<Vec<_>>();
+    let recipe = Recipe {
+        steps: vec![
+            Step::CreateDatabase,
+            Step::Cron {
+                every_minutes: 1,
+                argv: large_args.clone(),
+            },
+            Step::Cron {
+                every_minutes: 1,
+                argv: large_args,
+            },
+        ],
+    };
+    let result = install(
+        &fixture.ops,
+        params(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        recipe,
+        |_, _| panic!("oversized manifest started the recipe"),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await;
+    assert_eq!(result.unwrap_err().message, invalid_recipe().message);
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn committed_app_receipt_leaves_db_requests_available_and_is_retried() {
+    let fixture = Fixture::new(Failure::None);
+    let session = fixture.ops.database_session.as_ref().unwrap();
+    session.lock().await.busy_operation_lock = Some(2);
+    fixture.install(|_, _| {}).await.unwrap();
+    assert!(
+        Pending::load(&fixture.ops.fs, "alice")
+            .unwrap()
+            .unwrap()
+            .committed
+    );
+    for (action, params) in [
+        (database::Action::List, json!({"user": "alice"})),
+        (
+            database::Action::SetPassword,
+            json!({
+                "user": "alice", "name": "alice_store", "db_user": "alice_store", "password": "a test value ; # !",
+            }),
+        ),
+    ] {
+        let result = database::dispatch(
+            &fixture.ops,
+            action,
+            params.as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    let ops = fixture.ops.clone();
+    let retry = tokio::spawn(async move { retry_pending(&ops).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Pending::load(&fixture.ops.fs, "alice").unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    retry.abort();
+    assert_eq!(fixture.database_present().await, (true, true));
+}
+
+#[tokio::test]
+async fn config_rollback_uses_the_pinned_app_destination() {
+    recover_renamed_publication(false).await;
+}
+
+#[tokio::test]
+async fn config_startup_recovers_a_renamed_app_destination_by_identity() {
+    recover_renamed_publication(true).await;
+}
+
+#[tokio::test]
+async fn forced_account_deletion_removes_only_its_app_manifests() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    std::fs::create_dir_all(fixture.at("proc/self")).unwrap();
+    std::fs::write(
+        fixture.at("proc/self/mountinfo"),
+        "1 0 8:1 / / rw - ext4 /dev/test rw\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(fixture.at("etc/php")).unwrap();
+    fixture.install_laravel(true).await.unwrap();
+    let alice = fixture.manifest();
+    let unit = queue::unit("alice", "example.com");
+    add_hosted_site(fs, "bobby", "other.example", 23002);
+    let bobby = scheduled_root(fs, "bobby", "other.example", 0);
+    write_manifest(fs, &bobby);
+    let params = json!({"user": "alice", "force": true});
+    let result = crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Delete,
+        params.as_object().unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(state::read(fs, &alice.file()).unwrap().is_none());
+    assert!(!fixture.at("etc/systemd/system").join(unit).exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+    assert!(state::read(fs, &bobby.file()).unwrap().is_some());
+}
+
+async fn recover_renamed_publication(restart: bool) {
+    let fixture = Fixture::new(Failure::None);
+    let original = fs::read(fixture.at(VHOST)).unwrap();
+    let parent = fixture.at(DOCROOT).join("parent");
+    fs::create_dir(&parent).unwrap();
+    let owner = fs::metadata(fixture.at(DOCROOT)).unwrap();
+    chown(&parent, Some(owner.uid()), Some(owner.gid())).unwrap();
+    let (started, wait_for_reload) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.reload_gate.lock().unwrap() = Some((started, wait_for_resume));
+    let ops = fixture.ops.clone();
+    let run = tokio::spawn(async move {
+        let mut input = params();
+        input.path = "/parent/shop".into();
+        let recipe = Recipe::parse(
+            r#"
+            [[steps]]
+            kind = "write_file"
+            path = "index.php"
+            contents = "fake app"
+        "#,
+        )
+        .unwrap();
+        install(
+            &ops,
+            input,
+            Zeroizing::new(PASSWORD.to_owned()),
+            recipe,
+            |_, _| {},
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+    });
+    wait_for_reload.await.unwrap();
+    let moved = fixture.at(DOCROOT).join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    assert!(moved.join("shop/index.php").exists());
+    fs::create_dir_all(parent.join("shop")).unwrap();
+    fs::write(parent.join("shop/tenant.txt"), b"preserve").unwrap();
+
+    if restart {
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        drop(resume);
+        let report =
+            crate::config_txn::recover(fixture.ops.fs.clone(), fixture.runner.clone()).await;
+        assert!(report.service_errors.is_empty(), "{report:?}");
+        recover(&fixture.ops).await;
+    } else {
+        resume.send(()).unwrap();
+        assert!(run.await.unwrap().is_err());
+    }
+    assert!(!moved.join("shop").exists());
+    assert_eq!(
+        fs::read(parent.join("shop/tenant.txt")).unwrap(),
+        b"preserve"
+    );
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), original);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert!(
+        state::read(
+            &fixture.ops.fs,
+            &state::install_file("alice", "example.com", "/parent/shop")
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn database_compensation_releases_the_configuration_lock() {
+    let fixture = Fixture::new(Failure::Nginx);
+    let (started, wait_for_drop) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    fixture
+        .ops
+        .database_session
+        .as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .before_schema_drop = Some((started, wait_for_resume));
+    let check_config = async {
+        tokio::time::timeout(Duration::from_secs(30), wait_for_drop)
+            .await
+            .unwrap()
+            .unwrap();
+        let fs = &fixture.ops.fs;
+        let guard = fs.lock_configuration().unwrap();
+        assert!(
+            Pending::load(fs, "alice")
+                .unwrap()
+                .unwrap()
+                .publication
+                .is_none()
+        );
+        drop(guard);
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(fixture.install(|_, _| {}), check_config);
+
+    assert!(matches!(
+        result.unwrap_err().code,
+        ErrorCode::ConfigTestFailed
+    ));
+    assert_eq!(fixture.database_present().await, (false, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn database_cleanup_times_out_and_preserves_ownership_for_retry() {
+    let fixture = Fixture::new(Failure::None);
+    let make_deadline = || Instant::now() + Duration::from_secs(1);
+    let id = database::new_operation_lock().unwrap();
+    let db = DbIdentity {
+        name: "alice_store",
+        db_user: "alice_store",
+    };
+    let finish = || {
+        database::app_database(
+            &fixture.ops,
+            &db,
+            &id,
+            database::AppDatabaseAction::Finish {
+                committed: false,
+                legacy: false,
+            },
+            make_deadline(),
+        )
+    };
+    database::app_database(
+        &fixture.ops,
+        &db,
+        &id,
+        database::AppDatabaseAction::Create(PASSWORD),
+        make_deadline(),
+    )
+    .await
+    .unwrap();
+    let (started, wait_for_drop) = oneshot::channel();
+    let (_resume, wait_for_resume) = oneshot::channel();
+    let session = fixture.ops.database_session.as_ref().unwrap();
+    session.lock().await.before_schema_drop = Some((started, wait_for_resume));
+    let (result, started) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(finish(), wait_for_drop)
+    })
+    .await
+    .unwrap();
+    assert!(started.is_ok());
+    assert_eq!(result.unwrap_err().message, timed_out().message);
+    assert_eq!(fixture.database_present().await, (true, true));
+    assert!(session.lock().await.locked);
+
+    finish().await.unwrap();
+
+    assert_eq!(fixture.database_present().await, (false, false));
+    let session = session.lock().await;
+    assert_eq!(session.operation_locks.len(), 3);
+    assert!(
+        session
+            .operation_locks
+            .iter()
+            .all(|query| query == &session.operation_locks[0] && !query.contains(&id))
+    );
+}
+
+#[tokio::test]
+async fn rejects_unverified_archives_and_protects_targets_of_tenant_symlinks() {
+    for failure in [Failure::Checksum, Failure::WriterSymlink] {
+        let fixture = Fixture::new(failure);
+        fs::write(fixture.at("outside"), b"keep").unwrap();
+        assert!(fixture.install(|_, _| {}).await.is_err());
+        assert_eq!(fixture.database_present().await, (false, false));
+        assert_eq!(fs::read(fixture.at("outside")).unwrap(), b"keep");
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+        if matches!(failure, Failure::Checksum) {
+            assert!(
+                fixture
+                    .runner
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| call.program != "/usr/bin/systemd-run"
+                        || call.args.iter().any(|arg| arg == "/usr/bin/curl"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_recovers_publication_and_database_after_login_changes_password() {
+    recover_after_password_change(false, false).await;
+}
+
+#[tokio::test]
+async fn restart_restores_the_original_root_after_the_payload_was_moved() {
+    recover_after_password_change(true, false).await;
+}
+
+#[tokio::test]
+async fn restart_restores_the_original_root_and_preserves_a_replacement() {
+    recover_after_password_change(true, true).await;
+}
+
+async fn recover_after_password_change(move_payload: bool, replace: bool) {
+    let fixture = Fixture::new(Failure::None);
+    let (site, _) = site::active_app_site(&fixture.ops.fs, "alice", "example.com").unwrap();
+    let id = database::new_operation_lock().unwrap();
+    let password = Zeroizing::new(database::new_operation_lock().unwrap());
+    let root = Path::new("public_html");
+    let target = site.app_destination(&fixture.ops.fs, "/", root).unwrap();
+    let original = fs::metadata(fixture.at(DOCROOT)).unwrap().ino();
+    let workspace = Workspace::create(&fixture.ops.fs, &id, site.owner).unwrap();
+    let publication = workspace.publication(&target).unwrap();
+    workspace
+        .write_file("new-file", b"partial", 0o600, site.owner)
+        .unwrap();
+    let pending = Pending {
+        id: id.clone(),
+        site: site.clone(),
+        path: "/".into(),
+        base: None,
+        project: None,
+        database: Some(PendingDatabase {
+            name: "alice_store".into(),
+            legacy_password: None,
+        }),
+        update_database: None,
+        publication: Some(publication.clone()),
+        scope: None,
+        committed: false,
+        transactional: false,
+    };
+    pending.store(&fixture.ops.fs).unwrap();
+    database::app_database(
+        &fixture.ops,
+        &DbIdentity {
+            name: "alice_store",
+            db_user: "alice_store",
+        },
+        &id,
+        database::AppDatabaseAction::Create(&password),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    fixture
+        .ops
+        .database_session
+        .as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .quick_app_password = Some("changed password".into());
+    workspace
+        .publish(&target, &publication, site.owner)
+        .unwrap();
+    let project = fixture.at(SITE).join(root);
+    assert!(project.join("new-file").exists());
+    let moved = fixture.at(SITE).join("moved");
+    if move_payload {
+        fs::rename(&project, &moved).unwrap();
+    }
+    if replace {
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("tenant.txt"), b"preserve replacement").unwrap();
+    }
+
+    recover(&fixture.ops).await;
+
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(!project.join("new-file").exists());
+    assert_eq!(fs::metadata(&project).unwrap().ino(), original);
+    assert!(project.join("index.html").exists());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    if move_payload {
+        assert!(!moved.exists());
+    }
+    if replace {
+        assert_eq!(
+            fs::read(
+                fixture
+                    .at("home/.lpanel-appinstall/.retained")
+                    .join(&id)
+                    .join("tenant.txt")
+            )
+            .unwrap(),
+            b"preserve replacement"
+        );
+    }
+}
+
+#[tokio::test]
+async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descriptor() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+    let root = Path::new("public_html");
+    let old = File::open(fixture.at(DOCROOT)).unwrap();
+    // Exercise the empty-directory cleanup path as well as the placeholder check.
+    std::fs::remove_file(fixture.at(DOCROOT).join("index.html")).unwrap();
+    let target = site.app_destination(fs, "/", root).unwrap();
+    let id = database::new_operation_lock().unwrap();
+    let workspace = Workspace::create(fs, &id, site.owner).unwrap();
+    workspace
+        .write_file("app.php", b"installed", 0o600, site.owner)
+        .unwrap();
+    let publication = workspace.publication(&target).unwrap();
+    workspace
+        .publish(&target, &publication, site.owner)
+        .unwrap();
+    std::fs::write(
+        format!("/proc/self/fd/{}/late.txt", old.as_raw_fd()),
+        b"tenant data",
+    )
+    .unwrap();
+
+    let pending = Pending {
+        id: id.clone(),
+        site,
+        path: "/".into(),
+        base: None,
+        project: None,
+        database: None,
+        update_database: None,
+        publication: None,
+        scope: None,
+        committed: true,
+        transactional: false,
+    };
+    pending.store(fs).unwrap();
+    assert!(pending.finish(&fixture.ops, None).await.unwrap());
+
+    let staging = fixture.at("home/.lpanel-appinstall");
+    let retained = staging.join(".retained/alice").join(&id);
+    assert_eq!(
+        std::fs::read(retained.join("late.txt")).unwrap(),
+        b"tenant data"
+    );
+    assert_eq!(
+        std::fs::metadata(retained).unwrap().ino(),
+        old.metadata().unwrap().ino()
+    );
+    assert!(!staging.join(&id).exists());
+    assert_eq!(
+        std::fs::read(fixture.at(DOCROOT).join("app.php")).unwrap(),
+        b"installed"
+    );
+}
+
+#[tokio::test]
+async fn rollback_uses_the_pinned_parent_after_a_tenant_rename() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+    let parent = fixture.at(DOCROOT).join("parent");
+    fs::create_dir(&parent).unwrap();
+    chown(&parent, Some(site.owner.uid), Some(site.owner.gid)).unwrap();
+    let root = Path::new("public_html");
+    let path = "/parent/shop";
+    let target = site.app_destination(fs, path, root).unwrap();
+    let id = database::new_operation_lock().unwrap();
+    let workspace = Workspace::create(fs, &id, site.owner).unwrap();
+    workspace
+        .write_file("index.php", b"partial", 0o600, site.owner)
+        .unwrap();
+    let publication = workspace.publication(&target).unwrap();
+    let mut pending = Pending {
+        id,
+        site: site.clone(),
+        path: path.into(),
+        base: None,
+        project: None,
+        database: None,
+        update_database: None,
+        publication: Some(publication.clone()),
+        scope: None,
+        committed: false,
+        transactional: false,
+    };
+    pending.store(fs).unwrap();
+    let guard = ConfigGuard::acquire(
+        fs,
+        fixture.ops.runner.as_ref(),
+        Instant::now() + INSTALL_TIMEOUT,
+        &fixture.ops.recovery,
+    )
+    .await
+    .unwrap();
+    workspace
+        .publish(&target, &publication, site.owner)
+        .unwrap();
+    let moved = fixture.at(DOCROOT).join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    fs::create_dir_all(parent.join("shop")).unwrap();
+    fs::write(parent.join("shop/replacement"), b"leave alone").unwrap();
+
+    let file_error = pending
+        .settle_publication(fs, Some((&workspace, &target)))
+        .unwrap();
+    drop(guard);
+    assert!(!pending.finish(&fixture.ops, file_error).await.unwrap());
+
+    assert!(!moved.join("shop").exists());
+    assert_eq!(
+        fs::read(parent.join("shop/replacement")).unwrap(),
+        b"leave alone"
+    );
+    assert!(Pending::load(fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn rollback_does_not_remove_a_database_that_already_existed() {
+    let fixture = Fixture::new(Failure::None);
+    let session = fixture.ops.database_session.as_ref().unwrap();
+    *session.lock().await = FakeSession::quick_app(true);
+
+    let failure = fixture.install(|_, _| {}).await.unwrap_err();
+
+    assert!(matches!(failure.code, ErrorCode::Conflict));
+    assert_eq!(fixture.database_present().await, (true, true));
+    assert!(session.lock().await.statements.is_empty());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_recovery_preserves_databases_with_uncertain_ownership() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+    let session = fixture.ops.database_session.as_ref().unwrap();
+    *session.lock().await = FakeSession::quick_app(true);
+    Pending {
+        id: database::new_operation_lock().unwrap(),
+        site,
+        path: "/".into(),
+        base: None,
+        project: None,
+        database: Some(PendingDatabase {
+            name: "alice_store".into(),
+            legacy_password: Some(Zeroizing::new(database::new_operation_lock().unwrap())),
+        }),
+        update_database: None,
+        publication: None,
+        scope: None,
+        committed: false,
+        transactional: false,
+    }
+    .store(fs)
+    .unwrap();
+
+    let record = Pending::load(fs, "alice").unwrap().unwrap();
+    let error = record
+        .recover(&fixture.ops, Instant::now() + INSTALL_TIMEOUT)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert_eq!(fixture.database_present().await, (true, true));
+    assert!(session.lock().await.statements.is_empty());
+    assert!(Pending::load(fs, "alice").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn subfolder_installs_use_the_active_document_root() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install(|_, _| {}).await.unwrap();
+    let mut input = params();
+    input.path = "/shop".into();
+    let recipe = Recipe::parse(
+        r#"
+        [[steps]]
+        kind = "write_file"
+        path = "index.html"
+        contents = "{{ url }}"
+    "#,
+    )
+    .unwrap();
+
+    install(
+        &fixture.ops,
+        input,
+        Zeroizing::new(PASSWORD.to_owned()),
+        recipe,
+        |_, _| {},
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let project = fixture.project();
+    let path = project.join("public/shop/index.html");
+    assert_eq!(fs::read_to_string(path).unwrap(), "http://example.com/shop");
+    assert!(!project.join("shop").exists());
+    assert!(!fixture.at(DOCROOT).join("shop").exists());
+}
+
+#[tokio::test]
+async fn schedules_coalesce_minutes_missed_while_the_configuration_lock_is_held() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install(|_, _| {}).await.unwrap();
+    let first = fixture.manifest().scheduled_from.unwrap();
+    let guard = ConfigGuard::acquire(
+        &fixture.ops.fs,
+        fixture.ops.runner.as_ref(),
+        Instant::now() + INSTALL_TIMEOUT,
+        &fixture.ops.recovery,
+    )
+    .await
+    .unwrap();
+
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fixture.cron_runs(), 0);
+        drop(guard);
+    };
+    let (result, ()) = tokio::join!(schedule::tick_at(&fixture.ops, first + 2), release);
+    result.unwrap();
+    assert_eq!(fixture.cron_runs(), 1);
+    schedule::tick_at(&fixture.ops, first + 2).await.unwrap();
+    assert_eq!(fixture.cron_runs(), 1);
+}
+
+#[tokio::test]
+async fn schedules_coalesce_minutes_that_elapsed_while_a_batch_was_running() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install(|_, _| {}).await.unwrap();
+    let first = fixture.manifest().scheduled_from.unwrap();
+    let (started, wait_for_run) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.cron_gate.lock().unwrap() = Some(CronGate {
+        site: SITE,
+        started,
+        resume: wait_for_resume,
+    });
+    let during_batch = async {
+        wait_for_run.await.unwrap();
+        schedule::tick_at(&fixture.ops, first + 5).await.unwrap();
+        assert_eq!(fixture.cron_runs(), 1);
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(schedule::tick_at(&fixture.ops, first), during_batch);
+    result.unwrap();
+
+    schedule::tick_at(&fixture.ops, first + 10).await.unwrap();
+    assert_eq!(fixture.cron_runs(), 2);
+    schedule::tick_at(&fixture.ops, first + 10).await.unwrap();
+    assert_eq!(fixture.cron_runs(), 2);
+}
+
+#[tokio::test]
+async fn queued_schedule_is_rechecked_after_site_deletion() {
+    check_queued_lifecycle(false).await;
+}
+
+#[tokio::test]
+async fn queued_schedule_is_rechecked_after_account_suspension() {
+    check_queued_lifecycle(true).await;
+}
+
+async fn check_queued_lifecycle(suspend: bool) {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1_000;
+    let app = Arc::new(scheduled_root(fs, "alice", "example.com", now));
+    write_manifest(fs, &app);
+    let queued =
+        schedule::SiteJobs::plan(fs, "alice".into(), "example.com".into(), &[app], now, None)
+            .unwrap();
+    let identity = std::fs::metadata(fixture.at(SITE)).unwrap().ino();
+
+    let ops = &fixture.ops;
+    let change = |deadline| async move {
+        if suspend {
+            crate::account::dispatch(
+                ops,
+                crate::account::Action::Suspend,
+                json!({"user": "alice"}).as_object().unwrap(),
+                deadline,
+            )
+            .await
+        } else {
+            site::dispatch(
+                ops,
+                site::Action::Delete,
+                json!({"user": "alice", "domain": "example.com"})
+                    .as_object()
+                    .unwrap(),
+                deadline,
+            )
+            .await
+        }
+    };
+
+    // A lifecycle operation must wait while the scheduler is starting a scope.
+    let (started, wait_for_start) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.cron_gate.lock().unwrap() = Some(CronGate {
+        site: SITE,
+        started,
+        resume: wait_for_resume,
+    });
+    let during_launch = async {
+        wait_for_start.await.unwrap();
+        let error = change(Instant::now() + Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, timed_out().message);
+        // Once systemd confirms the scope exists, the same lifecycle action
+        // can complete while the job is still running.
+        fixture
+            .runner
+            .cron_scope_active
+            .store(true, Ordering::Relaxed);
+        let result = change(Instant::now() + INSTALL_TIMEOUT).await;
+        assert!(result.is_ok(), "{result:?}");
+        resume.send(()).unwrap();
+    };
+    let (tick, ()) = tokio::join!(schedule::tick_at(&fixture.ops, now), during_launch);
+    tick.unwrap();
+    assert_eq!(fixture.cron_runs(), 1);
+
+    assert_eq!(std::fs::metadata(fixture.at(SITE)).unwrap().ino(), identity);
+    queued
+        .run_next(
+            &fixture.ops,
+            Instant::now() + Duration::from_secs(1),
+            &mut false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.cron_runs(), 1);
+}
+
+#[tokio::test]
+async fn queued_schedule_uses_the_current_manifest() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1_000;
+    let app = Arc::new(scheduled_root(fs, "alice", "example.com", now));
+    write_manifest(fs, &app);
+    let queued = schedule::SiteJobs::plan(
+        fs,
+        "alice".into(),
+        "example.com".into(),
+        std::slice::from_ref(&app),
+        now,
+        None,
+    )
+    .unwrap();
+    let mut current = state::read(fs, &app.file()).unwrap().unwrap();
+    current.cron[0].argv[1] = "updated-artisan".into();
+    write_manifest(fs, &current);
+
+    let refreshed = queued
+        .run_next(
+            &fixture.ops,
+            Instant::now() + Duration::from_secs(1),
+            &mut false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.cron_runs(), 0);
+    assert!(
+        refreshed
+            .run_next(
+                &fixture.ops,
+                Instant::now() + Duration::from_secs(1),
+                &mut false
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.cron_runs(), 1);
+    assert!(
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| { command.args.iter().any(|arg| arg == "updated-artisan") })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_sites_backlog_cannot_fill_other_sites_worker_slots() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1_000;
+    let other_site = fixture.at("home/alice/web/other.example");
+    std::fs::create_dir_all(other_site.join("public_html")).unwrap();
+    let owner = std::fs::metadata(fixture.at(DOCROOT)).unwrap();
+    for path in [&other_site, &other_site.join("public_html")] {
+        chown(path, Some(owner.uid()), Some(owner.gid())).unwrap();
+    }
+    std::fs::write(
+        fixture.at("etc/nginx/lpanel/sites/other.example.conf"),
+        templates::render_vhost(fs, "alice", "other.example", &[], false)
+            .unwrap()
+            .contents,
+    )
+    .unwrap();
+    write_manifest(fs, &scheduled_root(fs, "alice", "other.example", now - 100));
+    let app = scheduled_root(fs, "alice", "example.com", now - 100);
+    write_manifest(fs, &app);
+    let owner = std::fs::metadata(fixture.at(DOCROOT)).unwrap();
+    for index in 0..8 {
+        let mut subfolder = scheduled_root(fs, "alice", "example.com", now - 100);
+        subfolder.path = format!("/app{index}");
+        let dir = fixture.at(DOCROOT).join(format!("app{index}"));
+        std::fs::create_dir(&dir).unwrap();
+        chown(dir, Some(owner.uid()), Some(owner.gid())).unwrap();
+        write_manifest(fs, &subfolder);
+    }
+    let (started, wait_for_start) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.cron_gate.lock().unwrap() = Some(CronGate {
+        site: SITE,
+        started,
+        resume: wait_for_resume,
+    });
+    let inspect = async {
+        wait_for_start.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(fixture.cron_runs_in("home/alice/web/other.example"), 1);
+        assert_eq!(fixture.cron_runs_in(SITE), 1);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        resume.send(()).unwrap();
+    };
+
+    let (tick, ()) = tokio::join!(schedule::tick_at(&fixture.ops, now), inspect);
+    tick.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 1);
+    schedule::tick_at(&fixture.ops, now).await.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 9);
+    assert_eq!(fixture.cron_runs_in("home/alice/web/other.example"), 1);
+}

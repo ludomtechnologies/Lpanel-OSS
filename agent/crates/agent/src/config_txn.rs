@@ -32,11 +32,14 @@ use tokio::{
 
 use crate::{
     account::{self, AccountDeletion, ExpiryWrite, LoginExpiry},
+    appinstall,
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
         Backup, COMMIT_GUARD_EXTENSION, CONFIG_BACKUPS, FsRoot, JOURNAL_DIR, LEGACY_BACKUP_PARENT,
         MAX_JOURNAL_BYTES, MAX_REBUILD_JOURNAL_BYTES, Owner, REBUILD_SNAPSHOT_PREFIX,
-        RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication, file_path,
+        RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
+        appinstall::{AppPublication, StagedApp},
+        file_path,
     },
     operations::{ServiceState, settled_service_state, transient_service_state},
     phpmyadmin::{Activation as PhpMyAdminActivation, PMA_USER, pool_config_path as pma_pool_path},
@@ -44,7 +47,10 @@ use crate::{
     tools,
 };
 
+mod app_tree;
+pub(crate) use app_tree::WordPressTree;
 mod php_switch;
+pub(crate) mod queue;
 mod rebuild_php;
 mod unix_listener;
 
@@ -63,6 +69,7 @@ const ACCOUNT_DELETION_JOURNAL_VERSION: u32 = 6;
 const LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 7;
 const SITE_DOCROOT_JOURNAL_VERSION: u32 = 8;
 const TOOL_LINK_JOURNAL_VERSION: u32 = 9;
+const APP_JOURNAL_VERSION: u32 = 10;
 const RESTORED_CONFIG_TEST: &str = "restored config test";
 pub(crate) const NGINX_PROBE_CONFIG: &str = "/etc/nginx/lpanel/nginx-probe.conf";
 pub(crate) const NGINX_PROBE_SOCKET: &str = "/run/lpanel-nginx/probe.sock";
@@ -343,7 +350,12 @@ impl StagedFile {
                 ..
             }) => fs.write_backed_up_symlink(backup, target),
             Some(content) => {
-                fs.write_backed_up(backup, &content.bytes(fs)?, content.mode, content.owner)
+                let bytes = content.bytes(fs)?;
+                fs.write_backed_up(backup, &bytes, content.mode, content.owner)?;
+                if appinstall::is_install_manifest(&self.path) {
+                    appinstall::verify_install_manifest(fs, &self.path, &bytes)?;
+                }
+                Ok(())
             }
             None => fs.remove_backed_up(backup),
         }
@@ -601,6 +613,10 @@ struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site_publication: Option<SitePublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_publication: Option<AppPublication>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    app_publication_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     phpmyadmin: Option<PhpMyAdminActivation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     php_pool_switch: bool,
@@ -614,6 +630,10 @@ struct Journal {
     rebuild: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rebuild_progress: Option<rebuild_php::Progress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queue_workers: Vec<queue::Worker>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queue_workers_touched: bool,
 }
 
 impl Journal {
@@ -644,7 +664,10 @@ impl Journal {
             && self.reloads.is_empty()
             && (self.rebuild
                 || match self.backups.as_slice() {
-                    [vhost] => is_disabled_vhost(vhost.path()),
+                    [file] => {
+                        is_disabled_vhost(file.path())
+                            || appinstall::is_install_manifest(file.path())
+                    }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
                             || is_php_pool_disable(destination.path(), source.path())
@@ -819,7 +842,8 @@ impl Journal {
             | LOGIN_EXPIRY_JOURNAL_VERSION
             | ACCOUNT_DELETION_JOURNAL_VERSION
             | SITE_DOCROOT_JOURNAL_VERSION
-            | TOOL_LINK_JOURNAL_VERSION => {
+            | TOOL_LINK_JOURNAL_VERSION
+            | APP_JOURNAL_VERSION => {
                 self.reloads_started.is_some()
                     && self.validators.is_some()
                     && self.services.is_some()
@@ -847,6 +871,9 @@ impl Journal {
                     .is_some_and(|progress| progress != ExpiryWrite::Pending))
             || has_deletion != (self.version == ACCOUNT_DELETION_JOURNAL_VERSION)
             || has_site != (self.version == SITE_DOCROOT_JOURNAL_VERSION)
+            || self.app_publication.is_some() != (self.version == APP_JOURNAL_VERSION)
+            || (self.app_publication_started
+                && (!self.backups_ready || self.app_publication.is_none()))
             || (self.phase == Phase::DeletingAccount && !has_deletion)
             || (self.phase == Phase::PublishingSite && !has_site)
             || (self.site_publication.is_some() && self.phase != Phase::PublishingSite)
@@ -864,6 +891,7 @@ impl Journal {
                 && !has_expiry
                 && !has_deletion
                 && self.phpmyadmin.is_none()
+                && self.queue_workers.is_empty()
                 && !self.is_tool_publication()
                 && !self.is_offline_config_write())
             || started > self.reloads.len()
@@ -970,7 +998,23 @@ impl Journal {
                 return Err(io::Error::other("invalid journal validator"));
             }
         }
+        if self.queue_workers_touched && self.queue_workers.is_empty()
+            || !queue::valid_workers(&self.queue_workers, &self.backups)
+        {
+            return Err(io::Error::other("invalid Laravel queue transaction"));
+        }
         let expected = services_for(&self.reloads)?;
+        if let Some(app) = &self.app_publication {
+            app.validate()?;
+            if !paths.contains(app.vhost_path().as_path())
+                || !self.has_nginx_probe()
+                || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
+                    if command.is_reload() && service.is_nginx()
+                        && command.paths.as_ref().is_some_and(|paths| paths.contains(&app.vhost_path())))
+            {
+                return Err(io::Error::other("invalid quick app transaction"));
+            }
+        }
         if let Some(activation) = &self.phpmyadmin {
             activation.validate()?;
             let valid_pool = match (
@@ -1022,6 +1066,7 @@ impl Journal {
                                 && add.paths.as_ref().is_some_and(|paths| {
                                     paths.iter().any(|path| path == probe.path())
                                 })
+                                || queue::is_worker_backup(&self.queue_workers, probe.path())
                         })
                 }
                 ([probes @ .., destination, source], [remove, add], [old, new]) => {
@@ -1041,6 +1086,7 @@ impl Journal {
                                         paths.iter().any(|path| path == probe.path())
                                     })
                                 })
+                                || queue::is_worker_backup(&self.queue_workers, probe.path())
                         })
                         && php_pool_user(source.path(), &old.unit).is_some_and(|user| {
                             php_pool_user(destination.path(), &new.unit) == Some(user)
@@ -1107,6 +1153,7 @@ pub struct ConfigTxn {
     login_expiry: Option<LoginExpiry>,
     account_deletion: Option<AccountDeletion>,
     site_docroot: Option<SiteDocroot>,
+    staged_app: Option<StagedApp>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     require_active_services: bool,
     existing_php_pool: Option<String>,
@@ -1116,11 +1163,12 @@ pub struct ConfigTxn {
     php_pool_switch: bool,
     nginx_alias_update: bool,
     rebuild: bool,
+    queue_workers: Vec<queue::Worker>,
 }
 
 pub(crate) struct ConfigGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
-    _activation_lock: nix::fcntl::Flock<std::fs::File>,
+    activation_lock: Arc<nix::fcntl::Flock<std::fs::File>>,
 }
 
 impl ConfigGuard {
@@ -1138,7 +1186,7 @@ impl ConfigGuard {
         check_deadline(deadline)?;
         Ok(Self {
             _lock: lock,
-            _activation_lock: activation_lock,
+            activation_lock,
         })
     }
 }
@@ -1155,6 +1203,7 @@ impl ConfigTxn {
             login_expiry: None,
             account_deletion: None,
             site_docroot: None,
+            staged_app: None,
             phpmyadmin: None,
             require_active_services: false,
             existing_php_pool: None,
@@ -1164,6 +1213,7 @@ impl ConfigTxn {
             php_pool_switch: false,
             nginx_alias_update: false,
             rebuild: false,
+            queue_workers: Vec::new(),
         }
     }
 
@@ -1439,6 +1489,10 @@ impl ConfigTxn {
             || self.disabled_php_switch().is_some()
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
+                && matches!(self.files.as_slice(), [manifest]
+                    if manifest.content.is_some() && appinstall::is_install_manifest(&manifest.path)))
+            || (self.tests.is_empty()
+                && self.reloads.is_empty()
                 && !self.uninstalled_php_pools.is_empty()
                 && matches!(self.files.as_slice(), [saved, live]
                     if saved.content.is_some() && live.content.is_none()
@@ -1457,6 +1511,9 @@ impl ConfigTxn {
             && self.tests.is_empty()
             && self.reloads.is_empty()
         {
+            return Ok(());
+        }
+        if !self.queue_workers.is_empty() && self.tests.is_empty() && self.reloads.is_empty() {
             return Ok(());
         }
         if self.tests.is_empty() {
@@ -1505,14 +1562,25 @@ impl ConfigTxn {
     // worker that stays alive if the RPC waiter is cancelled.
     pub(crate) async fn apply_locked(
         self,
-        _guard: &ConfigGuard,
+        guard: &ConfigGuard,
         runner: &dyn CommandRunner,
         deadline: Instant,
         health: &RecoveryHealth,
     ) -> Result<(), ConfigError> {
         self.check_commands()?;
-        self.apply_prepared(runner, deadline, health, remove_journal)
-            .await
+        // Keep the combined apply and rollback state off the caller's stack.
+        Box::pin(self.apply_prepared(
+            &guard.activation_lock,
+            runner,
+            deadline,
+            health,
+            remove_journal,
+        ))
+        .await
+    }
+
+    pub(crate) fn stage_app(&mut self, app: StagedApp) {
+        self.staged_app = Some(app);
     }
 
     async fn apply_inner(
@@ -1522,13 +1590,14 @@ impl ConfigTxn {
         health: &RecoveryHealth,
         finish_commit: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
     ) -> Result<(), ConfigError> {
-        let _activation_lock = prepare_configuration(&self.fs, runner, health).await?;
-        self.apply_prepared(runner, deadline, health, finish_commit)
+        let activation_lock = prepare_configuration(&self.fs, runner, health).await?;
+        Box::pin(self.apply_prepared(&activation_lock, runner, deadline, health, finish_commit))
             .await
     }
 
     async fn apply_prepared(
         mut self,
+        activation_lock: &Arc<nix::fcntl::Flock<std::fs::File>>,
         runner: &dyn CommandRunner,
         deadline: Instant,
         health: &RecoveryHealth,
@@ -1612,6 +1681,7 @@ impl ConfigTxn {
             login_expiry,
             account_deletion,
             site_docroot,
+            staged_app,
             phpmyadmin,
             require_active_services,
             existing_php_pool,
@@ -1621,6 +1691,7 @@ impl ConfigTxn {
             php_pool_switch,
             nginx_alias_update,
             rebuild,
+            mut queue_workers,
         } = self;
         for (user, version) in uninstalled_php_pools {
             match php_socket_listening(&fs, &user, deadline).await? {
@@ -1636,6 +1707,9 @@ impl ConfigTxn {
         let prepare_fs = fs.clone();
         let prepare_reloads = reloads.clone();
         let prepare_tests = tests.clone();
+        let staged_app = staged_app.map(Arc::new);
+        let app_record = staged_app.as_ref().map(|app| app.record.clone());
+        queue::snapshot(runner, &mut queue_workers, deadline).await?;
         let (mut journal, files) = spawn_blocking(move || {
             let mut journal = plan_journal(
                 &prepare_fs,
@@ -1647,6 +1721,7 @@ impl ConfigTxn {
                     account_deletion,
                     phpmyadmin,
                     rebuild,
+                    queue_workers,
                 },
                 deadline,
             )?;
@@ -1655,6 +1730,10 @@ impl ConfigTxn {
             if site_docroot.is_some() {
                 journal.version = SITE_DOCROOT_JOURNAL_VERSION;
                 journal.site_docroot = site_docroot;
+            }
+            if app_record.is_some() {
+                journal.version = APP_JOURNAL_VERSION;
+                journal.app_publication = app_record;
             }
             Ok::<_, ConfigError>((journal, files))
         })
@@ -1732,6 +1811,15 @@ impl ConfigTxn {
         let install_path = path.clone();
         let attempted = SyncMutex::new(Vec::new());
         let result = async {
+            let journal = if journal.queue_workers.is_empty() {
+                journal
+            } else {
+                let mut journal = journal;
+                journal.queue_workers_touched = true;
+                let journal = persist(&fs, &path, journal).await?;
+                queue::drain(activation_lock, runner, &journal.queue_workers, deadline).await?;
+                journal
+            };
             let mut files = files;
             let deferred_removal = if php_pool_switch { files.pop() } else { None };
             let mut journal = spawn_blocking(move || {
@@ -1834,6 +1922,20 @@ impl ConfigTxn {
             if site_transaction && !rebuild {
                 snapshot_services(&mut journal, runner, deadline).await?;
             }
+            if let Some(app) = &staged_app {
+                check_deadline(deadline)?;
+                journal.app_publication_started = true;
+                journal = persist(&fs, &path, journal).await?;
+                let app = app.clone();
+                let fs = fs.clone();
+                spawn_blocking(move || {
+                    check_deadline(deadline)?;
+                    app.publish(&fs)
+                        .map_err(|error| app_file_error(&app.record, error))
+                })
+                .await??;
+            }
+            queue::validate(&fs, runner, &journal.queue_workers, false, deadline).await?;
             let mut first_reload = 0;
             if rebuild {
                 first_reload = rebuild_php::service_count(&journal);
@@ -1939,6 +2041,18 @@ impl ConfigTxn {
                     }
                 }
             }
+            queue::apply(runner, &journal.queue_workers, false, deadline).await?;
+            if let Some(app) = &staged_app {
+                let app = app.clone();
+                let fs = fs.clone();
+                spawn_blocking(move || {
+                    check_deadline(deadline)?;
+                    app.quarantine()
+                        .and_then(|()| app.check(&fs))
+                        .map_err(|error| app_file_error(&app.record, error))
+                })
+                .await??;
+            }
             if let Some(activation) = journal.phpmyadmin.clone() {
                 check_deadline(deadline)?;
                 activation.verify(&fs, deadline).await?;
@@ -1965,7 +2079,7 @@ impl ConfigTxn {
             Err(cause) => {
                 return Err(with_rollback(
                     cause,
-                    rollback(&fs, &path, runner, health, &attempted).await,
+                    rollback(&fs, &path, runner, health, &attempted, staged_app.clone()).await,
                 ));
             }
         };
@@ -1989,7 +2103,16 @@ impl ConfigTxn {
                 Err(cause) => {
                     return Err(with_rollback(
                         cause,
-                        rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                        rollback_loaded(
+                            &fs,
+                            &path,
+                            runner,
+                            journal,
+                            health,
+                            &attempted,
+                            staged_app.clone(),
+                        )
+                        .await,
                     ));
                 }
             };
@@ -2000,7 +2123,7 @@ impl ConfigTxn {
                 Err(cause) => {
                     return Err(with_rollback(
                         cause,
-                        rollback(&fs, &path, runner, health, &attempted).await,
+                        rollback(&fs, &path, runner, health, &attempted, staged_app.clone()).await,
                     ));
                 }
             };
@@ -2019,7 +2142,16 @@ impl ConfigTxn {
             if let Err(cause) = published {
                 return Err(with_rollback(
                     cause,
-                    rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                    rollback_loaded(
+                        &fs,
+                        &path,
+                        runner,
+                        journal,
+                        health,
+                        &attempted,
+                        staged_app.clone(),
+                    )
+                    .await,
                 ));
             }
         }
@@ -2028,7 +2160,16 @@ impl ConfigTxn {
             if let Err(cause) = deletion.prepare(&fs, runner, deadline).await {
                 return Err(with_rollback(
                     cause,
-                    rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                    rollback_loaded(
+                        &fs,
+                        &path,
+                        runner,
+                        journal,
+                        health,
+                        &attempted,
+                        staged_app.clone(),
+                    )
+                    .await,
                 ));
             }
             let snapshot_fs = fs.clone();
@@ -2056,7 +2197,7 @@ impl ConfigTxn {
                 Err(cause) => {
                     return Err(with_rollback(
                         cause,
-                        rollback(&fs, &path, runner, health, &attempted).await,
+                        rollback(&fs, &path, runner, health, &attempted, staged_app.clone()).await,
                     ));
                 }
             };
@@ -2083,7 +2224,16 @@ impl ConfigTxn {
             });
             return Err(with_rollback(
                 cause,
-                rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                rollback_loaded(
+                    &fs,
+                    &path,
+                    runner,
+                    journal,
+                    health,
+                    &attempted,
+                    staged_app.clone(),
+                )
+                .await,
             ));
         }
 
@@ -2093,7 +2243,16 @@ impl ConfigTxn {
             if let Err(cause) = check_deadline(deadline) {
                 return Err(with_rollback(
                     cause,
-                    rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                    rollback_loaded(
+                        &fs,
+                        &path,
+                        runner,
+                        journal,
+                        health,
+                        &attempted,
+                        staged_app.clone(),
+                    )
+                    .await,
                 ));
             }
             let result = record_commit(&fs, &path, journal, finish_commit).await;
@@ -2134,7 +2293,7 @@ impl ConfigTxn {
             Err(error) => {
                 return Err(with_rollback(
                     error.into(),
-                    rollback(&fs, &path, runner, health, &attempted).await,
+                    rollback(&fs, &path, runner, health, &attempted, staged_app.clone()).await,
                 ));
             }
         };
@@ -2148,7 +2307,16 @@ impl ConfigTxn {
             (journal, result)
         })
         .await?;
-        let mut failures = rollback_loaded(&fs, &path, runner, journal, health, &attempted).await;
+        let mut failures = rollback_loaded(
+            &fs,
+            &path,
+            runner,
+            journal,
+            health,
+            &attempted,
+            staged_app.clone(),
+        )
+        .await;
         if let Err(error) = rearm {
             failures.push(error);
         }
@@ -2179,6 +2347,7 @@ struct JournalEffects {
     account_deletion: Option<AccountDeletion>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     rebuild: bool,
+    queue_workers: Vec<queue::Worker>,
 }
 
 fn plan_journal(
@@ -2194,6 +2363,7 @@ fn plan_journal(
         account_deletion,
         phpmyadmin,
         rebuild,
+        queue_workers,
     } = effects;
     let directory = Path::new(JOURNAL_DIR);
     let snapshot_group = if rebuild {
@@ -2272,11 +2442,15 @@ fn plan_journal(
         account_deletion,
         site_docroot: None,
         site_publication: None,
+        app_publication: None,
+        app_publication_started: false,
         phpmyadmin,
         php_pool_switch: false,
         nginx_alias_update: false,
         rebuild,
         rebuild_progress,
+        queue_workers,
+        queue_workers_touched: false,
     };
     // Check the full command and backup record before copying snapshots or
     // writing live files. Operation-specific records are checked on publish.
@@ -2316,6 +2490,7 @@ fn install(
     if journal.rebuild
         || journal.has_nginx_probe()
         || journal.is_tool_publication()
+        || !journal.queue_workers.is_empty()
         || journal
             .reloads
             .iter()
@@ -2406,6 +2581,7 @@ fn restore(
     fs: &FsRoot,
     path: &Path,
     journal: &mut Journal,
+    live_app: Option<&StagedApp>,
 ) -> Result<Vec<ConfigError>, ConfigError> {
     if !journal.backups_ready {
         return Ok(journal
@@ -2426,6 +2602,19 @@ fn restore(
                 path: backup.path().to_owned(),
                 source,
             });
+        }
+    }
+    if journal.app_publication_started
+        && let Some(app) = journal.app_publication.clone()
+    {
+        let rollback = app.rollback(fs, live_app, |files| {
+            if let Some(app) = &mut journal.app_publication {
+                app.files = files.clone();
+            }
+            journal.store(fs, path).map_err(io::Error::other)
+        });
+        if let Err(error) = rollback {
+            failures.push(app_file_error(&app, error));
         }
     }
     if let Some(site) = &journal.site_docroot {
@@ -2549,7 +2738,10 @@ async fn validate_restored_config(
         return Vec::new();
     }
     let validators = recovery_validators(journal);
-    if validators.is_empty() && journal.login_expiry.is_none() && journal.account_deletion.is_none()
+    if validators.is_empty()
+        && journal.login_expiry.is_none()
+        && journal.account_deletion.is_none()
+        && journal.queue_workers.is_empty()
     {
         return vec![journal_error(
             path,
@@ -2618,12 +2810,13 @@ async fn rollback(
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
     attempted: &[JournalCommand],
+    live_app: Option<Arc<StagedApp>>,
 ) -> Vec<ConfigError> {
     let journal = match load_journal(fs, path).await {
         Ok(journal) => journal,
         Err(error) => return vec![error],
     };
-    rollback_loaded(fs, path, runner, journal, health, attempted).await
+    rollback_loaded(fs, path, runner, journal, health, attempted, live_app).await
 }
 
 async fn account_deletion_complete(
@@ -2661,12 +2854,51 @@ async fn record_commit(
     .await?
 }
 
+fn app_file_error(app: &AppPublication, source: io::Error) -> ConfigError {
+    ConfigError::File {
+        action: "publish or restore quick app for",
+        path: app.vhost_path(),
+        source,
+    }
+}
+
 fn site_file_error(site: &SiteDocroot, action: &'static str, source: io::Error) -> ConfigError {
     ConfigError::File {
         action,
         path: crate::templates::docroot(&site.user, &site.domain).into(),
         source,
     }
+}
+
+async fn stop_rollback_workers(
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+) -> Result<(), ConfigError> {
+    if !journal.queue_workers_touched || !journal.backups_ready {
+        return Ok(());
+    }
+    queue::stop(
+        runner,
+        &journal.queue_workers,
+        Instant::now() + queue::LIFECYCLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn restore_workers(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+) -> Result<(), ConfigError> {
+    if !journal.queue_workers_touched {
+        return Ok(());
+    }
+    let deadline = Instant::now() + queue::LIFECYCLE_TIMEOUT;
+    if !journal.backups_ready {
+        return queue::restore_before_write(runner, &journal.queue_workers, deadline).await;
+    }
+    queue::validate(fs, runner, &journal.queue_workers, true, deadline).await?;
+    queue::apply(runner, &journal.queue_workers, true, deadline).await
 }
 
 async fn rollback_loaded(
@@ -2676,7 +2908,14 @@ async fn rollback_loaded(
     journal: Journal,
     health: &RecoveryHealth,
     attempted: &[JournalCommand],
+    live_app: Option<Arc<StagedApp>>,
 ) -> Vec<ConfigError> {
+    if let Err(error) = stop_rollback_workers(runner, &journal).await {
+        health
+            .record_issue("Laravel queue rollback", error.to_string())
+            .await;
+        return vec![error];
+    }
     let restore_fs = fs.clone();
     let restore_path = path.to_owned();
     let (journal, mut failures) = match spawn_blocking(move || {
@@ -2688,7 +2927,12 @@ async fn rollback_loaded(
                 failures.push(journal_error(&restore_path, source));
             }
         }
-        failures.extend(restore(&restore_fs, &restore_path, &mut journal)?);
+        failures.extend(restore(
+            &restore_fs,
+            &restore_path,
+            &mut journal,
+            live_app.as_deref(),
+        )?);
         Ok((journal, failures))
     })
     .await
@@ -2802,6 +3046,13 @@ async fn rollback_loaded(
         }
     }
     failures.extend(reload_failures);
+    if failures.is_empty()
+        && let Err(error) = restore_workers(fs, runner, &journal).await
+    {
+        restoration_errors.push(error.to_string());
+        failures.push(error);
+        health.0.retry.notify_one();
+    }
     let stop_errors = stop_started_services(runner, &journal, attempted).await;
     restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
     failures.extend(stop_errors);
@@ -2910,12 +3161,12 @@ async fn prepare_configuration(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
-) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
+) -> Result<Arc<nix::fcntl::Flock<std::fs::File>>, ConfigError> {
     // Repair any earlier rollback before discovering or staging live files.
-    let lock = lock_configuration(fs).await?;
+    let lock = Arc::new(lock_configuration(fs).await?);
     recover_locked_configuration(fs, runner, health).await?;
     if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
-        recover_suspensions(fs, runner, health).await?;
+        recover_suspensions(fs, &lock, runner, health).await?;
         health
             .0
             .startup_suspensions_pending
@@ -2946,6 +3197,7 @@ async fn recover_locked_configuration(
 
 async fn recover_suspensions(
     fs: &FsRoot,
+    activation_lock: &Arc<nix::fcntl::Flock<std::fs::File>>,
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
 ) -> Result<(), ConfigError> {
@@ -2965,7 +3217,7 @@ async fn recover_suspensions(
                 .map_err(|error| error.message)?
             {
                 txn.check_commands().map_err(|error| error.to_string())?;
-                txn.apply_prepared(runner, deadline, health, remove_journal)
+                txn.apply_prepared(activation_lock, runner, deadline, health, remove_journal)
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -3057,6 +3309,10 @@ async fn recover_inner(
             continue;
         }
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
+        if let Err(error) = stop_rollback_workers(runner, &journal).await {
+            record_service_error(report, "Laravel queue rollback", error.to_string());
+            return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+        }
         let restore_fs = fs.clone();
         let restore_path = path.clone();
         let (journal, mut failures) = spawn_blocking(move || {
@@ -3068,7 +3324,7 @@ async fn recover_inner(
             {
                 failures.push(journal_error(&restore_path, source));
             }
-            failures.extend(restore(&restore_fs, &restore_path, &mut journal)?);
+            failures.extend(restore(&restore_fs, &restore_path, &mut journal, None)?);
             Ok::<_, ConfigError>((journal, failures))
         })
         .await??;
@@ -3094,6 +3350,12 @@ async fn recover_inner(
                 reconcile_services(fs, path, runner, &journal, report, &failures).await
             };
             failures.extend(service_failures);
+        }
+        if failures.is_empty()
+            && let Err(error) = restore_workers(fs, runner, &journal).await
+        {
+            record_service_error(report, "Laravel queue rollback", error.to_string());
+            failures.push(error);
         }
         if !failures.is_empty() {
             if !restored {
@@ -3129,6 +3391,15 @@ async fn recover_inner(
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
     }
     service_recovery_pending.map_or(Ok(()), Err)
+}
+
+pub(crate) fn is_queue_drain(fs: &FsRoot, path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+        && Journal::load(fs, path).is_ok_and(|journal| {
+            journal.phase == Phase::Staged
+                && journal.queue_workers_touched
+                && !journal.backups_ready
+        })
 }
 
 fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {

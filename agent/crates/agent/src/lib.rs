@@ -1,5 +1,6 @@
 mod account;
 pub mod acme;
+mod appinstall;
 pub mod command;
 pub mod config_txn;
 mod database;
@@ -26,15 +27,17 @@ use std::{future::Future, io, sync::Arc, time::Duration};
 use command::RealRunner;
 use config_txn::RecoveryHealth;
 use fs_root::FsRoot;
-use lpanel_proto::{ErrorCode, Request, Response, ResponseError};
+use lpanel_proto::{ErrorCode, Progress, Request, Response, ResponseError, validate};
 use nix::errno::Errno;
 use operations::{OPERATIONS, Operations};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
+    sync::mpsc,
     task::JoinSet,
     time::{Instant, sleep, timeout, timeout_at},
 };
+use zeroize::Zeroizing;
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,6 +65,10 @@ pub async fn serve_with_recovery(
             .retry_services(&retry.fs, retry.runner.as_ref())
             .await;
     });
+    let installs = ops.clone();
+    let installs = tokio::spawn(async move { appinstall::retry_pending(&installs).await });
+    let workers = ops.clone();
+    let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -69,6 +76,8 @@ pub async fn serve_with_recovery(
     )
     .await;
     retry.abort();
+    installs.abort();
+    workers.abort();
     result
 }
 
@@ -159,24 +168,42 @@ async fn dispatch_with_recovery(
     dispatch_with_context(line, deadline, &test_operations(recovery.clone())).await
 }
 
-async fn dispatch_with_context(line: &[u8], deadline: Instant, ops: &Operations) -> Response {
-    let request = match serde_json::from_slice::<Request>(line) {
+fn parse_request(line: &[u8]) -> Result<Request, Response> {
+    match serde_json::from_slice::<Request>(line) {
         // Serde also accepts positional arrays for structs; the wire envelope is an object.
         Ok(request) if line.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') => {
-            request
+            Ok(request)
         }
-        _ => {
-            return Response::failure(
-                None,
-                ResponseError::new(ErrorCode::Validation, "invalid request envelope"),
-            );
-        }
-    };
+        _ => Err(Response::failure(
+            None,
+            ResponseError::new(ErrorCode::Validation, "invalid request envelope"),
+        )),
+    }
+}
 
-    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
-        Some(_) if Instant::now() >= deadline => {
-            Err(ResponseError::new(ErrorCode::Internal, "request timed out"))
+#[cfg(test)]
+async fn dispatch_with_context(line: &[u8], deadline: Instant, ops: &Operations) -> Response {
+    match parse_request(line) {
+        Ok(request) => dispatch_request(request, deadline, ops).await,
+        Err(error) => error,
+    }
+}
+
+async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations) -> Response {
+    let expired = Instant::now() >= deadline;
+    let deadline = match request.op.as_str() {
+        "account.suspend"
+        | "account.unsuspend"
+        | "account.delete"
+        | "site.delete"
+        | "site.set_php"
+        | "appinstall.set_queue_worker" => {
+            deadline + config_txn::queue::LIFECYCLE_TIMEOUT - REQUEST_TIMEOUT
         }
+        _ => deadline,
+    };
+    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
+        Some(_) if expired => Err(ResponseError::new(ErrorCode::Internal, "request timed out")),
         // Operations enforce their deadline and finish any required rollback
         // before returning. Dropping the operation here could race that rollback.
         Some((_, op)) => op(ops, &request.params, deadline).await,
@@ -225,7 +252,14 @@ async fn serve_connection_with_context(
             Ok(Ok(0)) => return Ok(()),
             Ok(Ok(_)) if line.last() == Some(&b'\n') => {
                 line.pop();
-                (dispatch_with_context(&line, deadline, &ops).await, false)
+                match parse_request(&line) {
+                    Ok(request) if request.op == "appinstall.run" => {
+                        return serve_appinstall(request, &mut reader, &mut write, &ops, deadline)
+                            .await;
+                    }
+                    Ok(request) => (dispatch_request(request, deadline, &ops).await, false),
+                    Err(response) => (response, false),
+                }
             }
             Ok(Ok(_)) => {
                 let message = if line.len() > MAX_LINE_BYTES {
@@ -248,13 +282,100 @@ async fn serve_connection_with_context(
             ),
         };
 
-        let mut encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
-        encoded.push(b'\n');
-        timeout(REQUEST_TIMEOUT, write.write_all(&encoded)).await??;
+        write_frame(&mut write, &response).await?;
         if close {
             return Ok(());
         }
     }
+}
+
+async fn write_frame(
+    write: &mut (impl AsyncWrite + Unpin),
+    frame: &impl serde::Serialize,
+) -> io::Result<()> {
+    let mut encoded = serde_json::to_vec(frame).map_err(io::Error::other)?;
+    encoded.push(b'\n');
+    timeout(REQUEST_TIMEOUT, write.write_all(&encoded)).await?
+}
+
+async fn serve_appinstall(
+    request: Request,
+    read: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    ops: &Operations,
+    deadline: Instant,
+) -> io::Result<()> {
+    let Request { id, params, .. } = request;
+    let input = validate::appinstall_params(params, &ops.fs.system_path("/etc/passwd"), |name| {
+        std::env::var(name)
+    });
+    let input = match input {
+        Ok(input) => input,
+        Err(error) => return write_frame(write, &Response::failure(Some(id), error)).await,
+    };
+    // A separate bounded stdin frame keeps the password out of the JSON.
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut frame = read.take(129);
+    let password = match timeout_at(deadline, frame.read_until(b'\n', &mut bytes)).await {
+        Ok(Ok(_)) => bytes
+            .strip_suffix(b"\n")
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map(|password| {
+                validate::appinstall_password(&input.app, password)?;
+                Ok(Zeroizing::new(password.to_owned()))
+            })
+            .unwrap_or_else(|| {
+                Err(ResponseError::new(
+                    ErrorCode::Validation,
+                    "invalid application password frame",
+                ))
+            }),
+        Err(_) => Err(operations::timed_out()),
+        Ok(Err(error)) => return Err(error),
+    };
+    let password = match password {
+        Ok(password) => password,
+        Err(error) => return write_frame(write, &Response::failure(Some(id), error)).await,
+    };
+    drop(bytes);
+
+    let (events, mut incoming) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(appinstall::run(
+        ops.clone(),
+        input,
+        password,
+        move |step, kind| {
+            let _ = events.send((step, kind));
+        },
+    ));
+    // Dropping the socket's waiter leaves the install worker running.
+    while let Some((step, kind)) = incoming.recv().await {
+        write_frame(
+            write,
+            &Progress {
+                id: &id,
+                event: "progress",
+                step,
+                kind,
+            },
+        )
+        .await?;
+    }
+    let response = match worker.await {
+        Ok(Ok(result)) => Response::success(id, result),
+        Ok(Err(error)) => Response::failure(Some(id), error),
+        Err(_) => Response::failure(
+            Some(id),
+            ResponseError::new(ErrorCode::Internal, "quick app install interrupted"),
+        ),
+    };
+    write_frame(write, &response).await
+}
+
+pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {
+    appinstall::tick(fs)
+        .await
+        .map_err(|error| io::Error::other(error.message))
 }
 
 #[cfg(test)]

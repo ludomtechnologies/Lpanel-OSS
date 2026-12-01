@@ -250,6 +250,17 @@ authorize_release_switch() (
   fi
 )
 
+check_queue_worker_compatibility() {
+  local target="$1" unit
+  [[ ! -f "$target/packaging/laravel-queue-unit-v1" ]] || return 0
+  for unit in "$SYSTEMD_DIR"/lpanel-queue-*.service; do
+    if [[ -e "$unit" || -L "$unit" ]]; then
+      echo "target release cannot manage Laravel queue worker $unit" >&2
+      return 1
+    fi
+  done
+}
+
 as_service_user() { runuser -u "$SERVICE_USER" -- "$@" 8<&- 9<&-; }
 
 backup_db() {  # prints the backup path (empty if no DB yet)
@@ -704,6 +715,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   check_layout "$ROLE" "$new"
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
     license_version="$old_ver"
     license_release="$old"
@@ -719,6 +731,18 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
         blocked_result "could not prepare license storage"
       fi
       return "$switch_status"
+    fi
+    if [[ ! -x /usr/bin/git ]]; then
+      log "installing Git for Laravel recipes"
+      apt-get update 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git 8>&- 9>&- \
+        || die "could not install Git"
+    fi
+    if [[ ! -x /usr/bin/unzip ]]; then
+      log "installing unzip for verified WordPress packages"
+      apt-get update -qq 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 8>&- 9>&- \
+        || die "could not install unzip"
     fi
   fi
   chmod -R go-w "$new"
@@ -910,6 +934,7 @@ do_rollback() {
   db_cur=""; db_prev_head=""
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$prev" || die "target release is incompatible with suspended sites"
+    check_queue_worker_compatibility "$prev" || die "target release is incompatible with Laravel queue workers"
     supports_update_license "$prev" || die "target release cannot verify the license at the release switch"
     authorize_release_switch "$cur_ver" "$cur" || return $?
     db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"

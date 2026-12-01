@@ -34,6 +34,7 @@ use tokio::time::Instant;
 use crate::templates::TLS_KEY_FILE;
 
 pub(crate) mod acme;
+pub(crate) mod appinstall;
 mod phpmyadmin;
 mod site;
 
@@ -119,6 +120,7 @@ type TransactionWriteHook = Box<dyn FnMut(&Path, TransactionWrite) -> io::Result
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransactionWrite {
     Write,
+    SyncFile,
     SyncLink,
 }
 
@@ -275,11 +277,21 @@ impl FsRoot {
 
     pub(crate) fn open_trusted_file(&self, path: &Path, forbidden_mode: u32) -> io::Result<File> {
         let path = file_path(path)?;
-        let file = self
-            .target(&path)?
-            .open_existing()?
+        let target = self.target(&path)?;
+        Self::open_trusted_file_at(&target.directory, &target.name, forbidden_mode)
+    }
+
+    /// Open a file in an already verified directory, without resolving its parents again.
+    pub(crate) fn open_trusted_file_at(
+        directory: &File,
+        name: &OsStr,
+        forbidden_mode: u32,
+    ) -> io::Result<File> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(not_regular());
+        }
+        let (file, metadata) = open_existing_at(directory, name)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing trusted file"))?;
-        let metadata = file.metadata()?;
         if metadata.uid() != geteuid().as_raw() || metadata.mode() & forbidden_mode != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -505,7 +517,11 @@ impl FsRoot {
         mode: u32,
         owner: Owner,
     ) -> io::Result<()> {
-        self.backup_target(backup)?.write_atomic(bytes, mode, owner)
+        self.backup_target(backup)?
+            .write_atomic(bytes, mode, owner)?;
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncFile)?;
+        Ok(())
     }
 
     pub(crate) fn remove_backed_up(&self, backup: &Backup) -> io::Result<()> {
@@ -1196,6 +1212,17 @@ impl FsRoot {
 
     /// A planner can hold the configuration lock without creating or replaying journals.
     pub(crate) fn lock_configuration_for_read(&self) -> io::Result<Option<Flock<File>>> {
+        self.lock_configuration_for_inspection(|_| false)
+    }
+
+    pub(crate) fn lock_configuration_for_schedule(&self) -> io::Result<Option<Flock<File>>> {
+        self.lock_configuration_for_inspection(|path| crate::config_txn::is_queue_drain(self, path))
+    }
+
+    fn lock_configuration_for_inspection(
+        &self,
+        readable_journal: impl FnOnce(&Path) -> bool,
+    ) -> io::Result<Option<Flock<File>>> {
         let directory = match self.trusted_directory(Path::new(JOURNAL_DIR)) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1204,7 +1231,9 @@ impl FsRoot {
         check_directory(&directory, 0o077)?;
         let lock = Flock::lock(directory, FlockArg::LockSharedNonblock)
             .map_err(|(_, error)| io::Error::from(error))?;
-        if !Self::journal_entries(&lock)?.is_empty() {
+        let journals = Self::journal_entries(&lock)?;
+        if !(journals.is_empty() || matches!(journals.as_slice(), [path] if readable_journal(path)))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "configuration recovery is pending",
@@ -1252,6 +1281,34 @@ pub(crate) fn file_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(path.components().collect())
+}
+
+fn open_existing_at(directory: &File, name: &OsStr) -> io::Result<Option<(File, fs::Metadata)>> {
+    if !exists_regular_at(directory, name)? {
+        return Ok(None);
+    }
+    let file = File::from(openat(
+        directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn exists_regular_at(directory: &File, name: &OsStr) -> io::Result<bool> {
+    match fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG => {
+            Ok(true)
+        }
+        Ok(_) => Err(not_regular()),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct Target {
@@ -1353,36 +1410,11 @@ impl Target {
     }
 
     fn open_existing(&self) -> io::Result<Option<File>> {
-        if !self.exists_regular()? {
-            return Ok(None);
-        }
-        let file = File::from(openat(
-            &self.directory,
-            self.name.as_os_str(),
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(not_regular());
-        }
-        Ok(Some(file))
+        Ok(open_existing_at(&self.directory, &self.name)?.map(|(file, _)| file))
     }
 
     fn exists_regular(&self) -> io::Result<bool> {
-        match fstatat(
-            &self.directory,
-            self.name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat)
-                if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG =>
-            {
-                Ok(true)
-            }
-            Ok(_) => Err(not_regular()),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        exists_regular_at(&self.directory, &self.name)
     }
 
     fn write_atomic(&self, content: impl Read, mode: u32, owner: Owner) -> io::Result<()> {

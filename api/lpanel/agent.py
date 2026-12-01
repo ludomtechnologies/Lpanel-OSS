@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Never, cast
 from uuid import uuid4
@@ -13,6 +13,19 @@ _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _CONNECT_RETRY_INTERVAL = 0.05
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_OPERATION_TIMEOUTS = {
+    "tools.ensure": 180.0,
+    "appinstall.run": 245.0,
+    "appinstall.update": 430.0,
+    "appinstall.set_queue_worker": 180.0,
+    "account.suspend": 180.0,
+    "account.unsuspend": 180.0,
+    "account.delete": 180.0,
+    "site.delete": 180.0,
+    "site.set_php": 180.0,
+}
+_LARAVEL_INSTALL_TIMEOUT = 515.0
+_MAX_APP_PROGRESS = 34
 
 
 class AgentError(Exception):
@@ -81,11 +94,12 @@ _ERROR_TYPES: dict[str, type[AgentError]] = {
 class AgentClient:
     """Send one RPC per Unix connection to the configured local agent."""
 
-    def __init__(self, socket_path: Path, *, timeout: float = 35.0) -> None:
+    def __init__(self, socket_path: Path, *, timeout: float | None = None) -> None:
         # Connection retries and the RPC each get a full timeout. The RPC budget
         # allows time for socket I/O in addition to the agent's 30-second budget.
         self.socket_path = socket_path
-        self.timeout = timeout
+        self.timeout = 35.0 if timeout is None else timeout
+        self._rpc_timeout_override = timeout
 
     async def call(
         self,
@@ -93,8 +107,25 @@ class AgentClient:
         params: Mapping[str, JsonValue] | None = None,
         *,
         response_timeout: float | None = None,
+        stdin: str | None = None,
+        on_progress: Callable[[int, str], Awaitable[None]] | None = None,
     ) -> JsonValue:
-        """Call the agent, marking failures that occurred before sending any bytes."""
+        """Call the agent. After a transport failure, the operation may have run."""
+        streaming = op == "appinstall.run"
+        password = _appinstall_password(stdin) if streaming else b""
+        if not streaming and (stdin is not None or on_progress is not None):
+            raise AgentValidationError("This agent operation accepts only JSON.")
+        rpc_timeout = (
+            response_timeout
+            if response_timeout is not None
+            else self._rpc_timeout_override
+        )
+        if rpc_timeout is None:
+            if streaming and params is not None and params.get("app") == "laravel":
+                rpc_timeout = _LARAVEL_INSTALL_TIMEOUT
+            else:
+                rpc_timeout = _OPERATION_TIMEOUTS.get(op, self.timeout)
+
         request_id = uuid4().hex
         try:
             request = json.dumps(
@@ -126,12 +157,20 @@ class AgentClient:
 
         try:
             try:
-                async with asyncio.timeout(
-                    self.timeout if response_timeout is None else response_timeout
-                ):
+                async with asyncio.timeout(rpc_timeout):
                     writer.write(request + b"\n")
+                    if streaming:
+                        writer.write(password + b"\n")
                     await writer.drain()
-                    response = await reader.readuntil(b"\n")
+                    for _ in range(_MAX_APP_PROGRESS + 1):
+                        line = await reader.readuntil(b"\n")
+                        response = _decode_frame(line, request_id)
+                        if not streaming or "event" not in response:
+                            return _decode_response(response)
+                        step, kind = _decode_progress(response)
+                        if on_progress is not None:
+                            await on_progress(step, kind)
+                    raise AgentProtocolError("Agent sent too many progress events.")
             finally:
                 # On timeout or cancellation, discard any unsent request bytes.
                 writer.transport.abort()
@@ -150,8 +189,6 @@ class AgentClient:
         except OSError as exc:
             raise AgentConnectionError("Agent socket I/O failed.") from exc
 
-        return _decode_response(response, request_id)
-
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         while True:
             try:
@@ -167,7 +204,19 @@ def _reject_constant(constant: str) -> Never:
     raise ValueError(f"Invalid JSON constant {constant}")
 
 
-def _decode_response(line: bytes, request_id: str) -> JsonValue:
+def _appinstall_password(stdin: str | None) -> bytes:
+    try:
+        password = stdin.encode("utf-8") if stdin is not None else b""
+    except UnicodeError:
+        password = b""
+    if not 12 <= len(password) <= 128 or any(
+        ord(char) < 32 or 127 <= ord(char) <= 159 for char in stdin or ""
+    ):
+        raise AgentValidationError("Invalid appinstall.run password.")
+    return password
+
+
+def _decode_frame(line: bytes, request_id: str) -> dict[str, JsonValue]:
     try:
         response = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError):
@@ -177,8 +226,26 @@ def _decode_response(line: bytes, request_id: str) -> JsonValue:
         raise AgentProtocolError("Agent response must be a JSON object.")
     if response.get("id") != request_id:
         raise AgentProtocolError("Agent response ID does not match the request.")
+    return cast(dict[str, JsonValue], response)
+
+
+def _decode_progress(response: dict[str, JsonValue]) -> tuple[int, str]:
+    step, kind = response.get("step"), response.get("kind")
+    if (
+        response.keys() == {"id", "event", "step", "kind"}
+        and response["event"] == "progress"
+        and isinstance(step, int)
+        and not isinstance(step, bool)
+        and 0 <= step <= 32
+        and isinstance(kind, str)
+    ):
+        return step, kind
+    raise AgentProtocolError("Agent returned an invalid progress event.")
+
+
+def _decode_response(response: dict[str, JsonValue]) -> JsonValue:
     if response.get("ok") is True and response.keys() == {"id", "ok", "result"}:
-        return cast(JsonValue, response["result"])
+        return response["result"]
     if response.get("ok") is False and response.keys() == {"id", "ok", "error"}:
         error = response["error"]
         if isinstance(error, dict) and error.keys() == {"code", "message"}:

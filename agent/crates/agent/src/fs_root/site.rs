@@ -22,7 +22,7 @@ use super::{
 };
 
 const STAGING: &str = "/home/.lpanel-site-staging";
-const PLACEHOLDER: &[u8] = b"<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>New website</title>\n<h1>Your website is ready</h1>\n</html>\n";
+pub(super) const PLACEHOLDER: &[u8] = b"<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>New website</title>\n<h1>Your website is ready</h1>\n</html>\n";
 
 #[cfg(test)]
 pub(super) type SitePublicationHook = Box<dyn FnOnce() -> io::Result<()> + Send>;
@@ -99,7 +99,7 @@ impl SiteDocroot {
         Ok(true)
     }
 
-    fn open_web(&self, fs: &FsRoot, check_layout: bool) -> io::Result<File> {
+    pub(super) fn open_web(&self, fs: &FsRoot, check_layout: bool) -> io::Result<File> {
         let parent = fs.trusted_directory(Path::new("/home"))?;
         let home = File::from(open_same_mount(&parent, OsStr::new(&self.user))?);
         let web = File::from(open_same_mount(&home, OsStr::new("web"))?);
@@ -277,7 +277,22 @@ fn unavailable_rollback_path(error: &io::Error) -> bool {
     )
 }
 
-fn rename_noreplace(from: &File, name: &OsStr, to: &File, target: &OsStr) -> io::Result<()> {
+pub(super) fn rename_noreplace(
+    from: &File,
+    name: &OsStr,
+    to: &File,
+    target: &OsStr,
+) -> io::Result<()> {
+    rename_with_flags(from, name, to, target, libc::RENAME_NOREPLACE)
+}
+
+pub(super) fn rename_with_flags(
+    from: &File,
+    name: &OsStr,
+    to: &File,
+    target: &OsStr,
+    flags: libc::c_uint,
+) -> io::Result<()> {
     let name = CString::new(name.as_encoded_bytes())?;
     let target = CString::new(target.as_encoded_bytes())?;
     // Use the Linux syscall directly for the musl build. The strings and directory FDs
@@ -289,7 +304,7 @@ fn rename_noreplace(from: &File, name: &OsStr, to: &File, target: &OsStr) -> io:
             name.as_ptr(),
             to.as_raw_fd(),
             target.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if result == 0 {

@@ -684,9 +684,9 @@ main() {
   case "$role" in
     panel)
       mount_policy=allow-pma
-      timers+=(lpanel-cloudflare-ips.timer lpanel-renew.timer
+      timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
         lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer)
-      services+=(lpanel-cloudflare-ips.service lpanel-renew.service
+      services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
         lpanel-phpmyadmin-exchange.socket lpanel-api.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service)
       agent_unit=(lpanel-agent.service)

@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
+    appinstall,
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
@@ -97,8 +98,19 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("license.store_token", |ops, params, deadline| {
         Box::pin(license::store_token(ops, params, deadline))
     }),
+    ("appinstall.set_queue_worker", |ops, params, deadline| {
+        Box::pin(appinstall::set_worker(ops, params, deadline))
+    }),
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
+    }),
+    ("appinstall.update", |ops, params, deadline| {
+        Box::pin(appinstall::update(ops, params, deadline))
+    }),
+    ("appinstall.set_schedule", |ops, params, deadline| {
+        Box::pin(crate::appinstall::wordpress::set_schedule(
+            ops, params, deadline,
+        ))
     }),
     ("tools.phpmyadmin.install", |ops, params, deadline| {
         Box::pin(phpmyadmin::install(ops, params, deadline))

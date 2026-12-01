@@ -18,7 +18,7 @@ from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
-from lpanel.services import mailer, orders, phpmyadmin, ssl
+from lpanel.services import mailer, orders, phpmyadmin, ssl, wordpress
 from lpanel.services.jobs import JobHandler, run_worker
 from lpanel.services.phpmyadmin import LaunchLimiter
 
@@ -36,6 +36,7 @@ def create_app(
     agent = AgentClient(settings.agent_socket)
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
     licensing = LicenseService(settings, engine, agent)
+    wordpress_job = partial(wordpress.run_job, engine, agent)
     handlers: dict[str, JobHandler] = {
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
@@ -43,6 +44,8 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        wordpress.UPDATE: wordpress_job,
+        wordpress.SET_SCHEDULE: wordpress_job,
     }
     handlers.update(job_handlers or {})
 
@@ -55,6 +58,7 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
+                long_running_kind=wordpress.UPDATE,
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),

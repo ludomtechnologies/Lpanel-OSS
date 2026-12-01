@@ -81,23 +81,8 @@ impl<'a> SiteTemplates<'a> {
         read_env: impl Fn(&str) -> Result<String, env::VarError>,
     ) -> Result<Self, ResponseError> {
         validate::username_at(user, &fs.system_path("/etc/passwd"))?;
-        Self::with_validated_user(fs, user, domain, aliases, php, read_env)
-    }
-
-    /// The caller must already have validated the user's name and local account.
-    pub(crate) fn with_validated_user(
-        fs: &'a FsRoot,
-        user: &'a str,
-        domain: &str,
-        aliases: &[String],
-        php: &'a str,
-        read_env: impl Fn(&str) -> Result<String, env::VarError>,
-    ) -> Result<Self, ResponseError> {
-        let domain = validate::domain_with_env(domain, &read_env)?;
-        let aliases = aliases
-            .iter()
-            .map(|alias| validate::domain_with_env(alias, &read_env))
-            .collect::<Result<_, _>>()?;
+        let (domain, aliases) =
+            validate::DomainValidator::new(read_env).site_names(domain, aliases)?;
         validate::php_version_at(php, &fs.system_path(PHP_ROOT))?;
         Ok(Self {
             fs,
@@ -123,10 +108,6 @@ impl<'a> SiteTemplates<'a> {
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.domain.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
-
-    pub(crate) fn into_names(self) -> (String, Vec<String>) {
-        (self.domain, self.aliases)
-    }
 }
 
 // Callers supply names already validated by the protocol or SiteTemplates.
@@ -143,15 +124,32 @@ pub(crate) fn render_vhost(
             format!("cannot inspect hosted TLS files: {error}"),
         )
     })?;
-    render_vhost_with_tls(user, domain, aliases, suspended, has_tls)
+    render_vhost_with_tls(fs, user, domain, aliases, suspended, has_tls)
 }
 
 pub(crate) fn render_vhost_with_tls(
+    fs: &FsRoot,
     user: &str,
     domain: &str,
     aliases: &[String],
     suspended: bool,
     has_tls: bool,
+) -> Result<RenderedConfig, ResponseError> {
+    let root = if suspended {
+        docroot(user, domain)
+    } else {
+        crate::appinstall::docroot(fs, user, domain)?
+    };
+    render_vhost_with_root(user, domain, aliases, suspended, has_tls, &root)
+}
+
+pub(crate) fn render_vhost_with_root(
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    has_tls: bool,
+    root: &str,
 ) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
@@ -160,7 +158,9 @@ pub(crate) fn render_vhost_with_tls(
         domain => domain,
         aliases => aliases,
         tls_dir => has_tls.then(|| certificate_dir(domain).display().to_string()),
-        docroot => docroot(user, domain),
+        docroot => root,
+        // The recipe's public entrypoint is preserved across vhost renders.
+        front_controller => root.ends_with("/public"),
         socket => php_socket(user),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),

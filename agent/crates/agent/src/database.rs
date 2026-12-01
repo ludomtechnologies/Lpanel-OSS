@@ -254,6 +254,33 @@ async fn run_request(
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
     recover_pending(fs, session, user).await?;
+    match &request {
+        Request::Create(db, ..)
+        | Request::Delete(db, _)
+        | Request::SetPassword(db, _)
+        | Request::Reconcile(db, _)
+        | Request::TempUserCreate(db, ..) => {
+            if crate::appinstall::database_update_pending(fs, user, &db.identity())? {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "this database is reserved for quick app recovery",
+                ));
+            }
+            if let Some(pending) = Pending::load_app(fs, user)? {
+                let owned = pending.identity();
+                if (owned.name == db.name || owned.db_user == db.db_user)
+                    && let Some(id) = &pending.app_id
+                    && !crate::appinstall::database_publication_committed(fs, user, id)?
+                {
+                    return Err(ResponseError::new(
+                        ErrorCode::Conflict,
+                        "this database is reserved for quick app recovery",
+                    ));
+                }
+            }
+        }
+        Request::List => (),
+    }
     match request {
         Request::Create(db, password, id) => {
             create_database(
@@ -486,6 +513,11 @@ async fn reconcile_orphaned_login(
     Ok(false)
 }
 
+enum CreateOwner<'a> {
+    Database(Option<&'a str>),
+    App(&'a str),
+}
+
 async fn create_database(
     fs: &FsRoot,
     session: &mut impl SqlSession,
@@ -494,13 +526,33 @@ async fn create_database(
     request_id: Option<&str>,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
+    create_database_with_owner(
+        fs,
+        session,
+        db,
+        password,
+        CreateOwner::Database(request_id),
+        deadline,
+    )
+    .await
+}
+
+async fn create_database_with_owner(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    password: &str,
+    owner: CreateOwner<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     check_effective_grants(session, db).await?;
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
     if schema || login || has_grant(session, &grants_for_pair(db)).await? {
-        // A create retry can return its password only if it still works.
-        if schema
+        // A normal create retry must still own the exact pair and know a working password.
+        if let CreateOwner::Database(request_id) = owner
+            && schema
             && login
             && match request_id {
                 Some(id) => journal::matches_receipt(fs, db, id)?,
@@ -517,7 +569,10 @@ async fn create_database(
         ));
     }
 
-    let mut pending = Pending::create(db, request_id)?;
+    let mut pending = match owner {
+        CreateOwner::Database(id) => Pending::create(db, id)?,
+        CreateOwner::App(id) => Pending::create_for_app(db, id)?,
+    };
     lock_operation(session, pending.lock()).await?;
     journal::clear_receipt(fs, db.name)?;
     pending.store(fs)?;
@@ -597,12 +652,15 @@ async fn create_database(
     if let Err((cause, can_cleanup)) = result {
         return finish_failed_create(fs, session, &pending, cause, can_cleanup).await;
     }
-    // Commit before enabling access. Recovery completes the unlock once this
-    // phase is durable, so a client that connected can never lose its data to
-    // create rollback.
+    // A normal create commits before enabling access. A recipe retains this
+    // ownership record until the install commits or compensates the create.
     pending.phase = Phase::CreateReady;
     pending.store(fs)?;
-    finish_create(fs, session, &pending).await
+    if pending.app_id.is_some() {
+        unlock_login(session, db).await
+    } else {
+        finish_create(fs, session, &pending).await
+    }
 }
 
 async fn finish_create(
@@ -786,7 +844,7 @@ pub(crate) async fn check_namespace_available(
     .await
     .map_err(|_| timed_out())??;
 
-    if Pending::load(&ops.fs, user)?.is_some() {
+    if Pending::load(&ops.fs, user)?.is_some() || Pending::load_app(&ops.fs, user)?.is_some() {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
             "username has pending database recovery",
@@ -898,7 +956,11 @@ async fn revoke_with_session(
     lock_operation(session, lock).await?;
     // Only CreateReady could have an unlock still running after agent exit.
     // Fence that statement without waiting for any old schema drop.
-    if let Some(pending) = Pending::load(fs, user)?.filter(|p| p.phase == Phase::CreateReady) {
+    for pending in [Pending::load(fs, user)?, Pending::load_app(fs, user)?]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.phase == Phase::CreateReady)
+    {
         lock_operation(session, pending.lock()).await?;
     }
     let managed = managed_name("User", user);
@@ -962,7 +1024,10 @@ async fn cleanup_with_session(
     // Also cover deletion records already marked revoked by an earlier agent.
     temporary::revoke_for_account(fs, session, user).await?;
     check_deadline(deadline)?;
-    if let Some(pending) = Pending::load(fs, user)? {
+    for pending in [Pending::load(fs, user)?, Pending::load_app(fs, user)?]
+        .into_iter()
+        .flatten()
+    {
         // The deletion owns the entire namespace. Once the old connection has
         // finished, discard its decision and remove the remaining objects.
         lock_operation(session, pending.lock()).await?;
@@ -1214,4 +1279,107 @@ fn sql_error(operation: &str, error: &Error) -> ResponseError {
     // Server errors can echo the password-bearing statement.
     tracing::warn!(operation, code = ?server_code(error), "MariaDB operation failed");
     ResponseError::new(ErrorCode::CommandFailed, format!("could not {operation}"))
+}
+
+pub(crate) enum AppDatabaseAction<'a> {
+    Create(&'a str),
+    Finish { committed: bool, legacy: bool },
+}
+
+// The caller holds the account database lock and the database service read
+// lock. The SQL advisory lock fences in-flight DDL across reconnects.
+pub(crate) async fn app_database(
+    ops: &Operations,
+    db: &DbIdentity<'_>,
+    install_id: &str,
+    action: AppDatabaseAction<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    timeout_at(deadline, async {
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return app_database_with_session(
+                &ops.fs,
+                &mut *session.lock().await,
+                db,
+                install_id,
+                action,
+                deadline,
+            )
+            .await;
+        }
+        let mut session = connect(&ops.fs).await?;
+        app_database_with_session(&ops.fs, &mut session, db, install_id, action, deadline).await
+    })
+    .await
+    .map_err(|_| timed_out())?
+}
+
+async fn app_database_with_session(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    install_id: &str,
+    action: AppDatabaseAction<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let account = db.name.split_once('_').map_or("", |(account, _)| account);
+    let (committed, legacy) = match action {
+        AppDatabaseAction::Create(password) => {
+            recover_pending(fs, session, account).await?;
+            if Pending::load_app(fs, account)?.is_some() {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "quick app database recovery is pending",
+                ));
+            }
+            return create_database_with_owner(
+                fs,
+                session,
+                db,
+                password,
+                CreateOwner::App(install_id),
+                deadline,
+            )
+            .await;
+        }
+        AppDatabaseAction::Finish { committed, legacy } => (committed, legacy),
+    };
+    let pending = Pending::load_app(fs, account)?;
+    Pending::sync_directory(fs)?;
+    let Some(pending) = pending else {
+        if legacy
+            && !committed
+            && (schema_exists(session, db).await?
+                || login_exists(session, db).await?
+                || has_grant(session, &grants_for_pair(db)).await?)
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "legacy quick app database ownership is uncertain",
+            ));
+        }
+        return Ok(());
+    };
+    if pending.app_id.as_deref() != Some(install_id) || pending.identity().name != db.name {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "quick app database ownership does not match",
+        ));
+    }
+    lock_operation(session, pending.lock()).await?;
+    check_deadline(deadline)?;
+    match (committed, pending.phase) {
+        (true, Phase::CreateReady) => (),
+        (false, Phase::CreateSchema) => drop_schema(session, db.name).await?,
+        (false, Phase::CreateLogin) => remove_login_and_schema(session, db).await?,
+        (false, Phase::CreateReady) => finish_delete(fs, session, db).await?,
+        _ => {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "unexpected quick app database phase",
+            ));
+        }
+    }
+    pending.clear(fs)
 }

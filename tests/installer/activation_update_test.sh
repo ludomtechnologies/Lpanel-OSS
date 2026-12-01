@@ -41,7 +41,9 @@ for release in "$old" "$new"; do
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
+      -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
+      -e "s|/usr/bin/git|$test_root/bin/git|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-activate" >"$release/scripts/lpanel-activate"
   sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
@@ -89,7 +91,7 @@ done
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
-cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
+cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1} "$new/packaging/"
 ln -s "$old" "$prefix/current"
 cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
 touch "$test_root/active/"lpanel-{agent,api}.service "$test_root/enabled/lpanel-agent.service"
@@ -108,6 +110,20 @@ printf '%s.%s' "$header" "$(printf '%s' "$claims" | encode_jws)" >"$test_root/me
 signature="$(openssl pkeyutl -sign -rawin -inkey "$test_root/signing.pem" -in "$test_root/message" | encode_jws)"
 printf '%s.%s\n' "$(cat "$test_root/message")" "$signature" >"$test_root/etc/license.token"
 
+cat >"$test_root/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/apt.calls"
+case "$*" in
+  'update'|'update -qq') ;;
+  'install -y --no-install-recommends git')
+    install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/git" ;;
+  'install -y -qq --no-install-recommends unzip')
+    install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/unzip" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$test_root/bin/apt-get"
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -540,6 +556,14 @@ activate --rollback --restore-db || result=$?
 [[ $result == 11 && "$(readlink "$prefix/current")" == "$new" ]]
 [[ "$(readlink "$prefix/previous")" == "$old" && "$(db_value "$db")" == 'after update' ]]
 rm "$test_root/refuse-during-rollback" "$test_root/etc/license-status.json"
+queue_unit="$test_root/systemd/lpanel-queue-test.service"
+touch "$queue_unit"
+if output="$(activate --rollback --restore-db 2>&1)"; then
+  echo "activation rolled back to a release that cannot manage persistent queue workers" >&2
+  exit 1
+fi
+[[ "$output" == *"target release is incompatible with Laravel queue workers"* ]]
+rm "$queue_unit"
 activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
 assert_retired_phpmyadmin_units
@@ -764,4 +788,5 @@ fi
 [[ -f "$test_root/temporary-logins" && -f "$test_root/active/lpanel-phpmyadmin-recovery.timer" ]]
 cmp "$state/phpmyadmin-recovery/agent" "$new/bin/lpanel-agent"
 
-printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'
+[[ "$(cat "$test_root/apt.calls")" == $'update\ninstall -y --no-install-recommends git\nupdate -qq\ninstall -y -qq --no-install-recommends unzip' ]]
+printf 'Activation, verified unit rollback, backup and compatibility tests passed\n'

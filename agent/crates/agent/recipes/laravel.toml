@@ -1,0 +1,46 @@
+[[steps]]
+kind = "composer_project"
+
+[[steps]]
+kind = "create_database"
+
+[[steps]]
+kind = "write_file"
+path = ".env"
+private = true
+contents = """
+APP_NAME=Laravel
+APP_ENV=production
+APP_KEY=
+APP_DEBUG=false
+APP_URL="{{ url }}"
+
+DB_CONNECTION=mysql
+DB_HOST={{ db_host }}
+DB_PORT=3306
+DB_DATABASE={{ db_name }}
+DB_USERNAME={{ db_user }}
+DB_PASSWORD="{{ db_password }}"
+
+QUEUE_CONNECTION={{ queue_connection }}
+"""
+
+[[steps]]
+kind = "run"
+argv = ["/usr/bin/php", "artisan", "key:generate", "--force", "--no-interaction"]
+
+[[steps]]
+kind = "run"
+argv = ["/usr/bin/php", "artisan", "migrate", "--force", "--no-interaction"]
+
+[[steps]]
+kind = "set_docroot"
+path = "public"
+
+[[steps]]
+kind = "cron"
+every_minutes = 1
+argv = ["/usr/bin/php", "artisan", "schedule:run", "--no-interaction"]
+
+[[steps]]
+kind = "queue_worker"

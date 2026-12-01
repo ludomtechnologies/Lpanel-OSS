@@ -36,6 +36,7 @@ pub(crate) struct FakeSession {
     pub(crate) statements: Vec<String>,
     pub(crate) name_queries: Vec<String>,
     pub(crate) operation_locks: Vec<String>,
+    pub(crate) busy_operation_lock: Option<usize>,
     list_rows: Vec<(&'static str, &'static str)>,
     pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
     pma_logins: Vec<String>,
@@ -63,9 +64,22 @@ pub(crate) struct FakeSession {
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     bravo: bool,
+    quick_app: bool,
+    pub(crate) quick_app_password: Option<String>,
 }
 
 impl FakeSession {
+    pub(crate) fn quick_app(provisioned: bool) -> Self {
+        Self {
+            quick_app: true,
+            ..if provisioned {
+                Self::provisioned()
+            } else {
+                Self::default()
+            }
+        }
+    }
+
     pub(crate) fn provisioned() -> Self {
         Self {
             schema: true,
@@ -98,6 +112,22 @@ impl SqlSession for FakeSession {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
         self.statements.push(sql.to_owned());
+        let quick_app_sql;
+        let sql = if self.quick_app {
+            quick_app_sql = sql.replace("alice_store`@'localhost'", "alice_app`@'localhost'");
+            if let Some((_, password)) = quick_app_sql
+                .strip_prefix("CREATE USER ")
+                .and_then(|sql| sql.split_once(" IDENTIFIED BY '"))
+                && let Some(password) = password.strip_suffix("' ACCOUNT LOCK")
+            {
+                self.quick_app_password = Some(password.to_owned());
+                CREATE_USER
+            } else {
+                &quick_app_sql
+            }
+        } else {
+            sql
+        };
         let bravo_sql;
         let sql = if self.bravo {
             bravo_sql = sql.replace("bravo", "alice");
@@ -205,6 +235,15 @@ impl SqlSession for FakeSession {
         if self.unavailable {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
+        let quick_app_sql;
+        let sql = if self.quick_app {
+            quick_app_sql = sql
+                .replace("User = 'alice_store'", "User = 'alice_app'")
+                .replace("USER = 'alice_store'", "USER = 'alice_app'");
+            &quick_app_sql
+        } else {
+            sql
+        };
         let bravo_sql;
         let sql = if self.bravo {
             bravo_sql = sql
@@ -291,7 +330,7 @@ impl SqlSession for FakeSession {
                 if let Some(on_lock) = self.on_operation_lock.take() {
                     on_lock();
                 }
-                !self.lock_busy
+                !self.lock_busy && self.busy_operation_lock != Some(self.operation_locks.len())
             }
             s if s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.pma.") => {
                 self.pma_locks.push(sql.to_owned());
@@ -473,7 +512,9 @@ impl SqlSession for FakeSession {
         password: &str,
         _: Instant,
     ) -> Result<bool, ResponseError> {
-        Ok(self.login && !self.locked && password == PASSWORD)
+        Ok(self.login
+            && !self.locked
+            && password == self.quick_app_password.as_deref().unwrap_or(PASSWORD))
     }
 }
 
@@ -1244,9 +1285,47 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
         result,
         json!({"name": DB.name, "db_user": DB.db_user, "created": true})
     );
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
+        .await
+        .unwrap();
     assert_eq!(session.statements, [UNLOCK]);
     assert!(session.login && session.schema && session.grants.len() == 1);
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn app_database_receipt_fences_reconciliation_and_phpmyadmin_until_publication() {
+    let (_root, fs) = state_dir();
+    let app_db = || DbIdentity {
+        name: DB.name,
+        db_user: DB.name,
+    };
+    let mut session = FakeSession::quick_app(false);
+    app_database_with_session(
+        &fs,
+        &mut session,
+        &app_db(),
+        REQUEST_ID,
+        AppDatabaseAction::Create(PASSWORD),
+        deadline(),
+    )
+    .await
+    .unwrap();
+
+    let pending = Pending::load_app(&fs, "alice").unwrap().unwrap();
+    assert_ne!(pending.lock(), REQUEST_ID);
+    assert!(!journal::matches_receipt(&fs, &app_db(), REQUEST_ID).unwrap());
+    session.statements.clear();
+    for request in [
+        Request::Reconcile(Names::from(app_db()), Some(REQUEST_ID.to_owned())),
+        Request::TempUserCreate(Names::from(app_db()), BROWSER.to_owned(), false),
+    ] {
+        let error = run_request(&fs, &mut session, "alice", request, deadline())
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+    }
+    assert!(session.statements.is_empty());
 }
 
 #[tokio::test]

@@ -39,7 +39,11 @@ server {
     }
 
     location / {
+{% if front_controller %}
+        try_files $uri $uri/ /index.php?$query_string;
+{% else %}
         try_files $uri $uri/ =404;
+{% endif %}
     }
 
     location ~* \.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$ {

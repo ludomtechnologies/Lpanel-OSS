@@ -71,3 +71,12 @@ pub enum ErrorCode {
     CommandFailed,
     Internal,
 }
+
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Progress<'a> {
+    pub id: &'a str,
+    pub event: &'static str,
+    pub step: usize,
+    pub kind: &'static str,
+}

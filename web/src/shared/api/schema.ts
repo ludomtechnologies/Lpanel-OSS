@@ -1109,6 +1109,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{site_id}/wordpress/schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Schedule */
+        put: operations["schedule_api_client_sites__site_id__wordpress_schedule_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{site_id}/wordpress/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Update */
+        post: operations["update_api_client_sites__site_id__wordpress_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/upgrade-options": {
         parameters: {
             query?: never;
@@ -2335,6 +2369,16 @@ export interface components {
             manual_status: components["schemas"]["ManualUpdateStatus"] | null;
             status: components["schemas"]["UpdateStatus"] | null;
         };
+        /** UpdateSchedule */
+        UpdateSchedule: {
+            /**
+             * Path
+             * @default /
+             */
+            path?: string;
+            /** Schedule */
+            schedule: ("daily" | "weekly") | null;
+        };
         /** UpdateStatus */
         UpdateStatus: {
             /** Auto Update */
@@ -2351,6 +2395,14 @@ export interface components {
             message: string;
             /** State */
             state: string;
+        };
+        /** UpdateTarget */
+        UpdateTarget: {
+            /**
+             * Path
+             * @default /
+             */
+            path?: string;
         };
         /** UserView */
         UserView: {
@@ -4798,6 +4850,76 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    schedule_api_client_sites__site_id__wordpress_schedule_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSchedule"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_api_client_sites__site_id__wordpress_update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

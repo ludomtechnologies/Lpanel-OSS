@@ -1,0 +1,16 @@
+[Unit]
+Description=Lpanel quick app scheduled jobs
+After=lpanel-agent.service
+ConditionPathExists=/opt/lpanel/current/packaging/systemd/panel/lpanel-appinstall-cron.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+EnvironmentFile=/etc/lpanel/lpanel.conf
+ExecStart=/opt/lpanel/current/bin/lpanel-agent appinstall-cron
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes

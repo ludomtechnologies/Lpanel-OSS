@@ -39,6 +39,8 @@ pub(super) struct Pending {
     name: String,
     db_user: String,
     lock: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) app_id: Option<String>,
     #[serde(skip)]
     legacy: bool,
 }
@@ -61,12 +63,20 @@ impl Pending {
         Ok(Self::with_lock(db, Phase::CreateSchema, lock))
     }
 
+    pub(super) fn create_for_app(db: &DbIdentity<'_>, app_id: &str) -> Result<Self, ResponseError> {
+        // The project path can expose the install ID. Keep the advisory lock private.
+        let mut pending = Self::new(db, Phase::CreateSchema)?;
+        pending.app_id = Some(app_id.to_owned());
+        Ok(pending)
+    }
+
     fn with_lock(db: &DbIdentity<'_>, phase: Phase, lock: String) -> Self {
         Self {
             phase,
             name: db.name.to_owned(),
             db_user: db.db_user.to_owned(),
             lock,
+            app_id: None,
             legacy: false,
         }
     }
@@ -90,9 +100,23 @@ impl Pending {
         validate::account_name(account)?;
         fs.durable_private_directory(Path::new(DIRECTORY))
             .map_err(state_error)?;
-        if let Some(pending) = Self::read(fs, &Self::account_path(account))? {
+        let path = Self::account_path(account);
+        if let Some(pending) = Self::read(fs, &path)? {
             if pending.account() != account {
                 return Err(invalid_state());
+            }
+            // Earlier recipe engines shared the ordinary account journal.
+            // Write the receipt before unlinking that copy. The account lock
+            // serializes migration with subsequent ordinary and app requests.
+            if pending.app_id.is_some() {
+                if let Some(existing) = Self::read(fs, &Self::app_path(account))?
+                    && (existing.lock != pending.lock || existing.app_id != pending.app_id)
+                {
+                    return Err(invalid_state());
+                }
+                pending.store(fs)?;
+                fs.remove_file(Path::new(&path)).map_err(state_error)?;
+                return Ok(None);
             }
             return Ok(Some(pending));
         }
@@ -104,6 +128,18 @@ impl Pending {
                 pending.legacy = true;
                 pending
             }))
+    }
+
+    pub(super) fn load_app(fs: &FsRoot, account: &str) -> Result<Option<Self>, ResponseError> {
+        Self::load(fs, account)?;
+        let pending = Self::read(fs, &Self::app_path(account))?;
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.account() != account || p.app_id.is_none())
+        {
+            return Err(invalid_state());
+        }
+        Ok(pending)
     }
 
     fn read(fs: &FsRoot, path: &str) -> Result<Option<Self>, ResponseError> {
@@ -124,7 +160,16 @@ impl Pending {
         validate::account_name(account).map_err(|_| invalid_state())?;
         validate::db_identifier(account, &pending.name).map_err(|_| invalid_state())?;
         validate::db_identifier(account, &pending.db_user).map_err(|_| invalid_state())?;
-        if !valid_operation_lock(&pending.lock) {
+        if !valid_operation_lock(&pending.lock)
+            || pending.app_id.as_deref().is_some_and(|id| {
+                !valid_operation_lock(id)
+                    || pending.name != pending.db_user
+                    || !matches!(
+                        pending.phase,
+                        Phase::CreateSchema | Phase::CreateLogin | Phase::CreateReady
+                    )
+            })
+        {
             return Err(invalid_state());
         }
         Ok(Some(pending))
@@ -168,6 +213,8 @@ impl Pending {
     fn path(&self) -> String {
         if self.legacy {
             LEGACY_PENDING.to_owned()
+        } else if self.app_id.is_some() {
+            Self::app_path(self.account())
         } else {
             Self::account_path(self.account())
         }
@@ -175,6 +222,10 @@ impl Pending {
 
     fn account_path(account: &str) -> String {
         format!("{DIRECTORY}/pending-{account}.json")
+    }
+
+    fn app_path(account: &str) -> String {
+        format!("{DIRECTORY}/app-{account}.json")
     }
 }
 

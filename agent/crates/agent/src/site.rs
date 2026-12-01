@@ -109,7 +109,8 @@ pub(crate) fn stage_suspension(
     if suspended {
         pool_changed = stage_pool_suspension(fs, txn, user, true, false)?;
     }
-    Ok(!changes.is_empty() || pool_changed)
+    let workers_changed = crate::appinstall::stage_account_workers(fs, txn, user, suspended, None)?;
+    Ok(!changes.is_empty() || pool_changed || workers_changed)
 }
 
 fn stage_copy(
@@ -237,9 +238,21 @@ async fn dispatch_with_env(
     let runner = ops.runner.clone();
     let recovery = ops.recovery.clone();
     let reservations = ops.issuance_reservations.clone();
+    let ops = ops.clone();
     // Keep discovery, validation and mutation serialized with account ops and
     // activation. Losing the RPC waiter must leave rollback running.
     tokio::spawn(async move {
+        let _schedules = if matches!(action, Action::Delete) {
+            let (user, domain) =
+                validate::site_delete_params(&params, &fs.system_path("/etc/passwd"))?;
+            let domain = validate::normalize_domain(domain)?;
+            Some(
+                crate::appinstall::lock_schedule_account(&ops, user, Some(&domain), deadline)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let guard = ConfigGuard::acquire(&fs, runner.as_ref(), deadline, &recovery)
             .await
             .map_err(config_error)?;
@@ -513,6 +526,7 @@ fn prepare_delete(
         paths.push(page.path.clone());
     }
     ssl::stage_removal(fs, &mut txn, domain, &mut paths)?;
+    crate::appinstall::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
@@ -571,6 +585,7 @@ fn prepare_php_switch(
         txn.stage_removal(&old.path).map_err(fs_error)?;
         return Ok(Some(txn));
     }
+    crate::appinstall::stage_account_workers(fs, &mut txn, user, false, Some(php.to_owned()))?;
     if !php_binary_exists(fs, &old.version)? {
         txn.check_uninstalled_php_pool(user, old.version);
         let probe = txn.stage_php_probe(php).map_err(fs_error)?;
@@ -983,7 +998,11 @@ pub(crate) fn test_nginx(txn: &mut ConfigTxn) {
     txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
 }
 
-fn add_nginx_apply(txn: &mut ConfigTxn, path: &Path, operation: &str) -> Result<(), ResponseError> {
+pub(crate) fn add_nginx_apply(
+    txn: &mut ConfigTxn,
+    path: &Path,
+    operation: &str,
+) -> Result<(), ResponseError> {
     txn.reload_for(nginx_command(operation), [path])
         .map_err(fs_error)
 }
@@ -1057,4 +1076,63 @@ fn fs_error(error: io::Error) -> ResponseError {
 
 fn conflict(message: &str) -> ResponseError {
     ResponseError::new(ErrorCode::Conflict, message)
+}
+
+pub(crate) fn active_app_site(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
+    let (owner, web_gid) = site_owner(fs, user)?;
+    let path = vhost_path(domain);
+    let file = fs.open_trusted_file(&path, 0o022).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ResponseError::new(ErrorCode::NotFound, "managed site was not found")
+        } else {
+            fs_error(error)
+        }
+    })?;
+    let vhost = read_vhost(file, path, Some(user))?;
+    if !vhost.managed
+        || vhost.owner.as_deref() != Some(user)
+        || vhost.suspended
+        || vhost.names.first().map(String::as_str) != Some(domain)
+    {
+        return Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "managed site was not found",
+        ));
+    }
+    for name in &vhost.names {
+        if validate::normalize_domain(name).as_deref().ok() != Some(name) {
+            return Err(conflict("managed site has noncanonical server names"));
+        }
+    }
+    Ok((
+        SiteDocroot {
+            user: user.to_owned(),
+            domain: domain.to_owned(),
+            owner,
+            web_gid,
+        },
+        vhost.names,
+    ))
+}
+
+pub(crate) fn active_app_php_version(fs: &FsRoot, user: &str) -> Result<String, ResponseError> {
+    app_php_version(fs, user, false)
+}
+
+pub(crate) fn app_php_version(
+    fs: &FsRoot,
+    user: &str,
+    include_disabled: bool,
+) -> Result<String, ResponseError> {
+    let pool = account_pool(fs, user)?
+        .filter(|pool| include_disabled || !pool.disabled())
+        .ok_or_else(|| conflict("the site has no active managed PHP-FPM pool"))?;
+    if !php_binary_exists(fs, &pool.version)? {
+        return Err(conflict("the site PHP-FPM version is not installed"));
+    }
+    Ok(pool.version)
 }
