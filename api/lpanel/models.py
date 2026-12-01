@@ -24,6 +24,13 @@ class Base(DeclarativeBase):
     pass
 
 
+class Setting(Base):
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[JsonValue] = mapped_column(JSON, nullable=False)
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (

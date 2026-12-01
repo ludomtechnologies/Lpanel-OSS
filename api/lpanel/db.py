@@ -72,16 +72,21 @@ def migration_config() -> Config:
     return config
 
 
-def _normalize_account_migration_revision(connection: Connection) -> None:
-    # The two lanes independently used 0005 and 0006. The account ID table
-    # identifies the account lane at either of these legacy stamps.
+def _normalize_legacy_migration_revision(connection: Connection) -> None:
     heads = MigrationContext.configure(connection).get_current_heads()
-    if (
-        len(heads) == 1
-        and heads[0] in {"0005", "0006"}
-        and inspect(connection).has_table("account_id_sequence")
-    ):
-        revision = heads[0]
+    if len(heads) != 1:
+        return
+
+    # The account and settings lanes used revision IDs shared with other lanes.
+    revision = heads[0]
+    if revision in {"0005", "0006"}:
+        lane_table = "account_id_sequence"
+    elif revision == "0007":
+        lane_table = "settings"
+    else:
+        return
+
+    if inspect(connection).has_table(lane_table):
         connection.exec_driver_sql(
             "UPDATE alembic_version SET version_num = ? WHERE version_num = ?",
             (f"{revision}a", revision),
@@ -91,7 +96,7 @@ def _normalize_account_migration_revision(connection: Connection) -> None:
 def migrate(db_url: str) -> None:
     engine = create_db_engine(db_url, mode="rwc")
     with engine.begin() as connection:
-        _normalize_account_migration_revision(connection)
+        _normalize_legacy_migration_revision(connection)
         config = migration_config()
         config.attributes["connection"] = connection
         command.upgrade(config, "head")

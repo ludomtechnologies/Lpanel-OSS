@@ -458,7 +458,7 @@ Added in M12–M17:
   - Dev builds (VERSION `dev`) skip licensing only when `LPANEL_LICENSE_DEV=1`.
   - *Done when:* tests cover every state transition, a token for another fingerprint, a bad signature, missing/unknown/unsafe `kid`, old/new keys during rotation, the 30-day and subscription/grace bounds, offline grace while the token is valid followed by restricted when it expires, and renewal restoring active.
 
-- [ ] **T12.2 License UI and opening the site**
+- [x] **T12.2 License UI and opening the site**
   - Admin "License" page: key (masked, with a copy button), plan, status, valid until, last check, "Check now", and "Manage at the account portal" (link to `LPANEL_ACCOUNT_URL`).
   - Banners: yellow for grace, red for restricted, shown on every admin page.
   - Settings → "Open signups to clients" toggle (`signups_open`). While it is off, the landing page shows a branded "Coming soon" page and `POST /api/public/signup` returns 403.
@@ -778,3 +778,13 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
 - (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
 - (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.
+- (from T12.2 review, resolved in T12.2) Closed signups return HTTP 403 before the API reads or parses the request body.
+- (from T12.2 review, for T6.7, extends the T5.5 mail worker follow-up) Refuse signup while the mail worker is disabled, including when `LPANEL_SMTP_FROM` is blank.
+- (from T12.2 review, resolved in T12.2) Failed license status polls preserve the last known status and banner and indicate the refresh failure.
+- (from T12.2 review, resolved in T12.2) The License page shows the subscription end and the signed token expiry as separate dates.
+- (from T12.2 review, for T6.7) Declare the required signup `X-CSRF-Token` header in the live OpenAPI contract for generated clients.
+- (from T12.2 review, for T6.7) Let the verified mailbox owner set the initial password. Never activate a password chosen before verification.
+- (from T12.2 review, for T6.7) Keep email addresses, plans and domains available while a signup is unverified. A new submission for the same email replaces the unverified submission and sends a fresh link.
+- (from T12.2 review, for T6.7) Snapshot the reviewed plan terms and reject confirmation if they change.
+- (from T12.2 review, for T6.7) Rate-limit signup confirmation and serialize token consumption before password hashing.
+- (from T12.2 review, for T6.7) Purge expired pending signups on a timer.

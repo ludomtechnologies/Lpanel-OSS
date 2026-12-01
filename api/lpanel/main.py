@@ -97,13 +97,15 @@ def create_app(
                 {"detail": "Administrator host required."}, status_code=403
             )
         response = await call_next(request)
-        if path == "/api/public/plans" or path.startswith(
-            ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/plans/")
+        if path.startswith(
+            ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/")
         ):
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    app.add_middleware(PanelIngress, proxy_socket=settings.api_proxy_socket)
+    app.add_middleware(
+        PanelIngress, proxy_socket=settings.api_proxy_socket, engine=engine
+    )
 
     @app.exception_handler(LicenseRestricted)
     async def license_restricted(

@@ -6,6 +6,7 @@ import pytest
 from alembic import command
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
@@ -45,6 +46,8 @@ def panel(tmp_path: Path) -> tuple[FastAPI, TestClient]:
         panel_domain="panel.example.test",
         landing_domain="example.test",
         brand_name="Example Hosting",
+        smtp_from="no-reply@example.test",
+        secret_key=SecretStr("fixture-panel-secret"),
         license_dev="1",
         license_token_file=tmp_path / "license.token",
     )
@@ -230,7 +233,151 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert landing.get("/api/public/site").json() == {
         "brand_name": "Example Hosting",
         "panel_url": "https://panel.example.test/",
+        "logo_url": None,
+        "signups_open": False,
     }
+
+
+def test_admin_settings_persist_for_the_landing_page(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    endpoint = "/api/admin/settings"
+    landing = TestClient(app, base_url="https://example.test")
+    values = {
+        "brand_name": "Updated Hosting",
+        "logo_url": "https://assets.example.test/mark.png",
+        "signups_open": True,
+    }
+
+    assert browser.get(endpoint).status_code == 401
+    assert landing.put(endpoint, json=values, headers=ADMIN).status_code == 403
+    assert (
+        browser.put(
+            endpoint, json=values, headers={"Cookie": ADMIN["Cookie"]}
+        ).status_code
+        == 403
+    )
+    initial = browser.get(endpoint, headers=ADMIN).json()
+    assert initial["branding_configured"] and not initial["has_public_plan"]
+    assert initial["smtp_sender"] == "no-reply@example.test"
+    assert not initial["signups_open"]
+    assert initial["revision"] == 0
+    save_body = {**values, "revision": initial["revision"]}
+    assert (
+        browser.put(
+            endpoint,
+            json={**save_body, "logo_url": "javascript:alert(1)"},
+            headers=ADMIN,
+        ).status_code
+        == 422
+    )
+    assert (
+        browser.post(
+            ADMIN_PLANS, json={**PLAN_FIELDS, "is_public": True}, headers=ADMIN
+        ).status_code
+        == 201
+    )
+    saved = browser.put(endpoint, json=save_body, headers=ADMIN)
+    assert saved.status_code == 200
+    assert saved.json() == {
+        **values,
+        "revision": 1,
+        "has_public_plan": True,
+        "branding_configured": True,
+        "smtp_sender": "no-reply@example.test",
+    }
+
+    landing = TestClient(
+        create_app(app.state.settings), base_url="https://example.test"
+    )
+    response = landing.get("/api/public/site")
+    assert response.json() == {**values, "panel_url": "https://panel.example.test/"}
+    assert response.headers["Cache-Control"] == "no-store"
+    with Session(app.state.db) as db:
+        entry = db.scalars(
+            select(AuditLog).where(AuditLog.action == "settings.update")
+        ).one()
+        assert entry.user_id and entry.details == {"signups_open": True}
+
+
+def test_signup_gate_rejects_malformed_json_before_the_route(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    endpoint = "/api/public/signup"
+    landing = TestClient(app, base_url="https://example.test")
+
+    @app.post(endpoint)
+    def signup_stub(data: dict[str, str]) -> dict[str, str]:
+        return data
+
+    def post_malformed(path: str) -> int:
+        return landing.post(
+            path, content=b"{malformed", headers={"Content-Type": "application/json"}
+        ).status_code
+
+    assert post_malformed(endpoint) == 403
+    assert post_malformed(f"{endpoint}/") == 403
+
+    saved = browser.put(
+        "/api/admin/settings", json={"revision": 0, "signups_open": True}, headers=ADMIN
+    )
+    assert saved.status_code == 200
+    assert post_malformed(endpoint) == 422
+    data = {"name": "Alice"}
+    assert landing.post(endpoint, json=data).json() == data
+
+
+def test_stale_branding_save_cannot_reopen_signups(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, tab_a = panel
+    tab_b = TestClient(app, base_url=str(tab_a.base_url))
+    endpoint = "/api/admin/settings"
+    opened = tab_a.put(
+        endpoint, json={"signups_open": True, "revision": 0}, headers=ADMIN
+    )
+    assert opened.status_code == 200
+    stale_settings = tab_b.get(endpoint, headers=ADMIN).json()
+    assert stale_settings["signups_open"]
+    closed = tab_a.put(
+        endpoint,
+        json={"revision": opened.json()["revision"], "signups_open": False},
+        headers=ADMIN,
+    )
+    assert closed.status_code == 200
+    logo_change = {"logo_url": "https://assets.example.test/stale.png"}
+    stale_save = tab_b.put(
+        endpoint,
+        json={**logo_change, "revision": stale_settings["revision"]},
+        headers=ADMIN,
+    )
+    assert stale_save.status_code == 409
+    assert tab_b.put(endpoint, json=logo_change, headers=ADMIN).status_code == 422
+    assert tab_a.get(endpoint, headers=ADMIN).json() == closed.json()
+
+    landing = TestClient(app, base_url="https://example.test")
+    assert not landing.get("/api/public/site").json()["signups_open"]
+    assert landing.post("/api/public/signup", json={}).status_code == 403
+    with Session(app.state.db) as db:
+        assert (
+            len(
+                db.scalars(
+                    select(AuditLog).where(AuditLog.action == "settings.update")
+                ).all()
+            )
+            == 2
+        )
+
+    saved = tab_b.put(
+        endpoint,
+        json={**logo_change, "revision": closed.json()["revision"]},
+        headers=ADMIN,
+    )
+    assert saved.status_code == 200
+    assert saved.json()["logo_url"] == logo_change["logo_url"]
+    assert not saved.json()["signups_open"]
 
 
 def test_admin_routes_require_host_role_and_csrf(

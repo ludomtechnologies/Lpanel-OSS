@@ -223,8 +223,10 @@ def test_subscription_boundaries_and_portal_renewal(
             verify_token(token, licensing.keys, FINGERPRINT).exp
             == ISSUED + expiry_days * DAY
         )
-        assert licensing.status(now=NOW).state == "active"
-        assert licensing.status(now=NOW).expires_at == end
+        status = licensing.status(now=NOW)
+        assert status.state == "active"
+        assert status.expires_at == end
+        assert status.token_expires_at == NOW + timedelta(days=expiry_days)
         assert licensing.status(now=end).state == (
             "grace" if grace_days else "restricted"
         )
@@ -356,7 +358,11 @@ def test_lifetime_offline_refusal_and_admin_renewal(
         return {"created": True}
 
     with TestClient(app, base_url=f"https://{config.admin_domain}") as client:
+        view = "/api/admin/license"
         endpoint = "/api/admin/license/check"
+        key_endpoint = "/api/admin/license/key"
+        assert client.get(view).status_code == 401
+        assert client.post(key_endpoint).status_code == 401
         assert client.post(endpoint).status_code == 401
         assert (
             client.post(f"https://{config.panel_domain}{endpoint}").status_code == 403
@@ -370,6 +376,28 @@ def test_lifetime_offline_refusal_and_admin_renewal(
         assert login.status_code == 200
         headers = {CSRF_HEADER: login.json()["csrf_token"]}
         assert client.post(endpoint).status_code == 403
+        assert client.post(key_endpoint).status_code == 403
+        assert client.get(f"https://{config.panel_domain}{view}").status_code == 403
+        assert (
+            client.post(
+                f"https://{config.panel_domain}{key_endpoint}", headers=headers
+            ).status_code
+            == 403
+        )
+        display = client.get(view)
+        assert display.headers["Cache-Control"] == "no-store"
+        assert TEST_KEY not in display.text
+        assert display.json() == {
+            **licensing.status().model_dump(mode="json"),
+            "masked_key": f"LPK-•••••-•••••-•••••-{TEST_KEY[-5:]}",
+            "account_url": "https://portal.example.test/",
+            "token_expires_at": (NOW + timedelta(days=30))
+            .isoformat()
+            .replace("+00:00", "Z"),
+        }
+        disclosure = client.post(key_endpoint, headers=headers)
+        assert disclosure.headers["Cache-Control"] == "no-store"
+        assert disclosure.json() == {"key": TEST_KEY}
         assert licensing.status().state == "active"
         assert client.post("/test/create").status_code == 200
 
@@ -381,6 +409,7 @@ def test_lifetime_offline_refusal_and_admin_renewal(
         assert client.post("/test/create").status_code == 200
 
         assert client.post(endpoint, headers=headers).json()["state"] == "restricted"
+        assert client.get(view).json()["state"] == "restricted"
         blocked = client.post("/test/create")
         assert blocked.status_code == 402
         assert blocked.json() == {
@@ -408,6 +437,10 @@ def test_lifetime_offline_refusal_and_admin_renewal(
         ).all()
         assert len(audits) == 5
         assert all(entry.user_id and entry.details == {} for entry in audits)
+        disclosure_audit = db.scalars(
+            select(AuditLog).where(AuditLog.action == "license.key_disclosed")
+        ).one()
+        assert disclosure_audit.user_id and disclosure_audit.details == {}
 
     config.license_token_file.write_bytes(
         sign(key, CLAIMS | {"status": "suspended"}, header)

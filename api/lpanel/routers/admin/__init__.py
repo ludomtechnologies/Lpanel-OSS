@@ -1,19 +1,24 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, select
 from sqlalchemy.orm import DeclarativeBase
-from starlette.concurrency import run_in_threadpool
 
-from lpanel.license.service import LicenseStatus
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers.admin import accounts, databases, plans, sites, system
+from lpanel.routers.admin import (
+    accounts,
+    databases,
+    license,
+    plans,
+    settings,
+    sites,
+    system,
+)
 from lpanel.routers.auth import UserView
-from lpanel.routers.dependencies import Db, client_ip, get_license, require_admin
+from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
-from lpanel.services.audit import audit
 from lpanel.services.jobs import find_job
 
 router = APIRouter(
@@ -24,6 +29,8 @@ router.include_router(databases.router)
 router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)
+router.include_router(license.router)
+router.include_router(settings.router)
 
 Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
 PAGE_SIZE = 50
@@ -101,15 +108,3 @@ def get_job(id: JobId, db: Db) -> JobView:
     if job is None:
         raise HTTPException(404, "Job not found.")
     return JobView.model_validate(job)
-
-
-@router.post("/license/check")
-async def check_license(
-    request: Request, user: Annotated[User, Depends(require_admin)], db: Db
-) -> LicenseStatus:
-    def record_attempt() -> None:
-        audit(db, "license.check", "license", user_id=user.id, ip=client_ip(request))
-        db.commit()
-
-    await run_in_threadpool(record_attempt)
-    return await get_license(request).refresh()

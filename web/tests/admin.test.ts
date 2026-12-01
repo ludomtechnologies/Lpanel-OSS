@@ -2,11 +2,18 @@
 
 import { createPinia } from 'pinia'
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { createMemoryHistory } from 'vue-router'
 
+import Admin from '../src/admin/App.vue'
+import LoginView from '../src/admin/LoginView.vue'
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
+import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { createPanelRouter } from '../src/shared/router'
+import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
 
 const origin = 'https://admin.example.test'
@@ -21,6 +28,133 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('admin settings guard stale saves and the license view follows the current license state', async () => {
+  vi.useFakeTimers()
+  const key = 'LPK-01234-56789-ABCDE-FGHJS'
+  const masked = 'LPK-•••••-•••••-•••••-FGHJS'
+  const portal = 'https://account.example.test/'
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  vi.stubGlobal('Document', class {})
+  vi.stubGlobal('ShadowRoot', class {})
+  const settings: AdminSchema['AdminSiteSettingsView'] = {
+    brand_name: 'Example Hosting', logo_url: null, signups_open: false, revision: 0,
+    branding_configured: true, has_public_plan: false, smtp_sender: null,
+  }
+  const license: AdminSchema['LicenseView'] = {
+    state: 'grace', plan: 'yearly', expires_at: '2027-01-01T10:00:00Z',
+    token_expires_at: '2026-12-08T10:00:00Z',
+    checked_at: '2026-12-01T10:00:00Z', message: 'Using the current token.',
+    masked_key: masked, account_url: portal,
+  }
+  let failLicensePoll = false
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/me':
+        return Response.json({ id: 1, role: 'admin' })
+      case '/api/admin/settings': {
+        if (request.method === 'PUT') {
+          const update: AdminSchema['SiteSettingsInput'] = await request.clone().json()
+          if (update.revision !== settings.revision) {
+            return Response.json({ detail: 'Settings changed. Reload them and try again.' }, { status: 409 })
+          }
+          Object.assign(settings, update, { revision: settings.revision + 1 })
+        }
+        return Response.json(settings)
+      }
+      case '/api/admin/license':
+        return failLicensePoll
+          ? new Response(null, { status: 503 })
+          : Response.json(license)
+      case '/api/admin/license/key':
+        return Response.json({ key })
+      case '/api/auth/csrf':
+        return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/license/check':
+        Object.assign(license, { state: 'active', message: 'The license is active.' })
+        return Response.json(license)
+      default:
+        throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/settings')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('License grace.'))
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  const [form] = root.findAll('form')
+  const toggle = form.findAll('input').find((node) => node.props.role === 'switch')
+  if (!toggle) throw new Error('Missing signup toggle')
+  Object.assign(toggle, { checked: true })
+  toggle.dispatchEvent(new Event('change'))
+  await nextTick()
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).toContain('Settings saved.'))
+  const save = fetchMock.mock.calls.map(([input]) => input as Request).find((request) => request.method === 'PUT')
+  expect(save?.headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await save?.json()).toEqual({ signups_open: true, revision: 0 })
+
+  Object.assign(settings, { signups_open: false, revision: 2 })
+  const logo = form.findAll('input').find((node) => node.props.type === 'url')
+  if (!logo) throw new Error('Missing logo input')
+  logo.value = 'https://assets.example.test/logo.png'
+  logo.dispatchEvent(new Event('input'))
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).toContain('Settings changed.'))
+  const stale = fetchMock.mock.calls.map(([input]) => input as Request).filter((request) => request.method === 'PUT').at(-1)
+  expect(await stale?.json()).toEqual({ logo_url: 'https://assets.example.test/logo.png', revision: 1 })
+  expect(root.button('Save settings').props.disabled).toBe(true)
+  expect(settings.signups_open).toBe(false)
+  expect(settings.logo_url).toBeNull()
+  root.button('Reload settings').click()
+  await vi.waitFor(() => {
+    const freshToggle = root.findAll('input').find((node) => node.props.role === 'switch')
+    expect(freshToggle).toHaveProperty('checked', false)
+    expect(root.findAll('fieldset')[0]?.props.disabled).toBe(false)
+  })
+  expect(root.button('Save settings').props.disabled).toBe(true)
+
+  Object.assign(license, { state: 'restricted', message: 'The license needs attention.' })
+  await router.push('/license')
+  await vi.waitFor(() => expect(root.content).toContain('License restricted.'))
+  expect(root.content).toContain(masked)
+  expect(root.content).not.toContain(key)
+  expect(root.content).toContain('yearly')
+  expect(root.findAll('dt').map(({ content }) => content)).toContain('Subscription ends')
+  expect(root.findAll('dt').map(({ content }) => content)).toContain('Offline cutoff (token expiry)')
+  expect(root.content).toContain('Last check')
+  expect(root.findAll('a').some((link) => link.props.href === portal)).toBe(true)
+
+  failLicensePoll = true
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(root.content).toContain('License status refresh failed.')
+  expect(root.content).toContain('License restricted.')
+  expect(root.content).toContain(masked)
+  failLicensePoll = false
+
+  root.button('Copy key').click()
+  await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(key))
+  expect(root.content).not.toContain(key)
+  const disclosure = fetchMock.mock.calls.map(([input]) => input as Request).find((request) => request.url.endsWith('/license/key'))
+  expect(disclosure?.method).toBe('POST')
+  expect(disclosure?.cache).toBe('no-store')
+  expect(disclosure?.headers.get('X-CSRF-Token')).toBe('admin-token')
+
+  root.button('Check now').click()
+  await vi.waitFor(() => expect(root.content).toContain('The license is active.'))
+  expect(root.findAll('aside')).toHaveLength(0)
+  expect(root.content).not.toContain('License status refresh failed.')
 })
 
 test('a reordered plan list is saved in a single CSRF-protected request', async () => {

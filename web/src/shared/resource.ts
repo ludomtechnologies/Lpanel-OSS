@@ -3,7 +3,11 @@ import { onMounted, onScopeDispose, ref, shallowRef } from 'vue'
 import { ApiError, apiErrorMessage } from './api/panel'
 import { useToasts } from './toasts'
 
-export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, fallback: string) {
+export function useResource<T>(
+  load: (signal: AbortSignal) => Promise<T>,
+  fallback: string,
+  { keepDataOnError = false } = {},
+) {
   const data = shallowRef<T | null>(null)
   const pending = ref(true)
   const error = ref('')
@@ -20,7 +24,7 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, fallba
       if (!current.signal.aborted) data.value = result
     } catch (failure) {
       if (current.signal.aborted) return
-      data.value = null
+      if (!keepDataOnError) data.value = null
       error.value = failure instanceof ApiError && [404, 501].includes(failure.status)
         ? 'This feature is unavailable on this server.'
         : apiErrorMessage(failure, fallback)

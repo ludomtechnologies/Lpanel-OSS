@@ -4,6 +4,8 @@ from typing import Literal
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_BRAND_NAME = "Lpanel Hosting"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LPANEL_")
@@ -12,7 +14,7 @@ class Settings(BaseSettings):
     panel_domain: str = ""
     mail_host: str = ""
     landing_domain: str = ""
-    brand_name: str = "Lpanel Hosting"
+    brand_name: str = DEFAULT_BRAND_NAME
     admin_email: str = ""
     public_ip: str = ""
     private_ips: str = ""

@@ -1,9 +1,14 @@
 from ipaddress import ip_address
 from pathlib import Path
 
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from lpanel.services import site_settings
 
 API_BODY_LIMIT = 64 * 1024
 AUTH_BODY_LIMIT = 16 * 1024
@@ -14,12 +19,25 @@ PLAN_BODY_LIMIT = 16 * 1024
 REBUILD_BODY_LIMIT = 1024
 PLANS_PATH = "/api/admin/plans"
 REBUILD_PATH = "/api/admin/system/rebuild"
+SIGNUP_PATH = "/api/public/signup"
+
+
+def require_signups_open(engine: Engine) -> JSONResponse | None:
+    with Session(engine) as db:
+        if site_settings.signups_open(db):
+            return None
+    return JSONResponse(
+        {"detail": "Signups are currently closed."},
+        status_code=403,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class PanelIngress:
-    def __init__(self, app: ASGIApp, proxy_socket: Path | None) -> None:
+    def __init__(self, app: ASGIApp, proxy_socket: Path | None, engine: Engine) -> None:
         self.app = app
         self.proxy_socket = proxy_socket
+        self.engine = engine
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -53,6 +71,11 @@ class PanelIngress:
 
         method = scope["method"]
         route_path = path.removesuffix("/")
+        if method == "POST" and route_path == SIGNUP_PATH:
+            rejection = await run_in_threadpool(require_signups_open, self.engine)
+            if rejection is not None:
+                await rejection(scope, receive, send)
+                return
         if path == "/api/auth" or path.startswith("/api/auth/"):
             limit, too_large = AUTH_BODY_LIMIT, "Auth request too large."
         elif path == "/api/admin/accounts" or path.startswith("/api/admin/accounts/"):

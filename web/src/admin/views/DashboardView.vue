@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi, type AdminSchema } from '../api'
@@ -13,6 +14,17 @@ const services = useResource(async (signal) => {
   return Promise.all(names.map((name) => api.serviceStatus(name, signal)))
 }, 'Could not load service status.')
 const updates = useResource(api.updates, 'Could not load update status.')
+const { data: settings, pending, error, refresh } = useResource(api.settings, 'Could not load the setup checklist.')
+const checklist = computed(() => {
+  const site = settings.value
+  if (!site) return []
+  return [
+    { label: 'Set your branding', to: { name: 'settings' }, done: site.branding_configured },
+    { label: 'Publish a hosting plan', to: { name: 'plans' }, done: site.has_public_plan },
+    { label: 'Configure the SMTP sender', to: { name: 'settings', hash: '#smtp' }, done: Boolean(site.smtp_sender) },
+    { label: 'Open signups to clients', to: { name: 'settings' }, done: site.signups_open },
+  ]
+})
 
 function capacity(value: AdminSchema['Capacity'] | null) {
   if (!value) return '—'
@@ -37,6 +49,18 @@ function uptime(seconds: number | null) {
       <span>Lpanel {{ updates.data.value.status.latest }} is available.</span>
       <RouterLink :to="{ name: 'updates' }">View update</RouterLink>
     </div>
+
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <section v-if="checklist.some(({ done }) => !done)" class="admin-surface setup-checklist">
+        <h3>Get ready for clients</h3>
+        <ul>
+          <li v-for="item in checklist" :key="item.label">
+            <RouterLink :to="item.to">{{ item.label }}</RouterLink>
+            <span class="status" :class="{ healthy: item.done }">{{ item.done ? 'Complete' : 'To do' }}</span>
+          </li>
+        </ul>
+      </section>
+    </ResourceState>
 
     <div class="dashboard-grid">
       <section class="admin-surface">

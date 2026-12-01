@@ -151,19 +151,21 @@ test('signup shows a rate-limit error without rendering sensitive fields from th
   expect(root.button('Sign up').props.disabled).toBe(false)
 })
 
-test('closed signups and unsafe branding links stay unavailable, including on a signup deep link', async () => {
-  const { root, router } = await mountLanding('/', (request) => Response.json(
-    new URL(request.url).pathname === '/api/public/plans' ? [] : starter,
-  ), {
+test('closed signups show the branded notice on the home page and signup deep links', async () => {
+  const { root, router, requests } = await mountLanding('/', () => Response.json([starter]), {
     ...site, signups_open: false, csrf_token: null, logo_url: 'data:image/svg+xml,unsafe', panel_url: 'javascript:alert(1)',
   })
   await vi.waitFor(() => expect(root.content).toContain('Coming soon'))
+  expect(root.content).toContain('Example Hosting')
+  expect(document.title).toBe('Coming soon | Example Hosting')
+  expect(root.findAll('article')).toHaveLength(0)
   expect(root.findAll('a').some(({ content }) => content === 'Client login')).toBe(false)
   expect(root.findAll('img')).toHaveLength(0)
 
   await router.push('/signup/starter')
   await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
   expect(root.findAll('form')).toHaveLength(0)
+  expect(requests.map((request) => new URL(request.url).pathname)).toEqual(['/api/public/site'])
 })
 
 test('plan loading can be retried and a missing signup plan never renders a form', async () => {

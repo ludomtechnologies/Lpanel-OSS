@@ -37,6 +37,7 @@ async function signOut() {
         <button type="button" :disabled="session.signingOut || session.signOutBlocked" @click="signOut">Sign out</button>
       </nav>
     </template>
+    <slot name="banner" />
     <RouterView />
     <ToastRegion />
   </PageLayout>
