@@ -222,7 +222,6 @@ def queue_email_token(
             to=user.email,
             template="verify_email" if purpose == "verify" else "password_reset",
             context={
-                "name": user.name,
                 "panel_url": f"https://{domain}",
                 "token_nonce": nonce,
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
@@ -247,7 +246,10 @@ def request_email_token(
                 User.email == email, User.role == role, User.status == "active"
             )
         )
-        if user and (purpose == "reset" or user.email_verified_at is None):
+        if user and (
+            (purpose == "verify" and user.email_verified_at is None)
+            or (purpose == "reset" and (role == "admin" or user.email_verified_at))
+        ):
             queue_email_token(db, settings, user, purpose)
             record_auth_action(db, f"auth.request_{purpose}", user.id, ip)
 
@@ -255,7 +257,7 @@ def request_email_token(
 def find_email_token(
     db: Session, role: Role, token: str, purpose: EmailPurpose, now: datetime
 ) -> User | None:
-    return db.scalar(
+    query = (
         select(User)
         .join(EmailToken, EmailToken.user_id == User.id)
         .where(
@@ -267,35 +269,59 @@ def find_email_token(
             User.status == "active",
         )
     )
+    if role == "client":
+        query = query.where(
+            User.email_verified_at.is_(None)
+            if purpose == "verify"
+            else User.email_verified_at.is_not(None)
+        )
+    return db.scalar(query)
 
 
 def redeem_email_token(
-    db: Session, role: Role, token: str, ip: str, *, password: str | None = None
+    db: Session,
+    role: Role,
+    token: str,
+    purpose: EmailPurpose,
+    ip: str,
+    *,
+    password: str | None = None,
 ) -> bool:
-    purpose: EmailPurpose = "verify" if password is None else "reset"
+    if (purpose == "reset" or role == "client") != (password is not None):
+        return False
     # Release the read transaction before hashing or acquiring the write lock.
     with db.begin():
         if find_email_token(db, role, token, purpose, utcnow()) is None:
             return False
+    new_hash = None
     if password is not None:
-        with password_hash_slot():
-            new_hash = password_hasher.hash(password)
+        try:
+            with password_hash_slot():
+                new_hash = password_hasher.hash(password)
+        except UnicodeError:
+            return False
 
     with write_transaction(db):
         now = utcnow()
         user = find_email_token(db, role, token, purpose, now)
         if user is None:
             return False
-        if password is None:
+        if purpose == "verify":
             user.email_verified_at = user.email_verified_at or now
-        else:
+        if new_hash is not None:
             user.password_hash = new_hash
             cancel_sessions(db, user.id)
+        # Reset links issued before client enrollment must also become unusable.
+        purposes = (
+            ("verify", "reset")
+            if purpose == "verify" and role == "client"
+            else (purpose,)
+        )
         db.execute(
             update(EmailToken)
             .where(
                 EmailToken.user_id == user.id,
-                EmailToken.kind == purpose,
+                EmailToken.kind.in_(purposes),
                 EmailToken.used_at.is_(None),
             )
             .values(used_at=now)

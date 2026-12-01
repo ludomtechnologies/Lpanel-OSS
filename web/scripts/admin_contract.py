@@ -16,7 +16,6 @@ from lpanel.routers.auth import UserView
 
 router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
-public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
 
 
@@ -38,7 +37,7 @@ class QueuedJob(BaseModel):
     job_id: str
 
 
-class PublicPlan(BaseModel):
+class PlanInput(BaseModel):
     name: str
     slug: str
     description: str
@@ -50,9 +49,6 @@ class PublicPlan(BaseModel):
     max_sites: int
     max_databases: int
     features: list[str]
-
-
-class PlanInput(PublicPlan):
     is_public: bool
 
 
@@ -63,45 +59,6 @@ class PlanView(PlanInput):
 
 class PlanOrder(BaseModel):
     ids: list[int]
-
-
-class PublicSite(BaseModel):
-    brand_name: str
-    logo_url: str | None
-    panel_url: str | None
-    signups_open: bool = False
-    csrf_token: str | None = None
-
-
-class SignupRequest(BaseModel):
-    name: str = Field(min_length=1)
-    email: str = Field(min_length=1, max_length=254)
-    password: SecretStr = Field(min_length=1, max_length=1024)
-    plan_slug: str
-    primary_domain: str = Field(min_length=1)
-    honeypot: str = ""
-
-
-@public.get("/site", response_model=PublicSite)
-def public_site() -> None:
-    raise NotImplementedError
-
-
-@public.get("/plans", response_model=list[PublicPlan])
-def public_plans() -> None:
-    raise NotImplementedError
-
-
-@public.get("/plans/{slug}", response_model=PublicPlan)
-def public_plan(slug: str) -> None:
-    raise NotImplementedError
-
-
-@public.post("/signup", status_code=202)
-def signup(
-    body: SignupRequest, csrf_token: Annotated[str, Header(alias="X-CSRF-Token")]
-) -> None:
-    raise NotImplementedError
 
 
 class SiteEdit(BaseModel):
@@ -268,7 +225,6 @@ if __name__ == "__main__":
     preview = FastAPI()
     preview.include_router(router)
     preview.include_router(client)
-    preview.include_router(public)
     schema = preview.openapi()
     live = create_app().openapi()
     for path, methods in live["paths"].items():

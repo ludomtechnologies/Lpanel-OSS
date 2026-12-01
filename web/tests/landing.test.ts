@@ -26,7 +26,7 @@ const plus: PublicPlan = {
   ...starter, slug: 'plus', name: 'Plus', price_cents: 12500, period: 'yearly', max_sites: 5,
 }
 const signup = {
-  name: 'Alice Example', email: 'alice@example.test', password: 'test-signup-password',
+  name: 'Alice Example', email: 'alice@example.test',
   primary_domain: 'my-site.example.test', honeypot: '',
 }
 
@@ -38,7 +38,7 @@ afterEach(() => {
 async function mountLanding(
   path: string,
   respond: (request: Request) => Response | Promise<Response>,
-  settings = site,
+  settings: PublicSite | (() => PublicSite) = site,
 ) {
   vi.stubGlobal('document', { title: '' })
   vi.stubGlobal('Document', class {})
@@ -50,7 +50,9 @@ async function mountLanding(
     const url = new URL(request.url)
     expect(url.origin).toBe(origin)
     expect(url.pathname).toMatch(/^\/api\/public\//)
-    if (url.pathname === '/api/public/site') return Response.json(settings)
+    if (url.pathname === '/api/public/site') {
+      return Response.json(typeof settings === 'function' ? settings() : settings)
+    }
     return respond(request)
   })
   const router = createLandingRouter(createMemoryHistory())
@@ -114,6 +116,7 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   expect(root.findAll('h2').some(({ content }) => content === 'Plus')).toBe(true)
   const [form] = root.findAll('form')
   expect(form.props.method).toBe('post')
+  expect(form.findAll('input').some(({ props }) => props.type === 'password')).toBe(false)
   expect(form.findAll('input').every(({ props }) => props.name === undefined)).toBe(true)
   enterDetails(form)
   await nextTick()
@@ -121,6 +124,10 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   submit(form)
 
   await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe('Check your email'))
+  expect(root.content).toContain('verify your address and set your password')
+  const recovery = root.findAll('a').find(({ content }) => content === 'Request a new verification email')
+  expect(recovery?.props.href).toBe('https://panel.example.test/request-verification')
+  expect(recovery?.props.referrerpolicy).toBe('no-referrer')
   expect(router.currentRoute.value.fullPath).toBe('/check-email')
   expect(root.findAll('form')).toHaveLength(0)
   expect(requests.find(({ url }) => url.endsWith('/site'))?.cache).toBe('no-store')
@@ -130,14 +137,16 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   expect(post.url).toBe(`${origin}/api/public/signup`)
   expect(post.redirect).toBe('error')
   expect(post.mode).toBe('same-origin')
+  expect(post.credentials).toBe('same-origin')
   expect(post.headers.get('Content-Type')).toBe('application/json')
   expect(post.headers.get('X-CSRF-Token')).toBe(site.csrf_token)
   expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus' })
 })
 
 test('signup shows a rate-limit error without rendering sensitive fields from the response', async () => {
+  const detail = 'unexpected signup data from the server'
   const { root, router } = await mountLanding('/signup/starter', (request) => request.method === 'POST'
-    ? Response.json({ detail: signup.password }, { status: 429 })
+    ? Response.json({ detail }, { status: 429 })
     : Response.json(starter))
 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
@@ -146,24 +155,48 @@ test('signup shows a rate-limit error without rendering sensitive fields from th
   await nextTick()
   submit(form)
   await vi.waitFor(() => expect(root.content).toContain('Too many signup attempts.'))
-  expect(root.content).not.toContain(signup.password)
+  expect(root.content).not.toContain(detail)
   expect(router.currentRoute.value.name).toBe('signup')
   expect(root.button('Sign up').props.disabled).toBe(false)
 })
 
 test('closed signups and unsafe branding links stay unavailable, including on a signup deep link', async () => {
   const { root, router } = await mountLanding('/', (request) => Response.json(
-    new URL(request.url).pathname === '/api/public/plans' ? [] : starter,
+    new URL(request.url).pathname === '/api/public/plans' ? [starter] : starter,
   ), {
     ...site, signups_open: false, csrf_token: null, logo_url: 'data:image/svg+xml,unsafe', panel_url: 'javascript:alert(1)',
   })
   await vi.waitFor(() => expect(root.content).toContain('Coming soon'))
+  expect(root.content).toContain('Example Hosting')
+  expect(root.findAll('article')).toHaveLength(0)
   expect(root.findAll('a').some(({ content }) => content === 'Client login')).toBe(false)
   expect(root.findAll('img')).toHaveLength(0)
 
   await router.push('/signup/starter')
   await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
   expect(root.findAll('form')).toHaveLength(0)
+
+  await router.push('/check-email')
+  expect(root.content).toContain('Check your email')
+  expect(root.content).not.toContain('Request a new verification email')
+})
+
+test('closing signups while the form is open refreshes site settings on refusal', async () => {
+  let settings = site
+  const { root, router } = await mountLanding('/signup/starter', (request) => {
+    return request.method === 'POST' ? new Response(null, { status: 403 }) : Response.json(starter)
+  }, () => settings)
+
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  const [form] = root.findAll('form')
+  enterDetails(form)
+  await nextTick()
+  settings = { ...site, signups_open: false, csrf_token: null }
+  submit(form)
+
+  await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(router.currentRoute.value.name).toBe('signup')
 })
 
 test('plan loading can be retried and a missing signup plan never renders a form', async () => {

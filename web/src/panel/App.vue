@@ -2,7 +2,7 @@
 import { RouterLink } from 'vue-router'
 
 import PanelShell from '../shared/components/PanelShell.vue'
-import { clientRoutes } from './routes'
+import { clientSections } from './routes'
 import './styles.css'
 </script>
 
@@ -10,7 +10,7 @@ import './styles.css'
   <div class="client-panel">
     <PanelShell title="Lpanel Client Panel">
       <template #navigation>
-        <RouterLink v-for="{ name, meta } in clientRoutes" :key="name" :to="{ name }">
+        <RouterLink v-for="{ name, meta } in clientSections" :key="name" :to="{ name }">
           {{ meta.label }}
         </RouterLink>
       </template>

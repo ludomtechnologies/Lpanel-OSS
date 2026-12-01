@@ -15,7 +15,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 from httpx2 import AsyncClient, AsyncHTTPTransport, Response
 from pydantic import SecretStr
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
@@ -564,9 +564,17 @@ def test_login_rate_limit_per_email_survives_restart(
 
 
 def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> None:
+    old_reset = {"token": "legacy-reset-token", "password": "legacy-reset-password"}
     with Session(create_db_engine(settings.db_url)) as db, db.begin():
-        db.execute(
-            update(User).where(User.role == "client").values(email_verified_at=None)
+        user = db.scalars(select(User).where(User.role == "client")).one()
+        user.email_verified_at = None
+        db.add(
+            EmailToken(
+                user_id=user.id,
+                kind="reset",
+                token_hash=auth.token_hash(old_reset["token"]),
+                expires_at=auth.utcnow() + auth.EMAIL_TOKEN_LIFETIME,
+            )
         )
     with browser(settings, "client") as client, browser(settings, "admin") as admin:
         assert (
@@ -576,12 +584,25 @@ def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> 
         request = {"email": " CUSTOMER@EXAMPLE.TEST "}
         assert (
             client.post(
+                "/api/auth/forgot-password", json=request, headers=csrf(client)
+            ).status_code
+            == 202
+        )
+        assert (
+            client.post(
+                "/api/auth/reset-password", json=old_reset, headers=csrf(client)
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
                 "/api/auth/request-verification", json=request, headers=csrf(client)
             ).status_code
             == 202
         )
         token = {"token": mail_token(settings, "verify_email")}
-        assert client.post("/api/auth/verify-email", json=token).status_code == 403
+        enrollment = token | {"password": "new-password"}
+        assert client.post("/api/auth/verify-email", json=enrollment).status_code == 403
         assert (
             admin.post(
                 "/api/auth/verify-email", json=token, headers=csrf(admin)
@@ -591,7 +612,7 @@ def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> 
         assert (
             client.post(
                 "/api/auth/reset-password",
-                json=token | {"password": "new-password"},
+                json=enrollment,
                 headers=csrf(client),
             ).status_code
             == 400
@@ -600,18 +621,37 @@ def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> 
             client.post(
                 "/api/auth/verify-email", json=token, headers=csrf(client)
             ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/verify-email", json=enrollment, headers=csrf(client)
+            ).status_code
             == 204
         )
         assert (
             client.post(
-                "/api/auth/verify-email", json=token, headers=csrf(client)
+                "/api/auth/verify-email",
+                json=enrollment | {"password": "second-password"},
+                headers=csrf(client),
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/reset-password", json=old_reset, headers=csrf(client)
             ).status_code
             == 400
         )
         assert (
             login(client, "customer@example.test", "customer-password").status_code
-            == 200
+            == 401
         )
+        assert login(client, "customer@example.test", "new-password").status_code == 200
+
+    with Session(create_db_engine(settings.db_url)) as db:
+        assert db.scalars(select(OutboxEmail.template)).all() == ["verify_email"]
+        assert all(token.used_at for token in db.scalars(select(EmailToken)))
 
 
 def test_password_reset_is_single_use_and_revokes_sessions(settings: Settings) -> None:
@@ -715,11 +755,8 @@ def test_invalid_email_token_never_starts_write_transaction(
         if statement == "BEGIN IMMEDIATE":
             write_transactions += 1
 
-    payload = {"token": token}
-    path = "verify-email"
-    if kind == "reset":
-        path = "reset-password"
-        payload["password"] = "new-password"
+    payload = {"token": token, "password": "new-password"}
+    path = "verify-email" if kind == "verify" else "reset-password"
     with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
         headers = csrf(client)
         response = client.post(f"/api/auth/{path}", json=payload, headers=headers)

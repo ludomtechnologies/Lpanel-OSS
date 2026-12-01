@@ -98,6 +98,12 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         raise SiteValidationError("Domain or alias is reserved for the panel.")
 
 
+def validate_primary_domain(value: str, settings: Settings) -> str:
+    domain = _domain(value)
+    _check_system_names({domain}, settings)
+    return domain
+
+
 def _check_names(
     db: Session,
     account: Account,

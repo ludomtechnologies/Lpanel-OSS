@@ -961,8 +961,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Signup */
-        post: operations["signup_api_public_signup_post"];
+        /** Register */
+        post: operations["register_api_public_signup_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1682,34 +1682,6 @@ export interface components {
             /** Sort Order */
             sort_order: number;
         };
-        /** PublicPlan */
-        PublicPlan: {
-            /** Bandwidth Gb */
-            bandwidth_gb: number;
-            /** Currency */
-            currency: string;
-            /** Description */
-            description: string;
-            /** Disk Mb */
-            disk_mb: number;
-            /** Features */
-            features: string[];
-            /** Max Databases */
-            max_databases: number;
-            /** Max Sites */
-            max_sites: number;
-            /** Name */
-            name: string;
-            /**
-             * Period
-             * @enum {string}
-             */
-            period: "monthly" | "yearly";
-            /** Price Cents */
-            price_cents: number;
-            /** Slug */
-            slug: string;
-        };
         /** PublicPlanView */
         PublicPlanView: {
             /** Bandwidth Gb */
@@ -1738,28 +1710,18 @@ export interface components {
             /** Slug */
             slug: string;
         };
-        /** PublicSite */
-        PublicSite: {
-            /** Brand Name */
-            brand_name: string;
-            /** Csrf Token */
-            csrf_token?: string | null;
-            /** Logo Url */
-            logo_url: string | null;
-            /** Panel Url */
-            panel_url: string | null;
-            /**
-             * Signups Open
-             * @default false
-             */
-            signups_open?: boolean;
-        };
         /** PublicSiteView */
         PublicSiteView: {
             /** Brand Name */
             brand_name: string;
+            /** Csrf Token */
+            csrf_token: string | null;
+            /** Logo Url */
+            logo_url: string | null;
             /** Panel Url */
             panel_url: string | null;
+            /** Signups Open */
+            signups_open: boolean;
         };
         /** QueuedJob */
         QueuedJob: {
@@ -1817,11 +1779,6 @@ export interface components {
             honeypot?: string;
             /** Name */
             name: string;
-            /**
-             * Password
-             * Format: password
-             */
-            password: string;
             /** Plan Slug */
             plan_slug: string;
             /** Primary Domain */
@@ -1900,14 +1857,6 @@ export interface components {
             /** Version */
             version: string | null;
         };
-        /** TokenRequest */
-        TokenRequest: {
-            /**
-             * Token
-             * Format: password
-             */
-            token: string;
-        };
         /** UpdateApply */
         UpdateApply: {
             /** Attempt Id */
@@ -1976,6 +1925,16 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** VerifyEmailRequest */
+        VerifyEmailRequest: {
+            /** Password */
+            password?: string | null;
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
         };
     };
     responses: never;
@@ -3448,7 +3407,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TokenRequest"];
+                "application/json": components["schemas"]["VerifyEmailRequest"];
             };
         };
         responses: {
@@ -3946,7 +3905,7 @@ export interface operations {
             };
         };
     };
-    signup_api_public_signup_post: {
+    register_api_public_signup_post: {
         parameters: {
             query?: never;
             header: {
@@ -3966,8 +3925,15 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
+                content?: never;
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

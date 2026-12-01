@@ -6,6 +6,7 @@ import pytest
 from alembic import command
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
@@ -14,7 +15,7 @@ from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config
 from lpanel.main import create_app
 from lpanel.middleware import PLAN_BODY_LIMIT
-from lpanel.models import Account, AuditLog, Order, Plan, User
+from lpanel.models import Account, AuditLog, Order, PanelSetting, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth
@@ -22,6 +23,14 @@ from lpanel.services import auth
 ADMIN = {"Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf", CSRF_HEADER: "csrf"}
 ADMIN_PLANS = "/api/admin/plans"
 PUBLIC_PLANS = "/api/public/plans"
+PUBLIC_SITE = "/api/public/site"
+SIGNUP = "/api/public/signup"
+SIGNUP_FIELDS = {
+    "name": "New Client",
+    "email": "new@example.test",
+    "plan_slug": "starter",
+    "primary_domain": "new.example.test",
+}
 PLAN_FIELDS = {
     "slug": "starter",
     "name": "Starter",
@@ -45,6 +54,7 @@ def panel(tmp_path: Path) -> tuple[FastAPI, TestClient]:
         panel_domain="panel.example.test",
         landing_domain="example.test",
         brand_name="Example Hosting",
+        secret_key=SecretStr("test-email-token-key"),
         license_dev="1",
         license_token_file=tmp_path / "license.token",
     )
@@ -71,6 +81,119 @@ def panel(tmp_path: Path) -> tuple[FastAPI, TestClient]:
     return app, TestClient(
         app, base_url=f"https://{settings.admin_domain}", client=("192.0.2.1", 50000)
     )
+
+
+def test_landing_routes_are_in_the_live_openapi_contract(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, _ = panel
+    paths = app.openapi()["paths"]
+    assert "200" in paths[PUBLIC_SITE]["get"]["responses"]
+    assert "200" in paths[PUBLIC_PLANS]["get"]["responses"]
+    assert "200" in paths[f"{PUBLIC_PLANS}/{{slug}}"]["get"]["responses"]
+    signup = paths[SIGNUP]["post"]
+    assert "202" in signup["responses"]
+    assert "application/json" in signup["requestBody"]["content"]
+    assert any(
+        parameter["in"] == "header"
+        and parameter["name"] == CSRF_HEADER
+        and parameter["required"]
+        for parameter in signup["parameters"]
+    )
+
+
+def test_signup_settings_and_csrf_are_scoped_to_the_landing_host(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, admin = panel
+    landing = TestClient(app, base_url="https://example.test")
+    closed = landing.get(PUBLIC_SITE)
+    assert closed.headers["Cache-Control"] == "no-store"
+    assert "set-cookie" not in closed.headers
+    assert closed.json()["signups_open"] is False
+    assert landing.post(SIGNUP, json=SIGNUP_FIELDS).status_code == 403
+
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                PanelSetting(key="signups_open", value=True),
+                PanelSetting(key="logo_url", value="/logo.png"),
+            ]
+        )
+
+    opened = landing.get(PUBLIC_SITE)
+    assert opened.headers["Cache-Control"] == "no-store"
+    token = opened.json()["csrf_token"]
+    assert opened.json()["signups_open"] is True
+    assert opened.json()["logo_url"] == "/logo.png"
+    cookie = opened.headers["set-cookie"]
+    assert cookie.startswith(f"{CSRF_COOKIE}={token};")
+    assert all(
+        flag in cookie.lower()
+        for flag in ("secure", "httponly", "path=/", "samesite=lax")
+    )
+    assert "domain=" not in cookie.lower()
+    assert landing.get(PUBLIC_SITE).json()["csrf_token"] == token
+    admin_site = admin.get(PUBLIC_SITE)
+    assert admin_site.json()["csrf_token"] is None
+    assert "set-cookie" not in admin_site.headers
+    assert admin.post(SIGNUP, json=SIGNUP_FIELDS, headers=ADMIN).status_code == 403
+    assert landing.post(SIGNUP, json=SIGNUP_FIELDS).status_code == 403
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_FIELDS, headers={CSRF_HEADER: "mismatch"}
+        ).status_code
+        == 403
+    )
+    assert (
+        landing.post(
+            SIGNUP, data=SIGNUP_FIELDS, headers={CSRF_HEADER: token}
+        ).status_code
+        == 415
+    )
+
+    app.state.license.dev = False
+    response = landing.post(SIGNUP, json=SIGNUP_FIELDS, headers={CSRF_HEADER: token})
+    assert response.status_code == 402
+    assert response.headers["Cache-Control"] == "no-store"
+    with Session(app.state.db) as db, db.begin():
+        setting = db.get(PanelSetting, "signups_open")
+        assert setting is not None
+        setting.value = False
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_FIELDS, headers={CSRF_HEADER: token}
+        ).status_code
+        == 403
+    )
+
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Order)) is None
+
+
+def test_signup_rate_limits_and_refuses_hidden_plans_and_reserved_domains(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, admin = panel
+    assert admin.post(ADMIN_PLANS, headers=ADMIN, json=PLAN_FIELDS).status_code == 201
+    with Session(app.state.db) as db, db.begin():
+        db.add(PanelSetting(key="signups_open", value=True))
+
+    landing = TestClient(
+        app, base_url="https://example.test", client=("192.0.2.2", 50000)
+    )
+    headers = {CSRF_HEADER: landing.get(PUBLIC_SITE).json()["csrf_token"]}
+    assert landing.post(SIGNUP, json=SIGNUP_FIELDS, headers=headers).status_code == 404
+    reserved = {**SIGNUP_FIELDS, "primary_domain": "www.example.test"}
+    assert landing.post(SIGNUP, json=reserved, headers=headers).status_code == 422
+    trap = {**SIGNUP_FIELDS, "honeypot": "filled"}
+    for _ in range(auth.ATTEMPT_LIMIT - 2):
+        assert landing.post(SIGNUP, json=trap, headers=headers).status_code == 202
+    response = landing.post(SIGNUP, json=SIGNUP_FIELDS, headers=headers)
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == str(int(auth.RATE_WINDOW.total_seconds()))
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Order)) is None
 
 
 def test_restricted_license_blocks_plan_creation(
@@ -229,7 +352,10 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert landing.post(PUBLIC_PLANS, json=PLAN_FIELDS).status_code == 405
     assert landing.get("/api/public/site").json() == {
         "brand_name": "Example Hosting",
+        "logo_url": None,
         "panel_url": "https://panel.example.test/",
+        "signups_open": False,
+        "csrf_token": None,
     }
 
 

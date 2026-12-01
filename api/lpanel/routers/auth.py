@@ -55,6 +55,10 @@ class TokenRequest(BaseModel):
     token: SecretStr = Field(min_length=1, max_length=128)
 
 
+class VerifyEmailRequest(TokenRequest):
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
+
+
 class PasswordResetRequest(TokenRequest):
     password: SecretStr = Field(min_length=1, max_length=1024)
 
@@ -163,31 +167,38 @@ def forgot_password(
     return Response(status_code=202)
 
 
-@router.post("/verify-email", status_code=204, dependencies=[CsrfCheck])
-def verify_email(
-    data: TokenRequest, request: Request, role: AuthHost, db: Db
-) -> Response:
-    if not auth.redeem_email_token(
-        db, role, data.token.get_secret_value(), client_ip(request)
-    ):
-        raise HTTPException(400, "Invalid or expired email token.")
-    return Response(status_code=204)
-
-
-@router.post("/reset-password", status_code=204, dependencies=[CsrfCheck])
-def reset_password(
-    data: PasswordResetRequest, request: Request, role: AuthHost, db: Db
+def redeem_token(
+    data: VerifyEmailRequest | PasswordResetRequest,
+    request: Request,
+    role: Role,
+    db: Db,
+    purpose: EmailPurpose,
 ) -> Response:
     try:
         redeemed = auth.redeem_email_token(
             db,
             role,
             data.token.get_secret_value(),
+            purpose,
             client_ip(request),
-            password=data.password.get_secret_value(),
+            password=data.password.get_secret_value() if data.password else None,
         )
     except auth.PasswordHashBusy:
         raise password_hash_busy() from None
     if not redeemed:
         raise HTTPException(400, "Invalid or expired email token.")
     return Response(status_code=204)
+
+
+@router.post("/verify-email", status_code=204, dependencies=[CsrfCheck])
+def verify_email(
+    data: VerifyEmailRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    return redeem_token(data, request, role, db, "verify")
+
+
+@router.post("/reset-password", status_code=204, dependencies=[CsrfCheck])
+def reset_password(
+    data: PasswordResetRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    return redeem_token(data, request, role, db, "reset")

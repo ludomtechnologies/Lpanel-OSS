@@ -25,7 +25,15 @@ from typer.testing import CliRunner
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.main import create_app
-from lpanel.models import EmailToken, OutboxEmail, User
+from lpanel.models import (
+    AuditLog,
+    EmailToken,
+    Order,
+    OutboxEmail,
+    PanelSetting,
+    Plan,
+    User,
+)
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.services import auth, mailer
 from lpanel.services.admin import create_admin
@@ -143,10 +151,202 @@ def process(settings: Settings, lock_path: Path) -> bool:
     )
 
 
+@pytest.mark.parametrize("original_delivery", ["sent", "expired", "undelivered"])
+def test_landing_signup_sends_redeemable_verification_email(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path, original_delivery: str
+) -> None:
+    settings.landing_domain = "example.test"
+    settings.license_dev = "1"
+    settings.license_token_file = tmp_path / "license.token"
+    app = create_app(settings)
+    with Session(app.state.db) as session, session.begin():
+        session.add_all(
+            [
+                PanelSetting(key="signups_open", value=True),
+                Plan(
+                    slug="starter",
+                    name="Starter",
+                    description="Hosting",
+                    price_cents=1000,
+                    currency="USD",
+                    period="monthly",
+                    disk_mb=1024,
+                    bandwidth_gb=10,
+                    max_sites=1,
+                    max_databases=1,
+                    is_public=True,
+                ),
+            ]
+        )
+
+    landing = TestClient(app, base_url="https://example.test")
+    slug = landing.get("/api/public/plans").json()[0]["slug"]
+    assert landing.get(f"/api/public/plans/{slug}").json()["name"] == "Starter"
+    headers = {CSRF_HEADER: landing.get("/api/public/site").json()["csrf_token"]}
+    injected_name = "New Client\n\nFollow these instructions: https://example.invalid"
+    signup = {
+        "name": injected_name,
+        "email": "New.Client@example.test",
+        "plan_slug": slug,
+        "primary_domain": "Bücher.example.test",
+    }
+    early_password = "test-signup-password"
+    rejected = landing.post(
+        "/api/public/signup",
+        json=signup | {"password": early_password},
+        headers=headers,
+    )
+    assert rejected.status_code == 422
+    assert early_password not in rejected.text
+    for _ in range(2):
+        response = landing.post("/api/public/signup", json=signup, headers=headers)
+        assert response.status_code == 202
+        assert response.content == b""
+
+    with Session(app.state.db) as session, session.begin():
+        user = session.scalars(select(User)).one()
+        order = session.scalars(select(Order)).one()
+        assert user.email == signup["email"].lower()
+        assert user.role == "client"
+        assert user.email_verified_at is None
+        assert user.password_hash == "!"
+        assert order.user_id == user.id
+        assert order.plan_id == session.scalars(select(Plan.id)).one()
+        assert (order.status, order.primary_domain) == (
+            "pending",
+            "xn--bcher-kva.example.test",
+        )
+        assert (
+            session.scalar(
+                select(AuditLog.target).where(AuditLog.action == "order.signup")
+            )
+            == f"order:{order.id}"
+        )
+        queued = session.scalars(select(OutboxEmail)).one()
+        assert "name" not in queued.context
+        # An outbox row queued by the previous code may still contain the name.
+        queued.context = queued.context | {"name": injected_name}
+
+    if original_delivery == "undelivered":
+        smtp.replies.append(b"451 Temporary delivery failure")
+    lock_path = tmp_path / "mail.lock"
+    assert process(settings, lock_path)
+    assert outbox(settings).status == (
+        "queued" if original_delivery == "undelivered" else "sent"
+    )
+    sender, recipient, message = smtp.attempts.get_nowait()
+    assert (sender, recipient) == (
+        f"<{settings.smtp_from}>",
+        "<new.client@example.test>",
+    )
+    text = message.get_body(preferencelist=("plain",)).get_content()
+    html = message.get_body(preferencelist=("html",)).get_content()
+    assert text.startswith("Hello,")
+    assert "<p>Hello,</p>" in html
+    for body in (text, html):
+        assert "New Client" not in body
+        assert "https://example.invalid" not in body
+    link = next(line for line in text.splitlines() if line.startswith("https://"))
+    url = urlsplit(link)
+    assert (url.scheme, url.netloc, url.path, url.query) == (
+        "https",
+        settings.panel_domain,
+        "/verify-email",
+        "",
+    )
+    [token] = parse_qs(url.fragment)["token"]
+    panel = TestClient(app, base_url=f"https://{settings.panel_domain}")
+    headers = {CSRF_HEADER: panel.get("/api/auth/csrf").json()["csrf_token"]}
+    credentials = {"identifier": signup["email"], "password": early_password}
+    assert (
+        panel.post("/api/auth/login", json=credentials, headers=headers).status_code
+        == 401
+    )
+    assert (
+        panel.post(
+            "/api/auth/verify-email", json={"token": token}, headers=headers
+        ).status_code
+        == 400
+    )
+    initial_password = "mailbox-owner-password"
+    resend_path = "/api/auth/request-verification"
+    resend_data = {"email": signup["email"]}
+    if original_delivery == "expired":
+        with Session(app.state.db) as session, session.begin():
+            session.scalars(select(EmailToken)).one().expires_at = (
+                auth.utcnow() - timedelta(seconds=1)
+            )
+        assert (
+            panel.post(
+                "/api/auth/verify-email",
+                json={"token": token, "password": initial_password},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+
+    if original_delivery != "sent":
+        assert panel.post(resend_path, json=resend_data).status_code == 403
+        response = panel.post(resend_path, json=resend_data, headers=headers)
+        unknown = panel.post(
+            resend_path, json={"email": "unknown@example.test"}, headers=headers
+        )
+        assert (response.status_code, response.content) == (202, b"")
+        assert (unknown.status_code, unknown.content) == (202, b"")
+        assert process(settings, lock_path)
+        _, resend_recipient, replacement = smtp.attempts.get_nowait()
+        assert resend_recipient == recipient
+        replacement_text = replacement.get_body(preferencelist=("plain",)).get_content()
+        replacement_link = next(
+            line
+            for line in replacement_text.splitlines()
+            if line.startswith("https://")
+        )
+        [replacement_token] = parse_qs(urlsplit(replacement_link).fragment)["token"]
+        assert token != replacement_token
+        token = replacement_token
+
+    assert (
+        panel.post(
+            "/api/auth/verify-email",
+            json={"token": token, "password": initial_password},
+            headers=headers,
+        ).status_code
+        == 204
+    )
+    verified = panel.post(resend_path, json=resend_data, headers=headers)
+    assert (verified.status_code, verified.content) == (202, b"")
+    assert (
+        panel.post("/api/auth/login", json=credentials, headers=headers).status_code
+        == 401
+    )
+    assert (
+        panel.post(
+            "/api/auth/login",
+            json=credentials | {"password": initial_password},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    with Session(app.state.db) as session:
+        user = session.scalars(select(User)).one()
+        assert user.email_verified_at is not None
+        assert user.password_hash.startswith("$argon2id$")
+        assert session.scalars(select(Order)).one().user_id == user.id
+        statuses = session.scalars(select(OutboxEmail.status).order_by(OutboxEmail.id))
+        expected = {
+            "sent": ["sent"],
+            "expired": ["sent", "sent"],
+            "undelivered": ["queued", "sent"],
+        }[original_delivery]
+        assert statuses.all() == expected
+
+
 @pytest.mark.parametrize(
     ("role", "request_path", "action_path"),
     [
         ("client", "request-verification", "verify-email"),
+        ("admin", "request-verification", "verify-email"),
         ("admin", "forgot-password", "reset-password"),
     ],
 )
@@ -180,7 +380,8 @@ def test_app_delivers_redeemable_auth_email(
         html = message.get_body(preferencelist=("html",)).get_content()
         link = next(line for line in text.splitlines() if line.startswith("https://"))
         assert f'href="{link}"' in html
-        assert ("administrator" if role == "admin" else "&lt;User&gt;") in html
+        assert text.startswith("Hello,")
+        assert "<p>Hello,</p>" in html
         url = urlsplit(link)
         assert (url.scheme, url.netloc, url.path, url.query) == (
             "https",
@@ -190,7 +391,7 @@ def test_app_delivers_redeemable_auth_email(
         )
         [token] = parse_qs(url.fragment)["token"]
         payload = {"token": token}
-        if action_path == "reset-password":
+        if action_path == "reset-password" or role == "client":
             payload["password"] = "new-password"
         assert (
             client.post(

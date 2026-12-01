@@ -74,6 +74,84 @@ function fillInput(input: TestNode, value: string) {
   input.dispatchEvent(new Event('input'))
 }
 
+test('a signed-out client sets their first password from the verification link', async () => {
+  const token = 'ab'.repeat(32)
+  const password = 'mailbox-owner-password'
+  const { root, requests, router } = await mountPanel(`/verify-email#token=${token}`, (request) => {
+    expect(request.url).toBe(`${origin}/api/auth/verify-email`)
+    return new Response(null, { status: 204 })
+  })
+
+  expect(requests).toHaveLength(0)
+  const [form] = root.findAll('form')
+  const [input] = form.findAll('input')
+  expect(input.props.autocomplete).toBe('new-password')
+  fillInput(input, password)
+  submit(form)
+  submit(form)
+
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+  expect(requests.map(({ method, url }) => [method, url])).toEqual([
+    ['GET', `${origin}/api/auth/csrf`],
+    ['POST', `${origin}/api/auth/verify-email`],
+  ])
+  const [, verification] = requests
+  expect(verification.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await verification.json()).toEqual({ token, password })
+  expect(root.content).toContain('You can now sign in with your new password.')
+})
+
+test('an expired verification link leads to a CSRF-protected resend with a generic confirmation', async () => {
+  const token = 'ab'.repeat(32)
+  let resendAttempts = 0
+  const { root, requests, router } = await mountPanel(`/verify-email#token=${token}`, (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/auth/verify-email': return new Response(null, { status: 400 })
+      case '/api/auth/request-verification':
+        resendAttempts++
+        return new Response(null, { status: resendAttempts === 1 ? 429 : 202 })
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+
+  const [verifyForm] = root.findAll('form')
+  fillInput(verifyForm.findAll('input')[0], 'mailbox-owner-password')
+  submit(verifyForm)
+  await vi.waitFor(() => expect(root.content).toContain('This verification link is invalid or has expired.'))
+
+  const recovery = root.findAll('a').find(({ content }) => content === 'Request a new verification email')
+  expect(recovery?.props.href).toBe('/request-verification')
+  await router.push(String(recovery?.props.href))
+
+  const [form] = root.findAll('form')
+  const [input] = form.findAll('input')
+  expect(form.props.method).toBe('post')
+  expect(input.value).toBe('')
+  fillInput(input, user.email)
+  submit(form)
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Too many requests. Try again later.'))
+  expect(resendAttempts).toBe(1)
+
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('If this address is awaiting verification'))
+  expect(router.currentRoute.value.fullPath).toBe('/request-verification')
+  expect(input.value).toBe('')
+  expect(requests.map(({ method, url }) => [method, url])).toEqual([
+    ['GET', `${origin}/api/auth/csrf`],
+    ['POST', `${origin}/api/auth/verify-email`],
+    ['GET', `${origin}/api/auth/csrf`],
+    ['POST', `${origin}/api/auth/request-verification`],
+    ['GET', `${origin}/api/auth/csrf`],
+    ['POST', `${origin}/api/auth/request-verification`],
+  ])
+  for (const resend of [requests[3], requests[5]]) {
+    expect(resend.headers.get('X-CSRF-Token')).toBe('client-token')
+    expect(resend.mode).toBe('same-origin')
+    expect(await resend.json()).toEqual({ email: user.email })
+  }
+})
+
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {
   const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly' }
   const { root, requests, router } = await mountPanel('/', (request) => {

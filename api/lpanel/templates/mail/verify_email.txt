@@ -1,4 +1,4 @@
-Hello{% if name %} {{ name }}{% endif %},
+Hello,
 
 Verify your Lpanel email address using this link:
 {{ action_url }}
