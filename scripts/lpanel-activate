@@ -338,6 +338,12 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
   check_layout "$new"
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    if [[ ! -x /usr/bin/unzip ]]; then
+      log "installing unzip for verified WordPress packages"
+      apt-get update -qq 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 8>&- 9>&- \
+        || die "could not install unzip"
+    fi
   fi
   chmod -R go-w "$new"
   [[ "$ROLE" == panel ]] && build_venv "$new"

@@ -4,11 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from lpanel.models import User
 from lpanel.routers.auth import UserView
+from lpanel.routers.client import wordpress
 from lpanel.routers.dependencies import Db, require_client
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
+router.include_router(wordpress.router)
 
 
 @router.get("/me")

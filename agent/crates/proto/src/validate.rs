@@ -223,6 +223,8 @@ pub struct AppInstallParams {
     pub admin_user: String,
     pub admin_email: String,
     pub locale: String,
+    #[serde(default)]
+    pub load_balanced: bool,
 }
 
 pub fn appinstall_params(
@@ -237,13 +239,25 @@ pub fn appinstall_params(
     }
     let mut input: AppInstallParams = serde_json::from_value(Value::Object(params))
         .map_err(|_| invalid("invalid appinstall.run parameters"))?;
-    username_at(&input.site_id.user, passwd_path)?;
-    input.site_id.domain = domain_with_env(&input.site_id.domain, read_env)?;
+    validate_app_site(&mut input.site_id, &input.path, passwd_path, &read_env)?;
     if !matches!(input.app.as_str(), "wordpress" | "laravel" | "joomla") {
         return Err(invalid("app: unknown quick app"));
     }
-    stable_release_version(&input.version)?;
-    appinstall_path(&input.path)?;
+    if input.app == "wordpress" {
+        if input.version.split('.').count() == 2 {
+            stable_release_version(&format!("{}.0", input.version))?;
+        } else {
+            stable_release_version(&input.version)?;
+            if input.version.ends_with(".0") {
+                input.version.truncate(input.version.len() - 2);
+            }
+        }
+    } else {
+        stable_release_version(&input.version)?;
+        if input.load_balanced {
+            return Err(invalid("load_balanced: supported only for WordPress"));
+        }
+    }
     db_identifier(&input.site_id.user, &input.db_name)?;
     if !short_token(&input.admin_user, 60, b"_.-")
         || !input.admin_user.as_bytes()[0].is_ascii_alphanumeric()
@@ -258,10 +272,81 @@ pub fn appinstall_params(
     {
         return Err(invalid("admin_email: invalid email address"));
     }
-    if !short_token(&input.locale, 32, b"_-") || !input.locale.as_bytes()[0].is_ascii_alphabetic() {
-        return Err(invalid("locale: invalid locale"));
-    }
+    appinstall_locale(&input.locale)?;
     Ok(input)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallTarget {
+    pub site_id: AppInstallSite,
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WordPressSchedule {
+    Daily,
+    Weekly,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallSchedule {
+    pub site_id: AppInstallSite,
+    pub path: String,
+    pub schedule: Option<WordPressSchedule>,
+}
+
+pub fn appinstall_target(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppInstallTarget, ResponseError> {
+    let mut input: AppInstallTarget = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid appinstall.update parameters"))?;
+    validate_app_site(&mut input.site_id, &input.path, passwd, &read_env)?;
+    Ok(input)
+}
+
+pub fn appinstall_schedule(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppInstallSchedule, ResponseError> {
+    if !params.contains_key("schedule") {
+        return Err(invalid("schedule: expected daily, weekly, or null"));
+    }
+    let mut input: AppInstallSchedule = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid appinstall.set_schedule parameters"))?;
+    validate_app_site(&mut input.site_id, &input.path, passwd, &read_env)?;
+    Ok(input)
+}
+
+pub fn appinstall_private_ip(value: &str) -> Option<std::net::Ipv4Addr> {
+    let ip = value.parse::<std::net::Ipv4Addr>().ok()?;
+    let [first, second, ..] = ip.octets();
+    // Match the installer, which also treats shared IPv4 address space as private.
+    (ip.is_private() || (first == 100 && (64..=127).contains(&second))).then_some(ip)
+}
+
+fn validate_app_site(
+    site: &mut AppInstallSite,
+    path: &str,
+    passwd: &Path,
+    read_env: &impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<(), ResponseError> {
+    username_at(&site.user, passwd)?;
+    site.domain = domain_with_env(&site.domain, read_env)?;
+    appinstall_path(path)
+}
+
+pub fn appinstall_locale(locale: &str) -> Result<(), ResponseError> {
+    if short_token(locale, 32, b"_-") && locale.as_bytes()[0].is_ascii_alphabetic() {
+        Ok(())
+    } else {
+        Err(invalid("locale: invalid locale"))
+    }
 }
 
 pub fn appinstall_path(path: &str) -> Result<(), ResponseError> {

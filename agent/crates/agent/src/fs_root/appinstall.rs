@@ -2,7 +2,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    fn of(meta: &fs::Metadata) -> Self {
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
         Self {
             device: meta.dev(),
             inode: meta.ino(),
@@ -267,17 +267,23 @@ impl SiteDocroot {
     }
 
     pub(crate) fn app_workdir(&self, fs: &FsRoot, path: &str, root: &Path) -> io::Result<PathBuf> {
+        let relative = root.join(path.trim_start_matches('/'));
+        self.app_directory(fs, path, root)?;
+        Ok(self
+            .app_home(fs)?
+            .join("web")
+            .join(&self.domain)
+            .join(relative))
+    }
+
+    pub(crate) fn app_directory(&self, fs: &FsRoot, path: &str, root: &Path) -> io::Result<File> {
         let site = self.app_site_directory(fs)?;
         let relative = root.join(path.trim_start_matches('/'));
         let directory = open_directory(&site, &relative)?;
         if owner_of(&directory.metadata()?) != self.owner {
             return Err(io::Error::other("unexpected installed application owner"));
         }
-        Ok(self
-            .app_home(fs)?
-            .join("web")
-            .join(&self.domain)
-            .join(relative))
+        Ok(directory)
     }
 
     pub(crate) fn app_home(&self, fs: &FsRoot) -> io::Result<PathBuf> {
@@ -333,6 +339,23 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn create_vendor(fs: &FsRoot, id: &str, owner: Owner) -> io::Result<Self> {
+        // Fake extractors run with the test process's credentials.
+        #[cfg(test)]
+        let owner = if nix::unistd::geteuid().is_root() {
+            owner
+        } else {
+            crate::site::agent_owner()
+        };
+        let workspace = Self::create(fs, id, owner)?;
+        // Vendor files contain public data. The isolated verifier can traverse
+        // this directory, while only the agent can list or modify its entries.
+        workspace
+            .directory
+            .set_permissions(fs::Permissions::from_mode(0o711))?;
+        Ok(workspace)
+    }
+
     pub(crate) fn open(fs: &FsRoot, id: &str) -> io::Result<Option<Self>> {
         let workspace = (|| -> io::Result<Self> {
             let staging = fs.trusted_directory(Path::new(STAGING))?;
@@ -350,7 +373,11 @@ impl Workspace {
         }
     }
 
-    fn payload(&self) -> io::Result<File> {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn payload(&self) -> io::Result<File> {
         open_directory(&self.directory, Path::new(PAYLOAD))
     }
 
@@ -407,6 +434,28 @@ impl Workspace {
         if owner_of(&directory.metadata()?) != owner {
             return Err(io::Error::other(
                 "unexpected application document root owner",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_private_file(&self, name: &str, owner: Owner) -> io::Result<()> {
+        let file = File::from(openat2(
+            &self.payload()?,
+            name,
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                .resolve(
+                    ResolveFlag::RESOLVE_BENEATH
+                        | ResolveFlag::RESOLVE_NO_SYMLINKS
+                        | ResolveFlag::RESOLVE_NO_XDEV,
+                ),
+        )?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || owner_of(&metadata) != owner || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err(io::Error::other(
+                "application configuration is not a private site file",
             ));
         }
         Ok(())
@@ -745,7 +794,7 @@ fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
     Ok((path.parent().unwrap_or(Path::new("")), name))
 }
 
-fn open_directory(directory: &File, path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(directory: &File, path: &Path) -> io::Result<File> {
     let relative = if path.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -756,6 +805,89 @@ fn open_directory(directory: &File, path: &Path) -> io::Result<File> {
 
 fn recovery_deadline() -> Instant {
     Instant::now() + std::time::Duration::from_secs(10)
+}
+
+// Extractors use a separate UID. Seal the workspace before giving the
+// resulting inodes to a tenant, then make the tree durable before publication.
+pub(crate) fn prepare_update_tree(
+    workspace: &Workspace,
+    tree: &File,
+    owner: Owner,
+    deadline: Instant,
+) -> io::Result<()> {
+    workspace
+        .directory
+        .set_permissions(fs::Permissions::from_mode(0o700))?;
+    fn prepare(dir: &File, owner: Owner, deadline: Instant, depth: usize) -> io::Result<()> {
+        super::check_home_deadline(deadline)?;
+        if depth == 128 {
+            return Err(io::Error::other(
+                "WordPress package directory is too deeply nested",
+            ));
+        }
+        for entry in fs::read_dir(directory_path(dir))? {
+            super::check_home_deadline(deadline)?;
+            let name = entry?.file_name();
+            let file = open_update_entry(dir, &name)?
+                .ok_or_else(|| io::Error::other("WordPress package entry disappeared"))?;
+            if file.metadata()?.is_dir() {
+                prepare(
+                    &File::open(directory_path(&file))?,
+                    owner,
+                    deadline,
+                    depth + 1,
+                )?;
+            } else {
+                let file = File::open(directory_path(&file))?;
+                if file.metadata()?.nlink() != 1 {
+                    return Err(io::Error::other("WordPress package contains a hard link"));
+                }
+                set_attributes(&file, 0o644, owner)?;
+                file.sync_all()?;
+            }
+        }
+        set_attributes(dir, 0o755, owner)?;
+        dir.sync_all()
+    }
+    prepare(tree, owner, deadline, 0)?;
+    workspace.payload()?.sync_all()?;
+    workspace.directory.sync_all()
+}
+
+pub(crate) fn open_update_entry(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    match openat2(
+        dir,
+        name,
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_XDEV),
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            let kind = file.metadata()?.file_type();
+            if !kind.is_file() && !kind.is_dir() {
+                return Err(io::Error::other("unexpected WordPress update entry type"));
+            }
+            Ok(Some(file))
+        }
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn move_update_entry(
+    from: &File,
+    to: &File,
+    name: &OsStr,
+    exchange: bool,
+) -> io::Result<()> {
+    if exchange {
+        rename_with_flags(from, name, to, name, nix::libc::RENAME_EXCHANGE)?;
+    } else {
+        rename_noreplace(from, name, to, name)?;
+    }
+    from.sync_all()?;
+    to.sync_all()
 }
 
 fn sync_tree(dir: &File, deadline: Instant, depth: usize) -> io::Result<()> {

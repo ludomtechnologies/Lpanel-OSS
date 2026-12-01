@@ -95,6 +95,11 @@ impl Command {
     pub(crate) fn output_file(&self) -> Option<&File> {
         self.output_file.as_ref().map(|file| file.0.as_ref())
     }
+
+    #[cfg(test)]
+    pub(crate) fn stdin(&self) -> Option<&[u8]> {
+        self.input.as_ref().map(|input| input.0.as_slice())
+    }
 }
 
 pub trait CommandRunner: Send + Sync {

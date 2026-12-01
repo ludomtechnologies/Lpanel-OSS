@@ -39,6 +39,7 @@ for release in "$old" "$new"; do
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
+      -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-activate" >"$release/scripts/lpanel-activate"
@@ -73,6 +74,16 @@ done
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
 
+cat >"$test_root/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'update -qq') ;;
+  'install -y -qq --no-install-recommends unzip')
+    install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/unzip" ;;
+  *) exit 1 ;;
+esac
+STUB
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail

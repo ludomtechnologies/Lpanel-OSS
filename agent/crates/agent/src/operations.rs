@@ -94,6 +94,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
     }),
+    ("appinstall.update", |ops, params, deadline| {
+        Box::pin(crate::appinstall::wordpress::update(ops, params, deadline))
+    }),
+    ("appinstall.set_schedule", |ops, params, deadline| {
+        Box::pin(crate::appinstall::wordpress::set_schedule(
+            ops, params, deadline,
+        ))
+    }),
     ("tools.phpmyadmin.install", |ops, params, deadline| {
         Box::pin(phpmyadmin::install(ops, params, deadline))
     }),

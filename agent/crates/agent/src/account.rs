@@ -136,8 +136,8 @@ async fn dispatch_with_quota(
         {
             return Err(conflict("account deletion is pending"));
         }
-        let _schedules = if matches!(action, Action::Suspend | Action::Delete) {
-            Some(crate::appinstall::lock_schedule_account(&ops.fs, &user, deadline).await?)
+        let _schedules = if matches!(action, Action::Suspend | Action::Unsuspend | Action::Delete) {
+            Some(crate::appinstall::lock_schedule_account(&ops, &user, None, deadline).await?)
         } else {
             None
         };

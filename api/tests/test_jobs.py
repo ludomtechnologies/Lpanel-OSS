@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -6,17 +7,19 @@ from time import monotonic, sleep
 import pytest
 from alembic import command
 from fastapi.testclient import TestClient
+from pydantic import JsonValue
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from lpanel.agent import AgentClient
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path, migrate, migration_config
 from lpanel.main import create_app
-from lpanel.models import Account, AuditLog, Job, Plan, User
+from lpanel.models import Account, AuditLog, Job, Plan, Site, User
 from lpanel.models import Session as LoginSession
-from lpanel.routers.dependencies import SESSION_COOKIE
-from lpanel.services import auth, jobs
+from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
+from lpanel.services import auth, jobs, wordpress
 
 
 @pytest.fixture
@@ -366,6 +369,222 @@ def test_job_status_requires_role_host_and_account_ownership(
     assert admin_browser.get(admin_path, headers=headers("admin")).status_code == 200
 
 
+def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        users = [
+            User(email=email, password_hash="unused", role="client", name=name)
+            for email, name in [
+                ("owner@example.test", "Owner"),
+                ("other@example.test", "Other"),
+            ]
+        ]
+        plan = Plan(
+            slug="starter",
+            name="Starter",
+            description="",
+            price_cents=0,
+            currency="USD",
+            period="monthly",
+            disk_mb=1,
+            bandwidth_gb=1,
+            max_sites=1,
+            max_databases=1,
+        )
+        db.add_all([*users, plan])
+        db.flush()
+        for user, token in zip(users, ("owner", "other"), strict=True):
+            db.add(
+                LoginSession(
+                    user_id=user.id,
+                    token_hash=auth.token_hash(token),
+                    csrf_token="csrf",
+                    ip="192.0.2.1",
+                    user_agent="",
+                    expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+                )
+            )
+        accounts = [
+            Account(owner_user_id=owner.id, plan_id=plan.id, username=name)
+            for owner, name in zip(
+                (users[0], users[0], users[1]),
+                ("tenant", "sameowner", "othertenant"),
+                strict=True,
+            )
+        ]
+        db.add_all(accounts)
+        db.flush()
+        sites = [
+            Site(account_id=account.id, domain=domain, php_version="8.3")
+            for account, domain in zip(
+                accounts,
+                ("customer.example.net", "same.example.net", "other.example.net"),
+                strict=True,
+            )
+        ]
+        db.add_all(sites)
+        db.flush()
+        site_id, same_site_id, other_site_id = (site.id for site in sites)
+        owner_id, other_id = (user.id for user in users)
+
+    calls = []
+    first_started = Event()
+    finish_jobs = Event()
+    other_started = Event()
+
+    async def agent_call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        calls.append((op, params))
+        identity = params["site_id"]
+        assert isinstance(identity, dict)
+        if op == wordpress.UPDATE:
+            if identity["user"] == "tenant":
+                first_started.set()
+            else:
+                other_started.set()
+        assert await asyncio.to_thread(finish_jobs.wait, 5)
+        return {"accepted": True}
+
+    monkeypatch.setattr(AgentClient, "call", agent_call)
+    app = create_app(settings)
+    url = f"/api/client/sites/{site_id}/wordpress"
+
+    def headers(token: str) -> dict[str, str]:
+        return {
+            "Cookie": f"{SESSION_COOKIE}={token}; {CSRF_COOKIE}=csrf",
+            CSRF_HEADER: "csrf",
+        }
+
+    with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
+        assert (
+            client.post(f"{url}/update", json={}, headers=headers("other")).status_code
+            == 404
+        )
+        assert (
+            client.put(
+                f"{url}/schedule", json={"schedule": None}, headers=headers("other")
+            ).status_code
+            == 404
+        )
+        no_csrf = {"Cookie": headers("owner")["Cookie"]}
+        assert client.post(f"{url}/update", json={}, headers=no_csrf).status_code == 403
+        assert (
+            client.put(
+                f"{url}/schedule", json={"schedule": "daily"}, headers=no_csrf
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"{url}/update", json={"path": "/../other"}, headers=headers("owner")
+            ).status_code
+            == 422
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                requests = [
+                    pool.submit(
+                        client.post, f"{url}/update", json={}, headers=headers("owner")
+                    )
+                    for _ in range(4)
+                ]
+                updates = [request.result(timeout=5) for request in requests]
+            assert all(update.status_code == 202 for update in updates)
+            assert len({update.json()["id"] for update in updates}) == 1
+            manual = updates[0]
+            assert first_started.wait(5)
+            running = client.post(f"{url}/update", json={}, headers=headers("owner"))
+            assert running.status_code == 202
+            assert running.json()["id"] == manual.json()["id"]
+            assert running.json()["status"] == "running"
+            assert (
+                client.post(
+                    f"{url}/update", json={"path": "/blog"}, headers=headers("owner")
+                ).status_code
+                == 429
+            )
+            assert (
+                client.post(
+                    f"/api/client/sites/{same_site_id}/wordpress/update",
+                    json={},
+                    headers=headers("owner"),
+                ).status_code
+                == 429
+            )
+            scheduled = client.put(
+                f"{url}/schedule",
+                json={"path": "/blog", "schedule": "weekly"},
+                headers=headers("owner"),
+            )
+            assert scheduled.status_code == 202
+            same_schedule = client.put(
+                f"{url}/schedule",
+                json={"path": "/blog", "schedule": "weekly"},
+                headers=headers("owner"),
+            )
+            assert same_schedule.status_code == 202
+            assert same_schedule.json()["id"] == scheduled.json()["id"]
+            assert (
+                client.put(
+                    f"{url}/schedule",
+                    json={"path": "/blog", "schedule": "daily"},
+                    headers=headers("owner"),
+                ).status_code
+                == 429
+            )
+            other_url = f"/api/client/sites/{other_site_id}/wordpress/update"
+            other = client.post(other_url, json={}, headers=headers("other"))
+            assert other.status_code == 202
+            duplicate = client.post(other_url, json={}, headers=headers("other"))
+            assert duplicate.status_code == 202
+            assert duplicate.json()["id"] == other.json()["id"]
+            assert other_started.wait(5)
+        finally:
+            finish_jobs.set()
+        for response, token in (
+            (manual, "owner"),
+            (scheduled, "owner"),
+            (other, "other"),
+        ):
+            job_path = f"/api/client/jobs/{response.json()['id']}"
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                if (
+                    client.get(job_path, headers=headers(token)).json()["status"]
+                    == "ok"
+                ):
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("The WordPress job did not finish.")
+
+    identity = {"user": "tenant", "domain": "customer.example.net"}
+    expected = [
+        (wordpress.UPDATE, {"site_id": identity, "path": "/"}),
+        (
+            wordpress.SET_SCHEDULE,
+            {"site_id": identity, "path": "/blog", "schedule": "weekly"},
+        ),
+        (
+            wordpress.UPDATE,
+            {
+                "site_id": {"user": "othertenant", "domain": "other.example.net"},
+                "path": "/",
+            },
+        ),
+    ]
+    assert len(calls) == len(expected)
+    assert all(call in calls for call in expected)
+    with Session(engine) as db:
+        entries = db.scalars(
+            select(AuditLog).where(AuditLog.action == "job.enqueue")
+        ).all()
+        assert [entry.user_id for entry in entries] == [owner_id, owner_id, other_id]
+
+
 def test_enqueue_rolls_back_if_audit_fails(settings: Settings) -> None:
     engine = create_db_engine(settings.db_url)
     with engine.begin() as connection:
@@ -404,3 +623,57 @@ def test_migration_preserves_jobs_from_before_account_scoping(tmp_path: Path) ->
             "old",
             "queued",
         )
+
+
+def test_wordpress_updates_leave_capacity_for_the_general_queue(
+    settings: Settings,
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with Session(engine, expire_on_commit=False) as db, db.begin():
+        updates = [jobs.enqueue(db, wordpress.UPDATE, {}) for _ in range(6)]
+        generic = jobs.enqueue(db, "test.run", {})
+        schedule = jobs.enqueue(db, wordpress.SET_SCHEDULE, {})
+
+    started = Event()
+    release = Event()
+    running: list[int] = []
+
+    async def slow_update(job: Job) -> jobs.JobResult:
+        running.append(job.id)
+        if len(running) == 4:
+            started.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return None
+
+    async def immediate(_job: Job) -> jobs.JobResult:
+        return None
+
+    handlers = {
+        wordpress.UPDATE: slow_update,
+        "test.run": immediate,
+        wordpress.SET_SCHEDULE: immediate,
+    }
+    with TestClient(create_app(settings, job_handlers=handlers)):
+        try:
+            assert started.wait(5)
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                with Session(engine) as db:
+                    if all(
+                        db.get(Job, job.id).status == "ok"
+                        for job in (generic, schedule)
+                    ):
+                        assert [db.get(Job, job.id).status for job in updates] == [
+                            "running",
+                            "running",
+                            "running",
+                            "running",
+                            "queued",
+                            "queued",
+                        ]
+                        break
+                sleep(0.01)
+            else:
+                pytest.fail("The general queue stalled behind WordPress updates.")
+        finally:
+            release.set()

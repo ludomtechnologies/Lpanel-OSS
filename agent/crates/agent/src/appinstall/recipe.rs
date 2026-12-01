@@ -15,6 +15,10 @@ pub(super) enum Step {
         url: String,
         checksum_url: String,
     },
+    #[serde(rename = "wordpress_download")]
+    WordPressDownload,
+    #[serde(rename = "wordpress_litespeed")]
+    WordPressLiteSpeed,
     Extract {
         #[serde(default)]
         strip_components: u8,
@@ -23,6 +27,7 @@ pub(super) enum Step {
     Run {
         argv: Vec<String>,
         stdin: Option<String>,
+        when: Option<Condition>,
         #[serde(default = "default_timeout")]
         timeout_seconds: u64,
         #[serde(default = "default_memory")]
@@ -46,6 +51,13 @@ pub(super) enum Step {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Condition {
+    OpenLiteSpeed,
+    LoadBalanced,
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cron {
@@ -56,10 +68,10 @@ pub(super) struct Cron {
 impl Step {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Download { .. } => "download",
+            Self::Download { .. } | Self::WordPressDownload => "download",
             Self::Extract { .. } => "extract",
             Self::CreateDatabase => "create_database",
-            Self::Run { .. } => "run",
+            Self::Run { .. } | Self::WordPressLiteSpeed => "run",
             Self::WriteFile { .. } => "write_file",
             Self::SetDocroot { .. } => "set_docroot",
             Self::Cron { .. } => "cron",
@@ -90,11 +102,12 @@ impl Recipe {
         let mut crons = 0;
         for step in &recipe.steps {
             match step {
-                Step::Download { .. } if !archive => archive = true,
+                Step::Download { .. } | Step::WordPressDownload if !archive => archive = true,
                 Step::Extract { strip_components } if archive && *strip_components <= 8 => {
                     archive = false;
                 }
                 Step::CreateDatabase if !db => db = true,
+                Step::WordPressLiteSpeed => (),
                 Step::SetDocroot { path } if !docroot && relative_path(path) => docroot = true,
                 Step::Run {
                     argv,

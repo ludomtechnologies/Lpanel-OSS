@@ -42,6 +42,8 @@ pub(super) struct Installed {
     pub cron: Vec<Cron>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wordpress: Option<super::wordpress::InstalledWordPress>,
 }
 
 pub(super) fn site_key(user: &str, domain: &str) -> String {
@@ -78,6 +80,31 @@ impl Installed {
 pub(super) fn install_file(user: &str, domain: &str, path: &str) -> PathBuf {
     let filename = HEXLOWER.encode(digest(&SHA256, path.as_bytes()).as_ref());
     site_dir(user, domain).join(format!("{filename}.json"))
+}
+
+pub(crate) fn is_install_manifest(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+        && is_manifest_key(path.file_stem())
+        && path.parent().is_some_and(|site| {
+            site.parent() == Some(Path::new(DIRECTORY)) && is_manifest_key(site.file_name())
+        })
+}
+
+fn is_manifest_key(key: Option<&std::ffi::OsStr>) -> bool {
+    key.and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(crate) fn verify_install_manifest(fs: &FsRoot, path: &Path, expected: &[u8]) -> io::Result<()> {
+    let valid = read(fs, path)
+        .and_then(|app| app.map(|app| app.encode()).transpose())
+        .map_err(|error| io::Error::other(error.message))?;
+    if valid.as_deref() != Some(expected) {
+        return Err(io::Error::other(
+            "installed app manifest does not match the staged contents",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn read(fs: &FsRoot, path: &Path) -> Result<Option<Installed>, ResponseError> {
@@ -119,6 +146,11 @@ pub(super) fn read(fs: &FsRoot, path: &Path) -> Result<Option<Installed>, Respon
         || state.cron.len() > 4
         || state.cron.iter().any(|cron| {
             !(1..=60).contains(&cron.every_minutes) || validate_argv(&cron.argv).is_err()
+        })
+        || state.wordpress.as_ref().is_some_and(|wordpress| {
+            !state.cron.is_empty()
+                || validate::appinstall_locale(&wordpress.locale).is_err()
+                || (wordpress.schedule.is_some() && state.scheduled_from.is_none())
         })
     {
         return Err(invalid());
