@@ -170,11 +170,16 @@ grep -Fxq "LPANEL_LICENSE_KEY=\"$LICENSE_KEY\"" "$ETC/secrets.env"
     [[ "$*" != '-d /var/cache/lpanel/install.XXXXXX' ]] || set -- -d "$PREFIX/work.XXXXXX"
     command mktemp "$@"
   }
+  install() {
+    [[ "$*" != '-d -m 0755 /var/cache/lpanel' ]] || return 0
+    command install "$@"
+  }
   curl() {
     while [[ "$1" != -o ]]; do shift; done
     cp -- "$PREFIX/assets/${3##*/}" "$2"
   }
   download_and_verify
+  publish_release
   [[ "$RELEASE_DIR" != "$PREFIX/releases/$REL_VERSION" ]]
   grep -Fxq 'old bytes' "$PREFIX/current/marker"
   grep -Fxq 'new bytes' "$RELEASE_DIR/marker"

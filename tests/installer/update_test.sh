@@ -272,6 +272,7 @@ printf '1.2.4\n' >"$test_root/package/lpanel/VERSION"
 asset="lpanel-1.2.4-linux-$(case "$(uname -m)" in x86_64|amd64) echo amd64 ;; *) echo arm64 ;; esac).tar.gz"
 cat >"$test_root/package/lpanel/scripts/lpanel-activate" <<'STUB'
 #!/usr/bin/env bash
+# lpanel-pending-update-v1
 set -euo pipefail
 [[ "$1" == --update-lock-held ]]
 [[ /proc/self/fd/8 -ef "$UPDATE_TEST_ROOT/var/lpanel-agent/transactions" ]]
@@ -281,12 +282,19 @@ if [[ "$2" == --rollback ]]; then
   ln -sfn "$UPDATE_TEST_ROOT/opt/releases/1.2.3" "$UPDATE_TEST_ROOT/opt/current"
 else
   touch "$UPDATE_TEST_ROOT/activation.called"
+  printf '%s\n' "$2" >"$UPDATE_TEST_ROOT/activation.candidate"
   [[ ! -e /proc/self/fd/7 ]]
   case "${UPDATE_TEST_ROLLBACK:-}" in
-    preflight) exit 1 ;;
+    preflight)
+      printf 'blocked could not build production venv\n' >"$LPANEL_ACTIVATION_RESULT"
+      exit 1 ;;
     license-preflight)
       printf 'license_blocked\n' >"$LPANEL_ACTIVATION_RESULT"
       exit 11 ;;
+  esac
+  [[ "$LPANEL_MANAGE_PENDING_UPDATE" == 1 ]]
+  ln -sT "$2" "$UPDATE_TEST_ROOT/opt/releases/.pending-update"
+  case "${UPDATE_TEST_ROLLBACK:-}" in
     license-verified|license-unverified)
       flock -n "$UPDATE_TEST_ROOT/var/lpanel-agent/license" true
       if [[ "$UPDATE_TEST_ROLLBACK" == license-verified ]]; then
@@ -306,6 +314,10 @@ if [[ -n "${UPDATE_TEST_ROLLBACK:-}" ]]; then
   case "$UPDATE_TEST_ROLLBACK" in
     verified) printf 'rolled_back 1.2.3\n' >"$LPANEL_ACTIVATION_RESULT" ;;
     mismatched) printf 'rolled_back 1.2.4\n' >"$LPANEL_ACTIVATION_RESULT" ;;
+    referenced)
+      ln -sfn "$2" "$UPDATE_TEST_ROOT/opt/previous"
+      printf 'rolled_back 1.2.3\n' >"$LPANEL_ACTIVATION_RESULT"
+      ;;
   esac
   exit 1
 fi
@@ -338,7 +350,7 @@ fi
 [[ ! -e "$test_root/activation.called" && ! -e "$test_root/opt/releases/1.2.4" ]]
 [[ ! -e "$test_root/opt/releases/1.2.4.tmp" ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
-jq -e '.state == "failed"' "$status" >/dev/null
+jq -e '.state == "blocked"' "$status" >/dev/null
 
 mkdir -m 0700 "$test_root/var/lpanel-agent/license"
 sed -i '2i# lpanel-license-switch-v1' "$test_root/package/lpanel/scripts/lpanel-activate"
@@ -350,9 +362,10 @@ if UPDATE_TEST_RELEASE=yes UPDATE_TEST_FAIL_DOWNLOAD=yes bash "$test_root/update
   echo "updater succeeded after a failed download" >&2
   exit 1
 fi
-jq -e --arg id "$download_attempt" '.state == "failed" and .attempt_id == $id' "$manual_status" >/dev/null
+jq -e --arg id "$download_attempt" '.state == "blocked" and .attempt_id == $id' "$manual_status" >/dev/null
 assert_failed_activation() {
-  local scenario="$1" id="$2" current="$3" state="$4" message="$5"
+  local scenario="$1" id="$2" current="$3" state="$4" message="$5" candidate output
+  local pending="$test_root/opt/releases/.pending-update"
   if UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK="$scenario" bash "$test_root/update" --yes --notify-ready "--attempt-id=$id"; then
     echo "updater succeeded after activation failed ($scenario)" >&2
     exit 1
@@ -360,21 +373,48 @@ assert_failed_activation() {
   jq -e --arg id "$id" --arg current "$current" --arg state "$state" --arg message "$message" \
     '.state == $state and .attempt_id == $id and .current == $current and .message == $message' "$manual_status" >/dev/null
   jq -e --arg state "$state" --arg message "$message" '.state == $state and .message == $message' "$status" >/dev/null
+  candidate="$(cat "$test_root/activation.candidate")"
+  if [[ "$state" == rollback_failed ]]; then
+    [[ -d "$candidate" && "$(readlink -e -- "$pending")" == "$candidate" ]]
+    rm -- "$test_root/activation.called"
+    if output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --auto 2>&1)"; then
+      echo "automatic retry proceeded despite pending recovery ($scenario)" >&2
+      exit 1
+    fi
+    [[ "$output" == *'an earlier update needs recovery'* && ! -e "$test_root/activation.called" ]]
+    [[ "$(readlink -e -- "$pending")" == "$candidate" ]]
+    [[ -z "$(find "$test_root/opt/releases" -name '.update.*' -print -quit)" ]]
+    # Resolve the simulated recovery before testing the next independent attempt.
+    ln -sfn "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
+    rm -f -- "$test_root/opt/previous" "$pending"
+    rm -rf -- "$candidate"
+  else
+    [[ ! -e "$candidate" && ! -L "$pending" ]]
+  fi
 }
 unverified='update to 1.2.4 failed during activation. Rollback could not be verified and needs attention.'
 verified='update to 1.2.4 failed and was rolled back (now on 1.2.3)'
 assert_failed_activation verified 2123456789abcdef0123456789abcdef 1.2.3 rolled_back "$verified"
-assert_failed_activation preflight 4123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
+assert_failed_activation preflight 4123456789abcdef0123456789abcdef 1.2.3 blocked 'could not build production venv'
 assert_failed_activation unreported 5123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
 assert_failed_activation mismatched 7123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
 assert_failed_activation interrupted 6123456789abcdef0123456789abcdef 1.2.4 rollback_failed "$unverified"
-ln -sfn "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
+assert_failed_activation referenced b123456789abcdef0123456789abcdef 1.2.3 rollback_failed \
+  "rollback was verified but candidate cleanup failed (see $test_root/opt/releases/.pending-update)"
 
 # A refusal before migration is blocked. A refusal at the switch takes the
 # terminal status from verified recovery, including in auto mode.
 assert_failed_activation license-preflight 8123456789abcdef0123456789abcdef 1.2.3 blocked 'license could not authorize the update'
 assert_failed_activation license-verified 9123456789abcdef0123456789abcdef 1.2.3 rolled_back "$verified"
 assert_failed_activation license-unverified a123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
+for attempt in 1 2; do
+  if UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK=verified bash "$test_root/update" --auto; then
+    echo "automatic update attempt $attempt succeeded despite the injected failure" >&2
+    exit 1
+  fi
+  jq -e '.state == "rolled_back"' "$status" >/dev/null
+  [[ ! -e "$(cat "$test_root/activation.candidate")" && ! -L "$test_root/opt/releases/.pending-update" ]]
+done
 UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK=license-verified bash "$test_root/update" --auto
 jq -e '.state == "rolled_back"' "$status" >/dev/null
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]

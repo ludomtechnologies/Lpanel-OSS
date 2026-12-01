@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# lpanel-update — update Lpanel from GitHub releases.
+# lpanel-update — update Lpanel from GitHub or a local release.
 #
 #   lpanel-update                 update to the newest release on your channel (asks first on a terminal)
 #   lpanel-update --check         only report whether an update is available
 #   lpanel-update --version X.Y.Z install a specific release (also used to downgrade)
+#   lpanel-update --local PATH    use a local release tarball with SHA256SUMS beside it
 #   lpanel-update --rollback [--restore-db]   go back to the previous release
 #   lpanel-update --auto          used by lpanel-update.timer; obeys LPANEL_AUTO_UPDATE
 #   lpanel-update --yes           don't ask for confirmation
 #
 # Exit codes: 0 ok / up to date, 1 error, 10 (--check) update available.
 #
-# On a NODE app server (LPANEL_ROLE=node) the target is always the version the
-# panel runs, so nodes upgrade (and roll back) together with their panel.
+# Without an explicit release, nodes follow the panel's version.
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
@@ -29,11 +29,16 @@ fail_update() {
   publish_status "$state" "$message"
   exit 1
 }
-die() { fail_update failed "$*"; }
+die() {
+  case "$MODE" in
+    update|auto) fail_update blocked "$*" ;;
+    *) fail_update failed "$*" ;;
+  esac
+}
 
 [[ $EUID -eq 0 ]] || { echo "lpanel-update must run as root" >&2; exit 1; }
 
-MODE=update; WANT=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0; ATTEMPT_ID=""
+MODE=update; WANT=""; LOCAL_RELEASE=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0; ATTEMPT_ID=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)      MODE=check; shift ;;
@@ -46,11 +51,19 @@ while [[ $# -gt 0 ]]; do
       [[ "$ATTEMPT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid update attempt ID" >&2; exit 1; }
       shift ;;
     --version)    WANT="${2#v}"; shift 2 ;;
+    --local)
+      [[ -n "${2:-}" && "$2" != --* ]] || { echo "--local requires a tarball path" >&2; exit 1; }
+      LOCAL_RELEASE="$2"; shift 2 ;;
     -y|--yes)     YES=1; shift ;;
     -h|--help)    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -n "$LOCAL_RELEASE" && ( "$MODE" != update || $RESTORE_DB -eq 1 ) ]]; then
+  echo "--local requires a manual update" >&2
+  exit 1
+fi
 
 # shellcheck disable=SC1091
 . "$ETC/lpanel.conf"
@@ -71,8 +84,6 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported architecture" >&2; exit 1 ;;
 esac
-
-CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
 
 write_status_file() {  # write_status_file PATH JSON
   local staging result=0
@@ -108,7 +119,7 @@ write_status_file() {  # write_status_file PATH JSON
   return "$result"
 }
 
-MANUAL_STATUS_WRITTEN=0
+MANUAL_STATUS_ATTEMPTED=0
 write_status() {  # write_status STATE MESSAGE [LATEST]
   local status manual_status result=0
   status="$(jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
@@ -120,12 +131,9 @@ write_status() {  # write_status STATE MESSAGE [LATEST]
   if [[ -n "$ATTEMPT_ID" ]]; then
     case "$1" in
       updated|up_to_date|blocked|failed|rolled_back|rollback_failed)
-        if manual_status="$(jq --arg id "$ATTEMPT_ID" '. + {attempt_id: $id}' <<<"$status")" &&
-           write_status_file "$MANUAL_STATUS_FILE" "$manual_status"; then
-          MANUAL_STATUS_WRITTEN=1
-        else
-          result=1
-        fi
+        MANUAL_STATUS_ATTEMPTED=1
+        manual_status="$(jq --arg id "$ATTEMPT_ID" '. + {attempt_id: $id}' <<<"$status")" &&
+          write_status_file "$MANUAL_STATUS_FILE" "$manual_status" || result=1
         ;;
     esac
   fi
@@ -146,30 +154,55 @@ deny_update_license() {
 }
 
 # --- single instance -------------------------------------------------------
-exec 9>"$LOCK"
+exec 9>>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
-WORK=""
+CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
+WORK=""; STAGING=""; PUBLISHED=""
+PENDING="$PREFIX/releases/.pending-update"
 cleanup_update() {
   local result=$?
-  if [[ $result -ne 0 && -n "$ATTEMPT_ID" && $MANUAL_STATUS_WRITTEN -eq 0 ]]; then
+  if [[ $result -ne 0 && -n "$ATTEMPT_ID" && $MANUAL_STATUS_ATTEMPTED -eq 0 ]]; then
     publish_status failed "update failed (exit code $result)"
   fi
   if [[ -n "$WORK" ]]; then rm -rf -- "$WORK"; fi
+  if [[ -n "$STAGING" ]]; then rm -rf -- "$STAGING"; fi
+  if [[ -n "$PUBLISHED" && ! -e "$PENDING" && ! -L "$PENDING" ]]; then
+    discard_candidate || log "could not remove unused candidate $DEST" >&2
+  fi
 }
 trap cleanup_update EXIT
+trap 'die "update command failed at line $LINENO"' ERR
+
+clear_pending_update() {
+  rm -f -- "$PENDING" && sync -- "$PREFIX/releases"
+}
+
+discard_candidate() {
+  local link target
+  if [[ -e "$PENDING" || -L "$PENDING" ]]; then
+    [[ "$(readlink -- "$PENDING")" == "$DEST" ]] || return 1
+  fi
+  for link in current previous; do
+    target="$(realpath -m -- "$PREFIX/$link")" || return 1
+    [[ "$target" != "$DEST" ]] || return 1
+  done
+  rm -rf -- "$DEST" && sync -- "$PREFIX/releases" && clear_pending_update || return 1
+  PUBLISHED=""
+}
+
+script_dir="$(dirname -- "$(readlink -f -- "$0")")"
 activation_args=()
 if [[ "$ROLE" == panel && "$MODE" != check ]]; then
-  script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
-  lock_panel_config acquire || die "panel configuration cannot be changed"
+  if [[ -z "$LOCAL_RELEASE" ]]; then lock_panel_config acquire || die "panel configuration cannot be changed"; fi
   activation_args+=(--update-lock-held)
   # shellcheck source=scripts/lpanel-update-license
   . "$script_dir/lpanel-update-license"
   license_allows_update "$CURRENT_VERSION" || deny_update_license
 fi
 # The start job completes only after the updater can proceed.
-if [[ $NOTIFY_READY -eq 1 ]]; then
+if [[ $NOTIFY_READY -eq 1 && -z "$LOCAL_RELEASE" ]]; then
   /usr/bin/systemd-notify --ready
 fi
 
@@ -192,7 +225,11 @@ if [[ "$MODE" == rollback ]]; then
   exit 0
 fi
 
-# --- GitHub -----------------------------------------------------------------
+if [[ "$MODE" != check && ( -e "$PENDING" || -L "$PENDING" ) ]]; then
+  fail_update rollback_failed "an earlier update needs recovery before another can start (see $PENDING)"
+fi
+
+# --- Release selection ------------------------------------------------------
 gh_api() {
   local auth=()
   [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
@@ -224,7 +261,7 @@ compat_line() {
 
 # Nodes follow the panel's version.
 FOLLOW_PANEL=0
-if [[ "$ROLE" == node && -z "$WANT" ]]; then
+if [[ "$ROLE" == node && -z "$WANT" && -z "$LOCAL_RELEASE" ]]; then
   panel_host="${LPANEL_PANEL_URL#https://}"; panel_host="${panel_host%%/*}"
   resolve=()
   [[ -n "${LPANEL_PANEL_IP:-}" ]] && resolve=(--resolve "$panel_host:443:$LPANEL_PANEL_IP")
@@ -245,18 +282,33 @@ if [[ "$ROLE" == node && -z "$WANT" ]]; then
   FOLLOW_PANEL=1
 fi
 
-if [[ -n "$WANT" ]]; then
-  REL_JSON="$(gh_api "releases/tags/v$WANT")" || die "release v$WANT not found"
-elif [[ "$CHANNEL" == beta ]]; then
-  REL_JSON="$(gh_api 'releases?per_page=30' | jq '[.[] | select(.draft == false)] | .[0]')" || die "cannot reach GitHub"
+if [[ -n "$LOCAL_RELEASE" ]]; then
+  ASSET="${LOCAL_RELEASE##*/}"
+  [[ "$ASSET" =~ ^lpanel-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-linux-$ARCH\.tar\.gz$ ]] \
+    || die "expected a local tarball named lpanel-VERSION-linux-$ARCH.tar.gz"
+  LATEST_VERSION="${BASH_REMATCH[1]}"
+  [[ -z "$WANT" || "$WANT" == "$LATEST_VERSION" ]] \
+    || die "local release version $LATEST_VERSION does not match requested version $WANT"
+  WANT="$LATEST_VERSION"
+  LATEST_TAG="v$LATEST_VERSION"
+  LOCAL_RELEASE_DIR="$(dirname -- "$LOCAL_RELEASE")"
+  [[ -f "$LOCAL_RELEASE" ]] || die "local release tarball is missing: $LOCAL_RELEASE"
+  [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS" ]] || die "local release requires SHA256SUMS beside the tarball"
 else
-  REL_JSON="$(gh_api releases/latest)" || die "cannot reach GitHub or no release published"
-fi
-[[ -n "$REL_JSON" && "$REL_JSON" != null ]] || die "no release found"
+  if [[ -n "$WANT" ]]; then
+    REL_JSON="$(gh_api "releases/tags/v$WANT")" || die "release v$WANT not found"
+  elif [[ "$CHANNEL" == beta ]]; then
+    REL_JSON="$(gh_api 'releases?per_page=30' | jq '[.[] | select(.draft == false)] | .[0]')" || die "cannot reach GitHub"
+  else
+    REL_JSON="$(gh_api releases/latest)" || die "cannot reach GitHub or no release published"
+  fi
+  [[ -n "$REL_JSON" && "$REL_JSON" != null ]] || die "no release found"
 
-LATEST_TAG="$(jq -r .tag_name <<<"$REL_JSON")"
-LATEST_VERSION="${LATEST_TAG#v}"
-semver_valid "$LATEST_VERSION" || die "release tag $LATEST_TAG is not semver"
+  LATEST_TAG="$(jq -r .tag_name <<<"$REL_JSON")"
+  LATEST_VERSION="${LATEST_TAG#v}"
+  semver_valid "$LATEST_VERSION" || die "release tag $LATEST_TAG is not semver"
+  ASSET="lpanel-$LATEST_VERSION-linux-$ARCH.tar.gz"
+fi
 
 if [[ -z "$WANT" ]] && ! version_gt "$LATEST_VERSION" "$CURRENT_VERSION"; then
   log "up to date ($CURRENT_VERSION, channel $CHANNEL)"
@@ -298,65 +350,152 @@ elif [[ $YES -eq 0 && -t 0 ]]; then
   read -r ans; [[ "$ans" =~ ^[Yy] ]] || { echo "aborted"; exit 0; }
 fi
 
-# --- download + verify --------------------------------------------------------
-ASSET="lpanel-$LATEST_VERSION-linux-$ARCH.tar.gz"
+# --- stage + verify -----------------------------------------------------------
 asset_url() { jq -r --arg n "$1" '.assets[] | select(.name == $n) | .browser_download_url' <<<"$REL_JSON"; }
-TAR_URL="$(asset_url "$ASSET")";          [[ -n "$TAR_URL" ]]  || die "release has no $ASSET"
-SUMS_URL="$(asset_url SHA256SUMS)";       [[ -n "$SUMS_URL" ]] || die "release has no SHA256SUMS"
-SIG_URL="$(asset_url SHA256SUMS.minisig)"
 
-install -d -m 0755 /var/cache/lpanel
-WORK="$(mktemp -d /var/cache/lpanel/update.XXXXXX)"
+if [[ -n "$LOCAL_RELEASE" ]]; then
+  WORK="$(mktemp -d /tmp/lpanel-update.XXXXXX)"
+  log "staging local $ASSET"
+  cp -- "$LOCAL_RELEASE" "$WORK/$ASSET" || die "could not copy local tarball"
+  cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS" "$WORK/SHA256SUMS" || die "could not copy local SHA256SUMS"
+else
+  install -d -m 0755 /var/cache/lpanel
+  WORK="$(mktemp -d /var/cache/lpanel/update.XXXXXX)"
+  TAR_URL="$(asset_url "$ASSET")";    [[ -n "$TAR_URL" ]]  || die "release has no $ASSET"
+  SUMS_URL="$(asset_url SHA256SUMS)"; [[ -n "$SUMS_URL" ]] || die "release has no SHA256SUMS"
+  write_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
+  log "downloading $ASSET"
+  curl -fsSL --retry 3 -o "$WORK/$ASSET" "$TAR_URL" || die "could not download $ASSET"
+  curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$SUMS_URL" || die "could not download SHA256SUMS"
+fi
 
-write_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
-log "downloading $ASSET"
-curl -fsSL --retry 3 -o "$WORK/$ASSET" "$TAR_URL"
-curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$SUMS_URL"
-
-if [[ -s "$ETC/release.pub" ]]; then
-  [[ -n "$SIG_URL" ]] || die "release $LATEST_TAG is not signed, but this server requires signed releases"
-  curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$SIG_URL"
+if [[ -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
+  [[ -f "$ETC/release.pub" && -s "$ETC/release.pub" ]] || die "invalid release signing key at $ETC/release.pub"
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]] || die "local release requires SHA256SUMS.minisig beside the tarball"
+    cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" "$WORK/SHA256SUMS.minisig" || die "could not copy local signature"
+  else
+    SIG_URL="$(asset_url SHA256SUMS.minisig)"
+    [[ -n "$SIG_URL" ]] || die "release $LATEST_TAG is not signed, but this server requires signed releases"
+    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$SIG_URL"
+  fi
   minisign -Vqm "$WORK/SHA256SUMS" -p "$ETC/release.pub" || die "signature check FAILED for $LATEST_TAG"
   log "signature ok"
 fi
 
-SUMLINE="$(awk -v n="$ASSET" '$2 == n || $2 == "*"n' "$WORK/SHA256SUMS")"
+SUMLINE="$(awk -v n="$ASSET" 'substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67) == n' "$WORK/SHA256SUMS")"
 [[ -n "$SUMLINE" && "$(wc -l <<<"$SUMLINE")" -eq 1 ]] || die "SHA256SUMS has no single entry for $ASSET"
 (cd "$WORK" && sha256sum -c --quiet - <<<"$SUMLINE") || die "checksum mismatch for $ASSET"
 log "checksum ok"
 
-if tar -tzf "$WORK/$ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-  die "archive contains unsafe paths"
+if ! tar -tzf "$WORK/$ASSET" | awk '/^\/|(^|\/)\.\.(\/|$)/ { unsafe=1 } END { exit unsafe }'; then
+  die "archive is invalid or contains unsafe paths"
 fi
 
-DEST="$PREFIX/releases/$LATEST_VERSION"
-rm -rf "$DEST.tmp"; install -d "$DEST.tmp"
-tar -xzf "$WORK/$ASSET" -C "$DEST.tmp" --strip-components=1 --no-same-owner
-[[ "$(cat "$DEST.tmp/VERSION" 2>/dev/null)" == "$LATEST_VERSION" ]] || die "VERSION file does not match $LATEST_VERSION"
-if [[ -d "$DEST" && "$(readlink -f "$PREFIX/current")" == "$(readlink -f "$DEST")" ]]; then
-  rm -rf "$DEST.tmp"
+unpacked="$(mktemp -d "$WORK/release.XXXXXX")"
+unpacked="$(realpath -e -- "$unpacked")"
+tar -xzf "$WORK/$ASSET" -C "$unpacked" --strip-components=1 --no-same-owner --no-same-permissions ||
+  die "could not extract $ASSET"
+# Protect the tree while it is still behind the private staging directory.
+find "$unpacked" ! -type d ! -type f -print0 >"$WORK/release-links"
+while IFS= read -r -d '' member; do
+  IFS= read -r -d '' link < <(readlink -z -- "$member") || die "archive contains an unsupported file type"
+  IFS= read -r -d '' target < <(realpath -mz -- "$member") || die "could not resolve a release link"
+  [[ "$link" != /* && ( "$target" == "$unpacked/"* || "$target" == "$unpacked" ) ]] ||
+    die "archive contains a link outside the release"
+done <"$WORK/release-links"
+if [[ $EUID -eq 0 ]]; then chown -hR root:root -- "$unpacked"; fi
+chmod -R go-w,u-s,g-s,o-t,go+rX -- "$unpacked"
+[[ -f "$unpacked/VERSION" && ! -L "$unpacked/VERSION" && "$(cat "$unpacked/VERSION")" == "$LATEST_VERSION" ]] ||
+  die "VERSION file does not match $LATEST_VERSION"
+old_release="$(readlink -e -- "$PREFIX/current" || true)"
+if [[ -z "$LOCAL_RELEASE" && -n "$old_release" && "$LATEST_VERSION" == "$CURRENT_VERSION" ]]; then
   log "$LATEST_VERSION is already active"
   write_status up_to_date "$LATEST_VERSION is already active" "$LATEST_VERSION"
   exit 0
 fi
-if [[ "$ROLE" == panel ]]; then
-  check_suspension_compatibility "$DEST.tmp" || die "target release is incompatible with suspended sites"
-  if ! supports_update_license "$DEST.tmp"; then
-    rm -rf -- "$DEST.tmp"
-    die "target release cannot verify the license at the release switch"
+activator="$unpacked/scripts/lpanel-activate"
+[[ -f "$activator" && ! -L "$activator" && -s "$activator" && -x "$activator" ]] || die "release is missing its activator"
+candidate_activator=1
+managed_pending=0
+if grep -Fxq '# lpanel-pending-update-v1' "$activator"; then managed_pending=1; fi
+if [[ -n "$LOCAL_RELEASE" ]]; then
+  if [[ "$ROLE" == node ]]; then
+    for member in bin/lpanel-node scripts/lpanel-update scripts/lpanel-node-firewall; do
+      [[ -f "$unpacked/$member" && -s "$unpacked/$member" && -x "$unpacked/$member" ]] ||
+        die "local node release is missing executable $member"
+    done
+    for member in lpanel-node.service lpanel-node-firewall.service lpanel-update.service lpanel-update.timer; do
+      [[ -f "$unpacked/packaging/systemd/node/$member" && -s "$unpacked/packaging/systemd/node/$member" ]] ||
+        die "local node release is missing unit $member"
+    done
+  else
+    member="$unpacked/api/python/bin/python3"
+    [[ -f "$member" && -s "$member" && -x "$member" ]] ||
+      die "invalid local panel release layout: bundled Python is missing"
+    [[ -d "$unpacked/api/wheels" && -n "$(find "$unpacked/api/wheels" -maxdepth 1 -type f -name '*.whl' -size +0c -print -quit)" ]] ||
+      die "invalid local panel release layout: no non-empty wheels"
+    grep -Fxq '# lpanel-local-release-v2' "$activator" ||
+      die "local panel release must support offline activation preflight"
+    "$activator" --check-release-layout panel "$unpacked" || die "invalid local panel release layout"
+    lock_panel_config acquire || die "panel configuration cannot be changed"
   fi
+  # Use the installed activator for older local releases so preflight still
+  # finishes before the recovery marker is written.
+  if [[ $managed_pending -eq 0 ]]; then
+    activator="$script_dir/lpanel-activate"
+    [[ -x "$activator" ]] && grep -Fxq '# lpanel-pending-update-v1' "$activator" ||
+      die "installed activator does not support local update recovery"
+    candidate_activator=0
+    managed_pending=1
+  fi
+  if [[ $NOTIFY_READY -eq 1 ]]; then /usr/bin/systemd-notify --ready; fi
 fi
-rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
 
-# --- activate (using the NEW release's activation script) -------------------
-write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
 if [[ "$ROLE" == panel ]]; then
+  check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
+  supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"
   license_allows_update "$CURRENT_VERSION" || deny_update_license
 fi
+
+# --- publish, then activate --------------------------------------------------
+STAGING="$(mktemp -d "$PREFIX/releases/.update.XXXXXX")"
+staged="$STAGING/release"
+mv -T -- "$unpacked" "$staged"
+chmod 0755 "$staged"
+DEST="$(realpath -m -- "$PREFIX/releases/$LATEST_VERSION")"
+old_current_target="$(realpath -m -- "$PREFIX/current")"
+old_previous_target="$(realpath -m -- "$PREFIX/previous")"
+if [[ -e "$PREFIX/releases/$LATEST_VERSION" || -L "$PREFIX/releases/$LATEST_VERSION" ||
+      "$DEST" == "$old_current_target" || "$DEST" == "$old_previous_target" ]]; then
+  DEST="$(realpath -m -- "$STAGING.candidate")"
+fi
+[[ "$DEST" != "$old_current_target" && "$DEST" != "$old_previous_target" ]] ||
+  die "candidate path conflicts with an installed release link"
+if ! mv -nT -- "$staged" "$DEST" || [[ -d "$staged" ]]; then
+  die "could not publish the update candidate"
+fi
+PUBLISHED="$DEST"
+rmdir -- "$STAGING"
+STAGING=""
+sync -- "$PREFIX/releases" || die "could not persist the published candidate"
+if [[ $candidate_activator -eq 1 ]]; then activator="$DEST/scripts/lpanel-activate"; fi
+write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
+if [[ $managed_pending -eq 0 ]]; then
+  # Older GitHub releases cannot record the live transition themselves.
+  ln -sT -- "$DEST" "$PENDING" || die "could not record the pending update"
+  if ! sync -- "$PREFIX/releases"; then
+    clear_pending_update || log "could not clear the pending update record"
+    die "could not persist the pending update record"
+  fi
+fi
+
 rollback_result="$WORK/activation-result"
-old_release="$(readlink -e -- "$PREFIX/current" || true)"
 old_version="$CURRENT_VERSION"
-if LPANEL_ACTIVATION_RESULT="$rollback_result" "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST" 7<&-; then
+if LPANEL_ACTIVATION_RESULT="$rollback_result" LPANEL_MANAGE_PENDING_UPDATE="$managed_pending" \
+   "$activator" "${activation_args[@]}" "$DEST" 7<&-; then
+  PUBLISHED=""
+  clear_pending_update || log "could not clear the pending update record"
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
   log "updated $old_version -> $CURRENT_VERSION"
   publish_status updated "updated from $old_version" "$LATEST_VERSION"
@@ -364,10 +503,20 @@ else
   activation_status=$?
   result=""
   if [[ -f "$rollback_result" ]]; then result="$(cat "$rollback_result")"; fi
-  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || true)"
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
+  if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$result" == license_blocked ]]; then
+    discard_candidate || log "could not remove unused candidate $DEST" >&2
+    deny_update_license
+  fi
+  if [[ "$result" == 'blocked '* || ( $managed_pending -eq 1 && ! -e "$PENDING" && ! -L "$PENDING" ) ]]; then
+    discard_candidate || log "could not remove unused candidate $DEST" >&2
+    if [[ "$result" == 'blocked '* ]]; then die "${result#blocked }"; fi
+    die "activation preflight failed (exit code $activation_status)"
+  fi
   if [[ -n "$CURRENT_VERSION" && "$CURRENT_VERSION" == "$old_version" &&
         "$(readlink -e -- "$PREFIX/current")" == "$old_release" ]]; then
     if [[ "$result" == "rolled_back $old_version" ]]; then
+      discard_candidate || fail_update rollback_failed "rollback was verified but candidate cleanup failed (see $PENDING)"
       message="update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
       if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$MODE" == auto ]]; then
         log "$message"
@@ -375,9 +524,6 @@ else
         exit 0
       fi
       fail_update rolled_back "$message"
-    fi
-    if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$result" == license_blocked ]]; then
-      deny_update_license
     fi
   fi
   fail_update rollback_failed "update to $LATEST_VERSION failed during activation. Rollback could not be verified and needs attention."
