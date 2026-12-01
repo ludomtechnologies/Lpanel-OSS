@@ -73,6 +73,35 @@ impl Installed {
         txn.stage(path, self.encode()?, 0o600, agent_owner())
             .map_err(fs_error)
     }
+
+    pub fn stage_joomla_receipt(&self, txn: &mut ConfigTxn) -> Result<(), ResponseError> {
+        txn.stage(
+            joomla_receipt(&self.file()),
+            self.id.as_bytes(),
+            0o600,
+            agent_owner(),
+        )
+        .map_err(fs_error)
+    }
+
+    pub fn is_joomla(&self, fs: &FsRoot) -> Result<bool, ResponseError> {
+        let path = joomla_receipt(&self.file());
+        let file = match fs.open_trusted_file(&path, 0o077) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(fs_error(error)),
+        };
+        let mut id = Vec::new();
+        file.take(self.id.len() as u64 + 1)
+            .read_to_end(&mut id)
+            .map_err(fs_error)?;
+        Ok(id == self.id.as_bytes())
+    }
+}
+
+fn joomla_receipt(manifest: &Path) -> PathBuf {
+    // Earlier agents can still read the JSON manifest after a panel rollback.
+    manifest.with_extension("joomla")
 }
 
 pub(super) fn install_file(user: &str, domain: &str, path: &str) -> PathBuf {
@@ -211,6 +240,7 @@ pub(crate) fn stage_site_removal(
         } else {
             txn.stage_removal(&path).map_err(fs_error)?;
         }
+        stage_joomla_removal(fs, txn, &path)?;
         paths.push(path);
     }
     Ok(())
@@ -225,10 +255,24 @@ pub(crate) fn stage_account_removal(
         for path in records(fs, &directory)? {
             if read(fs, &path)?.is_some_and(|app| app.user == user) {
                 txn.stage_removal(&path).map_err(fs_error)?;
+                stage_joomla_removal(fs, txn, &path)?;
             }
         }
     }
     Ok(())
+}
+
+fn stage_joomla_removal(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    manifest: &Path,
+) -> Result<(), ResponseError> {
+    let path = joomla_receipt(manifest);
+    match fs.open_trusted_file(&path, 0o077) {
+        Ok(_) => txn.stage_removal(path).map_err(fs_error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(fs_error(error)),
+    }
 }
 
 pub(super) fn manifest_directories(fs: &FsRoot) -> Result<Vec<PathBuf>, ResponseError> {

@@ -22,6 +22,7 @@ use tokio::{
 use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
+    appinstall,
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
@@ -93,6 +94,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
+    }),
+    ("appinstall.update", |ops, params, deadline| {
+        Box::pin(appinstall::update(ops, params, deadline))
     }),
     ("tools.phpmyadmin.install", |ops, params, deadline| {
         Box::pin(phpmyadmin::install(ops, params, deadline))

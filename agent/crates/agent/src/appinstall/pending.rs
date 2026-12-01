@@ -27,7 +27,7 @@ use crate::{
     site::agent_owner,
 };
 
-use super::{CLEANUP_TIMEOUT, fs_error, state};
+use super::{CLEANUP_TIMEOUT, ScopedCommand, fs_error, state};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/app-install-pending";
 const MAX_BYTES: u64 = 4096;
@@ -145,6 +145,26 @@ impl Pending {
 
     pub fn unit(id: &str) -> String {
         format!("lpanel-appinstall-{id}.scope")
+    }
+
+    pub async fn run_scoped(
+        &mut self,
+        ops: &Operations,
+        command: ScopedCommand<'_>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let id = database::new_operation_lock()?;
+        self.scope = Some(id.clone());
+        self.store(&ops.fs)?;
+        let mut unsettled = false;
+        let result = command
+            .run(ops, deadline, &Self::unit(&id), &mut unsettled)
+            .await;
+        if !unsettled {
+            self.scope = None;
+            self.store(&ops.fs)?;
+        }
+        result
     }
 
     fn record_path(user: &str) -> PathBuf {

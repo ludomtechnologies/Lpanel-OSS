@@ -6,7 +6,10 @@ use std::{
 };
 
 use data_encoding::HEXLOWER;
-use lpanel_proto::{ErrorCode, ResponseError, validate};
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, DomainValidator},
+};
 use minijinja::{Environment, UndefinedBehavior, context};
 use ring::digest::{SHA256, digest};
 
@@ -81,7 +84,14 @@ impl<'a> SiteTemplates<'a> {
         read_env: impl Fn(&str) -> Result<String, env::VarError>,
     ) -> Result<Self, ResponseError> {
         validate::username_at(user, &fs.system_path("/etc/passwd"))?;
-        Self::with_validated_user(fs, user, domain, aliases, php, read_env)
+        Self::with_validated_user(
+            fs,
+            user,
+            domain,
+            aliases,
+            php,
+            &DomainValidator::new(read_env),
+        )
     }
 
     /// The caller must already have validated the user's name and local account.
@@ -91,12 +101,12 @@ impl<'a> SiteTemplates<'a> {
         domain: &str,
         aliases: &[String],
         php: &'a str,
-        read_env: impl Fn(&str) -> Result<String, env::VarError>,
+        domains: &DomainValidator<impl Fn(&str) -> Result<String, env::VarError>>,
     ) -> Result<Self, ResponseError> {
-        let domain = validate::domain_with_env(domain, &read_env)?;
+        let domain = domains.validate(domain)?;
         let aliases = aliases
             .iter()
-            .map(|alias| validate::domain_with_env(alias, &read_env))
+            .map(|alias| domains.validate(alias))
             .collect::<Result<_, _>>()?;
         validate::php_version_at(php, &fs.system_path(PHP_ROOT))?;
         Ok(Self {

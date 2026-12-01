@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     env, fs,
     io::{self, BufRead, BufReader},
     path::Path,
@@ -223,6 +224,31 @@ pub struct AppInstallParams {
     pub admin_user: String,
     pub admin_email: String,
     pub locale: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppUpdateParams {
+    pub site_id: AppInstallSite,
+    pub path: String,
+}
+
+pub fn appupdate_params(
+    params: &Map<String, Value>,
+    passwd_path: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppUpdateParams, ResponseError> {
+    if !params.get("site_id").is_some_and(Value::is_object) {
+        return Err(invalid(
+            "site_id: expected an object containing user and domain",
+        ));
+    }
+    let mut input: AppUpdateParams = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid appinstall.update parameters"))?;
+    username_at(&input.site_id.user, passwd_path)?;
+    input.site_id.domain = domain_with_env(&input.site_id.domain, read_env)?;
+    appinstall_path(&input.path)?;
+    Ok(input)
 }
 
 pub fn appinstall_params(
@@ -607,34 +633,58 @@ pub fn domain_with_env(
     value: &str,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<String, ResponseError> {
-    let name = normalize_domain(value)?;
-    for &key in REQUIRED_SYSTEM_DOMAIN_VARS
-        .iter()
-        .chain(OPTIONAL_SYSTEM_DOMAIN_VARS)
-    {
-        let config_error = || {
-            ResponseError::new(
-                ErrorCode::Internal,
-                format!("missing or invalid system domain in {key}"),
-            )
-        };
-        let configured = match read_env(key) {
-            Ok(value) if !value.is_empty() => value,
-            Ok(_) | Err(env::VarError::NotPresent)
-                if OPTIONAL_SYSTEM_DOMAIN_VARS.contains(&key) =>
-            {
-                continue;
-            }
-            _ => return Err(config_error()),
-        };
-        let reserved = normalize_system_domain(&configured).map_err(|_| config_error())?;
-        if name == reserved
-            || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(&reserved))
-        {
-            return Err(invalid("domain: reserved system domain"));
+    DomainValidator::new(read_env).validate(value)
+}
+
+const SYSTEM_DOMAIN_COUNT: usize =
+    REQUIRED_SYSTEM_DOMAIN_VARS.len() + OPTIONAL_SYSTEM_DOMAIN_VARS.len();
+
+/// Reuse normalized system domains while validating a batch of hosted names.
+pub struct DomainValidator<F> {
+    read_env: F,
+    reserved: [OnceCell<Result<Option<String>, ()>>; SYSTEM_DOMAIN_COUNT],
+}
+
+impl<F: Fn(&str) -> Result<String, env::VarError>> DomainValidator<F> {
+    pub fn new(read_env: F) -> Self {
+        Self {
+            read_env,
+            reserved: [const { OnceCell::new() }; SYSTEM_DOMAIN_COUNT],
         }
     }
-    Ok(name)
+
+    pub fn validate(&self, value: &str) -> Result<String, ResponseError> {
+        let name = normalize_domain(value)?;
+        let keys = REQUIRED_SYSTEM_DOMAIN_VARS
+            .iter()
+            .chain(OPTIONAL_SYSTEM_DOMAIN_VARS);
+        for (&key, cached) in keys.zip(&self.reserved) {
+            let reserved = cached.get_or_init(|| match (self.read_env)(key) {
+                Ok(value) if !value.is_empty() => {
+                    normalize_system_domain(&value).map(Some).map_err(|_| ())
+                }
+                Ok(_) | Err(env::VarError::NotPresent)
+                    if OPTIONAL_SYSTEM_DOMAIN_VARS.contains(&key) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(()),
+            });
+            let reserved = reserved.as_ref().map_err(|()| {
+                ResponseError::new(
+                    ErrorCode::Internal,
+                    format!("missing or invalid system domain in {key}"),
+                )
+            })?;
+            if let Some(reserved) = reserved
+                && (name == *reserved
+                    || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(reserved)))
+            {
+                return Err(invalid("domain: reserved system domain"));
+            }
+        }
+        Ok(name)
+    }
 }
 
 fn normalize_system_domain(value: &str) -> Result<String, ResponseError> {

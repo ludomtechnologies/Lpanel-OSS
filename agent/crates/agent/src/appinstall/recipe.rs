@@ -8,12 +8,22 @@ pub(super) struct Recipe {
     pub steps: Vec<Step>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChecksumFormat {
+    #[default]
+    Text,
+    GithubRelease,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Step {
     Download {
         url: String,
         checksum_url: String,
+        #[serde(default)]
+        checksum_format: ChecksumFormat,
     },
     Extract {
         #[serde(default)]

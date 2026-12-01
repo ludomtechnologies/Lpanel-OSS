@@ -688,7 +688,11 @@ impl Account {
 }
 
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
-    match fs.open_trusted_file(path, 0o7077) {
+    decode_account(fs.open_trusted_file(path, 0o7077))
+}
+
+fn decode_account(file: io::Result<File>) -> Result<Option<Account>, ResponseError> {
+    match file {
         Ok(file) => serde_json::from_reader(BufReader::new(file))
             .map(Some)
             .map_err(|error| fs_error(error.into())),
@@ -698,8 +702,11 @@ fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseErr
 }
 
 fn require_account(account: Option<Account>) -> Result<Account, ResponseError> {
-    account
-        .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed hosting account not found"))
+    account.ok_or_else(account_not_found)
+}
+
+fn account_not_found() -> ResponseError {
+    ResponseError::new(ErrorCode::NotFound, "managed hosting account not found")
 }
 
 pub(crate) fn check_database_access(
@@ -737,7 +744,8 @@ fn ready_account_owner(fs: &FsRoot, user: &str, suspended: bool) -> Result<Owner
 }
 
 pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
-    let (owner, suspended) = read_ready_record(fs, user)?;
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let (owner, suspended) = ready_record(read_account(fs, &path)?)?;
     verify_owner(
         owned_entry(passwd_entry(fs, user)?, &format!("/home/{user}"))?,
         owner,
@@ -746,10 +754,8 @@ pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), Re
     Ok((owner, suspended))
 }
 
-fn read_ready_record(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
-    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
-    let account = require_account(read_account(fs, &path)?)?;
-    match account.state {
+fn ready_record(account: Option<Account>) -> Result<(Owner, bool), ResponseError> {
+    match require_account(account)?.state {
         State::Ready {
             owner, suspended, ..
         } => Ok((owner, suspended)),

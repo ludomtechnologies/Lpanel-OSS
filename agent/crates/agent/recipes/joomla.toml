@@ -1,0 +1,68 @@
+[[steps]]
+kind = "download"
+url = "https://github.com/joomla/joomla-cms/releases/download/{{ version }}/Joomla_{{ version }}-Stable-Full_Package.tar.gz"
+checksum_url = "https://api.github.com/repos/joomla/joomla-cms/releases/tags/{{ version }}"
+checksum_format = "github_release"
+
+[[steps]]
+kind = "extract"
+
+[[steps]]
+kind = "create_database"
+
+[[steps]]
+kind = "run"
+# Supply Joomla's password options in PHP's own argv array from stdin.
+argv = [
+    "/usr/bin/php", "-d", "zend.exception_ignore_args=1", "-r",
+    """\
+    [$adminPassword, $dbPassword] = explode("\\n", stream_get_contents(STDIN)); \
+    array_shift($argv); \
+    $argv[] = "--admin-password=" . $adminPassword; \
+    $argv[] = "--db-pass=" . $dbPassword; \
+    $_SERVER["argv"] = $argv; \
+    $_SERVER["argc"] = $argc = count($argv); \
+    umask(0077); \
+    require $argv[0];""",
+    "--", "installation/joomla.php", "install", "--no-interaction",
+    "--site-name={{ domain }}", "--admin-user={{ admin_user }}",
+    "--admin-username={{ admin_user }}", "--admin-email={{ admin_email }}",
+    "--db-type=mysqli", "--db-host={{ db_host }}", "--db-user={{ db_user }}",
+    "--db-name={{ db_name }}", "--db-encryption=0",
+]
+stdin = "{{ admin_password }}\n{{ db_password }}\n"
+timeout_seconds = 90
+
+[[steps]]
+kind = "run"
+# Move logs and temporary files into a site-only directory denied by nginx's
+# hidden-path rule. __DIR__ resolves to the app's location after publication.
+# Lpanel's default nginx vhost serves Joomla's query-string URLs.
+argv = [
+    "/usr/bin/php", "-r",
+    """\
+    $file = "configuration.php"; \
+    require $file; \
+    $config = get_object_vars(new JConfig); \
+    $config["sef"] = false; \
+    $private = ".lpanel-joomla"; \
+    if (!mkdir($private, 0700)) exit(1); \
+    $paths = []; \
+    foreach (["log_path" => "administrator/logs", "tmp_path" => "tmp"] as $key => $source) { \
+        $destination = $private . "/" . basename($source); \
+        if (!isset($config[$key]) || !is_dir($source) || is_link($source) \
+            || !rename($source, $destination) || !chmod($destination, 0700)) exit(1); \
+        $paths[$key] = "/" . $destination; \
+    } \
+    $output = "<?php\\nclass JConfig\\n{\\n"; \
+    foreach ($config as $key => $value) { \
+        $expression = isset($paths[$key]) ? "__DIR__ . " . var_export($paths[$key], true) : var_export($value, true); \
+        $output .= "    public $" . $key . " = " . $expression . ";\\n"; \
+    } \
+    $output .= "}\\n"; \
+    if (!chmod($file, 0600) || file_put_contents($file, $output) !== strlen($output)) exit(1);""",
+]
+
+[[steps]]
+kind = "cleanup"
+path = "installation"

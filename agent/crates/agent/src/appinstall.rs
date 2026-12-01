@@ -1,3 +1,4 @@
+mod joomla;
 mod pending;
 mod recipe;
 mod schedule;
@@ -42,9 +43,10 @@ use crate::{
     site,
     templates::{self, certificate_dir, render_vhost_with_root},
 };
+pub(crate) use joomla::update;
 use pending::{Pending, PendingDatabase};
 pub(crate) use recipe::relative_path;
-use recipe::{Cron, Recipe, Step, invalid_recipe, render, render_argv};
+use recipe::{ChecksumFormat, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
 pub(crate) use schedule::{lock_schedule_account, tick};
 use state::Installed;
@@ -226,6 +228,7 @@ async fn install(
         site,
         workspace: Arc::new(workspace),
         target: Arc::new(target),
+        app: &input.app,
         admin_password: password,
         db_name: &input.db_name,
         db_password,
@@ -300,6 +303,7 @@ struct Install<'a> {
     site: SiteDocroot,
     workspace: Arc<Workspace>,
     target: Arc<Destination>,
+    app: &'a str,
     admin_password: Zeroizing<String>,
     db_name: &'a str,
     db_password: Zeroizing<String>,
@@ -330,9 +334,17 @@ impl Install<'_> {
 
     async fn step(&mut self, step: Step, public: &TemplateValue) -> Result<(), ResponseError> {
         match step {
-            Step::Download { url, checksum_url } => {
-                self.download(&render(&url, public)?, &render(&checksum_url, public)?)
-                    .await?;
+            Step::Download {
+                url,
+                checksum_url,
+                checksum_format,
+            } => {
+                self.download(
+                    &render(&url, public)?,
+                    &render(&checksum_url, public)?,
+                    checksum_format,
+                )
+                .await?;
             }
             Step::Extract { strip_components } => {
                 let archive = self.archive.take().ok_or_else(invalid_recipe)?;
@@ -416,7 +428,12 @@ impl Install<'_> {
         Ok(())
     }
 
-    async fn download(&mut self, url: &str, checksum_url: &str) -> Result<(), ResponseError> {
+    async fn download(
+        &mut self,
+        url: &str,
+        checksum_url: &str,
+        checksum_format: ChecksumFormat,
+    ) -> Result<(), ResponseError> {
         let name = download_name(url)?;
         download_name(checksum_url)?;
         let archive = [
@@ -428,25 +445,34 @@ impl Install<'_> {
         .into_iter()
         .find(|extension| name.ends_with(extension.trim_start_matches("package")))
         .ok_or_else(invalid_recipe)?;
-        let mut checksum = self.fetch(checksum_url, "checksum", 8192).await?;
+        let checksum_limit = match checksum_format {
+            ChecksumFormat::Text => 8192,
+            ChecksumFormat::GithubRelease => 128 * 1024,
+        };
+        let mut checksum = self.fetch(checksum_url, "checksum", checksum_limit).await?;
         let mut file = self.fetch(url, "download", ARCHIVE_LIMIT).await?;
         let mut verified = self.workspace.staging_file(archive).map_err(fs_error)?;
         let checksum_path = self.workspace.root_path("checksum");
         let download_path = self.workspace.root_path("download");
         let name = name.to_owned();
+        let url = url.to_owned();
         let deadline = self.deadline;
         let owner = self.site.owner;
         spawn_blocking(move || -> Result<(), ResponseError> {
             checksum.rewind().map_err(fs_error)?;
             let mut expected = String::new();
             checksum
-                .take(8193)
+                .take(checksum_limit + 1)
                 .read_to_string(&mut expected)
                 .map_err(fs_error)?;
-            if expected.len() > 8192 {
+            if expected.len() as u64 > checksum_limit {
                 return Err(invalid_recipe());
             }
-            let expected = checksum_for(&expected, &name).ok_or_else(|| {
+            let expected = match checksum_format {
+                ChecksumFormat::Text => checksum_for(&expected, &name).map(str::to_owned),
+                ChecksumFormat::GithubRelease => github_asset_checksum(&expected, &name, &url),
+            }
+            .ok_or_else(|| {
                 ResponseError::new(
                     ErrorCode::CommandFailed,
                     "vendor SHA-256 checksum is invalid",
@@ -474,7 +500,7 @@ impl Install<'_> {
             if size == 0
                 || !HEXLOWER
                     .encode(digest.finish().as_ref())
-                    .eq_ignore_ascii_case(expected)
+                    .eq_ignore_ascii_case(&expected)
             {
                 return Err(ResponseError::new(
                     ErrorCode::CommandFailed,
@@ -565,18 +591,9 @@ impl Install<'_> {
     }
 
     async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<(), ResponseError> {
-        let id = database::new_operation_lock()?;
-        self.pending.scope = Some(id.clone());
-        self.pending.store(&self.ops.fs)?;
-        let mut unsettled = false;
-        let result = command
-            .run(self.ops, self.deadline, &Pending::unit(&id), &mut unsettled)
-            .await;
-        if !unsettled {
-            self.pending.scope = None;
-            self.pending.store(&self.ops.fs)?;
-        }
-        result
+        self.pending
+            .run_scoped(self.ops, command, self.deadline)
+            .await
     }
 
     async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
@@ -629,6 +646,9 @@ impl Install<'_> {
             self.state.scheduled_from = Some(current_minute()?.saturating_add(1));
         }
         self.state.stage(fs, &mut txn)?;
+        if self.app == "joomla" {
+            self.state.stage_joomla_receipt(&mut txn)?;
+        }
         txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
             .map_err(fs_error)?;
         txn.require_active_services();
@@ -788,19 +808,56 @@ fn download_name(url: &str) -> Result<&str, ResponseError> {
         .ok_or_else(invalid_recipe)
 }
 
+fn valid_sha256(checksum: &str) -> bool {
+    checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn checksum_for<'a>(contents: &'a str, archive: &str) -> Option<&'a str> {
-    let valid = |checksum: &str| {
-        checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    if valid(contents.trim()) {
+    if valid_sha256(contents.trim()) {
         return Some(contents.trim());
     }
     let mut matches = contents.lines().filter_map(|line| {
         let (checksum, name) = line.trim().split_once(char::is_whitespace)?;
-        (valid(checksum) && name.trim().trim_start_matches('*') == archive).then_some(checksum)
+        (valid_sha256(checksum) && name.trim().trim_start_matches('*') == archive)
+            .then_some(checksum)
     });
     let checksum = matches.next()?;
     matches.next().is_none().then_some(checksum)
+}
+
+fn github_asset_checksum(contents: &str, name: &str, url: &str) -> Option<String> {
+    let release: Value = serde_json::from_str(contents).ok()?;
+    if release["draft"].as_bool()? || release["prerelease"].as_bool()? {
+        return None;
+    }
+    let mut assets = release["assets"]
+        .as_array()?
+        .iter()
+        .filter(|asset| asset["name"].as_str() == Some(name));
+    let asset = assets.next()?;
+    if assets.next().is_some() || asset["browser_download_url"].as_str()? != url {
+        return None;
+    }
+    let digest = if asset["digest"].is_null() {
+        // Older Joomla releases publish the SHA-256 only in the release notes.
+        release_notes_checksum(release["body"].as_str()?, url)?
+    } else {
+        asset["digest"].as_str()?.strip_prefix("sha256:")?
+    };
+    valid_sha256(digest).then(|| digest.to_owned())
+}
+
+fn release_notes_checksum<'a>(notes: &'a str, url: &str) -> Option<&'a str> {
+    let link_suffix = format!("]({url})");
+    let mut rows = notes.lines().filter_map(|line| {
+        let (link, checksum) = line.trim().strip_prefix('|')?.split_once('|')?;
+        (link.trim().starts_with('[') && link.trim().ends_with(&link_suffix)).then_some(checksum)
+    });
+    let checksum = rows.next()?.trim().strip_suffix('|')?.trim();
+    if rows.next().is_some() {
+        return None;
+    }
+    checksum.strip_prefix('`')?.strip_suffix('`')
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), ResponseError> {

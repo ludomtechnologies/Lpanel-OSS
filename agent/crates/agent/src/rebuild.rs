@@ -8,7 +8,7 @@ use std::{
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, RebuildInput, RebuildState},
+    validate::{self, DomainValidator, RebuildInput, RebuildState},
 };
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -221,6 +221,7 @@ fn index_desired<'a>(
         .collect();
 
     let mut desired = Desired::default();
+    let domains = DomainValidator::new(read_env);
     for site in &state.sites {
         check_deadline(deadline)?;
         let (suspended, account_php) = accounts.get_mut(site.user.as_str()).ok_or_else(|| {
@@ -235,7 +236,7 @@ fn index_desired<'a>(
             &site.domain,
             &site.aliases,
             &site.php,
-            &read_env,
+            &domains,
         )?;
         for name in templates.names() {
             if !desired.names.insert(name.to_owned()) {

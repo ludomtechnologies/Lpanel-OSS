@@ -32,12 +32,17 @@ const DOCROOT: &str = "home/alice/web/example.com/public_html";
 const SITE: &str = "home/alice/web/example.com";
 const VHOST: &str = "etc/nginx/lpanel/sites/example.com.conf";
 const RECIPE: &str = include_str!("../../recipes/fixtures/engine.toml");
+const JOOMLA_VERSION: &str = "5.4.10";
+const JOOMLA_ARCHIVE: &str = "Joomla_5.4.10-Stable-Full_Package.tar.gz";
+const JOOMLA_URL: &str = "https://github.com/joomla/joomla-cms/releases/download/5.4.10/Joomla_5.4.10-Stable-Full_Package.tar.gz";
 
 #[derive(Clone, Copy, Default)]
 enum Failure {
     #[default]
     None,
     Checksum,
+    JoomlaInstall,
+    JoomlaPrivatePaths,
     Nginx,
     WriterSymlink,
 }
@@ -138,21 +143,57 @@ impl CommandRunner for Runner {
                         assert!(argv.contains(&format!("--regid={}", owner.gid()).as_str()));
                         assert!(argv.contains(&"--max-time"));
                         let mut file = command.output_file().unwrap();
-                        if argv.last().unwrap().ends_with(".sha256") {
+                        let url = *argv.last().unwrap();
+                        let expected = if matches!(self.failure, Failure::Checksum) {
+                            HEXLOWER.encode(&[0; 32])
+                        } else {
+                            HEXLOWER.encode(digest(&SHA256, ARCHIVE).as_ref())
+                        };
+                        if url.ends_with(".sha256") {
                             assert!(argv.contains(&"--fsize=8192:8192"));
-                            let expected = if matches!(self.failure, Failure::Checksum) {
-                                HEXLOWER.encode(&[0; 32])
-                            } else {
-                                HEXLOWER.encode(digest(&SHA256, ARCHIVE).as_ref())
-                            };
                             writeln!(file, "{expected} *fixture.tar.gz")?;
+                        } else if url.starts_with("https://api.github.com") {
+                            assert_eq!(
+                                url,
+                                "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10"
+                            );
+                            assert!(argv.contains(&"--fsize=131072:131072"));
+                            write!(
+                                file,
+                                "{}",
+                                json!({
+                                    "draft": false,
+                                    "prerelease": false,
+                                    "assets": [{
+                                        "name": JOOMLA_ARCHIVE,
+                                        "browser_download_url": JOOMLA_URL,
+                                        "digest": format!("sha256:{expected}"),
+                                    }],
+                                })
+                            )?;
                         } else {
                             assert!(argv.contains(&"--fsize=134217728:134217728"));
+                            assert!(url == JOOMLA_URL || url.ends_with("/fixture.tar.gz"));
                             file.write_all(ARCHIVE)?;
                         }
                     } else if argv.contains(&"/usr/bin/tar") {
                         let archive =
                             argv[argv.iter().position(|arg| *arg == "--file").unwrap() + 1];
+                        let commands = self.calls.lock().unwrap();
+                        if let Some(download) = commands.iter().find(|command| {
+                            command.args.last().is_some_and(|arg| arg == JOOMLA_URL)
+                        }) {
+                            use std::os::unix::fs::FileExt;
+
+                            // Even a writer holding the old download descriptor cannot
+                            // replace the verified bytes that extraction opens.
+                            let download = download.output_file().unwrap();
+                            download.write_all_at(b"changed release archive", 0)?;
+                            let verified = fs::metadata(archive)?;
+                            assert_ne!(verified.ino(), download.metadata()?.ino());
+                            assert_eq!(verified.uid(), geteuid().as_raw());
+                            assert_eq!(verified.mode() & 0o777, 0o440);
+                        }
                         assert_eq!(fs::read(archive)?, ARCHIVE);
                         fs::create_dir(cwd.join("public"))?;
                         if geteuid().is_root() {
@@ -168,7 +209,70 @@ impl CommandRunner for Runner {
                         fs::remove_dir(cwd.join(argv.last().unwrap()))?;
                     } else {
                         assert!(argv.contains(&"/usr/bin/php"));
-                        if argv.contains(&"schedule:run") {
+                        if argv.contains(&"installation/joomla.php") {
+                            assert!(cwd.join("installation").is_dir());
+                            assert!(argv.contains(&"--site-name=example.com"));
+                            assert!(argv.contains(&"--admin-user=owner"));
+                            assert!(argv.contains(&"--admin-username=owner"));
+                            assert!(argv.contains(&"--admin-email=owner@example.net"));
+                            assert!(argv.contains(&"--db-type=mysqli"));
+                            assert!(argv.contains(&"--db-host=localhost"));
+                            assert!(argv.contains(&"--db-user=alice_store"));
+                            assert!(argv.contains(&"--db-name=alice_store"));
+                            let stdin =
+                                std::str::from_utf8(command.stdin_bytes().unwrap()).unwrap();
+                            let (admin, db) =
+                                stdin.trim_end_matches('\n').split_once('\n').unwrap();
+                            assert!(admin == PASSWORD);
+                            assert!(database::valid_operation_lock(db));
+                            assert!(
+                                !argv
+                                    .iter()
+                                    .any(|arg| arg.contains(db) || arg.contains(admin))
+                            );
+                            fs::write(cwd.join("configuration.php"), b"fixture")?;
+                            for (dir, file) in [
+                                ("administrator/logs", "install.log"),
+                                ("tmp", "install.tmp"),
+                            ] {
+                                fs::create_dir_all(cwd.join(dir))?;
+                                fs::write(cwd.join(dir).join(file), b"private fixture")?;
+                            }
+                            if matches!(self.failure, Failure::JoomlaInstall) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else if let Some([_, _, script]) = argv
+                            .windows(3)
+                            .find(|args| args[..2] == ["/usr/bin/php", "-r"])
+                        {
+                            // Model the relocation without running PHP in the test suite.
+                            assert!(script.contains(r#"$private = ".lpanel-joomla""#));
+                            assert!(script.contains("mkdir($private, 0700)"));
+                            assert!(script.contains(r#""log_path" => "administrator/logs""#));
+                            assert!(script.contains(r#""tmp_path" => "tmp""#));
+                            assert!(script.contains("rename($source, $destination)"));
+                            assert!(script.contains("chmod($destination, 0700)"));
+                            assert!(
+                                script.contains(r#""__DIR__ . " . var_export($paths[$key], true)"#)
+                            );
+                            let private = cwd.join(".lpanel-joomla");
+                            fs::create_dir(&private)?;
+                            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+                            for (source, name) in [("administrator/logs", "logs"), ("tmp", "tmp")] {
+                                if name == "tmp"
+                                    && matches!(self.failure, Failure::JoomlaPrivatePaths)
+                                {
+                                    output.status = ExitStatus::from_raw(1 << 8);
+                                    break;
+                                }
+                                let destination = private.join(name);
+                                fs::rename(cwd.join(source), &destination)?;
+                                fs::set_permissions(
+                                    destination,
+                                    fs::Permissions::from_mode(0o700),
+                                )?;
+                            }
+                        } else if argv.contains(&"schedule:run") {
                             let gate = {
                                 let mut pending = self.cron_gate.lock().unwrap();
                                 pending
@@ -450,6 +554,235 @@ fn params() -> AppInstallParams {
         },
     )
     .unwrap()
+}
+
+async fn install_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
+    let mut input = params();
+    input.version = JOOMLA_VERSION.into();
+    input.path = path.into();
+    super::run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn installs_joomla_in_the_recorded_subfolder_from_the_verified_copy() {
+    let fixture = Fixture::new(Failure::None);
+    let installed = install_joomla(&fixture, "/cms").await.unwrap();
+    assert_eq!(
+        installed,
+        json!({"app": "joomla", "version": JOOMLA_VERSION, "path": "/cms", "database": "alice_store"})
+    );
+    let dir = fixture.at(DOCROOT).join("cms");
+    assert!(dir.join("configuration.php").exists());
+    assert!(!dir.join("installation").exists());
+    assert!(fixture.at(DOCROOT).join("index.html").exists());
+    assert_eq!(fixture.database_present().await, (true, true));
+
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert_eq!(
+        fs::read_dir(fixture.at("home/.lpanel-appinstall"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    let receipt = fixture
+        .root
+        .path()
+        .join(manifest.with_extension("joomla").strip_prefix("/").unwrap());
+    assert!(receipt.is_file());
+    site::dispatch(
+        &fixture.ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!receipt.exists());
+}
+
+#[tokio::test]
+async fn joomla_protects_existing_log_and_temporary_files_on_publication() {
+    for path in ["/", "/apps/cms"] {
+        let fixture = Fixture::new(Failure::None);
+        let docroot = fixture.at(DOCROOT);
+        if path != "/" {
+            fs::create_dir(docroot.join("apps")).unwrap();
+            let metadata = fs::metadata(&docroot).unwrap();
+            if geteuid().is_root() {
+                chown(
+                    docroot.join("apps"),
+                    Some(metadata.uid()),
+                    Some(metadata.gid()),
+                )
+                .unwrap();
+            }
+        }
+        install_joomla(&fixture, path).await.unwrap();
+        let dir = docroot.join(path.trim_start_matches('/'));
+        assert!(!dir.join("administrator/logs").exists());
+        assert!(!dir.join("tmp").exists());
+        let private = dir.join(".lpanel-joomla");
+        for directory in [&private, &private.join("logs"), &private.join("tmp")] {
+            assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+        for file in ["logs/install.log", "tmp/install.tmp"] {
+            assert_eq!(fs::read(private.join(file)).unwrap(), b"private fixture");
+        }
+        let vhost = fs::read_to_string(fixture.at(VHOST)).unwrap();
+        let deny_hidden = vhost.find("location ~ /\\. {\n        deny all;").unwrap();
+        assert!(deny_hidden < vhost.find("fastcgi_pass").unwrap());
+    }
+}
+
+#[tokio::test]
+async fn joomla_update_fails_closed_before_running_commands_or_changing_live_state() {
+    let fixture = Fixture::new(Failure::None);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    fixture.runner.calls.lock().unwrap().clear();
+    let session = fixture.ops.database_session.as_ref().unwrap();
+    session.lock().await.statements.clear();
+    let config = fixture.at(DOCROOT).join("cms/configuration.php");
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    let snapshots = [
+        config,
+        fixture.at(VHOST),
+        fixture.at(manifest.strip_prefix("/").unwrap().to_str().unwrap()),
+    ]
+    .map(|file| {
+        let bytes = fs::read(&file).unwrap();
+        (file, bytes)
+    });
+
+    for path in ["/", "/cms"] {
+        let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
+        let error = joomla::update_with_env(
+            &fixture.ops,
+            params.as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            |_| Ok("panel.example.net".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            (path, error.code),
+            ("/", ErrorCode::NotFound) | ("/cms", ErrorCode::Conflict)
+        ));
+        if path == "/cms" {
+            assert!(error.message.contains("updates are disabled"));
+        }
+    }
+
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+    assert!(session.lock().await.statements.is_empty());
+    assert_eq!(fixture.database_present().await, (true, true));
+    for (file, bytes) in snapshots {
+        assert_eq!(fs::read(file).unwrap(), bytes);
+    }
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert_eq!(
+        fs::read_dir(fixture.at("home/.lpanel-appinstall"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn joomla_update_rpc_rejects_caller_supplied_package_metadata() {
+    let fixture = Fixture::new(Failure::None);
+    let request = br#"{
+        "id": "joomla-update",
+        "op": "appinstall.update",
+        "params": {
+            "site_id": {"user": "alice", "domain": "example.com"},
+            "path": "/cms",
+            "checksum_url": "https://example.net/checksum"
+        }
+    }"#;
+    let reply =
+        crate::dispatch_with_context(request, Instant::now() + INSTALL_TIMEOUT, &fixture.ops).await;
+    assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn joomla_install_rejects_bad_checksums_and_rolls_back_failed_installers() {
+    for failure in [Failure::Checksum, Failure::JoomlaInstall] {
+        let fixture = Fixture::new(failure);
+        let error = install_joomla(&fixture, "/").await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed));
+        let extracted = fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command.args.iter().any(|arg| arg == "/usr/bin/tar"));
+        assert_eq!(extracted, matches!(failure, Failure::JoomlaInstall));
+        assert_eq!(fixture.database_present().await, (false, false));
+        assert!(fixture.at(DOCROOT).join("index.html").is_file());
+        assert!(!fixture.at(DOCROOT).join("configuration.php").exists());
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_rolls_back_if_private_path_setup_fails() {
+    let fixture = Fixture::new(Failure::JoomlaPrivatePaths);
+    let original_vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert!(!fixture.at(DOCROOT).join("cms").exists());
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), original_vhost);
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    assert!(state::read(&fixture.ops.fs, &manifest).unwrap().is_none());
+}
+
+#[test]
+fn github_checksum_requires_a_stable_release_and_exact_asset() {
+    let digest = "a".repeat(64);
+    let asset = json!({
+        "name": JOOMLA_ARCHIVE,
+        "browser_download_url": JOOMLA_URL,
+        "digest": format!("sha256:{digest}"),
+    });
+    let mut release = json!({
+        "draft": false,
+        "prerelease": false,
+        "assets": [asset],
+    });
+    let checksum =
+        |release: &Value| github_asset_checksum(&release.to_string(), JOOMLA_ARCHIVE, JOOMLA_URL);
+    assert_eq!(checksum(&release), Some(digest.clone()));
+    release["prerelease"] = json!(true);
+    assert_eq!(checksum(&release), None);
+    release["prerelease"] = json!(false);
+    release["assets"] = json!([asset, asset]);
+    assert_eq!(checksum(&release), None);
+    release["assets"] = json!([asset]);
+    release["assets"][0]["digest"] = Value::Null;
+    assert_eq!(checksum(&release), None);
+    release["body"] = json!(format!("| [GNU Zip Archive]({JOOMLA_URL}) | `{digest}` |"));
+    assert_eq!(checksum(&release), Some(digest.clone()));
+    release["body"] = json!(format!(
+        "| [GNU Zip Archive]({JOOMLA_URL}) | `{digest}` |\n| [Conflicting archive]({JOOMLA_URL}) | `{digest}` |"
+    ));
+    assert_eq!(checksum(&release), None);
+    release["assets"][0] = asset;
+    release["assets"][0]["browser_download_url"] = json!("https://example.net/other.tar.gz");
+    assert_eq!(checksum(&release), None);
 }
 
 #[tokio::test]
