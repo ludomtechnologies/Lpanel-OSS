@@ -419,13 +419,32 @@ pub fn site_delete_params<'a>(
     site_identity(params, passwd_path)
 }
 
-pub fn ssl_issue_params<'a>(
+pub fn ssl_site_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
-) -> Result<(&'a str, String), ResponseError> {
-    let (user, name) = site_delete_params(params, passwd_path)?;
-    Ok((user, domain_with_env(name, read_env)?))
+) -> Result<(&'a str, String, Option<&'a str>), ResponseError> {
+    let attempt = params
+        .get("attempt_id")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| {
+                    id.len() == 32
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .ok_or_else(|| invalid("attempt_id: expected 32 lowercase hex digits"))
+        })
+        .transpose()?;
+    if params.len() != 2 + usize::from(attempt.is_some()) {
+        return Err(invalid(
+            "expected only user, domain and optional attempt_id parameters",
+        ));
+    }
+    let (user, name) = site_identity(params, passwd_path)?;
+    Ok((user, domain_with_env(name, read_env)?, attempt))
 }
 
 pub fn ssl_renew_due_params(params: &Map<String, Value>) -> Result<(), ResponseError> {

@@ -172,7 +172,7 @@ class Certificate(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     site_id: Mapped[int] = mapped_column(ForeignKey("sites.id"), unique=True)
-    expires_at: Mapped[datetime]
+    expires_at: Mapped[datetime | None]
     last_error: Mapped[str | None]
 
 

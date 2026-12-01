@@ -17,6 +17,8 @@ use crate::{
 
 const TLS_DIR: &str = "/etc/lpanel/ssl/example.com";
 const EXPIRY: OffsetDateTime = datetime!(2099-06-15 12:34:56 UTC);
+const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
+const OTHER_ATTEMPT: &str = "fedcba9876543210fedcba9876543210";
 
 fn assert_no_key_snapshots(fixture: &Fixture) {
     let snapshots = fixture.path("var/lib/lpanel/backups/config");
@@ -102,6 +104,32 @@ async fn issue(fixture: &Fixture) -> Result<Value, ResponseError> {
     issue_with_ops(&fixture.ops, "EXAMPLE.COM").await
 }
 
+async fn tracked_rpc(ops: &Operations, op: &str, attempt: &str) -> Result<Value, ResponseError> {
+    let params = json!({"user": "alice", "domain": "example.com", "attempt_id": attempt});
+    let params = params.as_object().unwrap();
+    let deadline = Instant::now() + CONFIG_TIMEOUT;
+    match op {
+        "ssl.prepare_issue" => {
+            crate::site::ssl::prepare_issue_with_env(ops, params, deadline, original_system_domains)
+                .await
+        }
+        "ssl.issue" => {
+            crate::site::ssl::dispatch_with_env(ops, params, deadline, original_system_domains)
+                .await
+        }
+        "ssl.recover_issue" => {
+            crate::site::ssl::recover_issue_with_env(ops, params, deadline, original_system_domains)
+                .await
+        }
+        _ => panic!("unexpected test RPC {op}"),
+    }
+}
+
+async fn tracked_issue(fixture: &Fixture, attempt: &str) -> Result<Value, ResponseError> {
+    tracked_rpc(&fixture.ops, "ssl.prepare_issue", attempt).await?;
+    tracked_rpc(&fixture.ops, "ssl.issue", attempt).await
+}
+
 async fn issue_with_ops(ops: &Operations, domain: &str) -> Result<Value, ResponseError> {
     crate::site::ssl::dispatch_with_env(
         ops,
@@ -179,7 +207,7 @@ async fn installs_certificate_after_migrating_http01_and_removes_it_on_site_dele
         original.replace("/var/lib/lpanel-acme", "/var/lib/lpanel/acme"),
     )
     .unwrap();
-    let result = issue(&fixture).await.unwrap();
+    let result = tracked_issue(&fixture, ATTEMPT).await.unwrap();
     assert_eq!(result, json!({"expires_at": "2099-06-15T12:34:56Z"}));
     assert_eq!(
         *issuer.orders.lock().unwrap(),
@@ -191,6 +219,7 @@ async fn installs_certificate_after_migrating_http01_and_removes_it_on_site_dele
     let directory = fixture.path(TLS_DIR);
     let cert = directory.join(TLS_CERT_FILE);
     let key = directory.join(TLS_KEY_FILE);
+    let receipt = directory.join("issue-receipt");
     assert!(vhost.contains(&format!("ssl_certificate {TLS_DIR}/{TLS_CERT_FILE};")));
     assert!(vhost.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
     assert!(
@@ -201,6 +230,38 @@ async fn installs_certificate_after_migrating_http01_and_removes_it_on_site_dele
     let metadata = fs::metadata(&key).unwrap();
     assert_eq!(metadata.mode() & 0o777, 0o600);
     assert_eq!(metadata.uid(), geteuid().as_raw());
+    assert_eq!(fs::metadata(&receipt).unwrap().mode() & 0o777, 0o600);
+    // A new agent process has no preparation or order reservations.
+    let restarted = Operations::new(
+        fixture.ops.fs.clone(),
+        fixture.runner.clone(),
+        Default::default(),
+    );
+    assert_eq!(
+        tracked_rpc(&restarted, "ssl.recover_issue", ATTEMPT)
+            .await
+            .unwrap(),
+        result
+    );
+    assert_eq!(tracked_issue(&fixture, ATTEMPT).await.unwrap(), result);
+    assert_eq!(issuer.orders.lock().unwrap().len(), 1);
+    assert_eq!(
+        tracked_rpc(&restarted, "ssl.recover_issue", OTHER_ATTEMPT)
+            .await
+            .unwrap(),
+        json!({"expires_at": null})
+    );
+    let identity = json!({"user": "alice", "domain": "example.com"});
+    let legacy = crate::site::ssl::recover_issue_with_env(
+        &restarted,
+        identity.as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy["expires_at"], result["expires_at"]);
+    assert!(legacy["installed_at"].is_string());
     assert!(
         fixture
             .ops
@@ -213,6 +274,7 @@ async fn installs_certificate_after_migrating_http01_and_removes_it_on_site_dele
     fixture.delete("example.com").await.unwrap();
     assert!(!cert.exists());
     assert!(!key.exists());
+    assert!(!receipt.exists());
     assert!(!fixture.path(VHOST).exists());
     assert!(fixture.path(DOCROOT).join("index.html").is_file());
 }
@@ -252,16 +314,17 @@ async fn failed_reissue_and_delete_restore_the_existing_pair() {
     );
     use_faked_issuer(&mut fixture);
     fixture.create("example.com", &[]).await.unwrap();
-    issue(&fixture).await.unwrap();
+    tracked_issue(&fixture, ATTEMPT).await.unwrap();
 
     let directory = fixture.path(TLS_DIR);
     let paths = [
         fixture.path(VHOST),
         directory.join(TLS_CERT_FILE),
         directory.join(TLS_KEY_FILE),
+        directory.join("issue-receipt"),
     ];
     let original = paths.each_ref().map(|path| fs::read(path).unwrap());
-    let error = issue(&fixture).await.unwrap_err();
+    let error = tracked_issue(&fixture, OTHER_ATTEMPT).await.unwrap_err();
     assert!(
         matches!(error.code, ErrorCode::ConfigTestFailed),
         "{error:?}"
@@ -283,6 +346,52 @@ async fn failed_reissue_and_delete_restore_the_existing_pair() {
     assert_eq!(fs::metadata(&paths[2]).unwrap().mode() & 0o777, 0o600);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_no_key_snapshots(&fixture);
+}
+
+#[tokio::test]
+async fn recovery_cancels_prepared_requests_and_waits_for_active_issuance() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
+    fixture.create("example.com", &[]).await.unwrap();
+    let issuer = set_issuer(&mut fixture, Some(OrderPause::default()));
+    tracked_rpc(&fixture.ops, "ssl.prepare_issue", ATTEMPT)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked_rpc(&fixture.ops, "ssl.recover_issue", ATTEMPT)
+            .await
+            .unwrap(),
+        json!({"expires_at": null})
+    );
+    let error = tracked_rpc(&fixture.ops, "ssl.issue", ATTEMPT)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(issuer.orders.lock().unwrap().is_empty());
+
+    let ops = fixture.ops.clone();
+    let issue = tokio::spawn(async move {
+        tracked_rpc(&ops, "ssl.prepare_issue", OTHER_ATTEMPT)
+            .await
+            .unwrap();
+        tracked_rpc(&ops, "ssl.issue", OTHER_ATTEMPT).await
+    });
+    let pause = issuer.pause.as_ref().unwrap();
+    timeout(CONFIG_TIMEOUT, pause.started.notified())
+        .await
+        .unwrap();
+    let error = tracked_rpc(&fixture.ops, "ssl.recover_issue", OTHER_ATTEMPT)
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    pause.resume.notify_one();
+    let result = issue.await.unwrap().unwrap();
+    assert_eq!(
+        tracked_rpc(&fixture.ops, "ssl.recover_issue", OTHER_ATTEMPT)
+            .await
+            .unwrap(),
+        result
+    );
+    assert_eq!(issuer.orders.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -963,6 +1072,9 @@ async fn ssl_issue_rejects_caller_aliases_and_another_accounts_site() {
     for request in [
         br#"{"id":"ssl","op":"ssl.issue","params":{"user":"alice","domain":"example.com","aliases":["other.example.com"]}}"#.as_slice(),
         br#"{"id":"ssl","op":"ssl.issue","params":{"user":"alice","domain":"../example.com"}}"#.as_slice(),
+        br#"{"id":"ssl","op":"ssl.issue","params":{"user":"alice","domain":"example.com","attempt_id":"../invalid"}}"#.as_slice(),
+        br#"{"id":"ssl","op":"ssl.prepare_issue","params":{"user":"alice","domain":"example.com","attempt_id":"/invalid"}}"#.as_slice(),
+        br#"{"id":"ssl","op":"ssl.recover_issue","params":{"user":"alice","domain":"example.com","attempt_id":null}}"#.as_slice(),
     ] {
         let reply = crate::dispatch_with_context(request, Instant::now() + CONFIG_TIMEOUT, &fixture.ops).await;
         assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));

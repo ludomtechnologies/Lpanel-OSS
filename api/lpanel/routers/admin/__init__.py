@@ -3,12 +3,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 
 from lpanel.models import User
+from lpanel.routers.admin import sites
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+router.include_router(sites.router)
 
 
 @router.get("/me")

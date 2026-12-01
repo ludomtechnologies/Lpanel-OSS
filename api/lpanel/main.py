@@ -2,6 +2,7 @@ import asyncio
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
@@ -16,8 +17,10 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client
 from lpanel.routers.dependencies import has_host
-from lpanel.services import mailer
+from lpanel.services import mailer, ssl
 from lpanel.services.jobs import JobHandler, run_worker
+
+JOB_SHUTDOWN_GRACE = 5.0
 
 
 def create_app(
@@ -28,12 +31,25 @@ def create_app(
     settings = Settings() if settings is None else settings
     engine = create_db_engine(settings.db_url)
     database_path = db_path(settings.db_url)
-    handlers = dict(job_handlers or {})
+    agent = AgentClient(settings.agent_socket)
+    recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
+    handlers: dict[str, JobHandler] = {ssl.ISSUE: partial(ssl.issue, agent, engine)}
+    handlers.update(job_handlers or {})
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
-        worker = asyncio.create_task(run_worker(engine, database_path, handlers, stop))
+        worker = asyncio.create_task(
+            run_worker(
+                engine,
+                database_path,
+                handlers,
+                stop,
+                recovery_handlers={
+                    ssl.ISSUE: partial(ssl.recover, recovery_agent, engine)
+                },
+            )
+        )
         mail_worker = asyncio.create_task(
             mailer.run_worker(engine, database_path, settings, stop)
         )
@@ -41,11 +57,21 @@ def create_app(
             yield
         finally:
             stop.set()
-            await asyncio.gather(worker, mail_worker)
+            # Give the current job time to finish. Cancellation closes the
+            # SSL RPC and leaves the running job for startup reconciliation.
+            grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
+            try:
+                async with grace:
+                    await worker
+            except TimeoutError:
+                if not grace.expired():
+                    raise
+            finally:
+                await mail_worker
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
-    app.state.agent = AgentClient(settings.agent_socket)
+    app.state.agent = agent
     app.state.db = engine
     app.include_router(auth.router)
     app.include_router(admin.router)
