@@ -147,6 +147,10 @@ async fn signs_both_node_key_types_with_a_server_only_certificate() {
         assert!(eku.server_auth);
         assert!(!eku.client_auth);
         assert!(cert.validity().is_valid());
+        assert!(
+            cert.validity().not_before.to_datetime()
+                < OffsetDateTime::now_utc() - Duration::minutes(4)
+        );
         assert_eq!(
             cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp(),
             Duration::days(730).whole_seconds(),
@@ -159,6 +163,73 @@ async fn signs_both_node_key_types_with_a_server_only_certificate() {
         let (_, second_cert) = X509Certificate::from_der(&der).unwrap();
         assert_ne!(cert.raw_serial(), second_cert.raw_serial());
     }
+}
+
+#[tokio::test]
+async fn signs_a_compressed_p256_csr_and_issues_an_uncompressed_certificate_key() {
+    let ca = TestCa::new();
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr = subject_params(COMMON_NAME).serialize_request(&key).unwrap();
+    let (info, algorithm, _) = AnyRef::from_der(csr.der())
+        .unwrap()
+        .sequence(|reader| {
+            Ok::<_, der::Error>((
+                reader.decode::<AnyRef>()?,
+                reader.decode::<AnyRef>()?,
+                reader.decode::<BitStringRef>()?,
+            ))
+        })
+        .unwrap();
+    let info = info
+        .sequence(|reader| {
+            let version: AnyRef = reader.decode()?;
+            let subject: AnyRef = reader.decode()?;
+            let mut spki: pkcs8::spki::SubjectPublicKeyInfoRef = reader.decode()?;
+            let attributes: AnyRef = reader.decode()?;
+            let point = p256::PublicKey::from_sec1_bytes(key.der_bytes())
+                .unwrap()
+                .to_encoded_point(true);
+            spki.subject_public_key = BitStringRef::from_bytes(point.as_bytes())?;
+            let fields = [
+                version.to_der()?,
+                subject.to_der()?,
+                spki.to_der()?,
+                attributes.to_der()?,
+            ]
+            .concat();
+            AnyRef::new(Tag::Sequence, &fields)?.to_der()
+        })
+        .unwrap();
+    let random = SystemRandom::new();
+    let signer = signature::EcdsaKeyPair::from_pkcs8(
+        &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        key.serialized_der(),
+        &random,
+    )
+    .unwrap();
+    let signature = signer.sign(&random, &info).unwrap();
+    let fields = [
+        info,
+        algorithm.to_der().unwrap(),
+        BitStringRef::from_bytes(signature.as_ref())
+            .unwrap()
+            .to_der()
+            .unwrap(),
+    ]
+    .concat();
+    let csr = AnyRef::new(Tag::Sequence, &fields)
+        .unwrap()
+        .to_der()
+        .unwrap();
+    let pem = pem_rfc7468::encode_string("CERTIFICATE REQUEST", pem_rfc7468::LineEnding::LF, &csr)
+        .unwrap();
+
+    let reply = sign(&mut ca.connect(), &pem).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (_, der) =
+        pem_rfc7468::decode_vec(reply["result"]["cert_pem"].as_str().unwrap().as_bytes()).unwrap();
+    let (_, cert) = X509Certificate::from_der(&der).unwrap();
+    assert_eq!(cert.public_key().raw, key.subject_public_key_info());
 }
 
 #[tokio::test]

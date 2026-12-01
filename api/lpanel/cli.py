@@ -206,6 +206,9 @@ class _RenewalSettings(BaseSettings):
     agent_socket: str = "/run/lpanel/agent.sock"
 
 
+SSL_RENEW_REPLY_TIMEOUT_SECONDS = 6 * 60 * 60
+
+
 @ssl.command()
 def renew() -> None:
     """Renew hosted-site certificates due within 30 days."""
@@ -226,8 +229,7 @@ def renew() -> None:
                         raise
                     sleep(0.25)
             client.sendall(json.dumps(request).encode() + b"\n")
-            # The agent bounds each order independently and replies after the batch.
-            client.settimeout(None)
+            client.settimeout(SSL_RENEW_REPLY_TIMEOUT_SECONDS)
             with client.makefile("rb") as stream:
                 line = stream.readline()
             if not line.endswith(b"\n"):

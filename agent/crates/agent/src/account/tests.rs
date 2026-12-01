@@ -1850,9 +1850,16 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
         3
     );
     assert!(fixture.path(RECORD).exists());
+    assert!(matches!(
+        read_account(&fixture.ops.fs, Path::new(RECORD))
+            .unwrap()
+            .unwrap()
+            .database_cleanup_progress,
+        mariadb::CleanupProgress::GrantsVerified
+    ));
     {
         let session = database.lock().await;
-        assert!(session.locked && !session.login && !session.schema);
+        assert!(session.locked && !session.login && !session.schema && session.grants.is_empty());
     }
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_none());
@@ -1865,6 +1872,47 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
     );
     let calls = fixture.calls();
     let sql_calls = database.lock().await.statements.clone();
+    database.lock().await.unavailable = true;
+
+    let reply = fixture.call("account.delete", params).await;
+    assert_eq!(reply["result"]["deleted"], true, "{reply}");
+    assert_eq!(fixture.calls(), calls);
+    assert_eq!(database.lock().await.statements, sql_calls);
+    assert!(!fixture.path(QUARANTINE).exists());
+    assert!(!fixture.path(RECORD).exists());
+}
+
+#[tokio::test]
+async fn account_delete_rechecks_legacy_completion_for_residual_grants() {
+    let fixture = Fixture::new([0]);
+    fixture.create().await;
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    let legacy_grant = ("reporting", "alice\\_store");
+    database.lock().await.grants.insert(legacy_grant);
+    let params = json!({"user": "alice"});
+    let reply = fixture.call("account.delete", params.clone()).await;
+    assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+
+    // Simulate an older agent recording completion despite the residual grant.
+    let path = Path::new(RECORD);
+    let mut account = read_account(&fixture.ops.fs, path).unwrap().unwrap();
+    account.database_cleanup_progress = mariadb::CleanupProgress::Complete;
+    fixture
+        .ops
+        .fs
+        .write_atomic(path, &encode(&account).unwrap(), 0o600, agent_owner())
+        .unwrap();
+    let calls = fixture.calls();
+    let sql_calls = database.lock().await.statements.clone();
+    let reply = fixture.call("account.delete", params.clone()).await;
+    assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        "username has unresolved databases, logins or grants"
+    );
+    assert!(fixture.path(RECORD).exists());
+    assert_eq!(database.lock().await.statements, sql_calls);
+    database.lock().await.grants.remove(&legacy_grant);
 
     let reply = fixture.call("account.delete", params).await;
     assert_eq!(reply["result"]["deleted"], true, "{reply}");

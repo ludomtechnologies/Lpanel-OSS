@@ -17,7 +17,7 @@ use instant_acme::{
     Account, AccountBuilder, AuthorizationStatus, ChallengeType, Identifier, Key, LetsEncrypt,
     NewOrder, Order, OrderStatus, RetryPolicy,
 };
-use lpanel_proto::{ResponseError, validate};
+use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::{
     errno::Errno,
     fcntl::{Flock, FlockArg},
@@ -33,7 +33,10 @@ use tokio::{
     task::spawn_blocking,
     time::{Instant, sleep_until, timeout_at},
 };
-use x509_parser::{extensions::GeneralName, pem::parse_x509_pem};
+use x509_parser::{
+    extensions::GeneralName,
+    prelude::{FromDer, X509Certificate},
+};
 use zeroize::Zeroizing;
 
 pub use crate::fs_root::acme::StagedCertificate;
@@ -42,6 +45,7 @@ use crate::fs_root::{FsRoot, Owner, acme::HttpChallenges};
 const ACCOUNT_DIR: &str = "/var/lib/lpanel-agent/acme/accounts";
 const MAX_ACCOUNT_KEY_BYTES: u64 = 1024;
 const ACCOUNT_LOCK_RETRY: Duration = Duration::from_millis(50);
+const MAX_CERTIFICATE_NAMES: usize = 100;
 const DEFAULT_DIRECTORY: LetsEncrypt = if cfg!(any(test, debug_assertions)) {
     LetsEncrypt::Staging
 } else {
@@ -49,6 +53,10 @@ const DEFAULT_DIRECTORY: LetsEncrypt = if cfg!(any(test, debug_assertions)) {
 };
 
 pub trait AcmeIssuer: Send + Sync {
+    fn check_name_count(&self, count: usize) -> Result<(), ResponseError> {
+        check_name_count(count)
+    }
+
     fn issue<'a>(
         &'a self,
         domains: &'a [String],
@@ -239,6 +247,15 @@ impl InstantAcme {
 }
 
 impl AcmeIssuer for InstantAcme {
+    fn check_name_count(&self, count: usize) -> Result<(), ResponseError> {
+        if [LetsEncrypt::Production.url(), LetsEncrypt::Staging.url()]
+            .contains(&self.directory_url.as_str())
+        {
+            check_name_count(count)?;
+        }
+        Ok(())
+    }
+
     fn issue<'a>(
         &'a self,
         domains: &'a [String],
@@ -246,9 +263,23 @@ impl AcmeIssuer for InstantAcme {
     ) -> Pin<Box<dyn Future<Output = Result<StagedCertificate, AcmeError>> + Send + 'a>> {
         Box::pin(async move {
             let names = certificate_names(domains, validate::domain)?;
+            self.check_name_count(names.len())
+                .map_err(AcmeError::Names)?;
             self.issue_with(names, deadline, Account::builder).await
         })
     }
+}
+
+fn check_name_count(count: usize) -> Result<(), ResponseError> {
+    if count > MAX_CERTIFICATE_NAMES {
+        return Err(ResponseError::new(
+            ErrorCode::Validation,
+            format!(
+                "a certificate can cover at most {MAX_CERTIFICATE_NAMES} names including the primary domain"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn certificate_names(
@@ -308,11 +339,17 @@ fn verify_leaf(
     key: &KeyPair,
     names: &BTreeSet<String>,
 ) -> Result<OffsetDateTime, AcmeError> {
-    let (_, leaf) = parse_x509_pem(chain.as_bytes()).map_err(|_| AcmeError::Certificate)?;
-    if leaf.label != "CERTIFICATE" {
+    let (leaf, mut remaining) = certificate_pem(chain)?;
+    let leaf = parse_certificate(&leaf)?;
+    while !remaining.trim_ascii().is_empty() {
+        let (der, rest) = certificate_pem(remaining)?;
+        parse_certificate(&der)?;
+        remaining = rest;
+    }
+    let expiry = leaf.validity().not_after.to_datetime();
+    if expiry <= OffsetDateTime::now_utc() {
         return Err(AcmeError::Certificate);
     }
-    let leaf = leaf.parse_x509().map_err(|_| AcmeError::Certificate)?;
     let san = leaf
         .subject_alternative_name()
         .map_err(|_| AcmeError::Certificate)?
@@ -333,7 +370,27 @@ fn verify_leaf(
     {
         return Err(AcmeError::Certificate);
     }
-    Ok(leaf.validity().not_after.to_datetime())
+    Ok(expiry)
+}
+
+fn certificate_pem(chain: &str) -> Result<(Vec<u8>, &str), AcmeError> {
+    const END: &str = "-----END CERTIFICATE-----";
+    let chain = chain.trim_ascii_start();
+    let end = chain.find(END).ok_or(AcmeError::Certificate)? + END.len();
+    let (pem, rest) = chain.split_at(end);
+    let ("CERTIFICATE", der) =
+        pem_rfc7468::decode_vec(pem.as_bytes()).map_err(|_| AcmeError::Certificate)?
+    else {
+        return Err(AcmeError::Certificate);
+    };
+    Ok((der, rest))
+}
+
+fn parse_certificate(der: &[u8]) -> Result<X509Certificate<'_>, AcmeError> {
+    let ([], cert) = X509Certificate::from_der(der).map_err(|_| AcmeError::Certificate)? else {
+        return Err(AcmeError::Certificate);
+    };
+    Ok(cert)
 }
 
 #[cfg(test)]

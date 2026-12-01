@@ -3,8 +3,9 @@ use std::{collections::HashSet, fmt::Display, io::Read, path::Path};
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use lpanel_proto::{ErrorCode, ResponseError};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use pkcs8::der::{
-    self, Decode as _, Reader, SliceReader, Tag, TagNumber, Tagged,
+    self, Decode as _, Encode as _, Reader, SliceReader, Tag, TagNumber, Tagged,
     asn1::{AnyRef, BitStringRef, OctetStringRef, SetOfRef},
 };
 use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument};
@@ -15,6 +16,7 @@ use rcgen::{
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
+    signature::{self, UnparsedPublicKey, VerificationAlgorithm},
 };
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -33,6 +35,7 @@ mod tests;
 const CA_CERT: &str = "/etc/lpanel/pki/ca.pem";
 const CA_KEY: &str = "/etc/lpanel/pki/ca.key";
 const MAX_PEM_BYTES: u64 = 16 * 1024;
+const NODE_CLOCK_SKEW: Duration = Duration::minutes(5);
 const CSR_ATTRIBUTES: Tag = Tag::ContextSpecific {
     constructed: true,
     number: TagNumber(0),
@@ -74,7 +77,7 @@ pub(crate) fn sign_node_csr(
         .map_err(|_| internal("cannot generate certificate serial number"))?;
     serial[0] = (serial[0] & 0x7f) | 0x40; // Keep the serial positive and nonzero.
 
-    let not_before = OffsetDateTime::now_utc();
+    let not_before = OffsetDateTime::now_utc() - NODE_CLOCK_SKEW;
     let mut subject = DistinguishedName::new();
     subject.push(DnType::CommonName, common_name);
     let mut params = CertificateParams::new(vec![common_name.to_owned()])
@@ -118,30 +121,54 @@ fn validate_csr(common_name: &str, csr_pem: &str) -> Result<SubjectPublicKeyInfo
     }
 
     let key_error = || invalid_csr("expected an EC P-256 or Ed25519 public key");
-    let public_key =
+    let mut public_key =
         SubjectPublicKeyInfo::from_der(info.subject_pki.raw).map_err(|_| key_error())?;
     let sig_oid = &csr.signature_algorithm.algorithm;
-    let matching_signature = if public_key.algorithm() == &PKCS_ECDSA_P256_SHA256 {
-        sig_oid == &OID_SIG_ECDSA_WITH_SHA256 || sig_oid == &OID_SIG_ECDSA_WITH_SHA384
+    let verifier: &dyn VerificationAlgorithm = if public_key.algorithm() == &PKCS_ECDSA_P256_SHA256
+    {
+        if public_key.der_bytes().len() == 33 {
+            public_key = uncompress_p256_key(info.subject_pki.raw, public_key.der_bytes())
+                .ok_or_else(key_error)?;
+        }
+        if sig_oid == &OID_SIG_ECDSA_WITH_SHA256 {
+            &signature::ECDSA_P256_SHA256_ASN1
+        } else if sig_oid == &OID_SIG_ECDSA_WITH_SHA384 {
+            &signature::ECDSA_P256_SHA384_ASN1
+        } else {
+            return Err(invalid_csr("invalid request signature algorithm"));
+        }
     } else if public_key.algorithm() == &PKCS_ED25519 {
         if !valid_ed25519_key(public_key.der_bytes()) {
             return Err(invalid_csr("invalid Ed25519 public key"));
         }
-        sig_oid == &OID_SIG_ED25519
+        if sig_oid != &OID_SIG_ED25519 {
+            return Err(invalid_csr("invalid request signature algorithm"));
+        }
+        &signature::ED25519
     } else {
         return Err(key_error());
     };
-    if !matching_signature
-        || csr.signature_algorithm.parameters.is_some()
+    if csr.signature_algorithm.parameters.is_some()
         || info.subject_pki.subject_public_key.unused_bits != 0
         || csr.signature_value.unused_bits != 0
-        || csr.verify_signature().is_err()
+        || UnparsedPublicKey::new(verifier, public_key.der_bytes())
+            .verify(info.raw, csr.signature_value.as_ref())
+            .is_err()
     {
         return Err(invalid_csr("invalid request signature"));
     }
 
     validate_requested_extensions(info.raw)?;
     Ok(public_key)
+}
+
+fn uncompress_p256_key(spki: &[u8], compressed: &[u8]) -> Option<SubjectPublicKeyInfo> {
+    let point = p256::PublicKey::from_sec1_bytes(compressed)
+        .ok()?
+        .to_encoded_point(false);
+    let mut spki = pkcs8::spki::SubjectPublicKeyInfoRef::from_der(spki).ok()?;
+    spki.subject_public_key = BitStringRef::from_bytes(point.as_bytes()).ok()?;
+    SubjectPublicKeyInfo::from_der(&spki.to_der().ok()?).ok()
 }
 
 fn valid_ed25519_key(bytes: &[u8]) -> bool {

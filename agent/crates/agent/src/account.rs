@@ -636,11 +636,15 @@ async fn finish_deletion(
     }
     let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
     let sql = async {
-        if !matches!(account.database_cleanup_progress, CleanupProgress::Complete) {
-            mariadb::cleanup_account(ops, user, lock, deadline).await?;
-            write_progress(&mut account, CleanupProgress::Complete)?;
+        match account.database_cleanup_progress {
+            CleanupProgress::GrantsVerified => return Ok(()),
+            CleanupProgress::Complete => {
+                // Older agents could record completion despite residual grants.
+                mariadb::check_namespace_available(ops, user, deadline).await?;
+            }
+            _ => mariadb::cleanup_account(ops, user, lock, deadline).await?,
         }
-        Ok::<_, ResponseError>(())
+        write_progress(&mut account, CleanupProgress::GrantsVerified)
     };
     let (sql, home) = tokio::join!(sql, home);
     sql?;

@@ -11,7 +11,8 @@ User=lpanel
 Group=lpanel
 EnvironmentFile=/etc/lpanel/lpanel.conf
 ExecStart=/opt/lpanel/current/venv/bin/lpanel ssl renew
-TimeoutStartSec=infinity
+# Leave the next daily timer run available if a batch never returns.
+TimeoutStartSec=6h
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

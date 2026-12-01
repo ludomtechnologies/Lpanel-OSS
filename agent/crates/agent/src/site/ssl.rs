@@ -368,7 +368,7 @@ pub(crate) async fn set_aliases(
 
 enum AliasUpdate {
     Reissue(Site),
-    Config(Box<ConfigTxn>),
+    Config(Option<Box<ConfigTxn>>),
 }
 
 pub(super) async fn set_aliases_with_env(
@@ -406,15 +406,16 @@ pub(super) async fn set_aliases_with_env(
                             .filter(|alias| !old_aliases.contains(*alias))
                             .map(String::as_str),
                     )?;
-                    AliasUpdate::Config(Box::new(prepare_aliases(
-                        &fs, user, &domain, &aliases, normal, page,
-                    )?))
+                    AliasUpdate::Config(
+                        prepare_aliases(&fs, user, &domain, &aliases, normal, page)?.map(Box::new),
+                    )
                 };
             Ok::<_, ResponseError>((aliases, reissue))
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
         match reissue {
+            AliasUpdate::Config(None) => (),
             AliasUpdate::Reissue(site) => {
                 let slot = ops.issuance_reservations.acquire_slot()?;
                 let order =
@@ -424,7 +425,7 @@ pub(super) async fn set_aliases_with_env(
                 drop(guard);
                 order.install(&ops, None).await?;
             }
-            AliasUpdate::Config(txn) => {
+            AliasUpdate::Config(Some(txn)) => {
                 txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                     .await
                     .map_err(config_error)?;
@@ -464,12 +465,13 @@ impl<'a> Order<'a> {
             .chain(aliases.unwrap_or(&site.names[1..]))
             .cloned()
             .collect::<Vec<_>>();
-        let reservation = ops.issuance_reservations.reserve(&names)?;
         let issuer = ops
             .acme
             .as_ref()
             .map_err(|error| acme_error(error))?
             .clone();
+        issuer.check_name_count(names.len())?;
+        let reservation = ops.issuance_reservations.reserve(&names)?;
         let fs = ops.fs.clone();
         let (site, webroot_update) = tokio::task::spawn_blocking(move || {
             let update = if site.live {

@@ -475,9 +475,14 @@ fn prepare_php_switch(
         return Ok(Some(txn));
     }
     if !php_binary_exists(fs, &old.version)? {
-        return Err(conflict(
-            "the source PHP-FPM pool has no installed validator",
-        ));
+        txn.check_uninstalled_php_pool(user, old.version);
+        let probe = txn.stage_php_probe(php).map_err(fs_error)?;
+        txn.stage(&new.path, new.contents, 0o644, agent_owner())
+            .map_err(fs_error)?;
+        txn.stage_removal(&old.path).map_err(fs_error)?;
+        txn.test_php_switch(php_test(php));
+        apply_php_pool(&mut txn, &new.path, php, "reload", probe.as_deref())?;
+        return Ok(Some(txn));
     }
     let old_probe = txn.stage_php_probe(&old.version).map_err(fs_error)?;
     let new_probe = txn.stage_php_probe(php).map_err(fs_error)?;
@@ -529,15 +534,35 @@ fn prepare_aliases(
     aliases: &[String],
     site: &Vhost,
     suspended: Option<&Vhost>,
-) -> Result<ConfigTxn, ResponseError> {
+) -> Result<Option<ConfigTxn>, ResponseError> {
     let mut rendered = render_vhost(fs, user, domain, aliases, false)?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
+    let page_config = suspended
+        .map(|_| render_vhost(fs, user, domain, aliases, true))
+        .transpose()?;
+    let unchanged = |path: &Path, contents: &str| -> Result<bool, ResponseError> {
+        let mut existing = Vec::new();
+        fs.open_trusted_file(path, 0o022)
+            .and_then(|file| {
+                file.take(contents.len() as u64 + 1)
+                    .read_to_end(&mut existing)
+            })
+            .map_err(fs_error)?;
+        Ok(existing == contents.as_bytes())
+    };
+    if unchanged(&site.path, &rendered.contents)?
+        && match suspended.zip(page_config.as_ref()) {
+            Some((page, config)) => unchanged(&page.path, &config.contents)?,
+            None => true,
+        }
+    {
+        return Ok(None);
+    }
     let mut txn = ConfigTxn::new(fs.clone());
     // Suspension retains the normal vhost under .off for later reactivation.
     txn.stage(&site.path, rendered.contents, 0o644, agent_owner())
         .map_err(fs_error)?;
-    if let Some(page) = suspended {
-        let rendered = render_vhost(fs, user, domain, aliases, true)?;
+    if let Some((page, rendered)) = suspended.zip(page_config) {
         txn.stage(&page.path, rendered.contents, 0o644, agent_owner())
             .map_err(fs_error)?;
         txn.nginx_alias_update();
@@ -549,7 +574,7 @@ fn prepare_aliases(
         test_nginx(&mut txn);
         add_nginx_apply(&mut txn, &site.path, "reload")?;
     }
-    Ok(txn)
+    Ok(Some(txn))
 }
 
 fn unique_names<'a>(

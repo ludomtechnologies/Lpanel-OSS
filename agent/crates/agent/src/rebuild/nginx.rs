@@ -143,13 +143,67 @@ fn has_glob(bytes: &[u8]) -> bool {
     bytes.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['))
 }
 
-fn includes(
+fn includes(path: &Path, bytes: &[u8], deadline: Instant) -> Result<Vec<Vec<u8>>, ResponseError> {
+    let mut paths = Vec::new();
+    directives(path, bytes, deadline, |words, delimiter| {
+        if words.first().is_some_and(|word| *word == b"include") {
+            if delimiter != b';' || words.len() != 2 || words[1].is_empty() {
+                return Err(include_error(path, "invalid include directive"));
+            }
+            paths.push(unescape(words[1]));
+        }
+        Ok(())
+    })?;
+    Ok(paths)
+}
+
+pub(super) fn check_server_names(
+    fs: &FsRoot,
+    source: &Path,
+    target: &Path,
+    requested: &HashSet<String>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if let Some(parent) = target.parent() {
+        fs.trusted_directory(parent)
+            .map_err(|error| include_error(source, error))?;
+    }
+    let contents = read_config(fs, target)?;
+    directives(source, &contents, deadline, |words, _| {
+        if let [b"server_name", names @ ..] = words {
+            for name in names {
+                check_deadline(deadline)?;
+                let name = String::from_utf8_lossy(&unescape(name)).to_ascii_lowercase();
+                let overlaps = if name.starts_with(['.', '*']) || name.ends_with(".*") {
+                    // Only nginx wildcard names require a scan of desired names.
+                    let mut overlaps = false;
+                    for candidate in requested {
+                        check_deadline(deadline)?;
+                        if super::hosted_names_overlap(&name, candidate) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    overlaps
+                } else {
+                    requested.contains(&name)
+                };
+                if overlaps {
+                    return Err(super::unmanaged_conflict(source));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn directives(
     path: &Path,
     mut bytes: &[u8],
     deadline: Instant,
-) -> Result<Vec<Vec<u8>>, ResponseError> {
+    mut visit: impl FnMut(&[&[u8]], u8) -> Result<(), ResponseError>,
+) -> Result<(), ResponseError> {
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut paths = Vec::new();
     while let Some((&first, rest)) = bytes.split_first() {
         check_deadline(deadline)?;
         match first {
@@ -161,12 +215,7 @@ fn includes(
                     .map_or(&[], |end| &rest[end + 1..])
             }
             b';' | b'{' | b'}' => {
-                if words.first().is_some_and(|word| *word == b"include") {
-                    if first != b';' || words.len() != 2 || words[1].is_empty() {
-                        return Err(include_error(path, "invalid include directive"));
-                    }
-                    paths.push(unescape(words[1]));
-                }
+                visit(&words, first)?;
                 words.clear();
                 bytes = rest;
             }
@@ -181,7 +230,7 @@ fn includes(
     if !words.is_empty() {
         return Err(include_error(path, "unterminated configuration directive"));
     }
-    Ok(paths)
+    Ok(())
 }
 
 fn token(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -241,7 +290,7 @@ fn unescape(mut bytes: &[u8]) -> Vec<u8> {
     result
 }
 
-fn include_error(path: &Path, error: impl std::fmt::Display) -> ResponseError {
+pub(super) fn include_error(path: &Path, error: impl std::fmt::Display) -> ResponseError {
     ResponseError::new(
         ErrorCode::Conflict,
         format!(

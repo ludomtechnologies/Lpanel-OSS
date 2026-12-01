@@ -578,6 +578,32 @@ fn reports_unmanaged_destination_and_wildcard_conflicts() {
     assert!(error.message.contains(wildcard));
 }
 
+#[test]
+fn writes_no_plan_for_an_overlapping_retained_symlink() {
+    let fixture = Fixture::new(false);
+    let target = "/etc/nginx/snippets/custom.conf";
+    let retained = "/etc/nginx/lpanel/sites/retained.conf";
+    fixture.write(target, b"server { server_name \"EXAMPLE.COM\"; }\n");
+    symlink(target, fixture.path(retained)).unwrap();
+    let error = fixture.plan(desired(false)).unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(error.message.contains(retained));
+}
+
+#[test]
+fn refuses_unmanaged_vhosts_over_the_read_limit() {
+    let fixture = Fixture::new(false);
+    let path = "/etc/nginx/lpanel/sites/large.conf";
+    fixture.write(path, vec![b' '; 1024 * 1024 + 1]);
+    let error = fixture.plan(desired(false)).unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(
+        error
+            .message
+            .contains("configuration exceeds the read limit")
+    );
+}
+
 #[tokio::test]
 async fn rejects_non_boolean_dry_run_and_preview_leaves_pending_recovery_alone() {
     let fixture = Fixture::new(false);

@@ -34,9 +34,9 @@ use crate::{
     account::{self, AccountDeletion, ExpiryWrite, LoginExpiry},
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
-        Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES,
-        MAX_REBUILD_JOURNAL_BYTES, Owner, RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
-        file_path,
+        Backup, COMMIT_GUARD_EXTENSION, CONFIG_BACKUPS, FsRoot, JOURNAL_DIR, LEGACY_BACKUP_PARENT,
+        MAX_JOURNAL_BYTES, MAX_REBUILD_JOURNAL_BYTES, Owner, RESTART_GUARD_EXTENSION, SiteDocroot,
+        SitePublication, file_path,
     },
     operations::{ServiceState, settled_service_state, transient_service_state},
     phpmyadmin::{Activation as PhpMyAdminActivation, PMA_USER, pool_config_path as pma_pool_path},
@@ -128,7 +128,7 @@ impl RecoveryHealth {
         *current = report;
     }
 
-    async fn record_issue(&self, service: &str, message: String) {
+    pub(crate) async fn record_issue(&self, service: &str, message: String) {
         let mut report = RecoveryReport::default();
         record_service_error(&mut report, service, message);
         self.record(report).await;
@@ -878,7 +878,8 @@ impl Journal {
         for backup in &self.backups {
             let target = backup.path();
             if target.starts_with(JOURNAL_DIR)
-                || target.starts_with("/var/lib/lpanel/backups")
+                || target.starts_with(CONFIG_BACKUPS)
+                || target.starts_with(LEGACY_BACKUP_PARENT)
                 || (has_deletion && AccountDeletion::is_database(target))
                 || !paths.insert(target)
             {
@@ -967,6 +968,20 @@ impl Journal {
                 self.reloads.as_slice(),
                 expected.as_slice(),
             ) {
+                ([probes @ .., destination, source], [add], [new]) => {
+                    add.is_reload()
+                        && add.affects_service(new)
+                        && add.php_pool.as_deref() == Some(destination.path())
+                        && is_php_pool_switch(destination.path(), source.path(), "conf")
+                        && php_pool_user(destination.path(), &new.unit).is_some()
+                        && probes.iter().all(|probe| {
+                            php_service_version(&new.unit)
+                                .is_some_and(|version| probe.path() == probe_config_path(version))
+                                && add.paths.as_ref().is_some_and(|paths| {
+                                    paths.iter().any(|path| path == probe.path())
+                                })
+                        })
+                }
                 ([probes @ .., destination, source], [remove, add], [old, new]) => {
                     (remove.is_reload() && add.is_reload()
                         || remove.is_restart() && add.is_restart())
@@ -995,7 +1010,7 @@ impl Journal {
                 || self
                     .validators
                     .as_ref()
-                    .is_none_or(|tests| tests.len() != 2)
+                    .is_none_or(|tests| tests.len() != expected.len())
                 || self.backups_ready && self.writes_started.is_none()
             {
                 return Err(io::Error::other("invalid PHP-FPM pool switch"));
@@ -1055,7 +1070,7 @@ pub struct ConfigTxn {
     existing_php_pool: Option<String>,
     uninstalled_php_pools: Vec<(String, String)>,
     uninstalled_php_versions: BTreeSet<String>,
-    rebuild_php_destinations: BTreeSet<String>,
+    php_destinations: BTreeSet<String>,
     php_pool_switch: bool,
     nginx_alias_update: bool,
     rebuild: bool,
@@ -1103,7 +1118,7 @@ impl ConfigTxn {
             existing_php_pool: None,
             uninstalled_php_pools: Vec::new(),
             uninstalled_php_versions: BTreeSet::new(),
-            rebuild_php_destinations: BTreeSet::new(),
+            php_destinations: BTreeSet::new(),
             php_pool_switch: false,
             nginx_alias_update: false,
             rebuild: false,
@@ -1116,8 +1131,8 @@ impl ConfigTxn {
         txn
     }
 
-    pub(crate) fn require_rebuild_php_destination(&mut self, version: &str) {
-        self.rebuild_php_destinations.insert(version.to_owned());
+    pub(crate) fn require_php_destination(&mut self, version: &str) {
+        self.php_destinations.insert(version.to_owned());
     }
 
     pub fn stage(
@@ -1560,7 +1575,7 @@ impl ConfigTxn {
             existing_php_pool,
             uninstalled_php_pools,
             uninstalled_php_versions,
-            rebuild_php_destinations,
+            php_destinations,
             php_pool_switch,
             nginx_alias_update,
             rebuild,
@@ -1620,7 +1635,7 @@ impl ConfigTxn {
         if !site_transaction || rebuild {
             snapshot_services(&mut journal, runner, deadline).await?;
         }
-        if rebuild {
+        if rebuild || !php_destinations.is_empty() {
             let staged_writes: HashSet<_> = files
                 .iter()
                 .filter(|file| file.content.is_some())
@@ -1632,8 +1647,9 @@ impl ConfigTxn {
                 .zip(journal.services.iter().flatten())
             {
                 if let Some(version) = php_service_version(&service.unit)
-                    && (rebuild_php_destinations.contains(version)
-                        || service.was_active == Some(false)
+                    && (php_destinations.contains(version)
+                        || rebuild
+                            && service.was_active == Some(false)
                             && command
                                 .php_pools(service)
                                 .any(|(path, _)| staged_writes.contains(path)))
@@ -1644,7 +1660,11 @@ impl ConfigTxn {
             }
         }
         if php_pool_switch {
-            let Some([_, destination]) = journal.services.as_deref() else {
+            let Some(destination) = journal
+                .services
+                .as_ref()
+                .and_then(|services| services.last())
+            else {
                 return Err(ConfigError::MissingCommand("PHP-FPM switch services"));
             };
             require_php_boot_enablement(runner, &destination.unit, destination.timeout, deadline)
@@ -1807,7 +1827,13 @@ impl ConfigTxn {
                             .next()
                             .ok_or(ConfigError::MissingCommand("PHP-FPM switch pool"))?;
                         service
-                            .apply_php_switch(&fs, &apply_runner, user, index == 1, deadline)
+                            .apply_php_switch(
+                                &fs,
+                                &apply_runner,
+                                user,
+                                index + 1 == reloads.len(),
+                                deadline,
+                            )
                             .await?;
                         continue;
                     }
@@ -2124,7 +2150,10 @@ fn plan_journal(
     let mut backups = Vec::with_capacity(files.len());
     for (index, file) in files.iter().enumerate() {
         check_deadline(deadline)?;
-        if file.path.starts_with(JOURNAL_DIR) || file.path.starts_with("/var/lib/lpanel/backups") {
+        if file.path.starts_with(JOURNAL_DIR)
+            || file.path.starts_with(CONFIG_BACKUPS)
+            || file.path.starts_with(LEGACY_BACKUP_PARENT)
+        {
             return Err(journal_error(
                 &file.path,
                 io::Error::other("cannot stage agent recovery data"),
@@ -2225,13 +2254,13 @@ fn install(
         })?;
     }
     journal.backups_ready = true;
-    if !journal.rebuild
-        && (journal.has_nginx_probe()
-            || journal.is_tool_publication()
-            || journal
-                .reloads
-                .iter()
-                .any(|reload| reload.php_pool.is_some()))
+    if journal.rebuild
+        || journal.has_nginx_probe()
+        || journal.is_tool_publication()
+        || journal
+            .reloads
+            .iter()
+            .any(|reload| reload.php_pool.is_some())
     {
         journal.writes_started = Some(0);
     }
@@ -2287,8 +2316,17 @@ fn record_write(
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     check_deadline(deadline)?;
-    if journal.writes_started.is_some() {
-        journal.writes_started = Some(count);
+    if journal
+        .writes_started
+        .is_some_and(|started| !journal.rebuild || started == 0)
+    {
+        // Rebuild journals can be hundreds of MiB. Record the whole bulk write
+        // before its first mutation, then restore all entries if interrupted.
+        journal.writes_started = Some(if journal.rebuild {
+            journal.backups.len()
+        } else {
+            count
+        });
         journal.store(fs, path)?;
         check_deadline(deadline)?;
     }
@@ -2890,7 +2928,10 @@ async fn recover_inner(
     let paths = spawn_blocking(move || {
         // An earlier unlink may have succeeded before its directory sync
         // failed. Make that unlink durable before permitting new writes.
-        listing_fs.sync_journals()?;
+        if let Err(error) = listing_fs.remove_orphan_journal_staging() {
+            tracing::warn!(%error, "cannot remove unfinished transaction staging");
+            listing_fs.sync_journals()?;
+        }
         listing_fs.journals()
     })
     .await?
@@ -3366,7 +3407,7 @@ impl JournalService {
     ) -> Result<(), ConfigError> {
         let state = self.settled_restart_state(runner).await?;
         let deadline = Instant::now() + self.timeout;
-        if self.was_active == Some(false) && !alias_update {
+        if self.was_active == Some(false) && !alias_update && !startup {
             if state != ServiceState::Active {
                 return Ok(());
             }
@@ -3477,19 +3518,26 @@ fn is_disabled_vhost(path: &Path) -> bool {
 }
 
 fn disabled_php_pool(path: &Path) -> Option<(&str, &str)> {
+    php_pool_identity(path, "off")
+}
+
+fn php_pool_identity<'a>(path: &'a Path, extension: &str) -> Option<(&'a str, &'a str)> {
+    if path.extension()? != extension {
+        return None;
+    }
     let version = path.ancestors().nth(3)?.file_name()?.to_str()?;
-    let user = path
-        .file_name()?
-        .to_str()?
-        .strip_prefix("lp-")?
-        .strip_suffix(".off")?;
+    let user = path.file_stem()?.to_str()?.strip_prefix("lp-")?;
     lpanel_proto::validate::php_version_name(version).ok()?;
     lpanel_proto::validate::account_name(user).ok()?;
-    (path == pool_path(user, version).with_extension("off")).then_some((version, user))
+    (path == pool_path(user, version).with_extension(extension)).then_some((version, user))
 }
 
 fn is_disabled_php_switch(destination: &Path, source: &Path) -> bool {
-    matches!((disabled_php_pool(destination), disabled_php_pool(source)),
+    is_php_pool_switch(destination, source, "off")
+}
+
+fn is_php_pool_switch(destination: &Path, source: &Path, extension: &str) -> bool {
+    matches!((php_pool_identity(destination, extension), php_pool_identity(source, extension)),
         (Some((new, user)), Some((old, owner))) if old != new && user == owner)
 }
 

@@ -99,6 +99,7 @@ pub(crate) enum CleanupProgress {
     RevokedThrough(String),
     Revoked,
     Complete,
+    GrantsVerified,
 }
 
 impl CleanupProgress {
@@ -719,6 +720,15 @@ fn namespace(column: &str, user: &str) -> String {
     )
 }
 
+fn namespace_grants_filter(user: &str) -> String {
+    format!(
+        "{} OR {} OR LEFT(BINARY Db, {}) = CONCAT('{user}', X'5c5f')",
+        namespace("Db", user),
+        namespace("User", user),
+        user.len() + 2,
+    )
+}
+
 pub(crate) async fn check_namespace_available(
     ops: &Operations,
     user: &str,
@@ -751,13 +761,10 @@ async fn check_namespace_with_session(
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE {})
          OR EXISTS(SELECT 1 FROM mysql.global_priv WHERE {})
-         OR EXISTS(SELECT 1 FROM mysql.db WHERE {} OR {}
-                    OR LEFT(BINARY Db, {}) = CONCAT('{user}', X'5c5f'))",
+         OR EXISTS(SELECT 1 FROM mysql.db WHERE {})",
         namespace("SCHEMA_NAME", user),
         namespace("User", user),
-        namespace("Db", user),
-        namespace("User", user),
-        user.len() + 2,
+        namespace_grants_filter(user),
     );
     if session
         .predicate(&sql)
@@ -934,6 +941,13 @@ async fn cleanup_with_session(
             .await
             .map_err(|error| sql_error("inspect account databases and users", &error))?;
         if rows.is_empty() {
+            check_deadline(deadline)?;
+            if has_grant(session, &namespace_grants_filter(user)).await? {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "account database namespace still has grants that require administrator review",
+                ));
+            }
             return Ok(());
         }
         // Revocation already locked and killed the logins. Wait for the killed
