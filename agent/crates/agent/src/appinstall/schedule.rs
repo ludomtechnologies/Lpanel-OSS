@@ -379,6 +379,7 @@ async fn run_job(ops: &Operations, job: &Due, launch_by: Instant) -> Result<Laun
         owner: site.owner,
         argv: app.cron[job.index].argv.iter().map(Into::into).collect(),
         input: None,
+        input_file: None,
         output: None,
         seconds: 30,
         memory: 256,

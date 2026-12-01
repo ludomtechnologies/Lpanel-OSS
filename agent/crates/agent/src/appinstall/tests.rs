@@ -42,6 +42,11 @@ enum Failure {
     None,
     Checksum,
     JoomlaInstall,
+    JoomlaMissingAdmin,
+    JoomlaUpdate,
+    JoomlaUpdateNoCompletion,
+    JoomlaUpdateChecksum,
+    JoomlaPublish,
     JoomlaPrivatePaths,
     Nginx,
     WriterSymlink,
@@ -55,6 +60,8 @@ struct Runner {
     reload_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     cron_scope_active: AtomicBool,
     failure: Failure,
+    joomla_database: Mutex<Vec<u8>>,
+    restore_blocked: AtomicBool,
 }
 
 struct CronGate {
@@ -153,14 +160,25 @@ impl CommandRunner for Runner {
                             assert!(argv.contains(&"--fsize=8192:8192"));
                             writeln!(file, "{expected} *fixture.tar.gz")?;
                         } else if url.starts_with("https://api.github.com") {
-                            assert_eq!(
-                                url,
-                                "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10"
-                            );
                             assert!(argv.contains(&"--fsize=131072:131072"));
-                            write!(
-                                file,
-                                "{}",
+                            let release = if url.ends_with("/5.4.11") {
+                                let mut release: Value = serde_json::from_str(include_str!(
+                                    "../../recipes/fixtures/joomla-update-release.json"
+                                ))
+                                .unwrap();
+                                let digest =
+                                    if matches!(self.failure, Failure::JoomlaUpdateChecksum) {
+                                        "0".repeat(64)
+                                    } else {
+                                        expected
+                                    };
+                                release["assets"][0]["digest"] = json!(format!("sha256:{digest}"));
+                                release
+                            } else {
+                                assert_eq!(
+                                    url,
+                                    "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10"
+                                );
                                 json!({
                                     "draft": false,
                                     "prerelease": false,
@@ -170,10 +188,15 @@ impl CommandRunner for Runner {
                                         "digest": format!("sha256:{expected}"),
                                     }],
                                 })
-                            )?;
+                            };
+                            write!(file, "{release}")?;
                         } else {
                             assert!(argv.contains(&"--fsize=134217728:134217728"));
-                            assert!(url == JOOMLA_URL || url.ends_with("/fixture.tar.gz"));
+                            assert!(
+                                url == JOOMLA_URL
+                                    || url.ends_with("/fixture.tar.gz")
+                                    || url.ends_with("/Joomla_5.4.11-Stable-Update_Package.zip")
+                            );
                             file.write_all(ARCHIVE)?;
                         }
                     } else if argv.contains(&"/usr/bin/tar") {
@@ -204,6 +227,35 @@ impl CommandRunner for Runner {
                         fs::create_dir(cwd.join("installation"))?;
                         if matches!(self.failure, Failure::WriterSymlink) {
                             symlink(self.root.join("outside"), cwd.join(".env"))?;
+                        }
+                    } else if argv.contains(&"/usr/bin/cp") {
+                        let source = Path::new(argv[argv.len() - 2]);
+                        copy_tree(source, cwd)?;
+                    } else if argv.contains(&"/usr/bin/mariadb-dump") {
+                        assert!(argv.contains(&"--single-transaction"));
+                        assert!(argv.contains(&"--add-drop-database"));
+                        assert_eq!(argv.last(), Some(&"alice_store"));
+                        let options = argv
+                            .iter()
+                            .find_map(|arg| arg.strip_prefix("--defaults-file="))
+                            .unwrap();
+                        assert!(fs::read_to_string(options)?.contains("user=alice_store"));
+                        assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
+                        command
+                            .output_file()
+                            .unwrap()
+                            .write_all(&self.joomla_database.lock().unwrap())?;
+                    } else if argv.contains(&"/usr/bin/mariadb") {
+                        assert!(argv.contains(&"--binary-mode"));
+                        assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
+                        let dump = command.input_file().unwrap();
+                        assert_eq!(dump.metadata()?.mode() & 0o777, 0o600);
+                        let mut database = self.joomla_database.lock().unwrap();
+                        database.clear();
+                        if self.restore_blocked.load(Ordering::Relaxed) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            (&*dump).read_to_end(&mut database)?;
                         }
                     } else if argv.contains(&"/usr/bin/rm") {
                         fs::remove_dir(cwd.join(argv.last().unwrap()))?;
@@ -241,6 +293,65 @@ impl CommandRunner for Runner {
                             if matches!(self.failure, Failure::JoomlaInstall) {
                                 output.status = ExitStatus::from_raw(1 << 8);
                             }
+                        } else if argv.contains(&"core:update") {
+                            assert!(argv.contains(&"cli/joomla.php"));
+                            let adapter = argv
+                                .iter()
+                                .find_map(|arg| arg.strip_prefix("auto_prepend_file="))
+                                .unwrap();
+                            let adapter = Path::new(adapter);
+                            let workspace = adapter.parent().unwrap();
+                            assert!(
+                                fs::read_to_string(adapter)?.contains("extends UpdateCoreCommand")
+                            );
+                            assert_eq!(fs::read(cwd.join("configuration.php"))?, b"fixture");
+                            if workspace.join("joomla-target").is_file() {
+                                let archive = workspace.join("package.zip");
+                                assert_eq!(archive.metadata()?.mode() & 0o777, 0o440);
+                                assert_eq!(fs::read(archive)?, ARCHIVE);
+                                assert_eq!(fs::read(workspace.join("joomla-target"))?, b"5.4.11");
+                                assert!(workspace.join("database.sql").is_file());
+                                fs::write(cwd.join("configuration.php"), b"updated fixture")?;
+                                fs::write(cwd.join("update.php"), b"new release")?;
+                                *self.joomla_database.lock().unwrap() = b"updated schema".to_vec();
+                                match self.failure {
+                                    Failure::JoomlaUpdate => {
+                                        output.status = ExitStatus::from_raw(1 << 8)
+                                    }
+                                    Failure::JoomlaUpdateNoCompletion => (),
+                                    _ => {
+                                        output.stdout = b"LPANEL_JOOMLA_UPDATE_COMPLETE\n".to_vec()
+                                    }
+                                }
+                            } else {
+                                output.stdout = b"LPANEL_JOOMLA_TARGET=5.4.11\n".to_vec();
+                            }
+                        } else if argv.iter().any(|arg| arg.contains("user_usergroup_map")) {
+                            assert!(!cwd.join("installation").exists());
+                            assert!(cwd.join("configuration.php").is_file());
+                            assert!(argv.iter().any(|arg| arg.contains("user_usergroup_map")));
+                            assert_eq!(
+                                &argv[argv.len() - 4..],
+                                ["alice_store", "alice_store", "owner", "owner@example.net"]
+                            );
+                            let input = command.stdin_bytes().unwrap();
+                            assert!(input.starts_with(PASSWORD.as_bytes()));
+                            if matches!(self.failure, Failure::JoomlaMissingAdmin) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        } else if argv
+                            .iter()
+                            .any(|arg| arg.contains("JSON_UNESCAPED_SLASHES"))
+                        {
+                            output.stdout =
+                                br#"{"database":"alice_store","password":"fixture-db-password"}"#
+                                    .to_vec();
+                        } else if argv.iter().any(|arg| arg.contains("simplexml_load_file")) {
+                            assert_eq!(&argv[argv.len() - 2..], ["5.4.11", "alice_store"]);
+                            assert_eq!(
+                                fs::read(cwd.join("configuration.php"))?,
+                                b"updated fixture"
+                            );
                         } else if let Some([_, _, script]) = argv
                             .windows(3)
                             .find(|args| args[..2] == ["/usr/bin/php", "-r"])
@@ -313,6 +424,11 @@ impl CommandRunner for Runner {
                 }
                 "/usr/bin/systemctl" if argv[0] == "reload" => {
                     self.checking_new_project(true);
+                    if matches!(self.failure, Failure::JoomlaPublish)
+                        && self.root.join(DOCROOT).join("cms/update.php").exists()
+                    {
+                        output.status = ExitStatus::from_raw(1 << 8);
+                    }
                     let gate = self.reload_gate.lock().unwrap().take();
                     if let Some((started, resume)) = gate {
                         started.send(()).unwrap();
@@ -331,6 +447,20 @@ impl CommandRunner for Runner {
             Ok(output)
         })
     }
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir(&target)?;
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 struct Fixture {
@@ -361,6 +491,8 @@ impl Fixture {
             reload_gate: Mutex::default(),
             cron_scope_active: AtomicBool::default(),
             failure,
+            joomla_database: Mutex::new(b"original schema and rows".to_vec()),
+            restore_blocked: AtomicBool::new(false),
         });
         let mut ops = Operations::new(fs, runner.clone(), Default::default());
         ops.database_session = Some(Arc::new(tokio::sync::Mutex::new(FakeSession::quick_app(
@@ -644,57 +776,120 @@ async fn joomla_protects_existing_log_and_temporary_files_on_publication() {
     }
 }
 
+async fn update_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
+    let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
+    joomla::update_with_env(
+        &fixture.ops,
+        params.as_object().unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+        |_| Ok("panel.example.net".into()),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn joomla_update_fails_closed_before_running_commands_or_changing_live_state() {
+async fn joomla_update_publishes_verified_files_and_database_for_existing_install() {
+    for path in ["/", "/cms"] {
+        let fixture = Fixture::new(Failure::None);
+        install_joomla(&fixture, path).await.unwrap();
+        let manifest = state::install_file("alice", "example.com", path);
+        let old_id = state::read(&fixture.ops.fs, &manifest).unwrap().unwrap().id;
+        let app = fixture.at(DOCROOT).join(path.trim_start_matches('/'));
+        fs::write(app.join("custom.txt"), b"tenant content").unwrap();
+        assert_eq!(
+            update_joomla(&fixture, path).await.unwrap(),
+            json!({"app": "joomla", "path": path, "updated": true, "version": "5.4.11"})
+        );
+        let installed = state::read(&fixture.ops.fs, &manifest).unwrap().unwrap();
+        assert_ne!(installed.id, old_id);
+        assert!(installed.is_joomla(&fixture.ops.fs).unwrap());
+        assert_eq!(
+            fs::read(app.join("configuration.php")).unwrap(),
+            b"updated fixture"
+        );
+        assert_eq!(fs::read(app.join("custom.txt")).unwrap(), b"tenant content");
+        assert_eq!(
+            *fixture.runner.joomla_database.lock().unwrap(),
+            b"updated schema"
+        );
+        assert_eq!(fixture.database_present().await, (true, true));
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_update_restores_files_and_database_after_failures() {
+    for failure in [
+        Failure::JoomlaUpdate,
+        Failure::JoomlaUpdateNoCompletion,
+        Failure::JoomlaUpdateChecksum,
+        Failure::JoomlaPublish,
+    ] {
+        let fixture = Fixture::new(failure);
+        install_joomla(&fixture, "/cms").await.unwrap();
+        let config = fixture.at(DOCROOT).join("cms/configuration.php");
+        let manifest = state::install_file("alice", "example.com", "/cms");
+        let snapshots = [
+            config.clone(),
+            fixture.at(VHOST),
+            fixture.at(manifest.strip_prefix("/").unwrap().to_str().unwrap()),
+        ]
+        .map(|file| (fs::read(&file).unwrap(), file));
+        let error = update_joomla(&fixture, "/cms").await.unwrap_err();
+        assert!(
+            matches!(error.code, ErrorCode::CommandFailed),
+            "{}",
+            error.message
+        );
+        if matches!(failure, Failure::JoomlaUpdateChecksum) {
+            assert!(error.message.contains("SHA-256 mismatch"));
+        }
+        for (bytes, file) in snapshots {
+            assert_eq!(fs::read(file).unwrap(), bytes);
+        }
+        assert!(!config.with_file_name("update.php").exists());
+        assert_eq!(
+            *fixture.runner.joomla_database.lock().unwrap(),
+            b"original schema and rows"
+        );
+        assert_eq!(fixture.database_present().await, (true, true));
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn joomla_update_retries_incomplete_database_restore() {
+    let fixture = Fixture::new(Failure::JoomlaUpdate);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    fixture
+        .runner
+        .restore_blocked
+        .store(true, Ordering::Relaxed);
+    let error = update_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(error.message.contains("rollback incomplete"));
+    assert!(fixture.runner.joomla_database.lock().unwrap().is_empty());
+    let pending = Pending::load(&fixture.ops.fs, "alice").unwrap().unwrap();
+    assert_eq!(pending.update_database.as_deref(), Some("alice_store"));
+    fixture
+        .runner
+        .restore_blocked
+        .store(false, Ordering::Relaxed);
+    recover(&fixture.ops).await;
+    assert_eq!(
+        *fixture.runner.joomla_database.lock().unwrap(),
+        b"original schema and rows"
+    );
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn joomla_update_rejects_unmanaged_path_before_running_commands() {
     let fixture = Fixture::new(Failure::None);
     install_joomla(&fixture, "/cms").await.unwrap();
     fixture.runner.calls.lock().unwrap().clear();
-    let session = fixture.ops.database_session.as_ref().unwrap();
-    session.lock().await.statements.clear();
-    let config = fixture.at(DOCROOT).join("cms/configuration.php");
-    let manifest = state::install_file("alice", "example.com", "/cms");
-    let snapshots = [
-        config,
-        fixture.at(VHOST),
-        fixture.at(manifest.strip_prefix("/").unwrap().to_str().unwrap()),
-    ]
-    .map(|file| {
-        let bytes = fs::read(&file).unwrap();
-        (file, bytes)
-    });
-
-    for path in ["/", "/cms"] {
-        let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
-        let error = joomla::update_with_env(
-            &fixture.ops,
-            params.as_object().unwrap(),
-            Instant::now() + INSTALL_TIMEOUT,
-            |_| Ok("panel.example.net".into()),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            (path, error.code),
-            ("/", ErrorCode::NotFound) | ("/cms", ErrorCode::Conflict)
-        ));
-        if path == "/cms" {
-            assert!(error.message.contains("updates are disabled"));
-        }
-    }
-
+    let error = update_joomla(&fixture, "/").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::NotFound));
     assert!(fixture.runner.calls.lock().unwrap().is_empty());
-    assert!(session.lock().await.statements.is_empty());
-    assert_eq!(fixture.database_present().await, (true, true));
-    for (file, bytes) in snapshots {
-        assert_eq!(fs::read(file).unwrap(), bytes);
-    }
-    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
-    assert_eq!(
-        fs::read_dir(fixture.at("home/.lpanel-appinstall"))
-            .unwrap()
-            .count(),
-        0
-    );
 }
 
 #[tokio::test]
@@ -734,6 +929,40 @@ async fn joomla_install_rejects_bad_checksums_and_rolls_back_failed_installers()
         assert!(!fixture.at(DOCROOT).join("configuration.php").exists());
         assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn joomla_rolls_back_if_cli_writes_config_without_creating_admin() {
+    let fixture = Fixture::new(Failure::JoomlaMissingAdmin);
+    let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(!fixture.at(DOCROOT).join("cms").exists());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    assert!(state::read(&fixture.ops.fs, &manifest).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn joomla_rejects_long_password_before_starting_install() {
+    let fixture = Fixture::new(Failure::None);
+    let mut input = params();
+    input.app = "joomla".into();
+    let password = "é".repeat(36);
+    assert!(lpanel_proto::validate::appinstall_password("joomla", &password).is_ok());
+    let error = run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(format!("{password}a")),
+        |_, _| panic!("rejected password reached the recipe"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation));
+    assert!(error.message.contains("72 bytes"));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1258,6 +1487,7 @@ async fn recover_after_password_change(move_payload: bool, replace: bool) {
             name: "alice_store".into(),
             legacy_password: None,
         }),
+        update_database: None,
         publication: Some(publication.clone()),
         scope: None,
         committed: false,
@@ -1354,6 +1584,7 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
         base: None,
         project: None,
         database: None,
+        update_database: None,
         publication: None,
         scope: None,
         committed: true,
@@ -1403,6 +1634,7 @@ async fn rollback_uses_the_pinned_parent_after_a_tenant_rename() {
         base: None,
         project: None,
         database: None,
+        update_database: None,
         publication: Some(publication.clone()),
         scope: None,
         committed: false,
@@ -1470,6 +1702,7 @@ async fn legacy_recovery_preserves_databases_with_uncertain_ownership() {
             name: "alice_store".into(),
             legacy_password: Some(Zeroizing::new(database::new_operation_lock().unwrap())),
         }),
+        update_database: None,
         publication: None,
         scope: None,
         committed: false,

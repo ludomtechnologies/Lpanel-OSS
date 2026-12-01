@@ -1,0 +1,12 @@
+{
+  "tag_name": "5.4.11",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "Joomla_5.4.11-Stable-Update_Package.zip",
+      "browser_download_url": "https://github.com/joomla/joomla-cms/releases/download/5.4.11/Joomla_5.4.11-Stable-Update_Package.zip",
+      "digest": "sha256:907d728b0c8ff65ce00ffa306096ee14ae4dcda4409e351faeda80de739fd9cf"
+    }
+  ]
+}

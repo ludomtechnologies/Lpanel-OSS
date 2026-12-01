@@ -29,7 +29,8 @@ pub struct Command {
     pub timeout: Duration,
     wait_for_exit_on_failure: bool,
     input: Option<CommandInput>,
-    output_file: Option<CommandOutputFile>,
+    input_file: Option<CommandFile>,
+    output_file: Option<CommandFile>,
     clear_environment: bool,
 }
 
@@ -37,15 +38,15 @@ pub struct Command {
 struct CommandInput(Arc<Zeroizing<Vec<u8>>>);
 
 #[derive(Clone, Debug)]
-struct CommandOutputFile(Arc<File>);
+struct CommandFile(Arc<File>);
 
-impl PartialEq for CommandOutputFile {
+impl PartialEq for CommandFile {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for CommandOutputFile {}
+impl Eq for CommandFile {}
 
 impl std::fmt::Debug for CommandInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,6 +62,7 @@ impl Command {
             timeout,
             wait_for_exit_on_failure: false,
             input: None,
+            input_file: None,
             output_file: None,
             clear_environment: false,
         }
@@ -87,8 +89,18 @@ impl Command {
     }
 
     pub(crate) fn with_output_file(mut self, file: File) -> Self {
-        self.output_file = Some(CommandOutputFile(Arc::new(file)));
+        self.output_file = Some(CommandFile(Arc::new(file)));
         self
+    }
+
+    pub(crate) fn with_input_file(mut self, file: File) -> Self {
+        self.input_file = Some(CommandFile(Arc::new(file)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn input_file(&self) -> Option<&File> {
+        self.input_file.as_ref().map(|file| file.0.as_ref())
     }
 
     #[cfg(test)]
@@ -127,13 +139,14 @@ impl CommandRunner for RealRunner {
                 Some(file) => Stdio::from(file.0.try_clone()?),
                 None => Stdio::piped(),
             };
+            let stdin = match &command.input_file {
+                Some(file) => Stdio::from(file.0.try_clone()?),
+                None if command.input.is_some() => Stdio::piped(),
+                None => Stdio::null(),
+            };
             let mut child = process
                 .args(&command.args)
-                .stdin(if command.input.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
+                .stdin(stdin)
                 .stdout(stdout)
                 .stderr(Stdio::piped())
                 .process_group(0)

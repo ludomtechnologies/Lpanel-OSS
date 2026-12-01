@@ -307,12 +307,14 @@ pub fn appinstall_path(path: &str) -> Result<(), ResponseError> {
     }
 }
 
-pub fn appinstall_password(password: &str) -> Result<(), ResponseError> {
-    if (12..=128).contains(&password.len()) && !password.chars().any(char::is_control) {
+pub fn appinstall_password(app: &str, password: &str) -> Result<(), ResponseError> {
+    let max = if app == "joomla" { 72 } else { 128 };
+    if (12..=max).contains(&password.len()) && !password.chars().any(char::is_control) {
         Ok(())
     } else {
-        Err(invalid(
-            "admin password: expected 12–128 bytes without control characters",
+        Err(ResponseError::new(
+            ErrorCode::Validation,
+            format!("admin password: expected 12–{max} bytes without control characters"),
         ))
     }
 }

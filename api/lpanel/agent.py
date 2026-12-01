@@ -12,7 +12,11 @@ from pydantic import JsonValue
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _CONNECT_RETRY_INTERVAL = 0.05
-_OPERATION_TIMEOUTS = {"tools.ensure": 180.0, "appinstall.run": 245.0}
+_OPERATION_TIMEOUTS = {
+    "tools.ensure": 180.0,
+    "appinstall.run": 245.0,
+    "appinstall.update": 430.0,
+}
 _MAX_APP_PROGRESS = 34
 
 

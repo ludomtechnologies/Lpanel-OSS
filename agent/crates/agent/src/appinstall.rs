@@ -12,6 +12,7 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
+    process::Output,
     sync::Arc,
     time::Duration,
 };
@@ -95,6 +96,20 @@ pub(crate) fn database_publication_committed(
     Pending::publication_committed(fs, user, id)
 }
 
+pub(crate) fn database_update_pending(
+    fs: &FsRoot,
+    user: &str,
+    db: &DbIdentity<'_>,
+) -> Result<bool, ResponseError> {
+    Ok(Pending::load(fs, user)?.is_some_and(|pending| {
+        !pending.committed
+            && pending
+                .update_database
+                .as_deref()
+                .is_some_and(|name| name == db.name || name == db.db_user)
+    }))
+}
+
 async fn install(
     ops: &Operations,
     input: AppInstallParams,
@@ -103,6 +118,7 @@ async fn install(
     progress: impl Fn(usize, &'static str) + Send + Sync,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
+    lpanel_proto::validate::appinstall_password(&input.app, &password)?;
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
     let _account = ops.lock_account_database(user, deadline).await?;
@@ -206,6 +222,7 @@ async fn install(
         project: project.clone(),
         path: input.path.clone(),
         database: None,
+        update_database: None,
         publication: None,
         scope: None,
         committed: false,
@@ -339,12 +356,20 @@ impl Install<'_> {
                 checksum_url,
                 checksum_format,
             } => {
-                self.download(
-                    &render(&url, public)?,
-                    &render(&checksum_url, public)?,
-                    checksum_format,
-                )
-                .await?;
+                self.archive = Some(
+                    Download {
+                        ops: self.ops,
+                        workspace: &self.workspace,
+                        pending: &mut self.pending,
+                        deadline: self.deadline,
+                    }
+                    .verified(
+                        &render(&url, public)?,
+                        &render(&checksum_url, public)?,
+                        checksum_format,
+                    )
+                    .await?,
+                );
             }
             Step::Extract { strip_components } => {
                 let archive = self.archive.take().ok_or_else(invalid_recipe)?;
@@ -428,12 +453,149 @@ impl Install<'_> {
         Ok(())
     }
 
-    async fn download(
+    async fn run_step(
+        &mut self,
+        argv: Vec<OsString>,
+        input: Option<Zeroizing<Vec<u8>>>,
+        seconds: u64,
+        memory: u32,
+    ) -> Result<(), ResponseError> {
+        let workdir = self.workspace.path("payload").map_err(fs_error)?;
+        let home = self.workspace.path("home").map_err(fs_error)?;
+        let command = ScopedCommand {
+            workdir: &workdir,
+            home: &home,
+            owner: self.site.owner,
+            argv,
+            input,
+            input_file: None,
+            output: None,
+            seconds,
+            memory,
+            cleanup_timeout: CLEANUP_TIMEOUT,
+        };
+        self.run_scoped(command).await
+    }
+
+    async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<(), ResponseError> {
+        self.pending
+            .run_scoped(self.ops, command, self.deadline)
+            .await
+            .map(|_| ())
+    }
+
+    async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
+        let fs = &self.ops.fs;
+        let (site, names) = site::active_app_site(fs, &self.site.user, &self.site.domain)?;
+        if site.owner != self.site.owner
+            || site.app_site_identity(fs).map_err(fs_error)? != self.state.site
+            || (self.pending.path != "/"
+                && state::docroot(fs, &site.user, &site.domain)?
+                    != state::project_docroot(
+                        &site.user,
+                        &site.domain,
+                        self.state.project.as_deref(),
+                        self.state.base.as_deref(),
+                    ))
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "site document root changed during installation",
+            ));
+        }
+        if let Some(docroot) = &self.state.docroot {
+            site.app_destination(fs, "/", Path::new("public_html"))
+                .map_err(fs_error)?;
+            self.workspace
+                .check_docroot(docroot, self.site.owner)
+                .map_err(fs_error)?;
+        }
+        let mut txn = ConfigTxn::new(fs.clone());
+        let docroot = match &self.state.docroot {
+            Some(subdirectory) => state::project_docroot(
+                &site.user,
+                &site.domain,
+                self.state.project.as_deref(),
+                Some(subdirectory),
+            ),
+            None => state::docroot(fs, &self.site.user, &self.site.domain)?,
+        };
+        if !self.state.cron.is_empty() {
+            self.state.scheduled_from = Some(current_minute()?.saturating_add(1));
+        }
+        self.state.stage(fs, &mut txn)?;
+        if self.app == "joomla" {
+            self.state.stage_joomla_receipt(&mut txn)?;
+        }
+        stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
+
+        let publication = self.workspace.publication(&self.target).map_err(fs_error)?;
+        self.pending.publication = Some(publication.clone());
+        self.pending.store(fs)?;
+        // A narrowed project is a sibling of public_html so old nginx
+        // workers cannot serve its private files during the exchange.
+        txn.stage_app(StagedApp {
+            record: AppPublication {
+                id: self.pending.id.clone(),
+                site,
+                identity: self.state.site,
+                path: self.pending.path.clone(),
+                project: self.state.project.clone(),
+                base: self.state.base.clone(),
+                docroot: self.state.docroot.clone(),
+                files: publication,
+            },
+            workspace: self.workspace.clone(),
+            target: self.target.clone(),
+        });
+        txn.apply_locked(
+            guard,
+            self.ops.runner.as_ref(),
+            self.deadline,
+            &self.ops.recovery,
+        )
+        .await
+        .map_err(config_error)
+    }
+}
+
+fn stage_app_vhost(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    site: &SiteDocroot,
+    names: &[String],
+    docroot: &str,
+) -> Result<(), ResponseError> {
+    let has_tls = templates::has_tls(fs, &certificate_dir(&site.domain)).map_err(fs_error)?;
+    let vhost = render_vhost_with_root(
+        &site.user,
+        &site.domain,
+        &names[1..],
+        false,
+        has_tls,
+        docroot,
+    )?;
+    txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
+        .map_err(fs_error)?;
+    txn.require_active_services();
+    site::test_nginx(txn);
+    site::add_nginx_apply(txn, &vhost.path, "reload")
+}
+
+struct Download<'a> {
+    ops: &'a Operations,
+    workspace: &'a Workspace,
+    pending: &'a mut Pending,
+    deadline: Instant,
+}
+
+impl Download<'_> {
+    async fn verified(
         &mut self,
         url: &str,
         checksum_url: &str,
         checksum_format: ChecksumFormat,
-    ) -> Result<(), ResponseError> {
+    ) -> Result<&'static str, ResponseError> {
         let name = download_name(url)?;
         download_name(checksum_url)?;
         let archive = [
@@ -441,6 +603,7 @@ impl Install<'_> {
             "package.tar.bz2",
             "package.tar.xz",
             "package.tar",
+            "package.zip",
         ]
         .into_iter()
         .find(|extension| name.ends_with(extension.trim_start_matches("package")))
@@ -457,7 +620,7 @@ impl Install<'_> {
         let name = name.to_owned();
         let url = url.to_owned();
         let deadline = self.deadline;
-        let owner = self.site.owner;
+        let owner = self.pending.site.owner;
         spawn_blocking(move || -> Result<(), ResponseError> {
             checksum.rewind().map_err(fs_error)?;
             let mut expected = String::new();
@@ -519,8 +682,7 @@ impl Install<'_> {
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
-        self.archive = Some(archive);
-        Ok(())
+        Ok(archive)
     }
 
     async fn fetch(&mut self, url: &str, name: &str, limit: u64) -> Result<File, ResponseError> {
@@ -555,133 +717,19 @@ impl Install<'_> {
         let command = ScopedCommand {
             workdir: Path::new("/"),
             home: Path::new("/nonexistent"),
-            owner: self.site.owner,
+            owner: self.pending.site.owner,
             argv,
             input: None,
+            input_file: None,
             output: Some((file.try_clone().map_err(fs_error)?, limit)),
             seconds: 20,
             memory: 64,
             cleanup_timeout: CLEANUP_TIMEOUT,
         };
-        self.run_scoped(command).await?;
-        Ok(file)
-    }
-
-    async fn run_step(
-        &mut self,
-        argv: Vec<OsString>,
-        input: Option<Zeroizing<Vec<u8>>>,
-        seconds: u64,
-        memory: u32,
-    ) -> Result<(), ResponseError> {
-        let workdir = self.workspace.path("payload").map_err(fs_error)?;
-        let home = self.workspace.path("home").map_err(fs_error)?;
-        let command = ScopedCommand {
-            workdir: &workdir,
-            home: &home,
-            owner: self.site.owner,
-            argv,
-            input,
-            output: None,
-            seconds,
-            memory,
-            cleanup_timeout: CLEANUP_TIMEOUT,
-        };
-        self.run_scoped(command).await
-    }
-
-    async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<(), ResponseError> {
         self.pending
             .run_scoped(self.ops, command, self.deadline)
-            .await
-    }
-
-    async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
-        let fs = &self.ops.fs;
-        let (site, names) = site::active_app_site(fs, &self.site.user, &self.site.domain)?;
-        if site.owner != self.site.owner
-            || site.app_site_identity(fs).map_err(fs_error)? != self.state.site
-            || (self.pending.path != "/"
-                && state::docroot(fs, &site.user, &site.domain)?
-                    != state::project_docroot(
-                        &site.user,
-                        &site.domain,
-                        self.state.project.as_deref(),
-                        self.state.base.as_deref(),
-                    ))
-        {
-            return Err(ResponseError::new(
-                ErrorCode::Conflict,
-                "site document root changed during installation",
-            ));
-        }
-        if let Some(docroot) = &self.state.docroot {
-            site.app_destination(fs, "/", Path::new("public_html"))
-                .map_err(fs_error)?;
-            self.workspace
-                .check_docroot(docroot, self.site.owner)
-                .map_err(fs_error)?;
-        }
-        let mut txn = ConfigTxn::new(fs.clone());
-        let docroot = match &self.state.docroot {
-            Some(subdirectory) => state::project_docroot(
-                &site.user,
-                &site.domain,
-                self.state.project.as_deref(),
-                Some(subdirectory),
-            ),
-            None => state::docroot(fs, &self.site.user, &self.site.domain)?,
-        };
-        let has_tls =
-            templates::has_tls(fs, &certificate_dir(&self.site.domain)).map_err(fs_error)?;
-        let vhost = render_vhost_with_root(
-            &self.site.user,
-            &self.site.domain,
-            &names[1..],
-            false,
-            has_tls,
-            &docroot,
-        )?;
-        if !self.state.cron.is_empty() {
-            self.state.scheduled_from = Some(current_minute()?.saturating_add(1));
-        }
-        self.state.stage(fs, &mut txn)?;
-        if self.app == "joomla" {
-            self.state.stage_joomla_receipt(&mut txn)?;
-        }
-        txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
-            .map_err(fs_error)?;
-        txn.require_active_services();
-        site::test_nginx(&mut txn);
-        site::add_nginx_apply(&mut txn, &vhost.path, "reload")?;
-
-        let publication = self.workspace.publication(&self.target).map_err(fs_error)?;
-        self.pending.publication = Some(publication.clone());
-        self.pending.store(fs)?;
-        // A narrowed project is a sibling of public_html so old nginx
-        // workers cannot serve its private files during the exchange.
-        txn.stage_app(StagedApp {
-            record: AppPublication {
-                id: self.pending.id.clone(),
-                site,
-                identity: self.state.site,
-                path: self.pending.path.clone(),
-                project: self.state.project.clone(),
-                base: self.state.base.clone(),
-                docroot: self.state.docroot.clone(),
-                files: publication,
-            },
-            workspace: self.workspace.clone(),
-            target: self.target.clone(),
-        });
-        txn.apply_locked(
-            guard,
-            self.ops.runner.as_ref(),
-            self.deadline,
-            &self.ops.recovery,
-        )
-        .await
-        .map_err(config_error)
+            .await?;
+        Ok(file)
     }
 }
 
@@ -691,6 +739,7 @@ struct ScopedCommand<'a> {
     owner: Owner,
     argv: Vec<OsString>,
     input: Option<Zeroizing<Vec<u8>>>,
+    input_file: Option<File>,
     output: Option<(File, u64)>,
     seconds: u64,
     memory: u32,
@@ -704,7 +753,7 @@ impl ScopedCommand<'_> {
         deadline: Instant,
         unit: &str,
         unsettled: &mut bool,
-    ) -> Result<(), ResponseError> {
+    ) -> Result<Output, ResponseError> {
         check_deadline(deadline)?;
         let user = format!("--reuid={}", self.owner.uid);
         let group = format!("--regid={}", self.owner.gid);
@@ -759,6 +808,9 @@ impl ScopedCommand<'_> {
         if let Some(input) = self.input {
             command = command.input(input);
         }
+        if let Some(file) = self.input_file {
+            command = command.with_input_file(file);
+        }
         if let Some((file, _)) = self.output {
             command = command.with_output_file(file);
         }
@@ -782,7 +834,7 @@ impl ScopedCommand<'_> {
         if !output.status.success() {
             return Err(command_failed("application command", &output));
         }
-        Ok(())
+        Ok(output)
     }
 }
 

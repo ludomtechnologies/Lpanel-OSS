@@ -2,7 +2,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -70,6 +70,7 @@ pub(crate) struct Destination {
     parent: File,
     name: OsString,
     placeholder: Option<Identity>,
+    replace_installed: bool,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -78,6 +79,8 @@ pub(crate) struct Publication {
     parent: Identity,
     payload: Identity,
     placeholder: Option<Identity>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replace_installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore: Option<Identity>,
 }
@@ -238,6 +241,7 @@ impl SiteDocroot {
             parent,
             name: name.to_owned(),
             placeholder: None,
+            replace_installed: false,
         })
     }
 
@@ -284,6 +288,23 @@ impl SiteDocroot {
         Ok(fs::read_link(directory_path(&fs.root))?
             .join("home")
             .join(&self.user))
+    }
+}
+
+impl Destination {
+    pub(crate) fn for_update(mut self, owner: Owner) -> io::Result<Self> {
+        let source = open_directory(&self.parent, Path::new(&self.name))?;
+        let metadata = source.metadata()?;
+        if owner_of(&metadata) != owner {
+            return Err(io::Error::other("unexpected installed application owner"));
+        }
+        self.placeholder = Some(Identity::of(&metadata));
+        self.replace_installed = true;
+        Ok(self)
+    }
+
+    pub(crate) fn source_path(&self) -> io::Result<PathBuf> {
+        Ok(fs::read_link(directory_path(&self.parent))?.join(&self.name))
     }
 }
 
@@ -374,6 +395,19 @@ impl Workspace {
         .into())
     }
 
+    pub(crate) fn write_protected(&self, name: &str, bytes: &[u8], group: u32) -> io::Result<()> {
+        let mut file = self.staging_file(name)?;
+        file.write_all(bytes)?;
+        nix::unistd::fchown(&file, None, Some(nix::unistd::Gid::from_raw(group)))?;
+        file.set_permissions(fs::Permissions::from_mode(0o440))?;
+        file.sync_all()?;
+        self.directory.sync_all()
+    }
+
+    pub(crate) fn sync_staging(&self) -> io::Result<()> {
+        self.directory.sync_all()
+    }
+
     pub(crate) fn write_file(
         &self,
         path: &str,
@@ -417,12 +451,18 @@ impl Workspace {
             parent: Identity::of(&target.parent.metadata()?),
             payload: Identity::of(&self.payload()?.metadata()?),
             placeholder: target.placeholder,
+            replace_installed: target.replace_installed,
             restore: None,
         })
     }
 
     pub(crate) fn sync_payload(&self, deadline: Instant) -> io::Result<()> {
-        sync_tree(&self.payload()?, deadline, 0)?;
+        sync_tree(&self.payload()?, deadline, 0, true)?;
+        self.directory.sync_all()
+    }
+
+    pub(crate) fn sync_update_payload(&self, deadline: Instant) -> io::Result<()> {
+        sync_tree(&self.payload()?, deadline, 0, false)?;
         self.directory.sync_all()
     }
 
@@ -434,7 +474,7 @@ impl Workspace {
     ) -> io::Result<()> {
         if let Some(previous) = publication.placeholder {
             let current = open_directory(&target.parent, Path::new(&target.name))?;
-            if Identity::of(&current.metadata()?) != previous || !is_placeholder(&current, owner)? {
+            if !publication.matches_previous(&current, previous, owner)? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "site document root changed",
@@ -442,9 +482,7 @@ impl Workspace {
             }
             self.exchange(target)?;
             let displaced = open_directory(&self.directory, Path::new(PAYLOAD))?;
-            if Identity::of(&displaced.metadata()?) != previous
-                || !is_placeholder(&displaced, owner)?
-            {
+            if !publication.matches_previous(&displaced, previous, owner)? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "site document root changed",
@@ -507,6 +545,7 @@ impl Workspace {
                     parent,
                     name: split(&relative)?.1.to_owned(),
                     placeholder: None,
+                    replace_installed: false,
                 }
             }
         };
@@ -730,6 +769,25 @@ impl Workspace {
     }
 }
 
+impl Publication {
+    fn matches_previous(
+        &self,
+        directory: &File,
+        previous: Identity,
+        owner: Owner,
+    ) -> io::Result<bool> {
+        let metadata = directory.metadata()?;
+        if Identity::of(&metadata) != previous {
+            return Ok(false);
+        }
+        if self.replace_installed {
+            Ok(owner_of(&metadata) == owner)
+        } else {
+            is_placeholder(directory, owner)
+        }
+    }
+}
+
 fn current_entry(parent: &File, name: impl AsRef<OsStr>) -> io::Result<Option<Identity>> {
     match fs::symlink_metadata(directory_path(parent).join(Path::new(name.as_ref()))) {
         Ok(metadata) => Ok(Some(Identity::of(&metadata))),
@@ -758,7 +816,7 @@ fn recovery_deadline() -> Instant {
     Instant::now() + std::time::Duration::from_secs(10)
 }
 
-fn sync_tree(dir: &File, deadline: Instant, depth: usize) -> io::Result<()> {
+fn sync_tree(dir: &File, deadline: Instant, depth: usize, allow_symlinks: bool) -> io::Result<()> {
     super::check_home_deadline(deadline)?;
     if depth == 128 {
         return Err(io::Error::other(
@@ -777,10 +835,10 @@ fn sync_tree(dir: &File, deadline: Instant, depth: usize) -> io::Result<()> {
         )?);
         let kind = file.metadata()?.file_type();
         if kind.is_dir() {
-            sync_tree(&file, deadline, depth + 1)?;
+            sync_tree(&file, deadline, depth + 1, allow_symlinks)?;
         } else if kind.is_file() {
             File::open(directory_path(&file))?.sync_all()?;
-        } else if !kind.is_symlink() {
+        } else if !allow_symlinks || !kind.is_symlink() {
             return Err(io::Error::other("unsupported staged application file type"));
         }
     }

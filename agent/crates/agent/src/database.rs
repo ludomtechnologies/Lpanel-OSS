@@ -201,6 +201,12 @@ async fn run_request(
     recover_pending(fs, session, user).await?;
     match &request {
         Request::Create(db, _) | Request::Delete(db) | Request::SetPassword(db, _) => {
+            if crate::appinstall::database_update_pending(fs, user, &db.identity())? {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "this database is reserved for quick app recovery",
+                ));
+            }
             if let Some(pending) = Pending::load_app(fs, user)? {
                 let owned = pending.identity();
                 if (owned.name == db.name || owned.db_user == db.db_user)

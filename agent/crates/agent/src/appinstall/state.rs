@@ -219,7 +219,7 @@ pub(crate) fn stage_site_removal(
 ) -> Result<(), ResponseError> {
     if let Some(record) = super::Pending::load(fs, user)?
         && record.site.domain == domain
-        && record.publication.is_some()
+        && (record.publication.is_some() || record.update_database.is_some())
         && !record.committed
     {
         return Err(ResponseError::new(
@@ -251,6 +251,14 @@ pub(crate) fn stage_account_removal(
     txn: &mut ConfigTxn,
     user: &str,
 ) -> Result<(), ResponseError> {
+    if super::Pending::load(fs, user)?
+        .is_some_and(|record| !record.committed && record.update_database.is_some())
+    {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "quick app database rollback is pending for this account",
+        ));
+    }
     for directory in manifest_directories(fs)? {
         for path in records(fs, &directory)? {
             if read(fs, &path)?.is_some_and(|app| app.user == user) {
