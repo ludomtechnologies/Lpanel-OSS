@@ -298,6 +298,11 @@ render_panel() {
   local c k; read -r c k <<<"$(cert_for "$PANEL")"
   cat <<EOF
 # Managed by Lpanel — Client Panel Domain${ADMIN:+ (admin panel is on $ADMIN)}
+limit_req_zone \$binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;
+limit_req_zone \$binary_remote_addr zone=lpanel_pma_denied_rate:1m rate=1r/s;
+limit_req_zone \$server_name zone=lpanel_pma_rate:1m rate=20r/s;
+limit_conn_zone \$binary_remote_addr zone=lpanel_pma_ip_conn:1m;
+limit_conn_zone \$server_name zone=lpanel_pma_conn:1m;
 server {
     listen 80;
     listen [::]:80;
@@ -319,8 +324,83 @@ $(security_headers)
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
 $(proxy_block /api/)
+$(phpmyadmin_locations)
     location / { try_files \$uri \$uri/ /index.html; }
 }
+EOF
+}
+
+phpmyadmin_locations() {
+  local upstream="$API"
+  if [[ "$upstream" == unix:* ]]; then upstream+=:; fi
+  cat <<EOF
+    location = /_lpanel_phpmyadmin_auth {
+        internal;
+        proxy_pass http://$upstream/api/client/me;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_cache off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie \$http_cookie;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 5s;
+    }
+EOF
+  cat <<'EOF'
+    location = /phpmyadmin { return 308 /phpmyadmin/$is_args$args; }
+    location = /phpmyadmin/ { rewrite ^ /phpmyadmin/index.php last; }
+    location ^~ /phpmyadmin/ {
+        # Only these entry points can reach the dedicated pool.
+        location ~ ^/phpmyadmin/(?<pma_script>index\.php|url\.php|js/messages\.php|lpanel-signon\.php)$ {
+            set $pma_entry $pma_script;
+            satisfy all;
+            auth_request /_lpanel_phpmyadmin_auth;
+            error_page 401 403 = @lpanel_phpmyadmin_denied;
+            client_max_body_size 16m;
+            # try_files runs after auth_request. A named location preserves the method and body.
+            try_files "" @lpanel_phpmyadmin_authorized;
+        }
+        location ~ ^/phpmyadmin/(?<pma_asset>(?:(?:js|themes)/(?:[\w-][\w.-]*/)*[\w-][\w.-]*\.(?:css|gif|ico|jpe?g|js|json|map|mjs|png|svg|webp|woff2?|ttf|eot)|favicon\.ico|robots\.txt))$ {
+            alias /opt/lpanel/tools/phpmyadmin/current/$pma_asset;
+        }
+        return 404;
+    }
+    location @lpanel_phpmyadmin_denied {
+        limit_req zone=lpanel_pma_denied_rate burst=2 nodelay;
+        limit_req_dry_run off;
+        limit_req_log_level notice;
+        limit_req_status 429;
+        # Finish after the rate limit phase.
+        try_files "" =401;
+    }
+    location @lpanel_phpmyadmin_authorized {
+        limit_req zone=lpanel_pma_ip_rate burst=10 nodelay;
+        limit_req zone=lpanel_pma_rate burst=20 nodelay;
+        limit_req_dry_run off;
+        limit_req_log_level notice;
+        limit_req_status 429;
+        limit_conn lpanel_pma_ip_conn 2;
+        limit_conn lpanel_pma_conn 4;
+        limit_conn_dry_run off;
+        limit_conn_log_level notice;
+        limit_conn_status 429;
+        client_max_body_size 16m;
+        client_body_timeout 15s;
+        root /opt/lpanel/tools/phpmyadmin/current;
+        # Use the versioned filename so PHP's caches see an upgrade immediately.
+        if (!-f $document_root/$pma_entry) { return 404; }
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $realpath_root/$pma_entry;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_request_buffering off;
+        fastcgi_max_temp_file_size 0;
+        fastcgi_ignore_client_abort on;
+        fastcgi_pass unix:/run/php/lpanel-pma.sock;
+    }
 EOF
 }
 

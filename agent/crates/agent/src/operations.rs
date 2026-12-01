@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     future::Future,
     io,
     path::Path,
@@ -25,7 +26,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    pki, rebuild, site,
+    phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
 };
 
@@ -88,6 +89,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("update.apply", |ops, params, deadline| {
         Box::pin(ops.update_apply(params, deadline))
+    }),
+    ("tools.phpmyadmin.install", |ops, params, deadline| {
+        Box::pin(phpmyadmin::install(ops, params, deadline))
     }),
     ("pki.ca_pin", |ops, params, deadline| {
         Box::pin(async move {
@@ -364,10 +368,10 @@ impl Operations {
         Ok(json!({"started": true, "unit": format!("{UPDATE_UNIT}.service")}))
     }
 
-    async fn run<'a>(
+    pub(crate) async fn run(
         &self,
         program: &str,
-        args: impl IntoIterator<Item = &'a str>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
         deadline: Instant,
     ) -> Result<Output, ResponseError> {
         let remaining = deadline.saturating_duration_since(Instant::now());

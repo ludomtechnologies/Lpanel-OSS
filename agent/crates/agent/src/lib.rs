@@ -5,11 +5,16 @@ pub mod config_txn;
 mod database;
 pub mod fs_root;
 mod operations;
+mod phpmyadmin;
 mod pki;
 mod rebuild;
 mod site;
 mod system_info;
 pub mod templates;
+
+pub use phpmyadmin::{
+    prepare_storage as prepare_phpmyadmin_storage, unmount_storage as unmount_phpmyadmin_storage,
+};
 
 use std::{future::Future, io, sync::Arc, time::Duration};
 

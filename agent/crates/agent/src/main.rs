@@ -104,6 +104,18 @@ async fn bind_socket(path: &Path, gid: u32) -> io::Result<UnixListener> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
+    match env::args_os().nth(1).as_deref() {
+        Some(action) if action == "prepare-phpmyadmin-storage" => {
+            lpanel_agent::prepare_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
+        Some(action) if action == "unmount-phpmyadmin-storage" => {
+            lpanel_agent::unmount_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
+        _ => (),
+    }
+
     let socket = env::var_os("LPANEL_AGENT_SOCKET").unwrap_or_else(|| DEFAULT_SOCKET.into());
     let path = Path::new(&socket);
     let allowed_user = match env::var("LPANEL_ALLOWED_USER") {

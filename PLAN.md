@@ -441,9 +441,11 @@ Added in M12–M17:
 
 ## M13 — phpMyAdmin (v1)
 
-- [ ] **T13.1 Install and serve phpMyAdmin**
+- [x] **T13.1 Install and serve phpMyAdmin**
   Agent op `tools.phpmyadmin.install {version}` downloads the release from phpmyadmin.net, verifies its published SHA-256, and extracts it to `/opt/lpanel/tools/phpmyadmin/<version>` with a `current` symlink. It writes `config.inc.php` with a random `blowfish_secret`, `TempDir` under `/var/lib/lpanel/pma-tmp`, `AllowArbitraryServer=false`, signon auth only, and the cookie path `/phpmyadmin`.
   A dedicated PHP-FPM pool runs as user `lpanel-pma` on socket `/run/php/lpanel-pma.sock` (always PHP-FPM, even on OpenLiteSpeed servers). `scripts/lpanel-system` gains a `location ^~ /phpmyadmin/` block in the panel vhost.
+  The agent journals the session directory and mount transition, parent directory ACL, pool configuration, and release publication together. It switches `current` only after the versioned `index.php` returns the expected signon redirect through the dedicated FastCGI socket.
+  nginx checks the client-panel session before applying shared PHP request and connection limits. Denied requests have a separate, stricter per-IP rate limit. The pool uses a private tmpfs capped at 64 MiB and 4,096 inodes for sessions and temporary files. The sealed backing directory denies the worker access if the mount is unavailable after activation.
 
 - [ ] **T13.2 Single sign-on**
   An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
@@ -674,3 +676,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T5.4 review) P3 — Idle job polls take SQLite's write lock even when the queue is empty. Check for queued jobs with a read-only query before attempting the atomic claim.
 - (from T5.4 review) P3 — Give a completed job's result write a bounded retry window during graceful shutdown so a transient SQLite error does not discard the result.
 - (from T5.4 review) P3 — Bound the API shutdown wait for stuck job handlers while preserving exclusive worker ownership during cleanup.
+- (from T13.1 review) P3 — Enforce the phpMyAdmin archive size limit during downloads on Debian 12, including when the vendor does not advertise the response length.
+- (from T13.1 review) P3 — Recover a phpMyAdmin pool when an old PHP-FPM package leaves its configuration directory behind and a working default FPM is installed.
+- (from T13.1 review, for T13.3) P3 — Give the phpMyAdmin installer RPC a matching API timeout so a 35-second client timeout cannot precede activation within the agent's 180-second budget.
+- (from T13.1 review, for T13.2) P3 — Keep the one-time sign-on token out of nginx logs. Use query-free logging for the token exchange. Keep PHP admission fail-closed when adding access for admins whose session cookies belong to the admin domain.
+- (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
+- (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).

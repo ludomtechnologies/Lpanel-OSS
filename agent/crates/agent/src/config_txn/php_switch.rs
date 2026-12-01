@@ -489,9 +489,17 @@ pub(crate) const PHP_PROBE_REQUEST: &[u8] =
     \x01\x04\x00\x01\x00\x00\x00\x00\x01\x05\x00\x01\x00\x00\x00\x00";
 
 async fn ping_php_probe(stream: &mut UnixStream) -> io::Result<bool> {
-    stream.write_all(PHP_PROBE_REQUEST).await?;
+    fastcgi_probe(stream, PHP_PROBE_REQUEST, is_ping_response).await
+}
+
+pub(crate) async fn fastcgi_probe(
+    stream: &mut UnixStream,
+    request: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<bool> {
+    stream.write_all(request).await?;
     let mut stdout = Vec::new();
-    let mut buffer = [0u8; 2048];
+    let mut buffer = [0u8; 8192];
     let mut remaining = buffer.len();
     loop {
         let mut header = [0; 8];
@@ -511,7 +519,7 @@ async fn ping_php_probe(stream: &mut UnixStream) -> io::Result<bool> {
         let content = &buffer[..length];
         match kind {
             // FCGI_END_REQUEST with appStatus=0 and FCGI_REQUEST_COMPLETE.
-            3 => return Ok(content == [0; 8] && is_ping_response(&stdout)),
+            3 => return Ok(content == [0; 8] && verify(&stdout)),
             6 => stdout.extend_from_slice(content),
             7 => (), // FCGI_STDERR
             _ => return Ok(false),

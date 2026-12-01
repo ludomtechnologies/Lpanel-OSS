@@ -169,6 +169,34 @@ pub fn update_apply_params(params: &Map<String, Value>) -> Result<(), ResponseEr
     empty_params(params, "update.apply requires an empty params object")
 }
 
+pub fn phpmyadmin_install_params(params: &Map<String, Value>) -> Result<&str, ResponseError> {
+    let version = params
+        .get("version")
+        .filter(|_| params.len() == 1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected only a string version parameter"))?;
+    phpmyadmin_version(version)?;
+    Ok(version)
+}
+
+pub fn phpmyadmin_version(version: &str) -> Result<(), ResponseError> {
+    let parts = version.split('.');
+    if version.len() <= 32
+        && parts.clone().count() == 3
+        && parts.into_iter().all(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "version: expected a stable major.minor.patch release",
+        ))
+    }
+}
+
 pub fn ca_pin_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "pki.ca_pin requires an empty params object")
 }

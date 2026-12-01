@@ -39,6 +39,7 @@ use crate::{
         file_path,
     },
     operations::{ServiceState, settled_service_state},
+    phpmyadmin::{Activation as PhpMyAdminActivation, PMA_USER, pool_config_path as pma_pool_path},
     templates::{MANAGED_MARKER, SITES_DIR, pool_path},
 };
 
@@ -46,6 +47,7 @@ mod php_switch;
 mod rebuild_php;
 mod unix_listener;
 
+pub(crate) use php_switch::fastcgi_probe;
 #[cfg(test)]
 pub(crate) use php_switch::{PHP_PROBE_REQUEST, PROBE_DIR as PHP_PROBE_DIR};
 use php_switch::{
@@ -577,6 +579,8 @@ struct Journal {
     site_docroot: Option<SiteDocroot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     site_publication: Option<SitePublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phpmyadmin: Option<PhpMyAdminActivation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     php_pool_switch: bool,
     #[serde(
@@ -663,6 +667,9 @@ impl Journal {
     }
 
     fn can_reload(&self, command: &JournalCommand, failures: &[ConfigError]) -> bool {
+        if self.phpmyadmin.is_some() {
+            return failures.is_empty();
+        }
         let home = self
             .account_deletion
             .as_ref()
@@ -790,6 +797,7 @@ impl Journal {
             || (self.reloads.is_empty()
                 && !has_expiry
                 && !has_deletion
+                && self.phpmyadmin.is_none()
                 && !self.is_offline_config_write())
             || started > self.reloads.len()
             || self.writes_started.is_some_and(|n| n > self.backups.len())
@@ -858,6 +866,29 @@ impl Journal {
             }
         }
         let expected = services_for(&self.reloads)?;
+        if let Some(activation) = &self.phpmyadmin {
+            activation.validate()?;
+            let valid_pool = match (
+                self.backups.as_slice(),
+                self.reloads.as_slice(),
+                expected.as_slice(),
+            ) {
+                ([], [], []) => true,
+                ([backup], [command], [service]) => {
+                    command.php_pool.as_deref() == Some(backup.path())
+                        && php_pool_user(backup.path(), &service.unit) == Some(PMA_USER)
+                }
+                _ => false,
+            };
+            if !valid_pool
+                || self.version != JOURNAL_VERSION
+                || self.rebuild
+                || self.php_pool_switch
+                || self.nginx_alias_update
+            {
+                return Err(io::Error::other("invalid phpMyAdmin transaction"));
+            }
+        }
         if self.rebuild && !valid_rebuild_commands(&self.reloads, &expected) {
             return Err(io::Error::other("invalid rebuild service order"));
         }
@@ -957,6 +988,7 @@ pub struct ConfigTxn {
     login_expiry: Option<LoginExpiry>,
     account_deletion: Option<AccountDeletion>,
     site_docroot: Option<SiteDocroot>,
+    phpmyadmin: Option<PhpMyAdminActivation>,
     require_active_services: bool,
     existing_php_pool: Option<String>,
     uninstalled_php_pools: Vec<(String, String)>,
@@ -1004,6 +1036,7 @@ impl ConfigTxn {
             login_expiry: None,
             account_deletion: None,
             site_docroot: None,
+            phpmyadmin: None,
             require_active_services: false,
             existing_php_pool: None,
             uninstalled_php_pools: Vec::new(),
@@ -1167,6 +1200,10 @@ impl ConfigTxn {
         self.require_active_services = true;
     }
 
+    pub(crate) fn set_phpmyadmin_activation(&mut self, activation: PhpMyAdminActivation) {
+        self.phpmyadmin = Some(activation);
+    }
+
     /// Register a reload that depends on the entire staged configuration.
     pub fn reload(&mut self, command: Command) {
         self.reloads.push(Reload {
@@ -1292,7 +1329,7 @@ impl ConfigTxn {
         if self.tests.is_empty() {
             return Err(ConfigError::MissingCommand("config test"));
         }
-        if self.reloads.is_empty() {
+        if self.reloads.is_empty() && self.phpmyadmin.is_none() {
             return Err(ConfigError::MissingCommand("reload"));
         }
         Ok(())
@@ -1439,6 +1476,7 @@ impl ConfigTxn {
             login_expiry,
             account_deletion,
             site_docroot,
+            phpmyadmin,
             require_active_services,
             existing_php_pool,
             uninstalled_php_pools,
@@ -1471,6 +1509,7 @@ impl ConfigTxn {
                 JournalEffects {
                     login_expiry,
                     account_deletion,
+                    phpmyadmin,
                     rebuild,
                 },
                 deadline,
@@ -1622,6 +1661,28 @@ impl ConfigTxn {
                     return Err(ConfigError::NginxValidation("conflicting server name"));
                 }
             }
+            if journal
+                .phpmyadmin
+                .as_ref()
+                .is_some_and(PhpMyAdminActivation::needs_mount)
+            {
+                check_deadline(deadline)?;
+                if let Some(activation) = &mut journal.phpmyadmin {
+                    activation.record_storage_start();
+                }
+                journal = persist(&fs, &path, journal).await?;
+            }
+            if let Some(activation) = journal.phpmyadmin.clone() {
+                activation.prepare_storage(&fs, runner, deadline).await?;
+                let fs = fs.clone();
+                spawn_blocking(move || {
+                    check_deadline(deadline)?;
+                    activation.publish_release(&fs)?;
+                    check_deadline(deadline)?;
+                    activation.grant_traverse(&fs)
+                })
+                .await??;
+            }
             if let Some(user) = &existing_php_pool {
                 verify_php_socket(&fs, user, true, deadline).await?;
             }
@@ -1713,6 +1774,16 @@ impl ConfigTxn {
                         verify_restart(runner, service, false, deadline).await?;
                     }
                 }
+            }
+            if let Some(activation) = journal.phpmyadmin.clone() {
+                check_deadline(deadline)?;
+                activation.verify(&fs, deadline).await?;
+                let fs = fs.clone();
+                spawn_blocking(move || {
+                    check_deadline(deadline)?;
+                    activation.publish(&fs)
+                })
+                .await??;
             }
             check_deadline(deadline)?;
             if journal.account_deletion.is_some() {
@@ -1913,7 +1984,7 @@ fn commit_guarded(
     finish_commit()
 }
 
-fn check_deadline(deadline: Instant) -> Result<(), ConfigError> {
+pub(crate) fn check_deadline(deadline: Instant) -> Result<(), ConfigError> {
     if Instant::now() >= deadline {
         return Err(ConfigError::TimedOut);
     }
@@ -1924,6 +1995,7 @@ fn check_deadline(deadline: Instant) -> Result<(), ConfigError> {
 struct JournalEffects {
     login_expiry: Option<LoginExpiry>,
     account_deletion: Option<AccountDeletion>,
+    phpmyadmin: Option<PhpMyAdminActivation>,
     rebuild: bool,
 }
 
@@ -1938,6 +2010,7 @@ fn plan_journal(
     let JournalEffects {
         login_expiry,
         account_deletion,
+        phpmyadmin,
         rebuild,
     } = effects;
     let directory = Path::new(JOURNAL_DIR);
@@ -2009,6 +2082,7 @@ fn plan_journal(
         account_deletion,
         site_docroot: None,
         site_publication: None,
+        phpmyadmin,
         php_pool_switch: false,
         nginx_alias_update: false,
         rebuild,
@@ -2142,6 +2216,9 @@ fn restore(
             .collect());
     }
     let mut failures = Vec::new();
+    if let Some(activation) = &journal.phpmyadmin {
+        failures.extend(activation.restore(fs));
+    }
     if let Some(site) = &journal.site_docroot {
         if let Some(publication) = journal.site_publication
             && let Err(source) = site.unpublish(fs, path, publication)
@@ -2226,6 +2303,20 @@ fn restore(
     Ok(failures)
 }
 
+async fn restore_phpmyadmin_storage(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+) -> Vec<ConfigError> {
+    if journal.backups_ready
+        && let Some(activation) = &journal.phpmyadmin
+        && let Err(error) = activation.restore_storage(fs, runner).await
+    {
+        return vec![error];
+    }
+    Vec::new()
+}
+
 async fn validate_restored_config(
     fs: &FsRoot,
     path: &Path,
@@ -2235,6 +2326,9 @@ async fn validate_restored_config(
     if journal.rebuild || journal.php_pool_switch || journal.is_offline_config_write() {
         // A rebuild or PHP switch validates each restored service independently.
         // An offline vhost is outside the live nginx configuration.
+        return Vec::new();
+    }
+    if journal.phpmyadmin.is_some() && journal.written_backups().is_empty() {
         return Vec::new();
     }
     if journal.reloads.iter().any(JournalCommand::starts_php_pool) {
@@ -2373,6 +2467,7 @@ async fn rollback_loaded(
         Ok(Err(error)) => return vec![error],
         Err(error) => return vec![error.into()],
     };
+    failures.extend(restore_phpmyadmin_storage(fs, runner, &journal).await);
     let mut notices = RecoveryReport::default();
     record_account_rollback_notice(&journal, &mut notices);
     health.record(notices).await;
@@ -2698,7 +2793,7 @@ async fn recover_inner(
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
         let restore_fs = fs.clone();
         let restore_path = path.clone();
-        let (journal, failures) = spawn_blocking(move || {
+        let (journal, mut failures) = spawn_blocking(move || {
             let mut journal = journal;
             let mut failures = Vec::new();
             if journal.account_deletion.is_none()
@@ -2711,7 +2806,7 @@ async fn recover_inner(
             Ok::<_, ConfigError>((journal, failures))
         })
         .await??;
-        let mut failures = failures;
+        failures.extend(restore_phpmyadmin_storage(fs, runner, &journal).await);
         record_account_rollback_notice(&journal, report);
         if journal.backups_ready
             && (failures.is_empty()
@@ -3189,6 +3284,9 @@ impl JournalService {
 
 fn php_pool_user<'a>(path: &'a Path, unit: &str) -> Option<&'a str> {
     let version = php_service_version(unit)?;
+    if path == pma_pool_path(version) {
+        return Some(PMA_USER);
+    }
     let user = path
         .file_name()?
         .to_str()?
@@ -3427,7 +3525,7 @@ async fn verify_php_socket(
         }
         if connected.is_none() || !wait_for_service(deadline).await {
             return Err(ConfigError::PhpSocketState {
-                path: Path::new("/run/php").join(format!("lp-{user}.sock")),
+                path: Path::new("/run/php").join(php_socket_name(user)),
                 expected: if listening {
                     "connectable"
                 } else {
@@ -3452,7 +3550,7 @@ async fn inspect_php_socket<T>(
     deadline: Instant,
     inspect: impl FnOnce(Option<UnixStream>) -> io::Result<T>,
 ) -> Result<Option<T>, ConfigError> {
-    let socket = format!("lp-{user}.sock");
+    let socket = php_socket_name(user);
     let target = fs.system_path("/run/php").join(&socket);
     let path = Path::new("/run/php").join(socket);
     let stream = match timeout_at(deadline, UnixStream::connect(&target)).await {
@@ -3481,6 +3579,14 @@ async fn inspect_php_socket<T>(
             path,
             source,
         })
+}
+
+fn php_socket_name(user: &str) -> String {
+    if user == PMA_USER {
+        format!("{PMA_USER}.sock")
+    } else {
+        format!("lp-{user}.sock")
+    }
 }
 
 async fn wait_for_service(deadline: Instant) -> bool {
@@ -3528,7 +3634,8 @@ async fn reapply_verified_services(
         // PHP-FPM can have loaded the candidate after the start request or
         // during boot. Returning a previously inactive unit to inactive needs
         // no validator, and the restored configuration may have zero pools.
-        let keep_inactive = starts_pool && service.was_active == Some(false);
+        let keep_inactive =
+            (starts_pool || journal.phpmyadmin.is_some()) && service.was_active == Some(false);
         if commands().next().is_none()
             || !keep_inactive && commands().any(|command| !journal.can_reload(command, failures))
         {
@@ -3571,6 +3678,7 @@ async fn reapply_verified_services(
                         .collect(),
                     VerifiedApply::Restore {
                         restart: starts_pool
+                            || journal.phpmyadmin.is_some()
                             || commands().any(|command| {
                                 command.is_restart()
                                     && (startup && command.php_pools(service).next().is_none()

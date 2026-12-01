@@ -181,6 +181,14 @@ def test_session_cookies_logout_and_audit(settings: Settings) -> None:
 
 def test_role_domains_and_admin_host_check(settings: Settings) -> None:
     with browser(settings, "admin") as admin, browser(settings, "client") as client:
+        # nginx uses this route to authorize phpMyAdmin before it reaches PHP.
+        assert client.get("/api/client/me").status_code == 401
+        assert (
+            client.get(
+                "/api/client/me", headers={"Cookie": f"{SESSION_COOKIE}=unrecognized"}
+            ).status_code
+            == 401
+        )
         assert (
             login(admin, "customer@example.test", "customer-password").status_code
             == 401

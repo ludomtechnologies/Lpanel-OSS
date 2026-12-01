@@ -973,6 +973,7 @@ dependencies = [
  "pkcs8",
  "rcgen",
  "ring",
+ "rustix",
  "rustls-pki-types",
  "serde",
  "serde_json",

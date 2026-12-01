@@ -131,6 +131,228 @@ fn deadline() -> Instant {
     Instant::now() + TIMEOUT
 }
 
+#[tokio::test]
+async fn phpmyadmin_startup_recovers_acl_pool_and_current_after_an_interrupted_first_install() {
+    let fixture = Fixture::new();
+    let fs = &fixture.fs;
+    fs::create_dir_all(fixture.path("/opt/lpanel")).unwrap();
+    let state = fixture.path("/var/lib/lpanel");
+    fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = fs.phpmyadmin_store().unwrap();
+    let mut activation = PhpMyAdminActivation::capture(
+        fs,
+        &store,
+        "5.2.3".into(),
+        crate::phpmyadmin::tests::worker(),
+        None,
+    )
+    .unwrap();
+    let mut txn = ConfigTxn::new(fs.clone());
+    let pool = pma_pool_path("8.3");
+    txn.stage(&pool, b"candidate PHP-FPM pool\n", 0o644, fixture.owner)
+        .unwrap();
+    txn.test(crate::site::php_test("8.3"));
+    txn.apply_php_pool(crate::site::php_command("start", "8.3"), &pool, None)
+        .unwrap();
+    let mut journal = plan_journal(
+        fs,
+        &txn.files,
+        &txn.reloads,
+        &txn.tests,
+        JournalEffects {
+            phpmyadmin: Some(activation.clone()),
+            ..Default::default()
+        },
+        deadline(),
+    )
+    .unwrap();
+    journal.services.as_mut().unwrap()[0].was_active = Some(false);
+    let bytes = journal.encode(fs, Path::new(JOURNAL_DIR)).unwrap();
+    let path = fs.create_journal(&bytes, false).unwrap();
+    journal = install(
+        fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    activation.record_storage_start();
+    journal.phpmyadmin = Some(activation.clone());
+    journal.store(fs, &path).unwrap();
+    activation
+        .prepare_storage(fs, &ActionRunner::new([Ok(output(0))]), deadline())
+        .await
+        .unwrap();
+    activation.grant_traverse(fs).unwrap();
+    journal.reloads_started = Some(1);
+    journal.store(fs, &path).unwrap();
+    activation.publish(fs).unwrap();
+    assert_eq!(store.current().unwrap().as_deref(), Some("5.2.3"));
+    assert_eq!(std::fs::metadata(&state).unwrap().mode() & 0o777, 0o710);
+
+    let active = b"Job=\nActiveState=active\nType=notify\nNotifyAccess=main\n";
+    let inactive = b"Job=\nActiveState=inactive\nType=notify\nNotifyAccess=main\n";
+    let runner = ActionRunner::new([
+        Ok(output(0)),
+        Ok(Output {
+            stdout: active.to_vec(),
+            ..output(0)
+        }),
+        Ok(output(0)),
+        Ok(Output {
+            stdout: inactive.to_vec(),
+            ..output(0)
+        }),
+    ]);
+    let mut report = RecoveryReport::default();
+    recover_inner(fs, &runner, &mut report, remove_journal)
+        .await
+        .unwrap();
+    assert!(report.service_errors.is_empty());
+    assert!(fs.journals().unwrap().is_empty());
+    assert_eq!(store.current().unwrap(), None);
+    assert_eq!(std::fs::metadata(&state).unwrap().mode() & 0o777, 0o700);
+    assert!(!state.join("pma-tmp").exists());
+    assert!(!fs.path_exists(&pool).unwrap());
+    assert_eq!(runner.calls()[2].args, ["stop", "php8.3-fpm.service"]);
+}
+
+#[tokio::test]
+async fn phpmyadmin_commit_failure_restores_the_previous_release_and_acl() {
+    let fixture = Fixture::new();
+    let fs = &fixture.fs;
+    for directory in ["/opt/lpanel", "/run/php"] {
+        std::fs::create_dir_all(fixture.path(directory)).unwrap();
+    }
+    let state = fixture.path("/var/lib/lpanel");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = fs.phpmyadmin_store().unwrap();
+    store.switch_current(None, Some("5.2.2")).unwrap();
+    let readiness = crate::phpmyadmin::tests::respond_to_probe(fs, "5.2.3", Some("5.2.2"));
+    let activation = PhpMyAdminActivation::capture(
+        fs,
+        &store,
+        "5.2.3".into(),
+        crate::phpmyadmin::tests::worker(),
+        None,
+    )
+    .unwrap();
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.test(crate::site::php_test("8.3"));
+    txn.set_phpmyadmin_activation(activation);
+    let error = txn
+        .apply_inner(
+            &ActionRunner::new([Ok(output(0)), Ok(output(0)), Ok(output(0))]),
+            deadline(),
+            &RecoveryHealth::default(),
+            |fs, path| {
+                assert_eq!(
+                    fs.phpmyadmin_store().unwrap().current().unwrap().as_deref(),
+                    Some("5.2.3")
+                );
+                Err(journal_error(
+                    path,
+                    io::Error::other("injected commit failure"),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+    readiness.await.unwrap();
+    assert!(
+        matches!(error, ConfigError::Journal { source, .. } if source.to_string() == "injected commit failure")
+    );
+    assert_eq!(store.current().unwrap().as_deref(), Some("5.2.2"));
+    assert_eq!(std::fs::metadata(state).unwrap().mode() & 0o777, 0o700);
+    assert!(fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn phpmyadmin_first_install_commit_failure_removes_the_running_pool_and_release() {
+    let fixture = Fixture::new();
+    let fs = &fixture.fs;
+    for directory in ["/opt/lpanel", "/run/php"] {
+        std::fs::create_dir_all(fixture.path(directory)).unwrap();
+    }
+    let state = fixture.path("/var/lib/lpanel");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = fs.phpmyadmin_store().unwrap();
+    let stage = store.stage().unwrap();
+    let package = stage.path().join("phpMyAdmin-5.2.3-all-languages");
+    std::fs::create_dir(&package).unwrap();
+    let release = fixture.path("/opt/lpanel/tools/phpmyadmin/5.2.3");
+    let readiness = crate::phpmyadmin::tests::respond_to_probe(fs, "5.2.3", None);
+    let activation = PhpMyAdminActivation::capture(
+        fs,
+        &store,
+        "5.2.3".into(),
+        crate::phpmyadmin::tests::worker(),
+        Some(&package),
+    )
+    .unwrap();
+    let mut txn = ConfigTxn::new(fs.clone());
+    let pool = pma_pool_path("8.3");
+    txn.stage(&pool, b"candidate PHP-FPM pool\n", 0o644, fixture.owner)
+        .unwrap();
+    txn.test(crate::site::php_test("8.3"));
+    txn.apply_php_pool(crate::site::php_command("start", "8.3"), &pool, None)
+        .unwrap();
+    let service = |state| {
+        Ok(Output {
+            stdout: format!("Job=\nActiveState={state}\nType=notify\nNotifyAccess=main\n")
+                .into_bytes(),
+            ..output(0)
+        })
+    };
+    let runner = ActionRunner::new([
+        Ok(output(3)), // PHP-FPM was inactive.
+        Ok(output(0)), // Validate the candidate pool.
+        Ok(output(0)), // Mount storage.
+        service("inactive"),
+        Ok(output(0)), // Start PHP-FPM.
+        service("active"),
+        Ok(output(0)), // Detach storage.
+        service("active"),
+        Ok(output(0)), // Stop PHP-FPM.
+        service("inactive"),
+    ]);
+    txn.set_phpmyadmin_activation(activation);
+    let error = txn
+        .apply_inner(&runner, deadline(), &RecoveryHealth::default(), {
+            let release = release.clone();
+            let pool = pool.clone();
+            move |fs, path| {
+                assert_eq!(
+                    fs.phpmyadmin_store().unwrap().current().unwrap().as_deref(),
+                    Some("5.2.3")
+                );
+                assert!(release.is_dir());
+                assert!(fs.path_exists(&pool).unwrap());
+                Err(journal_error(
+                    path,
+                    io::Error::other("injected commit failure"),
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+    readiness.await.unwrap();
+    assert!(
+        matches!(&error, ConfigError::Journal { source, .. } if source.to_string() == "injected commit failure"),
+        "{error:?}"
+    );
+    assert_eq!(store.current().unwrap(), None);
+    assert_eq!(std::fs::metadata(&state).unwrap().mode() & 0o777, 0o700);
+    assert!(!state.join("pma-tmp").exists());
+    assert!(!release.exists());
+    assert!(!fs.path_exists(&pool).unwrap());
+    assert!(fs.journals().unwrap().is_empty());
+    assert_eq!(runner.calls()[8].args, ["stop", "php8.3-fpm.service"]);
+}
+
 struct Fixture {
     dir: TempDir,
     fs: FsRoot,

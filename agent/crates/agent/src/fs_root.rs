@@ -30,8 +30,13 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 pub(crate) mod acme;
+mod phpmyadmin;
 mod site;
 
+pub(crate) use phpmyadmin::{
+    PMA_ROOT, PMA_STATE, PMA_STORAGE, PhpMyAdminAcl, PhpMyAdminRelease, PhpMyAdminStorage,
+    PhpMyAdminStore, phpmyadmin_archive_hash, prepare_phpmyadmin_release,
+};
 pub(crate) use site::{SiteDocroot, SitePublication};
 
 const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
