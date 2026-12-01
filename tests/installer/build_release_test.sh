@@ -17,6 +17,7 @@ export WEB_DIST="$repo/web/dist"
 mkdir -p "$repo"/{scripts,agent,api,packaging/systemd/panel} "$WEB_DIST"/{admin,panel,landing}
 cp "$ROOT/scripts/build-release.sh" "$repo/scripts/"
 touch "$repo/install.sh" "$repo/packaging/systemd/panel/"lpanel-cloudflare-ips.{service,timer}
+cp "$ROOT/uninstall.sh" "$repo/"
 touch "$repo/scripts/lpanel-test" "$WEB_DIST/"{admin,panel,landing}/index.html
 
 mkdir -p "$fixture/uv-$triple" "$fixture/wheel-index"
@@ -157,6 +158,7 @@ assert_rejected() {
 bash "$repo/scripts/build-release.sh" 0.0.1 "$arch"
 name="lpanel-0.0.1-linux-$arch"
 tar -xOf "$repo/dist/$name.tar.gz" "$name/api/wheels/$wheel" | cmp "$wheel_path" -
+tar -xOf "$repo/dist/$name.tar.gz" "$name/uninstall.sh" | cmp "$ROOT/uninstall.sh" -
 
 test_migration=missing assert_rejected 0.0.1-missing-migration "No such command 'db'" --check-activation
 test_migration=noop assert_rejected 0.0.1-noop-migration 'did not create a database' --check-activation

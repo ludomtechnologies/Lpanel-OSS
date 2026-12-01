@@ -20,6 +20,7 @@ sed -e "s|^PREFIX=.*|PREFIX=$test_root/opt|" \
     -e "s|^ETC=.*|ETC=$test_root/etc|" \
     -e "s|^VAR=.*|VAR=$test_root/var/lpanel|" \
     -e "s|^LOCK=.*|LOCK=$test_root/update.lock|" \
+    -e "s|^UNINSTALL_STATE=.*|UNINSTALL_STATE=$test_root/var/lpanel-uninstall|" \
     -e "s|/var/cache/lpanel|$test_root/cache|g" \
     -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
     -e 's|/usr/bin/systemd-notify|systemd-notify|' \
@@ -81,6 +82,11 @@ bash "$test_root/update" --check
 [[ ! -L "$status" && "$(stat -c '%a' "$status")" == 644 ]]
 [[ "$(cat "$test_root/protected")" == 'preserve this file' ]]
 jq -e '.state == "up_to_date" and .current == "1.2.3"' "$status" >/dev/null
+
+mkdir -m 0700 "$test_root/var/lpanel-uninstall"
+if bash "$test_root/update" --check >"$test_root/uninstall-block" 2>&1; then exit 1; fi
+grep -Fq 'Lpanel uninstall is in progress' "$test_root/uninstall-block"
+touch "$test_root/var/lpanel-uninstall/files.done"
 
 # Refuse an unsafe publication and remove only the trusted staging directory.
 rm -- "$status"

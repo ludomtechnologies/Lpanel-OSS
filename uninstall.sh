@@ -1,0 +1,784 @@
+#!/usr/bin/env bash
+# Remove Lpanel from this server.
+set -Eeuo pipefail
+umask 077
+shopt -s nullglob
+
+ROOT=""
+PREFIX="$ROOT/opt/lpanel"
+ETC="$ROOT/etc/lpanel"
+VAR="$ROOT/var/lib/lpanel"
+AGENT_STATE="$ROOT/var/lib/lpanel-agent"
+STATE="$ROOT/var/lib/lpanel-uninstall"
+SYSTEMD_DIR="$ROOT/etc/systemd/system"
+NGINX_DROPIN="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
+NGINX_DIR="$ROOT/etc/nginx"
+PMA_TMP="$VAR/pma-tmp"
+PMA_SOCKET="$ROOT/run/php/lpanel-pma.sock"
+
+die() { printf '[lpanel-uninstall] ERROR: %s\n' "$*" >&2; exit 1; }
+
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
+private_state() {
+  [[ -d "$STATE" && ! -L "$STATE" && "$(stat -c '%u:%a' -- "$STATE")" == "$EUID:700" ]] ||
+    die "untrusted uninstall journal: $STATE"
+}
+
+read_config() {
+  python3 -I - "$ETC" <<'PY'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from urllib.parse import parse_qsl
+
+# EnvironmentFile is data. In particular, systemd does not expand variables,
+# run command substitutions, or strip interior quotes in unquoted values.
+assignment = re.compile(r"[ \t\r]*([A-Za-z_][A-Za-z_0-9]*)[ \t\r]*=[ \t\r]*")
+quoted = re.compile(r"""(?:'([^']*)'|"((?:\\[\s\S]|[^"\\])*)")""")
+unquoted = re.compile(r"\\[\s\S]|[^\\\n]")
+space = re.compile(r"[ \t\r]*")
+env = {}
+directory = Path(sys.argv[1])
+try:
+    parent = directory.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        sys.exit("Untrusted Lpanel configuration directory")
+    for name in ("lpanel.conf", "secrets.env"):
+        path = directory / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if name == "secrets.env":
+                continue
+            raise
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            sys.exit(f"Untrusted Lpanel configuration file: {path}")
+        data = path.read_bytes().decode("utf-8")
+        if "\0" in data or "\ufeff" in data:
+            sys.exit(f"Invalid environment file: {path}")
+        pos = 0
+        while pos < len(data):
+            key = assignment.match(data, pos)
+            if not key:
+                end = data.find("\n", pos)
+                pos = end + 1 if end >= 0 else len(data)
+                continue
+            pos = key.end()
+            setting = []
+            while data[pos:pos+1] in ("'", '"'):
+                part = quoted.match(data, pos)
+                if part is None:
+                    sys.exit(f"Unterminated quote in environment file: {path}")
+                single, double = part.groups()
+                setting.append(single if single is not None else
+                               re.sub(r'\\(["\\$\x60\n])', lambda m: m[1].strip("\n"), double))
+                pos = space.match(data, part.end()).end()
+            tokens = []
+            while part := unquoted.match(data, pos):
+                tokens.append(part[0])
+                pos = part.end()
+            # Escaped whitespace stays part of the value.
+            while tokens and tokens[-1] in (" ", "\t", "\r"):
+                tokens.pop()
+            setting.extend(token[1:].strip("\n") if token.startswith("\\") else token
+                           for token in tokens)
+            env[key[1]] = "".join(setting)
+            pos += 1
+
+    role = env.get("LPANEL_ROLE", "panel")
+    if role == "panel":
+        domain = env.get("LPANEL_PANEL_DOMAIN", "")
+        socket = env.get("LPANEL_AGENT_SOCKET", "/run/lpanel/agent.sock")
+        if not socket:
+            sys.exit("LPANEL_AGENT_SOCKET must name a Unix socket")
+        api_env = {key.lower(): setting for key, setting in env.items()}
+        db_url = api_env.get("lpanel_db_url", "sqlite:////var/lib/lpanel/panel.db")
+        database, _, query = db_url.removeprefix("sqlite:///").partition("?")
+        if not db_url.startswith("sqlite:///") or not database or database == ":memory:" or parse_qsl(query):
+            sys.exit("LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)")
+    else:
+        domain = env.get("LPANEL_PANEL_URL", "").removeprefix("https://")
+        socket = database = ""
+    for field in (role, domain, socket, database):
+        if "\n" in field or "\r" in field:
+            sys.exit("Invalid line break in Lpanel uninstall settings")
+        print(field)
+    print("end")
+except (OSError, UnicodeError) as error:
+    sys.exit(f"Could not read Lpanel configuration: {error}")
+PY
+}
+
+unit_paths() {
+  local directory child path target unit
+  unit_files=()
+  for unit in "${units[@]}"; do
+    path="$SYSTEMD_DIR/$unit"
+    if exists "$path"; then unit_files+=("$path"); fi
+  done
+  for directory in "$SYSTEMD_DIR" "$ROOT/run/systemd/system"; do
+    local candidates=("$directory"/*)
+    for child in "$directory"/*; do
+      if [[ -d "$child" && ! -L "$child" ]]; then candidates+=("$child"/*); fi
+    done
+    for path in "${candidates[@]}"; do
+      [[ -L "$path" ]] || continue
+      target="$(readlink -- "$path")"
+      for unit in "${units[@]}"; do
+        [[ "${target##*/}" == "$unit" ]] || continue
+        if [[ "$path" != "$SYSTEMD_DIR/$unit" ]]; then unit_files+=("$path"); fi
+        break
+      done
+    done
+  done
+  if [[ "$role" == panel ]] && exists "$NGINX_DROPIN"; then unit_files+=("$NGINX_DROPIN"); fi
+}
+
+managed_link() {
+  [[ -L "$1" ]] &&
+    [[ "$(readlink -- "$1")" == /opt/lpanel/current/* || "$1" -ef "$PREFIX/current/scripts/${1##*/}" ]]
+}
+
+account_records() {
+  local dir record user
+  users=()
+  [[ "$role" == panel && "$purge" == 1 ]] || return 0
+  dir="$AGENT_STATE/accounts"
+  exists "$dir" || return 0
+  for record in "$AGENT_STATE" "$dir"; do
+    [[ -d "$record" && ! -L "$record" && "$(stat -c '%u:%a' -- "$record")" == "$EUID:700" ]] ||
+      die "untrusted hosting account directory: $record"
+  done
+  for record in "$dir/"*.json; do
+    user="${record##*/}"
+    user="${user%.json}"
+    [[ -f "$record" && ! -L "$record" && "$user" =~ ^[a-z][a-z0-9]{2,31}$ ]] ||
+      die "invalid hosting account record: $record"
+    users+=("$user")
+  done
+  if (( ${#users[@]} )); then
+    [[ -f "$SYSTEMD_DIR/lpanel-agent.service" ]] || die "the Lpanel agent must be installed to purge hosting accounts"
+  fi
+}
+
+check_mounts() {
+  local policy="$1" mounts target source filesystem path dir
+  shift
+  local paths=("$@")
+  for path in "$@"; do
+    dir="$(realpath -m -- "${path%/*}")"
+    paths+=("${dir%/}/${path##*/}")
+  done
+  managed_pma_mount=0
+  mounts="$(findmnt --noheadings --output TARGET,SOURCE,FSTYPE --raw)" && [[ -n "$mounts" ]] ||
+    die "could not check mounts under the uninstall paths"
+  while read -r target source filesystem; do
+    printf -v target '%b' "$target"
+    for path in "${paths[@]}"; do
+      if [[ "$target" == "$path" || "$target" == "$path/"* ]]; then
+        if [[ "$policy" == allow-pma && "$target" == "$PMA_TMP" &&
+              "$source" == lpanel-pma && "$filesystem" == tmpfs && "$managed_pma_mount" == 0 ]]; then
+          managed_pma_mount=1
+          break
+        fi
+        die "unmount $target before removing $path"
+      fi
+    done
+  done <<<"$mounts"
+}
+
+check_database() {
+  local path real managed canonical field allowed
+  [[ "$role" == panel ]] || return 0
+  for field in "$database" "$database-wal" "$database-shm" "$database-journal"; do
+    path="$(realpath -ms -- "$field")"
+    real="$(realpath -m -- "$field")"
+    allowed=0
+    for managed in "${data_dirs[@]}"; do
+      canonical="$(realpath -m -- "$managed")"
+      if [[ "$path" == "$managed/"* && "$real" == "$canonical/"* ]]; then allowed=1; fi
+      if [[ "$purge" == 0 && ( "$path" == "$managed/"* || "$real" == "$canonical/"* ) ]]; then
+        die "SQLite database would be removed by this uninstall: $database (use --purge to delete it)"
+      fi
+    done
+    if [[ "$purge" == 1 && "$allowed" == 0 ]]; then
+      die "SQLite database is outside the managed purge paths: $database"
+    fi
+    if [[ "$purge" == 0 && ( "$path" == "$PMA_TMP/"* || "$real" == "$PMA_TMP/"* ) ]]; then
+      die "SQLite database uses phpMyAdmin temporary storage: $database"
+    fi
+  done
+}
+
+load_paths() {
+  local path unit user
+  if [[ "$purge" == 1 && -L "$AGENT_STATE" ]]; then
+    die "untrusted agent state directory: $AGENT_STATE"
+  fi
+  unit_paths
+  account_records
+  mount_paths=("$STATE" "${data_dirs[@]}" "${unit_files[@]}")
+  for path in "${links[@]}"; do
+    path="$ROOT/usr/local/$path"
+    if managed_link "$path"; then mount_paths+=("$path"); fi
+  done
+  for unit in "${guarded_units[@]}"; do mount_paths+=("$(guard_path "$unit")"); done
+  if [[ "$role" == panel ]]; then
+    mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,uninstall-probe}.conf
+      "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock")
+    if [[ "$purge" == 1 ]]; then
+      mount_paths+=("$NGINX_DIR/conf.d/lpanel-sites.conf" "$NGINX_DIR/lpanel/sites" "$ETC/ssl")
+      for user in "${users[@]}"; do
+        mount_paths+=("$ROOT/home/$user" "$ROOT/home/.lpanel-deleting/$user" "$AGENT_STATE/accounts/$user.json"
+          "$ROOT/etc/php/"*/fpm/pool.d/"lp-$user".{conf,off})
+      done
+    fi
+    for path in "$ROOT/etc/php/"*/fpm/pool.d/lpanel-pma.conf; do
+      [[ -f "$path" && ! -L "$path" && "$(head -n 1 -- "$path")" == '; Managed by Lpanel (phpMyAdmin)' ]] ||
+        die "unmanaged phpMyAdmin pool: $path"
+      mount_paths+=("$path")
+    done
+  fi
+  for path in "${data_dirs[@]}"; do
+    if [[ -L "$path" ]]; then die "managed deletion path is a symlink: $path"; fi
+  done
+}
+
+preflight() {
+  local unit row state path
+  check_database
+  load_paths
+  check_mounts "${mount_policy}" "${mount_paths[@]}"
+  if [[ "$role" == panel ]]; then
+    if [[ "$managed_pma_mount" == 1 && ! -f "$SYSTEMD_DIR/lpanel-phpmyadmin-storage-rollback.service" ]]; then
+      die "the phpMyAdmin storage rollback unit is required to unmount $PMA_TMP"
+    fi
+    if [[ "$purge" == 1 && "${#users[@]}" == 0 ]]; then
+      for path in "$NGINX_DIR/lpanel/sites/"*.{conf,off}; do
+        die "hosted nginx configuration remains after account deletion: $path"
+      done
+    fi
+    if [[ "$purge_config" == 1 && "$purge" == 0 ]]; then
+      for path in "$NGINX_DIR/lpanel/sites/"*.{conf,off}; do
+        if grep -Fq /etc/lpanel/ "$path"; then
+          die "hosted nginx configuration uses /etc/lpanel: $path (use --purge to delete hosted sites)"
+        fi
+      done
+    fi
+  fi
+  if ! exists "$STATE/units.done"; then
+    for unit in "${units[@]}"; do
+      row="$(systemctl list-units --all --plain --full --no-legend --no-pager -- "$unit")"
+      [[ -n "$row" ]] || continue
+      read -r _ _ state _ <<<"$row"
+      case "$state" in
+        active)
+          [[ -f "$SYSTEMD_DIR/$unit" ]] ||
+            die "$unit is active without an installed unit file for rollback"
+          ;;
+        inactive|failed) ;;
+        *) die "$unit is changing state; retry after its job settles" ;;
+      esac
+    done
+  fi
+}
+
+guard_path() {
+  if [[ "$1" == lpanel-api.service ]]; then
+    printf '%s/lpanel-api.service.d/50-lpanel-purge.conf\n' "$SYSTEMD_DIR"
+  else
+    printf '%s/%s.d/50-lpanel-uninstall.conf\n' "$SYSTEMD_DIR" "$1"
+  fi
+}
+
+stop_units() {
+  local unit row failed=0
+  for unit in "$@"; do
+    row="$(systemctl list-units --all --plain --full --no-legend --no-pager -- "$unit")" || return 1
+    if [[ -n "$row" ]] || exists "$SYSTEMD_DIR/$unit"; then
+      systemctl stop -- "$unit" || failed=1
+      if systemctl is-active --quiet -- "$unit"; then
+        printf '[lpanel-uninstall] ERROR: %s is still active\n' "$unit" >&2
+        failed=1
+      fi
+    fi
+  done
+  (( failed == 0 ))
+}
+
+maintenance() {
+  local unit path dir temporary condition failed=0
+  for unit in "${guarded_units[@]}"; do
+    path="$(guard_path "$unit")"
+    dir="${path%/*}"
+    mkdir -p -- "$dir"
+    [[ ! -L "$dir" && "$(stat -c %u -- "$dir")" == "$EUID" ]] ||
+      die "untrusted systemd drop-in directory: $dir"
+    condition="$path"
+    if [[ "$unit" == lpanel-agent.service ]]; then condition="$STATE/accounts.done"; fi
+    temporary="$(mktemp "$dir/.lpanel-uninstall.XXXXXX")"
+    printf '[Unit]\nConditionPathExists=!%s\n' "$condition" >"$temporary"
+    sync -- "$temporary"
+    mv -fT -- "$temporary" "$path"
+    sync -- "$dir"
+  done
+  sync -- "$SYSTEMD_DIR"
+  systemctl daemon-reload || failed=1
+  stop_units "${timers[@]}" "${services[@]}" || failed=1
+  (( failed == 0 ))
+}
+
+mark_phase() {
+  local phase="$1" marker
+  marker="$(mktemp "$STATE/.phase.XXXXXX")" || return 1
+  sync -- "$marker" && mv -T -- "$marker" "$STATE/$phase.done" || return 1
+  if ! sync -- "$STATE"; then
+    rm -f -- "$STATE/$phase.done"
+    sync -- "$STATE"
+    return 1
+  fi
+}
+
+# Keep a durable copy of each configuration entry before unlinking any of them.
+backup_files() {
+  local phase="$1" path staged index=0
+  shift
+  staged="$(mktemp -d "$STATE/.$phase.XXXXXX")"
+  : >"$staged/paths"
+  for path in "$@"; do
+    cp -a -- "$path" "$staged/$index"
+    if [[ ! -L "$path" ]]; then sync -- "$staged/$index"; fi
+    printf '%s\0' "$path" >>"$staged/paths"
+    index=$((index + 1))
+  done
+  sync -- "$staged/paths" "$staged"
+  mv -T -- "$staged" "$STATE/$phase-backup"
+  sync -- "$STATE"
+}
+
+remove_files() {
+  local path
+  for path in "$@"; do
+    rm -f -- "$path"
+    sync -- "${path%/*}"
+  done
+}
+
+restore_files() {
+  local backup="$STATE/$1-backup" path temporary index=0
+  while IFS= read -r -d '' path; do
+    if ! exists "$path"; then
+      if [[ "$path" == "$ROOT/run/systemd/system/"* && ! -d "${path%/*}" ]]; then
+        install -d -m 0755 -- "${path%/*}" || return 1
+      fi
+      temporary="$(mktemp "${path%/*}/.lpanel-uninstall.XXXXXX")" || return 1
+      cp -a --remove-destination -- "$backup/$index" "$temporary" || return 1
+      if [[ ! -L "$temporary" ]]; then sync -- "$temporary" || return 1; fi
+      mv -T -- "$temporary" "$path" || return 1
+    fi
+    sync -- "${path%/*}" || return 1
+    index=$((index + 1))
+  done <"$backup/paths"
+}
+
+pma_version() {
+  local version="${1%/fpm/pool.d/lpanel-pma.conf}"
+  version="${version##*/}"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n' "$version"
+}
+
+save_pma_state() {
+  local path version unit state staged
+  staged="$(mktemp "$STATE/.pma-state.XXXXXX")"
+  pma_socket_state snapshot >"$staged"
+  for path in "$@"; do
+    version="$(pma_version "$path")" || return 1
+    unit="php$version-fpm.service"
+    state="$(systemctl show --property=ActiveState --value "$unit")" || return 1
+    case "$state" in
+      active) printf '%s\n' "$unit" >>"$staged" ;;
+      inactive|failed) ;;
+      *) die "$unit is changing state; retry after its job settles" ;;
+    esac
+  done
+  sync -- "$staged"
+  mv -fT -- "$staged" "$STATE/pma-state"
+  sync -- "$STATE"
+}
+
+reload_pma_pools() {
+  local action="$1"
+  local path version unit
+  local -a state
+  shift
+  mapfile -t state <"$STATE/pma-state" || return 1
+  for path in "$@"; do
+    version="$(pma_version "$path")" || return 1
+    "$ROOT/usr/sbin/php-fpm$version" -t || return 1
+  done
+  for unit in "${state[@]:1}"; do
+    if [[ "$action" == restore ]] && ! systemctl is-active --quiet -- "$unit"; then
+      systemctl start -- "$unit" || return 1
+    else
+      systemctl reload -- "$unit" || return 1
+    fi
+    systemctl is-active --quiet -- "$unit" || return 1
+  done
+  if [[ "$action" == restore ]]; then
+    pma_socket_state "${state[0]}"
+  else
+    pma_socket_state closed
+  fi
+}
+
+pma_socket_state() {
+  python3 -I - "$PMA_SOCKET" "$1" <<'PY'
+import socket
+import sys
+import time
+
+path, expected = sys.argv[1:]
+for attempt in range(30):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(0.2)
+        try:
+            connection.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            state = "closed"
+        except TimeoutError:
+            state = None
+        else:
+            state = "listening"
+    if state == expected:
+        break
+    if expected == "snapshot" and state is not None:
+        print(state)
+        break
+    time.sleep(0.1)
+else:
+    if expected == "closed":
+        sys.exit("PHP-FPM still accepts connections on the phpMyAdmin socket")
+    sys.exit("Could not verify that the phpMyAdmin socket accepts connections")
+PY
+}
+
+recover_phase() {
+  local phase="$1" path retired
+  local paths=()
+  [[ -d "$STATE/$phase-backup" && ! -f "$STATE/$phase.done" ]] || return 0
+  while IFS= read -r -d '' path; do paths+=("$path"); done <"$STATE/$phase-backup/paths"
+  check_mounts strict "${paths[@]}"
+  restore_files "$phase" || return 1
+  case "$phase" in
+    units) systemctl daemon-reload || return 1 ;;
+    pma-pool) reload_pma_pools restore "${paths[@]}" || return 1 ;;
+  esac
+  # Once the restored entries and service state are durable, retire the
+  # entire backup before cleaning it up. Recovery never reads a partial copy.
+  retired="$(mktemp -d "$STATE/.restored.XXXXXX")" || return 1
+  mv -T -- "$STATE/$phase-backup" "$retired/backup" && sync -- "$retired" "$STATE" || return 1
+  rm -rf --one-file-system -- "$retired"
+}
+
+finish_uninstall() {
+  local status="$1" running_phases="$2"
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ "$status" != 0 ]]; then
+    printf '[lpanel-uninstall] Uninstall is incomplete. Re-run to resume: sudo bash %q\n' "$STATE/uninstall.sh" >&2
+    if [[ "$running_phases" == 1 ]]; then
+      recover_phase units && recover_phase pma-pool ||
+        printf '[lpanel-uninstall] Rollback incomplete. Backups are retained in %s.\n' "$STATE" >&2
+    fi
+  fi
+  exit "$status"
+}
+
+purge_hosting_accounts() {
+  [[ "$purge" == 1 && "$role" == panel ]] || return 0
+  account_records
+  (( ${#users[@]} )) || return 0
+  systemctl start lpanel-agent.service
+  python3 -I - "$socket" "${users[@]}" <<'PY'
+import json
+import os
+import socket
+import struct
+import sys
+import time
+
+socket_path, *users = sys.argv[1:]
+
+for user in users:
+    request = {"id": user, "op": "account.delete", "params": {"user": user, "force": True}}
+    try:
+        while True:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(40)
+                for attempt in range(30):
+                    try:
+                        connection.connect(socket_path)
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if attempt == 29:
+                            raise
+                        time.sleep(0.1)
+                credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                if struct.unpack("3i", credentials)[1] != os.geteuid():
+                    sys.exit("Untrusted Lpanel agent peer")
+                connection.sendall(json.dumps(request).encode() + b"\n")
+                with connection.makefile("rb") as response:
+                    line = response.readline(65537)
+                    if len(line) > 65536 or not line.endswith(b"\n"):
+                        sys.exit(f"Incomplete agent response while purging {user}")
+                    reply = json.loads(line)
+            if reply.get("id") != user:
+                sys.exit(f"Unexpected agent response while purging {user}")
+            if reply.get("ok") is True and reply.get("result") == {"user": user, "deleted": True}:
+                break
+            error = reply.get("error") or {}
+            if (reply.get("ok") is False and error.get("code") == "conflict"
+                    and error.get("message") == "account deleted; retry account.delete to finish home cleanup"):
+                continue
+            sys.exit(f"Could not purge {user}: {error.get('message', 'unexpected agent response')}")
+    except (OSError, ValueError, AttributeError) as error:
+        sys.exit(f"Could not purge {user}: {error}")
+PY
+}
+
+remove_pma_pool() {
+  local pools=("$ROOT/etc/php/"*/fpm/pool.d/lpanel-pma.conf)
+  (( ${#pools[@]} )) || { pma_socket_state closed; return; }
+  save_pma_state "${pools[@]}"
+  backup_files pma-pool "${pools[@]}"
+  remove_files "${pools[@]}"
+  reload_pma_pools apply "${pools[@]}"
+}
+
+remove_pma_mount() {
+  check_mounts allow-pma "$PMA_TMP"
+  if [[ "$managed_pma_mount" == 1 ]]; then
+    systemctl start lpanel-phpmyadmin-storage-rollback.service
+    check_mounts strict "$PMA_TMP"
+  fi
+}
+
+remove_units() {
+  stop_units "${storage_rollback[@]}"
+  unit_paths
+  check_mounts strict "${unit_files[@]}"
+  backup_files units "${unit_files[@]}"
+  remove_files "${unit_files[@]}"
+  systemctl daemon-reload
+}
+
+remove_data() {
+  local path unit
+  load_paths
+  check_mounts strict "${mount_paths[@]}"
+  for unit in "${links[@]}"; do
+    path="$ROOT/usr/local/$unit"
+    if managed_link "$path"; then remove_files "$path"; fi
+  done
+  for path in "${data_dirs[@]}"; do
+    rm -rf --one-file-system --preserve-root=all -- "$path"
+    sync -- "${path%/*}"
+  done
+  for unit in "${guarded_units[@]}"; do
+    path="$(guard_path "$unit")"
+    if exists "$path"; then remove_files "$path"; fi
+  done
+  systemctl daemon-reload
+}
+
+save_runner() {
+  local staged
+  staged="$(mktemp -d "$ROOT/var/lib/.lpanel-uninstall.XXXXXX")"
+  mkdir -- "$staged/scripts"
+  install -m 0700 -- "$self" "$staged/uninstall.sh"
+  if [[ "$role" == panel ]]; then
+    install -m 0700 -- "$PREFIX/current/scripts/lpanel-system" "$PREFIX/current/scripts/lpanel-update-lock" "$staged/scripts/"
+    sync -- "$staged/scripts/"* "$staged/scripts"
+  fi
+  printf '%s\n' "$purge" "$purge_config" "$role" "$socket" "$database" >"$staged/options"
+  sync -- "$staged/options" "$staged/uninstall.sh" "$staged"
+  mv -T -- "$staged" "$STATE"
+  sync -- "${STATE%/*}"
+}
+
+main() {
+  local purge=0 purge_config=0 explicit=0 role socket database config domain confirmation mode="" unit self
+  local resume=0 managed_pma_mount=0 mount_policy=strict
+  local -a fields unit_files mount_paths users guarded_units
+  local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
+  local services=(lpanel-update.service lpanel-update-manual.service)
+  local agent_unit=() storage_rollback=()
+  local links=(sbin/lpanel-update sbin/lpanel-activate)
+  while (( $# )); do
+    case "$1" in
+      --purge) purge=1; explicit=1 ;;
+      --purge-config) purge_config=1; explicit=1 ;;
+      -h|--help) printf 'Usage: sudo bash uninstall.sh [--purge] [--purge-config]\n'; return ;;
+      *) die "usage: uninstall.sh [--purge] [--purge-config]" ;;
+    esac
+    shift
+  done
+  [[ $EUID -eq 0 ]] || die "must run as root"
+  self="$(realpath -- "${BASH_SOURCE[0]}")"
+  cd /
+
+  if exists "$STATE"; then
+    private_state
+    if [[ -f "$STATE/files.done" ]]; then
+      if [[ ! -e "$PREFIX/current/uninstall.sh" || "$self" -ef "$STATE/uninstall.sh" ]]; then
+        if [[ "$explicit" == 1 ]]; then
+          mapfile -t fields <"$STATE/options"
+          [[ "$purge" == "${fields[0]}" && "$purge_config" == "${fields[1]}" ]] ||
+            die "uninstall already completed with different options"
+        fi
+        printf 'Lpanel uninstalled.\n'
+        return
+      fi
+    else
+      resume=1
+    fi
+  fi
+  if [[ "$resume" == 1 ]]; then
+    mapfile -t fields <"$STATE/options"
+    [[ "${#fields[@]}" == 5 ]] || die "invalid uninstall journal options"
+    if [[ "$explicit" == 1 && ( "$purge" != "${fields[0]}" || "$purge_config" != "${fields[1]}" ) ]]; then
+      die "uninstall options are already recorded; re-run to resume: sudo bash $STATE/uninstall.sh"
+    fi
+    purge="${fields[0]}"
+    purge_config="${fields[1]}"
+    role="${fields[2]}"
+    socket="${fields[3]}"
+    database="${fields[4]}"
+  else
+    config="$(read_config)" || die "could not load the service configuration"
+    mapfile -t fields <<<"$config"
+    role="${fields[0]}"
+    domain="${fields[1]}"
+    socket="${fields[2]}"
+    database="${fields[3]}"
+    if [[ "$role" == panel ]]; then
+      socket="$ROOT/${socket#/}"
+      database="$ROOT/${database#/}"
+    fi
+  fi
+  case "$role" in
+    panel)
+      mount_policy=allow-pma
+      timers+=(lpanel-cloudflare-ips.timer lpanel-renew.timer)
+      services+=(lpanel-cloudflare-ips.service lpanel-renew.service lpanel-api.service lpanel-phpmyadmin-storage.service)
+      agent_unit=(lpanel-agent.service)
+      storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
+      links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update)
+      if [[ "$resume" == 0 ]]; then
+        for unit in lpanel-system lpanel-update-lock; do
+          [[ -r "$PREFIX/current/scripts/$unit" ]] || die "the installed $unit helper is required"
+        done
+        [[ -x "$ROOT/usr/local/sbin/lpanel-system" ]] &&
+          grep -Fxq 'ExecStartPre=/usr/local/sbin/lpanel-system recover-nginx --boot' "$NGINX_DROPIN" ||
+          die "nginx boot recovery hook is required to remove vhosts"
+      fi
+      ;;
+    node)
+      services+=(lpanel-node.service lpanel-node-firewall.service)
+      links+=(bin/lpanel-node sbin/lpanel-node-firewall)
+      ;;
+    *) die "unknown Lpanel role: $role" ;;
+  esac
+  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${storage_rollback[@]}")
+  guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
+  if [[ "$purge" == 1 ]]; then
+    data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")
+    mode=--purge
+  fi
+  if [[ "$purge_config" == 1 ]]; then data_dirs+=("$ETC"); fi
+
+  if [[ "$resume" == 1 ]]; then
+    trap 'finish_uninstall $? 0' EXIT
+  fi
+  # A runner reached by exec inherits the lock from the preflighted script.
+  if [[ ! "$self" -ef "$STATE/uninstall.sh" || ! /proc/self/fd/9 -ef "$ROOT/run/lpanel-update.lock" ]]; then
+    preflight
+  fi
+  if [[ "$resume" == 0 && ( "$purge" == 1 || "$purge_config" == 1 ) ]]; then
+    [[ "$domain" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || die "no valid panel domain configured"
+    if [[ "$purge" == 1 ]]; then printf 'Purge permanently deletes local Lpanel data and managed hosting accounts.\n' >&2; fi
+    if [[ "$purge_config" == 1 ]]; then printf 'Purge-config permanently deletes /etc/lpanel, including credentials.\n' >&2; fi
+    printf 'Type %s to continue: ' "$domain" >&2
+    IFS= read -r confirmation && [[ "$confirmation" == "$domain" ]] ||
+      die "panel domain did not match; nothing removed"
+  fi
+
+  # An inherited descriptor keeps the updater out across the exec below.
+  if [[ ! /proc/self/fd/9 -ef "$ROOT/run/lpanel-update.lock" ]]; then
+    exec 9>>"$ROOT/run/lpanel-update.lock"
+  fi
+  flock -n 9 || die "another Lpanel update or uninstall is running"
+  if [[ "$resume" == 0 ]]; then
+    # Another invocation may have published its journal during preflight.
+    [[ "$(read_config)" == "$config" ]] || die "service configuration changed during preflight; re-run uninstall"
+    preflight
+    if exists "$STATE"; then
+      private_state
+      [[ -f "$STATE/files.done" ]] || die "uninstall already started; re-run to resume: sudo bash $STATE/uninstall.sh"
+      check_mounts strict "$STATE"
+      rm -rf --one-file-system -- "$STATE"
+    fi
+    [[ -f "$PREFIX/current/uninstall.sh" ]] || die "no Lpanel release found"
+    save_runner
+  fi
+  if [[ ! "$self" -ef "$STATE/uninstall.sh" ]]; then
+    exec bash "$STATE/uninstall.sh"
+  fi
+
+  trap 'finish_uninstall $? 1' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  recover_phase units
+  recover_phase pma-pool
+  if [[ ! -f "$STATE/maintenance.done" ]]; then
+    maintenance
+    mark_phase maintenance
+  fi
+  if [[ ! -f "$STATE/accounts.done" ]]; then
+    purge_hosting_accounts
+    mark_phase accounts
+  fi
+  if [[ "$role" == panel && ! -f "$STATE/units.done" ]]; then
+    stop_units "${agent_unit[@]}"
+  fi
+  if [[ ! -f "$STATE/nginx.done" ]]; then
+    if [[ "$role" == panel ]]; then
+      "$STATE/scripts/lpanel-system" remove-vhosts "$mode"
+      "$STATE/scripts/lpanel-system" recover-nginx
+    fi
+    mark_phase nginx
+  fi
+  if [[ "$role" == panel && ! -f "$STATE/pma-pool.done" ]]; then
+    remove_pma_pool
+    mark_phase pma-pool
+  fi
+  if [[ "$role" == panel && ! -f "$STATE/pma-storage.done" ]]; then
+    remove_pma_mount
+    mark_phase pma-storage
+  fi
+  if [[ ! -f "$STATE/units.done" ]]; then
+    remove_units
+    mark_phase units
+  fi
+  remove_data
+  mark_phase files
+  printf 'Lpanel uninstalled.\n'
+}
+
+main "$@"

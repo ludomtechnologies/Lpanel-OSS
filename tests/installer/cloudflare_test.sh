@@ -692,14 +692,16 @@ sys.argv[:] = ["-", *sys.argv[1:]]
 exec(compile(sys.stdin.read(), "<remapped backup device>", "exec"))
 PY
 python3() {
-  if [[ $# == 5 && "$1" == - && "$3" == "$NGINX_DIR" ]]; then
-    command python3 "$test_tmp/mount-syscalls.py" "$NAMESPACE_MODE" "${@:2}"
-  elif [[ $# == 3 && "$1" == - && "$2" == "$nginx_journal" && -f "$test_tmp/fail-journal-sync" ]]; then
-    command python3 "$test_tmp/journal-fsync.py" "$test_tmp/fail-journal-sync" "${@:2}"
-  elif [[ "$1" == - && -e "$nginx_journal" && -f "$test_tmp/full-filesystem" ]]; then
-    command python3 "$test_tmp/full-filesystem.py" "${@:2}"
-  elif [[ "${2:-}" == "$nginx_journal" && "${3:-}" == restore && -f "$test_tmp/remap-backup-device" ]]; then
-    command python3 "$test_tmp/backup-device.py" "${@:2}"
+  local -a args=("$@")
+  if [[ "$1" == -I ]]; then args=("${@:2}"); fi
+  if [[ ${#args[@]} == 5 && "${args[0]}" == - && "${args[2]}" == "$NGINX_DIR" ]]; then
+    command python3 -I "$test_tmp/mount-syscalls.py" "$NAMESPACE_MODE" "${args[@]:1}"
+  elif [[ ${#args[@]} == 3 && "${args[0]}" == - && "${args[1]}" == "$nginx_journal" && -f "$test_tmp/fail-journal-sync" ]]; then
+    command python3 -I "$test_tmp/journal-fsync.py" "$test_tmp/fail-journal-sync" "${args[@]:1}"
+  elif [[ "${args[0]}" == - && -e "$nginx_journal" && -f "$test_tmp/full-filesystem" ]]; then
+    command python3 -I "$test_tmp/full-filesystem.py" "${args[@]:1}"
+  elif [[ "${args[1]:-}" == "$nginx_journal" && "${args[2]:-}" == restore && -f "$test_tmp/remap-backup-device" ]]; then
+    command python3 -I "$test_tmp/backup-device.py" "${args[@]:1}"
   else
     command python3 "$@"
   fi

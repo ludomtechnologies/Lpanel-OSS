@@ -342,10 +342,10 @@ Added in M12–M17:
   Tests use the installer stubs and a locally built tarball; never install onto the dev server.
   *Done when:* installer tests cover a good local release, a bad checksum and a tarball missing from SHA256SUMS for both install.sh and lpanel-update.
 
-- [ ] **T9.3 uninstall.sh**
+- [x] **T9.3 uninstall.sh**
   Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
   Tests run uninstall.sh against a fake root with stubbed systemctl/nginx/mariadb (like the installer tests); never run it against the real system on the dev server.
-  *Done when:* an installer test covers default and `--purge` runs, the kept/removed paths, and refusal when the typed domain does not match.
+  *Done when:* installer tests cover default uninstall, `--purge`, typed confirmation for `--purge-config`, and preflight refusal for mounts or a SQLite database outside managed purge paths. A root-only journal and saved runner resume interrupted work while the API stays in maintenance. nginx verifies a fresh generation, retains boot recovery through commit, and keeps a rejecting default for retained sites. Unit-file and enablement rollback is durable, privileged Python runs in isolation, and default uninstall removes the phpMyAdmin pool and managed tmpfs.
 
 - [ ] **T9.4 E2E tests**
   `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
@@ -778,3 +778,4 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
 - (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
 - (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.
+- (from T9.3) P3 — Remove Lpanel's saved deploy hook from its Certbot renewal profiles during uninstall while retaining the certificates and renewal profiles.

@@ -559,7 +559,7 @@ dns_points_here() {
 # Keep these helpers identical in install.sh and scripts/lpanel-system: the
 # installer must also work as a standalone download, before a release exists.
 cloudflare_cidrs() {
-  python3 - "$@" <<'CFPY'
+  python3 -I - "$@" <<'CFPY'
 import ipaddress
 import os
 import stat
@@ -612,7 +612,7 @@ cloudflare_download() (
 cloudflare_proxied() {
   local cidrs
   cidrs="$(cloudflare_cidrs "$CF_CACHE")" || return 1
-  getent ahosts "$1" 2>/dev/null | python3 -c '
+  getent ahosts "$1" 2>/dev/null | python3 -I -c '
 import ipaddress
 import sys
 
@@ -631,7 +631,7 @@ sys.exit(1)
 }
 
 atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
-  python3 - "$1" "$2" "$3" <<'CFPY'
+  python3 -I - "$1" "$2" "$3" <<'CFPY'
 import os
 import sys
 import tempfile

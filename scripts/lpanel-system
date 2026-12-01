@@ -7,6 +7,7 @@
 #   lpanel-system status   show domains, DNS and certificate expiry
 #   lpanel-system cloudflare-ips   refresh trusted Cloudflare ranges and safely reload nginx
 #   lpanel-system recover-nginx [--boot]   restore an interrupted nginx render
+#   lpanel-system remove-vhosts [--purge]   retire panel vhosts during uninstall
 #   lpanel-system check-panel-api VERSION   verify the panel API through local nginx
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
@@ -20,11 +21,13 @@ NGINX_MAIN_CONFIG=/etc/nginx/nginx.conf
 NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
 NGINX_PROBE_DIR=/run/lpanel-nginx
 NGINX_LOG_DIR=/var/log/nginx
+NGINX_SYSTEMD_DROPIN=/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf
 LE=/etc/letsencrypt/live
 SNAKE_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 SNAKE_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
 CF_CACHE=/var/lib/lpanel/cloudflare-ips.txt
 SYSTEM_SSL=/etc/lpanel/ssl/system
+UNINSTALL_STATE=/var/lib/lpanel-uninstall
 
 log() { printf '[lpanel-system] %s\n' "$*"; }
 die() { printf '[lpanel-system] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -32,8 +35,9 @@ die() { printf '[lpanel-system] ERROR: %s\n' "$*" >&2; exit 1; }
 
 # shellcheck source=scripts/lpanel-update-lock
 . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+cd /
 
-if [[ "${1:-}" != recover-nginx ]]; then
+if [[ "${1:-}" != recover-nginx && "${1:-}" != remove-vhosts ]]; then
   # shellcheck disable=SC1091
   . "$ETC/lpanel.conf"
   PANEL="$LPANEL_PANEL_DOMAIN"; MAIL="$LPANEL_MAIL_HOST"; LANDING="$LPANEL_LANDING_DOMAIN"
@@ -51,7 +55,7 @@ fi
 # Keep these helpers identical in install.sh and scripts/lpanel-system: the
 # installer must also work as a standalone download, before a release exists.
 cloudflare_cidrs() {
-  python3 - "$@" <<'CFPY'
+  python3 -I - "$@" <<'CFPY'
 import ipaddress
 import os
 import stat
@@ -104,7 +108,7 @@ cloudflare_download() (
 cloudflare_proxied() {
   local cidrs
   cidrs="$(cloudflare_cidrs "$CF_CACHE")" || return 1
-  getent ahosts "$1" 2>/dev/null | python3 -c '
+  getent ahosts "$1" 2>/dev/null | python3 -I -c '
 import ipaddress
 import sys
 
@@ -123,7 +127,7 @@ sys.exit(1)
 }
 
 atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
-  python3 - "$1" "$2" "$3" <<'CFPY'
+  python3 -I - "$1" "$2" "$3" <<'CFPY'
 import os
 import sys
 import tempfile
@@ -595,7 +599,7 @@ new_nginx_generation() {
 verify_nginx_probe() {
   local expected="$1" socket="$2" generation i
   for ((i=0; i<10; i++)); do
-    if generation="$(curl -fsS --max-time 1 --noproxy '*' --unix-socket "$socket" http://localhost/ 2>/dev/null)" &&
+    if generation="$(curl -q -fsS --max-time 1 --noproxy '*' --unix-socket "$socket" http://localhost/ 2>/dev/null)" &&
        [[ "$generation" == "$expected" ]] && systemctl is-active --quiet nginx; then
       return 0
     fi
@@ -643,6 +647,10 @@ lock_system_config() {
   else
     lock_panel_config acquire system-nginx || return 1
   fi
+  local uninstall="${UNINSTALL_STATE:-/var/lib/lpanel-uninstall}"
+  if [[ "${1:-}" != uninstall && -d "$uninstall" && ! -f "$uninstall/files.done" ]]; then
+    die "Lpanel uninstall is in progress; re-run $uninstall/uninstall.sh to resume"
+  fi
   recover_nginx_render
 }
 
@@ -688,7 +696,7 @@ cmd_recover_nginx_boot() (
 )
 
 nginx_render_journal() {
-  python3 - "$NGINX_RENDER_JOURNAL" "$@" <<'PYJOURNAL'
+  python3 -I - "$NGINX_RENDER_JOURNAL" "$@" <<'PYJOURNAL'
 import hashlib
 import json
 import os
@@ -983,7 +991,7 @@ cmd_cloudflare_ips() (
 )
 
 render_nginx_main() {
-  python3 - "$1" <<'PY'
+  python3 -I - "$1" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -1016,7 +1024,7 @@ PY
 test_nginx_candidate() {
   local candidate="$1" main_candidate="$2" main_config="$3" errors="$4" status
   # Keep nginx's normal config paths and include resolution in the private view.
-  if LC_ALL=C python3 - \
+  if LC_ALL=C python3 -I - \
       "$candidate" "$NGINX_DIR" "$main_candidate" "$main_config" 2>"$errors" <<'PY'
 import ctypes
 import errno
@@ -1099,12 +1107,14 @@ new_nginx_conflicts() {
   ' "$1" "$2"
 }
 
+NGINX_SYSTEM_VHOSTS=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
+
 cmd_render() (
   local expected_api_version="${1:-}"
   lock_system_config || return 1
   prepare_acme_webroot || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
-  local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
+  local names=("${NGINX_SYSTEM_VHOSTS[@]}")
   local targets=() stage ranges n probe previous_socket generation conflicts
   local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state
   local main_config main_mode main_changed=0 in_place=0
@@ -1266,6 +1276,120 @@ cmd_render() (
   log "nginx vhosts rendered for ${ADMIN:+$ADMIN, }$PANEL, $LANDING, $MAIL${ACCOUNT:+, $ACCOUNT}"
 )
 
+cmd_remove_vhosts() (
+  local mode="${1:-}" conf target state active=0 committed=0 keep_default=0
+  local stage generation runtime_created=0
+  local sites="$NGINX_DIR/lpanel-sites.conf" default="$NGINX_DIR/lpanel-00-default.conf"
+  local hosted="${NGINX_PROBE_CONFIG%/*}/sites"
+  local probe="$NGINX_DIR/lpanel-uninstall-probe.conf" socket="$NGINX_PROBE_DIR/probe.sock"
+  local files=() targets=()
+  [[ -z "$mode" || "$mode" == --purge ]] || die "unknown removal option: $mode"
+  lock_system_config uninstall || return 1
+  for conf in "${NGINX_SYSTEM_VHOSTS[@]}"; do
+    files+=("$NGINX_DIR/$conf.conf")
+  done
+  files+=("$NGINX_PROBE_CONFIG")
+  if [[ "$mode" == --purge ]]; then
+    for conf in "$hosted/"*.{conf,off}; do
+      if [[ -e "$conf" || -L "$conf" ]]; then
+        die "hosted nginx configuration remains after account deletion: $conf"
+      fi
+    done
+    files+=("$sites")
+  elif [[ -e "$default" || -L "$default" || -f "$sites" || -d "$hosted" ]]; then
+    keep_default=1
+  fi
+  stage="$(mktemp -d "$AGENT_STATE/transactions/.uninstall.XXXXXX")" || return 1
+  cleanup_vhost_removal() {
+    local result=0
+    if [[ $committed -eq 0 ]]; then recover_nginx_render || result=1; fi
+    rm -rf -- "$stage" || result=1
+    return "$result"
+  }
+  trap cleanup_vhost_removal EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [[ $keep_default -eq 1 ]]; then
+    {
+      printf '# Reject unmatched requests after Lpanel uninstall.\n'
+      # Long hosted names may still depend on the previous hash bucket size.
+      if [[ -f "$default" ]] && grep -Fxq 'server_names_hash_bucket_size 512;' "$default"; then
+        printf 'server_names_hash_bucket_size 512;\n'
+      fi
+      cat <<'EOF'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 444;
+}
+server {
+    listen 443 ssl http2 default_server;
+    listen [::]:443 ssl http2 default_server;
+    server_name _;
+    ssl_reject_handshake on;
+    return 444;
+}
+EOF
+    } >"$stage/default.conf" || return 1
+    if [[ -L "$default" ]] || ! cmp -s "$stage/default.conf" "$default"; then
+      targets+=("$default")
+    fi
+  fi
+  for target in "${files[@]}"; do
+    if [[ $keep_default -eq 1 && "$target" == "$default" ]]; then continue; fi
+    if [[ -e "$target" || -L "$target" ]]; then targets+=("$target"); fi
+  done
+  if (( ${#targets[@]} == 0 )); then
+    systemctl daemon-reload || die "systemd could not reload unit configuration"
+    return
+  fi
+
+  # A reboot before the removal commits must still run nginx recovery.
+  grep -Fxq 'ExecStartPre=/usr/local/sbin/lpanel-system recover-nginx --boot' "$NGINX_SYSTEMD_DROPIN" ||
+    die "nginx boot recovery hook is required to remove vhosts"
+  state="$(systemctl show --property=ActiveState --value nginx)" || return 1
+  case "$state" in
+    active)
+      active=1
+      [[ ! -e "$probe" && ! -L "$probe" ]] || die "unexpected nginx uninstall probe: $probe"
+      if [[ ! -e "$NGINX_PROBE_DIR" && ! -L "$NGINX_PROBE_DIR" ]]; then runtime_created=1; fi
+      generation="$(new_nginx_generation)" || return 1
+      render_nginx_probe "$socket" "$generation" >"$stage/probe.conf" || return 1
+      targets+=("$probe")
+      ;;
+    inactive|failed) ;;
+    *) die "nginx is changing state; retry after its current job settles" ;;
+  esac
+  nginx_render_journal prepare "$active" "$runtime_created" "${targets[@]}" || return 1
+  for target in "${targets[@]}"; do
+    if [[ $keep_default -eq 1 && "$target" == "$default" ]]; then
+      atomic_install "$stage/default.conf" "$target" 0644 || return 1
+      continue
+    fi
+    if [[ "$target" == "$probe" ]]; then
+      private_state_dir "$NGINX_PROBE_DIR" && atomic_install "$stage/probe.conf" "$probe" 0644 || return 1
+      continue
+    fi
+    rm -f -- "$target" || return 1
+  done
+  sync -- "$NGINX_DIR" || return 1
+  if [[ -d "${NGINX_PROBE_CONFIG%/*}" ]]; then sync -- "${NGINX_PROBE_CONFIG%/*}" || return 1; fi
+  nginx -t -q || die "nginx rejected the removal; restoring previous config"
+  if [[ $active -eq 1 ]]; then
+    nginx_render_journal apply || return 1
+    nginx_with_valid_config restart_nginx_and_verify "$generation" "$socket" ||
+      die "nginx did not serve the uninstall generation; restoring previous config"
+    # Retire the private listener and validate the same vhost config without it.
+    rm -f -- "$probe" "$socket" && sync -- "$NGINX_DIR" || return 1
+    nginx -t -q || die "nginx rejected the config without the verification probe"
+  fi
+  systemctl daemon-reload || die "systemd could not reload unit configuration"
+  nginx_render_journal commit || return 1
+  committed=1
+)
+
 public_ip() {
   local ip
   ip=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
@@ -1358,16 +1482,17 @@ case "${1:-}" in
   recover-nginx)
     case "${2:-}" in
       --boot) cmd_recover_nginx_boot ;;
-      "") lock_system_config ;;
+      "") lock_system_config uninstall ;;
       *) die "unknown recovery option: $2" ;;
     esac
     ;;
   render) cmd_render "${2:-}" ;;
+  remove-vhosts) cmd_remove_vhosts "${2:-}" ;;
   check-panel-api)
     [[ -n "${2:-}" ]] || die "expected panel API version is required"
     verify_panel_api "$2"
     ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

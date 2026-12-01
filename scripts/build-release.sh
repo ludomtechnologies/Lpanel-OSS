@@ -99,7 +99,7 @@ cp -a "$ROOT/scripts" "$STAGE/scripts"
 rm -f "$STAGE/scripts/build-release.sh"
 chmod 0755 "$STAGE/scripts/"lpanel-*
 cp -a "$ROOT/packaging" "$STAGE/packaging"
-cp "$ROOT/install.sh" "$STAGE/install.sh"
+cp "$ROOT/install.sh" "$ROOT/uninstall.sh" "$STAGE/"
 [[ -f "$ROOT/LICENSE" ]] && cp "$ROOT/LICENSE" "$STAGE/"
 printf '%s\n' "$VERSION" >"$STAGE/VERSION"
 
