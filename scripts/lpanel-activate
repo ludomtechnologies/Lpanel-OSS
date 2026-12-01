@@ -224,8 +224,23 @@ restore_nginx_probe_unit() {
   rm -rf -- "$nginx_unit_backup"
 }
 
+setup_api_proxy_group() {
+  # Debian and Ubuntu nginx workers run as www-data and load supplementary
+  # groups when they start. The API gets this group through its systemd unit.
+  if ! getent group lpanel-proxy >/dev/null; then
+    groupadd --system lpanel-proxy || return 1
+  fi
+  if ! id -nG www-data | tr ' ' '\n' | grep -Fxq lpanel-proxy; then
+    usermod -a -G lpanel-proxy www-data || return 1
+  fi
+}
+
 install_units() {
   local r="$1" changed="${2:-0}" f name
+  if [[ "$ROLE" == panel ]] && grep -Fxq 'SupplementaryGroups=lpanel-proxy' \
+      "$r/packaging/systemd/panel/lpanel-api.service" 2>/dev/null; then
+    setup_api_proxy_group || return 1
+  fi
   for f in "$r/packaging/systemd/$ROLE"/*.service "$r/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
@@ -250,14 +265,14 @@ install_links() {
   fi
 }
 
-start_services() {
+start_services() {  # [expected panel API version | skip-nginx]
   if [[ "$ROLE" == panel ]]; then
     systemctl enable lpanel-agent lpanel-api >/dev/null 2>&1 || return 1
     systemctl restart lpanel-agent || return 1
     systemctl restart lpanel-api || return 1
     # Render before enabling the daily Cloudflare refresh timer.
     if [[ "${1:-}" != skip-nginx ]]; then
-      "$PREFIX/current/scripts/lpanel-system" render || return 1
+      "$PREFIX/current/scripts/lpanel-system" render "${1:-}" || return 1
     fi
   else
     systemctl enable lpanel-node-firewall lpanel-node >/dev/null 2>&1
@@ -309,7 +324,8 @@ prune_releases() {
 
 # ---------------------------------------------------------------------------
 switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on failure
-  local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 rollback_render=skip-nginx
+  local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0
+  local rollback_render=skip-nginx
   new="$(readlink -f "$new")"
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
@@ -344,7 +360,7 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
       if nginx_render_pending; then
         "$new/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
       fi
-      if [[ -z "$old" && -z "$rollback_render" ]]; then
+      if [[ -z "$old" && "$rollback_render" != skip-nginx ]]; then
         # The first render committed. Its config still needs this drop-in.
         if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
         nginx_unit_backup=""
@@ -388,8 +404,8 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
     if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
   fi
   if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
-  if ! start_services; then rollback_now; return 1; fi
-  rollback_render=
+  if ! start_services "$new_ver"; then rollback_now; return 1; fi
+  rollback_render="$old_ver"
   if ! health_check "$new_ver"; then rollback_now; return 1; fi
   if [[ "$ROLE" == panel ]] && ! record_backup "$dbbak"; then rollback_now; return 1; fi
   if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
@@ -442,7 +458,7 @@ do_rollback() {
     die "could not load units for $prev_ver"
   fi
   if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
-  start_services
+  start_services "$prev_ver"
   health_check "$prev_ver" || die "rolled back, but $prev_ver failed its health check — run 'lpanel doctor'"
   log "rolled back to $prev_ver"
 }

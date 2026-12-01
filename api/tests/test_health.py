@@ -17,6 +17,7 @@ def test_health_version(
     expected: str,
 ) -> None:
     monkeypatch.setattr("sys.prefix", str(tmp_path / "venv"))
+    monkeypatch.setenv("LPANEL_DB_URL", f"sqlite:///{tmp_path / 'missing.db'}")
     if version_file is not None:
         (tmp_path / "VERSION").write_text(version_file, encoding="utf-8")
 

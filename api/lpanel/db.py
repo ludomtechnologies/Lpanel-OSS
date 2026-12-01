@@ -1,0 +1,88 @@
+import sqlite3
+from pathlib import Path
+from typing import Literal
+
+from alembic import command
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
+from sqlalchemy import URL, create_engine, event, make_url
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.pool import NullPool
+
+
+def db_path(db_url: str) -> Path:
+    url = make_url(db_url)
+    if (
+        url.drivername != "sqlite"
+        or url.host is not None
+        or not url.database
+        or url.database == ":memory:"
+        or url.query
+    ):
+        raise ValueError("LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)")
+    return Path(url.database).absolute()
+
+
+def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") -> Engine:
+    engine = create_engine(
+        URL.create(
+            "sqlite",
+            database=db_path(db_url).as_uri(),
+            query={"uri": "true", "mode": mode},
+        ),
+        connect_args={
+            "autocommit": sqlite3.LEGACY_TRANSACTION_CONTROL,
+            "isolation_level": None,
+            "timeout": 30,
+        },
+        hide_parameters=True,
+        poolclass=NullPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(dbapi_connection: sqlite3.Connection, _: object) -> None:
+        dbapi_connection.execute("PRAGMA foreign_keys = ON").close()
+
+    @event.listens_for(engine, "begin")
+    def begin(connection: Connection) -> None:
+        # Serialize migrations and read-then-write operations that opt in.
+        immediate = mode == "rwc" or connection.get_execution_options().get(
+            "sqlite_begin_immediate", False
+        )
+        connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+    return engine
+
+
+def migration_config() -> Config:
+    config = Config()
+    config.set_main_option("script_location", "lpanel:migrations")
+    return config
+
+
+def migrate(db_url: str) -> None:
+    engine = create_db_engine(db_url, mode="rwc")
+    with engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+
+
+def current_revision(db_url: str) -> str:
+    engine = create_db_engine(db_url, mode="ro")
+    with engine.connect() as connection:
+        revisions = MigrationContext.configure(connection).get_current_heads()
+    if len(revisions) != 1:
+        raise CommandError(
+            "Expected a single database revision. Run lpanel db migrate."
+        )
+    return revisions[0]
+
+
+def head_revision() -> str:
+    head = ScriptDirectory.from_config(migration_config()).get_current_head()
+    if head is None:
+        raise CommandError("No database migrations found in this release.")
+    return head

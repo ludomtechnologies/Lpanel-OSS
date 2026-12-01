@@ -202,7 +202,7 @@ chmod 0640 "$NGINX_MAIN_CONFIG"
 cp -p "$NGINX_MAIN_CONFIG" "$test_tmp/original-nginx.conf"
 PANEL="$PANEL_DOMAIN"; ADMIN="$ADMIN_DOMAIN"; MAIL="$MAIL_HOST"; LANDING="$LANDING_DOMAIN"
 ACCOUNT="$ACCOUNT_DOMAIN"; ACCOUNT_API=unix:/run/lpanel-account/api.sock
-ACCOUNT_WEB=127.0.0.1:8201; API=127.0.0.1:8090
+ACCOUNT_WEB=127.0.0.1:8201; API=unix:/run/lpanel-api/proxy.sock
 PREFIX="$test_tmp/prefix"; SNAKE_CERT="$test_tmp/snake.crt"; SNAKE_KEY="$test_tmp/snake.key"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 NGINX_FAIL=0; NGINX_LIVE_FAIL=0; RELOAD_FAIL=0; RELOAD_IGNORED=0
@@ -440,6 +440,16 @@ grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
 grep -Fxq "    listen unix:$NGINX_PROBE_DIR/probe.sock;" "$NGINX_PROBE_CONFIG"
 cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
 grep -q 'X-Forwarded-For \$remote_addr;' "$NGINX_DIR/lpanel-account.conf"
+for vhost in admin panel; do
+  auth_location="$(sed -n '\|^    location /api/auth/ {|,\|^    }|p' "$NGINX_DIR/lpanel-$vhost.conf")"
+  grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$auth_location"
+  grep -Fxq '        proxy_set_header X-Real-IP $remote_addr;' <<<"$auth_location"
+  grep -Fxq '        client_max_body_size 16k;' <<<"$auth_location"
+  grep -Fxq '    client_max_body_size 256m;' "$NGINX_DIR/lpanel-$vhost.conf"
+done
+grep -Fxq 'Environment=LPANEL_API_PROXY_SOCKET=/run/lpanel-api/proxy.sock' \
+  "$ROOT/packaging/systemd/panel/lpanel-api.service"
+grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' "$NGINX_DIR/lpanel-landing.conf"
 printf 'hosted customer config\n' >"$NGINX_DIR/customer.conf"
 printf '# previous panel config\n' >>"$NGINX_DIR/lpanel-panel.conf"
 cp "$NGINX_DIR/lpanel-panel.conf" "$test_tmp/good-panel"
