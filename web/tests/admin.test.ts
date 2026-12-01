@@ -1,8 +1,13 @@
-import { afterEach, expect, test, vi } from 'vitest'
+// @vitest-environment vue-renderer
+
+import { createPinia } from 'pinia'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
-import { createPanelApi } from '../src/shared/api/panel'
+import UpdatesView from '../src/admin/views/UpdatesView.vue'
+import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { renderer, TestNode } from './renderer'
 
 const origin = 'https://admin.example.test'
 const baseline: AdminSchema['UpdateStatus'] = {
@@ -49,68 +54,59 @@ test('database password reset uses only the one-time response and skips the cach
   expect(await reset.text()).toBe('')
 })
 
-test('update polling waits for activation to commit even after the new release serves health checks', async () => {
+test('update polling shows activation progress and waits through a restart for the manual result', async () => {
   vi.useFakeTimers()
-  const health = vi.fn()
-    .mockResolvedValueOnce({ status: 'ok', version: '1.0.0' })
+  const attemptId = 'a'.repeat(32)
+  const manualStatus = { ...committed, attempt_id: attemptId }
+  const updates = vi.fn()
+    .mockResolvedValueOnce({ current_version: baseline.current, status: updating, manual_status: null })
     .mockRejectedValueOnce(new Error('Panel is restarting'))
-    .mockResolvedValue({ status: 'ok', version: '1.0.1' })
-  const updates = vi.fn().mockResolvedValue(updating)
+    .mockResolvedValueOnce({ current_version: committed.current, status: committed, manual_status: null })
+    .mockResolvedValue({ current_version: committed.current, status: committed, manual_status: manualStatus })
   const progress = vi.fn()
   const finished = vi.fn()
-  const done = waitForUpdate({ health, updates }, baseline.current, baseline, new AbortController().signal, progress)
+  const done = waitForUpdate(updates, attemptId, new AbortController().signal, progress)
   void done.then(finished)
 
   await vi.advanceTimersByTimeAsync(4_000)
-  expect(health).toHaveBeenCalledTimes(3)
+  expect(updates).toHaveBeenCalledTimes(3)
   expect(finished).not.toHaveBeenCalled()
   expect(progress).toHaveBeenCalledWith(updating.message)
   expect(progress).toHaveBeenCalledWith('Waiting for the panel to reconnect…')
 
-  updates.mockResolvedValue(committed)
   await vi.advanceTimersByTimeAsync(2_000)
-  await expect(done).resolves.toEqual({ state: 'updated', version: '1.0.1' })
-})
-
-test('update polling reports rollback after seeing the provisional new release', async () => {
-  vi.useFakeTimers()
-  const health = vi.fn().mockResolvedValueOnce({ status: 'ok', version: '1.0.1' })
-    .mockResolvedValue({ status: 'ok', version: '1.0.0' })
-  const updates = vi.fn().mockResolvedValueOnce(updating)
-    .mockResolvedValue({ ...baseline, state: 'failed', message: 'Activation rolled back' })
-  const done = waitForUpdate({ health, updates }, baseline.current, baseline, new AbortController().signal, vi.fn())
-
-  await vi.advanceTimersByTimeAsync(2_000)
-  await expect(done).resolves.toEqual({ state: 'finished', message: 'Activation rolled back' })
+  await expect(done).resolves.toMatchObject({ manual_status: manualStatus })
 })
 
 test.each([
-  ['missing updater status', null, '1.0.1'],
-  ['a different healthy release', committed, '1.0.2'],
-  ['a commit for the already running release', { ...committed, current: '1.0.0', latest: '1.0.0' }, '1.0.0'],
-  ['a status that refers to two releases', { ...committed, latest: '1.0.2' }, '1.0.1'],
-] as const)('update polling keeps waiting with %s', async (_reason, status, version) => {
-  vi.useFakeTimers()
-  const health = vi.fn().mockResolvedValueOnce({ status: 'ok', version })
-    .mockResolvedValue({ status: 'ok', version: '1.0.1' })
-  const updates = status ? vi.fn().mockResolvedValueOnce(status) : vi.fn().mockRejectedValueOnce(new Error('Unavailable'))
-  updates.mockResolvedValue(committed)
-  const finished = vi.fn()
-  const done = waitForUpdate({ health, updates }, baseline.current, baseline, new AbortController().signal, vi.fn())
-  void done.then(finished)
+  ['rolled_back', 'Update rolled back to Lpanel 1.0.0.'],
+  ['rollback_failed', 'Rollback failed. Restored release could not be verified.'],
+  ['up_to_date', 'You are running the latest release.'],
+] as const)('the Updates screen displays the %s result and stops watching', async (state, expected) => {
+  const attemptId = 'a'.repeat(32)
+  const status = { ...baseline, state, message: 'Restored release could not be verified.' }
+  const result = { current_version: baseline.current, status, manual_status: { ...status, attempt_id: attemptId } }
+  vi.stubGlobal('confirm', () => true)
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ current_version: baseline.current, status: baseline, manual_status: null }))
+    .mockResolvedValueOnce(Response.json({ status: 'ok', version: baseline.current }))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ started: true, attempt_id: attemptId }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json(result))
+    .mockResolvedValueOnce(Response.json(result))
 
-  await vi.advanceTimersByTimeAsync(0)
-  expect(finished).not.toHaveBeenCalled()
-  await vi.advanceTimersByTimeAsync(2_000)
-  await expect(done).resolves.toEqual({ state: 'updated', version: '1.0.1' })
-})
+  const app = renderer.createApp(UpdatesView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
 
-test('update polling accepts the committed release selected by the updater after the status check', async () => {
-  const health = vi.fn().mockResolvedValue({ status: 'ok', version: '1.0.2' })
-  const updates = vi.fn().mockResolvedValue({ ...committed, current: '1.0.2', latest: '1.0.2' })
-  const done = waitForUpdate({ health, updates }, baseline.current, baseline, new AbortController().signal, vi.fn())
+  root.button('Update now').click()
 
-  await expect(done).resolves.toEqual({ state: 'updated', version: '1.0.2' })
+  await vi.waitFor(() => expect(root.content).toContain(expected))
+  expect(root.findAll('progress')).toHaveLength(0)
+  expect(root.button('Check now').props.disabled).toBe(false)
 })
 
 test('update requests load, time out, and cancel without AbortSignal helpers', async () => {

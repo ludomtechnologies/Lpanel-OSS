@@ -1,4 +1,4 @@
-import { checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
+import { ApiError, checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
 import type { components } from '../shared/api/schema'
 
 export type AdminSchema = components['schemas']
@@ -17,10 +17,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
       return responseData(await api.GET('/api/admin/jobs', { params: { query: { offset } }, signal }))
     },
     async system(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/system', { signal }))
+      return responseData(await api.GET('/api/admin/system/info', { signal }))
     },
-    async services(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/system/services', { signal }))
+    async serviceStatus(service: string, signal: AbortSignal) {
+      try {
+        return responseData(await api.GET('/api/admin/system/services/{service}', { params: { path: { service } }, signal }))
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return { service, status: 'not found' }
+        throw error
+      }
     },
     async updates(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/updates', { cache: 'no-store', signal }))

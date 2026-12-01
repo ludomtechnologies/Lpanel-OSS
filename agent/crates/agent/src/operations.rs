@@ -9,8 +9,10 @@ use std::{
     time::Duration,
 };
 
+use data_encoding::HEXLOWER;
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::unistd::{getegid, geteuid};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, RwLock},
@@ -346,6 +348,12 @@ impl Operations {
         deadline: Instant,
     ) -> Result<Value, ResponseError> {
         validate::update_apply_params(params)?;
+        let mut random = [0; 16];
+        SystemRandom::new().fill(&mut random).map_err(|_| {
+            ResponseError::new(ErrorCode::Internal, "cannot generate update attempt ID")
+        })?;
+        let attempt_id = HEXLOWER.encode(&random);
+        let attempt_arg = format!("--attempt-id={attempt_id}");
         // The service runs independently of the agent and API that it restarts.
         let unit_arg = format!("--unit={UPDATE_UNIT}");
         let output = self
@@ -360,6 +368,7 @@ impl Operations {
                     UPDATER,
                     "--yes",
                     "--notify-ready",
+                    &attempt_arg,
                 ],
                 deadline,
             )
@@ -367,7 +376,9 @@ impl Operations {
         if !output.status.success() {
             return Err(command_failed("systemd-run", &output));
         }
-        Ok(json!({"started": true, "unit": format!("{UPDATE_UNIT}.service")}))
+        Ok(json!({
+            "started": true, "unit": format!("{UPDATE_UNIT}.service"), "attempt_id": attempt_id
+        }))
     }
 
     async fn run<'a>(

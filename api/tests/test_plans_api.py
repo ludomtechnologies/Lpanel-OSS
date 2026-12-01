@@ -13,9 +13,9 @@ from starlette.types import Message, Scope
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config
 from lpanel.main import create_app
+from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Account, AuditLog, Order, Plan, User
 from lpanel.models import Session as LoginSession
-from lpanel.routers.admin.plans import PLAN_BODY_LIMIT
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth
 

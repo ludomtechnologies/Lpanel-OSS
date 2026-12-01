@@ -277,8 +277,9 @@ Added in M12–M17:
   `POST /api/admin/sites/{id}/ssl` enqueues an `ssl.issue` job. Certificate status shows on the site resource.
   The agent commits a receipt with each tracked certificate install. The job worker uses the receipt and installed certificate to reconcile interrupted jobs before allowing another issuance request for the same site.
 
-- [ ] **T6.5 System and updates API (admin)**
-  System info, service status and restart, `POST /api/admin/system/rebuild`. Updates: `GET /api/admin/updates` returns `update-status.json` plus the current version. `POST /api/admin/updates/check` calls agent `update.check`. `POST /api/admin/updates/apply` calls agent `update.apply`. The UI then polls `/api/health` until the version changes.
+- [x] **T6.5 System and updates API (admin)**
+  System info, service status and restart, and `POST /api/admin/system/rebuild`. API ingress limits request bodies to 64 KiB by default, 16 KiB for auth and 1 KiB for rebuild. `GET /api/admin/updates` returns the general updater status, the installed version, and the last manual update's terminal status. `POST /api/admin/updates/check` calls agent `update.check`. `POST /api/admin/updates/apply` calls agent `update.apply` and returns an attempt ID. The UI polls `/api/admin/updates` for the matching terminal result, including when the installed release is already current.
+  Failed activation reports a completed rollback only after verifying the restored release, systemd unit files and state, and panel health through nginx.
 
 - [x] **T6.6 Plans API**
   Admin CRUD under `/api/admin/plans`. `GET /api/public/plans` and `GET /api/public/plans/{slug}` return only `is_public` plans, ordered by `sort_order`, without internal fields. `GET /api/public/site` returns the brand name and the panel URL for the landing page.
@@ -698,3 +699,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.4 review) **P3 — Reconciliation discards the original issuance error.** Preserve the sanitized error when receipt recovery confirms that the agent did not install a certificate for the job.
 - (from T6.6 review) **P3 — JavaScript clients can round large plan values.** The generated TypeScript types use `number` for prices, quotas, and sort orders that can exceed `Number.MAX_SAFE_INTEGER` in magnitude. Use JavaScript-safe bounds or transport larger values as decimal strings.
 - (from T6.6 review) **P3 — Migration 0006 fails on legacy JSON null in plan features.** Handle unexpected JSON shapes explicitly and identify the affected plan in the migration error.
+- (from T6.5 review) **P3 — A later manual update can erase the result an earlier browser is waiting for.** Retain terminal results by attempt ID for at least the polling window.
+- (from T6.5 review) P3 — A license block at updater startup reaches the admin UI as a generic command error without the recorded reason.

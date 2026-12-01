@@ -18,14 +18,22 @@ PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 VAR=/var/lib/lpanel
 STATUS_FILE="$VAR/update-status.json"
+MANUAL_STATUS_FILE="$VAR/manual-update-status.json"
 LOCK=/run/lpanel-update.lock
 
 log() { printf '[lpanel-update] %s\n' "$*"; logger -t lpanel-update -- "$*" 2>/dev/null || true; }
-die() { printf '[lpanel-update] ERROR: %s\n' "$*" >&2; logger -t lpanel-update -p user.err -- "ERROR: $*" 2>/dev/null || true; publish_status failed "$*"; exit 1; }
+fail_update() {
+  local state="$1" message="$2"
+  printf '[lpanel-update] ERROR: %s\n' "$message" >&2
+  logger -t lpanel-update -p user.err -- "ERROR: $message" 2>/dev/null || true
+  publish_status "$state" "$message"
+  exit 1
+}
+die() { fail_update failed "$*"; }
 
 [[ $EUID -eq 0 ]] || { echo "lpanel-update must run as root" >&2; exit 1; }
 
-MODE=update; WANT=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0
+MODE=update; WANT=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0; ATTEMPT_ID=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)      MODE=check; shift ;;
@@ -33,6 +41,10 @@ while [[ $# -gt 0 ]]; do
     --rollback)   MODE=rollback; shift ;;
     --restore-db) RESTORE_DB=1; shift ;;
     --notify-ready) NOTIFY_READY=1; shift ;;
+    --attempt-id=*)
+      ATTEMPT_ID="${1#*=}"
+      [[ "$ATTEMPT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid update attempt ID" >&2; exit 1; }
+      shift ;;
     --version)    WANT="${2#v}"; shift 2 ;;
     -y|--yes)     YES=1; shift ;;
     -h|--help)    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -47,6 +59,11 @@ CHANNEL="${LPANEL_UPDATE_CHANNEL:-stable}"
 AUTO="${LPANEL_AUTO_UPDATE:-yes}"
 ROLE="${LPANEL_ROLE:-panel}"
 
+if [[ -n "$ATTEMPT_ID" && ( "$ROLE" != panel || "$MODE" != update || "$NOTIFY_READY" != 1 ) ]]; then
+  echo "an attempt ID requires a manual panel update with readiness notification" >&2
+  exit 1
+fi
+
 case "$(uname -m)" in
   x86_64|amd64) ARCH=amd64 ;;
   aarch64|arm64) ARCH=arm64 ;;
@@ -55,12 +72,8 @@ esac
 
 CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
 
-write_status() {  # write_status STATE MESSAGE [LATEST]
-  local status staging result=0
-  status="$(jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
-        --arg latest "${3:-${LATEST_VERSION:-}}" --arg channel "$CHANNEL" --arg auto "$AUTO" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{state:$state, message:$message, current:$current, latest:$latest, channel:$channel, auto_update:($auto=="yes"), checked_at:$at}')" || return 1
+write_status_file() {  # write_status_file PATH JSON
+  local staging result=0
   staging="$(mktemp -d "$VAR/.lpanel-update-status.XXXXXX")" || return 1
   # The API can rename entries in $VAR. Pin the private directory before
   # writing, and publish on the same filesystem with a single rename.
@@ -86,10 +99,34 @@ write_status() {  # write_status STATE MESSAGE [LATEST]
     chmod(0644, $temporary) or die "set update status permissions: $!\n";
     rename($temporary, $destination) or die "publish update status: $!\n";
     $created = 0;
-  ' -- "$staging" "$STATUS_FILE" <<<"$status"; then
+  ' -- "$staging" "$1" <<<"$2"; then
     result=1
   fi
   rmdir -- "$staging" 2>/dev/null || true
+  return "$result"
+}
+
+MANUAL_STATUS_WRITTEN=0
+write_status() {  # write_status STATE MESSAGE [LATEST]
+  local status manual_status result=0
+  status="$(jq -n --arg state "$1" --arg message "${2:-}" --arg current "$CURRENT_VERSION" \
+        --arg latest "${3:-${LATEST_VERSION:-}}" --arg channel "$CHANNEL" --arg auto "$AUTO" \
+        --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{state:$state, message:$message, current:$current, latest:$latest, channel:$channel, auto_update:($auto=="yes"), checked_at:$at}')" || return 1
+  write_status_file "$STATUS_FILE" "$status" || result=1
+  # Retain the last manual outcome even if a later check overwrites general status.
+  if [[ -n "$ATTEMPT_ID" ]]; then
+    case "$1" in
+      updated|up_to_date|blocked|failed|rolled_back|rollback_failed)
+        if manual_status="$(jq --arg id "$ATTEMPT_ID" '. + {attempt_id: $id}' <<<"$status")" &&
+           write_status_file "$MANUAL_STATUS_FILE" "$manual_status"; then
+          MANUAL_STATUS_WRITTEN=1
+        else
+          result=1
+        fi
+        ;;
+    esac
+  fi
   return "$result"
 }
 
@@ -202,6 +239,15 @@ enforce_update_license() {
 # --- single instance -------------------------------------------------------
 exec 9>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
+WORK=""
+cleanup_update() {
+  local result=$?
+  if [[ $result -ne 0 && -n "$ATTEMPT_ID" && $MANUAL_STATUS_WRITTEN -eq 0 ]]; then
+    publish_status failed "update failed (exit code $result)"
+  fi
+  if [[ -n "$WORK" ]]; then rm -rf -- "$WORK"; fi
+}
+trap cleanup_update EXIT
 activation_args=()
 if [[ "$ROLE" == panel && "$MODE" != check ]]; then
   # shellcheck source=scripts/lpanel-update-lock
@@ -338,7 +384,6 @@ SIG_URL="$(asset_url SHA256SUMS.minisig)"
 
 install -d -m 0755 /var/cache/lpanel
 WORK="$(mktemp -d /var/cache/lpanel/update.XXXXXX)"
-trap 'rm -rf "$WORK"' EXIT
 
 write_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
 log "downloading $ASSET"
@@ -368,6 +413,7 @@ tar -xzf "$WORK/$ASSET" -C "$DEST.tmp" --strip-components=1 --no-same-owner
 if [[ -d "$DEST" && "$(readlink -f "$PREFIX/current")" == "$(readlink -f "$DEST")" ]]; then
   rm -rf "$DEST.tmp"
   log "$LATEST_VERSION is already active"
+  write_status up_to_date "$LATEST_VERSION is already active" "$LATEST_VERSION"
   exit 0
 fi
 if [[ "$ROLE" == panel ]]; then
@@ -378,12 +424,19 @@ rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
 # --- activate (using the NEW release's activation script) -------------------
 write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
 enforce_update_license
-if "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST"; then
-  OLD="$CURRENT_VERSION"
+rollback_result="$WORK/activation-result"
+old_release="$(readlink -f -- "$PREFIX/current")"
+old_version="$CURRENT_VERSION"
+if LPANEL_ACTIVATION_RESULT="$rollback_result" "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST"; then
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
-  log "updated $OLD -> $CURRENT_VERSION"
-  publish_status updated "updated from $OLD" "$LATEST_VERSION"
+  log "updated $old_version -> $CURRENT_VERSION"
+  publish_status updated "updated from $old_version" "$LATEST_VERSION"
 else
-  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo "$CURRENT_VERSION")"
-  die "update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || true)"
+  if [[ -n "$CURRENT_VERSION" && "$CURRENT_VERSION" == "$old_version" &&
+        "$(readlink -f -- "$PREFIX/current")" == "$old_release" &&
+        -f "$rollback_result" && "$(cat "$rollback_result")" == "rolled_back $old_version" ]]; then
+    fail_update rolled_back "update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
+  fi
+  fail_update rollback_failed "update to $LATEST_VERSION failed during activation. Rollback could not be verified and needs attention."
 fi

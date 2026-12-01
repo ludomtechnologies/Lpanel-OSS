@@ -7,7 +7,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import DeclarativeBase
 
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers.admin import plans, sites
+from lpanel.routers.admin import plans, sites, system
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
@@ -18,6 +18,7 @@ router = APIRouter(
 )
 router.include_router(plans.router)
 router.include_router(sites.router)
+router.include_router(system.router)
 
 Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
 PAGE_SIZE = 50

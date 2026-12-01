@@ -6,6 +6,7 @@ from typing import Annotated, cast
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from lpanel.agent import AgentClient
 from lpanel.config import Settings
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
@@ -18,6 +19,13 @@ CSRF_HEADER = "X-CSRF-Token"
 
 def get_settings(request: Request) -> Settings:
     return cast(Settings, request.app.state.settings)
+
+
+def get_agent(request: Request) -> AgentClient:
+    return cast(AgentClient, request.app.state.agent)
+
+
+Agent = Annotated[AgentClient, Depends(get_agent)]
 
 
 def get_db(request: Request) -> Iterator[Session]:

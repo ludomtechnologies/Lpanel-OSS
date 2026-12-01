@@ -1,9 +1,7 @@
 import asyncio
-import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -11,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
-from lpanel.agent import AgentClient
+from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.middleware import PanelIngress
@@ -19,6 +17,7 @@ from lpanel.routers import admin, auth, client, public
 from lpanel.routers.dependencies import has_host
 from lpanel.services import mailer, ssl
 from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.system import release_version
 
 JOB_SHUTDOWN_GRACE = 5.0
 
@@ -109,13 +108,22 @@ def create_app(
         ]
         return JSONResponse({"detail": jsonable_encoder(details)}, status_code=422)
 
+    @app.exception_handler(AgentError)
+    async def agent_error(_request: Request, error: AgentError) -> JSONResponse:
+        status_code = {
+            "validation": 422,
+            "not_found": 404,
+            "conflict": 409,
+            "config_test_failed": 409,
+            "connection": 503,
+            "timeout": 504,
+        }.get(error.code, 502)
+        return JSONResponse(
+            {"detail": error.message, "code": error.code}, status_code=status_code
+        )
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        version_file = Path(sys.prefix).parent / "VERSION"
-        try:
-            version = version_file.read_text(encoding="utf-8").removesuffix("\n")
-        except FileNotFoundError:
-            version = "dev"
-        return {"status": "ok", "version": version}
+        return {"status": "ok", "version": release_version()}
 
     return app

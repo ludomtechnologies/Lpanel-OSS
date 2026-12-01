@@ -7,7 +7,11 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
 const system = useResource(api.system, 'Could not load system information.')
-const services = useResource(api.services, 'Could not load service status.')
+const services = useResource(async (signal) => {
+  const { php_versions } = system.data.value ?? await api.system(signal)
+  const names = ['nginx', 'mariadb', 'postfix', ...(php_versions ?? []).map((version) => `php${version}-fpm`)]
+  return Promise.all(names.map((name) => api.serviceStatus(name, signal)))
+}, 'Could not load service status.')
 const updates = useResource(api.updates, 'Could not load update status.')
 
 function capacity(value: AdminSchema['Capacity'] | null) {
@@ -29,8 +33,8 @@ function uptime(seconds: number | null) {
       <RouterLink :to="{ name: 'updates' }">Updates</RouterLink>
     </div>
 
-    <div v-if="updates.data.value?.state === 'available'" class="admin-banner">
-      <span>Lpanel {{ updates.data.value.latest }} is available.</span>
+    <div v-if="updates.data.value?.status?.state === 'available'" class="admin-banner">
+      <span>Lpanel {{ updates.data.value.status.latest }} is available.</span>
       <RouterLink :to="{ name: 'updates' }">View update</RouterLink>
     </div>
 

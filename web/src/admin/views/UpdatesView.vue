@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
-import { useAdminApi, type AdminSchema } from '../api'
+import { useAdminApi } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/ResourceState.vue'
 import { boundedRequest, waitForUpdate } from '../update'
@@ -14,10 +13,10 @@ const { data, pending, error, refresh } = useResource((signal) => boundedRequest
 const { busy, run } = useAction()
 const progress = ref('')
 const watching = ref(false)
-const watchVersion = ref('')
-const watchBaseline = ref<AdminSchema['UpdateStatus'] | null>(null)
-const canWatch = computed(() => Boolean(watchBaseline.value || data.value?.state === 'updating'))
-const canApply = computed(() => data.value?.state === 'available' && !canWatch.value)
+const watchAttempt = ref('')
+const status = computed(() => data.value?.status)
+const updateInProgress = computed(() => Boolean(watchAttempt.value || status.value?.state === 'updating'))
+const canApply = computed(() => status.value?.state === 'available' && !updateInProgress.value)
 
 function check() {
   void run(async (signal) => {
@@ -31,31 +30,38 @@ function check() {
 }
 
 async function reconnect(signal: globalThis.AbortSignal) {
-  const baseline = watchBaseline.value ?? data.value
-  if (!baseline) return
-
-  watchBaseline.value = baseline
-  if (!watchVersion.value) watchVersion.value = baseline.current
+  if (!watchAttempt.value) return
   watching.value = true
   progress.value = 'Waiting for the panel to reconnect…'
-  const result = await waitForUpdate(api, watchVersion.value, baseline, signal, (message) => {
+  const result = await waitForUpdate(api.updates, watchAttempt.value, signal, (message) => {
     progress.value = message
   })
   watching.value = false
-  if (result.state === 'cancelled') return
-  if (result.state === 'timeout') {
-    progress.value = 'The release change could not be confirmed yet. Reconnect to check again.'
+  if (signal.aborted) return
+  if (!result) {
+    progress.value = 'The update result could not be confirmed yet. Reconnect to check again.'
     await refresh()
     return
   }
-  watchBaseline.value = null
-  watchVersion.value = ''
-  if (result.state === 'updated') {
-    progress.value = `Reconnected on Lpanel ${result.version}. Loading the updated panel…`
-    globalThis.location.reload()
-    return
+  watchAttempt.value = ''
+  const { state, current, message } = result.manual_status
+  switch (state) {
+    case 'updated':
+      progress.value = `Reconnected on Lpanel ${current}. Loading the updated panel…`
+      globalThis.location.reload()
+      return
+    case 'up_to_date':
+      progress.value = 'You are running the latest release.'
+      break
+    case 'rolled_back':
+      progress.value = `Update rolled back to Lpanel ${current}.`
+      break
+    case 'rollback_failed':
+      progress.value = `Rollback failed. ${message}`
+      break
+    default:
+      progress.value = message || 'The update did not complete.'
   }
-  progress.value = result.message
   await refresh()
 }
 
@@ -69,24 +75,17 @@ function apply() {
     try {
       const { status, version } = await boundedRequest(signal, api.health)
       if (signal.aborted) return
-      if (status !== 'ok' || !version || version !== baseline.current) {
+      if (status !== 'ok' || !version || version !== baseline.current_version) {
         throw new Error('The running release differs from the update status. Refresh and try again.')
       }
-      try {
-        const { started } = await boundedRequest(signal, api.applyUpdate)
-        if (!started) {
-          progress.value = 'The updater did not start.'
-          await refresh()
-          return
-        }
-      } catch (error) {
-        if (signal.aborted) return
-        // A lost response can occur after the updater has already started.
-        if (error instanceof ApiError && ![502, 503, 504].includes(error.status)) throw error
-      }
+      const { started, attempt_id } = await api.applyUpdate(signal)
       if (signal.aborted) return
-      watchVersion.value = version
-      watchBaseline.value = baseline
+      if (!started || !attempt_id) {
+        progress.value = 'The updater did not confirm that it started. Refresh to check its status.'
+        await refresh()
+        return
+      }
+      watchAttempt.value = attempt_id
       await reconnect(signal)
     } catch (error) {
       progress.value = ''
@@ -118,20 +117,20 @@ function resume() {
       <ResourceState :pending="pending" :error="error" @retry="refresh">
         <template v-if="data">
           <dl class="admin-details">
-            <dt>Current release</dt><dd>{{ data.current }}</dd>
-            <dt>Latest release</dt><dd>{{ data.latest || '—' }}</dd>
-            <dt>Channel</dt><dd>{{ data.channel }}</dd>
-            <dt>Automatic updates</dt><dd>{{ data.auto_update ? 'On' : 'Off' }}</dd>
-            <dt>Last checked</dt><dd>{{ formatDate(data.checked_at) }}</dd>
-            <dt>Status</dt><dd>{{ data.message || data.state }}</dd>
+            <dt>Current release</dt><dd>{{ data.current_version }}</dd>
+            <dt>Latest release</dt><dd>{{ status?.latest || '—' }}</dd>
+            <dt>Channel</dt><dd>{{ status?.channel || '—' }}</dd>
+            <dt>Automatic updates</dt><dd>{{ status ? (status.auto_update ? 'On' : 'Off') : '—' }}</dd>
+            <dt>Last checked</dt><dd>{{ formatDate(status?.checked_at ?? null) }}</dd>
+            <dt>Status</dt><dd>{{ status?.message || status?.state || 'Update status is unavailable.' }}</dd>
           </dl>
           <div class="actions">
-            <button type="button" :disabled="busy || canWatch" @click="check">Check now</button>
+            <button type="button" :disabled="busy || updateInProgress" @click="check">Check now</button>
             <button class="primary" type="button" :disabled="busy || !canApply" @click="apply">Update now</button>
           </div>
         </template>
       </ResourceState>
-      <button v-if="canWatch && !watching" type="button" class="form-actions" :disabled="busy" @click="resume">Reconnect</button>
+      <button v-if="watchAttempt && !watching" type="button" class="form-actions" :disabled="busy" @click="resume">Reconnect</button>
     </section>
   </section>
 </template>

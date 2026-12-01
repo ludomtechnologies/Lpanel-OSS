@@ -20,56 +20,6 @@ public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
 
 
-class Capacity(BaseModel):
-    total_bytes: int
-    available_bytes: int
-
-
-class ServiceRecoveryError(BaseModel):
-    service: str
-    message: str
-
-
-class SystemHealth(BaseModel):
-    status: str
-    recovery_errors: list[ServiceRecoveryError]
-
-
-class SystemInfo(BaseModel):
-    distro: str | None
-    kernel: str | None
-    uptime_seconds: float | None
-    load: list[float] | None
-    memory: Capacity | None
-    disk: Capacity | None
-    php_versions: list[str] | None
-    version: str | None
-    health: SystemHealth
-
-
-class ServiceStatus(BaseModel):
-    service: str
-    status: str
-
-
-class UpdateStatus(BaseModel):
-    current: str
-    latest: str | None
-    channel: str
-    state: str
-    message: str
-    auto_update: bool
-    checked_at: datetime | None
-
-
-class UpdateCheck(BaseModel):
-    exit_code: int
-
-
-class UpdateStart(BaseModel):
-    started: bool
-
-
 class OrderView(BaseModel):
     id: int
     user_id: int
@@ -290,11 +240,6 @@ def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
     raise NotImplementedError
 
 
-@router.get("/system", response_model=SystemInfo)
-@router.get("/system/services", response_model=list[ServiceStatus])
-@router.get("/updates", response_model=UpdateStatus)
-@router.post("/updates/check", response_model=UpdateCheck)
-@router.post("/updates/apply", response_model=UpdateStart)
 @router.get("/orders", response_model=list[OrderView])
 @router.get("/plans", response_model=list[PlanView])
 @router.get("/accounts", response_model=list[AccountView])

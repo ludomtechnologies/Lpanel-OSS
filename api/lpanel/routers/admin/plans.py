@@ -3,12 +3,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
+from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Plan, User
 from lpanel.routers.dependencies import Db, client_ip, require_admin
 from lpanel.routers.plans import PublicPlanView
 from lpanel.services import plans
-
-PLAN_BODY_LIMIT = 16 * 1024
 
 router = APIRouter(prefix="/plans")
 PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]

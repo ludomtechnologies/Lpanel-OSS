@@ -315,15 +315,15 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/system": {
+    "/api/admin/system/info": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_system_get"];
+        /** System Info */
+        get: operations["system_info_api_admin_system_info_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -332,17 +332,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/system/services": {
+    "/api/admin/system/rebuild": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_system_services_get"];
+        get?: never;
+        put?: never;
+        /** Rebuild */
+        post: operations["rebuild_api_admin_system_rebuild_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/system/services/{service}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Service Status */
+        get: operations["service_status_api_admin_system_services__service__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/system/services/{service}/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restart Service */
+        post: operations["restart_service_api_admin_system_services__service__restart_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -356,8 +390,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_updates_get"];
+        /** Get Updates */
+        get: operations["get_updates_api_admin_updates_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -375,8 +409,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Collection */
-        post: operations["collection_api_admin_updates_apply_post"];
+        /** Apply Update */
+        post: operations["apply_update_api_admin_updates_apply_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -392,8 +426,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Collection */
-        post: operations["collection_api_admin_updates_check_post"];
+        /** Check Update */
+        post: operations["check_update_api_admin_updates_check_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1161,6 +1195,28 @@ export interface components {
             csrf_token: string;
             user: components["schemas"]["UserView"];
         };
+        /** ManualUpdateStatus */
+        ManualUpdateStatus: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** Auto Update */
+            auto_update: boolean;
+            /** Channel */
+            channel: string;
+            /** Checked At */
+            checked_at: string;
+            /** Current */
+            current: string;
+            /** Latest */
+            latest: string;
+            /** Message */
+            message: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed";
+        };
         /** OrderDecision */
         OrderDecision: {
             /** Admin Note */
@@ -1449,10 +1505,36 @@ export interface components {
             /** Job Id */
             job_id: string;
         };
+        /** RebuildPlan */
+        RebuildPlan: {
+            /** Change */
+            change: string[];
+            /** Create */
+            create: string[];
+            /** Delete */
+            delete: string[];
+            /** Unmanaged */
+            unmanaged: string[];
+        };
+        /** RebuildRequest */
+        RebuildRequest: {
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run?: boolean;
+        };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
             /** Message */
             message: string;
+            /** Service */
+            service: string;
+        };
+        /** ServiceRestart */
+        ServiceRestart: {
+            /** Restarted */
+            restarted: boolean;
             /** Service */
             service: string;
         };
@@ -1524,7 +1606,11 @@ export interface components {
             /** Kernel */
             kernel: string | null;
             /** Load */
-            load: number[] | null;
+            load: [
+                number,
+                number,
+                number
+            ] | null;
             memory: components["schemas"]["Capacity"] | null;
             /** Php Versions */
             php_versions: string[] | null;
@@ -1541,15 +1627,26 @@ export interface components {
              */
             token: string;
         };
+        /** UpdateApply */
+        UpdateApply: {
+            /** Attempt Id */
+            attempt_id: string;
+            /** Started */
+            started: boolean;
+            /** Unit */
+            unit: string;
+        };
         /** UpdateCheck */
         UpdateCheck: {
             /** Exit Code */
             exit_code: number;
         };
-        /** UpdateStart */
-        UpdateStart: {
-            /** Started */
-            started: boolean;
+        /** Updates */
+        Updates: {
+            /** Current Version */
+            current_version: string;
+            manual_status: components["schemas"]["ManualUpdateStatus"] | null;
+            status: components["schemas"]["UpdateStatus"] | null;
         };
         /** UpdateStatus */
         UpdateStatus: {
@@ -1558,11 +1655,11 @@ export interface components {
             /** Channel */
             channel: string;
             /** Checked At */
-            checked_at: string | null;
+            checked_at: string;
             /** Current */
             current: string;
             /** Latest */
-            latest: string | null;
+            latest: string;
             /** Message */
             message: string;
             /** State */
@@ -2269,7 +2366,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_system_get: {
+    system_info_api_admin_system_info_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2289,7 +2386,102 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_system_services_get: {
+    rebuild_api_admin_system_rebuild_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RebuildRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebuildPlan"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    service_status_api_admin_system_services__service__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restart_service_api_admin_system_services__service__restart_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceRestart"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_updates_api_admin_updates_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2304,12 +2496,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ServiceStatus"][];
+                    "application/json": components["schemas"]["Updates"];
                 };
             };
         };
     };
-    collection_api_admin_updates_get: {
+    apply_update_api_admin_updates_apply_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -2319,37 +2511,17 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            200: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UpdateStatus"];
+                    "application/json": components["schemas"]["UpdateApply"];
                 };
             };
         };
     };
-    collection_api_admin_updates_apply_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["UpdateStart"];
-                };
-            };
-        };
-    };
-    collection_api_admin_updates_check_post: {
+    check_update_api_admin_updates_check_post: {
         parameters: {
             query?: never;
             header?: never;
