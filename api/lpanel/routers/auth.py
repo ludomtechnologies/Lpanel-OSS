@@ -104,13 +104,21 @@ def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfRe
     return CsrfResponse(csrf_token=token)
 
 
-@router.post("/login", dependencies=[CsrfCheck])
-def login(
-    data: LoginRequest, request: Request, response: Response, role: AuthHost, db: Db
+async def login_role(request: Request) -> Role:
+    require_csrf(request)
+    return require_auth_host(request)
+
+
+@router.post("/login")
+async def login(
+    data: LoginRequest,
+    request: Request,
+    response: Response,
+    role: Annotated[Role, Depends(login_role)],
 ) -> LoginResponse:
     try:
-        result = auth.login(
-            db,
+        result = await auth.login(
+            request.app.state.db,
             role,
             data.identifier,
             data.password.get_secret_value(),

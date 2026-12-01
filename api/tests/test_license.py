@@ -28,6 +28,7 @@ from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from lpanel.agent import AgentConnectionError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate
 from lpanel.license import portal, service
@@ -467,6 +468,7 @@ def test_only_explicit_dev_opt_in_bypasses_licensing(
 def test_scheduled_check_uses_the_same_refresh(
     config: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    migrate(config.db_url)
     delays = []
 
     def random_delay(lower: int, upper: int) -> int:
@@ -477,13 +479,125 @@ def test_scheduled_check_uses_the_same_refresh(
         licensing = create_app(config).state.license
         stop = asyncio.Event()
 
-        async def refresh() -> service.LicenseStatus:
+        async def unavailable(op: str, params: dict[str, object]) -> dict[str, str]:
+            assert op == "license.store_token"
             stop.set()
-            return licensing.status()
+            return {"outcome": "unavailable"}
 
-        monkeypatch.setattr(licensing, "refresh", refresh)
+        monkeypatch.setattr(licensing.agent, "call", unavailable)
         monkeypatch.setattr(service.random, "uniform", random_delay)
         await asyncio.wait_for(licensing.run(stop), timeout=1)
+        assert licensing.checked_at is not None
+        assert licensing.next_check_at == licensing.checked_at + timedelta(seconds=DAY)
 
     asyncio.run(run())
     assert delays == [(0, DAY)]
+
+
+def test_first_scheduled_check_survives_api_restart(
+    config: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = NOW
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(service, "datetime", Clock)
+    deadline = NOW + timedelta(seconds=DAY / 2)
+
+    async def run() -> None:
+        nonlocal now
+        licensing = create_app(config).state.license
+        stop = asyncio.Event()
+        publish = licensing.publish
+
+        def save_and_stop() -> service.LicenseStatus:
+            status = publish()
+            stop.set()
+            return status
+
+        monkeypatch.setattr(licensing, "publish", save_and_stop)
+        await asyncio.wait_for(licensing.run(stop), timeout=1)
+        saved = service.SavedLicenseStatus.model_validate_json(
+            service.STATUS_FILE.read_bytes()
+        )
+        assert saved.next_check_at == deadline
+        assert saved.checked_at is None
+
+        # After downtime past the original deadline, check at startup.
+        now = deadline + timedelta(minutes=1)
+        restarted = create_app(config).state.license
+        stop.clear()
+
+        def unexpected_jitter(*_args: object) -> float:
+            pytest.fail("Restart chose a new first refresh time")
+
+        async def refresh(*, automatic: bool) -> service.LicenseStatus:
+            assert automatic
+            stop.set()
+            return restarted.status()
+
+        monkeypatch.setattr(service.random, "uniform", unexpected_jitter)
+        monkeypatch.setattr(restarted, "refresh", refresh)
+        await asyncio.wait_for(restarted.run(stop), timeout=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["agent_error", "unavailable", "unknown"])
+def test_failed_manual_check_preserves_automatic_deadline(
+    config: Settings, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    now = NOW
+    deadline = NOW + timedelta(minutes=5)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(service, "datetime", Clock)
+    migrate(config.db_url)
+    service._write_status(
+        service.SavedLicenseStatus(
+            state="restricted",
+            message="A valid license token is required.",
+            checked_at=deadline - timedelta(seconds=DAY),
+        )
+    )
+
+    async def run() -> None:
+        nonlocal now
+        licensing = create_app(config).state.license
+        assert licensing.next_check_at == deadline
+
+        async def failed_call(op: str, params: dict[str, object]) -> dict[str, str]:
+            if failure == "agent_error":
+                raise AgentConnectionError("Agent unavailable")
+            return {"outcome": failure}
+
+        monkeypatch.setattr(licensing.agent, "call", failed_call)
+        assert (await licensing.refresh()).checked_at == NOW
+        assert licensing.next_check_at == deadline
+
+        now = deadline
+        restarted = create_app(config).state.license
+        assert restarted.checked_at == NOW
+        assert restarted.next_check_at == deadline
+        stop = asyncio.Event()
+
+        async def renew(op: str, params: dict[str, object]) -> dict[str, str]:
+            assert op == "license.store_token"
+            stop.set()
+            return {"outcome": "renewed"}
+
+        monkeypatch.setattr(restarted.agent, "call", renew)
+        await asyncio.wait_for(restarted.run(stop), timeout=1)
+        assert restarted.checked_at == deadline
+        assert restarted.next_check_at == deadline + timedelta(seconds=DAY)
+
+    asyncio.run(run())

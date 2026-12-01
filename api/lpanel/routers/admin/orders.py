@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lpanel.models import User
@@ -68,10 +68,30 @@ def order_errors() -> Iterator[None]:
         raise HTTPException(403, str(exc)) from None
 
 
-@router.get("")
-def list_orders(db: Db) -> list[OrderView]:
+@router.get(
+    "",
+    responses={
+        200: {
+            "headers": {
+                "X-Next-Cursor": {
+                    "description": "Pass this value as before_id to get the next page.",
+                    "schema": {"type": "string"},
+                }
+            }
+        }
+    },
+)
+def list_orders(
+    db: Db,
+    response: Response,
+    before_id: Annotated[int | None, Query(ge=1, le=2**53 - 1)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[OrderView]:
+    page = orders.list_orders(db, before_id=before_id, limit=limit + 1)
+    if len(page) > limit:
+        response.headers["X-Next-Cursor"] = str(page[limit - 1].id)
     result = []
-    for order in orders.list_orders(db):
+    for order in page[:limit]:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
         result.append(view)

@@ -10,7 +10,11 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.orders, 'Could not load orders.')
+const cursors = ref<(number | undefined)[]>([undefined])
+const { data, pending, error, refresh } = useResource(
+  (signal) => api.orders(cursors.value.at(-1), signal),
+  'Could not load orders.',
+)
 const { busy, run } = useAction()
 const decision = ref<{ order: AdminSchema['OrderView']; approve: boolean } | null>(null)
 const note = ref('')
@@ -31,6 +35,18 @@ function choose(order: AdminSchema['OrderView'], approve: boolean) {
   note.value = order.admin_note ?? ''
   domain.value = order.primary_domain
   decision.value = { order, approve }
+}
+
+function nextPage() {
+  const cursor = data.value?.nextCursor
+  if (cursor === undefined) return
+  cursors.value.push(cursor)
+  void refresh()
+}
+
+function previousPage() {
+  cursors.value.pop()
+  void refresh()
 }
 
 function submit() {
@@ -56,7 +72,7 @@ function submit() {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) {
         await refresh()
         if (signal.aborted) return
-        const latest = data.value?.find(({ id }) => id === selection.order.id)
+        const latest = data.value?.rows.find(({ id }) => id === selection.order.id)
         if (editedDomain === undefined || latest?.revision !== selection.order.revision || latest.retry_mode !== 'edit') {
           decision.value = null
         }
@@ -98,7 +114,7 @@ function submit() {
       </div>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.length" class="table-scroll">
+      <div v-if="data?.rows.length" class="table-scroll">
         <table aria-label="Orders">
           <thead>
             <tr>
@@ -107,7 +123,7 @@ function submit() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="order in data" :key="order.id">
+            <tr v-for="order in data.rows" :key="order.id">
               <th scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
               <td>{{ order.user_id }}</td>
               <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
@@ -136,5 +152,9 @@ function submit() {
       </div>
       <p v-else class="admin-empty">No orders.</p>
     </ResourceState>
+    <nav v-if="cursors.length > 1 || data?.nextCursor !== undefined" class="actions pagination" aria-label="Order pages">
+      <button type="button" :disabled="cursors.length === 1 || pending || busy || !!decision" @click="previousPage">Previous</button>
+      <button type="button" :disabled="data?.nextCursor === undefined || pending || busy || !!decision" @click="nextPage">Next</button>
+    </nav>
   </section>
 </template>

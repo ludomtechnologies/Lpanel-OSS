@@ -212,7 +212,7 @@ def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
 
 
 def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
-    app, landing, _ = panel
+    app, landing, admin = panel
     headers = signup_headers(landing)
     app.state.license.dev = False
 
@@ -236,6 +236,49 @@ def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
     app.state.license.dev = True
     assert signup_headers(landing) == headers
     assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    app.state.license.dev = False
+    confirmation = redeem(client, csrf, token)
+    assert confirmation.status_code == 402
+    assert confirmation.json()["code"] == "license_restricted"
+    assert admin.get(ORDERS).json() == []
+
+    app.state.license.dev = True
+    assert redeem(client, csrf, token).status_code == 204
+    (order,) = admin.get(ORDERS).json()
+    app.state.license.dev = False
+    approval = admin.post(
+        f"{ORDERS}/{order['id']}/approve", json={"revision": order["revision"]}
+    )
+    assert approval.status_code == 402
+    assert approval.json()["code"] == "license_restricted"
+    assert admin.get(ORDERS).json() == [order]
+
+
+def test_signup_accepts_ascii_dns_labels_with_interior_double_hyphens(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, _ = panel
+    headers = signup_headers(landing)
+    for domain in ("xn--a.example.test", "-ab.example.test"):
+        assert (
+            landing.post(
+                SIGNUP, json=SIGNUP_DATA | {"primary_domain": domain}, headers=headers
+            ).status_code
+            == 422
+        )
+    response = landing.post(
+        SIGNUP,
+        json=SIGNUP_DATA | {"primary_domain": "AB--CD.example.test"},
+        headers=headers,
+    )
+    assert response.status_code == 202
+    with Session(app.state.db) as db:
+        assert (
+            db.scalars(select(PendingSignup)).one().primary_domain
+            == "ab--cd.example.test"
+        )
 
 
 def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> None:
@@ -706,6 +749,86 @@ def seed_legacy_order(app: FastAPI, *, verified: bool) -> int:
         db.add(order)
         db.flush()
         return order.id
+
+
+def test_admin_orders_use_a_bounded_cursor(panel: TYPE_PANEL) -> None:
+    app, _, admin = panel
+    first_id = seed_legacy_order(app, verified=True)
+    with Session(app.state.db) as db, db.begin():
+        original = db.get_one(Order, first_id)
+        for _ in range(2):
+            db.add(
+                Order(
+                    user_id=original.user_id,
+                    plan_id=original.plan_id,
+                    plan_snapshot=original.plan_snapshot,
+                    primary_domain=original.primary_domain,
+                )
+            )
+    first = admin.get(ORDERS, params={"limit": 2})
+    first_ids = [row["id"] for row in first.json()]
+    assert first_ids == [first_id + 2, first_id + 1]
+    assert first.headers["x-next-cursor"] == str(first_ids[-1])
+    with Session(app.state.db) as db, db.begin():
+        original = db.get_one(Order, first_id)
+        db.add(
+            Order(
+                user_id=original.user_id,
+                plan_id=original.plan_id,
+                plan_snapshot=original.plan_snapshot,
+                primary_domain=original.primary_domain,
+            )
+        )
+    older = admin.get(
+        ORDERS, params={"before_id": first.headers["x-next-cursor"], "limit": 2}
+    )
+    assert [row["id"] for row in older.json()] == [first_id]
+    assert "x-next-cursor" not in older.headers
+    assert admin.get(ORDERS, params={"limit": 101}).status_code == 422
+    assert admin.get(ORDERS, params={"before_id": 0}).status_code == 422
+
+
+@pytest.mark.parametrize("disk_mb", [0, 2**32])
+def test_replacement_order_rejects_out_of_range_disk_quota(
+    panel: TYPE_PANEL, disk_mb: int
+) -> None:
+    app, landing, _ = panel
+    order_id = seed_legacy_order(app, verified=True)
+    with Session(app.state.db) as db, db.begin():
+        order = db.get_one(Order, order_id)
+        order.status = "rejected"
+        user = db.get_one(User, order.user_id)
+        user.password_hash = auth.password_hasher.hash(OWNER_PASSWORD)
+        plan = db.scalars(select(Plan)).one()
+        plan.disk_mb = disk_mb
+    plan = landing.get(f"/api/public/plans/{SIGNUP_DATA['plan_slug']}").json()
+    client, csrf = confirmation_client(app)
+    login = client.post(
+        "/api/auth/login",
+        json={"identifier": SIGNUP_DATA["email"], "password": OWNER_PASSWORD},
+        headers=csrf,
+    )
+    assert login.status_code == 200
+    options = client.get("/api/client/upgrade-options").json()
+    assert options["replacement"]["plans"] == []
+    path = "/api/client/orders/replacement"
+    data = {
+        "rejected_order_id": order_id,
+        "plan_slug": plan["slug"],
+        "plan_revision": plan["signup_revision"],
+        "primary_domain": "replacement.example.test",
+    }
+    headers = {CSRF_HEADER: login.json()["csrf_token"]}
+    app.state.license.dev = False
+    blocked = client.post(path, json=data, headers=headers)
+    assert blocked.status_code == 402
+    assert blocked.json()["code"] == "license_restricted"
+    app.state.license.dev = True
+    response = client.post(path, json=data, headers=headers)
+    assert response.status_code == 409
+    assert "disk quota" in response.json()["detail"]
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Order.id)).all() == [order_id]
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject"])

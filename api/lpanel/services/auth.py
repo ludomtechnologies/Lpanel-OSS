@@ -1,15 +1,19 @@
+import asyncio
 import hashlib
 import hmac
+import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Condition
 from typing import Literal
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Engine, delete, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
@@ -24,9 +28,21 @@ SESSION_LIFETIME = timedelta(hours=12)
 EMAIL_TOKEN_LIFETIME = timedelta(hours=1)
 RATE_WINDOW = timedelta(minutes=15)
 ATTEMPT_LIMIT = 5
+CREDENTIAL_CLEANUP_INTERVAL = 60
+CREDENTIAL_CLEANUP_BATCH = 500
+LOGIN_HASH_WAIT = 0.25
+LOGIN_WORKER_LIMIT = 8
+logger = logging.getLogger(__name__)
 password_hasher = PasswordHasher(type=Type.ID)
+# Bound submissions before handing work to the executor's unbounded queue.
+_login_capacity = BoundedSemaphore(LOGIN_WORKER_LIMIT)
+_login_workers = ThreadPoolExecutor(
+    max_workers=LOGIN_WORKER_LIMIT, thread_name_prefix="lpanel-login"
+)
 # The API runs in one process. Keep concurrent Argon2 work to about 128 MiB.
-_password_hash_slots = BoundedSemaphore(2)
+_password_hash_slots = Condition()
+_available_hash_slots = 2
+_priority_hash_waiters = 0
 # Do comparable work when an identifier does not match a user.
 DUMMY_HASH = (
     "$argon2id$v=19$m=65536,t=3,p=4$/WwhioI3LISWL1Hhoqs1cQ"
@@ -87,13 +103,56 @@ def charge_attempt(
 
 
 @contextmanager
-def password_hash_slot() -> Iterator[None]:
-    if not _password_hash_slots.acquire(blocking=False):
-        raise PasswordHashBusy
+def password_hash_slot(*, wait: float = 0, priority: bool = False) -> Iterator[None]:
+    global _available_hash_slots, _priority_hash_waiters
+
+    def available() -> bool:
+        return _available_hash_slots > 0 and (priority or _priority_hash_waiters == 0)
+
+    with _password_hash_slots:
+        if priority:
+            _priority_hash_waiters += 1
+        try:
+            if not _password_hash_slots.wait_for(available, timeout=wait):
+                raise PasswordHashBusy
+            _available_hash_slots -= 1
+        finally:
+            if priority:
+                _priority_hash_waiters -= 1
+                _password_hash_slots.notify_all()
     try:
         yield
     finally:
-        _password_hash_slots.release()
+        with _password_hash_slots:
+            _available_hash_slots += 1
+            _password_hash_slots.notify_all()
+
+
+def purge_expired_credentials(engine: Engine) -> None:
+    now = utcnow()
+    with Session(engine) as db:
+        for model in (LoginSession, EmailToken):
+            expired = (
+                select(model.id)
+                .where(model.expires_at <= now)
+                .order_by(model.expires_at, model.id)
+                .limit(CREDENTIAL_CLEANUP_BATCH)
+            )
+            with db.begin():
+                due = db.scalar(expired.limit(1))
+            if due is not None:
+                with write_transaction(db):
+                    db.execute(delete(model).where(model.id.in_(expired)))
+
+
+async def run_credential_cleanup(engine: Engine, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(purge_expired_credentials, engine)
+        except SQLAlchemyError:
+            logger.warning("Could not purge expired credentials.")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=CREDENTIAL_CLEANUP_INTERVAL)
 
 
 def cancel_sessions(
@@ -170,7 +229,39 @@ def change_client_password(
     return True
 
 
-def login(
+async def login(
+    engine: Engine,
+    role: Role,
+    identifier: str,
+    password: str,
+    ip: str,
+    user_agent: str,
+    previous_token: str | None,
+) -> tuple[User, str, str] | None:
+    def authenticate() -> tuple[User, str, str] | None:
+        with Session(engine, expire_on_commit=False) as db:
+            return _login(
+                db, role, identifier, password, ip, user_agent, previous_token
+            )
+
+    if not _login_capacity.acquire(blocking=False):
+        raise PasswordHashBusy
+    try:
+        work = _login_workers.submit(authenticate)
+    except BaseException:
+        _login_capacity.release()
+        raise
+    work.add_done_callback(lambda _: _login_capacity.release())
+    result = asyncio.wrap_future(work)
+    try:
+        # A cancelled request must still count against capacity until work ends.
+        return await asyncio.shield(result)
+    except asyncio.CancelledError:
+        result.add_done_callback(lambda completed: completed.exception())
+        raise
+
+
+def _login(
     db: Session,
     role: Role,
     identifier: str,
@@ -181,9 +272,17 @@ def login(
 ) -> tuple[User, str, str] | None:
     identifier = identifier.strip().casefold()
     field = User.email if "@" in identifier else User.username
-    with password_hash_slot():
+    lookup = select(User).where(field == identifier, User.role == role)
+    with db.begin():
+        identity = db.scalar(lookup.with_only_columns(User.email)) or identifier
+        check_attempt(db, "login", role, ip, identity, utcnow())
+
+    # Check the cookie against a live session for this role before granting
+    # priority. Keep the admission wait outside SQLite transactions.
+    priority = find_session(db, role, previous_token) is not None
+    with password_hash_slot(wait=LOGIN_HASH_WAIT, priority=priority):
         with write_transaction(db):
-            user = db.scalar(select(User).where(field == identifier, User.role == role))
+            user = db.scalar(lookup.execution_options(populate_existing=True))
             identity = user.email if user and user.email else identifier
             charge_attempt(db, "login", role, ip, identity, utcnow())
 

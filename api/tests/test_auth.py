@@ -6,14 +6,15 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import anyio.to_thread
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
-from httpx2 import AsyncClient, AsyncHTTPTransport, Response
+from httpx2 import ASGITransport, AsyncClient, AsyncHTTPTransport, Response
 from pydantic import SecretStr
 from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
@@ -621,6 +622,41 @@ def test_login_rate_limit_per_email_survives_restart(
         assert login(client, "admin@example.test", "admin-password").status_code == 200
 
 
+@pytest.mark.parametrize("bucket", ["ip", "identity"])
+def test_login_checks_rate_limit_before_waiting_for_hash(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, bucket: str
+) -> None:
+    ip = "192.0.2.1"
+    subject = ip if bucket == "ip" else auth.token_hash("admin@example.test")
+    with Session(create_db_engine(settings.db_url)) as db, db.begin():
+        now = auth.utcnow()
+        db.add_all(
+            AuthAttempt(
+                scope=f"admin:login:{bucket}", subject=subject, attempted_at=now
+            )
+            for _ in range(auth.ATTEMPT_LIMIT)
+        )
+
+    hasher = Mock()
+    monkeypatch.setattr(auth, "password_hasher", hasher)
+    with (
+        auth.password_hash_slot(),
+        auth.password_hash_slot(),
+        browser(settings, "admin", ip) as client,
+    ):
+        hash_slot = Mock(wraps=auth.password_hash_slot)
+        monkeypatch.setattr(auth, "password_hash_slot", hash_slot)
+        response = login(client, "administrator", "admin-password")
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "900"
+        hash_slot.assert_not_called()
+        hasher.verify.assert_not_called()
+
+    with Session(create_db_engine(settings.db_url)) as db:
+        assert len(db.scalars(select(AuthAttempt)).all()) == auth.ATTEMPT_LIMIT
+        assert db.scalar(auth_audit_rows) is None
+
+
 def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> None:
     with Session(create_db_engine(settings.db_url)) as db, db.begin():
         db.execute(
@@ -725,6 +761,47 @@ def test_password_reset_is_single_use_and_revokes_sessions(settings: Settings) -
         assert db.scalars(select(AuditLog).where(AuditLog.action == "auth.reset")).one()
 
 
+def test_expired_credentials_are_purged_in_bounded_batches(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    now = auth.utcnow()
+    monkeypatch.setattr(auth, "utcnow", lambda: now)
+    monkeypatch.setattr(auth, "CREDENTIAL_CLEANUP_BATCH", 1)
+    with Session(engine) as db, db.begin():
+        user = db.scalars(select(User).where(User.role == "admin")).one()
+        for index, expires in enumerate(
+            (now - timedelta(hours=1), now, now + timedelta(hours=1))
+        ):
+            db.add(
+                LoginSession(
+                    user_id=user.id,
+                    token_hash=f"session-{index}",
+                    csrf_token="csrf",
+                    ip="127.0.0.1",
+                    user_agent="",
+                    expires_at=expires,
+                )
+            )
+            db.add(
+                EmailToken(
+                    user_id=user.id,
+                    token_hash=f"email-{index}",
+                    kind="reset",
+                    expires_at=expires,
+                )
+            )
+    for first_remaining in (1, 2, 2):
+        auth.purge_expired_credentials(engine)
+        with Session(engine) as db:
+            assert db.scalars(
+                select(LoginSession.token_hash).order_by(LoginSession.id)
+            ).all() == [f"session-{index}" for index in range(first_remaining, 3)]
+            assert db.scalars(
+                select(EmailToken.token_hash).order_by(EmailToken.id)
+            ).all() == [f"email-{index}" for index in range(first_remaining, 3)]
+
+
 def test_email_token_expires_after_one_hour(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -788,9 +865,10 @@ def test_invalid_email_token_never_starts_write_transaction(
 
     payload = {"token": token, "password": "new-password"}
     path = "reset-password" if kind == "reset" else "verify-email"
-    with TestClient(app, base_url=f"https://{settings.panel_domain}") as client:
-        headers = csrf(client)
-        response = client.post(f"/api/auth/{path}", json=payload, headers=headers)
+    # Count writes from the request without running the lifespan cleanup.
+    client = TestClient(app, base_url=f"https://{settings.panel_domain}")
+    headers = csrf(client)
+    response = client.post(f"/api/auth/{path}", json=payload, headers=headers)
 
     assert response.status_code == 400
     assert write_transactions == 0
@@ -863,3 +941,151 @@ def test_login_and_reset_share_password_hash_slots(
     assert admin_login().status_code == 200
     assert redeem().status_code == 400
     limited_hasher.hash.assert_called_once()
+
+
+def test_waiting_login_with_valid_session_gets_next_hash_slot(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with browser(settings, "admin") as client:
+        assert login(client, "administrator", "admin-password").status_code == 200
+        cookie = client.cookies[SESSION_COOKIE]
+
+    waiting = {False: Event(), True: Event()}
+    condition = auth._password_hash_slots
+    wait = condition.wait
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting[auth._priority_hash_waiters > 0].set()
+        return wait(timeout)
+
+    hasher = Mock()
+    hasher.verify.return_value = True
+    monkeypatch.setattr(condition, "wait", observe_wait)
+    monkeypatch.setattr(auth, "LOGIN_HASH_WAIT", 5)
+    monkeypatch.setattr(auth, "password_hasher", hasher)
+    engine = create_db_engine(settings.db_url)
+
+    async def check() -> None:
+        with auth.password_hash_slot():
+            with auth.password_hash_slot():
+                first = asyncio.create_task(
+                    auth.login(
+                        engine,
+                        "admin",
+                        "administrator",
+                        "unrecognized",
+                        "192.0.2.2",
+                        "",
+                        "fake-cookie",
+                    )
+                )
+                assert await asyncio.to_thread(waiting[False].wait, 2)
+                second = asyncio.create_task(
+                    auth.login(
+                        engine,
+                        "admin",
+                        "administrator",
+                        "prior-session",
+                        "192.0.2.3",
+                        "",
+                        cookie,
+                    )
+                )
+                assert await asyncio.to_thread(waiting[True].wait, 2)
+            async with asyncio.timeout(2):
+                assert await second is not None
+                assert await first is not None
+
+    asyncio.run(check())
+    assert [call.args[1] for call in hasher.verify.call_args_list] == [
+        "prior-session",
+        "unrecognized",
+    ]
+
+
+def test_login_queue_is_bounded_and_leaves_shared_workers_available(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with browser(settings, "admin") as admin, browser(settings, "client") as client:
+        assert login(admin, "administrator", "admin-password").status_code == 200
+        assert (
+            login(client, "customer@example.test", "customer-password").status_code
+            == 200
+        )
+        admin_cookie = admin.cookies[SESSION_COOKIE]
+        client_cookie = client.cookies[SESSION_COOKIE]
+
+    hashing, waiting, resume = Event(), Event(), Event()
+    started = 0
+    started_lock = Lock()
+    waiting_threads: set[str] = set()
+    wait = auth._password_hash_slots.wait
+
+    def hold_verification(_stored_hash: str, _password: str) -> bool:
+        nonlocal started
+        with started_lock:
+            started += 1
+            if started == 2:
+                hashing.set()
+        assert resume.wait(timeout=15)
+        return True
+
+    def observe_wait(timeout: float | None = None) -> bool:
+        waiting_threads.add(current_thread().name)
+        if len(waiting_threads) == auth.LOGIN_WORKER_LIMIT - 2:
+            waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(auth, "password_hasher", Mock(verify=hold_verification))
+    monkeypatch.setattr(auth._password_hash_slots, "wait", observe_wait)
+    monkeypatch.setattr(auth, "LOGIN_HASH_WAIT", 15)
+
+    async def check() -> None:
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2
+        async with AsyncClient(
+            transport=ASGITransport(
+                app=create_app(settings), client=("192.0.2.2", 50000)
+            ),
+            base_url=f"https://{settings.admin_domain}",
+        ) as client:
+
+            async def attempt(index: int) -> Response:
+                return await client.post(
+                    "/api/auth/login",
+                    headers={"Cookie": f"{CSRF_COOKIE}=csrf", CSRF_HEADER: "csrf"},
+                    json={"identifier": f"unknown{index}", "password": "wrong"},
+                )
+
+            pending = [
+                asyncio.create_task(attempt(index))
+                for index in range(auth.LOGIN_WORKER_LIMIT)
+            ]
+            try:
+                async with asyncio.timeout(5):
+                    assert await asyncio.to_thread(hashing.wait, 4)
+                    assert await asyncio.to_thread(waiting.wait, 4)
+                    overflow = await attempt(auth.LOGIN_WORKER_LIMIT)
+                    assert overflow.status_code == 503
+                    assert overflow.headers["retry-after"] == "1"
+                    assert (
+                        await client.get(
+                            "/api/admin/me",
+                            headers={"Cookie": f"{SESSION_COOKIE}={admin_cookie}"},
+                        )
+                    ).status_code == 200
+                    assert (
+                        await client.get(
+                            f"https://{settings.panel_domain}/api/client/me",
+                            headers={"Cookie": f"{SESSION_COOKIE}={client_cookie}"},
+                        )
+                    ).status_code == 200
+            finally:
+                resume.set()
+                responses = await asyncio.gather(*pending)
+
+            statuses = [response.status_code for response in responses]
+            assert statuses.count(401) == auth.ATTEMPT_LIMIT
+            assert statuses.count(429) == auth.LOGIN_WORKER_LIMIT - auth.ATTEMPT_LIMIT
+            assert started == auth.ATTEMPT_LIMIT
+
+    asyncio.run(check())

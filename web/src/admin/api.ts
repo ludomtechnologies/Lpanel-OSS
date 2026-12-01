@@ -66,8 +66,13 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async setPhpMyAdminAutoUpdate(autoUpdate: boolean, signal: AbortSignal) {
       checkResponse(await api.PATCH('/api/admin/tools/phpmyadmin/settings', { body: { auto_update: autoUpdate }, signal }))
     },
-    async orders(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/orders', { signal }))
+    async orders(beforeId: number | undefined, signal: AbortSignal) {
+      const result = await api.GET('/api/admin/orders', {
+        params: { query: { before_id: beforeId } }, signal,
+      })
+      const rows = responseData(result)
+      const cursor = result.response.headers.get('x-next-cursor')
+      return { rows, nextCursor: cursor === null ? undefined : Number(cursor) }
     },
     async approveOrder(id: number, body: AdminSchema['OrderApproval'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/orders/{id}/approve', { params: { path: { id } }, body, signal }))

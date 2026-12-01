@@ -70,7 +70,7 @@ class Session(Base):
     csrf_token: Mapped[str]
     ip: Mapped[str]
     user_agent: Mapped[str]
-    expires_at: Mapped[datetime]
+    expires_at: Mapped[datetime] = mapped_column(index=True)
 
 
 class EmailToken(Base):
@@ -84,7 +84,7 @@ class EmailToken(Base):
         Enum("verify", "reset", name="email_token_kind", create_constraint=True)
     )
     token_hash: Mapped[str] = mapped_column(unique=True)
-    expires_at: Mapped[datetime]
+    expires_at: Mapped[datetime] = mapped_column(index=True)
     used_at: Mapped[datetime | None]
     signup_details: Mapped[dict[str, object] | None] = mapped_column(
         JSON(none_as_null=True)

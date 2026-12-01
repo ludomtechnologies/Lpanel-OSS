@@ -52,6 +52,10 @@ class AccountValidationError(Exception):
     pass
 
 
+def supports_disk_quota(disk_mb: int) -> bool:
+    return 1 <= disk_mb <= 2**32 - 1
+
+
 def list_accounts(db: Session) -> Sequence[Account]:
     return db.scalars(select(Account).order_by(Account.id)).all()
 
@@ -252,7 +256,7 @@ def create(
                 disk_mb = plan.disk_mb
                 if job is not None and plan.max_sites < 1:
                     raise AccountConflict("The plan must allow at least one site.")
-                if not 1 <= disk_mb <= 2**32 - 1:
+                if not supports_disk_quota(disk_mb):
                     raise AccountValidationError(
                         "Plan disk quota must be 1–4,294,967,295 MiB."
                     )

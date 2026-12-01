@@ -291,6 +291,33 @@ const order: AdminSchema['OrderView'] = {
   },
 }
 
+test('the Orders view follows the server cursor and can return to the first page', async () => {
+  const older = { ...order, id: 3, primary_domain: 'older.example.test' }
+  const firstPage = () => Response.json([order], { headers: { 'X-Next-Cursor': '4' } })
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(firstPage())
+    .mockResolvedValueOnce(Response.json([older]))
+    .mockResolvedValueOnce(firstPage())
+  const app = renderer.createApp(OrdersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('Next').props.disabled).toBe(false))
+  expect(root.button('Previous').props.disabled).toBe(true)
+  root.button('Next').click()
+  await vi.waitFor(() => expect(root.content).toContain(older.primary_domain))
+  expect(root.button('Next').props.disabled).toBe(true)
+  root.button('Previous').click()
+  await vi.waitFor(() => expect(root.content).toContain(order.primary_domain))
+  const urls = fetchMock.mock.calls.map(([request]) => (request as Request).url)
+  expect(urls).toEqual([
+    `${origin}/api/admin/orders`,
+    `${origin}/api/admin/orders?before_id=4`,
+    `${origin}/api/admin/orders`,
+  ])
+})
+
 test('a stale order decision refreshes the details and requires a new review', async () => {
   const latest = {
     ...order, revision: 2, plan_id: 3, primary_domain: 'owner.example.test', confirmed_at: order.created_at,

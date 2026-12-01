@@ -5,12 +5,13 @@ import os
 import smtplib
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
-from email.errors import CharsetError, HeaderParseError
-from email.headerregistry import Address
+from email.errors import CharsetError, HeaderParseError, NonASCIILocalPartDefect
+from email.headerregistry import Address, AddressHeader, HeaderRegistry
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from ipaddress import ip_address
 from pathlib import Path
+from time import sleep
 
 import idna
 from jinja2 import (
@@ -25,6 +26,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
+from lpanel.db import write_transaction
 from lpanel.models import OutboxEmail
 from lpanel.services.auth import email_token_for_delivery, utcnow
 
@@ -33,6 +35,8 @@ INITIAL_RETRY_SECONDS = 60
 SMTP_TIMEOUT = 5.0
 POLL_INTERVAL = 1.0
 MAX_RESTART_DELAY = 30.0
+OUTCOME_WRITE_ATTEMPTS = 3
+OUTCOME_RETRY_DELAY = 0.1
 
 logger = logging.getLogger(__name__)
 templates = Environment(
@@ -64,12 +68,30 @@ class RelayConfigError(MailError):
 
 
 def mailbox_address(value: str, label: str) -> Address:
+    invalid = f"{label} must be a single email address."
+    if not value.isprintable():
+        raise MailError(invalid)
     try:
-        address = Address(addr_spec=value)
+        try:
+            address = Address(addr_spec=value)
+        except NonASCIILocalPartDefect:
+            # Allow SMTPUTF8 for a single existing addr-spec. The relay must
+            # advertise support before smtplib sends an international envelope.
+            parsed = HeaderRegistry()("To", value)
+            if (
+                not isinstance(parsed, AddressHeader)
+                or len(parsed.addresses) != 1
+                or any(
+                    not isinstance(d, NonASCIILocalPartDefect) for d in parsed.defects
+                )
+                or parsed.addresses[0].addr_spec != value
+            ):
+                raise MailError(invalid) from None
+            address = parsed.addresses[0]
     except (CharsetError, HeaderParseError, ValueError):
-        raise MailError(f"{label} must be a single email address.") from None
+        raise MailError(invalid) from None
     if not address.username or not address.domain:
-        raise MailError(f"{label} must be a single email address.")
+        raise MailError(invalid)
     return address
 
 
@@ -199,6 +221,34 @@ def _record_failure(email: OutboxEmail, error: str, *, retry: bool) -> None:
         email.status = "failed"
 
 
+def _save_outcome(
+    db: Session,
+    email_id: int,
+    error: str | None,
+    *,
+    retry: bool = False,
+) -> None:
+    delivered_at = utcnow()
+    for attempt in range(OUTCOME_WRITE_ATTEMPTS):
+        try:
+            with write_transaction(db):
+                email = db.get(OutboxEmail, email_id, populate_existing=True)
+                if email is None or email.status != "sending":
+                    return
+                if error is None:
+                    email.status = "sent"
+                    email.sent_at = delivered_at
+                    email.last_error = None
+                else:
+                    _record_failure(email, error, retry=retry)
+        except SQLAlchemyError:
+            if attempt == OUTCOME_WRITE_ATTEMPTS - 1:
+                raise
+            sleep(OUTCOME_RETRY_DELAY)
+        else:
+            return
+
+
 def _process_due(
     engine: Engine, settings: Settings, host: str, sender: Address
 ) -> bool:
@@ -228,26 +278,22 @@ def _process_due(
             email.next_attempt_at = None
 
         # Commit the claim before SMTP and release SQLite locks during delivery.
+        email_id = email.id
         try:
             _send(host, settings.smtp_port, _render(settings, email, sender))
         except MailError as exc:
-            with db.begin():
-                _record_failure(
-                    email, str(exc), retry=isinstance(exc, SMTPDeliveryError)
-                )
+            _save_outcome(
+                db, email_id, str(exc), retry=isinstance(exc, SMTPDeliveryError)
+            )
         except Exception as exc:  # noqa: BLE001 - Unexpected row errors are retryable.
             logger.warning(
                 "Unexpected delivery error for outbox row %s (%s)",
-                email.id,
+                email_id,
                 type(exc).__name__,
             )
-            with db.begin():
-                _record_failure(email, "Unexpected email delivery error.", retry=True)
+            _save_outcome(db, email_id, "Unexpected email delivery error.", retry=True)
         else:
-            with db.begin():
-                email.status = "sent"
-                email.sent_at = utcnow()
-                email.last_error = None
+            _save_outcome(db, email_id, None)
         return True
 
 
