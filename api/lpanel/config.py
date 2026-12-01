@@ -1,0 +1,38 @@
+from pathlib import Path
+from typing import Literal
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="LPANEL_")
+
+    admin_domain: str = ""
+    panel_domain: str = ""
+    mail_host: str = ""
+    landing_domain: str = ""
+    admin_email: str = ""
+    public_ip: str = ""
+    private_ips: str = ""
+    role: Literal["panel", "node"] = "panel"
+    web_stack: Literal["fpm", "ols"] = "fpm"
+    db_url: str = "sqlite:////var/lib/lpanel/panel.db"
+    agent_socket: Path = Path("/run/lpanel/agent.sock")
+    api_listen: str = "127.0.0.1:8090"
+    api_proxy_socket: Path | None = None
+    smtp_host: str = "127.0.0.1"
+    smtp_port: int = 25
+    smtp_from: str = ""
+    secret_key: SecretStr = SecretStr("")
+    repo: str = "ludomtechnologies/Lpanel-OSS"
+    update_channel: Literal["stable", "beta"] = "stable"
+    auto_update: bool = True
+    account_portal_domain: str = ""
+    account_portal_upstream_api: str = "unix:/run/lpanel-account/api.sock"
+    account_portal_upstream_web: str = "127.0.0.1:8201"
+    account_url: str = ""
+    server_fingerprint: str = ""
+    license_key: SecretStr = SecretStr("")
+    license_token_file: Path = Path("/etc/lpanel/license.token")
+    node_pki: Path = Path("/etc/lpanel/pki")

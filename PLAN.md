@@ -123,7 +123,7 @@ Added in M12–M17:
 
 | Prefix | Who | Served on |
 |---|---|---|
-| `/api/health` | anyone | Admin and Client Panel Domains (and 127.0.0.1) |
+| `/api/health` | anyone | Admin and Client Panel Domains (and 127.0.0.1, where installed panels serve only this endpoint) |
 | `/api/auth/*` | anyone (login, logout, password reset, email verify); admin login only on the Admin Panel Domain, client login only on the Client Panel Domain | Admin and Client Panel Domains, with host-only session cookies per domain |
 | `/api/admin/*` | role `admin`; API also requires `Host == LPANEL_ADMIN_DOMAIN` | Admin Panel Domain only |
 | `/api/client/*` | role `client`, always scoped to the caller's own accounts | Client Panel Domain |
@@ -244,18 +244,18 @@ Added in M12–M17:
 
 ## M5 — API foundation *(parallel OK with M1–M4 once T1.1 is merged)*
 
-- [ ] **T5.1 App skeleton and installer contract**
+- [x] **T5.1 App skeleton and installer contract**
   FastAPI app factory, pydantic-settings config (`LPANEL_*` env vars, see AGENTS.md), SQLAlchemy 2 models from the data model, Alembic migrations. CLI commands `serve`, `db migrate`, `db current`, `db heads`, `admin create --password-stdin`, and a minimal `doctor`. `/api/health` as specified.
   *Done when:* tests cover every installer-contract command, including `db migrate` on an empty path and running it twice.
 
-- [ ] **T5.2 Agent client and FakeAgent**
+- [x] **T5.2 Agent client and FakeAgent**
   Async client for the agent socket (request IDs, timeout, typed errors that map protocol error codes to exceptions). `FakeAgent` test fixture that records calls and returns scripted results.
 
-- [ ] **T5.3 Auth and roles**
+- [x] **T5.3 Auth and roles**
   argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use). Admin login is allowed only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`; session cookies are host-only per domain (no `Domain` attribute), `HttpOnly; Secure; SameSite=Lax`. The API itself rejects `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`, even with a valid admin session.
   *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, reset-token reuse, each role trying to log in on the wrong domain, host-only cookie attributes, and admin API requests with a valid admin session but the wrong Host.
 
-- [ ] **T5.4 Jobs and audit log**
+- [x] **T5.4 Jobs and audit log**
   A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
 
 - [ ] **T5.5 Mailer**
@@ -592,7 +592,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
 - (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.
-- (from T1.1 review, for T5.2) Verify that the API client handles startup before the agent socket is ready. The agent's systemd service uses `Type=simple`, so systemd can start the API before the socket is bound.
+- (from T1.1 review, resolved in T5.2) The API client connects on demand and retries connection failures during agent startup. Tests cover a missing socket and a stale socket left by an earlier agent process.
 - (from T1.2 review, for T2.2/T2.3) P3: DNS names can be 253 bytes. Account for the 255-byte filename limit when deriving nginx config and log filenames with suffixes.
 - (from T1.3 review) P3: Bind each config backup to its source filesystem root so it cannot be restored into another tree.
 - (from T1.3 review) Protect the backup directory entry from renames by the API service user. The installer places it under the `lpanel`-owned state directory.
@@ -665,3 +665,12 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T4.2 review) P3: Check the issuer's identifier limit before preparing a vhost or opening an order. The default Let's Encrypt certificate supports up to 100 names including the primary domain. [Let's Encrypt identifier limit](https://letsencrypt.org/docs/rate-limits/#new-orders-per-account)
 - (from T4.3 review) P3 — Report individual vhost discovery errors and continue scanning trusted entries for renewal when an unrelated vhost cannot be read.
 - (from T4.3 review) P3 — Bound the renewal batch or report progress with a deadline so a stalled agent reply cannot prevent subsequent timer runs.
+- (from T5.2 review) P3 — Preserve the agent's error code and message for valid null-ID framing and read-timeout replies. Keep rejecting mismatched IDs on correlated replies.
+- (from T5.2 review) P3 — Close accepted FakeAgent connections during fixture teardown so scripted silence cannot stall cleanup.
+- (from T5.3 review, resolved in T5.3) Installed panels accept API traffic and client IPs from nginx through a permission-restricted Unix socket. The loopback listener serves only health checks.
+- (from T5.3 review) P3 — Add bounded cleanup for expired SQLite sessions.
+- (from T5.3 review) P3 — Add bounded cleanup for expired SQLite email tokens.
+- (from T5.3 fix) P3: the two Argon2 slots refuse immediately when busy; a distributed flood of logins can make legitimate logins return 503. Queue briefly (bounded wait) and prefer sessions with valid prior cookies (services/auth.py ~27).
+- (from T5.4 review) P3 — Idle job polls take SQLite's write lock even when the queue is empty. Check for queued jobs with a read-only query before attempting the atomic claim.
+- (from T5.4 review) P3 — Give a completed job's result write a bounded retry window during graceful shutdown so a transient SQLite error does not discard the result.
+- (from T5.4 review) P3 — Bound the API shutdown wait for stuck job handlers while preserving exclusive worker ownership during cleanup.
