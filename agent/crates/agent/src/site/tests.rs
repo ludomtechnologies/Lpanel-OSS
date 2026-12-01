@@ -22,6 +22,8 @@ use crate::{
     config_txn::{PHP_PROBE_DIR, RecoveryHealth, nginx_generation},
 };
 
+mod ssl;
+
 const VHOST: &str = "etc/nginx/lpanel/sites/example.com.conf";
 const POOL: &str = "etc/php/8.3/fpm/pool.d/lp-alice.conf";
 const NEW_POOL: &str = "etc/php/8.4/fpm/pool.d/lp-alice.conf";

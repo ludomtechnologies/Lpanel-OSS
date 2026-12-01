@@ -25,6 +25,7 @@ use rcgen::{CertificateParams, DistinguishedName, KeyPair, PublicKeyData};
 use ring::digest::{SHA256, digest};
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::{
     sync::OnceCell,
     time::{Instant, timeout_at},
@@ -194,11 +195,11 @@ impl InstantAcme {
                 .finalize_csr(params.serialize_request(&key)?.der())
                 .await?;
             let chain = order.poll_certificate(&retries).await?;
-            verify_leaf(&chain, &key, &names)?;
+            let expires_at = verify_leaf(&chain, &key, &names)?;
             let pem = Zeroizing::new(key.serialize_pem());
             Ok(self
                 .fs
-                .stage_acme_certificate(chain.as_bytes(), pem.as_bytes())?)
+                .stage_acme_certificate(chain.as_bytes(), pem.as_bytes(), expires_at)?)
         })
         .await
         .map_err(|_| AcmeError::Timeout)?
@@ -270,7 +271,11 @@ async fn authorize(
     Ok(())
 }
 
-fn verify_leaf(chain: &str, key: &KeyPair, names: &BTreeSet<String>) -> Result<(), AcmeError> {
+fn verify_leaf(
+    chain: &str,
+    key: &KeyPair,
+    names: &BTreeSet<String>,
+) -> Result<OffsetDateTime, AcmeError> {
     let (_, leaf) = parse_x509_pem(chain.as_bytes()).map_err(|_| AcmeError::Certificate)?;
     if leaf.label != "CERTIFICATE" {
         return Err(AcmeError::Certificate);
@@ -296,7 +301,7 @@ fn verify_leaf(chain: &str, key: &KeyPair, names: &BTreeSet<String>) -> Result<(
     {
         return Err(AcmeError::Certificate);
     }
-    Ok(())
+    Ok(leaf.validity().not_after.to_datetime())
 }
 
 #[cfg(test)]

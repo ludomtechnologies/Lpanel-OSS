@@ -29,6 +29,8 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod ssl;
+
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn stage_suspension(
@@ -329,11 +331,12 @@ fn prepare_delete(
     let mut txn = ConfigTxn::new(fs.clone());
     txn.stage_removal(&vhost.path).map_err(fs_error)?;
     test_nginx(&mut txn);
-    let mut paths = vec![vhost.path.as_path()];
+    let mut paths = vec![vhost.path.clone()];
     if let Some(page) = suspended {
         txn.stage_removal(&page.path).map_err(fs_error)?;
-        paths.push(&page.path);
+        paths.push(page.path.clone());
     }
+    ssl::stage_removal(fs, &mut txn, domain, &mut paths)?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {

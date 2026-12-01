@@ -1,0 +1,562 @@
+use std::sync::Mutex;
+
+use rcgen::{CertificateParams, KeyPair};
+use time::{OffsetDateTime, macros::datetime};
+use tokio::{
+    sync::Notify,
+    time::{advance, pause, resume, sleep, timeout, timeout_at},
+};
+
+use super::*;
+use crate::{
+    REQUEST_TIMEOUT,
+    acme::{AcmeError, AcmeIssuer, StagedCertificate},
+    site::ssl::ACME_ISSUANCE_TIMEOUT,
+    templates::{TLS_CERT_FILE, TLS_KEY_FILE},
+};
+
+const TLS_DIR: &str = "/etc/lpanel/ssl/example.com";
+const EXPIRY: OffsetDateTime = datetime!(2099-06-15 12:34:56 UTC);
+
+struct Issuer {
+    root: PathBuf,
+    fs: FsRoot,
+    runner: Arc<HostedRunner>,
+    orders: Mutex<Vec<Vec<String>>>,
+    pause: Option<OrderPause>,
+}
+
+#[derive(Default)]
+struct OrderPause {
+    started: Notify,
+    resume: Notify,
+}
+
+impl AcmeIssuer for Issuer {
+    fn issue<'a>(
+        &'a self,
+        names: &'a [String],
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedCertificate, AcmeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let vhost = fs::read_to_string(self.root.join(VHOST)).unwrap();
+            assert!(vhost.contains("root /var/lib/lpanel-acme;"));
+            let generation = nginx_generation(&self.fs).unwrap();
+            assert_eq!(
+                self.runner.services.served_generations().last(),
+                Some(&generation)
+            );
+            self.orders.lock().unwrap().push(names.to_vec());
+            if let Some(pause) = &self.pause {
+                pause.started.notify_one();
+                timeout_at(deadline, pause.resume.notified())
+                    .await
+                    .map_err(|_| AcmeError::Timeout)?;
+            }
+            let key = KeyPair::generate()?;
+            let mut params = CertificateParams::new(names.to_vec())?;
+            params.not_after = EXPIRY;
+            let certificate = params.self_signed(&key)?;
+            self.fs
+                .stage_acme_certificate(
+                    certificate.pem().as_bytes(),
+                    key.serialize_pem().as_bytes(),
+                    EXPIRY,
+                )
+                .map_err(AcmeError::from)
+        })
+    }
+}
+
+fn use_faked_issuer(fixture: &mut Fixture) -> Arc<Issuer> {
+    set_issuer(fixture, None)
+}
+
+fn set_issuer(fixture: &mut Fixture, pause: Option<OrderPause>) -> Arc<Issuer> {
+    let issuer = Arc::new(Issuer {
+        root: fixture.root.path().to_owned(),
+        fs: fixture.ops.fs.clone(),
+        runner: fixture.runner.clone(),
+        orders: Mutex::default(),
+        pause,
+    });
+    fixture.ops.acme = Ok(issuer.clone());
+    issuer
+}
+
+async fn issue(fixture: &Fixture) -> Result<Value, ResponseError> {
+    issue_with_ops(&fixture.ops).await
+}
+
+async fn issue_with_ops(ops: &Operations) -> Result<Value, ResponseError> {
+    crate::site::ssl::dispatch_with_env(
+        ops,
+        json!({"user": "alice", "domain": "EXAMPLE.COM"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+}
+
+async fn start_paused_issue(
+    fixture: &mut Fixture,
+) -> (
+    Arc<Issuer>,
+    tokio::task::JoinHandle<Result<Value, ResponseError>>,
+) {
+    let issuer = set_issuer(fixture, Some(OrderPause::default()));
+    let ops = fixture.ops.clone();
+    let pending = tokio::spawn(async move { issue_with_ops(&ops).await });
+    timeout_at(
+        Instant::now() + CONFIG_TIMEOUT,
+        issuer.pause.as_ref().unwrap().started.notified(),
+    )
+    .await
+    .unwrap();
+    (issuer, pending)
+}
+
+#[tokio::test]
+async fn installs_certificate_after_migrating_http01_and_removes_it_on_site_delete() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain(shared_pool_change())
+            .chain(successful_change()),
+    );
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture
+        .create("example.com", &["www.example.com"])
+        .await
+        .unwrap();
+    let original = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    fs::write(
+        fixture.path(VHOST),
+        original.replace("/var/lib/lpanel-acme", "/var/lib/lpanel/acme"),
+    )
+    .unwrap();
+    let result = issue(&fixture).await.unwrap();
+    assert_eq!(result, json!({"expires_at": "2099-06-15T12:34:56Z"}));
+    assert_eq!(
+        *issuer.orders.lock().unwrap(),
+        [["example.com", "www.example.com"]]
+    );
+    assert_eq!(fixture.runner.services.served_generations().len(), 3);
+
+    let vhost = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    let directory = fixture.path(TLS_DIR);
+    let cert = directory.join(TLS_CERT_FILE);
+    let key = directory.join(TLS_KEY_FILE);
+    assert!(vhost.contains(&format!("ssl_certificate {TLS_DIR}/{TLS_CERT_FILE};")));
+    assert!(vhost.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
+    assert!(
+        fs::read_to_string(&cert)
+            .unwrap()
+            .starts_with("-----BEGIN CERTIFICATE-----")
+    );
+    let metadata = fs::metadata(&key).unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    assert_eq!(metadata.uid(), geteuid().as_raw());
+    assert!(
+        fixture
+            .ops
+            .fs
+            .protected_names(Path::new("/var/lib/lpanel-agent/acme/staging"))
+            .unwrap()
+            .is_empty()
+    );
+
+    fixture.delete("example.com").await.unwrap();
+    assert!(!cert.exists());
+    assert!(!key.exists());
+    assert!(!fixture.path(VHOST).exists());
+    assert!(fixture.path(DOCROOT).join("index.html").is_file());
+}
+
+#[tokio::test]
+async fn failed_nginx_reload_restores_http_vhost_and_removes_candidate_pair() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change().take(4))
+            .chain([output(1), output(0)])
+            .chain(successful_restart()),
+    );
+    use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    let original = fs::read(fixture.path(VHOST)).unwrap();
+    let generation = nginx_generation(&fixture.ops.fs).unwrap();
+
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed), "{error:?}");
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+    let directory = fixture.path(TLS_DIR);
+    assert!(!directory.join(TLS_CERT_FILE).exists());
+    assert!(!directory.join(TLS_KEY_FILE).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert_eq!(
+        fixture.runner.services.served_generations().last(),
+        Some(&generation)
+    );
+}
+
+#[tokio::test]
+async fn failed_reissue_and_delete_restore_the_existing_pair() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain([0, 1, 0, 0, 1, 0, 0].map(output)),
+    );
+    use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    issue(&fixture).await.unwrap();
+
+    let directory = fixture.path(TLS_DIR);
+    let paths = [
+        fixture.path(VHOST),
+        directory.join(TLS_CERT_FILE),
+        directory.join(TLS_KEY_FILE),
+    ];
+    let original = paths.each_ref().map(|path| fs::read(path).unwrap());
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert_eq!(
+        paths.each_ref().map(|path| fs::read(path).unwrap()),
+        original
+    );
+
+    let error = fixture.delete("example.com").await.unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert_eq!(
+        paths.each_ref().map(|path| fs::read(path).unwrap()),
+        original
+    );
+    assert_eq!(fs::metadata(&paths[2]).unwrap().mode() & 0o777, 0o600);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn installs_tls_on_a_suspension_page_and_its_saved_vhost() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain([0; 4].map(output))
+            .chain(successful_restart())
+            .chain(successful_restart())
+            .chain([output(0)])
+            .chain(shared_pool_change()),
+    );
+    use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    suspend(&fixture).await;
+    issue(&fixture).await.unwrap();
+
+    let live = fixture.path(VHOST);
+    let saved = fs::read_to_string(live.with_extension("off")).unwrap();
+    let live = fs::read_to_string(live).unwrap();
+    assert!(live.contains(SUSPENDED_MARKER));
+    assert!(live.contains("return 503"));
+    assert!(saved.contains("fastcgi_pass"));
+    for config in [live, saved] {
+        assert!(config.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
+    }
+    assert!(!fixture.path(POOL).exists());
+}
+
+async fn suspend(fixture: &Fixture) {
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap();
+}
+
+struct CheckSavedTlsVhost {
+    runner: Arc<HostedRunner>,
+    live: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    previous_key: Vec<u8>,
+}
+
+impl CommandRunner for CheckSavedTlsVhost {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        if command.program == "/usr/sbin/nginx"
+            && command.args.starts_with(&["-t".into(), "-c".into()])
+        {
+            let scratch = fs::read_to_string(Path::new(&command.args[2])).unwrap();
+            let saved = fs::read_to_string(self.live.with_extension("off")).unwrap();
+            assert!(scratch.contains(&saved));
+            assert!(scratch.contains("fastcgi_pass"));
+            assert!(scratch.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
+            assert!(
+                fs::read_to_string(&self.live)
+                    .unwrap()
+                    .contains(SUSPENDED_MARKER)
+            );
+            assert!(self.cert.is_file());
+            assert!(fs::read(&self.key).unwrap() != self.previous_key);
+            assert_eq!(fs::metadata(&self.key).unwrap().mode() & 0o777, 0o600);
+        }
+        self.runner.run(command)
+    }
+}
+
+#[tokio::test]
+async fn failed_saved_vhost_validation_rolls_back_both_vhosts_and_existing_certificate() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain([0; 4].map(output))
+            .chain(successful_restart())
+            .chain(successful_restart())
+            .chain([output(0)])
+            .chain(shared_pool_change())
+            .chain([0, 1, 0].map(output)),
+    );
+    use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    suspend(&fixture).await;
+    issue(&fixture).await.unwrap();
+    let live = fixture.path(VHOST);
+    let cert = fixture.path(TLS_DIR).join(TLS_CERT_FILE);
+    let key = fixture.path(TLS_DIR).join(TLS_KEY_FILE);
+    let paths = [
+        live.clone(),
+        live.with_extension("off"),
+        cert.clone(),
+        key.clone(),
+    ];
+    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
+    let generation = nginx_generation(&fixture.ops.fs).unwrap();
+    let calls = fixture.runner.calls().len();
+    fixture.ops.runner = Arc::new(CheckSavedTlsVhost {
+        runner: fixture.runner.clone(),
+        live,
+        cert,
+        key,
+        previous_key: before[3].clone(),
+    });
+
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
+    assert_eq!(nginx_generation(&fixture.ops.fs).unwrap(), generation);
+    assert_eq!(
+        fixture.runner.services.served_generations().last(),
+        Some(&generation)
+    );
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert!(
+        matches!(&fixture.runner.calls()[calls..], [baseline, saved, restored]
+        if baseline.args == ["-t", "-q"]
+            && saved.args[..2] == ["-t", "-c"]
+            && restored.args == ["-t"])
+    );
+}
+
+#[tokio::test]
+async fn a_pending_order_reserves_its_site_and_allows_an_unrelated_site_create() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain(shared_pool_change()),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+
+    let duplicate = issue(&fixture).await.unwrap_err();
+    assert!(
+        matches!(duplicate.code, ErrorCode::Conflict),
+        "{duplicate:?}"
+    );
+    fixture.create("other.example.com", &[]).await.unwrap();
+    assert!(!pending.is_finished());
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+
+    assert_eq!(
+        pending.await.unwrap().unwrap()["expires_at"],
+        "2099-06-15T12:34:56Z"
+    );
+    assert_eq!(*issuer.orders.lock().unwrap(), [["example.com"]]);
+}
+
+struct DelayedNginxTest(Arc<HostedRunner>);
+
+impl CommandRunner for DelayedNginxTest {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            if command.program == "/usr/sbin/nginx" && command.args == ["-t", "-q"] {
+                sleep(Duration::from_secs(2)).await;
+            }
+            self.0.run(command).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn issuance_keeps_a_full_install_window_after_a_slow_order() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.ops.runner = Arc::new(DelayedNginxTest(fixture.runner.clone()));
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+
+    pause();
+    let started = Instant::now();
+    advance(ACME_ISSUANCE_TIMEOUT - Duration::from_secs(1)).await;
+    resume();
+    assert!(!fixture.path(TLS_DIR).exists());
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+    let result = timeout(REQUEST_TIMEOUT, pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, json!({"expires_at": "2099-06-15T12:34:56Z"}));
+    assert!(started.elapsed() > ACME_ISSUANCE_TIMEOUT);
+    assert!(fixture.path(TLS_DIR).join(TLS_KEY_FILE).is_file());
+    assert_eq!(*issuer.orders.lock().unwrap(), [["example.com"]]);
+}
+
+#[tokio::test]
+async fn an_expired_order_leaves_the_live_site_intact_and_releases_its_reservation() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
+    fixture.create("example.com", &[]).await.unwrap();
+    let original = fs::read(fixture.path(VHOST)).unwrap();
+    let calls = fixture.runner.calls().len();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+
+    pause();
+    advance(ACME_ISSUANCE_TIMEOUT).await;
+    let error = pending.await.unwrap().unwrap_err();
+    resume();
+    assert!(matches!(error.code, ErrorCode::Internal), "{error:?}");
+    assert_eq!(error.message, "request timed out");
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+    assert!(!fixture.path(TLS_DIR).exists());
+    assert_eq!(fixture.runner.calls().len(), calls);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert_eq!(*issuer.orders.lock().unwrap(), [["example.com"]]);
+
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+    issue(&fixture).await.unwrap();
+    assert_eq!(
+        *issuer.orders.lock().unwrap(),
+        [["example.com"], ["example.com"]]
+    );
+}
+
+#[tokio::test]
+async fn changed_aliases_discard_the_pending_certificate_and_allow_retry() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain(shared_pool_change()),
+    );
+    fixture
+        .create("example.com", &["old.example.com"])
+        .await
+        .unwrap();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+    fixture.set_aliases(&["new.example.com"]).await.unwrap();
+    let vhost = fs::read(fixture.path(VHOST)).unwrap();
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+
+    let error = pending.await.unwrap().unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert!(!fixture.path(TLS_DIR).exists());
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), vhost);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+    issue(&fixture).await.unwrap();
+    assert_eq!(
+        *issuer.orders.lock().unwrap(),
+        [
+            ["example.com", "old.example.com"],
+            ["example.com", "new.example.com"]
+        ]
+    );
+}
+
+#[tokio::test]
+async fn replacement_site_with_the_same_owner_and_names_cannot_receive_the_pending_certificate() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(successful_change())
+            .chain(successful_change()),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+    fixture.delete("example.com").await.unwrap();
+    fixture.create("example.com", &[]).await.unwrap();
+    let vhost = fs::read(fixture.path(VHOST)).unwrap();
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+
+    let error = pending.await.unwrap().unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert!(!fixture.path(TLS_DIR).exists());
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), vhost);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_legacy_webroot_apply_prevents_issuance() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain([0, 1, 0].map(output)));
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    let path = fixture.path(VHOST);
+    let original = fs::read_to_string(&path)
+        .unwrap()
+        .replace("/var/lib/lpanel-acme", "/var/lib/lpanel/acme");
+    fs::write(&path, &original).unwrap();
+
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert!(issuer.orders.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(!fixture.path(TLS_DIR).exists());
+}
+
+#[tokio::test]
+async fn ssl_issue_rejects_caller_aliases_and_another_accounts_site() {
+    let mut fixture = Fixture::with_outputs(successful_change());
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    for request in [
+        br#"{"id":"ssl","op":"ssl.issue","params":{"user":"alice","domain":"example.com","aliases":["other.example.com"]}}"#.as_slice(),
+        br#"{"id":"ssl","op":"ssl.issue","params":{"user":"alice","domain":"../example.com"}}"#.as_slice(),
+    ] {
+        let reply = crate::dispatch_with_context(request, Instant::now() + CONFIG_TIMEOUT, &fixture.ops).await;
+        assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
+    }
+    let path = fixture.path(VHOST);
+    let other_site = fs::read_to_string(&path)
+        .unwrap()
+        .replace("# lpanel-account: alice", "# lpanel-account: bob");
+    fs::write(&path, &other_site).unwrap();
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert!(issuer.orders.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(path).unwrap(), other_site);
+}

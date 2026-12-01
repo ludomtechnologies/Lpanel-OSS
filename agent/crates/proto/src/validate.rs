@@ -419,6 +419,15 @@ pub fn site_delete_params<'a>(
     site_identity(params, passwd_path)
 }
 
+pub fn ssl_issue_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<(&'a str, String), ResponseError> {
+    let (user, name) = site_delete_params(params, passwd_path)?;
+    Ok((user, domain_with_env(name, read_env)?))
+}
+
 fn site_identity<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

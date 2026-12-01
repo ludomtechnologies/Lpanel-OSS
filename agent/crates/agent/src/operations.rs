@@ -20,6 +20,7 @@ use tokio::{
 
 use crate::{
     account::{self, Action},
+    acme::{AcmeError, AcmeIssuer, InstantAcme},
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
@@ -42,6 +43,8 @@ pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
+    pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
@@ -132,6 +135,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("ssl.issue", |ops, params, deadline| {
+        Box::pin(site::ssl::dispatch(ops, params, deadline))
+    }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -172,10 +178,15 @@ impl Operations {
         runner: Arc<dyn CommandRunner>,
         recovery: RecoveryHealth,
     ) -> Self {
+        let acme = InstantAcme::from_env(fs.clone())
+            .map(|issuer| Arc::new(issuer) as Arc<dyn AcmeIssuer>)
+            .map_err(Arc::new);
         Self {
             fs,
             runner,
             recovery,
+            acme,
+            issuance_reservations: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
             account_database_locks: Arc::default(),

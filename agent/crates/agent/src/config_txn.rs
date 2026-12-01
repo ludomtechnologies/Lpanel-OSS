@@ -951,6 +951,7 @@ pub struct ConfigTxn {
     fs: FsRoot,
     files: Vec<StagedFile>,
     staged_paths: std::collections::HashSet<PathBuf>,
+    saved_vhost_with_live_dependencies: Option<PathBuf>,
     tests: Vec<Command>,
     reloads: Vec<Reload>,
     login_expiry: Option<LoginExpiry>,
@@ -997,6 +998,7 @@ impl ConfigTxn {
             fs,
             files: Vec::new(),
             staged_paths: Default::default(),
+            saved_vhost_with_live_dependencies: None,
             tests: Vec::new(),
             reloads: Vec::new(),
             login_expiry: None,
@@ -1059,6 +1061,26 @@ impl ConfigTxn {
 
     pub fn stage_removal(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         self.stage_file(path.as_ref(), None)
+    }
+
+    /// Validate a saved vhost after publishing the staged files it references.
+    pub(crate) fn stage_saved_vhost_with_live_dependencies(
+        &mut self,
+        path: &Path,
+        bytes: impl Into<Vec<u8>>,
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        let path = file_path(path)?;
+        if !is_disabled_vhost(&path) || self.saved_vhost_with_live_dependencies.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a single saved vhost",
+            ));
+        }
+        self.stage(&path, bytes, mode, owner)?;
+        self.saved_vhost_with_live_dependencies = Some(path);
+        Ok(())
     }
 
     fn stage_file(&mut self, path: &Path, content: Option<StagedContent>) -> io::Result<()> {
@@ -1411,6 +1433,7 @@ impl ConfigTxn {
             fs,
             files,
             staged_paths: _,
+            saved_vhost_with_live_dependencies,
             tests,
             reloads,
             login_expiry,
@@ -1539,6 +1562,18 @@ impl ConfigTxn {
                 )
             })
             .await??;
+            if let Some(saved) = saved_vhost_with_live_dependencies {
+                check_deadline(deadline)?;
+                let mut contents = Vec::new();
+                fs.open_trusted_file(&saved, 0o022)
+                    .and_then(|mut file| file.read_to_end(&mut contents))
+                    .map_err(|source| ConfigError::File {
+                        action: "read staged saved vhost for validation",
+                        path: saved,
+                        source,
+                    })?;
+                check_disabled_vhost(&fs, runner, &contents, deadline).await?;
+            }
             if let Some(expiry) = journal.login_expiry.clone() {
                 let expiry_fs = fs.clone();
                 let expiry_path = path.clone();
@@ -3294,6 +3329,14 @@ fn render_nginx_probe(socket: &str, generation: &str) -> String {
 #[cfg(test)]
 pub(crate) fn nginx_generation(fs: &FsRoot) -> Result<String, ConfigError> {
     read_nginx_probe(fs).map(|(generation, _)| generation)
+}
+
+pub(crate) async fn verify_current_nginx_generation(
+    fs: &FsRoot,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let (generation, socket) = read_nginx_probe(fs)?;
+    verify_nginx_generation(fs, socket, &generation, deadline).await
 }
 
 fn read_nginx_probe(fs: &FsRoot) -> Result<(String, &'static str), ConfigError> {

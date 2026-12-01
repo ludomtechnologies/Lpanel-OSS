@@ -17,7 +17,7 @@ use crate::{
     database as mariadb,
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
-    site::stage_suspension,
+    site::{ssl, stage_suspension},
     system_info::PHP_ROOT,
     templates::{POOL_MARKER, SITES_DIR, pool_path, vhost_owned_by},
 };
@@ -473,7 +473,15 @@ impl AccountOperation<'_> {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
             }
-            prepare_nginx(&mut txn, &site_paths)?;
+            let mut dependencies = site_paths.clone();
+            ssl::stage_account_removal(
+                fs,
+                &mut txn,
+                &site_paths,
+                &mut dependencies,
+                self.deadline,
+            )?;
+            prepare_nginx(&mut txn, &dependencies)?;
         }
         remove_pools(fs, self.user, &mut txn)?;
         identity::reserve(fs, owner, self.deadline)?;

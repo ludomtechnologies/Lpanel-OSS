@@ -1,4 +1,5 @@
 use super::*;
+use time::OffsetDateTime;
 
 const STAGING_ROOT: &str = "/var/lib/lpanel-agent/acme/staging";
 
@@ -28,6 +29,7 @@ impl FsRoot {
         &self,
         fullchain: &[u8],
         private_key: &[u8],
+        expires_at: OffsetDateTime,
     ) -> io::Result<StagedCertificate> {
         let parent = self.private_directory(Path::new(STAGING_ROOT))?;
         let directory = tempfile::Builder::new()
@@ -36,6 +38,7 @@ impl FsRoot {
         let staged = StagedCertificate {
             directory,
             _parent: parent,
+            expires_at,
         };
         for (name, bytes) in [("fullchain.pem", fullchain), ("privkey.pem", private_key)] {
             let mut file = File::options()
@@ -114,6 +117,7 @@ impl Drop for HttpChallenges {
 pub struct StagedCertificate {
     directory: tempfile::TempDir,
     _parent: File,
+    pub(crate) expires_at: OffsetDateTime,
 }
 
 impl StagedCertificate {

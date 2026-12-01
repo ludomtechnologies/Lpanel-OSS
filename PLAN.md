@@ -229,9 +229,12 @@ Added in M12–M17:
   Use `LPANEL_ACME_DIRECTORY_URL` to override the directory. Release builds default to Let's Encrypt production. The agent stores one account key per directory URL under `/var/lib/lpanel-agent/acme/accounts/` and stages verified certificate pairs under `/var/lib/lpanel-agent/acme/staging/`. The shared HTTP-01 webroot uses root-owned directories outside the API's private state tree.
   *Done when:* tests against a mock ACME server cover issuance, challenge cleanup on failure, and key file modes.
 
-- [ ] **T4.2 Certificate install**
+- [x] **T4.2 Certificate install**
   `ssl.issue` for a site's domain and aliases: issue via T4.1, store the key with mode 0600 and the certificate, then re-render the vhost with HTTPS inside `ConfigTxn`. Return `expires_at`. Site deletion removes the site's certificate and key.
   Ensure existing hosted vhosts serve the current shared webroot before starting HTTP-01.
+  Send `{user, domain}`. The agent takes aliases from the owned vhost and returns the certificate's RFC 3339 `expires_at` after nginx confirms the HTTPS configuration. A legacy webroot migration commits before ACME issuance. Site deletion and forced account deletion remove the installed pair in the same transaction as the vhost.
+  Reserve issuance by primary domain and release the configuration and activation locks during the ACME order. Recheck the account, vhost identity and names under both locks before installation. For suspended sites, validate the saved vhost with the staged certificate pair before reloading nginx.
+  Use the socket request deadline for preflight, allow up to three minutes for ACME, and start a fresh 30-second installation window after staging the certificate.
   *Done when:* tests show a failed apply rolls back to the HTTP-only vhost and leaves no new key/cert installed, plus a site-delete cleanup test.
 
 - [ ] **T4.3 Renewal**
@@ -656,3 +659,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T4.1) P3: Recover ACME challenge files and private staging directories orphaned by abrupt agent termination. Preserve challenges belonging to Certbot.
 - (from T4.1 review) P3: Reject expired leaf certificates and malformed trailing PEM before staging an ACME response.
 - (from T4.1 review fix) Existing Certbot HTTP-01 lineages with the previous webroot saved in their renewal settings need to be reconfigured for `/var/lib/lpanel-acme`.
+- (from T4.2) Decide whether `system.rebuild` should clean up installed certificate pairs when pruning stale hosted vhosts.
+- (from T4.2 review) P3: Reissue and deletion retain retired TLS private keys in root-only config snapshots. Keep the backups while rollback is possible and remove them after commit.
+- (from T4.2 review) P3: Check the issuer's identifier limit before preparing a vhost or opening an order. The default Let's Encrypt certificate supports up to 100 names including the primary domain. [Let's Encrypt identifier limit](https://letsencrypt.org/docs/rate-limits/#new-orders-per-account)

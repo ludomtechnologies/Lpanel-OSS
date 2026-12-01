@@ -642,14 +642,23 @@ impl FsRoot {
     }
 
     pub(crate) fn private_directory(&self, path: &Path) -> io::Result<File> {
-        self.open_private_directory(path, false)
+        self.ensure_protected_directory(path, 0o077, false)
     }
 
     pub(crate) fn durable_private_directory(&self, path: &Path) -> io::Result<File> {
-        self.open_private_directory(path, true)
+        self.ensure_protected_directory(path, 0o077, true)
     }
 
-    fn open_private_directory(&self, path: &Path, sync_parents: bool) -> io::Result<File> {
+    pub(crate) fn durable_protected_directory(&self, path: &Path) -> io::Result<File> {
+        self.ensure_protected_directory(path, 0o022, true)
+    }
+
+    fn ensure_protected_directory(
+        &self,
+        path: &Path,
+        forbidden_mode: u32,
+        sync_parents: bool,
+    ) -> io::Result<File> {
         let mut directory = self.root.try_clone()?;
         for component in path.components() {
             if let Component::Normal(name) = component {
@@ -664,7 +673,7 @@ impl FsRoot {
                 directory = openat(&directory, name, DIRECTORY, Mode::empty())?.into();
             }
         }
-        check_directory(&directory, 0o077)?;
+        check_directory(&directory, forbidden_mode)?;
         Ok(directory)
     }
 

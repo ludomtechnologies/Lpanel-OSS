@@ -356,12 +356,13 @@ async fn issues_for_primary_and_alias_and_reuses_private_account_key() {
     assert_eq!(chain_pem.matches("-----BEGIN CERTIFICATE-----").count(), 2);
     let mut key_pem = String::new();
     private_key.read_to_string(&mut key_pem).unwrap();
-    verify_leaf(
+    let expires_at = verify_leaf(
         &chain_pem,
         &KeyPair::from_pem(&key_pem).unwrap(),
         &DOMAINS.map(str::to_owned).into(),
     )
     .unwrap();
+    assert_eq!(staged.expires_at, expires_at);
     drop(staged);
     assert_eq!(fs::read_dir(fixture.staged_path()).unwrap().count(), 0);
 

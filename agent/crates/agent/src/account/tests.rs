@@ -1685,6 +1685,13 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
     fixture.create().await;
     fixture.site();
     fs::rename(fixture.path(SITE), fixture.path(DISABLED)).unwrap();
+    let tls = fixture.path("/etc/lpanel/ssl/example.com");
+    fs::create_dir_all(&tls).unwrap();
+    let cert = tls.join("fullchain.pem");
+    let key = tls.join("privkey.pem");
+    fs::write(&cert, b"certificate").unwrap();
+    fs::write(&key, b"private key").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(fixture.path(POOL), b"[alice]\n").unwrap();
     let outside = fixture.path("/etc/group");
     symlink(&outside, fixture.path("/home/alice/web/linked-group")).unwrap();
@@ -1697,6 +1704,8 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
     assert!(fixture.path(HOME).is_dir());
     assert!(!fixture.path(QUARANTINE).exists());
     assert_eq!(fs::read(fixture.path(DISABLED)).unwrap(), USER_CONFIG);
+    assert_eq!(fs::read(&cert).unwrap(), b"certificate");
+    assert_eq!(fs::read(&key).unwrap(), b"private key");
     assert_eq!(fs::read(fixture.path(POOL)).unwrap(), b"[alice]\n");
     assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
@@ -1710,6 +1719,8 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
     assert!(!fixture.path(QUARANTINE).exists());
     assert!(!fixture.path(RECORD).exists());
     assert!(!fixture.path(DISABLED).exists());
+    assert!(!cert.exists());
+    assert!(!key.exists());
     assert!(!fixture.path(POOL).exists());
     assert!(outside.is_file());
     let calls = fixture.calls();

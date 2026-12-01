@@ -16,6 +16,8 @@ pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
 pub(crate) const SUSPENDED_MARKER: &str = "# lpanel-suspended";
 pub(crate) const POOL_MARKER: &[u8] = b"; managed-by: lpanel\n";
 pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
+pub(crate) const TLS_CERT_FILE: &str = "fullchain.pem";
+pub(crate) const TLS_KEY_FILE: &str = "privkey.pem";
 const ACCESS_LOG_SUFFIX: &str = ".access.log";
 const NAME_MAX: usize = 255;
 
@@ -135,20 +137,29 @@ pub(crate) fn render_vhost(
     aliases: &[String],
     suspended: bool,
 ) -> Result<RenderedConfig, ResponseError> {
-    let tls_dir = format!("/etc/lpanel/ssl/{domain}");
-    let has_tls = has_tls(fs, Path::new(&tls_dir)).map_err(|error| {
+    let has_tls = has_tls(fs, &certificate_dir(domain)).map_err(|error| {
         ResponseError::new(
             ErrorCode::Internal,
             format!("cannot inspect hosted TLS files: {error}"),
         )
     })?;
+    render_vhost_with_tls(user, domain, aliases, suspended, has_tls)
+}
+
+pub(crate) fn render_vhost_with_tls(
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    has_tls: bool,
+) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
         user => user,
         suspended => suspended.then_some(SUSPENDED_MARKER),
         domain => domain,
         aliases => aliases,
-        tls_dir => has_tls.then_some(tls_dir),
+        tls_dir => has_tls.then(|| certificate_dir(domain).display().to_string()),
         docroot => docroot(user, domain),
         socket => php_socket(user),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
@@ -186,7 +197,7 @@ fn php_socket(user: &str) -> String {
 }
 
 fn has_tls(fs: &FsRoot, directory: &Path) -> io::Result<bool> {
-    for (name, forbidden_mode) in [("fullchain.pem", 0o022), ("privkey.pem", 0o077)] {
+    for (name, forbidden_mode) in [(TLS_CERT_FILE, 0o022), (TLS_KEY_FILE, 0o077)] {
         match fs.open_trusted_file(&directory.join(name), forbidden_mode) {
             Ok(file) if file.metadata()?.len() > 0 => (),
             Ok(_) => return Ok(false),
@@ -195,6 +206,10 @@ fn has_tls(fs: &FsRoot, directory: &Path) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+pub(crate) fn certificate_dir(domain: &str) -> PathBuf {
+    Path::new("/etc/lpanel/ssl").join(domain)
 }
 
 pub(crate) fn docroot(user: &str, domain: &str) -> String {
