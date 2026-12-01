@@ -1,0 +1,224 @@
+from datetime import datetime
+
+from sqlalchemy import JSON, CheckConstraint, Enum, ForeignKey, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "role != 'admin' OR username IS NOT NULL", name="admin_username"
+        ),
+        CheckConstraint("role != 'client' OR email IS NOT NULL", name="client_email"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str | None] = mapped_column(unique=True)
+    email: Mapped[str | None] = mapped_column(unique=True)
+    password_hash: Mapped[str]
+    role: Mapped[str] = mapped_column(
+        Enum("admin", "client", name="user_role", create_constraint=True)
+    )
+    name: Mapped[str]
+    email_verified_at: Mapped[datetime | None]
+    totp_secret: Mapped[str | None]
+    status: Mapped[str] = mapped_column(
+        Enum("active", "disabled", name="user_status", create_constraint=True),
+        server_default="active",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+
+
+class Session(Base):
+    __tablename__ = "sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    csrf_token: Mapped[str]
+    ip: Mapped[str]
+    user_agent: Mapped[str]
+    expires_at: Mapped[datetime]
+
+
+class EmailToken(Base):
+    __tablename__ = "email_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(
+        Enum("verify", "reset", name="email_token_kind", create_constraint=True)
+    )
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
+
+
+class Plan(Base):
+    __tablename__ = "plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    slug: Mapped[str] = mapped_column(unique=True)
+    name: Mapped[str]
+    description: Mapped[str]
+    price_cents: Mapped[int]
+    currency: Mapped[str]
+    period: Mapped[str] = mapped_column(
+        Enum("monthly", "yearly", name="plan_period", create_constraint=True)
+    )
+    disk_mb: Mapped[int]
+    bandwidth_gb: Mapped[int]
+    max_sites: Mapped[int]
+    max_databases: Mapped[int]
+    features: Mapped[list[str]] = mapped_column(JSON, default=list)
+    is_public: Mapped[bool] = mapped_column(server_default="0")
+    sort_order: Mapped[int] = mapped_column(server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    primary_domain: Mapped[str]
+    status: Mapped[str] = mapped_column(
+        Enum(
+            "pending",
+            "approved",
+            "rejected",
+            "provisioned",
+            "failed",
+            name="order_status",
+            create_constraint=True,
+        ),
+        server_default="pending",
+    )
+    admin_note: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+    decided_at: Mapped[datetime | None]
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    username: Mapped[str] = mapped_column(unique=True)
+    status: Mapped[str] = mapped_column(
+        Enum("active", "suspended", name="account_status", create_constraint=True),
+        server_default="active",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+
+
+class Site(Base):
+    __tablename__ = "sites"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
+    domain: Mapped[str] = mapped_column(unique=True)
+    aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
+    php_version: Mapped[str]
+    ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+
+
+class Database(Base):
+    __tablename__ = "databases"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
+    name: Mapped[str] = mapped_column(unique=True)
+    db_user: Mapped[str] = mapped_column(unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+
+
+class Certificate(Base):
+    __tablename__ = "certificates"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    site_id: Mapped[int] = mapped_column(ForeignKey("sites.id"), unique=True)
+    expires_at: Mapped[datetime]
+    last_error: Mapped[str | None]
+
+
+class Job(Base):
+    __tablename__ = "jobs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str]
+    params: Mapped[dict[str, object]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(
+        Enum(
+            "queued",
+            "running",
+            "ok",
+            "failed",
+            name="job_status",
+            create_constraint=True,
+        ),
+        server_default="queued",
+        index=True,
+    )
+    result: Mapped[dict[str, object] | None] = mapped_column(JSON(none_as_null=True))
+    error: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+    finished_at: Mapped[datetime | None]
+
+
+class OutboxEmail(Base):
+    __tablename__ = "outbox_emails"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    to: Mapped[str]
+    template: Mapped[str]
+    context: Mapped[dict[str, object]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(server_default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    last_error: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )
+    sent_at: Mapped[datetime | None]
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True
+    )
+    action: Mapped[str]
+    target: Mapped[str]
+    details: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+    ip: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(
+        server_default=func.current_timestamp()
+    )

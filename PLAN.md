@@ -238,7 +238,7 @@ Added in M12–M17:
 
 ## M5 — API foundation *(parallel OK with M1–M4 once T1.1 is merged)*
 
-- [ ] **T5.1 App skeleton and installer contract**
+- [x] **T5.1 App skeleton and installer contract**
   FastAPI app factory, pydantic-settings config (`LPANEL_*` env vars, see AGENTS.md), SQLAlchemy 2 models from the data model, Alembic migrations. CLI commands `serve`, `db migrate`, `db current`, `db heads`, `admin create --password-stdin`, and a minimal `doctor`. `/api/health` as specified.
   *Done when:* tests cover every installer-contract command, including `db migrate` on an empty path and running it twice.
 

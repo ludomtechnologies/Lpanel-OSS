@@ -3,9 +3,12 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
+from lpanel.config import Settings
 
-def create_app() -> FastAPI:
+
+def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Lpanel")
+    app.state.settings = Settings() if settings is None else settings
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
