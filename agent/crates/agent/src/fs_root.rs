@@ -85,6 +85,7 @@ type TransactionWriteHook = Box<dyn FnMut(&Path, TransactionWrite) -> io::Result
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransactionWrite {
     Write,
+    SyncFile,
     SyncLink,
 }
 
@@ -358,7 +359,11 @@ impl FsRoot {
         mode: u32,
         owner: Owner,
     ) -> io::Result<()> {
-        self.backup_target(backup)?.write_atomic(bytes, mode, owner)
+        self.backup_target(backup)?
+            .write_atomic(bytes, mode, owner)?;
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncFile)?;
+        Ok(())
     }
 
     pub(crate) fn remove_backed_up(&self, backup: &Backup) -> io::Result<()> {

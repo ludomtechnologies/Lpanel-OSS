@@ -32,6 +32,7 @@ use tokio::{
 
 use crate::{
     account::{self, AccountDeletion, ExpiryWrite, LoginExpiry},
+    appinstall,
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
         Backup, COMMIT_GUARD_EXTENSION, FsRoot, JOURNAL_DIR, MAX_JOURNAL_BYTES,
@@ -45,6 +46,8 @@ use crate::{
     tools,
 };
 
+mod app_tree;
+pub(crate) use app_tree::WordPressTree;
 mod php_switch;
 pub(crate) mod queue;
 mod rebuild_php;
@@ -346,7 +349,12 @@ impl StagedFile {
                 ..
             }) => fs.write_backed_up_symlink(backup, target),
             Some(content) => {
-                fs.write_backed_up(backup, &content.bytes(fs)?, content.mode, content.owner)
+                let bytes = content.bytes(fs)?;
+                fs.write_backed_up(backup, &bytes, content.mode, content.owner)?;
+                if appinstall::is_install_manifest(&self.path) {
+                    appinstall::verify_install_manifest(fs, &self.path, &bytes)?;
+                }
+                Ok(())
             }
             None => fs.remove_backed_up(backup),
         }
@@ -634,7 +642,10 @@ impl Journal {
             && self.reloads.is_empty()
             && (self.rebuild
                 || match self.backups.as_slice() {
-                    [vhost] => is_disabled_vhost(vhost.path()),
+                    [file] => {
+                        is_disabled_vhost(file.path())
+                            || appinstall::is_install_manifest(file.path())
+                    }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
                             || is_php_pool_disable(destination.path(), source.path())
@@ -1397,6 +1408,10 @@ impl ConfigTxn {
         }
         if self.disabled_vhost().is_some()
             || self.disabled_php_switch().is_some()
+            || (self.tests.is_empty()
+                && self.reloads.is_empty()
+                && matches!(self.files.as_slice(), [manifest]
+                    if manifest.content.is_some() && appinstall::is_install_manifest(&manifest.path)))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
                 && !self.uninstalled_php_pools.is_empty()

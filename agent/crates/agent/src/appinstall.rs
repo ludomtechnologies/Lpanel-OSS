@@ -6,6 +6,7 @@ mod schedule;
 mod state;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wordpress;
 
 use std::{
     ffi::OsString,
@@ -24,7 +25,7 @@ use lpanel_proto::{
     validate::{AppInstallParams, DbIdentity, stable_release_version},
 };
 use minijinja::{Value as TemplateValue, context};
-use ring::digest::{Context, SHA256};
+use ring::digest::{Algorithm, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde_json::{Value, json};
 use tokio::{
     task::spawn_blocking,
@@ -48,16 +49,23 @@ use crate::{
 use pending::{Pending, PendingDatabase};
 pub(crate) use queue::{restore_workers, set_worker, stage_account_workers};
 pub(crate) use recipe::relative_path;
-use recipe::{Cron, Recipe, Step, invalid_recipe, render, render_argv};
+use recipe::{Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
-pub(crate) use schedule::{lock_schedule_account, tick};
+pub(crate) use schedule::{lock_schedule_account, lock_schedule_account_for_resume, tick};
 use state::Installed;
-pub(crate) use state::{docroot, stage_account_removal, stage_site_removal};
+pub(crate) use state::{
+    docroot, is_install_manifest, stage_account_removal, stage_site_removal,
+    verify_install_manifest,
+};
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(150);
 const LARAVEL_INSTALL_TIMEOUT: Duration = Duration::from_secs(420);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
+const VENDOR_DOWNLOAD_OWNER: Owner = Owner {
+    uid: 65534,
+    gid: 65534,
+};
 
 pub(crate) async fn run(
     ops: Operations,
@@ -86,6 +94,9 @@ pub(crate) async fn recover(ops: &Operations) {
     if let Err(error) = pending::recover_all(ops).await {
         tracing::error!(error = %error.message, "cannot discover pending quick app installs");
     }
+    if let Err(error) = wordpress::recover_interrupted(ops).await {
+        tracing::error!(error = %error.message, "cannot discover pending WordPress updates");
+    }
 }
 
 pub(crate) async fn retry_pending(ops: &Operations) {
@@ -111,6 +122,28 @@ async fn install(
     progress: impl Fn(usize, &'static str) + Send + Sync,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
+    install_with_env(
+        ops,
+        input,
+        password,
+        recipe,
+        progress,
+        deadline,
+        &wordpress::InstallEnvironment::from_env(),
+    )
+    .await
+}
+
+async fn install_with_env(
+    ops: &Operations,
+    input: AppInstallParams,
+    password: Zeroizing<String>,
+    recipe: Recipe,
+    progress: impl Fn(usize, &'static str) + Send + Sync,
+    deadline: Instant,
+    environment: &wordpress::InstallEnvironment,
+) -> Result<Value, ResponseError> {
+    let db_host = environment.database_host(input.load_balanced)?;
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
     if input.app == "laravel" {
@@ -183,7 +216,7 @@ async fn install(
         site_user => user,
         db_name => input.db_name,
         db_user => input.db_name,
-        db_host => "localhost",
+        db_host => db_host,
         admin_user => input.admin_user,
         admin_email => input.admin_email,
         locale => input.locale,
@@ -203,6 +236,10 @@ async fn install(
         scheduled_from: None,
         queue_limits: input.queue_limits,
         queue_worker: None,
+        wordpress: (input.app == "wordpress").then_some(wordpress::InstalledWordPress {
+            locale: input.locale.clone(),
+            schedule: None,
+        }),
     };
     for step in &recipe.steps {
         match step {
@@ -267,8 +304,29 @@ async fn install(
                 continue;
             }
             check_deadline(deadline)?;
+            if let Step::Run {
+                when: Some(when), ..
+            } = &step
+            {
+                let enabled = match when {
+                    Condition::OpenLiteSpeed => environment.open_lite_speed,
+                    Condition::LoadBalanced => input.load_balanced,
+                };
+                if !enabled {
+                    continue;
+                }
+            }
+            if matches!(step, Step::WordPressLiteSpeed) && !environment.open_lite_speed {
+                continue;
+            }
             progress(index + 1, step.kind());
             install.step(step, &public).await?;
+        }
+        if install.state.wordpress.is_some() {
+            install
+                .workspace
+                .check_private_file("wp-config.php", install.site.owner)
+                .map_err(fs_error)?;
         }
         let workspace = install.workspace.clone();
         spawn_blocking(move || workspace.sync_payload(deadline))
@@ -395,8 +453,38 @@ impl Install<'_> {
                 self.resolved_version = Some(version.to_owned());
             }
             Step::Download { url, checksum_url } => {
-                self.download(&render(&url, public)?, &render(&checksum_url, public)?)
-                    .await?;
+                self.download(
+                    &render(&url, public)?,
+                    &render(&checksum_url, public)?,
+                    &SHA256,
+                    self.site.owner,
+                )
+                .await?;
+            }
+            Step::WordPressDownload => {
+                wordpress::check_download_identity(self.site.owner)?;
+                let url = wordpress::archive_url(
+                    &render("{{ version }}", public)?,
+                    &render("{{ locale }}", public)?,
+                )?;
+                // The checksum fetch must also be isolated from the site UID.
+                self.download(
+                    &url,
+                    &format!("{url}.sha1"),
+                    &SHA1_FOR_LEGACY_USE_ONLY,
+                    VENDOR_DOWNLOAD_OWNER,
+                )
+                .await?;
+            }
+            Step::WordPressLiteSpeed => {
+                wordpress::check_download_identity(self.site.owner)?;
+                wordpress::install_litespeed(
+                    self.ops,
+                    self.deadline,
+                    &self.workspace,
+                    self.site.owner,
+                )
+                .await?;
             }
             Step::Extract { strip_components } => {
                 let archive = self.archive.take().ok_or_else(invalid_recipe)?;
@@ -437,6 +525,7 @@ impl Install<'_> {
                 stdin,
                 timeout_seconds,
                 memory_mb,
+                ..
             } => {
                 let argv = render_argv(&argv, public)?;
                 let argv = match &self.php {
@@ -484,7 +573,13 @@ impl Install<'_> {
         Ok(())
     }
 
-    async fn download(&mut self, url: &str, checksum_url: &str) -> Result<(), ResponseError> {
+    async fn download(
+        &mut self,
+        url: &str,
+        checksum_url: &str,
+        algorithm: &'static Algorithm,
+        downloader: Owner,
+    ) -> Result<(), ResponseError> {
         let name = download_name(url)?;
         download_name(checksum_url)?;
         let archive = [
@@ -496,8 +591,12 @@ impl Install<'_> {
         .into_iter()
         .find(|extension| name.ends_with(extension.trim_start_matches("package")))
         .ok_or_else(invalid_recipe)?;
-        let mut checksum = self.fetch(checksum_url, "checksum", 8192).await?;
-        let mut file = self.fetch(url, "download", ARCHIVE_LIMIT).await?;
+        let mut checksum = self
+            .fetch(checksum_url, "checksum", 8192, downloader)
+            .await?;
+        let mut file = self
+            .fetch(url, "download", ARCHIVE_LIMIT, downloader)
+            .await?;
         let mut verified = self.workspace.staging_file(archive).map_err(fs_error)?;
         let checksum_path = self.workspace.root_path("checksum");
         let download_path = self.workspace.root_path("download");
@@ -514,14 +613,15 @@ impl Install<'_> {
             if expected.len() > 8192 {
                 return Err(invalid_recipe());
             }
-            let expected = checksum_for(&expected, &name).ok_or_else(|| {
-                ResponseError::new(
-                    ErrorCode::CommandFailed,
-                    "vendor SHA-256 checksum is invalid",
-                )
-            })?;
+            let expected =
+                checksum_for(&expected, &name, algorithm.output_len() * 2).ok_or_else(|| {
+                    ResponseError::new(
+                        ErrorCode::CommandFailed,
+                        "vendor archive checksum is invalid",
+                    )
+                })?;
             file.rewind().map_err(fs_error)?;
-            let mut digest = Context::new(&SHA256);
+            let mut digest = Context::new(algorithm);
             let mut buffer = [0; 32 * 1024];
             let mut size = 0;
             loop {
@@ -546,7 +646,7 @@ impl Install<'_> {
             {
                 return Err(ResponseError::new(
                     ErrorCode::CommandFailed,
-                    "application archive SHA-256 mismatch",
+                    "application archive checksum mismatch",
                 ));
             }
             // Extraction opens the verified copy. The downloader was never
@@ -565,47 +665,17 @@ impl Install<'_> {
         Ok(())
     }
 
-    async fn fetch(&mut self, url: &str, name: &str, limit: u64) -> Result<File, ResponseError> {
+    async fn fetch(
+        &mut self,
+        url: &str,
+        name: &str,
+        limit: u64,
+        owner: Owner,
+    ) -> Result<File, ResponseError> {
         let file = self.workspace.staging_file(name).map_err(fs_error)?;
-        let size = limit.to_string();
-        let argv = [
-            "/usr/bin/curl",
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "--max-filesize",
-            &size,
-            "--",
-            url,
-        ]
-        .map(OsString::from)
-        .into();
-        // curl inherits the staging file descriptor. The site user cannot
-        // reopen or replace the root-owned file through the workspace.
-        let command = ScopedCommand {
-            workdir: Path::new("/"),
-            home: Path::new("/nonexistent"),
-            owner: self.site.owner,
-            argv,
-            input: None,
-            output: Some((file.try_clone().map_err(fs_error)?, limit)),
-            seconds: 20,
-            memory: 64,
-            cleanup_timeout: CLEANUP_TIMEOUT,
-        };
-        self.run_scoped(command).await?;
+        let output = file.try_clone().map_err(fs_error)?;
+        self.run_scoped(fetch_command(url, output, limit, owner, true))
+            .await?;
         Ok(file)
     }
 
@@ -750,6 +820,50 @@ impl Install<'_> {
     }
 }
 
+fn fetch_command(
+    url: &str,
+    output: File,
+    limit: u64,
+    owner: Owner,
+    redirects: bool,
+) -> ScopedCommand<'static> {
+    let size = limit.to_string();
+    let mut argv = vec![
+        "/usr/bin/curl",
+        "--disable",
+        "--fail",
+        "--silent",
+        "--show-error",
+    ];
+    if redirects {
+        argv.extend(["--location", "--max-redirs", "5", "--proto-redir", "=https"]);
+    }
+    argv.extend([
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "--max-filesize",
+        &size,
+        "--",
+        url,
+    ]);
+    // curl inherits the root-owned output descriptor.
+    ScopedCommand {
+        workdir: Path::new("/"),
+        home: Path::new("/nonexistent"),
+        owner,
+        argv: argv.into_iter().map(OsString::from).collect(),
+        input: None,
+        output: Some((output, limit)),
+        seconds: 20,
+        memory: 64,
+        cleanup_timeout: CLEANUP_TIMEOUT,
+    }
+}
+
 struct ScopedCommand<'a> {
     workdir: &'a Path,
     home: &'a Path,
@@ -873,9 +987,9 @@ fn download_name(url: &str) -> Result<&str, ResponseError> {
         .ok_or_else(invalid_recipe)
 }
 
-fn checksum_for<'a>(contents: &'a str, archive: &str) -> Option<&'a str> {
+fn checksum_for<'a>(contents: &'a str, archive: &str, hex_len: usize) -> Option<&'a str> {
     let valid = |checksum: &str| {
-        checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+        checksum.len() == hex_len && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
     };
     if valid(contents.trim()) {
         return Some(contents.trim());

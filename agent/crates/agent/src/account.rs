@@ -136,19 +136,14 @@ async fn dispatch_with_quota(
         {
             return Err(conflict("account deletion is pending"));
         }
-        let _schedules = if matches!(action, Action::Suspend | Action::Delete) {
-            Some(
-                crate::appinstall::lock_schedule_account(
-                    &ops.fs,
-                    ops.runner.as_ref(),
-                    &user,
-                    None,
-                    deadline,
-                )
-                .await?,
-            )
-        } else {
-            None
+        let _schedules = match action {
+            Action::Suspend | Action::Delete => {
+                Some(crate::appinstall::lock_schedule_account(&ops, &user, None, deadline).await?)
+            }
+            Action::Unsuspend => Some(
+                crate::appinstall::lock_schedule_account_for_resume(&ops, &user, deadline).await?,
+            ),
+            Action::Create => None,
         };
         // Take the account lock first so a database wait cannot hold the
         // configuration guard. It also serializes login unlock with deletion.

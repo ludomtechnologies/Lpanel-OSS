@@ -18,6 +18,7 @@ from lpanel.services.audit import audit
 JobResult = dict[str, object] | None
 JobHandler = Callable[[Job], Awaitable[JobResult]]
 POLL_INTERVAL = 1.0
+UPDATE_WORKERS = 4
 logger = logging.getLogger(__name__)
 
 
@@ -67,9 +68,21 @@ def fail_interrupted_jobs(engine: Engine) -> None:
             audit(db, "job.interrupted", f"job:{job_id}")
 
 
-def claim_next_job(engine: Engine) -> Job | None:
+def claim_next_job(
+    engine: Engine, *, separate_kind: str | None = None, dedicated: bool = False
+) -> Job | None:
+    queued = select(Job.id).where(Job.status == "queued")
+    if separate_kind is not None:
+        queued = queued.where(
+            Job.kind == separate_kind if dedicated else Job.kind != separate_kind
+        )
+    next_id = queued.order_by(Job.id).limit(1)
+    # The independent workers frequently poll empty lanes. Avoid competing
+    # for SQLite's writer lock unless this lane has something to claim.
+    with Session(engine) as db:
+        if db.scalar(next_id) is None:
+            return None
     with Session(engine, expire_on_commit=False) as db, db.begin():
-        next_id = select(Job.id).where(Job.status == "queued").order_by(Job.id).limit(1)
         job = db.scalar(
             update(Job)
             .where(Job.id == next_id.scalar_subquery(), Job.status == "queued")
@@ -136,6 +149,8 @@ async def run_worker(
     database_path: Path,
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
+    *,
+    long_running_kind: str | None = None,
 ) -> None:
     database_path = database_path.resolve()
     lock_path = database_path.with_name(f"{database_path.name}.jobs")
@@ -156,7 +171,7 @@ async def run_worker(
                     "Job worker could not acquire the lock (%s)", type(exc).__name__
                 )
             else:
-                await process_queue(engine, handlers, stop)
+                await process_queue(engine, handlers, stop, long_running_kind)
                 return
             finally:
                 os.close(lock_fd)
@@ -185,23 +200,54 @@ async def _run_db_operation[T, **P](
 
 
 async def process_queue(
-    engine: Engine, handlers: Mapping[str, JobHandler], stop: asyncio.Event
+    engine: Engine,
+    handlers: Mapping[str, JobHandler],
+    stop: asyncio.Event,
+    long_running_kind: str | None,
 ) -> None:
-    recovered = False
+    while not stop.is_set():
+        try:
+            await _run_db_operation(fail_interrupted_jobs, engine)
+        except SQLAlchemyError as exc:
+            logger.error("Job queue recovery failed (%s)", type(exc).__name__)
+            await wait_for_poll(stop)
+        else:
+            break
+    if long_running_kind is None:
+        await _process_jobs(engine, handlers, stop, claim_next_job)
+        return
+    async with asyncio.TaskGroup() as workers:
+        workers.create_task(
+            _process_jobs(
+                engine,
+                handlers,
+                stop,
+                partial(claim_next_job, separate_kind=long_running_kind),
+            )
+        )
+        claim_long_job = partial(
+            claim_next_job, separate_kind=long_running_kind, dedicated=True
+        )
+        for _ in range(UPDATE_WORKERS):
+            workers.create_task(_process_jobs(engine, handlers, stop, claim_long_job))
+
+
+async def _process_jobs(
+    engine: Engine,
+    handlers: Mapping[str, JobHandler],
+    stop: asyncio.Event,
+    claim: Callable[[Engine], Job | None],
+) -> None:
     completed: tuple[int, JobResult, str | None] | None = None
     while not stop.is_set() or completed is not None:
         try:
-            if not recovered:
-                await _run_db_operation(fail_interrupted_jobs, engine)
-                recovered = True
-                continue
             if completed is not None:
                 # Retry storing the outcome after a database failure. The handler
                 # has already run and may have applied changes outside SQLite.
                 await _run_db_operation(finish_job, engine, *completed)
                 completed = None
                 continue
-            job = await _run_db_operation(claim_next_job, engine)
+            job = await _run_db_operation(claim, engine)
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():

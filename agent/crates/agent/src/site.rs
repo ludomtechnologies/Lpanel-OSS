@@ -206,6 +206,7 @@ async fn dispatch_with_env(
     let runner = ops.runner.clone();
     let recovery = ops.recovery.clone();
     let reservations = ops.issuance_reservations.clone();
+    let ops = ops.clone();
     // Keep discovery, validation and mutation serialized with account ops and
     // activation. Losing the RPC waiter must leave rollback running.
     tokio::spawn(async move {
@@ -214,14 +215,8 @@ async fn dispatch_with_env(
                 validate::site_delete_params(&params, &fs.system_path("/etc/passwd"))?;
             let domain = validate::normalize_domain(domain)?;
             Some(
-                crate::appinstall::lock_schedule_account(
-                    &fs,
-                    runner.as_ref(),
-                    user,
-                    Some(&domain),
-                    deadline,
-                )
-                .await?,
+                crate::appinstall::lock_schedule_account(&ops, user, Some(&domain), deadline)
+                    .await?,
             )
         } else {
             None

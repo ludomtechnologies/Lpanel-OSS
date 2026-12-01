@@ -782,7 +782,7 @@ install_packages() {
 
   apt-get update -qq
   local pkgs=(
-    ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert python3 git
+    ca-certificates curl jq tar gzip unzip coreutils acl sqlite3 ssl-cert python3 git
     nginx certbot
     mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis

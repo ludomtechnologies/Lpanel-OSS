@@ -9,17 +9,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use lpanel_proto::ResponseError;
+use lpanel_proto::{ErrorCode, ResponseError};
 use nix::fcntl::Flock;
 use tokio::{task::JoinSet, time::Instant};
 
 use super::{
     Pending, ScopedCommand, fs_error, laravel,
     state::{self, Installed},
+    wordpress,
 };
 use crate::{
-    command::{CommandRunner, RealRunner},
-    fs_root::{FsRoot, appinstall::app_root},
+    command::RealRunner,
+    fs_root::{FsRoot, SiteDocroot, appinstall::app_root},
     operations::{Operations, ServiceState, timed_out, transient_service_state},
     site,
 };
@@ -165,7 +166,8 @@ fn read_schedules(fs: &FsRoot, directory: &Path) -> Vec<Arc<Installed>> {
         }
     };
     paths.into_iter().filter_map(|path| match state::read(fs, &path) {
-        Ok(Some(app)) if !app.cron.is_empty() => Some(Arc::new(app)),
+        Ok(Some(app)) if !app.cron.is_empty()
+            || app.wordpress.as_ref().is_some_and(|wordpress| wordpress.schedule.is_some()) => Some(Arc::new(app)),
         Ok(_) => None,
         Err(error) => {
             tracing::warn!(path = %path.display(), error = %error.message, "cannot read app schedule");
@@ -210,13 +212,31 @@ impl SiteJobs {
         checkpoint.retain(|id, _| installed.contains(id));
         let mut due = Vec::new();
         for app in apps {
+            let attempts = checkpoint.entry(app.id.clone()).or_default();
+            if let Some((schedule, first)) = app
+                .wordpress
+                .as_ref()
+                .and_then(|wordpress| wordpress.schedule)
+                .zip(app.scheduled_from)
+            {
+                if let Some(elapsed) = now.checked_sub(first) {
+                    let minute = now - elapsed % wordpress::interval(schedule);
+                    if attempts[0].is_none_or(|last| minute > last) {
+                        due.push(Due {
+                            app: app.clone(),
+                            index: 0,
+                            minute,
+                        });
+                    }
+                }
+                continue;
+            }
             let first = match (app.scheduled_from, legacy) {
                 (Some(first), Some(cursor)) => first.max(cursor),
                 (Some(first), None) | (None, Some(first)) => first,
                 // Older manifests without a start minute can run the latest due occurrence.
                 (None, None) => 0,
             };
-            let attempts = checkpoint.entry(app.id.clone()).or_default();
             for (index, cron) in app.cron.iter().enumerate() {
                 if laravel::legacy_queue(&cron.argv) {
                     continue;
@@ -262,7 +282,11 @@ impl SiteJobs {
         let Some(job) = self.due.pop_front() else {
             return Ok(None);
         };
-        let laravel = laravel::is_schedule(&job.app.cron[job.index].argv);
+        let laravel = job
+            .app
+            .cron
+            .get(job.index)
+            .is_some_and(|cron| laravel::is_schedule(&cron.argv));
         let launch = run_job(ops, &job, laravel, launch_by, unsettled).await.inspect_err(|error| {
             tracing::warn!(user = %self.user, domain = %self.domain, error = %error.message, "cannot launch app schedule");
         });
@@ -357,17 +381,32 @@ fn read_checkpoint(fs: &FsRoot, user: &str, domain: &str) -> Result<Checkpoint, 
     Ok(Checkpoint::new())
 }
 
-// Site deletion and account suspension/deletion use this same lock to
-// serialize against cron scope creation.
+pub(crate) struct ScheduleAccountLock {
+    _intent: Flock<File>,
+    _launches: Flock<File>,
+}
+
+// An exclusive intent lock excludes new launches while a lifecycle operation
+// waits for any launcher that already holds the shared account lock.
 pub(crate) async fn lock_schedule_account(
-    fs: &FsRoot,
-    runner: &dyn CommandRunner,
+    ops: &Operations,
     user: &str,
     domain: Option<&str>,
     deadline: Instant,
-) -> Result<Flock<File>, ResponseError> {
-    let lock = lock_account_launches(fs, user, deadline).await?;
-    laravel_units::cancel_account(fs, runner, user, domain, deadline).await?;
+) -> Result<ScheduleAccountLock, ResponseError> {
+    let lock = lock_account_launches(&ops.fs, user, deadline).await?;
+    wordpress::interrupt(ops, user, domain, deadline).await?;
+    laravel_units::cancel_account(&ops.fs, ops.runner.as_ref(), user, domain, deadline).await?;
+    Ok(lock)
+}
+
+pub(crate) async fn lock_schedule_account_for_resume(
+    ops: &Operations,
+    user: &str,
+    deadline: Instant,
+) -> Result<ScheduleAccountLock, ResponseError> {
+    let lock = lock_account_launches(&ops.fs, user, deadline).await?;
+    wordpress::interrupt(ops, user, None, deadline).await?;
     Ok(lock)
 }
 
@@ -375,21 +414,47 @@ pub(super) async fn lock_account_launches(
     fs: &FsRoot,
     user: &str,
     deadline: Instant,
+) -> Result<ScheduleAccountLock, ResponseError> {
+    let intent = wait_for_lock(deadline, || fs.lock_app_schedule(&intent_dir(user))).await?;
+    let launches = wait_for_lock(deadline, || fs.lock_app_schedule(&account_dir(user))).await?;
+    Ok(ScheduleAccountLock {
+        _intent: intent,
+        _launches: launches,
+    })
+}
+
+async fn wait_for_lock(
+    deadline: Instant,
+    try_lock: impl Fn() -> io::Result<Flock<File>>,
 ) -> Result<Flock<File>, ResponseError> {
-    let directory = account_dir(user);
     loop {
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
-        match fs.lock_app_schedule(&directory) {
+        match try_lock() {
             Ok(lock) => return Ok(lock),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(50)))
-                    .await;
+                wait_for_launch(deadline).await
             }
             Err(error) => return Err(fs_error(error)),
         }
     }
+}
+
+fn intent_dir(user: &str) -> PathBuf {
+    account_dir(user).join("intent")
+}
+
+pub(super) fn lock_launch_intent(fs: &FsRoot, user: &str) -> io::Result<Flock<File>> {
+    fs.lock_app_schedule_for_launch(&intent_dir(user))
+}
+
+fn wordpress_dir(user: &str) -> PathBuf {
+    account_dir(user).join("wordpress")
+}
+
+pub(super) fn lock_wordpress_update(fs: &FsRoot, user: &str) -> io::Result<Flock<File>> {
+    fs.lock_app_schedule(&wordpress_dir(user))
 }
 
 async fn run_job(
@@ -401,26 +466,29 @@ async fn run_job(
 ) -> Result<Launch, ResponseError> {
     let app = &job.app;
     let fs = &ops.fs;
-    let argv = &app.cron[job.index].argv;
-    let unit = Pending::unit(&state::site_key(&app.user, &app.domain));
-    // A previous invocation may have exited before verifying scope shutdown.
-    if !laravel_schedule
-        && !matches!(
-            transient_service_state(ops.runner.as_ref(), &unit).await,
-            Some(ServiceState::Inactive | ServiceState::Failed)
-        )
-    {
-        return Ok(Launch::Deferred);
-    }
     if laravel_schedule && !laravel_units::ready(ops, &app.user, &app.domain, launch_by).await? {
         return Ok(Launch::Deferred);
     }
-    let account = match fs.lock_app_schedule_for_launch(&account_dir(&app.user)) {
+    let account = match lock_account_for_launch(fs, &app.user) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
         Err(error) => return Err(fs_error(error)),
     };
-    let config = match fs.lock_configuration_for_schedule() {
+    let _site = match lock_site_job(fs, &app.user, &app.domain) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let unit = site_unit(&app.user, &app.domain);
+    if !laravel_schedule && !scope_idle(ops, &unit).await {
+        return Ok(Launch::Deferred);
+    }
+    let config = if app.wordpress.is_some() {
+        fs.lock_configuration_for_read()
+    } else {
+        fs.lock_configuration_for_schedule()
+    };
+    let config = match config {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
         Err(error) => return Err(fs_error(error)),
@@ -431,17 +499,27 @@ async fn run_job(
             &state::site_dir(&app.user, &app.domain),
         )));
     }
-    let Ok((site, _)) = site::active_app_site(fs, &app.user, &app.domain) else {
+    let Ok(site) = active_site(fs, app) else {
         return Ok(Launch::Stale);
     };
-    if site.app_site_identity(fs).ok() != Some(app.site) {
-        return Ok(Launch::Stale);
+    if Instant::now() >= launch_by {
+        return Ok(Launch::Deferred);
     }
-    let root = app_root(app.project.as_deref(), app.base.as_deref());
-    let workdir = match site.app_workdir(fs, &app.path, &root) {
+    if app.wordpress.is_some() {
+        let _update = match lock_wordpress_update(fs, &app.user) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
+            Err(error) => return Err(fs_error(error)),
+        };
+        if let Err(error) = wordpress::run_update(ops, &site, app, &unit, account, config).await {
+            tracing::warn!(user = %app.user, domain = %app.domain, error = %error.message, "WordPress update failed");
+        }
+        return Ok(Launch::Attempted);
+    }
+    let workdir = match workdir(fs, &site, app) {
         Ok(workdir) => workdir,
         Err(error) => {
-            tracing::warn!(user = %app.user, domain = %app.domain, %error, "cannot open app schedule working directory");
+            tracing::warn!(user = %app.user, domain = %app.domain, error = %error.message, "cannot open app schedule working directory");
             return Ok(Launch::Stale);
         }
     };
@@ -464,7 +542,7 @@ async fn run_job(
     }
     drop(config);
     let home = site.app_home(fs).map_err(fs_error)?;
-    let argv = argv.iter().map(Into::into).collect();
+    let argv = app.cron[job.index].argv.iter().map(Into::into).collect();
     let command = ScopedCommand {
         workdir: &workdir,
         home: &home,
@@ -479,19 +557,9 @@ async fn run_job(
     let deadline = Instant::now() + Duration::from_secs(35);
     let run = command.run(ops, deadline, &unit, unsettled);
     tokio::pin!(run);
-    let started = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if transient_service_state(ops.runner.as_ref(), &unit).await
-                == Some(ServiceState::Active)
-            {
-                break;
-            }
-        }
-    };
     let result = tokio::select! {
         result = &mut run => result,
-        () = started => {
+        () = wait_for_scope(ops, &unit) => {
             // The scope exists. Lifecycle operations may proceed while the
             // command runs, and this worker still owns the site's slot.
             drop(account);
@@ -502,4 +570,62 @@ async fn run_job(
         tracing::warn!(user = %app.user, domain = %app.domain, error = %error.message, "app schedule failed");
     }
     Ok(Launch::Attempted)
+}
+
+pub(super) fn lock_account_for_launch(fs: &FsRoot, user: &str) -> io::Result<Flock<File>> {
+    let _intent = lock_launch_intent(fs, user)?;
+    fs.lock_app_schedule_for_launch(&account_dir(user))
+}
+
+pub(super) async fn lock_account_for_next_phase(
+    fs: &FsRoot,
+    user: &str,
+    deadline: Instant,
+) -> Result<Flock<File>, ResponseError> {
+    wait_for_lock(deadline, || lock_account_for_launch(fs, user)).await
+}
+
+pub(super) fn lock_site_job(fs: &FsRoot, user: &str, domain: &str) -> io::Result<Flock<File>> {
+    fs.lock_app_schedule(&account_dir(user).join(state::site_key(user, domain)))
+}
+
+pub(super) fn site_unit(user: &str, domain: &str) -> String {
+    Pending::unit(&state::site_key(user, domain))
+}
+
+pub(super) async fn scope_idle(ops: &Operations, unit: &str) -> bool {
+    // A previous invocation may have exited before verifying scope shutdown.
+    matches!(
+        transient_service_state(ops.runner.as_ref(), unit).await,
+        Some(ServiceState::Inactive | ServiceState::Failed)
+    )
+}
+
+pub(super) async fn wait_for_scope(ops: &Operations, unit: &str) {
+    loop {
+        tokio::time::sleep(RETRY_DELAY).await;
+        if transient_service_state(ops.runner.as_ref(), unit).await == Some(ServiceState::Active) {
+            break;
+        }
+    }
+}
+
+pub(super) fn active_site(fs: &FsRoot, app: &Installed) -> Result<SiteDocroot, ResponseError> {
+    let (site, _) = site::active_app_site(fs, &app.user, &app.domain)?;
+    if site.app_site_identity(fs).map_err(fs_error)? != app.site {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "installed application site changed",
+        ));
+    }
+    Ok(site)
+}
+
+pub(super) fn workdir(
+    fs: &FsRoot,
+    site: &SiteDocroot,
+    app: &Installed,
+) -> Result<PathBuf, ResponseError> {
+    let root = app_root(app.project.as_deref(), app.base.as_deref());
+    site.app_workdir(fs, &app.path, &root).map_err(fs_error)
 }

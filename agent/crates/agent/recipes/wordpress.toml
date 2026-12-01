@@ -1,0 +1,41 @@
+[[steps]]
+kind = "wordpress_download"
+
+[[steps]]
+kind = "extract"
+strip_components = 1
+
+[[steps]]
+kind = "run"
+argv = ["/opt/lpanel/tools/bin/wp", "core", "verify-checksums", "--version={{ version }}", "--locale={{ locale }}"]
+
+[[steps]]
+kind = "create_database"
+
+[[steps]]
+kind = "run"
+argv = ["/opt/lpanel/tools/bin/wp", "config", "create", "--exec=umask(0077);", "--dbname={{ db_name }}", "--dbuser={{ db_user }}", "--dbhost=localhost", "--locale={{ locale }}", "--dbcharset=utf8mb4", "--skip-check", "--prompt=dbpass"]
+stdin = "{{ db_password }}\n"
+
+[[steps]]
+kind = "run"
+argv = ["/opt/lpanel/tools/bin/wp", "config", "set", "FS_METHOD", "direct", "--type=constant", "--exec=umask(0077);"]
+
+[[steps]]
+kind = "run"
+argv = ["/opt/lpanel/tools/bin/wp", "core", "install", "--url={{ url }}", "--title={{ domain }}", "--admin_user={{ admin_user }}", "--admin_email={{ admin_email }}", "--locale={{ locale }}", "--skip-email", "--prompt=admin_password"]
+stdin = "{{ admin_password }}\n"
+
+[[steps]]
+kind = "wordpress_litespeed"
+
+[[steps]]
+kind = "run"
+when = "open_lite_speed"
+argv = ["/opt/lpanel/tools/bin/wp", "plugin", "activate", "litespeed-cache"]
+
+[[steps]]
+kind = "run"
+when = "load_balanced"
+# Seed the database over its local socket before writing the replica endpoint.
+argv = ["/opt/lpanel/tools/bin/wp", "config", "set", "DB_HOST", "{{ db_host }}", "--type=constant", "--exec=umask(0077);"]

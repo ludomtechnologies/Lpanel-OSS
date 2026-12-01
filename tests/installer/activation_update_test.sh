@@ -39,6 +39,7 @@ for release in "$old" "$new"; do
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
+      -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
       -e "s|/usr/bin/git|$test_root/bin/git|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
@@ -78,12 +79,16 @@ cat >"$test_root/bin/apt-get" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/apt.calls"
-if [[ "$*" == 'install -y --no-install-recommends git' ]]; then
-  install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/git"
-fi
+case "$*" in
+  'update'|'update -qq') ;;
+  'install -y --no-install-recommends git')
+    install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/git" ;;
+  'install -y -qq --no-install-recommends unzip')
+    install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/unzip" ;;
+  *) exit 1 ;;
+esac
 STUB
 chmod +x "$test_root/bin/apt-get"
-
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -405,4 +410,4 @@ cmp "$test_root/prior-panel-vhost" "$panel_vhost"
 cmp "$test_root/prior-served-probe" "$test_root/served-probe"
 printf 'Activation fallback, nginx upstream rollback, backup and suspension compatibility tests passed\n'
 
-[[ "$(cat "$test_root/apt.calls")" == $'update\ninstall -y --no-install-recommends git' ]]
+[[ "$(cat "$test_root/apt.calls")" == $'update\ninstall -y --no-install-recommends git\nupdate -qq\ninstall -y -qq --no-install-recommends unzip' ]]
