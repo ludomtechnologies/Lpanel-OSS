@@ -27,6 +27,7 @@ release = [
   "pip",
 ]
 dev = [
+  "cryptography>=45",
   "httpx2>=2,<3",
   "mypy>=1.15,<3",
   "pytest>=8.3,<10",
@@ -55,3 +56,4 @@ strict = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../tests"]
