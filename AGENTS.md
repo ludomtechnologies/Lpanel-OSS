@@ -92,6 +92,7 @@ All of these must pass. If a command cannot run in your environment, say so in y
 The sandbox has no root and no systemd. The agent is designed for this:
 - All filesystem access goes through `FsRoot`. In tests, `LPANEL_ROOT=/tmp/<tmpdir>` makes `/etc/nginx/...` resolve to `<tmpdir>/etc/nginx/...`.
 - All external commands go through the `CommandRunner` trait. Tests use `FakeRunner`, which records argv and returns scripted output.
+- Never download, extract, install or run nginx, PHP(-FPM), MariaDB/MySQL or other service binaries on the development server (not even from a .deb unpacked in /tmp). Test against the fake CommandRunner/installer stubs; real-service behaviour is covered by the E2E VM tests.
 - Template output is checked with `insta` snapshot tests. Review the snapshot diffs. Don't blindly accept them.
 - mTLS tests generate a throwaway CA, panel client cert and node cert in a temp dir (`rcgen`). Never commit keys.
 - `lpanel-node` uses the same `FsRoot` / `CommandRunner` seams, so app create/build/deploy is testable without root, systemd or the network. Fake the Node.js download with a local tarball and SHASUMS file.
