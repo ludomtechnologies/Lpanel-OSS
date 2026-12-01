@@ -62,6 +62,7 @@ export function waitForUpdate(
             case 'failed':
             case 'rolled_back':
             case 'rollback_failed':
+            case 'needs_attention':
               finish({ ...updates, manual_status: status })
               return
           }

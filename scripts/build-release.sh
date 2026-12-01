@@ -7,7 +7,6 @@
 # Env:
 #   WEB_DIST     path to a prebuilt web/dist (with panel/ and landing/). If unset, the web app is built here.
 #   PYTHON       if set, must match the pinned CPython version or its minor version
-#   UV_RELEASE   uv release to bundle (default: latest)
 #
 # Output: dist/lpanel-VERSION-linux-ARCH.tar.gz
 set -Eeuo pipefail
@@ -26,16 +25,18 @@ case "${PYTHON:-3.12}" in
   *) echo "this release builder pins CPython 3.12.16" >&2; exit 1 ;;
 esac
 PYTHON_BUILD=20261124
-UV_RELEASE="${UV_RELEASE:-latest}"
+UV_RELEASE=0.9.21
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "VERSION must be semver without 'v'" >&2; exit 1; }
 # Digests from the pinned Astral python-build-standalone release.
 case "$ARCH" in
   amd64)
     TRIPLE=x86_64-unknown-linux-musl
+    UV_SHA256=7abc29b3a06a99fb23564400fe884f5798a1786dc2ca05b6e0f70c53de748ab2
     PYTHON_SHA256=7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff ;;
   arm64)
     TRIPLE=aarch64-unknown-linux-musl
+    UV_SHA256=03a49fb609888032dbc3be9fd114b50fc9bce8b73b3df319746ae08d1fbdea83
     PYTHON_SHA256=518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c ;;
   *) echo "ARCH must be amd64 or arm64" >&2; exit 1 ;;
 esac
@@ -47,6 +48,8 @@ esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NAME="lpanel-$VERSION-linux-$ARCH"
 STAGE="$ROOT/dist/$NAME"
+ARCHIVE="$STAGE.tar.gz"
+rm -f -- "$ARCHIVE"
 rm -rf "$STAGE"; mkdir -p "$STAGE"/{bin,api/wheels,web}
 step() { printf '\n== %s\n' "$*"; }
 
@@ -57,12 +60,15 @@ install -m 0755 "$ROOT/agent/target/$TRIPLE/release/lpanel-node"  "$STAGE/bin/lp
 
 step "uv ($UV_RELEASE)"
 UV_ASSET="uv-$TRIPLE.tar.gz"
-if [[ "$UV_RELEASE" == latest ]]; then UV_BASE="https://github.com/astral-sh/uv/releases/latest/download"
-else UV_BASE="https://github.com/astral-sh/uv/releases/download/$UV_RELEASE"; fi
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+UV_BASE="https://github.com/astral-sh/uv/releases/download/$UV_RELEASE"
+TMP="$(mktemp -d)"
+archive_tmp=""
+trap 'rm -rf -- "$TMP"; if [[ -n "$archive_tmp" ]]; then rm -f -- "$archive_tmp"; fi' EXIT
 curl -fsSL -o "$TMP/$UV_ASSET" "$UV_BASE/$UV_ASSET"
-curl -fsSL -o "$TMP/$UV_ASSET.sha256" "$UV_BASE/$UV_ASSET.sha256"
-( cd "$TMP" && sha256sum -c "$UV_ASSET.sha256" )
+if ! (cd "$TMP" && sha256sum -c --quiet - <<<"$UV_SHA256  $UV_ASSET"); then
+  echo "bundled uv checksum mismatch" >&2
+  exit 1
+fi
 tar -xzf "$TMP/$UV_ASSET" -C "$TMP"
 install -m 0755 "$TMP/uv-$TRIPLE/uv" "$STAGE/bin/uv"
 
@@ -99,9 +105,29 @@ if [[ "$CHECK_ACTIVATION" == --check-activation ]]; then
   "$STAGE/bin/uv" pip install --python "$TMP/activation-venv/bin/python" --offline --no-cache \
     --no-index --find-links "$STAGE/api/wheels" --only-binary=:all: lpanel
   db="$TMP/panel.db"
-  LPANEL_DB_URL="sqlite:///$db" "$TMP/activation-venv/bin/lpanel" db migrate
-  [[ -s "$db" ]] || { echo "lpanel db migrate did not create a database" >&2; exit 1; }
-  LPANEL_DB_URL="sqlite:///$db" "$TMP/activation-venv/bin/lpanel" db migrate
+  cli="$TMP/activation-venv/bin/lpanel"
+  head="$(LPANEL_DB_URL="sqlite:///$db" "$cli" db heads)"
+  [[ -n "$head" ]]
+  for pass in first repeat; do
+    LPANEL_DB_URL="sqlite:///$db" "$cli" db migrate
+    [[ -s "$db" ]] || { echo "lpanel db migrate did not create a database" >&2; exit 1; }
+    "$TMP/activation-venv/bin/python" -I - "$db" "$head" "$pass" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+path, head, migration_pass = sys.argv[1:]
+try:
+    with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)) as db:
+        revision = db.execute("SELECT version_num FROM alembic_version").fetchall()
+        integrity = db.execute("PRAGMA quick_check").fetchall()
+    if revision != [(head,)] or integrity != [("ok",)]:
+        raise ValueError(f"expected Alembic revision {head}, found {revision!r}")
+except (sqlite3.Error, ValueError) as error:
+    sys.exit(f"Invalid SQLite database after the {migration_pass} migration: {error}")
+PY
+  done
 fi
 
 step "web"
@@ -128,7 +154,11 @@ printf '%s\n' "$VERSION" >"$STAGE/VERSION"
 
 step "tarball"
 EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
+archive_tmp="$(mktemp "$ROOT/dist/.$NAME.tar.gz.XXXXXX")"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mode='u-s,g-s,o-t,go=rX' --mtime="@$EPOCH" \
-    -C "$ROOT/dist" -czf "$ROOT/dist/$NAME.tar.gz" "$NAME"
+    -C "$ROOT/dist" -czf "$archive_tmp" "$NAME"
+chmod 0644 "$archive_tmp"
+mv -T -- "$archive_tmp" "$ARCHIVE"
+archive_tmp=""
 rm -rf "$STAGE"
-ls -lh "$ROOT/dist/$NAME.tar.gz"
+ls -lh "$ARCHIVE"

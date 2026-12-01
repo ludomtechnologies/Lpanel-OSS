@@ -158,6 +158,7 @@ grep -Fxq "LPANEL_LICENSE_KEY=\"$LICENSE_KEY\"" "$ETC/secrets.env"
   printf 'old bytes\n' >"$PREFIX/current/marker"
   printf 'new bytes\n' >"$PREFIX/assets/lpanel/marker"
   printf '%s\n' "$REL_VERSION" >"$PREFIX/assets/lpanel/VERSION"
+  REL_TAG="v$REL_VERSION"
   REL_ASSET=release.tar.gz
   REL_TARBALL_URL=https://example.test/release.tar.gz
   REL_SUMS_URL=https://example.test/SHA256SUMS
@@ -178,7 +179,7 @@ grep -Fxq "LPANEL_LICENSE_KEY=\"$LICENSE_KEY\"" "$ETC/secrets.env"
     while [[ "$1" != -o ]]; do shift; done
     cp -- "$PREFIX/assets/${3##*/}" "$2"
   }
-  download_and_verify
+  ALLOW_UNSIGNED=1 download_and_verify
   publish_release
   [[ "$RELEASE_DIR" != "$PREFIX/releases/$REL_VERSION" ]]
   grep -Fxq 'old bytes' "$PREFIX/current/marker"

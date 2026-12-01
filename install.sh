@@ -16,20 +16,22 @@
 #
 # Node app server (runs clients' Node.js apps), non-interactive — get the token in the panel:
 #   Admin → Servers → Add server
-#   sudo bash install.sh --role node --panel-url https://panel.example.com --join-token LPN1.xxx.yyy \
+#   sudo bash install.sh --role node --panel-url https://panel.example.com --join-token-stdin \
 #        [--server-types app,web,lb] [--node-name node1] [--node-network private|public] [--node-address IP] \
-#        [--node-ingress via-panel|direct] [--panel-ip PANEL_PRIVATE_IP] [--yes]
+#        [--node-ingress via-panel|direct] [--panel-ip PANEL_PRIVATE_IP] [--yes] < /root/lpanel-join.token
 #
 # Run `bash install.sh --help` for all options.
 set -Eeuo pipefail
 
 # ---------------------------------------------------------------------------
-# Constants (edit LPANEL_PUBKEY after generating your release signing key —
-# see docs/RELEASING.md. When set, every install/update requires a valid
-# minisign signature on SHA256SUMS.)
+# The release workflow embeds the trusted key from packaging/release.pub.
+# See docs/RELEASING.md for key setup.
 # ---------------------------------------------------------------------------
 LPANEL_REPO_DEFAULT="ludomtechnologies/Lpanel-OSS"
-LPANEL_PUBKEY=""
+LPANEL_PUBKEY="" # Replaced by the release workflow.
+if [[ -z "$LPANEL_PUBKEY" && -r "${BASH_SOURCE[0]%/*}/packaging/release.pub" ]]; then
+  LPANEL_PUBKEY="$(sed -n '/^RW[A-Za-z0-9+/=]*$/p' "${BASH_SOURCE[0]%/*}/packaging/release.pub")"
+fi
 # Licensing: the author's account portal, where admins register and get one key per server.
 # Replace with your real portal domain before the first release (see docs/LICENSING.md).
 LPANEL_ACCOUNT_URL_DEFAULT="https://account.sampleLpanel.com"
@@ -91,7 +93,7 @@ Additional server options (Node.js app server, PHP web server, load balancer):
   --server-types LIST       Comma-separated: app (Node.js apps), web (PHP web server for load
                             balancing the main server's sites), lb (load balancer). Default: app
   --panel-url URL           Your panel, e.g. https://panel.example.com
-  --join-token TOKEN        One-time token from Admin → Servers → Add server
+  --join-token-stdin        One-time token from Admin → Servers → Add server
   --node-name NAME          Name shown in the panel (default: this server's hostname)
   --node-network MODE       private = panel connects over LAN/VPC/VPN, public = over the internet
   --node-address IP         IP the panel uses to reach this server (default: detected)
@@ -104,6 +106,7 @@ Additional server options (Node.js app server, PHP web server, load balancer):
 Common options:
   --version X.Y.Z           Install a specific release (nodes default to the panel's version)
   --local-release PATH      Install a local release tarball with SHA256SUMS beside it
+  --allow-unsigned          Explicitly permit a release without a signature
   --force                   Skip the "fresh server" safety checks
   -y, --yes                 Don't ask for confirmation
   -h, --help                Show this help
@@ -121,8 +124,8 @@ LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
-ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_PORT=8201; AUTHOR_PASS=""
-CHANNEL="stable"; WANT_VERSION=""; LOCAL_RELEASE=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
+ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_SOCKET=/run/lpanel-account/web.sock; AUTHOR_PASS=""
+CHANNEL="stable"; WANT_VERSION=""; LOCAL_RELEASE=""; ALLOW_UNSIGNED=0; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
 CLOUDFLARE_TOKEN="${LPANEL_CLOUDFLARE_TOKEN:-}"
 unset LPANEL_CLOUDFLARE_TOKEN
@@ -137,7 +140,10 @@ while [[ $# -gt 0 ]]; do
     --web-stack)      WEB_STACK="${2:-}"; shift 2 ;;
     --server-types)   SERVER_TYPES="${2:-}"; shift 2 ;;
     --panel-url)      PANEL_URL="${2:-}"; shift 2 ;;
-    --join-token)     JOIN_TOKEN="${2:-}"; shift 2 ;;
+    --join-token)     die "use --join-token-stdin to keep the token out of process arguments" ;;
+    --join-token-stdin)
+      IFS= read -r JOIN_TOKEN || [[ -n "$JOIN_TOKEN" ]] || die "could not read the join token from stdin"
+      shift ;;
     --node-name)      NODE_NAME="${2:-}"; shift 2 ;;
     --node-network)   NODE_NETWORK="${2:-}"; shift 2 ;;
     --node-address)   NODE_ADDRESS="${2:-}"; shift 2 ;;
@@ -156,7 +162,8 @@ while [[ $# -gt 0 ]]; do
     --admin-email)    ADMIN_EMAIL="${2:-}"; shift 2 ;;
     --channel)        CHANNEL="${2:-}"; shift 2 ;;
     --version)        WANT_VERSION="${2#v}"; shift 2 ;;
-    --local-release)
+    --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
+    --local|--local-release)
       [[ -n "${2:-}" && "$2" != --* ]] || die "--local-release requires a tarball path"
       LOCAL_RELEASE="$2"; shift 2 ;;
     --no-auto-update) AUTO_UPDATE="no"; shift ;;
@@ -791,7 +798,7 @@ install_packages() {
   apt-get update -qq
   local pkgs=(
     ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert python3
-    nginx certbot
+    nginx libnginx-mod-http-lua certbot gpgv
     mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix
@@ -812,12 +819,12 @@ license_activate() {
     url=http://localhost
   fi
   resp="$(mktemp)"
-  body="$(jq -n --arg key "$LICENSE_KEY" --arg fp "$SERVER_FP" \
+  body="$(jq -R --arg fp "$SERVER_FP" \
     --arg hostname "$(hostname -f 2>/dev/null || hostname)" --arg public_ip "$PUBLIC_IP" \
     --arg panel_domain "$PANEL_DOMAIN" --arg version "$REL_VERSION" --arg os "$OS_ID $OS_VER" --arg arch "$ARCH" \
-    '{key:$key, server_fingerprint:$fp, hostname:$hostname,
+    '{key:., server_fingerprint:$fp, hostname:$hostname,
       public_ip:(if $public_ip == "(unknown)" then null else $public_ip end),
-      panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}')"
+      panel_domain:$panel_domain, version:$version, os:$os, arch:$arch}' <<<"$LICENSE_KEY")"
   if ! code="$(curl "${curl_transport[@]}" -sS --max-time 30 -o "$resp" -w '%{http_code}' \
       -H 'Content-Type: application/json' --data-binary @- "$url/api/v1/licenses/activate" <<<"$body")"; then
     rm -f "$resp"
@@ -870,8 +877,8 @@ github_basic_header() {
 
 check_account_repo_access() {
   local code
-  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
-    -H "Authorization: Bearer $ACCOUNT_GH_TOKEN" -H "Accept: application/vnd.github+json" \
+  code="$(printf 'Authorization: Bearer %s\n' "$ACCOUNT_GH_TOKEN" | curl -q -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+    -H @- -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/$ACCOUNT_REPO")" || die "cannot reach api.github.com"
   [[ "$code" == 200 ]] || die "the GitHub token cannot read $ACCOUNT_REPO (HTTP $code). Use a fine-grained token with read-only Contents access to that repo."
   ok "GitHub token can read $ACCOUNT_REPO"
@@ -936,9 +943,11 @@ account_portal_install() {
 
   local hdr; hdr="$(github_basic_header)"
   if [[ -d "$ACCOUNT_SRC/.git" ]]; then
-    git -C "$ACCOUNT_SRC" -c http.extraHeader="$hdr" pull -q --ff-only >>"$LOG/install.log" 2>&1 || die "git pull of $ACCOUNT_REPO failed"
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$hdr" \
+      git -C "$ACCOUNT_SRC" pull -q --ff-only >>"$LOG/install.log" 2>&1 || die "git pull of $ACCOUNT_REPO failed"
   else
-    git -c http.extraHeader="$hdr" clone -q --depth 1 "https://github.com/$ACCOUNT_REPO.git" "$ACCOUNT_SRC" \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$hdr" \
+      git clone -q --depth 1 "https://github.com/$ACCOUNT_REPO.git" "$ACCOUNT_SRC" \
       >>"$LOG/install.log" 2>&1 || die "git clone of $ACCOUNT_REPO failed"
   fi
   local s
@@ -948,7 +957,7 @@ account_portal_install() {
   done
 
   "$ACCOUNT_SRC/deploy/cohost/install.sh" \
-      --domain "$ACCOUNT_DOMAIN" --api-socket "$ACCOUNT_API_SOCKET" --web-port "$ACCOUNT_WEB_PORT" \
+      --domain "$ACCOUNT_DOMAIN" --api-socket "$ACCOUNT_API_SOCKET" --web-socket "$ACCOUNT_WEB_SOCKET" \
       --smtp-host 127.0.0.1 --smtp-port 25 --mail-from "no-reply@$ACCOUNT_DOMAIN" \
       --signing-key "$ACCOUNT_ETC/secrets/signing.key" \
       --config-dir "$ACCOUNT_ETC" --data-dir /var/lib/lpanel-account >>"$LOG/install.log" 2>&1 \
@@ -1008,7 +1017,7 @@ LPANEL_PANEL_DOMAIN="$PANEL_DOMAIN"
 LPANEL_ADMIN_DOMAIN="$ADMIN_DOMAIN"
 LPANEL_ACCOUNT_PORTAL_DOMAIN="$ACCOUNT_DOMAIN"
 LPANEL_ACCOUNT_PORTAL_UPSTREAM_API="unix:$ACCOUNT_API_SOCKET"
-LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB="127.0.0.1:$ACCOUNT_WEB_PORT"
+LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB="unix:$ACCOUNT_WEB_SOCKET"
 LPANEL_MAIL_HOST="$MAIL_HOST"
 LPANEL_LANDING_DOMAIN="$LANDING_DOMAIN"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
@@ -1025,7 +1034,6 @@ LPANEL_UPDATE_CHANNEL="$CHANNEL"
 LPANEL_AUTO_UPDATE="$AUTO_UPDATE"
 LPANEL_DB_URL="sqlite:///$VAR/panel.db"
 LPANEL_AGENT_SOCKET="/run/lpanel/agent.sock"
-LPANEL_API_LISTEN="127.0.0.1:8090"
 LPANEL_SMTP_HOST="127.0.0.1"
 LPANEL_SMTP_PORT="25"
 LPANEL_SMTP_FROM="no-reply@$LANDING_DOMAIN"
@@ -1178,9 +1186,45 @@ EOF
 # ---------------------------------------------------------------------------
 gh_api() {
   local url="https://api.github.com/repos/$REPO/$1"
-  local auth=()
-  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  curl -fsSL --retry 3 --max-time 30 -H "Accept: application/vnd.github+json" "${auth[@]}" "$url"
+  local options=(-fsSL --retry 3 --max-time 30 -H 'Accept: application/vnd.github+json')
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    [[ "$GITHUB_TOKEN" != *$'\r'* && "$GITHUB_TOKEN" != *$'\n'* ]] || return 1
+    printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" | curl -q "${options[@]}" -H @- "$url"
+  else
+    curl -q "${options[@]}" "$url"
+  fi
+}
+
+# A sticky root-owned ancestor (for example /tmp) cannot replace a root-owned
+# child. The media directory itself must be root-owned and unwritable by others.
+trusted_local_release() {
+  python3 -I - "$1" <<'PY'
+from pathlib import Path
+import os
+import stat
+import sys
+
+tarball = Path(sys.argv[1]).absolute()
+directory = tarball.parent
+try:
+    for path in (directory, *directory.parents):
+        mode = path.lstat()
+        owners = {os.geteuid()} if path == directory else {0, os.geteuid()}
+        if (not stat.S_ISDIR(mode.st_mode) or mode.st_uid not in owners or
+                (mode.st_mode & 0o022 and (path == directory or not mode.st_mode & stat.S_ISVTX))):
+            sys.exit(f"Untrusted local release directory: {path}")
+    for path in (tarball, directory / "SHA256SUMS", directory / "SHA256SUMS.minisig"):
+        try:
+            mode = path.lstat()
+        except FileNotFoundError:
+            if path.name == "SHA256SUMS.minisig":
+                continue
+            raise
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o022:
+            sys.exit(f"Untrusted local release file: {path}")
+except OSError as error:
+    sys.exit(str(error))
+PY
 }
 
 resolve_release() {
@@ -1194,8 +1238,8 @@ resolve_release() {
       || die "local release version $REL_VERSION does not match requested version $WANT_VERSION"
     REL_TAG="v$REL_VERSION"
     LOCAL_RELEASE_DIR="$(dirname -- "$LOCAL_RELEASE")"
-    [[ -f "$LOCAL_RELEASE" ]] || die "local release tarball is missing: $LOCAL_RELEASE"
     [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS" ]] || die "local release requires SHA256SUMS beside the tarball"
+    trusted_local_release "$LOCAL_RELEASE" || die "local media must be root-owned and protected from other users"
     return
   fi
 
@@ -1245,22 +1289,25 @@ download_and_verify() {
     release_key="$WORK/release.pub"
     printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$release_key"
   elif [[ -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
-    [[ -f "$ETC/release.pub" && -s "$ETC/release.pub" ]] || die "invalid release signing key at $ETC/release.pub"
+    [[ -f "$ETC/release.pub" && ! -L "$ETC/release.pub" && -s "$ETC/release.pub" ]] || die "invalid release signing key at $ETC/release.pub"
     release_key="$ETC/release.pub"
   fi
-  if [[ -n "$release_key" ]]; then
-    command -v minisign >/dev/null || die "minisign is required to verify the release signature"
-    if [[ -n "$LOCAL_RELEASE" ]]; then
-      [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]] || die "local release requires SHA256SUMS.minisig beside the tarball"
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    if [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]]; then
       cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" "$WORK/SHA256SUMS.minisig"
-    else
-      [[ -n "$REL_SIG_URL" ]] || die "release $REL_TAG is not signed, but this server requires signed releases"
-      curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$REL_SIG_URL"
     fi
+  elif [[ -n "${REL_SIG_URL:-}" ]]; then
+    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$REL_SIG_URL"
+  fi
+  if [[ -f "$WORK/SHA256SUMS.minisig" ]]; then
+    [[ -n "$release_key" ]] || die "install the trusted release signing key at $ETC/release.pub"
     minisign -Vqm "$WORK/SHA256SUMS" -p "$release_key" || die "signature check FAILED for $REL_TAG — not installing"
     ok "signature verified"
+  elif [[ $ALLOW_UNSIGNED -eq 1 ]]; then
+    warn "installing unsigned release $REL_TAG by explicit --allow-unsigned"
+    logger -t lpanel-install -- "installing unsigned release $REL_TAG by explicit --allow-unsigned" || true
   else
-    warn "no release signing key configured; verifying checksums only"
+    die "release $REL_TAG is unsigned; signed releases are required"
   fi
 
   local sumline
@@ -1316,6 +1363,27 @@ download_and_verify() {
       "$activator" --check-release-layout panel "$UNPACKED" || die "invalid local panel release layout"
     fi
   fi
+}
+
+# Earlier releases can be selected on an already hardened server through its
+# installed driver. A first installation needs to bring its own driver.
+select_activation_driver() {
+  ACTIVATE_INSTALLED=0
+  if grep -Fxq '# lpanel-maintenance-switch-v1' "$UNPACKED/scripts/lpanel-activate" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -L "$PREFIX/current" && -x /usr/local/sbin/lpanel-activate ]] &&
+      grep -Fxq '# lpanel-maintenance-switch-v1' /usr/local/sbin/lpanel-activate; then
+    ACTIVATE_INSTALLED=1
+    return 0
+  fi
+  die "release must include a maintenance-capable activator"
+}
+
+activate_release() {
+  local driver="$RELEASE_DIR/scripts/lpanel-activate"
+  if [[ $ACTIVATE_INSTALLED -eq 1 ]]; then driver=/usr/local/sbin/lpanel-activate; fi
+  "$driver" --first-install "$RELEASE_DIR"
 }
 
 publish_release() {
@@ -1445,6 +1513,7 @@ panel_main() {
     license_activate
   fi
 
+  select_activation_driver
   publish_release
   install_packages
   SERVER_FP="$(server_fingerprint)"
@@ -1461,7 +1530,7 @@ panel_main() {
   install_panel_license
 
   info "Activating Lpanel $REL_VERSION"
-  if ! "$RELEASE_DIR/scripts/lpanel-activate" --first-install "$RELEASE_DIR" 2>&1 | tee -a "$LOG/install.log"; then
+  if ! activate_release 2>&1 | tee -a "$LOG/install.log"; then
     die "activation failed (see $LOG/install.log)"
   fi
 
@@ -1491,10 +1560,11 @@ ensure_bootstrap_tools() {
   command -v jq >/dev/null      || need+=(jq)
   command -v openssl >/dev/null || need+=(openssl)
   command -v python3 >/dev/null || need+=(python3)
-  if [[ -n "$LPANEL_PUBKEY" || -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
+  if [[ $ALLOW_UNSIGNED -eq 0 || -n "$LPANEL_PUBKEY" || -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
     command -v minisign >/dev/null || need+=(minisign)
   fi
   if [[ ${#need[@]} -gt 0 ]]; then
+    install -d -m 0750 "$LOG"
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates "${need[@]}" >>"$LOG/install.log" 2>&1
   fi
@@ -1545,7 +1615,7 @@ node_ask_questions() {
   local interactive=0
   [[ -z "$PANEL_URL" || -z "$JOIN_TOKEN" ]] && interactive=1
   if [[ $interactive -eq 1 ]]; then
-    have_tty || die "no terminal available; pass --panel-url and --join-token"
+    have_tty || die "no terminal available; pass --panel-url and --join-token-stdin"
     printf '\n%sNode app server setup%s — first create a join token in your panel:\n' "$C_BOLD" "$C_RESET" >"$TTY"
     printf 'Admin → Servers → Add server. The token is valid for 1 hour and works once.\n' >"$TTY"
   fi
@@ -1778,8 +1848,8 @@ node_join() {
     openssl req -new -key "$d/node.key" -subj "/CN=lpanel-node-$NODE_NAME" -out "$d/node.csr"
   )
   join_dir="$(mktemp -d)"; resp="$join_dir/resp.json"
-  body="$(jq -n \
-    --arg token "$JOIN_TOKEN" --arg csr "$(cat "$d/node.csr")" --arg name "$NODE_NAME" \
+  body="$(printf '%s' "$JOIN_TOKEN" | jq -Rs \
+    --arg csr "$(cat "$d/node.csr")" --arg name "$NODE_NAME" \
     --arg hostname "$(hostname -f 2>/dev/null || hostname)" \
     --arg network "$NODE_NETWORK" --arg address "$NODE_ADDRESS" \
     --argjson port "$NODE_AGENT_PORT" --argjson proxy_port "$NODE_PROXY_PORT" \
@@ -1787,12 +1857,13 @@ node_join() {
     --arg types "$SERVER_TYPES" \
     --arg os "$OS_ID $OS_VER" --arg arch "$ARCH" --arg version "$REL_VERSION" \
     --argjson cpus "$(nproc)" --argjson mem_mb "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)" \
-    '{token:$token, csr_pem:$csr, name:$name, hostname:$hostname, types:($types | split(" ")),
+    '{token:., csr_pem:$csr, name:$name, hostname:$hostname, types:($types | split(" ")),
       network:$network, address:$address,
       port:$port, proxy_port:$proxy_port, ingress:$ingress, public_ip:$public_ip,
       private_ips:($private_ips | split(" ") | map(select(length > 0))),
       os:$os, arch:$arch, version:$version, cpus:$cpus, memory_mb:$mem_mb}')"
 
+  install -m 0600 -- /dev/null "$resp"
   code="$(panel_curl -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
            --data-binary @- "$PANEL_URL/api/nodes/join" <<<"$body")" || die "could not contact the panel during join"
   if [[ "$code" != 200 && "$code" != 201 ]]; then
@@ -1845,7 +1916,7 @@ LPANEL_NODE_ADDRESS="$NODE_ADDRESS"
 LPANEL_NODE_LISTEN="$NODE_ADDRESS:$NODE_AGENT_PORT"
 LPANEL_NODE_PROXY_PORT="$NODE_PROXY_PORT"
 LPANEL_NODE_INGRESS="$NODE_INGRESS"
-LPANEL_NODE_HEALTH_LISTEN="127.0.0.1:7444"
+LPANEL_NODE_HEALTH_LISTEN="127.0.0.1:743"
 LPANEL_NODE_PKI="$ETC/pki"
 LPANEL_NODE_APPS_DIR="/srv/lpanel-apps"
 LPANEL_NODE_RUNTIMES_DIR="$PREFIX/runtimes"
@@ -1865,7 +1936,7 @@ node_wait_online() {
   info "Waiting for the panel to connect to $NODE_ADDRESS:$NODE_AGENT_PORT (heartbeat)"
   local i resp st err=""
   for i in $(seq 1 40); do
-    resp="$(panel_curl -f -H "Authorization: Bearer $INSTALL_SECRET" "$PANEL_URL/api/nodes/join/status" 2>/dev/null || true)"
+    resp="$(printf 'Authorization: Bearer %s\n' "$INSTALL_SECRET" | panel_curl -f -H @- "$PANEL_URL/api/nodes/join/status" 2>/dev/null || true)"
     st="$(jq -r '.status // empty' <<<"$resp" 2>/dev/null || true)"
     err="$(jq -r '.last_error // empty' <<<"$resp" 2>/dev/null || true)"
     if [[ "$st" == online ]]; then ok "the panel reached this server — heartbeat is working"; return 0; fi
@@ -1913,6 +1984,7 @@ node_main() {
   fi
   [[ "$REL_VERSION" == "$PANEL_VERSION" ]] || warn "installing $REL_VERSION while the panel runs $PANEL_VERSION"
 
+  select_activation_driver
   publish_release
   node_install_packages
   node_setup_base
@@ -1921,7 +1993,7 @@ node_main() {
   node_write_config
 
   info "Activating the node agent $REL_VERSION"
-  if ! "$RELEASE_DIR/scripts/lpanel-activate" --first-install "$RELEASE_DIR" 2>&1 | tee -a "$LOG/install.log"; then
+  if ! activate_release 2>&1 | tee -a "$LOG/install.log"; then
     die "activation failed (see $LOG/install.log)"
   fi
   systemctl enable --now lpanel-update.timer >/dev/null 2>&1
@@ -1934,6 +2006,7 @@ main() {
   preflight
   choose_role
   if [[ -n "$LOCAL_RELEASE" ]]; then
+    ensure_bootstrap_tools
     resolve_release
     download_and_verify
   fi

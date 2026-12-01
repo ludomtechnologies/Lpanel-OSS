@@ -193,22 +193,22 @@ def serve() -> None:
     except (OSError, RuntimeError) as exc:
         raise _fail(f"Could not start the API. {exc}") from None
     settings = Settings()
-    host, _, port = settings.api_listen.rpartition(":")
-    if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
-        raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
-    host = host.removeprefix("[").removesuffix("]")
     application = create_app(settings)
     proxy_path = settings.api_proxy_socket
     if proxy_path is None:
+        host, _, port = settings.api_listen.rpartition(":")
+        if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
+            raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
+        host = host.removeprefix("[").removesuffix("]")
         uvicorn.run(application, host=host, port=int(port), proxy_headers=False)
         return
     if not proxy_path.is_absolute():
         raise typer.BadParameter("LPANEL_API_PROXY_SOCKET must be an absolute path")
 
-    config = uvicorn.Config(application, host=host, port=int(port), proxy_headers=False)
-    with config.bind_socket() as tcp, socket.socket(socket.AF_UNIX) as proxy:
+    config = uvicorn.Config(application, proxy_headers=False)
+    with socket.socket(socket.AF_UNIX) as proxy:
         # The service owns the runtime directory. Start with an owner-only
-        # socket and grant nginx workers access before starting either listener.
+        # socket and grant nginx workers access before starting the listener.
         old_umask = os.umask(0o177)
         try:
             proxy.bind(os.fspath(proxy_path))
@@ -217,7 +217,7 @@ def serve() -> None:
         try:
             os.chown(proxy_path, -1, grp.getgrnam("lpanel-proxy").gr_gid)
             proxy_path.chmod(0o660)
-            uvicorn.Server(config).run(sockets=[proxy, tcp])
+            uvicorn.Server(config).run(sockets=[proxy])
         finally:
             proxy_path.unlink(missing_ok=True)
 

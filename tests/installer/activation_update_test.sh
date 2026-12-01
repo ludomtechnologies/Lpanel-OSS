@@ -32,7 +32,9 @@ for release in "$old" "$new"; do
   mkdir -p "$release"/{bin,api/wheels,web/admin,web/panel,web/landing,scripts,packaging/systemd/panel,venv/bin}
   touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
   printf '%s\n' "${release##*/}" >"$release/VERSION"
+  printf '1\n' >"$release/SCHEMA"
   mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
+  cp -a "$ROOT/packaging/activation" "$release/packaging/"
   cp "$ROOT/packaging/systemd/panel/"lpanel-{agent,api,phpmyadmin-storage,phpmyadmin-storage-rollback}.service "$release/packaging/systemd/panel/"
   sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
       "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
@@ -44,6 +46,13 @@ for release in "$old" "$new"; do
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-activate" >"$release/scripts/lpanel-activate"
+  sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
+      -e "s|^ETC=.*|ETC=$test_root/etc|" \
+      -e "s|^VAR=.*|VAR=$test_root/var/lpanel|" \
+      -e "s|^LOCK=.*|LOCK=$test_root/run/update.lock|" \
+      -e "s|^UNINSTALL_STATE=.*|UNINSTALL_STATE=$test_root/var/lpanel-uninstall|" \
+      -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
+      "$ROOT/scripts/lpanel-update" >"$release/scripts/lpanel-update"
   sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
       -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
       -e "s|/etc/php|$test_root/etc/php|" \
@@ -54,15 +63,22 @@ for release in "$old" "$new"; do
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$1" == db ]]
-if [[ "$2" != migrate ]]; then echo schema; exit; fi
-python3 - "${LPANEL_DB_URL#sqlite:///}" <<'PY'
+schema="$(<"${0%/*}/../../SCHEMA")"
+if [[ "$2" == heads ]]; then echo "$schema"; exit; fi
+python3 - "${LPANEL_DB_URL#sqlite:///}" "$2" "$schema" <<'PY'
 import sqlite3
 import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE IF NOT EXISTS version (name TEXT)")
-    db.execute("UPDATE version SET name = 'after update'")
+    if sys.argv[2] == "current":
+        print(db.execute("PRAGMA user_version").fetchone()[0])
+    else:
+        assert sys.argv[2] == "migrate"
+        db.execute("CREATE TABLE IF NOT EXISTS version (name TEXT)")
+        db.execute("UPDATE version SET name = 'after update'")
+        db.execute(f"PRAGMA user_version = {int(sys.argv[3])}")
 PY
+[[ "$2" == migrate ]] || exit 0
 if [[ -f "$ACTIVATION_TEST_ROOT/expire-during-migration" ]]; then
   touch "$ACTIVATION_TEST_ROOT/etc/clock-step"
 fi
@@ -82,9 +98,11 @@ STUB
       -e "s|/var/lib/lpanel/|$test_root/var/lpanel/|g" \
       -e "s|^UNINSTALL_STATE=.*|UNINSTALL_STATE=$test_root/var/lpanel-uninstall|" \
       -e "s|^ACME_ROOT=.*|ACME_ROOT=$test_root/acme-fs/var/lib/lpanel-acme|" \
+      -e "s|^LE=.*|LE=$test_root/letsencrypt/live|" \
+      -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
-  chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
+  chmod +x "$release/venv/bin/lpanel" "$release/scripts/"lpanel-{activate,system,update}
 done
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
@@ -112,6 +130,30 @@ set -euo pipefail
 [[ ! -e /proc/self/fd/8 && ! -e /proc/self/fd/9 ]]
 [[ ! -v LPANEL_ACTIVATION_RESULT ]]
 shift 3
+if [[ -f "$ACTIVATION_TEST_ROOT/fail-db-restore-sync" && "$3" == -c &&
+      "$4" == *'os.replace(replacement, target)'* ]]; then
+  exec /usr/bin/python3 -I -c '
+import errno
+import os
+from pathlib import Path
+import stat
+import sys
+
+script = sys.argv.pop(1)
+db = Path(sys.argv[1])
+Path(str(db) + "-shm").write_bytes(b"original sidecar")
+fsync = os.fsync
+
+def fail_directory_sync_once(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.fsync = fsync
+        raise OSError(errno.EIO, "injected SQLite restore sync failure")
+    fsync(fd)
+
+os.fsync = fail_directory_sync_once
+exec(script)
+' "${@:4}"
+fi
 exec "$@"
 STUB
 cat >"$test_root/bin/getent" <<'STUB'
@@ -145,11 +187,27 @@ cat >"$test_root/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
+guard="$ACTIVATION_TEST_ROOT/systemd/lpanel-api.service.d/50-lpanel-db-rollback.conf"
+loaded_guard="$ACTIVATION_TEST_ROOT/api-loaded-guard"
 case "$*" in
+  'show --property=MainPID,ActiveState,SubState lpanel-api.service')
+    if [[ -f "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]; then
+      printf 'MainPID=42\nActiveState=active\nSubState=running\n'
+    else
+      printf 'MainPID=0\nActiveState=failed\nSubState=failed\nExecMainStatus=203\n'
+    fi ;;
   'show --property=ActiveState --value nginx') printf 'active\n' ;;
+  'show --property=DropInPaths --value lpanel-api.service')
+    if [[ -f "$loaded_guard" ]]; then printf '%s\n' "$guard"; fi ;;
   'is-active --quiet nginx'|'stop nginx') ;;
   daemon-reload)
-    if [[ -f "$ACTIVATION_TEST_ROOT/fail-daemon-reload" ]]; then
+    if [[ -f "$guard" ]]; then
+      cp "$guard" "$loaded_guard"
+    else
+      rm -f "$loaded_guard"
+    fi
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-daemon-reload" ]] &&
+        grep -Fq 'ExecStartPre=' "$ACTIVATION_TEST_ROOT/systemd/nginx.service.d/50-lpanel-probe.conf"; then
       rm "$ACTIVATION_TEST_ROOT/fail-daemon-reload"
       exit 1
     fi ;;
@@ -199,17 +257,45 @@ case "$*" in
         start|restart)
           [[ -f "$file" ]]
           if [[ "$unit" == lpanel-api.service ]]; then
+            version="$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")"
+            if [[ -f "$loaded_guard" ]]; then
+              permission="$(sed -n 's/^ConditionPathExists=//p' "$loaded_guard")"
+              [[ -e "$permission" ]] || continue
+              maintenance_env="$(sed -n 's/^EnvironmentFile=//p' "$loaded_guard")"
+              grep -Fxq 'LPANEL_MAINTENANCE=1' "$maintenance_env"
+              if [[ -f "$ACTIVATION_TEST_ROOT/fail-api-start" ]] &&
+                  grep -Fxq "$version" "$ACTIVATION_TEST_ROOT/fail-api-start"; then
+                # Type=simple may report start success before ExecStart fails.
+                continue
+              fi
+            fi
             grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$file"
             [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]
             if [[ -f "$ACTIVATION_TEST_ROOT/expect-db-absent" ]]; then
               db="$ACTIVATION_TEST_ROOT/var/lpanel/panel.db"
               [[ ! -e "$db" && ! -e "$db-wal" && ! -e "$db-shm" && ! -e "$db-journal" ]]
             fi
+            if [[ ! -f "$loaded_guard" && -f "$ACTIVATION_TEST_ROOT/api-writes-on-start" ]] &&
+                grep -Fxq "$version" "$ACTIVATION_TEST_ROOT/api-writes-on-start"; then
+              python3 - "$ACTIVATION_TEST_ROOT/var/lpanel/panel.db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE version SET name = 'write after API startup'")
+PY
+              touch "$ACTIVATION_TEST_ROOT/api-write-accepted"
+            fi
+            if [[ ! -f "$loaded_guard" && -f "$ACTIVATION_TEST_ROOT/fail-api-after-commit" ]] &&
+                grep -Fxq "$version" "$ACTIVATION_TEST_ROOT/fail-api-after-commit"; then
+              exit 1
+            fi
           fi
           touch "$active" ;;
         stop)
           [[ -f "$file" || -f "$active" ]] || exit 5
           if [[ "$unit" == lpanel-api.service && -f "$ACTIVATION_TEST_ROOT/fail-recovery-stop" &&
+                -f "$ACTIVATION_TEST_ROOT/api-write-accepted" &&
                 "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]; then
             exit 1
           fi
@@ -238,6 +324,29 @@ if [[ "${!#}" == "$ACTIVATION_TEST_ROOT/var/lpanel-agent/update-backups/.last-sw
   touch "$ACTIVATION_TEST_ROOT/active/lpanel-added.timer" "$ACTIVATION_TEST_ROOT/enabled-runtime/lpanel-added.timer"
   exit 1
 fi
+if [[ "${!#}" == "$ACTIVATION_TEST_ROOT/opt" && -f "$ACTIVATION_TEST_ROOT/fail-final-link-sync" ]]; then
+  # Inject the first sync after the previous link changes.
+  if [[ "$(readlink "$ACTIVATION_TEST_ROOT/opt/previous")" == "$ACTIVATION_TEST_ROOT/opt/releases/1.2.3" ]]; then
+    rm "$ACTIVATION_TEST_ROOT/fail-final-link-sync"
+    systemctl start lpanel-api
+    if [[ -e "$ACTIVATION_TEST_ROOT/api-loaded-guard" &&
+          ! -e "$ACTIVATION_TEST_ROOT/api-write-accepted" ]]; then
+      touch "$ACTIVATION_TEST_ROOT/api-was-quiesced"
+    fi
+    exit 1
+  fi
+fi
+if [[ "${!#}" == "$ACTIVATION_TEST_ROOT/opt" && -f "$ACTIVATION_TEST_ROOT/fail-restore-link-sync" &&
+      "$(readlink "$ACTIVATION_TEST_ROOT/opt/previous")" == "$ACTIVATION_TEST_ROOT/opt/releases/1.2.4" ]]; then
+  rm "$ACTIVATION_TEST_ROOT/fail-restore-link-sync"
+  # An independent systemd start job must also be gated before commit.
+  systemctl start lpanel-api
+  if [[ -e "$ACTIVATION_TEST_ROOT/api-loaded-guard" &&
+        ! -e "$ACTIVATION_TEST_ROOT/api-write-accepted" ]]; then
+    touch "$ACTIVATION_TEST_ROOT/api-was-quiesced"
+  fi
+  exit 1
+fi
 exec /usr/bin/sync "$@"
 STUB
 cat >"$test_root/bin/mv" <<'STUB'
@@ -260,10 +369,21 @@ case "${!#}" in
   http://localhost/)
     [[ "$*" == *"--unix-socket $ACTIVATION_TEST_ROOT/run/lpanel-nginx/probe.sock"* ]]
     sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$ACTIVATION_TEST_ROOT/served-probe" ;;
-  http://127.0.0.1:8090/api/health)
+  http://127.0.0.1:8090/*)
+    touch "$ACTIVATION_TEST_ROOT/contacted-tcp-8090"
+    exit 1 ;;
+  http://localhost/api/health)
+    [[ " $* " == *' --unix-socket /run/lpanel-api/proxy.sock '* ]]
+    [[ -f "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]
+    while [[ "$1" != --dump-header ]]; do shift; done
+    : >"$2"
+    if [[ -f "$ACTIVATION_TEST_ROOT/api-loaded-guard" ]]; then
+      printf 'X-Lpanel-Maintenance: 1\r\n' >"$2"
+    fi
     if [[ -f "$ACTIVATION_TEST_ROOT/fail-loopback" && "$version" == 1.2.4 ]]; then exit 1; fi
     printf '{"status":"ok","version":"%s"}\n' "$version" ;;
   https://panel.example.test/api/health)
+    [[ -f "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]
     [[ "$*" == *'--resolve panel.example.test:443:127.0.0.1'* ]]
     [[ "$*" == *'--header Host: panel.example.test'* ]]
     cmp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe"
@@ -277,6 +397,11 @@ case "${!#}" in
     fi ;;
   *) exit 1 ;;
 esac
+STUB
+cat >"$test_root/bin/postconf" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == '-h smtpd_tls_cert_file' ]]
+printf '/etc/ssl/certs/ssl-cert-snakeoil.pem\n'
 STUB
 cat >"$test_root/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
@@ -344,6 +469,7 @@ import sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("CREATE TABLE version (name TEXT)")
     db.execute("INSERT INTO version VALUES ('before update')")
+    db.execute("PRAGMA user_version = 1")
 PY
 db_value() {
   python3 - "$1" <<'PY'
@@ -356,6 +482,11 @@ PY
 }
 
 activate() { bash "$new/scripts/lpanel-activate" "$@"; }
+update() {
+  local updater="$test_root/usr/local/sbin/lpanel-update"
+  if [[ ! -x "$updater" ]]; then updater="$prefix/current/scripts/lpanel-update"; fi
+  "$updater" "$@"
+}
 activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
 printf 'preserve this file\n' >"$test_root/protected/last-switch-db"
@@ -455,12 +586,16 @@ assert_retired_phpmyadmin_units() {
 }
 assert_retired_phpmyadmin_units
 [[ "$(grep -E '^stop (-- lpanel-phpmyadmin-update\.(timer|service)|lpanel-api)$' "$test_root/systemctl.calls")" == \
-   $'stop -- lpanel-phpmyadmin-update.timer\nstop -- lpanel-phpmyadmin-update.service\nstop lpanel-api' ]]
+   $'stop -- lpanel-phpmyadmin-update.timer\nstop -- lpanel-phpmyadmin-update.service\nstop lpanel-api\nstop lpanel-api' ]]
 flock -n "$state/license" true
 marker="$state/update-backups/last-switch-db"
-backup="$(cat "$marker")"
+release_marker="$marker-releases"
+mapfile -t backup_record <"$release_marker"
+backup="${backup_record[0]}"
+[[ "$(cat "$marker")" == "$backup" ]]
+[[ "${backup_record[1]}" == "$new" && "${backup_record[2]}" == "$old" ]]
 [[ "${backup%/*}" == "$state/update-backups" ]]
-[[ "$(stat -c '%a' "$state/update-backups" "$marker" "$backup")" == $'700\n600\n600' ]]
+[[ "$(stat -c '%a' "$state/update-backups" "$marker" "$release_marker" "$backup")" == $'700\n600\n600\n600' ]]
 [[ "$(db_value "$backup")" == 'before update' && "$(db_value "$db")" == 'after update' ]]
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 [[ -d "$test_root/acme-fs/var/lib/lpanel-acme/.well-known/acme-challenge" ]]
@@ -472,7 +607,8 @@ grep -Fxq 'After=lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-p
 grep -Fxq 'After=network.target mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 [[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
-[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\ndaemon-reload\nrestart nginx' ]]
+[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == \
+   $'daemon-reload\ndaemon-reload\ndaemon-reload\nrestart nginx\ndaemon-reload' ]]
 (
   flock -n 8
   "$test_root/usr/local/sbin/lpanel-system" recover-nginx --boot 8<&-
@@ -512,14 +648,71 @@ if activate --rollback --restore-db; then
 fi
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 mv "$marker.save" "$marker"
+cp "$marker" "$test_root/expected-marker"
+cp "$release_marker" "$test_root/expected-release-marker"
+printf '%s\n' "$backup" "$old" "$new" >"$release_marker"
+assert_incompatible 'does not identify the current release and requested rollback target'
+printf '%s\n' "$backup" >"$release_marker"
+assert_incompatible 'does not identify the current release and requested rollback target'
+cp "$test_root/expected-release-marker" "$release_marker"
+printf '%s\n' "$state/update-backups/panel-mismatched.db" >"$marker"
+assert_incompatible 'rollback database pointer does not match the recorded release pair'
+cp "$test_root/expected-marker" "$marker"
+
+touch "$test_root/fail-db-restore-sync"
+cp "$db" "$test_root/prior-db"
+if activate --rollback --restore-db >"$test_root/restore-output" 2>&1; then exit 1; fi
+grep -Fq 'injected SQLite restore sync failure' "$test_root/restore-output"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+cmp "$test_root/prior-db" "$db"
+[[ "$(cat "$db-shm")" == 'original sidecar' && -f "$test_root/active/lpanel-api.service" ]]
+rm "$test_root/fail-db-restore-sync" "$db-shm"
+
 touch "$test_root/refuse-during-rollback"
 result=0
 activate --rollback --restore-db || result=$?
 [[ $result == 11 && "$(readlink "$prefix/current")" == "$new" ]]
 [[ "$(readlink "$prefix/previous")" == "$old" && "$(db_value "$db")" == 'after update' ]]
 rm "$test_root/refuse-during-rollback" "$test_root/etc/license-status.json"
+rm "$old/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+
+# A failure at the last pre-commit sync must leave the target API and its
+# startup writers stopped, including when an independent start is attempted.
+touch "$test_root/fail-restore-link-sync"
+printf '1.2.3\n' >"$test_root/api-writes-on-start"
+if update --rollback --restore-db >"$test_root/link-output" 2>&1; then exit 1; fi
+[[ -f "$test_root/api-was-quiesced" && ! -e "$test_root/api-write-accepted" ]]
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+[[ "$(db_value "$db")" == 'after update' && -f "$test_root/active/lpanel-api.service" ]]
+[[ ! -e "$prefix/releases/.pending-update" ]]
+cmp "$test_root/expected-marker" "$marker"
+cmp "$test_root/expected-release-marker" "$release_marker"
+rm "$test_root/api-was-quiesced"
+
+# The links and restored DB are prepared, but systemd rejects the target
+# start with 203/EXEC after systemctl has reported success. Recover the prior release and DB.
+printf '1.2.3\n' >"$test_root/fail-api-start"
+if update --rollback --restore-db >"$test_root/start-output" 2>&1; then exit 1; fi
+grep -Fq 'rolled back to 1.2.4' "$test_root/start-output"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+[[ "$(db_value "$db")" == 'after update' && -f "$test_root/active/lpanel-api.service" ]]
+[[ ! -e "$test_root/api-write-accepted" && ! -e "$test_root/api-loaded-guard" &&
+   ! -e "$prefix/releases/.pending-update" ]]
+cmp "$test_root/expected-marker" "$marker"
+cmp "$test_root/expected-release-marker" "$release_marker"
+rm "$test_root/fail-api-start" "$test_root/api-writes-on-start"
+
 activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+[[ "$(stat -c '%a' "$db")" == 600 ]]
+grep -Fxq '[Service]' "$unit"
+if grep -q '^ExecStartPre=' "$unit"; then exit 1; fi
+cp "$marker" "$test_root/expected-marker"
+cp "$release_marker" "$test_root/expected-release-marker"
+mapfile -t backup_record <"$release_marker"
+[[ "$(cat "$marker")" == "${backup_record[0]}" ]]
+[[ "${backup_record[1]}" == "$old" && "${backup_record[2]}" == "$new" ]]
+[[ "$(db_value "${backup_record[0]}")" == 'after update' ]]
 assert_retired_phpmyadmin_units
 [[ "$(cat "$test_root/protected/last-switch-db")" == 'preserve this file' ]]
 [[ "$(find "$test_root/protected" -mindepth 1 -printf '%f\n')" == last-switch-db ]]
@@ -532,7 +725,9 @@ assert_license_denied_at_switch() {
   [[ $result == 11 ]]
   [[ "$(cat "$activation_result")" == 'rolled_back 1.2.3' ]]
   [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
-  [[ ! -e "$prefix/current.new" && "$(cat "$marker")" == "$backup" ]]
+  [[ ! -e "$prefix/current.new" ]]
+  cmp "$test_root/expected-marker" "$marker"
+  cmp "$test_root/expected-release-marker" "$release_marker"
   grep -Fxq 'stop lpanel-api' "$test_root/systemctl.calls"
   grep -Fxq 'restart lpanel-api.service' "$test_root/systemctl.calls"
   if grep -Eq '^enable --now |^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; then exit 1; fi
@@ -587,7 +782,9 @@ for scenario in restored stuck; do
     exit 1
   fi
   [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
-  [[ "$(cat "$marker")" == "$backup" && "$(db_value "$db")" == 'before update' ]]
+  cmp "$test_root/expected-marker" "$marker"
+  cmp "$test_root/expected-release-marker" "$release_marker"
+  [[ "$(db_value "$db")" == 'before update' ]]
   cmp "$test_root/prior-api-unit" "$test_root/systemd/lpanel-api.service"
   [[ -f "$test_root/enabled-runtime/lpanel-api.service" && ! -e "$test_root/enabled/lpanel-api.service" ]]
   [[ -f "$test_root/active/lpanel-api.service" ]]
@@ -609,6 +806,17 @@ for scenario in restored stuck; do
   fi
 done
 rm "$test_root/stuck-timer" "$test_root/active/lpanel-added.timer" "$new_units/"lpanel-added.{timer,service}
+
+touch "$test_root/fail-final-link-sync"
+printf '1.2.4\n' >"$test_root/api-writes-on-start"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new" >"$test_root/link-output" 2>&1; then exit 1; fi
+[[ ! -e "$test_root/fail-final-link-sync" && "$(cat "$activation_result")" == 'rolled_back 1.2.3' ]]
+[[ -f "$test_root/api-was-quiesced" && ! -e "$test_root/api-write-accepted" ]]
+[[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
+cmp "$test_root/expected-marker" "$marker"
+cmp "$test_root/expected-release-marker" "$release_marker"
+[[ "$(db_value "$db")" == 'before update' ]]
+rm "$activation_result" "$test_root/api-was-quiesced" "$test_root/api-writes-on-start"
 
 # Both releases can switch back when the target advertises format support.
 printf 'suspension page\n' >"$sites/example.com.conf"
@@ -632,50 +840,15 @@ fi
 if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; then exit 1; fi
 cmp "$test_root/etc/nginx/lpanel/nginx-probe.conf" "$test_root/served-probe"
 
-# The generation probe and direct API can be healthy even when nginx cannot
-# connect to the API socket. Restore the release, DB and live vhost on 502.
-panel_vhost="$test_root/etc/nginx/conf.d/lpanel-panel.conf"
-printf '# prior vhost\n' >>"$panel_vhost"
-cp "$panel_vhost" "$test_root/prior-panel-vhost"
-cp "$test_root/served-probe" "$test_root/prior-served-probe"
-printf '1.2.3\n' >"$test_root/fail-proxy"
-if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then
-  echo 'activation accepted an unreachable nginx upstream' >&2
-  exit 1
-fi
-grep -Fq 'nginx panel API health check failed (last HTTP status 502)' "$test_root/proxy-output"
-if ! grep -Fq 'rolled back to 1.2.4' "$test_root/proxy-output"; then
-  cat "$test_root/proxy-output" >&2
-  exit 1
-fi
-[[ "$(cat "$activation_result")" == 'rolled_back 1.2.4' ]]
-[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
-[[ ! -e "$state/transactions/system-nginx.restart" ]]
-cmp "$test_root/prior-panel-vhost" "$panel_vhost"
-cmp "$test_root/prior-served-probe" "$test_root/served-probe"
-
-# A restored symlink alone cannot confirm that the previous API is healthy.
-rm "$activation_result"
-touch "$test_root/fail-loopback"
-if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
-grep -Fq 'could not verify the health of 1.2.4' "$test_root/proxy-output"
-[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$activation_result" ]]
-rm "$test_root/fail-loopback"
-
+printf '1.2.3\n' >"$test_root/fail-api-start"
 # The loopback API may be healthy while nginx still returns 502.
-printf '1.2.4\n' >>"$test_root/fail-proxy"
+printf '1.2.4\n' >"$test_root/fail-proxy"
 if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
 grep -Fq 'could not verify the restored panel through nginx' "$test_root/proxy-output"
 [[ "$(readlink "$prefix/current")" == "$new" && ! -e "$activation_result" ]]
 
-# Recovery can also stop before restoring the previous release link.
-touch "$test_root/fail-recovery-stop"
-if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
-grep -Fq 'could not stop the API before recovery' "$test_root/proxy-output"
-[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$activation_result" ]]
-
 # First install has no API unit for systemctl to stop before migration.
-rm -f "$test_root/fail-recovery-stop" "$test_root/fail-proxy" "$prefix/current" "$prefix/previous" "$marker"
+rm -f "$test_root/fail-api-start" "$test_root/fail-proxy" "$prefix/current" "$prefix/previous" "$marker" "$release_marker"
 rm -f "$test_root/"{systemd,active,enabled,enabled-runtime}/lpanel-{api,agent}.service
 : >"$test_root/systemctl.calls"
 rm -f "$db"
@@ -687,5 +860,68 @@ LPANEL_ACTIVATION_RESULT="$activation_result" activate --first-install "$new" ||
 rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
 activate --first-install "$new"
 [[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/active/lpanel-api.service" ]]
-if grep -Fxq 'stop lpanel-api' "$test_root/systemctl.calls"; then exit 1; fi
+[[ "$(grep -cFx 'stop lpanel-api' "$test_root/systemctl.calls")" == 1 ]]
+
+# The old activator has no maintenance handshake. The pinned driver handles both directions.
+sed -i '/^# lpanel-maintenance-switch-v1$/d' "$old/scripts/lpanel-activate"
+sed -i '/^# lpanel-api-maintenance-v1$/d' "$old/packaging/systemd/panel/lpanel-api.service"
+
+# Set up two releases with different schema revisions and let each installed
+# activator handle its own direction of the trip through the updater.
+ln -sfn "$old" "$prefix/current"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO version VALUES ('before cross-version rollback')")
+PY
+printf '2\n' >"$new/SCHEMA"
+activate "$new"
+if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
+grep -Fq 'the database schema changed' "$test_root/schema-output"
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
+[[ "$(LPANEL_DB_URL="sqlite:///$db" "$old/venv/bin/lpanel" db current)" == 1 ]]
+if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
+grep -Fq 'the database schema changed' "$test_root/schema-output"
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+[[ "$(LPANEL_DB_URL="sqlite:///$db" "$new/venv/bin/lpanel" db current)" == 2 ]]
+[[ ! -e "$prefix/releases/.pending-update" ]]
+
+# A legacy-readable pointer may be the only marker after a pre-H4a update.
+[[ "$(wc -l <"$marker")" == 1 ]]
+rm "$release_marker"
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$old" ]]
+[[ -f "$test_root/systemd/lpanel-api.service.d/40-lpanel-legacy-api.conf" ]]
+grep -Fq 'recover-nginx --boot' "$unit"
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$new" ]]
+[[ ! -e "$test_root/systemd/lpanel-api.service.d/40-lpanel-legacy-api.conf" ]]
+
+# A healthy Unix socket is insufficient when nginx returns 502.
+printf '1.2.3\n' >"$test_root/api-writes-on-start"
+printf '1.2.3\n' >"$test_root/fail-proxy"
+cp "$test_root/etc/nginx/conf.d/lpanel-panel.conf" "$test_root/prior-panel-nginx"
+cp "$test_root/served-probe" "$test_root/prior-served-probe"
+before_value="$(db_value "$db")"
+if update --rollback --restore-db >"$test_root/proxy-output" 2>&1; then exit 1; fi
+grep -Fq 'nginx panel API health check failed (last HTTP status 502)' "$test_root/proxy-output"
+[[ ! -e "$test_root/api-write-accepted" && "$(db_value "$db")" == "$before_value" ]]
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+[[ ! -e "$prefix/releases/.pending-update" && ! -e "$test_root/api-loaded-guard" ]]
+cmp "$test_root/prior-panel-nginx" "$test_root/etc/nginx/conf.d/lpanel-panel.conf"
+cmp "$test_root/prior-served-probe" "$test_root/served-probe"
+rm "$test_root/fail-proxy"
+
+# A failure after committing retains the selected release and any accepted writes.
+printf '1.2.3\n' >"$test_root/fail-api-after-commit"
+if update --rollback --restore-db >"$test_root/post-commit-output" 2>&1; then exit 1; fi
+[[ -f "$test_root/api-write-accepted" && "$(db_value "$db")" == 'write after API startup' ]]
+[[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
+[[ ! -e "$prefix/releases/.pending-update" && ! -e "$test_root/contacted-tcp-8090" ]]
+jq -e '.state == "needs_attention" and .current == "1.2.3"' "$test_root/var/lpanel/update-status.json" >/dev/null
+
 printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'

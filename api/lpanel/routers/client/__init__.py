@@ -39,6 +39,11 @@ def me(user: Client) -> UserView:
     return UserView.model_validate(user)
 
 
+@router.get("/phpmyadmin-auth", include_in_schema=False)
+def phpmyadmin_auth(user: Client) -> Response:
+    return Response(status_code=204, headers={"X-Lpanel-Client": str(user.id)})
+
+
 @router.get("/profile")
 def get_profile(current: Authenticated, user: Client) -> ClientProfileView:
     return ClientProfileView(

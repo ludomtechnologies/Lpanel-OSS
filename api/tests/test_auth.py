@@ -317,12 +317,12 @@ def test_login_rate_limit_per_ip(
         assert len(db.scalars(select(AuthAttempt)).all()) == 10
 
 
-def test_installed_proxy_and_health_listeners(
+def test_installed_api_only_listens_on_the_proxy_socket(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proxy_socket = tmp_path / "api.sock"
     monkeypatch.setenv("LPANEL_API_PROXY_SOCKET", str(proxy_socket))
-    monkeypatch.setenv("LPANEL_API_LISTEN", "127.0.0.1:0")
+    monkeypatch.setenv("LPANEL_API_LISTEN", "ignored-for-installed-panels")
     monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
     monkeypatch.setenv("LPANEL_ADMIN_DOMAIN", settings.admin_domain)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
@@ -342,22 +342,18 @@ def test_installed_proxy_and_health_listeners(
                         await task
                         pytest.fail("server exited before startup")
                     await asyncio.sleep(0.01)
-                port = sockets[1].getsockname()[1]
                 forwarded = {
                     "Host": settings.admin_domain,
                     "X-Real-IP": "192.0.2.10",
                     "X-Forwarded-For": "192.0.2.99",
                 }
-                async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as direct:
-                    assert (await direct.get("/api/health")).status_code == 200
-                    response = await direct.post(
-                        "/api/auth/login", headers=forwarded, json={}
-                    )
-                    assert response.status_code == 403
                 async with AsyncClient(
                     base_url=f"http://{settings.admin_domain}",
                     transport=AsyncHTTPTransport(uds=str(proxy_socket)),
                 ) as proxy:
+                    assert (
+                        await proxy.get("/api/health", headers=forwarded)
+                    ).status_code == 200
                     assert (await proxy.get("/api/auth/csrf")).status_code == 400
                     response = await proxy.get("/api/auth/csrf", headers=forwarded)
                     assert response.status_code == 200
@@ -389,6 +385,7 @@ def test_installed_proxy_and_health_listeners(
 
     def run(server: uvicorn.Server, sockets: list[socket.socket]) -> None:
         assert not server.config.proxy_headers
+        assert [listener.family for listener in sockets] == [socket.AF_UNIX]
         assert stat.S_IMODE(proxy_socket.stat().st_mode) == 0o660
         assert proxy_socket.stat().st_gid == os.getgid()
         asyncio.run(check(server, sockets))

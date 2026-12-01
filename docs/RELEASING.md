@@ -1,22 +1,18 @@
 # Releasing Lpanel (and how auto-update works)
 
-Every GitHub release is an update. Servers check once a day (`lpanel-update.timer`, around 03:00–06:00 server time), download the release for their CPU, verify it, and switch to it with automatic rollback if the new version doesn't come up healthy.
+Every GitHub release is an update. Servers check once a day (`lpanel-update.timer`, around 03:00–06:00 server time), download the release for their CPU, verify it, and switch to it. Activation rolls back when it can safely restore the previous release.
 
-## One-time setup: release signing key (strongly recommended)
+## Release signing setup
 
-Without a signature, anyone who gets write access to the repo (a stolen token, a compromised account) can push root code to every server. Sign releases:
+Release publishing, installation and updates require a minisign signature. Generate the key on the owner's workstation.
 
 ```bash
-# on your own machine, NOT on a server
-minisign -G -W -p lpanel.pub -s lpanel.key      # -W = no password, so CI can sign
+minisign -G -W -p lpanel.pub -s lpanel.key
 ```
 
-1. GitHub → repo **Settings → Secrets and variables → Actions → New repository secret**
-   Name `MINISIGN_KEY`, value: the full contents of `lpanel.key`.
-2. Copy the **second line** of `lpanel.pub` (the one starting with `RW…`) into `LPANEL_PUBKEY=""` near the top of `install.sh`, then commit.
-3. Keep `lpanel.key` backed up offline. If it leaks, generate a new key, update both places, and reinstall `/etc/lpanel/release.pub` on existing servers.
+Replace the placeholder at `packaging/release.pub` with the complete public file. Save the contents of `lpanel.key` in the GitHub Actions repository secret `MINISIGN_KEY` and keep an offline backup. The workflow verifies the signed manifest against the public key and embeds that key in the standalone installer. Provision existing servers with the trusted public key at `/etc/lpanel/release.pub` and install `minisign` before their first signed update. Key changes require securely provisioning the replacement public key on those servers.
 
-Servers installed with a key **refuse unsigned or wrongly signed releases**. Servers installed without a key only check SHA-256 checksums.
+For a deliberately unsigned development release, give the installer or updater `--allow-unsigned` for that invocation. The tool logs the exception and still checks SHA-256. A supplied signature must verify.
 
 ## Cutting a release
 
@@ -30,7 +26,7 @@ The `Release` workflow then:
 1. checks the tag is semver,
 2. builds and tests the web app, then the agent and API on amd64 and arm64 runners,
 3. uses the packaged Python interpreter and API wheels offline and runs `lpanel db migrate` twice against a temporary SQLite database on each architecture before uploading its tarball,
-4. writes `SHA256SUMS` (also covering `install.sh`) and signs it if `MINISIGN_KEY` is set,
+4. writes `SHA256SUMS` (also covering `install.sh`) and signs it with `MINISIGN_KEY`,
 5. publishes the GitHub release with generated notes.
 
 | Tag | Release type | Who gets it automatically |
@@ -73,14 +69,14 @@ The release builder pins the CPython build and SHA-256 digest for each architect
 
 ## Install or update from local media
 
-Copy the release tarball for the server's CPU and its `SHA256SUMS` into the same directory. Keep the original `lpanel-VERSION-linux-ARCH.tar.gz` filename. If the installer or server has a release signing key configured, also copy the matching `SHA256SUMS.minisig`. For an unsigned test build, generate the manifest in the output directory with `sha256sum lpanel-0.1.0-beta.1-linux-amd64.tar.gz > SHA256SUMS`.
+Copy the release tarball, its `SHA256SUMS` and `SHA256SUMS.minisig` into a root-owned directory. The directory and files must be writable only by root. Keep the original `lpanel-VERSION-linux-ARCH.tar.gz` filename. For an unsigned fixture, generate `SHA256SUMS` with `sha256sum` and pass `--allow-unsigned`.
 
 ```bash
 sudo bash install.sh --local-release /mnt/releases/lpanel-0.1.0-beta.1-linux-amd64.tar.gz
 sudo lpanel-update --local /mnt/releases/lpanel-0.1.0-beta.2-linux-amd64.tar.gz
 ```
 
-These commands verify the archive and check its role-specific layout in a private staging directory before applying host configuration or enrolling a node. On a fresh install with signing enabled, `minisign` must already be available so the installer can verify the signature before installing packages.
+These commands verify the archive and check its role-specific layout in a private staging directory before applying host configuration or enrolling a node. The installer uses `minisign` to verify signed media before applying host configuration.
 
 Local panel installs and updates require a release with bundled Python and the offline preflight check. The preflight installs the packaged wheels in a scratch environment and checks that the CLI can read the shipped migration head. Package installation, license activation and node enrollment still need their usual services. The optional author portal setup still fetches its own repository.
 
@@ -97,23 +93,27 @@ Rotate in order: generate a new portal key without changing the signer → ship 
 ## What happens on a server during an update
 
 1. `lpanel-update` looks up the newest release on the server's channel and compares semver.
-2. It downloads the tarball and `SHA256SUMS`, verifies the signature (if the server has a key) and the checksum, and rejects unsafe archive paths.
+2. It downloads the tarball and `SHA256SUMS`, verifies the signature and the checksum, and rejects unsafe archive paths.
 3. It extracts the candidate in a private directory, sets root ownership and removes group and world write permissions, then checks the layout of local media. It publishes the candidate under `/opt/lpanel/releases/` and uses a separate directory if either release link refers to the version path or it already exists.
-4. `lpanel-activate` builds the panel venv offline and snapshots the systemd units. Immediately before the first live change it records `.pending-update`. It then stops the panel API, backs up SQLite, migrates the DB, switches `current`, installs units, restarts services, and verifies the new release's health. Local updates of older node builds can use the installed activator to perform this sequence. Older GitHub releases without this recovery protocol get the marker at handoff to their activator.
-5. If activation fails, it attempts to restore the DB, switch `current` back, and restart the old version. After a verified rollback, it removes the failed candidate and that attempt's database backup.
+4. The activator builds the venv offline, snapshots units and records `.pending-update`. It stops the API, snapshots SQLite, migrates or restores the database, and starts the candidate API with `LPANEL_MAINTENANCE=1`. Health and read-only routes remain available, and write requests return 503 while background workers are idle.
+5. Activation checks the service PID and version through its Unix socket and through nginx. The nginx recovery journal retains the old configuration until the database metadata, links and timers are synced. The journal's durable commit decision authorizes the normal API restart. Earlier failures restore the previous release, database, nginx configuration and units. Later failures report `needs_attention` and retain the committed release and database.
 6. It keeps the last 3 releases and the last 10 DB backups.
 
 Panel updates require a valid signed token for the configured server fingerprint. The privileged checker applies portal refusals and signed subscription grace when deciding whether updates are allowed. The updater holds the agent's configuration lock through activation, and unresolved recovery guards block activation. Panel releases must check the license before migration and recheck it under the license lock at the release switch. If the final check denies the switch, activation restores the existing database or removes the database that migration created.
 
-Panel DB backups and the rollback marker are stored in `/var/lib/lpanel-agent/update-backups/`. A rollback with `--restore-db` requires a backup recorded there. Panel targets must support the shared activation lock.
+Panel DB backups are stored in `/var/lib/lpanel-agent/update-backups/`. The single-line `last-switch-db` marker remains readable by earlier releases. The `last-switch-db-releases` marker binds that backup to both release paths, including builds with the same version. If only the legacy marker exists, activation verifies the restored Alembic revision before allowing the switch to commit. The installed updater retains the maintenance-capable driver when selecting a legacy release.
 
-Preflight failures report `blocked` and leave the updater ready for another attempt. If activation is interrupted after the marker is written or rollback cannot be verified, `/opt/lpanel/releases/.pending-update` points to the retained candidate and blocks new updates. After a verified rollback, a crash between removing the candidate and clearing the marker can leave a dangling symlink. Inspect the update logs and the `current` and `previous` links, recover the host if necessary, and verify service health before removing the pending-update symlink. Keep any release referenced by `current` or `previous`.
+If a switch is interrupted with the systemd drop-in `50-lpanel-db-rollback.conf` present, inspect the nginx recovery journal's `decision` before handling the database. A committed decision retains the selected database. With the selected configuration and units verified, remove the drop-in, run `systemctl daemon-reload`, and start the API normally. Verify nginx health before clearing pending update state.
 
-The admin panel can show `/var/lib/lpanel/update-status.json`. If publishing final status fails after activation or rollback succeeds, the updater logs the publication error and exits successfully.
+Preflight failures report `blocked` and leave the updater ready for another attempt. If a release switch is interrupted after the marker is written or rollback cannot be verified, `/opt/lpanel/releases/.pending-update` points to the retained target and blocks new switches. The updater clears the marker before discarding a candidate after verified recovery. To resolve a pending switch, inspect the update logs and the `current` and `previous` links, recover the host if necessary, and verify service health before removing the pending-update symlink. Keep any release referenced by `current` or `previous`.
+
+Existing panels with phpMyAdmin need the nginx Lua module loaded before activation can verify the handler. Fresh panel installations include the distro package `libnginx-mod-http-lua`. Check that Nginx lists it in `nginx -T` before updating an existing phpMyAdmin panel.
+
+The admin panel can show `/var/lib/lpanel/update-status.json`. The updater logs publication failures and preserves the result of the check or release switch.
 
 ## Node app servers
 
-Nodes don't follow a channel. Their `lpanel-update` asks the panel which version it runs (`GET /api/health`) and installs exactly that version, including a downgrade if the panel rolled back. After the panel updates, it also tells online nodes to update right away (M10). A node only swaps the `lpanel-node` binary, firewall script and units, and health-checks `http://127.0.0.1:7444/health`. Client apps keep running during a node update.
+Nodes don't follow a channel. Their `lpanel-update` asks the panel which version it runs (`GET /api/health`) and installs exactly that version, including a downgrade if the panel rolled back. After the panel updates, it also tells online nodes to update right away (M10). A node only swaps the `lpanel-node` binary, firewall script and units, and health-checks `http://127.0.0.1:743/health`. Client apps keep running during a node update.
 
 ## Pulling a bad release
 

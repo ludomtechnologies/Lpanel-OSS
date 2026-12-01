@@ -29,7 +29,9 @@ def create_app(
     job_handlers: Mapping[str, JobHandler] | None = None,
 ) -> FastAPI:
     settings = Settings() if settings is None else settings
-    engine = create_db_engine(settings.db_url)
+    engine = create_db_engine(
+        settings.db_url, mode="ro" if settings.maintenance else "rw"
+    )
     database_path = db_path(settings.db_url)
     agent = AgentClient(settings.agent_socket)
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
@@ -46,6 +48,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if settings.maintenance:
+            yield
+            return
         stop = asyncio.Event()
         worker = asyncio.create_task(
             run_worker(
@@ -116,7 +121,10 @@ def create_app(
         return response
 
     app.add_middleware(
-        PanelIngress, proxy_socket=settings.api_proxy_socket, engine=engine
+        PanelIngress,
+        proxy_socket=settings.api_proxy_socket,
+        engine=engine,
+        maintenance=settings.maintenance,
     )
 
     @app.exception_handler(LicenseRestricted)
@@ -156,7 +164,9 @@ def create_app(
         )
 
     @app.get("/api/health")
-    def health() -> dict[str, str]:
+    def health(response: Response) -> dict[str, str]:
+        if settings.maintenance:
+            response.headers["X-Lpanel-Maintenance"] = "1"
         return {"status": "ok", "version": release_version()}
 
     return app

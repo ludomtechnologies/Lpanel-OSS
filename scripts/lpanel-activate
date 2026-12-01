@@ -2,6 +2,7 @@
 # lpanel-license-switch-v1
 # lpanel-local-release-v2
 # lpanel-pending-update-v1
+# lpanel-maintenance-switch-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -21,6 +22,10 @@ ETC=/etc/lpanel
 SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
+API_SWITCH_GUARD="$SYSTEMD_DIR/lpanel-api.service.d/50-lpanel-db-rollback.conf"
+API_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-api.service.d/40-lpanel-legacy-api.conf"
+API_MAINTENANCE_ENV="$ETC/activation-maintenance.env"
+NODE_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-node.service.d/40-lpanel-health.conf"
 
 log()  { printf '[lpanel-activate] %s\n' "$*"; }
 blocked_result() {
@@ -137,7 +142,8 @@ ROLE="${LPANEL_ROLE:-panel}"
 DB_URL="${LPANEL_DB_URL:-}"
 DB_FILE="${DB_URL#sqlite:///}"
 if [[ "$ROLE" == panel ]]; then
-  HEALTH_URL="http://${LPANEL_API_LISTEN:-127.0.0.1:8090}/api/health"
+  HEALTH_URL=http://localhost/api/health
+  HEALTH_SOCKET="${LPANEL_API_PROXY_SOCKET:-/run/lpanel-api/proxy.sock}"
   script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
@@ -146,8 +152,15 @@ if [[ "$ROLE" == panel ]]; then
   . "$script_dir/lpanel-update-license"
   BACKUP_DIR="$AGENT_STATE/update-backups"
   private_state_dir "$BACKUP_DIR" || die "untrusted panel database backup directory"
+  [[ ! -e "$API_SWITCH_GUARD" && ! -L "$API_SWITCH_GUARD" ]] ||
+    die "a panel release switch needs recovery (see $API_SWITCH_GUARD)"
 else
-  HEALTH_URL="http://${LPANEL_NODE_HEALTH_LISTEN:-127.0.0.1:7444}/health"
+  HEALTH_LISTEN="${LPANEL_NODE_HEALTH_LISTEN:-127.0.0.1:743}"
+  if [[ "$HEALTH_LISTEN" == 127.0.0.1:7444 ]]; then HEALTH_LISTEN=127.0.0.1:743; fi
+  [[ "$HEALTH_LISTEN" =~ ^(127[.]0[.]0[.]1|\[::1\]):([0-9]{1,4})$ ]] &&
+    ((10#${BASH_REMATCH[2]} > 0 && 10#${BASH_REMATCH[2]} < 1024)) ||
+    die "node health must use a privileged loopback port"
+  HEALTH_URL="http://$HEALTH_LISTEN/health"
 fi
 
 current_dir()  { readlink -e "$PREFIX/current" 2>/dev/null || true; }
@@ -224,61 +237,180 @@ PY
   fi
 }
 
-restore_db() {
+trusted_backup() {
   local b="$1"
   [[ "$b" == "$BACKUP_DIR/"panel-*.db && "${b%/*}" == "$BACKUP_DIR" && ! -L "$b" && -f "$b" && -s "$b" ]] || {
     echo "no trusted pre-update database backup is available" >&2
     return 1
   }
-  log "restoring database from $b"
+}
+
+restore_activation_db() {
+  local backup="$1" input=/dev/null directory
+  if [[ -n "$backup" ]]; then
+    trusted_backup "$backup" || return 1
+    input="$backup"
+    log "restoring database from $backup"
+  else
+    directory="$(dirname -- "$DB_FILE")" || return 1
+    [[ -d "$directory" ]] || return 0
+  fi
   as_service_user /usr/bin/python3 -I -c '
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
 target = Path(sys.argv[1])
-fd, temporary = tempfile.mkstemp(prefix=".lpanel-restore-", dir=target.parent)
+install_backup = sys.argv[2] == "yes"
+paths = [target] + [target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+stage = Path(tempfile.mkdtemp(prefix=".lpanel-restore-", dir=target.parent))
+directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+changed = []
+keep_stage = False
 try:
-    with os.fdopen(fd, "wb") as dest:
-        shutil.copyfileobj(sys.stdin.buffer, dest)
-        dest.flush()
-        os.fsync(dest.fileno())
-    os.replace(temporary, target)
-    for suffix in ("-wal", "-shm", "-journal"):
-        Path(str(target) + suffix).unlink(missing_ok=True)
-    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    saved = {}
+    for index, path in enumerate(paths):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise OSError(f"not a regular SQLite file: {path}")
+        saved[path] = stage / str(index)
+        os.link(path, saved[path], follow_symlinks=False)
+    if install_backup:
+        replacement = stage / "replacement"
+        fd = os.open(replacement, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as dest:
+            shutil.copyfileobj(sys.stdin.buffer, dest)
+            dest.flush()
+            os.fsync(dest.fileno())
+    for sidecar in paths[1:]:
+        if sidecar in saved:
+            sidecar.unlink()
+            changed.append(sidecar)
+    if install_backup:
+        os.replace(replacement, target)
+        changed.append(target)
+    elif target in saved:
+        target.unlink()
+        changed.append(target)
+    os.fsync(directory)
+except OSError as error:
+    print(f"Could not restore the panel database: {error}", file=sys.stderr)
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+        for path in reversed(changed):
+            if path in saved:
+                os.replace(saved[path], path)
+            else:
+                path.unlink()
+        if changed:
+            os.fsync(directory)
+    except OSError as recovery_error:
+        keep_stage = True
+        print(f"Database recovery is incomplete. Saved files in {stage}: {recovery_error}", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(1)
 finally:
-    Path(temporary).unlink(missing_ok=True)
-' "$DB_FILE" <"$b"
+    os.close(directory)
+    if not keep_stage:
+        shutil.rmtree(stage, ignore_errors=True)
+' "$DB_FILE" "${backup:+yes}" <"$input"
 }
 
-restore_activation_db() {
-  if [[ -n "$1" ]]; then
-    restore_db "$1"
-  else
-    # An empty backup path records that migration started without a database.
-    local directory
-    directory="$(dirname -- "$DB_FILE")" || return 1
-    as_service_user rm -f -- "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal" &&
-      { [[ ! -d "$directory" ]] || as_service_user sync -- "$directory"; }
-  fi
-}
-
-record_backup() {
+write_backup_marker() {
+  local name="$1"
   local marker
-  marker="$(mktemp "$BACKUP_DIR/.last-switch-db.XXXXXX")" || return 1
-  if ! printf '%s\n' "$1" >"$marker" || ! sync -- "$marker" ||
-     ! mv -fT -- "$marker" "$BACKUP_DIR/last-switch-db"; then
+  marker="$(mktemp "$BACKUP_DIR/.$name.XXXXXX")" || return 1
+  if ! cat >"$marker" || ! sync -- "$marker" ||
+     ! mv -fT -- "$marker" "$BACKUP_DIR/$name"; then
     rm -f -- "$marker"
     return 1
   fi
   sync -- "$BACKUP_DIR"
+}
+
+stop_api() {
+  systemctl stop lpanel-api && [[ "$(unit_activity lpanel-api.service)" == stopped ]]
+}
+
+api_guard_loaded() {
+  local dropins
+  dropins="$(systemctl show --property=DropInPaths --value lpanel-api.service)" &&
+    [[ " $dropins " == *" $API_SWITCH_GUARD "* ]]
+}
+
+hold_api() {
+  local directory="${API_SWITCH_GUARD%/*}" temporary activity
+  mkdir -p -- "$directory" || return 1
+  [[ ! -L "$directory" && "$(stat -c %u -- "$directory")" == "$EUID" ]] || return 1
+  temporary="$(mktemp "$directory/.lpanel-db-rollback.XXXXXX")" || return 1
+  if ! printf 'LPANEL_MAINTENANCE=1\n' >"$API_MAINTENANCE_ENV" ||
+     ! sync -- "$API_MAINTENANCE_ENV" "$ETC" ||
+     ! printf '[Unit]\nConditionPathExists=%s\n[Service]\nEnvironmentFile=%s\n' \
+       "$unit_backup/api-permitted" "$API_MAINTENANCE_ENV" >"$temporary" ||
+     ! sync -- "$temporary" || ! mv -T -- "$temporary" "$API_SWITCH_GUARD"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+  api_held=1
+  sync -- "$directory" "$SYSTEMD_DIR" && systemctl daemon-reload || return 1
+  activity="$(unit_activity lpanel-api.service)" || return 1
+  if [[ "$activity" != stopped || "${previous_enablement[lpanel-api.service]:-absent}" != absent ]]; then
+    api_guard_loaded && stop_api || return 1
+  fi
+}
+
+quiesce_target_api() {
+  rm -f -- "$unit_backup/api-permitted" && sync -- "$unit_backup" || return 1
+  if [[ "$(unit_enablement lpanel-api.service)" == absent &&
+        "$(unit_activity lpanel-api.service)" == stopped ]]; then return 0; fi
+  stop_api
+}
+
+release_api() {
+  rm -- "$API_SWITCH_GUARD" && sync -- "${API_SWITCH_GUARD%/*}" &&
+    systemctl daemon-reload && rm -f -- "$API_MAINTENANCE_ENV" && sync -- "$ETC"
+}
+
+install_compatibility_dropin() {
+  local target="$1" dir="${compat_dropin%/*}"
+  mkdir -p -- "$dir" || return 1
+  if [[ -e "$compat_dropin" || -L "$compat_dropin" ]]; then
+    cp -a -- "$compat_dropin" "$unit_backup/compatibility" || return 1
+  fi
+  compat_changed=1
+  if [[ "$ROLE" == panel ]]; then
+    if grep -Fxq '# lpanel-api-maintenance-v1' "$target/packaging/systemd/panel/lpanel-api.service"; then
+      rm -f -- "$compat_dropin" || return 1
+    else
+      [[ -r "$driver/packaging/activation/sitecustomize.py" ]] || return 1
+      printf '[Service]\nEnvironment=PYTHONPATH=%s\nEnvironment=LPANEL_API_PROXY_SOCKET=%s\n' \
+        "$driver/packaging/activation" "$HEALTH_SOCKET" >"$unit_backup/compat-next" || return 1
+    fi
+  else
+    printf 'LPANEL_NODE_HEALTH_LISTEN=%s\n' "$HEALTH_LISTEN" >"$ETC/node-health.env" || return 1
+    sync -- "$ETC/node-health.env" "$ETC" || return 1
+    printf '[Service]\nEnvironmentFile=%s\n' "$ETC/node-health.env" >"$unit_backup/compat-next" || return 1
+  fi
+  if [[ -f "$unit_backup/compat-next" ]]; then
+    sync -- "$unit_backup/compat-next" &&
+      mv -fT -- "$unit_backup/compat-next" "$compat_dropin" || return 1
+  fi
+  sync -- "$dir" "$SYSTEMD_DIR"
+}
+
+restore_compatibility_dropin() {
+  [[ $compat_changed -eq 1 ]] || return 0
+  if [[ -e "$unit_backup/compatibility" || -L "$unit_backup/compatibility" ]]; then
+    mv -fT -- "$unit_backup/compatibility" "$compat_dropin" || return 1
+  else
+    rm -f -- "$compat_dropin" || return 1
+  fi
+  sync -- "${compat_dropin%/*}"
 }
 
 install_nginx_probe_unit() {
@@ -397,27 +529,33 @@ retire_phpmyadmin_units() {
   if [[ $changed -eq 1 ]]; then sync -- "$SYSTEMD_DIR" && systemctl daemon-reload || return 1; fi
 }
 
+snapshot_unit() {
+  local name="$1"
+  [[ -z "${previous_activity[$name]:-}" ]] || return 0
+  unit_names+=("$name")
+  previous_enablement[$name]="$(unit_enablement "$name")" || return 1
+  previous_activity[$name]="$(unit_activity "$name")" || return 1
+  case "${previous_activity[$name]}" in
+    active|activating|reloading|refreshing|stopped) ;;
+    *) log "$name is changing state"; return 1 ;;
+  esac
+  if [[ -e "$SYSTEMD_DIR/$name" || -L "$SYSTEMD_DIR/$name" ]]; then
+    cp -a -- "$SYSTEMD_DIR/$name" "$unit_backup/$name" || return 1
+  fi
+}
+
 snapshot_units() {
-  local release suffix file name
+  local release suffix file
   # Keep timers first so rollback can stop them before removing their services.
   for suffix in timer service; do
+    if [[ "$ROLE" == panel ]]; then
+      snapshot_unit "lpanel-phpmyadmin-update.$suffix" || return 1
+    fi
     for release in "$@"; do
       [[ -n "$release" ]] || continue
       for file in "$release/packaging/systemd/$ROLE"/*."$suffix"; do
         [[ -f "$file" ]] || continue
-        name="${file##*/}"
-        if retired_panel_unit "$name"; then continue; fi
-        [[ -z "${previous_activity[$name]:-}" ]] || continue
-        unit_names+=("$name")
-        previous_enablement[$name]="$(unit_enablement "$name")" || return 1
-        previous_activity[$name]="$(unit_activity "$name")" || return 1
-        case "${previous_activity[$name]}" in
-          active|activating|reloading|refreshing|stopped) ;;
-          *) log "$name is changing state"; return 1 ;;
-        esac
-        if [[ -e "$SYSTEMD_DIR/$name" || -L "$SYSTEMD_DIR/$name" ]]; then
-          cp -a -- "$SYSTEMD_DIR/$name" "$unit_backup/$name" || return 1
-        fi
+        snapshot_unit "${file##*/}" || return 1
       done
     done
   done
@@ -538,11 +676,16 @@ install_units() (
 )
 
 install_links() {
-  ln -sfn "$PREFIX/current/scripts/lpanel-update"     /usr/local/sbin/lpanel-update || return 1
-  ln -sfn "$PREFIX/current/scripts/lpanel-activate"   /usr/local/sbin/lpanel-activate || return 1
+  local driver_link="$driver"
+  if [[ "$driver" == "$new" ]]; then driver_link="$PREFIX/current"; fi
+  ln -sfn "$driver_link/scripts/lpanel-update"   /usr/local/sbin/lpanel-update || return 1
+  ln -sfn "$driver_link/scripts/lpanel-activate" /usr/local/sbin/lpanel-activate || return 1
   if [[ "$ROLE" == panel ]]; then
     ln -sfn "$PREFIX/current/venv/bin/lpanel"         /usr/local/bin/lpanel || return 1
-    ln -sfn "$PREFIX/current/scripts/lpanel-system"   /usr/local/sbin/lpanel-system
+    ln -sfn "$driver_link/scripts/lpanel-system" /usr/local/sbin/lpanel-system || return 1
+    if [[ -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]]; then
+      ln -sfn "$driver_link/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update || return 1
+    fi
   else
     ln -sfn "$PREFIX/current/bin/lpanel-node"                /usr/local/bin/lpanel-node || return 1
     ln -sfn "$PREFIX/current/scripts/lpanel-node-firewall"   /usr/local/sbin/lpanel-node-firewall
@@ -559,10 +702,11 @@ start_services() {
   local name
   systemctl enable "${core_units[@]%.service}" >/dev/null 2>&1 || return 1
   for name in "${core_units[@]}"; do
+    if [[ "$name" == lpanel-api.service ]]; then continue; fi
     systemctl restart "${name%.service}" || return 1
   done
   if [[ "$ROLE" == panel ]]; then
-    "$PREFIX/current/scripts/lpanel-system" render "$1" || return 1
+    systemctl is-active --quiet lpanel-agent || return 1
   fi
 }
 
@@ -575,24 +719,43 @@ enable_timers() {
   done
 }
 
+api_main_pid() {
+  local properties pid state substate
+  properties="$(systemctl show --property=MainPID,ActiveState,SubState lpanel-api.service)" || return 1
+  pid="$(sed -n 's/^MainPID=//p' <<<"$properties")"
+  state="$(sed -n 's/^ActiveState=//p' <<<"$properties")"
+  substate="$(sed -n 's/^SubState=//p' <<<"$properties")"
+  [[ "$state" == active && "$substate" == running && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
 health_check() {
-  local want="$1" i body status version
-  # The counter intentionally only bounds the 30 health-check attempts.
-  # shellcheck disable=SC2034
-  for i in $(seq 1 30); do
-    if body=$(curl -fsS --max-time 2 "$HEALTH_URL" 2>/dev/null); then
-      status=$(jq -r '.status // empty' <<<"$body" 2>/dev/null || true)
-      version=$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)
-      if [[ "$status" == "ok" && "$version" == "$want" ]]; then
-        if [[ "$ROLE" == panel ]]; then
-          systemctl is-active --quiet lpanel-agent || { log "agent is not running"; return 1; }
-        fi
+  local want="$1" mode="${2:-normal}" i body="" pid="" after headers
+  local options=(-q -fsS --max-time 2 --noproxy '*')
+  if [[ "$ROLE" == panel ]]; then
+    options+=(--unix-socket "$HEALTH_SOCKET" -H 'X-Real-IP: 127.0.0.1')
+  fi
+  for ((i=0; i<30; i++)); do
+    if [[ "$ROLE" == panel ]]; then pid="$(api_main_pid)" || pid=""; fi
+    if [[ "$ROLE" == node || -n "$pid" ]] &&
+       body="$(curl "${options[@]}" --dump-header "$unit_backup/health-headers" "$HEALTH_URL" 2>/dev/null)" &&
+       jq -e --arg version "$want" '.status == "ok" and .version == $version' <<<"$body" >/dev/null; then
+      if [[ "$ROLE" == node ]]; then return 0; fi
+      after="$(api_main_pid)" || after=""
+      headers="$(tr -d '\r' <"$unit_backup/health-headers")" || return 1
+      if [[ "$after" == "$pid" ]] && systemctl is-active --quiet lpanel-agent &&
+         { if [[ "$mode" == maintenance ]]; then
+             grep -Fixq 'X-Lpanel-Maintenance: 1' <<<"$headers"
+           else
+             ! grep -Fixq 'X-Lpanel-Maintenance: 1' <<<"$headers"
+           fi; }; then
+        ready_pid="$pid"
         return 0
       fi
     fi
     sleep 1
   done
-  log "health check failed (last response: ${body:-none})"
+  log "health check failed for $want"
   return 1
 }
 
@@ -602,7 +765,7 @@ prune_releases() {
   while IFS= read -r d; do
     [[ -z "$d" ]] && continue
     n=$((n + 1))
-    [[ "$d" == "$cur" || "$d" == "$prev" ]] && continue
+    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" ]] && continue
     if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
   done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
   # keep DB backups from the last 10 switches
@@ -614,13 +777,29 @@ prune_releases() {
 # ---------------------------------------------------------------------------
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
-  local render_committed=0 marker_attempted=0 old_marker="" had_marker=0 preserve_units=0
-  local switched=0 switch_status=0 license_version="" license_release="" db_dirty=0 live_started=0
-  local -a unit_names=()
+  local marker_attempted=0 name preserve_units=0 api_held=0 committed=0 ready_pid=""
+  local driver compat_dropin compat_changed=0 links_attempted=0 live=0 recovering=0 deciding=0
+  local -a installed_links=(/usr/local/sbin/lpanel-update /usr/local/sbin/lpanel-activate)
+  local previous_link="" previous_attempted=0 rollback_backup="" db_current db_target restore_status=0
+  local switched=0 switch_status=0 license_version="" license_release="" db_dirty=0
+  local backup_taken=0
+  local -a unit_names=() saved_marker=() backup_markers=(last-switch-db last-switch-db-releases)
   local -A previous_enablement=() previous_activity=()
   new="$(readlink -f "$new")"
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
+  driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
+  if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate"; then driver="$new"; fi
+  if [[ "$ROLE" == panel ]]; then
+    compat_dropin="$API_LEGACY_DROPIN"
+    installed_links+=(/usr/local/sbin/lpanel-system /usr/local/bin/lpanel)
+    if [[ -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]]; then
+      installed_links+=(/usr/local/sbin/lpanel-account-update)
+    fi
+  else
+    compat_dropin="$NODE_LEGACY_DROPIN"
+    installed_links+=(/usr/local/sbin/lpanel-node-firewall /usr/local/bin/lpanel-node)
+  fi
   old_ver=""; [[ -n "$old" ]] && old_ver="$(cat "$old/VERSION" 2>/dev/null || true)"
 
   if [[ "$new" == "$old" && $FORCE -eq 0 ]]; then
@@ -628,6 +807,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
 
   check_layout "$ROLE" "$new"
+  if [[ -L "$PREFIX/previous" ]]; then
+    previous_link="$(readlink -- "$PREFIX/previous")" || die "could not read the previous release link"
+  elif [[ -e "$PREFIX/previous" ]]; then
+    die "the previous release path is not a link"
+  fi
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
@@ -646,85 +830,145 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       fi
       return "$switch_status"
     fi
+    if [[ $ROLLBACK -eq 1 ]]; then
+      if [[ $RESTORE_DB -eq 1 ]]; then
+        [[ -f "$BACKUP_DIR/last-switch-db" && ! -L "$BACKUP_DIR/last-switch-db" ]] &&
+          mapfile -t saved_marker <"$BACKUP_DIR/last-switch-db" && [[ ${#saved_marker[@]} -eq 1 ]] ||
+          die "no trusted pre-update database backup is recorded"
+        rollback_backup="${saved_marker[0]}"
+        if [[ -e "$BACKUP_DIR/last-switch-db-releases" || -L "$BACKUP_DIR/last-switch-db-releases" ]]; then
+          [[ -f "$BACKUP_DIR/last-switch-db-releases" && ! -L "$BACKUP_DIR/last-switch-db-releases" ]] &&
+            mapfile -t saved_marker <"$BACKUP_DIR/last-switch-db-releases" &&
+            [[ ${#saved_marker[@]} -eq 3 && "${saved_marker[1]}" == "$old" &&
+               "${saved_marker[2]}" == "$new" ]] ||
+            die "the database backup does not identify the current release and requested rollback target"
+          [[ "${saved_marker[0]}" == "$rollback_backup" ]] ||
+            die "the rollback database pointer does not match the recorded release pair"
+        fi
+        if [[ -n "$rollback_backup" ]]; then trusted_backup "$rollback_backup" || return 1; fi
+      else
+        db_current="$(as_service_user "$old/venv/bin/lpanel" db current)" &&
+          db_target="$(as_service_user "$new/venv/bin/lpanel" db heads)" &&
+          [[ -n "$db_current" && -n "$db_target" ]] || die "could not verify the database schema for rollback"
+        [[ "$db_current" == "$db_target" ]] ||
+          die "the database schema changed in $old_ver ($db_target -> $db_current). Re-run with --restore-db to restore the pre-update backup (changes made since the update will be LOST)."
+      fi
+    fi
   fi
   chmod -R go-w "$new"
   if [[ "$ROLE" == panel ]]; then
     build_venv "$new"
-    retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
   fi
 
   unit_backup="$(mktemp -d "$SYSTEMD_DIR/.lpanel-unit-backup.XXXXXX")" ||
     die "could not create the systemd unit snapshot directory"
-  trap 'if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$unit_backup"; else log "previous unit files saved in $unit_backup"; fi' EXIT
+  activation_exit() {
+    local rc=$?
+    if [[ $deciding -eq 1 && -s "$NGINX_RENDER_JOURNAL/decision" ]]; then committed=1; fi
+    if [[ $rc -ne 0 && $live -eq 1 && $recovering -eq 0 && $committed -eq 0 ]]; then
+      rollback_now
+    fi
+    if [[ $committed -eq 1 && $rc -ne 0 && -n "$activation_result" ]]; then
+      printf 'needs_attention %s\n' "$new_ver" >"$activation_result" ||
+        log "could not report the committed activation outcome"
+    fi
+    if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$unit_backup"; else log "previous unit files saved in $unit_backup"; fi
+  }
+  trap activation_exit EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for name in "${installed_links[@]}"; do
+    if [[ -e "$name" || -L "$name" ]]; then
+      cp -a -- "$name" "$unit_backup/link-${name##*/}" || die "could not snapshot $name"
+    fi
+  done
   snapshot_units "$old" "$new" || die "could not snapshot the current systemd units"
 
-  if [[ "$ROLE" == panel && -e "$BACKUP_DIR/last-switch-db" ]]; then
-    old_marker="$(cat "$BACKUP_DIR/last-switch-db")" || die "could not read the previous backup marker"
-    had_marker=1
+  if [[ "$ROLE" == panel ]]; then
+    for name in "${backup_markers[@]}"; do
+      if [[ -e "$BACKUP_DIR/$name" || -L "$BACKUP_DIR/$name" ]]; then
+        [[ -f "$BACKUP_DIR/$name" && ! -L "$BACKUP_DIR/$name" ]] &&
+          cp -a -- "$BACKUP_DIR/$name" "$unit_backup/$name" ||
+          die "could not snapshot the previous $name marker"
+      fi
+    done
   fi
 
   rollback_now() {
+    recovering=1
     log "update to $new_ver FAILED — rolling back${old_ver:+ to $old_ver}"
     preserve_units=1
     if [[ "$ROLE" == panel ]]; then
-      # Keep the renderer that owns the recovery record available until nginx
-      # is safe to hand back to a release that may predate the journal.
+      if [[ $api_held -eq 1 ]]; then quiesce_target_api || die "could not stop the maintenance API"; fi
       if nginx_render_pending; then
-        "$new/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
+        "$driver/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
       fi
-      if [[ -z "$old" && $render_committed -eq 1 ]]; then
-        # The first render committed. Its config still needs this drop-in.
-        if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
-        nginx_unit_backup=""
-      else
-        restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
-      fi
+      restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
     fi
-    if [[ -z "$old" ]]; then
-      if [[ "$ROLE" == panel && $db_dirty -eq 1 && $switched -eq 0 ]]; then
-        restore_activation_db "$dbbak" || die "could not restore the panel database"
-      fi
-      restore_unit_files && restore_unit_activity && verify_restored_units || die "could not restore the systemd units"
-      if [[ "$(current_dir)" == "$new" ]]; then
-        rm -f -- "$PREFIX/current" || die "could not remove the failed release link"
-      fi
-      preserve_units=0
-      log "no previous release to roll back to"
-      return 0
-    fi
-    if [[ "$ROLE" == panel ]]; then
-      if [[ $switched -eq 1 ]]; then
-        systemctl stop lpanel-api || die "could not stop the API before recovery"
-      fi
-      if [[ $db_dirty -eq 1 ]]; then
-        restore_activation_db "$dbbak" || die "could not restore the panel database"
-      fi
+    if [[ $db_dirty -eq 1 ]]; then
+      restore_activation_db "$dbbak" || die "could not restore the panel database"
     fi
     if [[ $switched -eq 1 ]]; then
-      atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
-    fi
-    restore_unit_files || die "could not restore the systemd unit files and enablement"
-    restore_unit_activity || die "could not restore the systemd unit activity"
-    if [[ $marker_attempted -eq 1 ]]; then
-      if [[ $had_marker -eq 1 ]]; then
-        record_backup "$old_marker" || die "could not restore the previous backup marker"
+      if [[ -n "$old" ]]; then
+        atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
       else
-        rm -f -- "$BACKUP_DIR/last-switch-db" && sync -- "$BACKUP_DIR" ||
-          die "could not remove the failed release's backup marker"
+        rm -f -- "$PREFIX/current" || die "could not remove the failed release link"
       fi
     fi
-    if [[ "$ROLE" == panel && $render_committed -eq 1 ]]; then
-      "$old/scripts/lpanel-system" render "$old_ver" || die "could not restore the previous nginx configuration"
+    if [[ $previous_attempted -eq 1 ]]; then
+      if [[ -n "$previous_link" ]]; then
+        atomic_link "$previous_link" "$PREFIX/previous" || die "could not restore the rollback target link"
+      else
+        rm -f -- "$PREFIX/previous" || die "could not remove the failed rollback target link"
+      fi
     fi
-    [[ -n "$old_ver" ]] || die "could not verify the restored release"
-    health_check "$old_ver" || die "could not verify the health of $old_ver — run 'lpanel doctor'"
-    if [[ "$ROLE" == panel ]]; then
-      # Recovery may have reused the previous nginx config without a render.
-      "$new/scripts/lpanel-system" check-panel-api "$old_ver" || die "could not verify the restored panel through nginx"
+    if [[ $links_attempted -eq 1 ]]; then
+      local link saved_link
+      for link in "${installed_links[@]}"; do
+        saved_link="$unit_backup/link-${link##*/}"
+        if [[ -e "$saved_link" || -L "$saved_link" ]]; then
+          cp -aT --remove-destination -- "$saved_link" "$link" || die "could not restore $link"
+        else
+          rm -f -- "$link" || die "could not remove $link"
+        fi
+        sync -- "${link%/*}" || die "could not persist $link"
+      done
+    fi
+    restore_compatibility_dropin || die "could not restore the compatibility unit drop-in"
+    restore_unit_files || die "could not restore the systemd unit files and enablement"
+    if [[ $marker_attempted -eq 1 ]]; then
+      local saved_marker_name
+      for saved_marker_name in "${backup_markers[@]}"; do
+        if [[ -f "$unit_backup/$saved_marker_name" ]]; then
+          write_backup_marker "$saved_marker_name" <"$unit_backup/$saved_marker_name" ||
+            die "could not restore the previous $saved_marker_name marker"
+        else
+          rm -f -- "$BACKUP_DIR/$saved_marker_name" && sync -- "$BACKUP_DIR" ||
+            die "could not remove the failed release's $saved_marker_name marker"
+        fi
+      done
+    fi
+    if [[ $api_held -eq 1 ]]; then
+      sync -- "$PREFIX" && release_api || die "could not release the API guard after recovery"
+    fi
+    restore_unit_activity || die "could not restore the systemd unit activity"
+    if [[ -n "$old" && ( "$ROLE" == node || "${previous_activity[lpanel-api.service]:-stopped}" == active ) ]]; then
+      [[ -n "$old_ver" ]] || die "could not verify the restored release"
+      if [[ "$ROLE" == panel ]]; then
+        "$driver/scripts/lpanel-system" check-panel-api "$old_ver" ||
+          die "could not verify the restored panel through nginx"
+      else
+        health_check "$old_ver" || die "could not verify the health of $old_ver — run 'lpanel doctor'"
+      fi
     fi
     [[ "$(current_dir)" == "$old" ]] && sync -- "$PREFIX" || die "could not persist the restored release link"
     verify_restored_units || die "could not verify the restored systemd unit set"
     preserve_units=0
+    if [[ -z "$old" ]]; then
+      log "no previous release to roll back to"
+      return 0
+    fi
     log "rolled back to $old_ver"
     if [[ -n "$activation_result" ]]; then
       if [[ -n "$dbbak" ]]; then
@@ -736,7 +980,6 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   }
 
   begin_live_update() {
-    if [[ $live_started -eq 1 ]]; then return 0; fi
     if [[ "$manage_pending" == 1 ]]; then
       if ! ln -sT -- "$new" "$PENDING"; then
         blocked_result "could not record the pending update"
@@ -748,33 +991,63 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
         return 1
       fi
     fi
-    live_started=1
   }
 
   log "activating $new_ver${old_ver:+ (from $old_ver)} as $ROLE"
+  # With no installed or running API the snapshot can still be a preflight
+  # check. A startable API must be held before we take its snapshot.
+  if [[ "$ROLE" == panel && "${previous_enablement[lpanel-api.service]:-absent}" == absent &&
+        "${previous_activity[lpanel-api.service]:-stopped}" == stopped ]]; then
+    dbbak="$(backup_db)" || die "could not back up the panel database"
+    backup_taken=1
+  fi
+  if ! begin_live_update; then
+    [[ -z "$dbbak" ]] || rm -f -- "$dbbak" || log "could not remove the unused database backup"
+    return 1
+  fi
+  live=1
   if [[ "$ROLE" == panel ]]; then
-    if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
-      begin_live_update || return 1
-      systemctl stop lpanel-api || { rollback_now; return 1; }
+    if ! retire_phpmyadmin_units; then
+      log "could not retire the phpMyAdmin update units"
+      rollback_now
+      return 1
     fi
-    if ! dbbak="$(backup_db)"; then
-      if [[ $live_started -eq 0 ]]; then die "could not back up the panel database"; fi
+    hold_api || { rollback_now; return 1; }
+    if [[ $backup_taken -eq 0 ]] && ! dbbak="$(backup_db)"; then
       log "could not back up the panel database"
       rollback_now
       return 1
     fi
     [[ -n "$dbbak" ]] && log "database backed up to $dbbak"
-    if ! begin_live_update; then
-      [[ -z "$dbbak" ]] || rm -f -- "$dbbak" || log "could not remove the unused database backup"
-      return 1
+    if [[ $ROLLBACK -eq 0 ]]; then
+      db_dirty=1
+      if [[ ! -d "$(dirname "$DB_FILE")" ]]; then
+        as_service_user install -d -m 0750 "$(dirname "$DB_FILE")" || { rollback_now; return 1; }
+      fi
+      as_service_user "$new/venv/bin/lpanel" db migrate || { rollback_now; return 1; }
+    elif [[ $RESTORE_DB -eq 1 ]]; then
+      db_dirty=1
+      restore_activation_db "$rollback_backup" || restore_status=$?
+      if [[ $restore_status -ne 0 ]]; then
+        if [[ $restore_status -ne 1 ]]; then
+          recovering=1
+          preserve_units=1
+          die "could not verify that the panel database was restored"
+        fi
+        db_dirty=0
+        rollback_now
+        return 1
+      fi
+      if [[ -n "$rollback_backup" ]]; then
+        if ! { db_current="$(as_service_user "$new/venv/bin/lpanel" db current)" &&
+               db_target="$(as_service_user "$new/venv/bin/lpanel" db heads)" &&
+               [[ -n "$db_current" && "$db_current" == "$db_target" ]]; }; then
+          log "restored database schema does not match $new_ver"
+          rollback_now
+          return 1
+        fi
+      fi
     fi
-    db_dirty=1
-    if [[ ! -d "$(dirname "$DB_FILE")" ]]; then
-      as_service_user install -d -m 0750 "$(dirname "$DB_FILE")" || { rollback_now; return 1; }
-    fi
-    if ! as_service_user "$new/venv/bin/lpanel" db migrate; then rollback_now; return 1; fi
-  else
-    begin_live_update || return 1
   fi
 
   authorize_release_switch "$license_version" "$license_release" "$new" || switch_status=$?
@@ -783,9 +1056,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     return "$switch_status"
   fi
   switched=1
-  if ! install_links; then rollback_now; return 1; fi
+  links_attempted=1
+  if ! install_links || ! install_compatibility_dropin "$new"; then rollback_now; return 1; fi
+  unit_changed=1
   if [[ "$ROLE" == panel ]]; then
-    if ! install_nginx_probe_unit "$new"; then
+    if ! install_nginx_probe_unit "$driver"; then
       if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
       rollback_now
       return 1
@@ -793,15 +1068,74 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
   fi
   if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
-  if ! start_services "$new_ver"; then rollback_now; return 1; fi
-  render_committed=1
-  if ! health_check "$new_ver"; then rollback_now; return 1; fi
+  if [[ $api_held -eq 1 ]] && ! api_guard_loaded; then
+    log "could not verify the API guard with the target unit loaded"
+    rollback_now
+    return 1
+  fi
+  if ! start_services; then rollback_now; return 1; fi
+  if [[ "$ROLE" == panel ]]; then
+    if ! { touch -- "$unit_backup/api-permitted" &&
+           systemctl start lpanel-api && health_check "$new_ver" maintenance &&
+           "$driver/scripts/lpanel-system" render "$new_ver" --defer-commit &&
+           [[ "$(api_main_pid)" == "$ready_pid" ]]; }; then
+      rollback_now
+      return 1
+    fi
+  elif ! health_check "$new_ver"; then
+    rollback_now
+    return 1
+  fi
   if [[ "$ROLE" == panel ]]; then
     marker_attempted=1
-    if ! record_backup "$dbbak"; then rollback_now; return 1; fi
+    # Older activators use the entire legacy marker as a filename.
+    if ! printf '%s\n' "$dbbak" | write_backup_marker last-switch-db ||
+       ! printf '%s\n' "$dbbak" "$new" "$old" | write_backup_marker last-switch-db-releases; then
+      rollback_now
+      return 1
+    fi
   fi
   if ! enable_timers; then rollback_now; return 1; fi
-  if [[ -n "$old" ]] && ! atomic_link "$old" "$PREFIX/previous"; then rollback_now; return 1; fi
+  if [[ -n "$old" ]]; then
+    previous_attempted=1
+    if ! atomic_link "$old" "$PREFIX/previous"; then rollback_now; return 1; fi
+  fi
+  if ! sync -- "$PREFIX" || ! sync -f -- "$new" "$SYSTEMD_DIR" ||
+     ! sync -- /usr/local/sbin /usr/local/bin; then
+    rollback_now
+    return 1
+  fi
+  if [[ "$ROLE" == panel ]]; then
+    # The renderer's durable journal decision is the last pre-commit write.
+    deciding=1
+    if [[ "$(api_main_pid)" != "$ready_pid" ]] ||
+       ! "$driver/scripts/lpanel-system" commit-activation-nginx; then
+      deciding=0
+      rollback_now
+      return 1
+    fi
+  fi
+  committed=1
+  deciding=0
+  if [[ "$ROLE" == panel ]]; then
+    preserve_units=1
+    if ! { "$driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
+           systemctl start lpanel-api && health_check "$new_ver" &&
+           "$driver/scripts/lpanel-system" check-panel-api "$new_ver" &&
+           [[ "$(api_main_pid)" == "$ready_pid" ]]; }; then
+      die "activation committed; the target API needs attention"
+    fi
+    preserve_units=0
+    "$driver/scripts/lpanel-system" install-certbot-hook ||
+      die "activation committed; Certbot deploy hook installation needs attention"
+    "$driver/scripts/lpanel-system" update-postfix-tls ||
+      die "activation committed; Postfix TLS configuration needs attention"
+    if [[ -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" &&
+          "${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}" == 127.0.0.1:8201 ]]; then
+      "$driver/scripts/lpanel-account-update" ||
+        die "activation committed; account portal web socket migration needs attention"
+    fi
+  fi
   if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
 
   log "Lpanel $new_ver is active"
@@ -809,76 +1143,10 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   return 0
 )
 
-do_rollback() {
-  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak original_db="" nginx_unit_backup="" unit_changed=0 status=0
-  prev="$(previous_dir)"; cur="$(current_dir)"
-  [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
-  prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
-
-  db_cur=""; db_prev_head=""
-  if [[ "$ROLE" == panel ]]; then
-    check_suspension_compatibility "$prev" || die "target release is incompatible with suspended sites"
-    supports_update_license "$prev" || die "target release cannot verify the license at the release switch"
-    authorize_release_switch "$cur_ver" "$cur" || return $?
-    db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
-    db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
-  fi
-  if [[ "$db_cur" != "$db_prev_head" ]]; then
-    if [[ $RESTORE_DB -eq 0 ]]; then
-      die "the database schema changed in $cur_ver ($db_prev_head -> $db_cur). Re-run with --restore-db to restore the pre-update backup (changes made since the update will be LOST)."
-    fi
-  fi
-
-  log "rolling back $cur_ver -> $prev_ver"
-  if [[ "$ROLE" == panel ]]; then
-    retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
-    if [[ $RESTORE_DB -eq 1 ]]; then
-      dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"
-    fi
-    systemctl stop lpanel-api || die "could not stop the API before rollback"
-    if [[ $RESTORE_DB -eq 1 ]]; then
-      if ! original_db="$(backup_db)"; then
-        systemctl start lpanel-api
-        die "could not back up the panel database before rollback"
-      fi
-      if ! restore_activation_db "$dbbak"; then
-        restore_activation_db "$original_db" || die "could not undo the database restore"
-        systemctl start lpanel-api
-        die "could not restore the panel database"
-      fi
-    fi
-  fi
-  authorize_release_switch "$cur_ver" "$cur" "$prev" || status=$?
-  if [[ $status -ne 0 ]]; then
-    if [[ "$ROLE" == panel ]]; then
-      if [[ $RESTORE_DB -eq 1 ]]; then
-        restore_activation_db "$original_db" || die "could not undo the database restore"
-      fi
-      systemctl start lpanel-api || die "could not restart the existing API"
-    fi
-    return "$status"
-  fi
-  atomic_link "$cur" "$PREFIX/previous"
-  if [[ "$ROLE" == panel ]]; then
-    if ! install_nginx_probe_unit "$prev"; then
-      restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
-      die "could not install the nginx unit drop-in for $prev_ver"
-    fi
-    if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
-  fi
-  if ! install_units "$prev" "$unit_changed"; then
-    restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
-    die "could not load units for $prev_ver"
-  fi
-  if [[ -n "$nginx_unit_backup" ]]; then rm -rf -- "$nginx_unit_backup"; fi
-  start_services "$prev_ver"
-  health_check "$prev_ver" || die "$prev_ver failed its health check during rollback — run 'lpanel doctor'"
-  enable_timers
-  log "rolled back to $prev_ver"
-}
-
 if [[ $ROLLBACK -eq 1 ]]; then
-  do_rollback
+  TARGET="$(previous_dir)"
+  [[ -n "$TARGET" && -d "$TARGET" && -n "$(current_dir)" ]] || die "no previous release recorded"
+  switch_to "$TARGET"
 else
   [[ -n "$TARGET" && -d "$TARGET" ]] || die "usage: lpanel-activate [--first-install] RELEASE_DIR | --rollback [--restore-db]"
   switch_to "$TARGET"

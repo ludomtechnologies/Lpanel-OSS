@@ -1725,7 +1725,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed";
+            state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed" | "needs_attention";
         };
         /** OrderDecision */
         OrderDecision: {

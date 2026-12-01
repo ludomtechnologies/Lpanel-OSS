@@ -25,7 +25,7 @@ touch "$repo/scripts/lpanel-test"
 printf '#!/usr/bin/env bash\nexit 0\n' | tee "$repo/scripts/"lpanel-{update,node-firewall} >/dev/null
 touch "$WEB_DIST/"{admin,panel,landing}/index.html
 for unit in lpanel-agent.service lpanel-api.service lpanel-update.service lpanel-update.timer; do
-  printf '[Service]\n' >"$repo/packaging/systemd/panel/$unit"
+  printf '# lpanel-api-maintenance-v1\n[Service]\n' >"$repo/packaging/systemd/panel/$unit"
 done
 cp "$ROOT/packaging/systemd/node/"* "$repo/packaging/systemd/node/"
 # Exercise real activation and license locking without writing system paths.
@@ -44,7 +44,7 @@ cp "$ROOT/scripts/lpanel-update-license" "$repo/scripts/"
 cp "$repo/scripts/"lpanel-update-{lock,license} "$fixture/"
 cat >"$repo/scripts/lpanel-system" <<'STUB'
 #!/usr/bin/env bash
-[[ "$1" == render || "$1" == check-panel-api ]]
+[[ "$1" == render || "$1" == check-panel-api || "$1" == commit-activation-nginx || "$1" == install-certbot-hook || "$1" == recover-nginx || "$1" == update-postfix-tls ]]
 STUB
 
 mkdir -p "$fixture/uv-$triple" "$fixture/wheel-index"
@@ -125,10 +125,15 @@ def main():
     if mode == "noop":
         return
     db = Path(os.environ["LPANEL_DB_URL"].removeprefix("sqlite:///"))
+    if mode == "not-sqlite":
+        db.write_text("not a database")
+        return
     if mode == "rerun-fails" and db.exists():
         sys.exit("migration failed on existing database")
     with sqlite3.connect(db) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS version (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE IF NOT EXISTS alembic_version (version_num TEXT PRIMARY KEY)")
+        revision = "wrong_revision" if mode == "wrong-revision" else "test_revision"
+        conn.execute("INSERT OR IGNORE INTO alembic_version VALUES (?)", (revision,))
 ''',
 }, "Requires-Dist: lpanel-test-dep==1.0\n")
 
@@ -205,6 +210,9 @@ assert_rejected() {
 }
 
 version=0.0.1-beta
+assert_rejected 0.0.1-bad-uv 'bundled uv checksum mismatch'
+uv_digest="$(sha256sum "$fixture/uv-$triple.tar.gz")"
+sed -Ei "s/^([[:blank:]]+UV_SHA256=)[0-9a-f]{64}$/\1${uv_digest%% *}/" "$repo/scripts/build-release.sh"
 assert_rejected 0.0.1-bad-python 'bundled CPython checksum mismatch'
 [[ ! -e "$fixture/python-extracted" ]]
 python_digest="$(sha256sum "$fixture/$python_asset")"
@@ -220,9 +228,12 @@ grep -q '^-rwxr-xr-x ' "$fixture/archive-mode"
 
 test_migration=missing assert_rejected 0.0.1-missing-migration "No such command 'db'" --check-activation
 test_migration=noop assert_rejected 0.0.1-noop-migration 'did not create a database' --check-activation
+test_migration=not-sqlite assert_rejected 0.0.1-not-sqlite 'Invalid SQLite database' --check-activation
+test_migration=wrong-revision assert_rejected 0.0.1-wrong-revision 'expected Alembic revision test_revision' --check-activation
 test_migration=rerun-fails assert_rejected 0.0.1-rerun-migration 'migration failed on existing database' --check-activation
 bash "$repo/scripts/build-release.sh" 0.0.1-activatable "$arch" --check-activation
 [[ -s "$repo/dist/lpanel-0.0.1-activatable-linux-$arch.tar.gz" ]]
+test_migration=noop assert_rejected 0.0.1-activatable 'did not create a database' --check-activation
 
 # A ZIP comment changes the hash while preserving a valid wheel of the same version.
 tamper_wheel() {
@@ -320,7 +331,15 @@ assert_release_permissions() {
   [[ -z "$(find "$1" \( -type f -o -type d \) -perm /7022 -print -quit)" ]]
 }
 curl() {
-  if [[ "${!#}" == http://127.0.0.1:8090/api/health || "${!#}" == http://127.0.0.1:7444/health ]]; then
+  if [[ "${!#}" == http://localhost/api/health || "${!#}" == http://127.0.0.1:743/health ]]; then
+    if [[ "${!#}" == http://localhost/api/health ]]; then
+      [[ "$*" == *'--unix-socket /run/lpanel-api/proxy.sock'* ]]
+      while [[ "$1" != --dump-header ]]; do shift; done
+      : >"$2"
+      if [[ -f "$TEST_RELEASE_PREFIX/systemd/lpanel-api.service.d/50-lpanel-db-rollback.conf" ]]; then
+        printf 'X-Lpanel-Maintenance: 1\r\n' >"$2"
+      fi
+    fi
     jq -nc --arg version "$(cat "$TEST_RELEASE_PREFIX/current/VERSION")" '{ status: "ok", version: $version }'
   else
     touch "$fixture/unexpected-network"
@@ -338,7 +357,7 @@ runuser() {
     [[ ! -L "$TEST_RELEASE_PREFIX/releases/.pending-update" ]] || touch "$fixture/early-pending"
     return 17
   fi
-  if [[ "$1" == /usr/bin/python3 && "$3" == -c && "$4" == *'os.replace(temporary, target)'* ]]; then
+  if [[ "$1" == /usr/bin/python3 && "$3" == -c && "$4" == *'os.replace(replacement, target)'* ]]; then
     "$1" -I -c '
 import os
 from pathlib import Path
@@ -361,7 +380,7 @@ def check_fsync(fd):
 
 os.fsync = check_fsync
 exec(compile(script, "<restore database>", "exec"))
-' "$4" "$5"
+' "${@:4}"
     return
   fi
   "$@"
@@ -371,6 +390,7 @@ id() { [[ "$*" == '-nG www-data' ]] && printf 'www-data lpanel-proxy\n'; }
 groupadd() { touch "$fixture/unexpected-user-change"; return 98; }
 usermod() { touch "$fixture/unexpected-user-change"; return 98; }
 systemctl() {
+  local guard="$TEST_RELEASE_PREFIX/systemd/lpanel-api.service.d/50-lpanel-db-rollback.conf"
   if [[ "${TEST_FAIL_SNAPSHOT:-0}" == 1 && "$1" == list-unit-files && "${!#}" == lpanel-update.timer ]]; then
     [[ ! -L "$TEST_RELEASE_PREFIX/releases/.pending-update" ]] || touch "$fixture/early-pending"
     return 17
@@ -382,6 +402,13 @@ systemctl() {
     [[ "$(readlink -e -- "$TEST_RELEASE_PREFIX/releases/.pending-update")" == "$(cat "$fixture/failed-candidate")" ]]
     return 1
   fi
+  case "$*" in
+    'show --property=DropInPaths --value lpanel-api.service')
+      if [[ -f "$guard" ]]; then printf '%s\n' "$guard"; fi ;;
+    'show --property=MainPID,ActiveState,SubState lpanel-api.service')
+      printf 'MainPID=42\nActiveState=active\nSubState=running\n' ;;
+    'start lpanel-api') : ;;
+  esac
 }
 export -f curl minisign runuser systemctl write_panel_config assert_release_permissions getent id groupadd usermod
 export UV_CACHE_DIR="$fixture/activation-uv-cache" UV_PYTHON_INSTALL_DIR="$fixture/no-managed-python"
@@ -472,25 +499,28 @@ pack_media() {
   assert_release_rejected 'requires SHA256SUMS beside the tarball'
   awk '{ sub(/^./, substr($0, 1, 1) == "0" ? "1" : "0"); print }' \
     "$fixture/valid-sums" >"$media/SHA256SUMS"
-  assert_release_rejected 'checksum mismatch'
+  assert_release_rejected 'checksum mismatch' --allow-unsigned
   printf '%064d  other.tar.gz\n' 0 >"$media/SHA256SUMS"
-  assert_release_rejected 'SHA256SUMS has no single entry'
+  assert_release_rejected 'SHA256SUMS has no single entry' --allow-unsigned
   cat "$fixture/valid-sums" "$fixture/valid-sums" >"$media/SHA256SUMS"
-  assert_release_rejected 'SHA256SUMS has no single entry'
+  assert_release_rejected 'SHA256SUMS has no single entry' --allow-unsigned
   printf 'invalid archive\n' >"$media/$asset"
   (cd "$media" && sha256sum "$asset" >SHA256SUMS)
-  assert_release_rejected 'archive is invalid'
+  assert_release_rejected 'archive is invalid' --allow-unsigned
   cp "$repo/dist/$asset" "$media/$asset"
   cp "$fixture/valid-sums" "$media/SHA256SUMS"
   printf 'trusted key\n' >"$fixture/etc/release.pub"
-  assert_release_rejected 'requires SHA256SUMS.minisig'
+  assert_release_rejected 'signed releases are required'
+  chmod g+w "$media"
+  assert_release_rejected 'local media must be root-owned' --allow-unsigned
+  chmod g-w "$media"
   printf 'invalid signature\n' >"$media/SHA256SUMS.minisig"
   assert_release_rejected 'signature check FAILED'
 
-  rm -- "$fixture/etc/release.pub"
+  rm -- "$fixture/etc/release.pub" "$media/SHA256SUMS.minisig"
   ln -s -- "$fixture/original-config" "$payload/external"
   pack_media
-  assert_release_rejected 'contains a link outside the release'
+  assert_release_rejected 'contains a link outside the release' --allow-unsigned
   rm -- "$payload/external"
 
   # Exercise the node layout guards with both generations of activation scripts.
@@ -509,7 +539,7 @@ pack_media() {
       esac
       pack_media --exclude="$name/api" --exclude="$name/web"
       for command in install_node_local update_local; do
-        if "$command" >"$fixture/local.log" 2>&1; then exit 1; fi
+        if "$command" --allow-unsigned >"$fixture/local.log" 2>&1; then exit 1; fi
         grep -F 'local node release is missing executable bin/lpanel-node' "$fixture/local.log"
       done
       [[ ! -e "$fixture/log" && ! -e "$fixture/node-packages" && ! -e "$fixture/node-join" && ! -e "$fixture/install-node" ]]
@@ -528,11 +558,11 @@ pack_media() {
   cp "$fixture/modern-activator" "$fixture/lpanel-activate"
   pack_media --exclude="$name/api" --exclude="$name/web"
   if TEST_FAIL_SNAPSHOT=1 TEST_RELEASE_PREFIX="$node_root" \
-      bash "$fixture/update" --yes --local "$media/$asset" >"$fixture/local.log" 2>&1; then exit 1; fi
+      bash "$fixture/update" --yes --allow-unsigned --local "$media/$asset" >"$fixture/local.log" 2>&1; then exit 1; fi
   jq -e '.state == "blocked" and .message == "could not snapshot the current systemd units"' \
     "$fixture/var/update-status.json" >/dev/null
   [[ ! -e "$fixture/early-pending" && ! -e "$node_root/releases/$version" ]]
-  TEST_RELEASE_PREFIX="$node_root" bash "$fixture/update" --yes --local "$media/$asset"
+  TEST_RELEASE_PREFIX="$node_root" bash "$fixture/update" --yes --allow-unsigned --local "$media/$asset"
   [[ "$(readlink -e "$node_root/current")" == "$node_root/releases/$version" ]]
   [[ "$(readlink -e "$node_root/previous")" == "$node_root/releases/$active_version" ]]
 
@@ -542,7 +572,7 @@ pack_media() {
   mv "$payload/api/python" "$fixture/correct-python"
   pack_media
   for command in install_local update_local; do
-    if "$command" >"$fixture/local.log" 2>&1; then exit 1; fi
+    if "$command" --allow-unsigned >"$fixture/local.log" 2>&1; then exit 1; fi
     grep -F 'bundled Python is missing' "$fixture/local.log"
   done
   [[ ! -e "$fixture/log" && ! -e "$fixture/panel-packages" && ! -e "$fixture/install" ]]
@@ -557,7 +587,7 @@ pack_media() {
     fi
     pack_media
     for command in install_local update_local; do
-      if "$command" >"$fixture/local.log" 2>&1; then exit 1; fi
+      if "$command" --allow-unsigned >"$fixture/local.log" 2>&1; then exit 1; fi
       grep -F 'invalid local ' "$fixture/local.log"
     done
     [[ ! -e "$fixture/log" && ! -e "$fixture/panel-packages" && ! -e "$fixture/install" ]]

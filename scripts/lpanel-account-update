@@ -11,6 +11,8 @@ set -Eeuo pipefail
 SRC=/opt/lpanel-account/src
 ETC=/etc/lpanel-account
 LOG=/var/log/lpanel/account-update.log
+PANEL_CONF=/etc/lpanel/lpanel.conf
+WEB_SOCKET=/run/lpanel-account/web.sock
 
 die() { printf '[lpanel-account-update] ERROR: %s\n' "$*" >&2; exit 1; }
 log() { printf '[lpanel-account-update] %s\n' "$*" | tee -a "$LOG"; }
@@ -18,21 +20,60 @@ log() { printf '[lpanel-account-update] %s\n' "$*" | tee -a "$LOG"; }
 [[ -d "$SRC/.git" ]] || die "no account portal installed on this server"
 [[ -s "$ETC/github.token" ]] || die "missing $ETC/github.token (read-only token for the private repo)"
 
+exec 6>"$ETC/.lpanel-update.lock"
+flock -n 6 || die "another portal update is running"
+
 token="$(tr -d '[:space:]' <"$ETC/github.token")"
 hdr="Authorization: Basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
 
-git -C "$SRC" -c http.extraHeader="$hdr" fetch -q origin || die "git fetch failed (token expired?)"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$hdr" \
+  git -C "$SRC" fetch -q origin || die "git fetch failed (token expired?)"
 local_rev="$(git -C "$SRC" rev-parse HEAD)"
 remote_rev="$(git -C "$SRC" rev-parse '@{u}')"
-if [[ "$local_rev" == "$remote_rev" ]]; then log "up to date (${local_rev:0:7})"; exit 0; fi
-if [[ "${1:-}" == --check ]]; then log "update available: ${local_rev:0:7} -> ${remote_rev:0:7}"; exit 10; fi
+if [[ "${1:-}" == --check ]]; then
+  if [[ "$local_rev" == "$remote_rev" ]]; then log "up to date (${local_rev:0:7})"; exit 0; fi
+  log "update available: ${local_rev:0:7} -> ${remote_rev:0:7}"
+  exit 10
+fi
+printf -v socket_setting 'LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB="unix:%s"' "$WEB_SOCKET"
+if [[ "$local_rev" == "$remote_rev" && -S "$WEB_SOCKET" ]] &&
+   grep -Fxq "$socket_setting" "$PANEL_CONF"; then
+  log "up to date (${local_rev:0:7})"
+  exit 0
+fi
+
+# Move nginx off the legacy TCP listener before redeploying its web service.
+if ! grep -Fxq "$socket_setting" "$PANEL_CONF"; then
+  # shellcheck source=scripts/lpanel-update-lock
+  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+  config_lock=acquire
+  if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then config_lock=inherited; fi
+  (
+    lock_panel_config "$config_lock" || exit 1
+    stage="$(mktemp -d "${PANEL_CONF%/*}/.portal-config.XXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    cp -a -- "$PANEL_CONF" "$stage/previous"
+    awk -v setting="$socket_setting" '
+      !/^LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB=/ { print }
+      END { print setting }
+    ' "$PANEL_CONF" >"$stage/next"
+    chown --reference="$PANEL_CONF" "$stage/next"
+    chmod --reference="$PANEL_CONF" "$stage/next"
+    sync -- "$stage/previous" "$stage/next" "$stage"
+    mv -fT -- "$stage/next" "$PANEL_CONF"
+    if ! { sync -- "${PANEL_CONF%/*}" && /usr/local/sbin/lpanel-system render; }; then
+      mv -fT -- "$stage/previous" "$PANEL_CONF" && sync -- "${PANEL_CONF%/*}"
+      exit 1
+    fi
+  ) || die "could not switch nginx to the portal web socket"
+fi
 
 log "updating ${local_rev:0:7} -> ${remote_rev:0:7}"
 git -C "$SRC" merge -q --ff-only '@{u}' || die "local changes in $SRC prevent a fast-forward"
-if ! "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" >>"$LOG" 2>&1; then
+if ! "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" --web-socket "$WEB_SOCKET" >>"$LOG" 2>&1; then
   log "update failed — rolling the code back to ${local_rev:0:7}"
   git -C "$SRC" reset -q --hard "$local_rev"
-  "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" >>"$LOG" 2>&1 || die "rollback redeploy failed too — check $LOG"
+  "$SRC/deploy/cohost/update.sh" --config-dir "$ETC" --web-socket "$WEB_SOCKET" >>"$LOG" 2>&1 || die "rollback redeploy failed too — check $LOG"
   die "update failed and was rolled back (see $LOG)"
 fi
 log "account portal updated to ${remote_rev:0:7}"
