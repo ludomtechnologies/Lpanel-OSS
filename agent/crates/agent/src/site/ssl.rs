@@ -5,7 +5,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -15,41 +15,76 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 
 use super::{
-    CONFIG_TIMEOUT, agent_owner, conflict, fs_error, hosted_vhosts, managed_vhost, nginx_command,
-    server_names, test_nginx, unique_names,
+    CONFIG_TIMEOUT, Vhost, agent_owner, alias_target, conflict, fs_error, hosted_vhosts,
+    managed_vhost, nginx_command, prepare_aliases, read_vhost, server_names, test_nginx,
+    unique_names,
 };
 use crate::{
     REQUEST_TIMEOUT,
     account::{config_error, ready_account},
-    acme::{AcmeError, StagedCertificate},
+    acme::{AcmeError, AcmeIssuer, StagedCertificate},
     config_txn::{ConfigGuard, ConfigTxn, verify_current_nginx_generation},
     fs_root::{FsRoot, Owner},
     operations::{Operations, timed_out},
     templates::{
-        RenderedConfig, TLS_CERT_FILE, TLS_KEY_FILE, certificate_dir, render_vhost_with_tls,
-        vhost_path,
+        RenderedConfig, TLS_CERT_FILE, TLS_KEY_FILE, certificate_dir, has_tls,
+        render_vhost_with_tls, vhost_path,
     },
 };
+
+mod renewal;
+pub(crate) use renewal::renew_due;
+#[cfg(test)]
+pub(super) use renewal::renew_due_with_env;
 
 pub(super) const ACME_ISSUANCE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Default)]
-pub(crate) struct IssuanceReservations(Mutex<HashMap<String, Weak<()>>>);
+pub(crate) struct IssuanceReservations(Mutex<ReservedNames>);
+
+type ReservedNames = HashMap<String, Weak<()>>;
 
 impl IssuanceReservations {
-    fn reserve(&self, domain: &str) -> Result<Arc<()>, ResponseError> {
-        let mut reservations = self.0.lock().map_err(|_| {
-            ResponseError::new(ErrorCode::Internal, "certificate reservations unavailable")
-        })?;
-        if reservations.get(domain).and_then(Weak::upgrade).is_some() {
-            return Err(conflict(
-                "certificate issuance already in progress for this site",
-            ));
-        }
+    // The caller holds the configuration lock through the name check and
+    // any subsequent reservation or configuration change.
+    pub(crate) fn check_available<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ResponseError> {
+        let reservations = self.lock()?;
+        Self::check_names(&reservations, names)
+    }
+
+    fn reserve(&self, names: &[String]) -> Result<Arc<()>, ResponseError> {
+        let mut reservations = self.lock()?;
+        Self::check_names(&reservations, names.iter().map(String::as_str))?;
         reservations.retain(|_, reservation| reservation.strong_count() > 0);
         let reservation = Arc::new(());
-        reservations.insert(domain.to_owned(), Arc::downgrade(&reservation));
+        let pending = Arc::downgrade(&reservation);
+        reservations.extend(names.iter().cloned().map(|name| (name, pending.clone())));
         Ok(reservation)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, ReservedNames>, ResponseError> {
+        self.0.lock().map_err(|_| {
+            ResponseError::new(ErrorCode::Internal, "certificate reservations unavailable")
+        })
+    }
+
+    fn check_names<'a>(
+        reservations: &ReservedNames,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ResponseError> {
+        if names.into_iter().any(|name| {
+            reservations
+                .get(name)
+                .is_some_and(|reservation| reservation.strong_count() > 0)
+        }) {
+            return Err(conflict(
+                "domain or alias is reserved by an in-progress certificate order",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -65,62 +100,186 @@ pub(super) async fn dispatch_with_env(
     ops: &Operations,
     params: &Map<String, Value>,
     preflight_deadline: Instant,
-    read_env: impl Fn(&str) -> Result<String, env::VarError> + Clone + Send + 'static,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Value, ResponseError> {
     let ops = ops.clone();
     let params = params.clone();
     tokio::spawn(async move {
-        let fs = &ops.fs;
-        let runner = ops.runner.as_ref();
-        let recovery = &ops.recovery;
-        let (site, issued_vhosts, issuer, _reservation) = {
-            let guard = ConfigGuard::acquire(fs, runner, preflight_deadline, recovery)
-                .await
-                .map_err(config_error)?;
-            let prep_fs = fs.clone();
-            let prep_env = read_env.clone();
-            let (site, webroot_update) = tokio::task::spawn_blocking(move || {
-                let (user, domain) = validate::ssl_issue_params(
-                    &params,
-                    &prep_fs.system_path("/etc/passwd"),
-                    &prep_env,
-                )?;
-                let site = Site::load(&prep_fs, user, &domain, preflight_deadline, prep_env)?;
-                let update = site.prepare_webroot(&prep_fs)?;
-                Ok::<_, ResponseError>((site, update))
+        let order = {
+            let guard = lock_config(&ops, preflight_deadline).await?;
+            let fs = ops.fs.clone();
+            let site = tokio::task::spawn_blocking(move || {
+                let (user, domain) =
+                    validate::ssl_issue_params(&params, &fs.system_path("/etc/passwd"), &read_env)?;
+                let site = Site::load(&fs, user, &domain)?;
+                if !site.live {
+                    return Err(conflict(
+                        "no live vhost matching the account suspension state",
+                    ));
+                }
+                site.validate_names(read_env)?;
+                Ok::<_, ResponseError>(site)
             })
             .await
             .map_err(|error| fs_error(error.into()))??;
-            let reservation = ops.issuance_reservations.reserve(&site.names[0])?;
-            let issuer = ops.acme.as_ref().map_err(|error| acme_error(error))?;
-            if let Some(txn) = webroot_update {
-                txn.apply_locked(&guard, runner, preflight_deadline, recovery)
+            Order::prepare(&ops, &guard, site, None, preflight_deadline).await?
+        };
+        let expires_at = order.install(&ops).await?;
+        Ok(json!({"expires_at": expires_at}))
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))?
+}
+
+pub(crate) async fn set_aliases(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    set_aliases_with_env(ops, params, deadline, |key| env::var(key)).await
+}
+
+enum AliasUpdate {
+    Reissue(Site),
+    Config(Box<ConfigTxn>),
+}
+
+pub(super) async fn set_aliases_with_env(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<Value, ResponseError> {
+    let ops = ops.clone();
+    let params = params.clone();
+    tokio::spawn(async move {
+        let guard = lock_config(&ops, deadline).await?;
+        let fs = ops.fs.clone();
+        let reservations = ops.issuance_reservations.clone();
+        let (aliases, reissue) = tokio::task::spawn_blocking(move || {
+            let (user, domain, aliases) = validate::site_set_aliases_params(
+                &params,
+                &fs.system_path("/etc/passwd"),
+                read_env,
+            )?;
+            let vhosts = hosted_vhosts(&fs, deadline, None)?;
+            let (owner, suspended, normal, page) =
+                alias_target(&fs, &vhosts, user, &domain, &aliases)?;
+            let old_aliases = normal.names[1..].iter().collect::<HashSet<_>>();
+            let names_changed = old_aliases != aliases.iter().collect();
+            let reissue =
+                if names_changed && has_tls(&fs, &certificate_dir(&domain)).map_err(fs_error)? {
+                    AliasUpdate::Reissue(Site::from_vhost(user, owner, suspended, normal, page)?)
+                } else {
+                    reservations.check_available(
+                        aliases
+                            .iter()
+                            .filter(|alias| !old_aliases.contains(*alias))
+                            .map(String::as_str),
+                    )?;
+                    AliasUpdate::Config(Box::new(prepare_aliases(
+                        &fs, user, &domain, &aliases, normal, page,
+                    )?))
+                };
+            Ok::<_, ResponseError>((aliases, reissue))
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))??;
+        match reissue {
+            AliasUpdate::Reissue(site) => {
+                let order = Order::prepare(&ops, &guard, site, Some(&aliases), deadline).await?;
+                // nginx's default HTTP vhost serves the shared challenge
+                // directory for the new names until the change is committed.
+                drop(guard);
+                order.install(&ops).await?;
+            }
+            AliasUpdate::Config(txn) => {
+                txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                     .await
                     .map_err(config_error)?;
+            }
+        }
+        Ok(json!({"aliases": aliases}))
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))?
+}
+
+async fn lock_config(ops: &Operations, deadline: Instant) -> Result<ConfigGuard, ResponseError> {
+    ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+        .await
+        .map_err(config_error)
+}
+
+struct Order {
+    site: Site,
+    names: Vec<String>,
+    vhosts: Vec<File>,
+    issuer: Arc<dyn AcmeIssuer>,
+    _reservation: Arc<()>,
+}
+
+impl Order {
+    async fn prepare(
+        ops: &Operations,
+        guard: &ConfigGuard,
+        site: Site,
+        aliases: Option<&[String]>,
+        deadline: Instant,
+    ) -> Result<Self, ResponseError> {
+        let names = std::iter::once(&site.names[0])
+            .chain(aliases.unwrap_or(&site.names[1..]))
+            .cloned()
+            .collect::<Vec<_>>();
+        let reservation = ops.issuance_reservations.reserve(&names)?;
+        let issuer = ops
+            .acme
+            .as_ref()
+            .map_err(|error| acme_error(error))?
+            .clone();
+        let fs = ops.fs.clone();
+        let (site, webroot_update) = tokio::task::spawn_blocking(move || {
+            let update = if site.live {
+                site.prepare_webroot(&fs)?
             } else {
-                verify_current_nginx_generation(
-                    fs,
-                    preflight_deadline.min(Instant::now() + CONFIG_TIMEOUT),
-                )
+                None
+            };
+            Ok::<_, ResponseError>((site, update))
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))??;
+        if let Some(txn) = webroot_update {
+            txn.apply_locked(guard, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
                 .map_err(config_error)?;
-            }
-            let vhosts = site.open_vhosts(fs).map_err(fs_error)?;
-            if Instant::now() >= preflight_deadline {
-                return Err(timed_out());
-            }
-            (site, vhosts, issuer, reservation)
-        };
+        } else {
+            verify_current_nginx_generation(&ops.fs, deadline.min(Instant::now() + CONFIG_TIMEOUT))
+                .await
+                .map_err(config_error)?;
+        }
+        let vhosts = site.open_vhosts(&ops.fs).map_err(fs_error)?;
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        Ok(Self {
+            site,
+            names,
+            vhosts,
+            issuer,
+            _reservation: reservation,
+        })
+    }
+
+    async fn install(self, ops: &Operations) -> Result<String, ResponseError> {
         // CA validation and polling run outside the configuration locks. Start
         // the install budget after issuance so even a slow order can be applied.
-        let staged = issuer
-            .issue(&site.names, Instant::now() + ACME_ISSUANCE_TIMEOUT)
+        let staged = self
+            .issuer
+            .issue(&self.names, Instant::now() + ACME_ISSUANCE_TIMEOUT)
             .await
             .map_err(|error| acme_error(&error))?;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let guard = ConfigGuard::acquire(fs, runner, deadline, recovery)
-            .await
-            .map_err(config_error)?;
+        let guard = lock_config(ops, deadline).await?;
         if staged.expires_at <= OffsetDateTime::now_utc() {
             return Err(ResponseError::new(
                 ErrorCode::CommandFailed,
@@ -133,29 +292,44 @@ pub(super) async fn dispatch_with_env(
                 format!("invalid certificate expiry: {error}"),
             )
         })?;
-        let install_fs = fs.clone();
+        let install_fs = ops.fs.clone();
+        let Self {
+            site,
+            names,
+            vhosts,
+            _reservation,
+            ..
+        } = self;
         let txn = tokio::task::spawn_blocking(move || {
-            let current = Site::load(&install_fs, &site.user, &site.names[0], deadline, read_env)?;
+            let user = &site.user;
+            let domain = &site.names[0];
+            let aliases = (names != site.names).then_some(&names[1..]);
+            let current = if let Some(aliases) = aliases {
+                let existing = hosted_vhosts(&install_fs, deadline, None)?;
+                let (owner, suspended, normal, page) =
+                    alias_target(&install_fs, &existing, user, domain, aliases)?;
+                Site::from_vhost(user, owner, suspended, normal, page)?
+            } else {
+                Site::load(&install_fs, user, domain)?
+            };
             if site != current
                 || !current
-                    .vhosts_unchanged(&install_fs, &issued_vhosts)
+                    .vhosts_unchanged(&install_fs, &vhosts)
                     .map_err(fs_error)?
             {
                 return Err(conflict(
                     "site configuration changed during certificate issuance",
                 ));
             }
-            current.prepare_install(&install_fs, staged, deadline)
+            current.prepare_install(&install_fs, aliases, staged, deadline)
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
-        txn.apply_locked(&guard, runner, deadline, recovery)
+        txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
-        Ok(json!({"expires_at": expires_at}))
-    })
-    .await
-    .map_err(|error| fs_error(error.into()))?
+        Ok(expires_at)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -164,26 +338,39 @@ struct Site {
     owner: Owner,
     names: Vec<String>,
     suspended: bool,
+    live: bool,
 }
 
 impl Site {
-    fn load(
-        fs: &FsRoot,
-        user: &str,
-        domain: &str,
-        deadline: Instant,
-        read_env: impl Fn(&str) -> Result<String, env::VarError>,
-    ) -> Result<Self, ResponseError> {
+    fn load(fs: &FsRoot, user: &str, domain: &str) -> Result<Self, ResponseError> {
         let (owner, suspended) = ready_account(fs, user)?;
-        let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+        let live = vhost_path(domain);
+        let mut vhosts = Vec::new();
+        for path in [live.with_extension("off"), live] {
+            match fs.open_trusted_file(&path, 0o022) {
+                Ok(file) => vhosts.push(read_vhost(file, path, Some(user))?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(fs_error(error)),
+            }
+        }
         let (normal, page) = managed_vhost(&vhosts, user, domain)?;
-        if page.is_some() != suspended || page.is_none() && normal.path != vhost_path(domain) {
+        Self::from_vhost(user, owner, suspended, normal, page)
+    }
+
+    fn from_vhost(
+        user: &str,
+        owner: Owner,
+        suspended: bool,
+        normal: &Vhost,
+        page: Option<&Vhost>,
+    ) -> Result<Self, ResponseError> {
+        if page.is_some() != suspended {
             return Err(conflict(
                 "no live vhost matching the account suspension state",
             ));
         }
-        for name in &normal.names[1..] {
-            if validate::domain_with_env(name, &read_env)? != *name {
+        for name in &normal.names {
+            if validate::normalize_domain(name)? != *name {
                 return Err(conflict("managed site has noncanonical server names"));
             }
         }
@@ -193,13 +380,27 @@ impl Site {
             owner,
             names: normal.names.clone(),
             suspended,
+            live: page.is_some() || normal.path == vhost_path(&normal.names[0]),
         })
+    }
+
+    fn validate_names(
+        &self,
+        read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    ) -> Result<(), ResponseError> {
+        for name in &self.names {
+            validate::domain_with_env(name, &read_env)?;
+        }
+        Ok(())
     }
 
     fn open_vhosts(&self, fs: &FsRoot) -> io::Result<Vec<File>> {
         let live = vhost_path(&self.names[0]);
-        let mut files = vec![fs.open_trusted_file(&live, 0o022)?];
-        if self.suspended {
+        let mut files = Vec::new();
+        if self.live {
+            files.push(fs.open_trusted_file(&live, 0o022)?);
+        }
+        if self.suspended || !self.live {
             files.push(fs.open_trusted_file(&live.with_extension("off"), 0o022)?);
         }
         Ok(files)
@@ -248,6 +449,7 @@ impl Site {
     fn prepare_install(
         &self,
         fs: &FsRoot,
+        aliases: Option<&[String]>,
         staged: StagedCertificate,
         deadline: Instant,
     ) -> Result<ConfigTxn, ResponseError> {
@@ -255,7 +457,7 @@ impl Site {
             return Err(timed_out());
         }
         let domain = &self.names[0];
-        let aliases = &self.names[1..];
+        let aliases = aliases.unwrap_or(&self.names[1..]);
         let directory = certificate_dir(domain);
         fs.durable_protected_directory(&directory)
             .map_err(fs_error)?;
@@ -280,9 +482,12 @@ impl Site {
             agent_owner(),
         )
         .map_err(fs_error)?;
-        let live = render_vhost_with_tls(&self.user, domain, aliases, self.suspended, true)?;
-        let mut paths = vec![cert_path, key_path, stage_vhost(&mut txn, live)?];
-        if self.suspended {
+        let mut paths = vec![cert_path, key_path];
+        if self.live {
+            let live = render_vhost_with_tls(&self.user, domain, aliases, self.suspended, true)?;
+            paths.push(stage_vhost(&mut txn, live)?);
+        }
+        if self.suspended || !self.live {
             let mut saved = render_vhost_with_tls(&self.user, domain, aliases, false, true)?;
             saved.path.set_extension("off");
             txn.stage_saved_vhost_with_live_dependencies(

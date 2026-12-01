@@ -182,7 +182,6 @@ pub(crate) enum Action {
     Create,
     Delete,
     SetPhp,
-    SetAliases,
 }
 
 pub(crate) async fn dispatch(
@@ -205,6 +204,7 @@ async fn dispatch_with_env(
     let fs = ops.fs.clone();
     let runner = ops.runner.clone();
     let recovery = ops.recovery.clone();
+    let reservations = ops.issuance_reservations.clone();
     // Keep discovery, validation and mutation serialized with account ops and
     // activation. Losing the RPC waiter must leave rollback running.
     tokio::spawn(async move {
@@ -224,6 +224,7 @@ async fn dispatch_with_env(
                         params.php,
                         read_env,
                     )?;
+                    reservations.check_available(templates.names())?;
                     prepare_create(&fs, &templates, params.user, params.php, deadline)
                         .map(|(txn, result)| (Some(txn), result))
                 }
@@ -238,12 +239,6 @@ async fn dispatch_with_env(
                         validate::site_set_php_params(&params, &passwd, &fs.system_path(PHP_ROOT))?;
                     let txn = prepare_php_switch(&fs, user, &domain, php, deadline)?;
                     Ok((txn, json!({"php": php})))
-                }
-                Action::SetAliases => {
-                    let (user, domain, aliases) =
-                        validate::site_set_aliases_params(&params, &passwd, read_env)?;
-                    let txn = prepare_aliases(&fs, user, &domain, &aliases, deadline)?;
-                    Ok((Some(txn), json!({"aliases": aliases})))
                 }
             }
         })
@@ -414,17 +409,16 @@ fn prepare_php_switch(
     Ok(Some(txn))
 }
 
-fn prepare_aliases(
+fn alias_target<'a>(
     fs: &FsRoot,
+    vhosts: &'a [Vhost],
     user: &str,
     domain: &str,
     aliases: &[String],
-    deadline: Instant,
-) -> Result<ConfigTxn, ResponseError> {
+) -> Result<(Owner, bool, &'a Vhost, Option<&'a Vhost>), ResponseError> {
     unique_names(std::iter::once(domain).chain(aliases.iter().map(String::as_str)))?;
-    let (_, account_suspended) = ready_account(fs, user)?;
-    let vhosts = hosted_vhosts(fs, deadline, None)?;
-    let (site, suspended) = managed_vhost(&vhosts, user, domain)?;
+    let (owner, account_suspended) = ready_account(fs, user)?;
+    let (site, suspended) = managed_vhost(vhosts, user, domain)?;
     if account_suspended && site.path == vhost_path(domain) {
         return Err(conflict(
             "normal vhost is still live for a suspended account",
@@ -437,7 +431,17 @@ fn prepare_aliases(
     }) {
         return Err(conflict("domain or alias is already used by a hosted site"));
     }
+    Ok((owner, account_suspended, site, suspended))
+}
 
+fn prepare_aliases(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    site: &Vhost,
+    suspended: Option<&Vhost>,
+) -> Result<ConfigTxn, ResponseError> {
     let rendered = render_vhost(fs, user, domain, aliases, false)?;
     let mut txn = ConfigTxn::new(fs.clone());
     // Suspension retains the normal vhost under .off for later reactivation.
@@ -595,53 +599,57 @@ fn hosted_vhosts(
         ) {
             continue;
         }
-        let mut reader = BufReader::new(fs.open_trusted_file(&path, 0o022).map_err(fs_error)?);
-        if let Some(user) = owner
-            && !vhost_owned_by(reader.fill_buf().map_err(fs_error)?, user)
-        {
-            // Keep the path so an unrelated file occupying the other half of
-            // a live/saved pair can never be overwritten.
-            vhosts.push(Vhost {
-                path,
-                managed: false,
-                suspended: false,
-                owner: None,
-                names: Vec::new(),
-            });
-            continue;
-        }
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).map_err(fs_error)?;
-        let contents = match String::from_utf8(bytes) {
-            Ok(contents) => contents,
-            // Name collision checks still cover ASCII names declared in files
-            // with non-UTF-8 comments.
-            Err(error) if owner.is_none() => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-            Err(error) => {
-                return Err(fs_error(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    error.utf8_error(),
-                )));
-            }
-        };
-        let managed = contents.as_bytes().starts_with(MANAGED_MARKER);
-        let mut lines = contents.lines();
-        if managed {
-            lines.next();
-        }
-        let owner = lines
-            .next()
-            .and_then(|line| line.strip_prefix("# lpanel-account: "))
-            .map(str::to_owned);
-        vhosts.push(Vhost {
-            path,
-            managed,
-            suspended: lines.next() == Some(SUSPENDED_MARKER),
-            owner,
-            names: server_names(&contents),
-        });
+        let file = fs.open_trusted_file(&path, 0o022).map_err(fs_error)?;
+        vhosts.push(read_vhost(file, path, owner)?);
     }
     Ok(vhosts)
+}
+
+fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, ResponseError> {
+    let mut reader = BufReader::new(file);
+    if let Some(user) = owner
+        && !vhost_owned_by(reader.fill_buf().map_err(fs_error)?, user)
+    {
+        // Keep the path so an unrelated file occupying the other half of
+        // a live/saved pair can never be overwritten.
+        return Ok(Vhost {
+            path,
+            managed: false,
+            suspended: false,
+            owner: None,
+            names: Vec::new(),
+        });
+    }
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(fs_error)?;
+    let contents = match String::from_utf8(bytes) {
+        Ok(contents) => contents,
+        // Name collision checks still cover ASCII names declared in files
+        // with non-UTF-8 comments.
+        Err(error) if owner.is_none() => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        Err(error) => {
+            return Err(fs_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error.utf8_error(),
+            )));
+        }
+    };
+    let managed = contents.as_bytes().starts_with(MANAGED_MARKER);
+    let mut lines = contents.lines();
+    if managed {
+        lines.next();
+    }
+    let owner = lines
+        .next()
+        .and_then(|line| line.strip_prefix("# lpanel-account: "))
+        .map(str::to_owned);
+    Ok(Vhost {
+        path,
+        managed,
+        suspended: lines.next() == Some(SUSPENDED_MARKER),
+        owner,
+        names: server_names(&contents),
+    })
 }
 
 pub(crate) fn server_names(contents: &str) -> Vec<String> {

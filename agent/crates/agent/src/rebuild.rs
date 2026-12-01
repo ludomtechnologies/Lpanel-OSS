@@ -47,7 +47,7 @@ pub(crate) async fn dispatch(
     dispatch_with_env(ops, params, deadline, |key| env::var(key)).await
 }
 
-async fn dispatch_with_env(
+pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     params: &Map<String, Value>,
     deadline: Instant,
@@ -115,8 +115,20 @@ async fn apply(
             .as_ref()
             .map_or(deadline, |(_, expires)| deadline.min(*expires));
         let fs = ops.fs.clone();
+        let reservations = ops.issuance_reservations.clone();
         let (result, prepared) = spawn_blocking(move || {
             let plan = plan(&fs, &state, deadline, read_env)?;
+            let changed_sites =
+                plan.create
+                    .values()
+                    .chain(plan.change.values())
+                    .filter_map(|file| match file {
+                        DesiredFile::Vhost { site, .. } => Some(site),
+                        DesiredFile::Pool { .. } => None,
+                    });
+            reservations.check_available(changed_sites.flat_map(|site| {
+                std::iter::once(site.domain.as_str()).chain(site.aliases.iter().map(String::as_str))
+            }))?;
             let result = plan.response();
             Ok::<_, ResponseError>((result, plan.prepare(&fs, deadline)?))
         })

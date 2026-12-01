@@ -242,7 +242,6 @@ impl Fixture {
                     .unwrap(),
                 Value::Null,
             ),
-            _ => unreachable!(),
         };
         if matches!(action, Action::SetPhp) {
             txn.set_service_timeout(Duration::from_millis(250));
@@ -287,9 +286,21 @@ impl Fixture {
     }
 
     async fn set_aliases(&self, aliases: &[&str]) -> Result<Value, ResponseError> {
-        self.site(
-            Action::SetAliases,
-            json!({"user":"alice", "domain":"example.com", "aliases":aliases}),
+        self.set_site_aliases("example.com", aliases).await
+    }
+
+    async fn set_site_aliases(
+        &self,
+        domain: &str,
+        aliases: &[&str],
+    ) -> Result<Value, ResponseError> {
+        crate::site::ssl::set_aliases_with_env(
+            &self.ops,
+            json!({"user":"alice", "domain":domain, "aliases":aliases})
+                .as_object()
+                .unwrap(),
+            Instant::now() + crate::REQUEST_TIMEOUT,
+            original_system_domains,
         )
         .await
     }

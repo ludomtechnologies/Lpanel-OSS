@@ -237,8 +237,9 @@ Added in M12–M17:
   Use the socket request deadline for preflight, allow up to three minutes for ACME, and start a fresh 30-second installation window after staging the certificate.
   *Done when:* tests show a failed apply rolls back to the HTTP-only vhost and leaves no new key/cert installed, plus a site-delete cleanup test.
 
-- [ ] **T4.3 Renewal**
-  `ssl.renew_due` renews any hosted-site certificate expiring within 30 days and returns a per-domain result list. Changing a site's aliases (T2.4) triggers a reissue covering the new name set. Add `packaging/systemd/lpanel-renew.service` and `lpanel-renew.timer` (daily, randomized) that run `lpanel ssl renew`. `lpanel-activate` installs and enables every unit and timer in `packaging/systemd/` automatically, so no installer change is needed.
+- [x] **T4.3 Renewal**
+  `ssl.renew_due` renews any hosted-site certificate expiring within 30 days and returns a per-domain result list. Changing a site's aliases (T2.4) triggers a reissue covering the new name set when the site has an installed certificate. The panel units `packaging/systemd/panel/lpanel-renew.service` and `lpanel-renew.timer` run `lpanel ssl renew` daily with a randomized delay. `lpanel-activate` installs the units and enables the timer automatically.
+  Send `{}`. The agent reads expiry from the installed leaf certificate, includes expired certificates, and returns `{"results": [...]}` in domain order. Each attempted domain has `status: "renewed"` and `expires_at`, or `status: "failed"` and an `error`. The CLI prints the result and exits nonzero if any domain fails. For TLS alias changes, nginx serves HTTP-01 for new names through its default vhost, and the agent rechecks ownership and name collisions before committing the aliases and replacement certificate together. The agent reserves every certificate name before releasing the configuration lock to start ACME. Site creation, alias changes and rebuild apply honor active reservations.
   *Done when:* tests cover due/not-due selection, per-domain results with one failure not blocking others, and reissue after an alias change.
 
 ## M5 — API foundation *(parallel OK with M1–M4 once T1.1 is merged)*
@@ -662,3 +663,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T4.2) Decide whether `system.rebuild` should clean up installed certificate pairs when pruning stale hosted vhosts.
 - (from T4.2 review) P3: Reissue and deletion retain retired TLS private keys in root-only config snapshots. Keep the backups while rollback is possible and remove them after commit.
 - (from T4.2 review) P3: Check the issuer's identifier limit before preparing a vhost or opening an order. The default Let's Encrypt certificate supports up to 100 names including the primary domain. [Let's Encrypt identifier limit](https://letsencrypt.org/docs/rate-limits/#new-orders-per-account)
+- (from T4.3 review) P3 — Report individual vhost discovery errors and continue scanning trusted entries for renewal when an unrelated vhost cannot be read.
+- (from T4.3 review) P3 — Bound the renewal batch or report progress with a deadline so a stalled agent reply cannot prevent subsequent timer runs.

@@ -428,6 +428,10 @@ pub fn ssl_issue_params<'a>(
     Ok((user, domain_with_env(name, read_env)?))
 }
 
+pub fn ssl_renew_due_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "ssl.renew_due takes no parameters")
+}
+
 fn site_identity<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

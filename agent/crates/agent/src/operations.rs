@@ -128,15 +128,13 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
         Box::pin(site::dispatch(ops, site::Action::SetPhp, params, deadline))
     }),
     ("site.set_aliases", |ops, params, deadline| {
-        Box::pin(site::dispatch(
-            ops,
-            site::Action::SetAliases,
-            params,
-            deadline,
-        ))
+        Box::pin(site::ssl::set_aliases(ops, params, deadline))
     }),
     ("ssl.issue", |ops, params, deadline| {
         Box::pin(site::ssl::dispatch(ops, params, deadline))
+    }),
+    ("ssl.renew_due", |ops, params, deadline| {
+        Box::pin(site::ssl::renew_due(ops, params, deadline))
     }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(

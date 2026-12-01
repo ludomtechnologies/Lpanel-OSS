@@ -196,7 +196,7 @@ fn php_socket(user: &str) -> String {
     format!("/run/php/lp-{user}.sock")
 }
 
-fn has_tls(fs: &FsRoot, directory: &Path) -> io::Result<bool> {
+pub(crate) fn has_tls(fs: &FsRoot, directory: &Path) -> io::Result<bool> {
     for (name, forbidden_mode) in [(TLS_CERT_FILE, 0o022), (TLS_KEY_FILE, 0o077)] {
         match fs.open_trusted_file(&directory.join(name), forbidden_mode) {
             Ok(file) if file.metadata()?.len() > 0 => (),
