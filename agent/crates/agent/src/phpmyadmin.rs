@@ -8,6 +8,7 @@ use std::{
 
 use data_encoding::HEXLOWER;
 use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::time::{ClockId, clock_gettime};
 use nix::unistd::{User, getegid, geteuid};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -53,16 +54,19 @@ pub(crate) async fn install(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let version = validate::phpmyadmin_install_params(params)?.to_owned();
-    if Instant::now() >= deadline {
-        return Err(timed_out());
+    let mut params = params.clone();
+    let cutoff = validate::take_dispatch_deadline(&mut params)?;
+    let version = validate::phpmyadmin_install_params(&params)?.to_owned();
+    let lock = lock_install()?;
+    check_deadline(deadline).map_err(config_error)?;
+    if let Some(cutoff) = cutoff {
+        let now =
+            clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
+        if Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32) >= Duration::from_nanos(cutoff)
+        {
+            return Err(timed_out());
+        }
     }
-    let lock = INSTALL_LOCK.try_lock().map_err(|_| {
-        ResponseError::new(
-            ErrorCode::Conflict,
-            "phpMyAdmin installation is in progress",
-        )
-    })?;
     let deadline = Instant::now() + INSTALL_TIMEOUT;
     let ops = ops.clone();
     // Keep the configuration lock and recovery alive if the caller goes away.
@@ -73,6 +77,44 @@ pub(crate) async fn install(
     .await
     .map_err(io::Error::other)
     .map_err(fs_error)?
+}
+
+fn lock_install() -> Result<tokio::sync::MutexGuard<'static, ()>, ResponseError> {
+    INSTALL_LOCK.try_lock().map_err(|_| {
+        ResponseError::new(
+            ErrorCode::Conflict,
+            "phpMyAdmin installation is in progress",
+        )
+    })
+}
+
+pub(crate) async fn status(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    validate::phpmyadmin_status_params(params)?;
+    let lock = lock_install()?;
+    let fs = ops.fs.clone();
+    timeout_at(
+        deadline,
+        spawn_blocking(move || {
+            let _install_lock = lock;
+            // The current link can be visible before the configuration journal commits.
+            let _config_lock = fs.lock_configuration_for_read().map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    ResponseError::new(ErrorCode::Conflict, error.to_string())
+                } else {
+                    fs_error(error)
+                }
+            })?;
+            let version = fs.current_phpmyadmin_version().map_err(fs_error)?;
+            Ok(json!({"version": version}))
+        }),
+    )
+    .await
+    .map_err(|_| timed_out())?
+    .map_err(|error| fs_error(error.into()))?
 }
 
 async fn install_release(

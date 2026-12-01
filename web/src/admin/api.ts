@@ -54,6 +54,18 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async applyUpdate(signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/updates/apply', { signal }))
     },
+    async phpMyAdmin(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/phpmyadmin', { signal }))
+    },
+    async checkPhpMyAdmin(signal: AbortSignal) {
+      checkResponse(await api.POST('/api/admin/tools/phpmyadmin/check', { signal }))
+    },
+    async updatePhpMyAdmin(version: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/tools/phpmyadmin/update', { body: { version }, signal }))
+    },
+    async setPhpMyAdminAutoUpdate(autoUpdate: boolean, signal: AbortSignal) {
+      checkResponse(await api.PATCH('/api/admin/tools/phpmyadmin/settings', { body: { auto_update: autoUpdate }, signal }))
+    },
     async orders(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/orders', { signal }))
     },

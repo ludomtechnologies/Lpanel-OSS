@@ -596,6 +596,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/phpmyadmin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Phpmyadmin Status */
+        get: operations["phpmyadmin_status_api_admin_tools_phpmyadmin_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/phpmyadmin/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Phpmyadmin Check */
+        post: operations["phpmyadmin_check_api_admin_tools_phpmyadmin_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/phpmyadmin/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Phpmyadmin Settings */
+        patch: operations["phpmyadmin_settings_api_admin_tools_phpmyadmin_settings_patch"];
+        trace?: never;
+    };
+    "/api/admin/tools/phpmyadmin/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Phpmyadmin Update */
+        post: operations["phpmyadmin_update_api_admin_tools_phpmyadmin_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/updates": {
         parameters: {
             query?: never;
@@ -1734,6 +1802,38 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** PhpMyAdminSettings */
+        PhpMyAdminSettings: {
+            /** Auto Update */
+            auto_update: boolean;
+        };
+        /** PhpMyAdminStatus */
+        PhpMyAdminStatus: {
+            /** Auto Update */
+            auto_update: boolean;
+            /** Check Failed */
+            check_failed: boolean;
+            /** Checked At */
+            checked_at: string | null;
+            /** Installed Version */
+            installed_version: string | null;
+            /** Latest Version */
+            latest_version: string | null;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Update Available */
+            update_available: boolean;
+        };
+        /** PhpMyAdminUpdateAccepted */
+        PhpMyAdminUpdateAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** PhpMyAdminUpdateRequest */
+        PhpMyAdminUpdateRequest: {
+            /** Version */
+            version: string;
         };
         /** PlanCreate */
         PlanCreate: {
@@ -3657,6 +3757,108 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ServiceRestart"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    phpmyadmin_status_api_admin_tools_phpmyadmin_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpMyAdminStatus"];
+                };
+            };
+        };
+    };
+    phpmyadmin_check_api_admin_tools_phpmyadmin_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    phpmyadmin_settings_api_admin_tools_phpmyadmin_settings_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PhpMyAdminSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    phpmyadmin_update_api_admin_tools_phpmyadmin_update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PhpMyAdminUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpMyAdminUpdateAccepted"];
                 };
             };
             /** @description Validation Error */

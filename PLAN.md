@@ -481,7 +481,7 @@ Added in M12–M17:
   An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
   *Done when:* tests show a client token can't open another client's database, and a token works once only.
 
-- [ ] **T13.3 Keep phpMyAdmin updated**
+- [x] **T13.3 Keep phpMyAdmin updated**
   The panel checks the phpMyAdmin version feed weekly. Admin → Tools shows the installed and latest versions with an "Update" button, plus an "auto-update phpMyAdmin" setting (default on for patch releases).
 
 ## M14 — Quick app installer (v1)
@@ -774,7 +774,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.3 review) **P3 — Account cleanup can leave orphaned provisioning receipts.** When the schema is already gone and its login remains, account cleanup drops the login but clears receipts only for schemas in its inventory. Remove receipts for the account namespace when cleanup finishes. The read-only workspace prevented adding this T6.3 follow-up to `PLAN.md`. [database.rs:876](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:876) · [database.rs:898](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:898) · [MariaDB `DROP DATABASE`](https://mariadb.com/docs/server/reference/sql-statements/data-definition/drop/drop-database)
 - (from T13.1 review) P3 — Enforce the phpMyAdmin archive size limit during downloads on Debian 12, including when the vendor does not advertise the response length.
 - (from T13.1 review) P3 — Recover a phpMyAdmin pool when an old PHP-FPM package leaves its configuration directory behind and a working default FPM is installed.
-- (from T13.1 review, for T13.3) P3 — Give the phpMyAdmin installer RPC a matching API timeout so a 35-second client timeout cannot precede activation within the agent's 180-second budget.
 - (from T13.1 review, for T13.2) P3 — Keep the one-time sign-on token out of nginx logs. Use query-free logging for the token exchange. Keep PHP admission fail-closed when adding access for admins whose session cookies belong to the admin domain.
 - (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).

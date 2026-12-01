@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     LicenseRestrictionResponse,
     has_host,
 )
-from lpanel.services import mailer, orders, ssl
+from lpanel.services import mailer, orders, phpmyadmin, ssl
 from lpanel.services.jobs import JobHandler, run_worker
 
 JOB_SHUTDOWN_GRACE = 5.0
@@ -43,6 +43,8 @@ def create_app(
         orders.PROVISION: partial(
             orders.provision, agent, engine, database_path, settings, licensing
         ),
+        phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
+        phpmyadmin.CHECK: phpmyadmin.run_check,
     }
     handlers.update(job_handlers or {})
 
@@ -58,6 +60,10 @@ def create_app(
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
+                    phpmyadmin.INSTALL: partial(
+                        phpmyadmin.recover_install, recovery_agent
+                    ),
+                    phpmyadmin.CHECK: phpmyadmin.run_check,
                 },
             )
         )
@@ -66,12 +72,13 @@ def create_app(
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
+        phpmyadmin_schedule = asyncio.create_task(phpmyadmin.run_schedule(engine, stop))
         try:
             yield
         finally:
             stop.set()
-            # Give the current job time to finish. A cancelled job that is
-            # still marked running is reconciled at startup.
+            # Give the current job time to finish. Cancellation closes the
+            # active RPC and leaves the running job for startup reconciliation.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
             try:
                 async with grace:
@@ -80,7 +87,9 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
-                await asyncio.gather(mail_worker, license_worker, signup_cleanup)
+                await asyncio.gather(
+                    mail_worker, license_worker, signup_cleanup, phpmyadmin_schedule
+                )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings

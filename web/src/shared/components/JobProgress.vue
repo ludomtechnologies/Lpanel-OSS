@@ -5,6 +5,7 @@ import { apiErrorMessage, type Job, type PanelApi } from '../api/panel'
 import { validJobId } from '../validation'
 
 const props = defineProps<{ jobId: string; loadJob: PanelApi['job'] }>()
+const emit = defineEmits<{ settled: [] }>()
 const pollInterval = 1_000
 const job = ref<Job | null>(null)
 const loadError = ref('')
@@ -37,6 +38,7 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
       if (controller.signal.aborted) return
       job.value = current
       if (pending.value) timer = globalThis.setTimeout(refresh, pollInterval)
+      else emit('settled')
     } catch (error) {
       if (!controller.signal.aborted) {
         loadError.value = apiErrorMessage(error, 'Could not load job progress.')

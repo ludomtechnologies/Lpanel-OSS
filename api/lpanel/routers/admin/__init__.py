@@ -16,6 +16,7 @@ from lpanel.routers.admin import (
     settings,
     sites,
     system,
+    tools,
 )
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
@@ -33,6 +34,7 @@ router.include_router(sites.router)
 router.include_router(system.router)
 router.include_router(license.router)
 router.include_router(settings.router)
+router.include_router(tools.router)
 
 Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
 PAGE_SIZE = 50

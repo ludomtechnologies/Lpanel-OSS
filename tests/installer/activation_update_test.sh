@@ -436,10 +436,25 @@ if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; 
 [[ ! -e "$test_root/nginx.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 : >"$test_root/systemctl.calls"
 
+# Simulate an upgrade from a release that shipped the retired maintenance units.
+for retired in lpanel-phpmyadmin-update.{timer,service}; do
+  touch "$old/packaging/systemd/panel/$retired" "$test_root/systemd/$retired" "$test_root/active/$retired"
+done
+touch "$test_root/enabled/lpanel-phpmyadmin-update.timer"
 (
   flock -n 8
   ACTIVATION_TEST_EXPECT_LICENSE_LOCK=yes activate --update-lock-held "$new"
 ) 8<"$state/transactions"
+assert_retired_phpmyadmin_units() {
+  local unit
+  for unit in lpanel-phpmyadmin-update.{timer,service}; do
+    [[ ! -e "$test_root/systemd/$unit" && ! -e "$test_root/active/$unit" &&
+       ! -e "$test_root/enabled/$unit" ]]
+  done
+}
+assert_retired_phpmyadmin_units
+[[ "$(grep -E '^stop (-- lpanel-phpmyadmin-update\.(timer|service)|lpanel-api)$' "$test_root/systemctl.calls")" == \
+   $'stop -- lpanel-phpmyadmin-update.timer\nstop -- lpanel-phpmyadmin-update.service\nstop lpanel-api' ]]
 flock -n "$state/license" true
 marker="$state/update-backups/last-switch-db"
 backup="$(cat "$marker")"
@@ -456,7 +471,7 @@ grep -Fxq 'After=lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-p
 grep -Fxq 'After=network.target mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 [[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
-[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\nrestart nginx' ]]
+[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\ndaemon-reload\nrestart nginx' ]]
 (
   flock -n 8
   "$test_root/usr/local/sbin/lpanel-system" recover-nginx --boot 8<&-
@@ -504,6 +519,7 @@ activate --rollback --restore-db || result=$?
 rm "$test_root/refuse-during-rollback" "$test_root/etc/license-status.json"
 activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+assert_retired_phpmyadmin_units
 [[ "$(cat "$test_root/protected/last-switch-db")" == 'preserve this file' ]]
 [[ "$(find "$test_root/protected" -mindepth 1 -printf '%f\n')" == last-switch-db ]]
 [[ "$(cat "$sites/example.com.off")" == 'saved vhost' ]]
