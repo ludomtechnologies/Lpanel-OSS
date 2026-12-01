@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     panel_domain: str = ""
     mail_host: str = ""
     landing_domain: str = ""
+    brand_name: str = "Lpanel Hosting"
     admin_email: str = ""
     public_ip: str = ""
     private_ips: str = ""

@@ -1,0 +1,3 @@
+Hello{% if name %} {{ name }}{% endif %},
+
+Your hosting order for {{ primary_domain }} was rejected.

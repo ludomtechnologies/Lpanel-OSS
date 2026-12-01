@@ -31,11 +31,15 @@ export function createLandingApi(origin = window.location.origin) {
 
   return {
     async site(signal: AbortSignal) {
-      const site = responseData(await api.GET('/api/public/site', { cache: 'no-store', signal }))
+      const site: components['schemas']['PublicSiteView'] & Partial<PublicSite> = responseData(
+        await api.GET('/api/public/site', { cache: 'no-store', signal }),
+      )
       const panel = safeUrl(site.panel_url)
       return {
         ...site,
-        logo_url: safeUrl(site.logo_url, origin)?.href ?? null,
+        logo_url: safeUrl(site.logo_url ?? null, origin)?.href ?? null,
+        signups_open: site.signups_open ?? false,
+        csrf_token: site.csrf_token ?? null,
         panel_url: panel?.pathname === '/' && !panel.search && !panel.hash ? panel.href : null,
       }
     },

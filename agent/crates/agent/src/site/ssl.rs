@@ -16,6 +16,7 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
     time::Instant,
 };
+use x509_parser::pem::parse_x509_pem;
 
 use super::{
     CONFIG_TIMEOUT, Vhost, agent_owner, alias_target, conflict, fs_error, hosted_vhosts,
@@ -42,24 +43,46 @@ pub(super) use renewal::renew_due_with_env;
 
 pub(super) const ACME_ISSUANCE_TIMEOUT: Duration = Duration::from_secs(180);
 pub(super) const MAX_CONCURRENT_ORDERS: usize = 4;
+const ISSUE_RECEIPT: &str = "issue-receipt";
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) struct IssuanceReservations {
     names: Mutex<ReservedNames>,
+    prepared: Mutex<HashMap<IssueAttempt, Instant>>,
     slots: Semaphore,
 }
 
 type ReservedNames = HashMap<String, Weak<()>>;
 
+#[derive(Eq, Hash, PartialEq)]
+struct IssueAttempt {
+    user: String,
+    domain: String,
+    id: String,
+}
+
 impl Default for IssuanceReservations {
     fn default() -> Self {
         Self {
             names: Mutex::default(),
+            prepared: Mutex::default(),
             slots: Semaphore::new(MAX_CONCURRENT_ORDERS),
         }
     }
 }
 
 impl IssuanceReservations {
+    fn preparations(
+        &self,
+    ) -> Result<MutexGuard<'_, HashMap<IssueAttempt, Instant>>, ResponseError> {
+        let mut prepared = self.prepared.lock().map_err(|_| {
+            ResponseError::new(ErrorCode::Internal, "certificate preparations unavailable")
+        })?;
+        let now = Instant::now();
+        prepared.retain(|_, expiry| *expiry > now);
+        Ok(prepared)
+    }
+
     fn acquire_slot(&self) -> Result<SemaphorePermit<'_>, ResponseError> {
         self.slots
             .try_acquire()
@@ -126,13 +149,12 @@ pub(super) async fn dispatch_with_env(
     let ops = ops.clone();
     let params = params.clone();
     tokio::spawn(async move {
-        let slot = ops.issuance_reservations.acquire_slot()?;
-        let order = {
+        let (order, attempt) = {
             let guard = lock_config(&ops, preflight_deadline).await?;
             let fs = ops.fs.clone();
-            let site = tokio::task::spawn_blocking(move || {
-                let (user, domain) =
-                    validate::ssl_issue_params(&params, &fs.system_path("/etc/passwd"), &read_env)?;
+            let (site, attempt, installed) = tokio::task::spawn_blocking(move || {
+                let (user, domain, id) =
+                    validate::ssl_site_params(&params, &fs.system_path("/etc/passwd"), &read_env)?;
                 let site = Site::load(&fs, user, &domain)?;
                 if !site.live {
                     return Err(conflict(
@@ -140,17 +162,178 @@ pub(super) async fn dispatch_with_env(
                     ));
                 }
                 site.validate_names(read_env)?;
-                Ok::<_, ResponseError>(site)
+                let installed = match id {
+                    Some(id) => recovered_certificate(&fs, user, &domain, Some(id))?,
+                    None => Value::Null,
+                };
+                Ok::<_, ResponseError>((site, id.map(str::to_owned), installed))
             })
             .await
             .map_err(|error| fs_error(error.into()))??;
-            Order::prepare(&ops, &guard, site, None, slot, preflight_deadline).await?
+            if let Some(id) = &attempt
+                && ops
+                    .issuance_reservations
+                    .preparations()?
+                    .remove(&site.attempt(id))
+                    .is_none()
+            {
+                return Err(conflict(
+                    "certificate issuance was not prepared or was canceled",
+                ));
+            }
+            if installed["expires_at"].is_string() {
+                return Ok(installed);
+            }
+            let slot = ops.issuance_reservations.acquire_slot()?;
+            let order = Order::prepare(&ops, &guard, site, None, slot, preflight_deadline).await?;
+            (order, attempt)
         };
-        let expires_at = order.install(&ops).await?;
+        let expires_at = order.install(&ops, attempt).await?;
         Ok(json!({"expires_at": expires_at}))
     })
     .await
     .map_err(|error| fs_error(error.into()))?
+}
+
+pub(crate) async fn prepare_issue(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    prepare_issue_with_env(ops, params, deadline, |key| env::var(key)).await
+}
+
+pub(super) async fn prepare_issue_with_env(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<Value, ResponseError> {
+    let (user, domain, id) = validated_target(ops, params, read_env).await?;
+    let id = id.ok_or_else(|| ResponseError::new(ErrorCode::Validation, "attempt_id required"))?;
+    let _guard = lock_config(ops, deadline).await?;
+    ops.issuance_reservations.preparations()?.insert(
+        IssueAttempt { user, domain, id },
+        Instant::now() + PREPARE_TIMEOUT,
+    );
+    Ok(Value::Null)
+}
+
+pub(crate) async fn recover_issue(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    recover_issue_with_env(ops, params, deadline, |key| env::var(key)).await
+}
+
+pub(super) async fn recover_issue_with_env(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<Value, ResponseError> {
+    let (user, domain, id) = validated_target(ops, params, read_env).await?;
+    let _guard = lock_config(ops, deadline).await?;
+    ops.issuance_reservations
+        .check_available([domain.as_str()])?;
+    if let Some(id) = &id {
+        // Cancel a prepared request that has yet to acquire the config lock.
+        // A running order holds its reservation until installation settles.
+        ops.issuance_reservations
+            .preparations()?
+            .remove(&IssueAttempt {
+                user: user.clone(),
+                domain: domain.clone(),
+                id: id.clone(),
+            });
+    }
+    let fs = ops.fs.clone();
+    tokio::task::spawn_blocking(move || recovered_certificate(&fs, &user, &domain, id.as_deref()))
+        .await
+        .map_err(|error| fs_error(error.into()))?
+}
+
+async fn validated_target(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
+) -> Result<(String, String, Option<String>), ResponseError> {
+    let fs = ops.fs.clone();
+    let params = params.clone();
+    tokio::task::spawn_blocking(move || {
+        let (user, domain, id) =
+            validate::ssl_site_params(&params, &fs.system_path("/etc/passwd"), read_env)?;
+        Ok((user.to_owned(), domain, id.map(str::to_owned)))
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))?
+}
+
+fn recovered_certificate(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    id: Option<&str>,
+) -> Result<Value, ResponseError> {
+    let absent = || json!({"expires_at": null});
+    let directory = certificate_dir(domain);
+    if let Some(id) = id {
+        let path = directory.join(ISSUE_RECEIPT);
+        let file = match fs.open_trusted_file(&path, 0o077) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(absent()),
+            Err(error) => return Err(fs_error(error)),
+        };
+        let mut receipt = String::new();
+        file.take(128)
+            .read_to_string(&mut receipt)
+            .map_err(fs_error)?;
+        if receipt != format!("{user}:{id}") {
+            return Ok(absent());
+        }
+    }
+    let site = match Site::load(fs, user, domain) {
+        Ok(site) => site,
+        Err(error) if matches!(error.code, ErrorCode::NotFound) => return Ok(absent()),
+        Err(error) => return Err(error),
+    };
+    if !has_tls(fs, &directory).map_err(fs_error)? {
+        return Ok(absent());
+    }
+    let path = vhost_path(domain);
+    let path = if site.suspended || !site.live {
+        path.with_extension("off")
+    } else {
+        path
+    };
+    let mut vhost = String::new();
+    fs.open_trusted_file(&path, 0o022)
+        .and_then(|mut file| file.read_to_string(&mut vhost))
+        .map_err(fs_error)?;
+    for (directive, name) in [
+        ("ssl_certificate", TLS_CERT_FILE),
+        ("ssl_certificate_key", TLS_KEY_FILE),
+    ] {
+        let expected = format!("{directive} {};", directory.join(name).display());
+        if !vhost.lines().any(|line| line.trim() == expected) {
+            return Ok(absent());
+        }
+    }
+    let expires_at = installed_expiry(fs, domain)?
+        .map(format_expiry)
+        .transpose()?;
+    let mut result = json!({"expires_at": expires_at});
+    if id.is_none() && expires_at.is_some() {
+        // Legacy jobs have no receipt. Let the API reject a certificate
+        // whose installation predates the job.
+        let written = fs
+            .open_trusted_file(&directory.join(TLS_CERT_FILE), 0o022)
+            .and_then(|file| file.metadata()?.modified())
+            .map_err(fs_error)?;
+        result["installed_at"] = json!(format_expiry(written.into())?);
+    }
+    Ok(result)
 }
 
 pub(crate) async fn set_aliases(
@@ -215,7 +398,7 @@ pub(super) async fn set_aliases_with_env(
                 // nginx's default HTTP vhost serves the shared challenge
                 // directory for the new names until the change is committed.
                 drop(guard);
-                order.install(&ops).await?;
+                order.install(&ops, None).await?;
             }
             AliasUpdate::Config(txn) => {
                 txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
@@ -297,7 +480,11 @@ impl<'a> Order<'a> {
         })
     }
 
-    async fn install(self, ops: &Operations) -> Result<String, ResponseError> {
+    async fn install(
+        self,
+        ops: &Operations,
+        attempt: Option<String>,
+    ) -> Result<String, ResponseError> {
         // CA validation and polling run outside the configuration locks. Start
         // the install budget after issuance so even a slow order can be applied.
         let staged = self
@@ -313,12 +500,7 @@ impl<'a> Order<'a> {
                 "ACME server returned an expired certificate",
             ));
         }
-        let expires_at = staged.expires_at.format(&Rfc3339).map_err(|error| {
-            ResponseError::new(
-                ErrorCode::Internal,
-                format!("invalid certificate expiry: {error}"),
-            )
-        })?;
+        let expires_at = format_expiry(staged.expires_at)?;
         let install_fs = ops.fs.clone();
         let Self {
             site,
@@ -349,7 +531,7 @@ impl<'a> Order<'a> {
                     "site configuration changed during certificate issuance",
                 ));
             }
-            current.prepare_install(&install_fs, aliases, staged, deadline)
+            current.prepare_install(&install_fs, aliases, staged, attempt, deadline)
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
@@ -370,6 +552,14 @@ struct Site {
 }
 
 impl Site {
+    fn attempt(&self, id: &str) -> IssueAttempt {
+        IssueAttempt {
+            user: self.user.clone(),
+            domain: self.names[0].clone(),
+            id: id.to_owned(),
+        }
+    }
+
     fn load(fs: &FsRoot, user: &str, domain: &str) -> Result<Self, ResponseError> {
         let (owner, suspended) = ready_account(fs, user)?;
         let live = vhost_path(domain);
@@ -479,6 +669,7 @@ impl Site {
         fs: &FsRoot,
         aliases: Option<&[String]>,
         staged: StagedCertificate,
+        attempt: Option<String>,
         deadline: Instant,
     ) -> Result<ConfigTxn, ResponseError> {
         if Instant::now() >= deadline {
@@ -499,6 +690,15 @@ impl Site {
         let mut txn = ConfigTxn::new(fs.clone());
         txn.stage(&cert_path, chain, 0o644, agent_owner())
             .map_err(fs_error)?;
+        if let Some(id) = attempt {
+            txn.stage(
+                directory.join(ISSUE_RECEIPT),
+                format!("{}:{id}", self.user),
+                0o600,
+                agent_owner(),
+            )
+            .map_err(fs_error)?;
+        }
         txn.stage_rendered(
             &key_path,
             move |_| {
@@ -548,6 +748,41 @@ fn apply_nginx(
         .map_err(fs_error)
 }
 
+fn format_expiry(expiry: OffsetDateTime) -> Result<String, ResponseError> {
+    expiry.format(&Rfc3339).map_err(|error| {
+        ResponseError::new(
+            ErrorCode::Internal,
+            format!("invalid certificate expiry: {error}"),
+        )
+    })
+}
+
+fn installed_expiry(fs: &FsRoot, domain: &str) -> Result<Option<OffsetDateTime>, ResponseError> {
+    let path = certificate_dir(domain).join(TLS_CERT_FILE);
+    let file = match fs.open_trusted_file(&path, 0o022) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fs_error(error)),
+    };
+    // The leaf is the first PEM block in the installed fullchain.
+    let mut bytes = Vec::new();
+    file.take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(fs_error)?;
+    let invalid = || {
+        ResponseError::new(
+            ErrorCode::Internal,
+            "cannot read installed certificate expiry",
+        )
+    };
+    let (_, pem) = parse_x509_pem(&bytes).map_err(|_| invalid())?;
+    if pem.label != "CERTIFICATE" {
+        return Err(invalid());
+    }
+    let leaf = pem.parse_x509().map_err(|_| invalid())?;
+    Ok(Some(leaf.validity().not_after.to_datetime()))
+}
+
 pub(super) fn stage_removal(
     fs: &FsRoot,
     txn: &mut ConfigTxn,
@@ -555,7 +790,7 @@ pub(super) fn stage_removal(
     dependencies: &mut Vec<PathBuf>,
 ) -> Result<(), ResponseError> {
     let directory = certificate_dir(domain);
-    for name in [TLS_CERT_FILE, TLS_KEY_FILE] {
+    for name in [TLS_CERT_FILE, TLS_KEY_FILE, ISSUE_RECEIPT] {
         let path = directory.join(name);
         match fs.path_exists(&path) {
             Ok(true) => {

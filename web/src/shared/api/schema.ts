@@ -216,8 +216,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_plans_get"];
+        /** List Plans */
+        get: operations["list_plans_api_admin_plans_get"];
         put?: never;
         /** Create Plan */
         post: operations["create_plan_api_admin_plans_post"];
@@ -234,11 +234,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Get Plan */
+        get: operations["get_plan_api_admin_plans__id__get"];
         put?: never;
         post?: never;
-        /** Delete */
-        delete: operations["delete_api_admin_plans__id__delete"];
+        /** Delete Plan */
+        delete: operations["delete_plan_api_admin_plans__id__delete"];
         options?: never;
         head?: never;
         /** Update Plan */
@@ -286,7 +287,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Get Site */
+        get: operations["get_site_api_admin_sites__id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -305,8 +307,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Enqueue Or Reset */
-        post: operations["enqueue_or_reset_api_admin_sites__id__ssl_post"];
+        /** Request Ssl */
+        post: operations["request_ssl_api_admin_sites__id__ssl_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -748,8 +750,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Public Plans */
-        get: operations["public_plans_api_public_plans_get"];
+        /** List Plans */
+        get: operations["list_plans_api_public_plans_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -765,8 +767,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Public Plan */
-        get: operations["public_plan_api_public_plans__slug__get"];
+        /** Get Plan */
+        get: operations["get_plan_api_public_plans__slug__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -799,8 +801,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Public Site */
-        get: operations["public_site_api_public_site_get"];
+        /** Get Site */
+        get: operations["get_site_api_public_site_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -829,6 +831,66 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** AdminPlanView */
+        AdminPlanView: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Currency */
+            currency: string;
+            /** Description */
+            description: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Features */
+            features: string[];
+            /** Id */
+            id: number;
+            /** Is Public */
+            is_public: boolean;
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Slug */
+            slug: string;
+            /** Sort Order */
+            sort_order: number;
+        };
+        /** AdminSiteView */
+        AdminSiteView: {
+            /** Account Id */
+            account_id: number;
+            /** Aliases */
+            aliases: string[];
+            certificate: components["schemas"]["CertificateView"] | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Domain */
+            domain: string;
+            /** Id */
+            id: number;
+            /** Php Version */
+            php_version: string;
+            /** Ssl Enabled */
+            ssl_enabled: boolean;
+        };
         /** AuditEntry */
         AuditEntry: {
             /** Action */
@@ -853,6 +915,13 @@ export interface components {
             available_bytes: number;
             /** Total Bytes */
             total_bytes: number;
+        };
+        /** CertificateView */
+        CertificateView: {
+            /** Expires At */
+            expires_at: string | null;
+            /** Last Error */
+            last_error: string | null;
         };
         /** ClientAccountView */
         ClientAccountView: {
@@ -1154,6 +1223,47 @@ export interface components {
              */
             token: string;
         };
+        /** PlanCreate */
+        PlanCreate: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Currency */
+            currency: string;
+            /**
+             * Description
+             * @default
+             */
+            description?: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Features */
+            features?: string[];
+            /**
+             * Is Public
+             * @default false
+             */
+            is_public?: boolean;
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Slug */
+            slug: string;
+            /**
+             * Sort Order
+             * @default 0
+             */
+            sort_order?: number;
+        };
         /** PlanInput */
         PlanInput: {
             /** Bandwidth Gb */
@@ -1188,6 +1298,38 @@ export interface components {
         PlanOrder: {
             /** Ids */
             ids: number[];
+        };
+        /** PlanUpdate */
+        PlanUpdate: {
+            /** Bandwidth Gb */
+            bandwidth_gb?: number;
+            /** Currency */
+            currency?: string;
+            /** Description */
+            description?: string;
+            /** Disk Mb */
+            disk_mb?: number;
+            /** Features */
+            features?: string[];
+            /** Is Public */
+            is_public?: boolean;
+            /** Max Databases */
+            max_databases?: number;
+            /** Max Sites */
+            max_sites?: number;
+            /** Name */
+            name?: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period?: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents?: number;
+            /** Slug */
+            slug?: string;
+            /** Sort Order */
+            sort_order?: number;
         };
         /** PlanView */
         PlanView: {
@@ -1251,6 +1393,34 @@ export interface components {
             /** Slug */
             slug: string;
         };
+        /** PublicPlanView */
+        PublicPlanView: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Currency */
+            currency: string;
+            /** Description */
+            description: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Features */
+            features: string[];
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Slug */
+            slug: string;
+        };
         /** PublicSite */
         PublicSite: {
             /** Brand Name */
@@ -1265,7 +1435,14 @@ export interface components {
              * Signups Open
              * @default false
              */
-            signups_open: boolean;
+            signups_open?: boolean;
+        };
+        /** PublicSiteView */
+        PublicSiteView: {
+            /** Brand Name */
+            brand_name: string;
+            /** Panel Url */
+            panel_url: string | null;
         };
         /** QueuedJob */
         QueuedJob: {
@@ -1294,7 +1471,7 @@ export interface components {
              * Honeypot
              * @default
              */
-            honeypot: string;
+            honeypot?: string;
             /** Name */
             name: string;
             /**
@@ -1796,7 +1973,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_plans_get: {
+    list_plans_api_admin_plans_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1811,7 +1988,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PlanView"][];
+                    "application/json": components["schemas"]["AdminPlanView"][];
                 };
             };
         };
@@ -1825,7 +2002,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PlanInput"];
+                "application/json": components["schemas"]["PlanCreate"];
             };
         };
         responses: {
@@ -1835,7 +2012,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PlanView"];
+                    "application/json": components["schemas"]["AdminPlanView"];
                 };
             };
             /** @description Validation Error */
@@ -1849,12 +2026,43 @@ export interface operations {
             };
         };
     };
-    delete_api_admin_plans__id__delete: {
+    get_plan_api_admin_plans__id__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_plan_api_admin_plans__id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
             };
             cookie?: never;
         };
@@ -1883,13 +2091,13 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PlanInput"];
+                "application/json": components["schemas"]["PlanUpdate"];
             };
         };
         responses: {
@@ -1899,7 +2107,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PlanView"];
+                    "application/json": components["schemas"]["AdminPlanView"];
                 };
             };
             /** @description Validation Error */
@@ -1964,6 +2172,37 @@ export interface operations {
             };
         };
     };
+    get_site_api_admin_sites__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_site_api_admin_sites__id__patch: {
         parameters: {
             query?: never;
@@ -1999,12 +2238,12 @@ export interface operations {
             };
         };
     };
-    enqueue_or_reset_api_admin_sites__id__ssl_post: {
+    request_ssl_api_admin_sites__id__ssl_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
             };
             cookie?: never;
         };
@@ -2016,7 +2255,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["QueuedJob"];
+                    "application/json": components["schemas"]["JobView"];
                 };
             };
             /** @description Validation Error */
@@ -2754,7 +2993,7 @@ export interface operations {
             };
         };
     };
-    public_plans_api_public_plans_get: {
+    list_plans_api_public_plans_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2769,12 +3008,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublicPlan"][];
+                    "application/json": components["schemas"]["PublicPlanView"][];
                 };
             };
         };
     };
-    public_plan_api_public_plans__slug__get: {
+    get_plan_api_public_plans__slug__get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2791,7 +3030,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublicPlan"];
+                    "application/json": components["schemas"]["PublicPlanView"];
                 };
             };
             /** @description Validation Error */
@@ -2840,7 +3079,7 @@ export interface operations {
             };
         };
     };
-    public_site_api_public_site_get: {
+    get_site_api_public_site_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2855,7 +3094,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublicSite"];
+                    "application/json": components["schemas"]["PublicSiteView"];
                 };
             };
         };

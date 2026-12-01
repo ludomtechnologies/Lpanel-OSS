@@ -40,7 +40,7 @@ function issue(site: AdminSchema['SiteView']) {
   void run(async (signal) => {
     const result = await api.issueSsl(site.id)
     if (signal.aborted) return
-    job.value = result.job_id
+    job.value = String(result.id)
     toast.show('SSL issuance queued.')
   }, 'Could not issue SSL.')
 }

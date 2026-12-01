@@ -3,7 +3,9 @@ import fcntl
 import json
 import logging
 import os
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -16,7 +18,20 @@ from lpanel.models import Account, Job
 from lpanel.services.audit import audit
 
 JobResult = dict[str, object] | None
-JobHandler = Callable[[Job], Awaitable[JobResult]]
+
+
+@dataclass(frozen=True)
+class JobOutcome:
+    result: JobResult = None
+    error: str | None = None
+    # Apply related DB changes in the job's completion transaction. Return
+    # false without writing if the original target no longer exists.
+    persist: Callable[[Session], bool] | None = None
+    reconcile: bool = False
+
+
+JobHandler = Callable[[Job], Awaitable[JobResult | JobOutcome]]
+RecoveryHandler = Callable[[Job], Awaitable[JobOutcome | None]]
 POLL_INTERVAL = 1.0
 logger = logging.getLogger(__name__)
 
@@ -49,12 +64,12 @@ def find_job(
     return db.scalar(query)
 
 
-def fail_interrupted_jobs(engine: Engine) -> None:
+def recover_interrupted_jobs(engine: Engine, recoverable: tuple[str, ...]) -> list[Job]:
     # A job may have changed the host before the previous process exited.
-    with Session(engine) as db, db.begin():
+    with Session(engine, expire_on_commit=False) as db, db.begin():
         ids = db.scalars(
             update(Job)
-            .where(Job.status == "running")
+            .where(Job.status == "running", Job.kind.not_in(recoverable))
             .values(
                 status="failed",
                 result=None,
@@ -65,6 +80,13 @@ def fail_interrupted_jobs(engine: Engine) -> None:
         ).all()
         for job_id in ids:
             audit(db, "job.interrupted", f"job:{job_id}")
+        return list(
+            db.scalars(
+                select(Job)
+                .where(Job.status == "running", Job.kind.in_(recoverable))
+                .order_by(Job.id)
+            )
+        )
 
 
 def claim_next_job(engine: Engine) -> Job | None:
@@ -81,34 +103,27 @@ def claim_next_job(engine: Engine) -> Job | None:
         return job
 
 
-def finish_job(
-    engine: Engine, job_id: int, result: JobResult, error: str | None
-) -> None:
-    status = "ok" if error is None else "failed"
+def finish_job(engine: Engine, job_id: int, outcome: JobOutcome) -> None:
     with Session(engine) as db, db.begin():
-        finished_id = db.scalar(
-            update(Job)
-            .where(Job.id == job_id, Job.status == "running")
-            .values(
-                status=status,
-                result=result,
-                error=error,
-                finished_at=datetime.now(UTC).replace(tzinfo=None),
-            )
-            .returning(Job.id)
-        )
-        if finished_id is not None:
-            audit(db, f"job.{status}", f"job:{job_id}")
+        db.connection(execution_options={"sqlite_begin_immediate": True})
+        job = db.get(Job, job_id)
+        if job is None or job.status != "running":
+            return
+        if outcome.persist is not None and not outcome.persist(db):
+            outcome = JobOutcome(error="Job target changed before completion.")
+        job.status = "ok" if outcome.error is None else "failed"
+        job.result = outcome.result
+        job.error = outcome.error
+        job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+        audit(db, f"job.{job.status}", f"job:{job_id}")
 
 
-async def execute_job(
-    job: Job, handlers: Mapping[str, JobHandler]
-) -> tuple[JobResult, str | None]:
+async def execute_job(job: Job, handlers: Mapping[str, JobHandler]) -> JobOutcome:
     handler = handlers.get(job.kind)
     if handler is None:
-        return None, "Unsupported job kind."
+        return JobOutcome(error="Unsupported job kind.")
 
-    async def run_handler() -> JobResult:
+    async def run_handler() -> JobResult | JobOutcome:
         return await handler(job)
 
     handler_task = asyncio.create_task(run_handler())
@@ -124,11 +139,12 @@ async def execute_job(
     try:
         # Handlers return only data safe to expose to the job's account owner.
         result = handler_task.result()
-        json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        outcome = result if isinstance(result, JobOutcome) else JobOutcome(result)
+        json.dumps(outcome.result, allow_nan=False, ensure_ascii=False).encode("utf-8")
     except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
         logger.warning("Job %s failed (%s)", job.id, type(exc).__name__)
-        return None, "Job execution failed."
-    return result, None
+        return JobOutcome(error="Job execution failed.")
+    return outcome
 
 
 async def run_worker(
@@ -136,6 +152,8 @@ async def run_worker(
     database_path: Path,
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
+    *,
+    recovery_handlers: Mapping[str, RecoveryHandler] | None = None,
 ) -> None:
     database_path = database_path.resolve()
     lock_path = database_path.with_name(f"{database_path.name}.jobs")
@@ -156,14 +174,14 @@ async def run_worker(
                     "Job worker could not acquire the lock (%s)", type(exc).__name__
                 )
             else:
-                await process_queue(engine, handlers, stop)
+                await process_queue(engine, handlers, stop, recovery_handlers or {})
                 return
             finally:
                 os.close(lock_fd)
         await wait_for_poll(stop)
 
 
-async def _run_db_operation[T, **P](
+async def run_db_operation[T, **P](
     operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
 ) -> T:
     pending = asyncio.get_running_loop().run_in_executor(
@@ -185,32 +203,56 @@ async def _run_db_operation[T, **P](
 
 
 async def process_queue(
-    engine: Engine, handlers: Mapping[str, JobHandler], stop: asyncio.Event
+    engine: Engine,
+    handlers: Mapping[str, JobHandler],
+    stop: asyncio.Event,
+    recovery_handlers: Mapping[str, RecoveryHandler],
 ) -> None:
     recovered = False
-    completed: tuple[int, JobResult, str | None] | None = None
+    pending: deque[Job] = deque()
+    next_recovery = 0.0
+    clock = asyncio.get_running_loop().time
+    completed: tuple[int, JobOutcome] | None = None
     while not stop.is_set() or completed is not None:
         try:
             if not recovered:
-                await _run_db_operation(fail_interrupted_jobs, engine)
+                pending.extend(
+                    await run_db_operation(
+                        recover_interrupted_jobs, engine, tuple(recovery_handlers)
+                    )
+                )
                 recovered = True
                 continue
             if completed is not None:
                 # Retry storing the outcome after a database failure. The handler
                 # has already run and may have applied changes outside SQLite.
-                await _run_db_operation(finish_job, engine, *completed)
+                await run_db_operation(finish_job, engine, *completed)
                 completed = None
                 continue
-            job = await _run_db_operation(claim_next_job, engine)
+            if pending and clock() >= next_recovery:
+                interrupted = pending[0]
+                outcome = await recovery_handlers[interrupted.kind](interrupted)
+                if outcome is None:
+                    pending.rotate(-1)
+                    next_recovery = clock() + POLL_INTERVAL
+                else:
+                    pending.popleft()
+                    completed = (interrupted.id, outcome)
+                    continue
+                if stop.is_set():
+                    return
+            job = await run_db_operation(claim_next_job, engine)
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():
                 return
         else:
             if job is not None:
-                job_id = job.id
-                result, error = await execute_job(job, handlers)
-                completed = (job_id, result, error)
+                outcome = await execute_job(job, handlers)
+                if outcome.reconcile and job.kind in recovery_handlers:
+                    pending.append(job)
+                else:
+                    completed = (job.id, outcome)
                 continue
         await wait_for_poll(stop)
 

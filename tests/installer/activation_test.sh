@@ -12,6 +12,14 @@ if [[ "$mode" == --license-prompt ]]; then shift; fi
 # shellcheck disable=SC1090
 source <(sed '/^main() {$/,$d' "$ROOT/install.sh")
 
+valid_email 'admin.ops+recovery@example.test'
+for email in 'joël@example.test' '.admin@example.test' 'admin.@example.test' 'admin..ops@example.test'; do
+  if valid_email "$email"; then
+    printf 'Installer accepted an invalid admin email: %s\n' "$email" >&2
+    exit 1
+  fi
+done
+
 ACCOUNT_URL="https://account.example.test"
 ADMIN_DOMAIN="admin.example.test"
 PANEL_DOMAIN="panel.example.test"

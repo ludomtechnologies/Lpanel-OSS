@@ -1,18 +1,16 @@
-use std::{collections::BTreeMap, env, io, io::Read};
+use std::{collections::BTreeMap, env, io::Read};
 
-use lpanel_proto::{ErrorCode, ResponseError, validate};
+use lpanel_proto::{ResponseError, validate};
 use serde_json::{Map, Value, json};
 use time::{Duration, OffsetDateTime};
 use tokio::time::Instant;
-use x509_parser::pem::parse_x509_pem;
 
-use super::{Order, Site, fs_error, lock_config, vhost_path};
+use super::{Order, Site, fs_error, installed_expiry, lock_config, vhost_path};
 use crate::{
     REQUEST_TIMEOUT,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{hosted_vhost_paths, parse_vhost},
-    templates::{TLS_CERT_FILE, certificate_dir},
 };
 
 const RENEWAL_WINDOW: Duration = Duration::days(30);
@@ -132,31 +130,9 @@ async fn renew_site(
         let Some(site) = site else { return Ok(None) };
         Order::prepare(ops, &guard, site, None, slot, deadline).await?
     };
-    order.install(ops).await.map(Some)
+    order.install(ops, None).await.map(Some)
 }
 
 fn is_due(fs: &FsRoot, domain: &str, cutoff: OffsetDateTime) -> Result<bool, ResponseError> {
-    let path = certificate_dir(domain).join(TLS_CERT_FILE);
-    let file = match fs.open_trusted_file(&path, 0o022) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(fs_error(error)),
-    };
-    // The leaf is the first PEM block in the installed fullchain.
-    let mut bytes = Vec::new();
-    file.take(64 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(fs_error)?;
-    let invalid = || {
-        ResponseError::new(
-            ErrorCode::Internal,
-            "cannot read installed certificate expiry",
-        )
-    };
-    let (_, pem) = parse_x509_pem(&bytes).map_err(|_| invalid())?;
-    if pem.label != "CERTIFICATE" {
-        return Err(invalid());
-    }
-    let leaf = pem.parse_x509().map_err(|_| invalid())?;
-    Ok(leaf.validity().not_after.to_datetime() <= cutoff)
+    Ok(installed_expiry(fs, domain)?.is_some_and(|expiry| expiry <= cutoff))
 }

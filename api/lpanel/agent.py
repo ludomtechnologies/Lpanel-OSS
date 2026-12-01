@@ -81,7 +81,11 @@ class AgentClient:
         self.timeout = timeout
 
     async def call(
-        self, op: str, params: Mapping[str, JsonValue] | None = None
+        self,
+        op: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        response_timeout: float | None = None,
     ) -> JsonValue:
         """Call the agent. After a transport failure, the operation may have run."""
         request_id = uuid4().hex
@@ -101,7 +105,9 @@ class AgentClient:
             async with asyncio.timeout(self.timeout):
                 reader, writer = await self._connect()
             try:
-                async with asyncio.timeout(self.timeout):
+                async with asyncio.timeout(
+                    self.timeout if response_timeout is None else response_timeout
+                ):
                     writer.write(request + b"\n")
                     await writer.drain()
                     response = await reader.readuntil(b"\n")

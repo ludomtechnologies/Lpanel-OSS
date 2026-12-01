@@ -77,6 +77,7 @@ class AuthAttempt(Base):
 
 class Plan(Base):
     __tablename__ = "plans"
+    __table_args__ = ({"sqlite_autoincrement": True},)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     slug: Mapped[str] = mapped_column(unique=True)
@@ -172,7 +173,7 @@ class Certificate(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     site_id: Mapped[int] = mapped_column(ForeignKey("sites.id"), unique=True)
-    expires_at: Mapped[datetime]
+    expires_at: Mapped[datetime | None]
     last_error: Mapped[str | None]
 
 
@@ -215,6 +216,7 @@ class OutboxEmail(Base):
     status: Mapped[str] = mapped_column(server_default="queued", index=True)
     attempts: Mapped[int] = mapped_column(server_default="0")
     last_error: Mapped[str | None]
+    next_attempt_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )

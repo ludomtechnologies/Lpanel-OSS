@@ -258,7 +258,7 @@ Added in M12–M17:
 - [x] **T5.4 Jobs and audit log**
   A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
 
-- [ ] **T5.5 Mailer**
+- [x] **T5.5 Mailer**
   Sends mail through `LPANEL_SMTP_HOST:LPANEL_SMTP_PORT` (local Postfix) from `LPANEL_SMTP_FROM`, using the `outbox_emails` table with retries (exponential backoff, max 5). Jinja2 templates (HTML and text) for: verify email, password reset, order received, order approved (with panel URL `https://LPANEL_PANEL_DOMAIN/`), order rejected.
   *Done when:* tests use an in-process fake SMTP server, and `lpanel mail test --to X` exists for admins.
 
@@ -273,13 +273,14 @@ Added in M12–M17:
 - [ ] **T6.3 Databases API (admin)**
   Create (generate a password if none is given and return it once), delete, reset password.
 
-- [ ] **T6.4 SSL API**
+- [x] **T6.4 SSL API**
   `POST /api/admin/sites/{id}/ssl` enqueues an `ssl.issue` job. Certificate status shows on the site resource.
+  The agent commits a receipt with each tracked certificate install. The job worker uses the receipt and installed certificate to reconcile interrupted jobs before allowing another issuance request for the same site.
 
 - [ ] **T6.5 System and updates API (admin)**
   System info, service status and restart, `POST /api/admin/system/rebuild`. Updates: `GET /api/admin/updates` returns `update-status.json` plus the current version. `POST /api/admin/updates/check` calls agent `update.check`. `POST /api/admin/updates/apply` calls agent `update.apply`. The UI then polls `/api/health` until the version changes.
 
-- [ ] **T6.6 Plans API**
+- [x] **T6.6 Plans API**
   Admin CRUD under `/api/admin/plans`. `GET /api/public/plans` and `GET /api/public/plans/{slug}` return only `is_public` plans, ordered by `sort_order`, without internal fields. `GET /api/public/site` returns the brand name and the panel URL for the landing page.
 
 - [ ] **T6.7 Signup and orders**
@@ -686,3 +687,14 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.3 review) P3 — Preserve the SSL job link when the client returns from the job progress page.
 - (from T8.3 review) P3 — Keep SSL issuance disabled for a site while its queued job is pending and preserve the job link until it finishes.
 - (from T8.4) Verify the landing flow against the live T6.6 and T6.7 endpoints and replace the generation-only public declarations in `web/scripts/admin_contract.py`. When signups are open, return the signup CSRF token from `/api/public/site` with a matching host-only cookie and `Cache-Control: no-store`. Verify email delivery once T5.5 is available.
+- (from T5.5, for T8.2/T8.3) Add panel pages at `/verify-email` and `/reset-password` that read the emailed `#token` fragment and submit it to the existing auth API with CSRF protection.
+- (from T5.5 review) P3 — A failed SQLite write after SMTP accepts a message can cause duplicate mail. Retry saving the delivery outcome while holding the worker lock before scheduling another delivery.
+- (from T5.5 review) P3 — A blank `LPANEL_SMTP_FROM` silently disables the worker while API requests can still queue mail. Report the configuration error when the worker starts.
+- (from T5.5 review) P3 — The mail diagnostic reads `lpanel.conf` while systemd also loads `secrets.env`. SMTP overrides in `secrets.env` can make the diagnostic test a different relay from the worker.
+- (from T5.5 review) **P2 — Existing administrators with non-ASCII mailbox names cannot recover their passwords by email.** I created an administrator using the `HEAD` implementation, queued a reset with the current code, and confirmed that the worker marked the message permanently failed before contacting SMTP. This also affects relays that support SMTPUTF8. Support delivery to existing addresses or provide a supported way to update them while retaining the administrator account. [admin.py:16](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/admin.py:16) · [mailer.py:59](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:59) · [mailer.py:210](/root/LPanel/lanes/api/LPanel-OSS/api/lpanel/services/mailer.py:210) · [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531.html)
+- (from T5.5 review) **P3 — A malformed SMTP hostname can stop the worker and consume a delivery attempt.** I confirmed that a hostname with an overlong DNS label passes relay validation, raises an uncaught `UnicodeError`, and leaves the message in `sending`. Validate the hostname before claiming mail and report the same configuration error in the CLI diagnostic. [mailer.py:69](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:69) · [mailer.py:206](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:206) · [mailer.py:248](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:248)
+- (from T6.4) Reconcile the site API's recorded certificate status with certificates installed or renewed directly by the agent, including scheduled renewal and alias-driven reissuance.
+- (from T6.4 review, for T6.2) **P3 — A same-second site replacement can inherit an old SSL job.** Give recreated sites a non-reusable identity when adding site creation and deletion.
+- (from T6.4 review) **P3 — Reconciliation discards the original issuance error.** Preserve the sanitized error when receipt recovery confirms that the agent did not install a certificate for the job.
+- (from T6.6 review) **P3 — JavaScript clients can round large plan values.** The generated TypeScript types use `number` for prices, quotas, and sort orders that can exceed `Number.MAX_SAFE_INTEGER` in magnitude. Use JavaScript-safe bounds or transport larger values as decimal strings.
+- (from T6.6 review) **P3 — Migration 0006 fails on legacy JSON null in plan features.** Handle unexpected JSON shapes explicitly and identify the affected plan in the migration error.

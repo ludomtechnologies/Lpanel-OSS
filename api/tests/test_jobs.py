@@ -51,12 +51,12 @@ def test_lifespan_runs_persisted_jobs_serially(
     finish_job = jobs.finish_job
 
     def fail_first_finish(
-        engine: Engine, job_id: int, result: jobs.JobResult, error: str | None
+        engine: Engine, job_id: int, outcome: jobs.JobOutcome
     ) -> None:
         finish_attempts.append(job_id)
         if len(finish_attempts) == 1:
             raise OperationalError(None, None, RuntimeError("database busy"))
-        finish_job(engine, job_id, result, error)
+        finish_job(engine, job_id, outcome)
 
     monkeypatch.setattr(jobs, "finish_job", fail_first_finish)
 

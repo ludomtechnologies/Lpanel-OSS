@@ -1,0 +1,3 @@
+Hello{% if name %} {{ name }}{% endif %},
+
+We received your hosting order for {{ primary_domain }}. We will email you when your order has been reviewed.

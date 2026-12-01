@@ -133,6 +133,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("ssl.issue", |ops, params, deadline| {
         Box::pin(site::ssl::dispatch(ops, params, deadline))
     }),
+    ("ssl.prepare_issue", |ops, params, deadline| {
+        Box::pin(site::ssl::prepare_issue(ops, params, deadline))
+    }),
+    ("ssl.recover_issue", |ops, params, deadline| {
+        Box::pin(site::ssl::recover_issue(ops, params, deadline))
+    }),
     ("ssl.renew_due", |ops, params, deadline| {
         Box::pin(site::ssl::renew_due(ops, params, deadline))
     }),
