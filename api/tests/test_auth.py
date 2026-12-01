@@ -19,11 +19,11 @@ from sqlalchemy import event, select, update
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
-from lpanel import cli
+from lpanel import cli, middleware
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate
 from lpanel.main import create_app
-from lpanel.middleware import AUTH_BODY_LIMIT
+from lpanel.middleware import AUTH_BODY_LIMIT, PMA_EXCHANGE_LIMIT, PMA_EXCHANGE_PATH
 from lpanel.models import AuditLog, AuthAttempt, EmailToken, OutboxEmail, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
@@ -181,7 +181,6 @@ def test_session_cookies_logout_and_audit(settings: Settings) -> None:
 
 def test_role_domains_and_admin_host_check(settings: Settings) -> None:
     with browser(settings, "admin") as admin, browser(settings, "client") as client:
-        # nginx uses this route to authorize phpMyAdmin before it reaches PHP.
         assert client.get("/api/client/me").status_code == 401
         assert (
             client.get(
@@ -321,6 +320,8 @@ def test_installed_proxy_and_health_listeners(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proxy_socket = tmp_path / "api.sock"
+    exchange_socket = tmp_path / "pma.sock"
+    monkeypatch.setattr(middleware, "PMA_EXCHANGE_SOCKET", str(exchange_socket))
     monkeypatch.setenv("LPANEL_API_PROXY_SOCKET", str(proxy_socket))
     monkeypatch.setenv("LPANEL_API_LISTEN", "127.0.0.1:0")
     monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
@@ -336,7 +337,7 @@ def test_installed_proxy_and_health_listeners(
     async def check(server: uvicorn.Server, sockets: list[socket.socket]) -> None:
         task = asyncio.create_task(server.serve(sockets=sockets))
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(20):
                 while not server.started:
                     if task.done():
                         await task
@@ -354,10 +355,57 @@ def test_installed_proxy_and_health_listeners(
                         "/api/auth/login", headers=forwarded, json={}
                     )
                     assert response.status_code == 403
+                    assert (
+                        await direct.post(
+                            PMA_EXCHANGE_PATH,
+                            headers=forwarded,
+                            json={"token": "a" * 43},
+                        )
+                    ).status_code == 403
+                    assert (
+                        await direct.post(f"{PMA_EXCHANGE_PATH}/", headers=forwarded)
+                    ).status_code == 403
+                reader, writer = await asyncio.open_unix_connection(exchange_socket)
+                try:
+                    body = b'{"token":"' + b"a" * 43 + b"." + b"b" * 64 + b'"}'
+                    writer.write(
+                        b"POST /api/internal/phpmyadmin/exchange HTTP/1.0\r\n"
+                        b"Host: localhost\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                        + body
+                    )
+                    await writer.drain()
+                    assert (await reader.read()).startswith(b"HTTP/1.1 404")
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                async with AsyncClient(
+                    base_url="http://localhost",
+                    transport=AsyncHTTPTransport(uds=str(exchange_socket)),
+                ) as exchange:
+                    for path in (
+                        "/api/health",
+                        "/api/auth/csrf",
+                        "/api/internal/phpmyadmin/session",
+                        f"{PMA_EXCHANGE_PATH}/",
+                        "/openapi.json",
+                    ):
+                        assert (await exchange.get(path)).status_code == 403
+                    response = await exchange.post(
+                        PMA_EXCHANGE_PATH, content=b"x" * (PMA_EXCHANGE_LIMIT + 1)
+                    )
+                    assert response.status_code == 413
                 async with AsyncClient(
                     base_url=f"http://{settings.admin_domain}",
                     transport=AsyncHTTPTransport(uds=str(proxy_socket)),
                 ) as proxy:
+                    assert (
+                        await proxy.post(
+                            PMA_EXCHANGE_PATH,
+                            headers=forwarded | {"X-Real-IP": "127.0.0.1"},
+                            json={"token": "a" * 43},
+                        )
+                    ).status_code == 403
                     assert (await proxy.get("/api/auth/csrf")).status_code == 400
                     response = await proxy.get("/api/auth/csrf", headers=forwarded)
                     assert response.status_code == 200
@@ -391,7 +439,9 @@ def test_installed_proxy_and_health_listeners(
         assert not server.config.proxy_headers
         assert stat.S_IMODE(proxy_socket.stat().st_mode) == 0o660
         assert proxy_socket.stat().st_gid == os.getgid()
-        asyncio.run(check(server, sockets))
+        with socket.socket(socket.AF_UNIX) as exchange:
+            exchange.bind(str(exchange_socket))
+            asyncio.run(check(server, [*sockets, exchange]))
 
     monkeypatch.setattr(uvicorn.Server, "run", run)
     original_umask = os.umask(0o077)

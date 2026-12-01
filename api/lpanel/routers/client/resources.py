@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     get_settings,
     require_license_active,
 )
-from lpanel.services import accounts, databases, sites, ssl
+from lpanel.services import accounts, databases, phpmyadmin, sites, ssl
 from lpanel.services.client_budgets import RateLimited
 
 router = APIRouter()
@@ -85,12 +85,12 @@ class SiteView(BaseModel):
 
 
 class ClientDatabaseView(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
     account_id: int
     name: str
     db_user: str
+    account_username: str
+    phpmyadmin_available: bool
 
 
 class ClientSiteCreate(BaseModel):
@@ -158,13 +158,29 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
 
 @router.get("/databases")
 def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
-    rows = db.scalars(
-        select(Database)
+    available = phpmyadmin.installed()
+    rows = db.execute(
+        select(Database, Account)
         .join(Account)
         .where(Account.owner_user_id == user.id)
         .order_by(Database.id)
     )
-    return [ClientDatabaseView.model_validate(database) for database in rows]
+    return [
+        ClientDatabaseView(
+            id=database.id,
+            account_id=account.id,
+            name=database.name,
+            db_user=database.db_user,
+            account_username=account.username,
+            phpmyadmin_available=(
+                available
+                and account.status == "active"
+                and not account.deletion_pending
+                and database.pending_operation is None
+            ),
+        )
+        for database, account in rows
+    ]
 
 
 def require_owned_account_for_creation(

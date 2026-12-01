@@ -86,6 +86,9 @@ STUB
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
 done
+cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
+sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
+  "$old/packaging/systemd/panel/lpanel-api.service"
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
 cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
@@ -116,13 +119,22 @@ exec "$@"
 STUB
 cat >"$test_root/bin/getent" <<'STUB'
 #!/usr/bin/env bash
-[[ "$*" == 'group lpanel-proxy' && -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
+case "$*" in
+  'group lpanel-proxy') [[ -f "$ACTIVATION_TEST_ROOT/proxy-group" ]] ;;
+  '-s files group lpanel-pma') [[ -f "$ACTIVATION_TEST_ROOT/pma-group" ]] ;;
+  *) exit 1 ;;
+esac
 STUB
 cat >"$test_root/bin/groupadd" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '--system lpanel-proxy' && ! -e "$ACTIVATION_TEST_ROOT/proxy-group" ]]
-touch "$ACTIVATION_TEST_ROOT/proxy-group"
+case "$*" in
+  '--system lpanel-proxy') group=proxy ;;
+  '--system lpanel-pma') group=pma ;;
+  *) exit 1 ;;
+esac
+[[ ! -e "$ACTIVATION_TEST_ROOT/$group-group" ]]
+touch "$ACTIVATION_TEST_ROOT/$group-group"
 STUB
 cat >"$test_root/bin/id" <<'STUB'
 #!/usr/bin/env bash
@@ -201,6 +213,11 @@ case "$*" in
           if [[ "$unit" == lpanel-api.service ]]; then
             grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$file"
             [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]
+            if grep -Fxq 'Sockets=lpanel-phpmyadmin-exchange.socket' "$file"; then
+              [[ -f "$ACTIVATION_TEST_ROOT/pma-group" ]]
+              [[ -f "$ACTIVATION_TEST_ROOT/systemd/lpanel-phpmyadmin-exchange.socket" ]]
+              touch "$ACTIVATION_TEST_ROOT/active/lpanel-phpmyadmin-exchange.socket"
+            fi
             if [[ -f "$ACTIVATION_TEST_ROOT/expect-db-absent" ]]; then
               db="$ACTIVATION_TEST_ROOT/var/lpanel/panel.db"
               [[ ! -e "$db" && ! -e "$db-wal" && ! -e "$db-shm" && ! -e "$db-journal" ]]
@@ -468,6 +485,11 @@ backup="$(cat "$marker")"
 cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage.service"
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage-rollback.service"
+exchange_unit="$test_root/systemd/lpanel-phpmyadmin-exchange.socket"
+cmp "$exchange_unit" "$new/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket"
+for setting in 'ListenStream=/run/lpanel-pma/exchange.sock' 'SocketUser=root' 'SocketGroup=lpanel-pma' 'SocketMode=0660'; do
+  grep -Fxq "$setting" "$exchange_unit"
+done
 grep -Fxq 'After=lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service"
 grep -Fxq 'After=network.target mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
@@ -688,4 +710,58 @@ rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
 activate --first-install "$new"
 [[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/active/lpanel-api.service" ]]
 if grep -Fxq 'stop lpanel-api' "$test_root/systemctl.calls"; then exit 1; fi
+
+# A release without the cleanup command cannot take over until the outgoing
+# agent has revoked temporary logins, including during automatic recovery.
+cp "$ROOT/packaging/systemd/panel/"lpanel-phpmyadmin-cleanup.{timer,service} "$new_units/"
+cat >"$new/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == revoke-phpmyadmin-logins ]]
+[[ "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.4 ]]
+[[ ! -e "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]
+[[ ! -e "$ACTIVATION_TEST_ROOT/active/lpanel-agent.service" ]]
+printf 'revoke phpMyAdmin logins\n' >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
+[[ ! -e "$ACTIVATION_TEST_ROOT/fail-login-revocation" ]]
+rm -f "$ACTIVATION_TEST_ROOT/temporary-logins"
+STUB
+chmod +x "$new/bin/lpanel-agent"
+cp "$new_units/"lpanel-phpmyadmin-cleanup.{timer,service} "$test_root/systemd/"
+touch "$test_root/"{active,enabled}/lpanel-phpmyadmin-cleanup.timer
+ln -sfn "$old" "$prefix/previous"
+touch "$test_root/"{temporary-logins,fail-login-revocation}
+if activate --rollback; then
+  echo 'rollback accepted a failed phpMyAdmin revocation' >&2
+  exit 1
+fi
+[[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/temporary-logins" ]]
+[[ -f "$test_root/active/lpanel-agent.service" && -f "$test_root/active/lpanel-api.service" ]]
+[[ -f "$test_root/active/lpanel-phpmyadmin-cleanup.timer" ]]
+rm "$test_root/fail-login-revocation"
+activate --rollback
+[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$test_root/temporary-logins" ]]
+[[ ! -e "$test_root/active/lpanel-phpmyadmin-cleanup.timer" ]]
+
+printf '1.2.4\n' >"$test_root/fail-proxy"
+touch "$test_root/temporary-logins"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new"; then
+  echo 'activation accepted an unreachable upstream' >&2
+  exit 1
+fi
+[[ "$(cat "$activation_result")" == 'rolled_back 1.2.3' ]]
+[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$test_root/temporary-logins" ]]
+
+touch "$test_root/"{temporary-logins,fail-login-revocation}
+before_recovery="$(sha256sum "$db")"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new"; then
+  echo 'activation accepted an unreachable upstream after a failed revocation' >&2
+  exit 1
+fi
+[[ "$(cat "$activation_result")" == 'rolled_back 1.2.3' ]]
+[[ "$(readlink "$prefix/current")" == "$old" && "$(sha256sum "$db")" == "$before_recovery" ]]
+[[ -f "$test_root/active/lpanel-agent.service" && -f "$test_root/active/lpanel-api.service" ]]
+[[ ! -e "$test_root/active/lpanel-phpmyadmin-exchange.socket" ]]
+[[ -f "$test_root/temporary-logins" && -f "$test_root/active/lpanel-phpmyadmin-recovery.timer" ]]
+cmp "$state/phpmyadmin-recovery/agent" "$new/bin/lpanel-agent"
+
 printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'

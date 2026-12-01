@@ -105,6 +105,11 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async databases(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/databases', { signal }))
     },
+    async openPhpMyAdmin(id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/databases/{id}/phpmyadmin', {
+        params: { path: { id } }, signal,
+      }))
+    },
     async createDatabase(body: AdminSchema['DatabaseCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/databases', { body, cache: 'no-store', signal }))
     },

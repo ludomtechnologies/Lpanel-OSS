@@ -471,6 +471,24 @@ if [[ "$ROLE" == panel ]]; then
   check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
   supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"
   license_allows_update "$CURRENT_VERSION" || deny_update_license
+  if [[ -n "$old_release" &&
+        -f "$old_release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" &&
+        ! -f "$unpacked/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]]; then
+    # Use the outgoing activator to revoke logins before an older release takes over.
+    activator="$old_release/scripts/lpanel-activate"
+    [[ -x "$activator" ]] && grep -Fxq '# lpanel-phpmyadmin-revoke-v1' "$activator" ||
+      die "installed activator cannot revoke phpMyAdmin logins before the downgrade"
+    supports_update_license "$old_release" ||
+      die "installed activator cannot verify the license at the release switch"
+    candidate_activator=0
+    if grep -Fxq '# lpanel-pending-update-v1' "$activator"; then
+      managed_pending=1
+    elif [[ -n "$LOCAL_RELEASE" ]]; then
+      die "installed activator does not support local update recovery"
+    else
+      managed_pending=0
+    fi
+  fi
 fi
 
 # --- publish, then activate --------------------------------------------------

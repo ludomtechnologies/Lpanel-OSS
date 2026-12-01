@@ -43,7 +43,8 @@ case "$1" in
     if [[ "$*" == 'stop nginx' ]]; then
       printf 'inactive\n' >"$uninstall_root/nginx.state"
     else
-      [[ "$2" == -- && "$3" == lpanel-*.service || "$2" == -- && "$3" == lpanel-*.timer ]]
+      [[ "$2" == -- && ( "$3" == lpanel-*.service || "$3" == lpanel-*.timer ||
+                        "$3" == lpanel-phpmyadmin-exchange.socket ) ]]
       rm -f -- "$uninstall_root/active/$3"
       [[ ! -e "$uninstall_root/reject-stop-$3" ]]
     fi
@@ -219,7 +220,7 @@ set -eu
 echo "$*" >>"$uninstall_root/php.calls"
 STUB
   chmod +x "$uninstall_root/usr/sbin/php-fpm8.3"
-  cp "$repo/packaging/systemd/panel/"*.{service,timer} "$uninstall_root/etc/systemd/system/"
+  cp "$repo/packaging/systemd/panel/"*.{service,timer,socket} "$uninstall_root/etc/systemd/system/"
   cp "$repo/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
     "$uninstall_root/etc/systemd/system/nginx.service.d/"
   ln -s ../lpanel-update.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer"
@@ -247,6 +248,7 @@ EOF
   printf 'active\n' >"$uninstall_root/nginx.state"
   printf '0123456789abcdef0123456789abcdef\n' >"$uninstall_root/nginx.loaded"
   touch "$uninstall_root/active/"{lpanel-api.service,lpanel-agent.service,lpanel-update.timer,lpanel-cloudflare-ips.timer}
+  touch "$uninstall_root/active/lpanel-phpmyadmin-exchange.socket"
   touch "$uninstall_root/home/alice/index.php" "$uninstall_root/var/lib/lpanel/panel.db" \
     "$uninstall_root/var/lib/lpanel-agent/accounts/alice.json" \
     "$uninstall_root/var/lib/lpanel-agent/update-backups/panel-backup.db" \
@@ -265,7 +267,7 @@ assert_removed() {
   for conf in lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account; do
     [[ ! -e "$uninstall_root/etc/nginx/conf.d/$conf.conf" ]]
   done
-  for unit in "$repo/packaging/systemd/panel/"*.{service,timer}; do
+  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket}; do
     [[ ! -e "$uninstall_root/etc/systemd/system/${unit##*/}" ]]
   done
   [[ ! -e "$uninstall_root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf" &&
@@ -304,9 +306,24 @@ for module in tempfile json; do
 done
 touch "$uninstall_root/pma-mounted" "$uninstall_root/pma-active"
 cp "$repo/agent/crates/agent/templates/phpmyadmin-pool.conf" "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf"
+mkdir -p "$release/bin" "$release/packaging/systemd/panel"
+touch "$release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" "$uninstall_root/temporary-logins"
+cat >"$release/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$*" == revoke-phpmyadmin-logins && "$LPANEL_ROOT" == "$uninstall_root" ]]
+[[ ! -e "$uninstall_root/active/lpanel-phpmyadmin-exchange.socket" &&
+   ! -e "$uninstall_root/active/lpanel-api.service" &&
+   ! -e "$uninstall_root/active/lpanel-agent.service" ]]
+rm -f "$uninstall_root/temporary-logins"
+STUB
+chmod +x "$release/bin/lpanel-agent"
 (cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh")
 assert_removed
+[[ "$(grep -E '^stop -- lpanel-(phpmyadmin-exchange\.socket|api\.service)$' "$uninstall_root/systemctl.calls")" == \
+   $'stop -- lpanel-phpmyadmin-exchange.socket\nstop -- lpanel-api.service' ]]
 [[ ! -e "$uninstall_root/pma-mounted" && ! -e "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf" ]]
+[[ ! -e "$uninstall_root/temporary-logins" ]]
 grep -Fxq -- '-t' "$uninstall_root/php.calls"
 grep -Fxq 'reload -- php8.3-fpm.service' "$uninstall_root/systemctl.calls"
 [[ -f "$uninstall_root/home/alice/index.php" &&

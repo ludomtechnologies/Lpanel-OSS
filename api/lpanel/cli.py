@@ -6,7 +6,7 @@ import pwd
 import socket
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -30,6 +30,7 @@ from lpanel.config import Settings
 from lpanel.environment import read_environment_file
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.main import create_app
+from lpanel.middleware import PMA_EXCHANGE_SOCKET
 from lpanel.services import (
     accounts,
     admin,
@@ -233,7 +234,21 @@ def serve() -> None:
         raise typer.BadParameter("LPANEL_API_PROXY_SOCKET must be an absolute path")
 
     config = uvicorn.Config(application, host=host, port=int(port), proxy_headers=False)
-    with config.bind_socket() as tcp, socket.socket(socket.AF_UNIX) as proxy:
+    with ExitStack() as stack:
+        tcp = stack.enter_context(config.bind_socket())
+        proxy = stack.enter_context(socket.socket(socket.AF_UNIX))
+        listeners = [proxy, tcp]
+        if os.environ.get("LISTEN_PID") == str(os.getpid()):
+            if (os.environ.get("LISTEN_FDS"), os.environ.get("LISTEN_FDNAMES")) != (
+                "1",
+                "pma-exchange",
+            ):
+                raise _fail("Unexpected systemd socket descriptors.")
+            exchange = stack.enter_context(socket.socket(fileno=3))
+            os.set_inheritable(3, False)
+            if exchange.getsockname() != PMA_EXCHANGE_SOCKET:
+                raise _fail("Unexpected phpMyAdmin exchange socket.")
+            listeners.append(exchange)
         # The service owns the runtime directory. Start with an owner-only
         # socket and grant nginx workers access before starting either listener.
         old_umask = os.umask(0o177)
@@ -244,7 +259,7 @@ def serve() -> None:
         try:
             os.chown(proxy_path, -1, grp.getgrnam("lpanel-proxy").gr_gid)
             proxy_path.chmod(0o660)
-            uvicorn.Server(config).run(sockets=[proxy, tcp])
+            uvicorn.Server(config).run(sockets=listeners)
         finally:
             proxy_path.unlink(missing_ok=True)
 

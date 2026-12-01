@@ -576,6 +576,17 @@ remove_units() {
   systemctl daemon-reload
 }
 
+revoke_pma_logins() {
+  local release="$PREFIX/current" agent="$AGENT_STATE/phpmyadmin-recovery/agent"
+  if [[ -f "$release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]]; then
+    agent="$release/bin/lpanel-agent"
+  elif ! exists "$agent"; then
+    return 0
+  fi
+  LPANEL_ROOT="${ROOT:-/}" "$agent" revoke-phpmyadmin-logins ||
+    die "could not revoke temporary phpMyAdmin logins"
+}
+
 remove_data() {
   local path unit
   load_paths
@@ -673,8 +684,11 @@ main() {
   case "$role" in
     panel)
       mount_policy=allow-pma
-      timers+=(lpanel-cloudflare-ips.timer lpanel-renew.timer)
-      services+=(lpanel-cloudflare-ips.service lpanel-renew.service lpanel-api.service lpanel-phpmyadmin-storage.service)
+      timers+=(lpanel-cloudflare-ips.timer lpanel-renew.timer
+        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer)
+      services+=(lpanel-cloudflare-ips.service lpanel-renew.service
+        lpanel-phpmyadmin-exchange.socket lpanel-api.service
+        lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
       links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update)
@@ -756,6 +770,10 @@ main() {
   fi
   if [[ "$role" == panel && ! -f "$STATE/units.done" ]]; then
     stop_units "${agent_unit[@]}"
+    if [[ ! -f "$STATE/pma-logins.done" ]]; then
+      revoke_pma_logins
+      mark_phase pma-logins
+    fi
   fi
   if [[ ! -f "$STATE/nginx.done" ]]; then
     if [[ "$role" == panel ]]; then

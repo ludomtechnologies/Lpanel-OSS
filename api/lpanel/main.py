@@ -16,9 +16,11 @@ from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client, public
+from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import mailer, orders, phpmyadmin, ssl
 from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.phpmyadmin import LaunchLimiter
 
 JOB_SHUTDOWN_GRACE = 5.0
 
@@ -92,10 +94,12 @@ def create_app(
     app.state.agent = agent
     app.state.db = engine
     app.state.license = licensing
+    app.state.phpmyadmin_launches = LaunchLimiter()
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
     app.include_router(public.router)
+    app.include_router(phpmyadmin_routes.router)
 
     @app.middleware("http")
     async def protect_panel_api(
@@ -110,7 +114,13 @@ def create_app(
             )
         response = await call_next(request)
         if path.startswith(
-            ("/api/auth/", "/api/admin/", "/api/client/", "/api/public/")
+            (
+                "/api/auth/",
+                "/api/admin/",
+                "/api/client/",
+                "/api/public/",
+                "/api/internal/phpmyadmin/",
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
         return response

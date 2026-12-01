@@ -113,6 +113,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::unmount_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());
         }
+        Some(action) if action == "cleanup-phpmyadmin-logins" => {
+            let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+            lpanel_agent::cleanup_phpmyadmin_logins(&fs)
+                .await
+                .map_err(|error| io::Error::other(error.message))?;
+            return Ok(());
+        }
+        Some(action) if action == "revoke-phpmyadmin-logins" => {
+            let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+            lpanel_agent::revoke_phpmyadmin_logins(&fs)
+                .await
+                .map_err(|error| io::Error::other(error.message))?;
+            return Ok(());
+        }
+        Some(action) if action == "recover-phpmyadmin-logins" => {
+            let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+            lpanel_agent::recover_phpmyadmin_logins(&fs)
+                .await
+                .map_err(|error| io::Error::other(error.message))?;
+            return Ok(());
+        }
         _ => (),
     }
 

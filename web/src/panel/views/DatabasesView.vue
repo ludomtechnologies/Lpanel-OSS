@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
 import ResourceState from '../../shared/components/ResourceState.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
+import { usePhpMyAdmin } from '../../shared/phpmyadmin'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
@@ -12,17 +13,16 @@ import { useClientApi, type ClientSchema } from '../api'
 const api = useClientApi()
 const session = useSessionStore()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(async (signal) => {
-  const [accounts, databases] = await Promise.all([api.accounts(signal), api.databases(signal)])
-  return { accounts, databases }
-}, 'Could not load your databases.')
-const available = computed(() => data.value?.accounts.filter(
+const { data, pending, error, refresh } = useResource(api.databases, 'Could not load your databases.')
+const accounts = useResource(api.accounts, 'Could not load your accounts.')
+const available = computed(() => accounts.data.value?.filter(
   (item) => item.status === 'active' && item.database_count < item.plan.max_databases,
 ) ?? [])
 const { busy: generating, run: runCreate } = useAction()
 const { busy: deleting, run: runDelete } = useAction()
+const { busy: opening, open: openPhpMyAdmin } = usePhpMyAdmin(api.openPhpMyAdmin)
 const { credential, passwordProtected, copyPassword } = useDatabaseCredential('databases', generating)
-const locked = computed(() => passwordProtected.value || deleting.value || session.signingOut)
+const locked = computed(() => passwordProtected.value || deleting.value || opening.value || session.signingOut)
 const accountId = ref<number | ''>('')
 const account = computed(() => available.value.find(({ id }) => id === accountId.value))
 const suffix = ref('')
@@ -42,6 +42,7 @@ function create() {
     credential.value = { dbUser: body.db_user, password }
     suffix.value = ''
     userSuffix.value = ''
+    void accounts.refresh()
     void refresh()
   }, 'Could not create the database. Refresh the list before trying again.', false)
 }
@@ -52,8 +53,14 @@ function remove(database: ClientSchema['ClientDatabaseView']) {
     await api.deleteDatabase(database.id, signal)
     if (signal.aborted) return
     toast.show('Database deleted.')
+    void accounts.refresh()
     await refresh()
   }, 'Could not delete the database.')
+}
+
+function refreshDatabases() {
+  void accounts.refresh()
+  void refresh()
 }
 </script>
 
@@ -61,12 +68,12 @@ function remove(database: ClientSchema['ClientDatabaseView']) {
   <section aria-labelledby="databases-title">
     <div class="client-heading">
       <h2 id="databases-title">Databases</h2>
-      <button type="button" :disabled="pending || locked" @click="refresh">Refresh</button>
+      <button type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
     </div>
     <DatabaseCredential v-if="credential" v-bind="credential" class="client-surface client-form"
       @copy="copyPassword" @done="credential = null" />
-    <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <form v-if="available.length && !credential" class="client-surface client-form" @submit.prevent="create">
+    <ResourceState v-if="!credential" :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
+      <form v-if="available.length" class="client-surface client-form" @submit.prevent="create">
         <h3>Add a database</h3>
         <fieldset :disabled="locked">
           <label class="field">Account
@@ -83,16 +90,24 @@ function remove(database: ClientSchema['ClientDatabaseView']) {
           <button class="primary" type="submit" :disabled="!account">Create database</button>
         </fieldset>
       </form>
-      <p v-else-if="!credential" class="client-surface">No active account has room for another database.</p>
+      <p v-else class="client-surface">No active account has room for another database.</p>
+    </ResourceState>
 
-      <div v-if="data?.databases.length" class="client-table">
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <div v-if="data?.length" class="client-table">
         <table aria-label="Databases">
           <thead><tr><th scope="col">Database</th><th scope="col">User</th><th scope="col">Account</th><th scope="col">Actions</th></tr></thead>
           <tbody>
-            <tr v-for="database in data.databases" :key="database.id">
+            <tr v-for="database in data" :key="database.id">
               <th scope="row">{{ database.name }}</th><td>{{ database.db_user }}</td>
-              <td>{{ data.accounts.find(({ id }) => id === database.account_id)?.username || '—' }}</td>
-              <td><button type="button" :disabled="locked" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button></td>
+              <td>{{ database.account_username }}</td>
+              <td>
+                <div class="actions">
+                  <button type="button" :disabled="locked || !database.phpmyadmin_available"
+                    :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
+                  <button type="button" :disabled="locked" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button>
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>

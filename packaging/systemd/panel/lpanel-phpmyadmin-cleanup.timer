@@ -1,0 +1,10 @@
+[Unit]
+Description=Expire temporary phpMyAdmin database logins
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

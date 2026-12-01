@@ -3,6 +3,9 @@ pub mod acme;
 pub mod command;
 pub mod config_txn;
 mod database;
+pub use database::{
+    cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
+};
 pub mod fs_root;
 mod license;
 mod operations;

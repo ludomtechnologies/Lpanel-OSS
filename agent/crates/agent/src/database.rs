@@ -19,6 +19,11 @@ use crate::{
 use journal::{Pending, Phase};
 
 mod journal;
+mod temporary;
+pub use temporary::{
+    cleanup_expired as cleanup_phpmyadmin_logins, recover_revocation as recover_phpmyadmin_logins,
+    revoke_all as revoke_phpmyadmin_logins,
+};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -89,6 +94,7 @@ pub(crate) enum Action {
     SetPassword,
     List,
     Reconcile,
+    TempUserCreate,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -114,6 +120,7 @@ enum Request {
     SetPassword(Names, Zeroizing<String>),
     List,
     Reconcile(Names, Option<String>),
+    TempUserCreate(Names, String, bool),
 }
 
 #[derive(serde::Serialize)]
@@ -189,6 +196,10 @@ pub(crate) async fn dispatch(
             let (db, id) = validate::db_receipt_params(params, &passwd)?;
             Request::Reconcile(db.into(), id.map(str::to_owned))
         }
+        Action::TempUserCreate => {
+            let (db, browser, admin) = validate::db_temp_user_params(params, &passwd)?;
+            Request::TempUserCreate(db.into(), browser.to_owned(), admin)
+        }
     };
     let user = if matches!(request, Request::List) {
         validate::db_list_params(params, &passwd)?
@@ -207,6 +218,14 @@ pub(crate) async fn dispatch(
         let _service = service;
         check_deadline(deadline)?;
         account::check_database_access(&ops.fs, &user, matches!(request, Request::Delete(..)))?;
+        if matches!(request, Request::TempUserCreate(..))
+            && account::ready_account(&ops.fs, &user)?.1
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "hosting account is suspended",
+            ));
+        }
         #[cfg(test)]
         if let Some(session) = &ops.database_session {
             return run_request(
@@ -265,6 +284,9 @@ async fn run_request(
             let created = reconcile(fs, session, &db.identity(), id.as_deref(), deadline).await?;
             Ok(json!({"name": db.name, "db_user": db.db_user, "created": created}))
         }
+        Request::TempUserCreate(db, browser, admin) => {
+            temporary::create(fs, session, &db.identity(), &browser, admin, deadline).await
+        }
     }
 }
 
@@ -303,6 +325,14 @@ pub(crate) fn valid_operation_lock(lock: &str) -> bool {
 }
 
 async fn lock_operation(session: &mut impl SqlSession, lock: &str) -> Result<(), ResponseError> {
+    lock_named_operation(session, "db", lock).await
+}
+
+async fn lock_named_operation(
+    session: &mut impl SqlSession,
+    scope: &str,
+    lock: &str,
+) -> Result<(), ResponseError> {
     if !valid_operation_lock(lock) {
         return Err(ResponseError::new(
             ErrorCode::Internal,
@@ -313,7 +343,7 @@ async fn lock_operation(session: &mut impl SqlSession, lock: &str) -> Result<(),
     // any in-flight DDL after the agent exits or loses its connection.
     if session
         .predicate(&format!(
-            "SELECT COALESCE(GET_LOCK('lpanel.db.{lock}', 5), 0)",
+            "SELECT COALESCE(GET_LOCK('lpanel.{scope}.{lock}', 5), 0)",
         ))
         .await
         .map_err(|error| sql_error("lock database operation", &error))?
@@ -371,7 +401,7 @@ async fn recover_pending(
                 "cannot recover database creation without its schema and grant",
             ));
         }
-        Phase::DeleteCommitted => finish_delete(session, &db).await?,
+        Phase::DeleteCommitted => finish_delete(fs, session, &db).await?,
         Phase::DeleteSchema => {
             // Older agents could interrupt DROP DATABASE after dropping some
             // of its tables. A surviving schema cannot establish the outcome.
@@ -665,17 +695,19 @@ async fn delete_database(
     // The drop can remove some tables before failing. Commit to finishing the
     // delete before restricting access or attempting any destructive SQL.
     pending.store(fs)?;
-    finish_delete(session, db).await?;
+    finish_delete(fs, session, db).await?;
     journal::clear_receipt(fs, db.name)?;
     pending.clear(fs)
 }
 
 async fn finish_delete(
+    fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<(), ResponseError> {
     lock_login(session, db.db_user).await?;
     drain_sessions(session, db.db_user).await?;
+    temporary::revoke_for_schema(fs, session, db.name).await?;
     drop_schema(session, db.name).await?;
     drop_login(session, db.db_user).await
 }
@@ -720,11 +752,20 @@ fn namespace(column: &str, user: &str) -> String {
     )
 }
 
+fn permanent_login_namespace(user: &str) -> String {
+    // A temporary login starts with pma_ regardless of the account that owns its schema.
+    format!(
+        "({} AND NOT ({}))",
+        namespace("User", user),
+        temporary::local_login_filter("")
+    )
+}
+
 fn namespace_grants_filter(user: &str) -> String {
     format!(
         "{} OR {} OR LEFT(BINARY Db, {}) = CONCAT('{user}', X'5c5f')",
         namespace("Db", user),
-        namespace("User", user),
+        permanent_login_namespace(user),
         user.len() + 2,
     )
 }
@@ -763,7 +804,7 @@ async fn check_namespace_with_session(
          OR EXISTS(SELECT 1 FROM mysql.global_priv WHERE {})
          OR EXISTS(SELECT 1 FROM mysql.db WHERE {})",
         namespace("SCHEMA_NAME", user),
-        namespace("User", user),
+        permanent_login_namespace(user),
         namespace_grants_filter(user),
     );
     if session
@@ -794,11 +835,13 @@ async fn list_databases(
              WHERE (BINARY other.User = BINARY g.User AND other.Host = g.Host
                     AND BINARY other.Db <> BINARY g.Db)
                 OR (BINARY other.Db = BINARY g.Db
-                    AND (BINARY other.User <> BINARY g.User OR other.Host <> g.Host))
+                    AND (BINARY other.User <> BINARY g.User OR other.Host <> g.Host)
+                    AND NOT ({}))
          )
          ORDER BY BINARY s.SCHEMA_NAME, BINARY g.User",
         namespace("s.SCHEMA_NAME", user),
         namespace("g.User", user),
+        temporary::schema_login_filter("other.", "LEFT(SHA2(BINARY s.SCHEMA_NAME, 256), 32)"),
     );
     let rows = session
         .names(&sql)
@@ -876,7 +919,7 @@ async fn revoke_with_session(
             .await
             .map_err(|error| sql_error("inspect account database logins", &error))?;
         if rows.is_empty() {
-            return Ok(());
+            return temporary::revoke_for_account(fs, session, user).await;
         }
         for (_, name) in rows {
             validate::db_identifier(user, &name).map_err(|_| invalid_inventory())?;
@@ -916,6 +959,8 @@ async fn cleanup_with_session(
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     lock_operation(session, lock).await?;
+    // Also cover deletion records already marked revoked by an earlier agent.
+    temporary::revoke_for_account(fs, session, user).await?;
     check_deadline(deadline)?;
     if let Some(pending) = Pending::load(fs, user)? {
         // The deletion owns the entire namespace. Once the old connection has
@@ -961,6 +1006,7 @@ async fn cleanup_with_session(
                     drop_login(session, &name).await?;
                 }
                 "schema" => {
+                    temporary::revoke_for_schema(fs, session, &name).await?;
                     journal::clear_receipt(fs, &name)?;
                     drop_schema(session, &name).await?;
                 }
@@ -1034,9 +1080,10 @@ async fn check_effective_grants(
     // server's database name case folding when it is enabled.
     let condition = format!(
         "BINARY '{}' LIKE BINARY IF(@@lower_case_table_names = 0, Db, LOWER(Db)) ESCAPE X'5c'
-         AND NOT ({})",
+         AND NOT ({}) AND NOT ({})",
         db.name,
         local_grantee(db),
+        temporary::schema_grant_filter(db),
     );
     if has_grant(session, &condition).await? {
         return Err(ResponseError::new(
@@ -1074,7 +1121,14 @@ async fn is_paired(
     let matching = format!("({} AND {})", local_grantee(db), grant_for_schema(db));
     let related = grants_for_pair(db);
     Ok(has_grant(session, &matching).await?
-        && !has_grant(session, &format!("{related} AND NOT {matching}")).await?)
+        && !has_grant(
+            session,
+            &format!(
+                "{related} AND NOT {matching} AND NOT ({})",
+                temporary::schema_grant_filter(db),
+            ),
+        )
+        .await?)
 }
 
 fn local_user(user: &str) -> String {
@@ -1116,18 +1170,19 @@ async fn kill_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), 
         .map_err(|error| sql_error("disconnect database user", &error))
 }
 
+async fn has_sessions(session: &mut impl SqlSession, user: &str) -> Result<bool, ResponseError> {
+    // Ignore new authentication attempts that the account lock will reject.
+    session
+        .predicate(&format!(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = '{user}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')",
+        ))
+        .await
+        .map_err(|error| sql_error("inspect database user sessions", &error))
+}
+
 async fn wait_for_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
-    // KILL USER signals existing connections. Wait for their cleanup without
-    // counting new authentication attempts that the account lock will reject.
-    let sessions = format!(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = '{user}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')",
-    );
     timeout(DISCONNECT_TIMEOUT, async {
-        while session
-            .predicate(&sessions)
-            .await
-            .map_err(|error| sql_error("inspect database user sessions", &error))?
-        {
+        while has_sessions(session, user).await? {
             sleep(Duration::from_millis(50)).await;
         }
         Ok::<_, ResponseError>(())
