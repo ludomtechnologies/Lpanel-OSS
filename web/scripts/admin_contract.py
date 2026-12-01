@@ -104,14 +104,6 @@ def signup(
     raise NotImplementedError
 
 
-class AccountView(BaseModel):
-    id: int
-    owner_user_id: int
-    plan_id: int
-    username: str
-    status: Literal["active", "suspended"]
-
-
 class SiteEdit(BaseModel):
     php_version: str
     aliases: list[str]
@@ -125,14 +117,14 @@ class SiteView(SiteEdit):
     certificate_expires_at: datetime | None
 
 
-class DatabaseView(BaseModel):
+class ClientDatabaseView(BaseModel):
     id: int
     account_id: int
     name: str
     db_user: str
 
 
-class DatabaseCreate(BaseModel):
+class ClientDatabaseCreate(BaseModel):
     account_id: int
     name: str
     db_user: str
@@ -198,7 +190,7 @@ class ClientUpgradeOptions(BaseModel):
 
 @client.get("/accounts", response_model=list[ClientAccountView])
 @client.get("/sites", response_model=list[SiteView])
-@client.get("/databases", response_model=list[DatabaseView])
+@client.get("/databases", response_model=list[ClientDatabaseView])
 def client_collection() -> None:
     raise NotImplementedError
 
@@ -216,7 +208,7 @@ def client_site_or_database(id: Id) -> None:
 
 
 @client.post("/databases", response_model=DatabaseCredential, status_code=201)
-def create_client_database(body: DatabaseCreate) -> None:
+def create_client_database(body: ClientDatabaseCreate) -> None:
     raise NotImplementedError
 
 
@@ -242,9 +234,6 @@ def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
 
 @router.get("/orders", response_model=list[OrderView])
 @router.get("/plans", response_model=list[PlanView])
-@router.get("/accounts", response_model=list[AccountView])
-@router.get("/sites", response_model=list[SiteView])
-@router.get("/databases", response_model=list[DatabaseView])
 def collection() -> None:
     raise NotImplementedError
 
@@ -271,24 +260,7 @@ def update_plan(id: Id, body: PlanInput) -> None:
 
 
 @router.delete("/plans/{id}", status_code=204)
-@router.delete("/databases/{id}", status_code=204)
 def delete(id: Id) -> None:
-    raise NotImplementedError
-
-
-@router.patch("/sites/{id}", response_model=SiteView)
-def update_site(id: Id, body: SiteEdit) -> None:
-    raise NotImplementedError
-
-
-@router.post("/sites/{id}/ssl", response_model=QueuedJob, status_code=202)
-@router.post("/databases/{id}/reset-password", response_model=DatabaseCredential)
-def enqueue_or_reset(id: Id) -> None:
-    raise NotImplementedError
-
-
-@router.post("/databases", response_model=DatabaseCredential, status_code=201)
-def create_database(body: DatabaseCreate) -> None:
     raise NotImplementedError
 
 

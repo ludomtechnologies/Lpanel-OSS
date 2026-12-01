@@ -22,8 +22,8 @@ use crate::{
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{
-        agent_owner, hosted_names_overlap, nginx_command, php_binary_exists, php_command, php_test,
-        server_names, test_nginx,
+        agent_owner, append_create_marker, hosted_names_overlap, nginx_command, php_binary_exists,
+        php_command, php_test, read_create_request, server_names, test_nginx,
     },
     system_info::PHP_ROOT,
     templates::{
@@ -163,6 +163,7 @@ enum DesiredFile {
     Vhost {
         site: Arc<HostedSite>,
         suspended: bool,
+        create_request: Option<String>,
     },
     Pool {
         user: String,
@@ -179,8 +180,15 @@ struct HostedSite {
 impl DesiredFile {
     fn render(&self, fs: &FsRoot) -> Result<String, ResponseError> {
         let config = match self {
-            Self::Vhost { site, suspended } => {
-                render_vhost(fs, &site.user, &site.domain, &site.aliases, *suspended)?
+            Self::Vhost {
+                site,
+                suspended,
+                create_request,
+            } => {
+                let mut config =
+                    render_vhost(fs, &site.user, &site.domain, &site.aliases, *suspended)?;
+                append_create_marker(&mut config.contents, create_request.as_deref());
+                config
             }
             Self::Pool { user, php } => render_php_pool(user, php)?,
         };
@@ -282,6 +290,7 @@ fn index_desired<'a>(
                 DesiredFile::Vhost {
                     site: hosted.clone(),
                     suspended: true,
+                    create_request: None,
                 },
             )?;
             normal.set_extension("off");
@@ -291,6 +300,7 @@ fn index_desired<'a>(
             DesiredFile::Vhost {
                 site: hosted,
                 suspended: false,
+                create_request: None,
             },
         )?;
     }
@@ -527,14 +537,23 @@ impl Plan {
             {
                 let header = file.fill_buf().map_err(fs_error)?;
                 // Legacy ownership is sufficient only at an expected path for that account.
-                if header.starts_with(marker)
-                    || candidate
-                        .as_ref()
-                        .and_then(DesiredFile::vhost_owner)
-                        .is_some_and(|user| vhost_owned_by(header, user))
-                {
+                let same_owner = candidate
+                    .as_ref()
+                    .and_then(DesiredFile::vhost_owner)
+                    .is_some_and(|user| vhost_owned_by(header, user));
+                if header.starts_with(marker) || same_owner {
                     match candidate {
-                        Some(candidate) => {
+                        Some(mut candidate) => {
+                            if same_owner
+                                && let DesiredFile::Vhost {
+                                    suspended: false,
+                                    create_request,
+                                    ..
+                                } = &mut candidate
+                            {
+                                *create_request =
+                                    read_create_request(file.get_ref()).map_err(fs_error)?;
+                            }
                             let rendered = candidate.render(fs)?;
                             let contents = rendered.as_bytes();
                             let mut existing = Vec::new();

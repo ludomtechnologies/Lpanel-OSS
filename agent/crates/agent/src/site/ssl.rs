@@ -19,9 +19,9 @@ use tokio::{
 use x509_parser::pem::parse_x509_pem;
 
 use super::{
-    CONFIG_TIMEOUT, Vhost, agent_owner, alias_target, conflict, fs_error, hosted_vhosts,
-    managed_vhost, nginx_command, prepare_aliases, read_vhost, server_names, test_nginx,
-    unique_names,
+    CONFIG_TIMEOUT, Vhost, agent_owner, alias_target, append_create_marker,
+    check_dispatch_deadline, conflict, fs_error, hosted_vhosts, managed_vhost, nginx_command,
+    prepare_aliases, read_vhost, server_names, test_nginx, unique_names,
 };
 use crate::{
     REQUEST_TIMEOUT,
@@ -48,7 +48,7 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) struct IssuanceReservations {
     names: Mutex<ReservedNames>,
-    prepared: Mutex<HashMap<IssueAttempt, Instant>>,
+    prepared: Mutex<HashMap<IssueAttempt, PreparedIssue>>,
     slots: Semaphore,
 }
 
@@ -59,6 +59,11 @@ struct IssueAttempt {
     user: String,
     domain: String,
     id: String,
+}
+
+struct PreparedIssue {
+    expires_at: Instant,
+    vhosts: Vec<File>,
 }
 
 impl Default for IssuanceReservations {
@@ -74,12 +79,12 @@ impl Default for IssuanceReservations {
 impl IssuanceReservations {
     fn preparations(
         &self,
-    ) -> Result<MutexGuard<'_, HashMap<IssueAttempt, Instant>>, ResponseError> {
+    ) -> Result<MutexGuard<'_, HashMap<IssueAttempt, PreparedIssue>>, ResponseError> {
         let mut prepared = self.prepared.lock().map_err(|_| {
             ResponseError::new(ErrorCode::Internal, "certificate preparations unavailable")
         })?;
         let now = Instant::now();
-        prepared.retain(|_, expiry| *expiry > now);
+        prepared.retain(|_, issue| issue.expires_at > now);
         Ok(prepared)
     }
 
@@ -170,16 +175,22 @@ pub(super) async fn dispatch_with_env(
             })
             .await
             .map_err(|error| fs_error(error.into()))??;
-            if let Some(id) = &attempt
-                && ops
+            if let Some(id) = &attempt {
+                let prepared = ops
                     .issuance_reservations
                     .preparations()?
                     .remove(&site.attempt(id))
-                    .is_none()
-            {
-                return Err(conflict(
-                    "certificate issuance was not prepared or was canceled",
-                ));
+                    .ok_or_else(|| {
+                        conflict("certificate issuance was not prepared or was canceled")
+                    })?;
+                if !site
+                    .vhosts_unchanged(&ops.fs, &prepared.vhosts)
+                    .map_err(fs_error)?
+                {
+                    return Err(conflict(
+                        "site configuration changed after certificate preparation",
+                    ));
+                }
             }
             if installed["expires_at"].is_string() {
                 return Ok(installed);
@@ -212,9 +223,20 @@ pub(super) async fn prepare_issue_with_env(
     let (user, domain, id) = validated_target(ops, params, read_env).await?;
     let id = id.ok_or_else(|| ResponseError::new(ErrorCode::Validation, "attempt_id required"))?;
     let _guard = lock_config(ops, deadline).await?;
+    let fs = ops.fs.clone();
+    let (attempt, vhosts) = tokio::task::spawn_blocking(move || {
+        let site = Site::load(&fs, &user, &domain)?;
+        let vhosts = site.open_vhosts(&fs).map_err(fs_error)?;
+        Ok::<_, ResponseError>((site.attempt(&id), vhosts))
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))??;
     ops.issuance_reservations.preparations()?.insert(
-        IssueAttempt { user, domain, id },
-        Instant::now() + PREPARE_TIMEOUT,
+        attempt,
+        PreparedIssue {
+            expires_at: Instant::now() + PREPARE_TIMEOUT,
+            vhosts,
+        },
     );
     Ok(Value::Null)
 }
@@ -356,9 +378,11 @@ pub(super) async fn set_aliases_with_env(
     read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Value, ResponseError> {
     let ops = ops.clone();
-    let params = params.clone();
+    let mut params = params.clone();
+    let dispatch_deadline = validate::take_dispatch_deadline(&mut params)?;
     tokio::spawn(async move {
         let guard = lock_config(&ops, deadline).await?;
+        check_dispatch_deadline(dispatch_deadline)?;
         let fs = ops.fs.clone();
         let reservations = ops.issuance_reservations.clone();
         let (aliases, reissue) = tokio::task::spawn_blocking(move || {
@@ -547,6 +571,7 @@ struct Site {
     user: String,
     owner: Owner,
     names: Vec<String>,
+    create_request: Option<String>,
     suspended: bool,
     live: bool,
 }
@@ -597,6 +622,7 @@ impl Site {
             user: user.to_owned(),
             owner,
             names: normal.names.clone(),
+            create_request: normal.create_request.clone(),
             suspended,
             live: page.is_some() || normal.path == vhost_path(&normal.names[0]),
         })
@@ -627,7 +653,11 @@ impl Site {
     fn vhosts_unchanged(&self, fs: &FsRoot, issued_vhosts: &[File]) -> io::Result<bool> {
         // Keep the original files open across the order so a deleted site's
         // inode cannot be reused by a replacement with the same owner and names.
-        for (issued, current) in issued_vhosts.iter().zip(self.open_vhosts(fs)?) {
+        let current_vhosts = self.open_vhosts(fs)?;
+        if issued_vhosts.len() != current_vhosts.len() {
+            return Ok(false);
+        }
+        for (issued, current) in issued_vhosts.iter().zip(current_vhosts) {
             let issued = issued.metadata()?;
             let current = current.metadata()?;
             if (issued.dev(), issued.ino()) != (current.dev(), current.ino()) {
@@ -647,13 +677,16 @@ impl Site {
         let has_tls = previous
             .lines()
             .any(|line| line.split_whitespace().next() == Some("ssl_certificate"));
-        let vhost = render_vhost_with_tls(
+        let mut vhost = render_vhost_with_tls(
             &self.user,
             domain,
             &self.names[1..],
             self.suspended,
             has_tls,
         )?;
+        if !self.suspended {
+            append_create_marker(&mut vhost.contents, self.create_request.as_deref());
+        }
         if previous == vhost.contents {
             return Ok(None);
         }
@@ -712,11 +745,16 @@ impl Site {
         .map_err(fs_error)?;
         let mut paths = vec![cert_path, key_path];
         if self.live {
-            let live = render_vhost_with_tls(&self.user, domain, aliases, self.suspended, true)?;
+            let mut live =
+                render_vhost_with_tls(&self.user, domain, aliases, self.suspended, true)?;
+            if !self.suspended {
+                append_create_marker(&mut live.contents, self.create_request.as_deref());
+            }
             paths.push(stage_vhost(&mut txn, live)?);
         }
         if self.suspended || !self.live {
             let mut saved = render_vhost_with_tls(&self.user, domain, aliases, false, true)?;
+            append_create_marker(&mut saved.contents, self.create_request.as_deref());
             saved.path.set_extension("off");
             txn.stage_saved_vhost_with_live_dependencies(
                 &saved.path,

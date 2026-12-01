@@ -36,7 +36,8 @@ function create() {
   void runWithPassword(async (signal) => {
     const { password } = await api.createDatabase(body, signal)
     if (signal.aborted) return
-    credential.value = { dbUser: body.db_user, password }
+    if (password) credential.value = { dbUser: body.db_user, password }
+    else toast.show('Database created.')
     creating.value = false
     accountId.value = null
     databaseSuffix.value = ''
@@ -50,7 +51,8 @@ function reset(database: AdminSchema['DatabaseView']) {
   void runWithPassword(async (signal) => {
     const { password } = await api.resetDatabasePassword(database.id, signal)
     if (signal.aborted) return
-    credential.value = { dbUser: database.db_user, password }
+    if (password) credential.value = { dbUser: database.db_user, password }
+    else toast.show('Database password reset.')
   }, 'Could not confirm the password reset.', false)
 }
 

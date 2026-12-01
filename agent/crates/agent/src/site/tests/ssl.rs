@@ -351,7 +351,15 @@ async fn failed_reissue_and_delete_restore_the_existing_pair() {
 #[tokio::test]
 async fn recovery_cancels_prepared_requests_and_waits_for_active_issuance() {
     let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
-    fixture.create("example.com", &[]).await.unwrap();
+    fixture
+        .site(
+            Action::Create,
+            json!({
+                "user": "alice", "domain": "example.com", "php": "8.3", "request_id": ATTEMPT,
+            }),
+        )
+        .await
+        .unwrap();
     let issuer = set_issuer(&mut fixture, Some(OrderPause::default()));
     tracked_rpc(&fixture.ops, "ssl.prepare_issue", ATTEMPT)
         .await
@@ -383,6 +391,12 @@ async fn recovery_cancels_prepared_requests_and_waits_for_active_issuance() {
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
+    let identity = json!({"user": "alice", "domain": "example.com"});
+    let error = fixture
+        .site(Action::Inspect, identity.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
     pause.resume.notify_one();
     let result = issue.await.unwrap().unwrap();
     assert_eq!(
@@ -392,6 +406,8 @@ async fn recovery_cancels_prepared_requests_and_waits_for_active_issuance() {
         result
     );
     assert_eq!(issuer.orders.lock().unwrap().len(), 1);
+    let inspected = fixture.site(Action::Inspect, identity).await.unwrap();
+    assert_eq!(inspected["site"]["request_id"], ATTEMPT);
 }
 
 #[tokio::test]

@@ -130,6 +130,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
     }),
+    ("site.inspect", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
+    }),
     ("site.set_php", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::SetPhp, params, deadline))
     }),
@@ -176,6 +179,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
         Box::pin(database::dispatch(
             ops,
             database::Action::List,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.reconcile", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::Reconcile,
             params,
             deadline,
         ))

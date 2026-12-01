@@ -1,4 +1,6 @@
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -7,8 +9,9 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy import URL, create_engine, event, make_url
+from sqlalchemy import URL, create_engine, event, inspect, make_url
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 
@@ -56,15 +59,39 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
     return engine
 
 
+@contextmanager
+def write_transaction(db: Session) -> Iterator[None]:
+    with db.begin():
+        db.connection(execution_options={"sqlite_begin_immediate": True})
+        yield
+
+
 def migration_config() -> Config:
     config = Config()
     config.set_main_option("script_location", "lpanel:migrations")
     return config
 
 
+def _normalize_account_migration_revision(connection: Connection) -> None:
+    # The two lanes independently used 0005 and 0006. The account ID table
+    # identifies the account lane at either of these legacy stamps.
+    heads = MigrationContext.configure(connection).get_current_heads()
+    if (
+        len(heads) == 1
+        and heads[0] in {"0005", "0006"}
+        and inspect(connection).has_table("account_id_sequence")
+    ):
+        revision = heads[0]
+        connection.exec_driver_sql(
+            "UPDATE alembic_version SET version_num = ? WHERE version_num = ?",
+            (f"{revision}a", revision),
+        )
+
+
 def migrate(db_url: str) -> None:
     engine = create_db_engine(db_url, mode="rwc")
     with engine.begin() as connection:
+        _normalize_account_migration_revision(connection)
         config = migration_config()
         config.attributes["connection"] = connection
         command.upgrade(config, "head")

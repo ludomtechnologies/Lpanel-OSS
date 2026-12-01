@@ -1,7 +1,23 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, CheckConstraint, Enum, ForeignKey, Index, func
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from pydantic import JsonValue
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Connection,
+    Enum,
+    ForeignKey,
+    Index,
+    delete,
+    event,
+    func,
+    insert,
+    inspect,
+    select,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
+
+from lpanel.site_names import namespace_entries, pending_aliases
 
 
 class Base(DeclarativeBase):
@@ -137,9 +153,40 @@ class Account(Base):
         Enum("active", "suspended", name="account_status", create_constraint=True),
         server_default="active",
     )
+    deletion_pending: Mapped[bool] = mapped_column(server_default="0")
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def lifecycle_status(self) -> str:
+        return "deleting" if self.deletion_pending else self.status
+
+
+class AccountIdSequence(Base):
+    __tablename__ = "account_id_sequence"
+    __table_args__ = (CheckConstraint("id = 1", name="account_id_sequence_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_id: Mapped[int]
+
+
+class PendingAccountCreate(Base):
+    __tablename__ = "pending_account_creates"
+
+    username: Mapped[str] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(unique=True)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"))
+    disk_mb: Mapped[int]
+
+
+class AccountCreateFence(Base):
+    __tablename__ = "account_create_fences"
+
+    username: Mapped[str] = mapped_column(primary_key=True)
+    boot_id: Mapped[str]
+    deadline_ns: Mapped[int]
 
 
 class Site(Base):
@@ -151,21 +198,97 @@ class Site(Base):
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True), active_history=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
 
+    @property
+    def pending_action(self) -> JsonValue:
+        return (self.pending_operation or {}).get("action")
+
+
+class SiteName(Base):
+    __tablename__ = "site_names"
+    __table_args__ = (
+        Index("ix_site_names_lookup", "kind", "name", "owner_user_id", "site_id"),
+    )
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(primary_key=True)
+    owner_user_id: Mapped[int]
+
+
+@event.listens_for(Site, "after_insert")
+def _insert_site_names(
+    _mapper: Mapper[Site], connection: Connection, site: Site
+) -> None:
+    owner_id = connection.execute(
+        select(Account.owner_user_id).where(Account.id == site.account_id)
+    ).scalar_one()
+    connection.execute(
+        insert(SiteName),
+        [
+            {"site_id": site.id, "owner_user_id": owner_id, "kind": kind, "name": name}
+            for kind, name in namespace_entries(
+                site.domain, site.aliases, site.pending_operation
+            )
+        ],
+    )
+
+
+@event.listens_for(Site, "after_update")
+def _update_site_names(
+    mapper: Mapper[Site], connection: Connection, site: Site
+) -> None:
+    attrs = inspect(site).attrs
+    history = attrs.pending_operation.history
+    if (
+        attrs.domain.history.has_changes()
+        or attrs.aliases.history.has_changes()
+        or attrs.account_id.history.has_changes()
+        or (
+            history.has_changes()
+            and pending_aliases(next(iter(history.deleted), None))
+            != pending_aliases(site.pending_operation)
+        )
+    ):
+        connection.execute(delete(SiteName).where(SiteName.site_id == site.id))
+        _insert_site_names(mapper, connection, site)
+
+
+class SiteIdSequence(Base):
+    __tablename__ = "site_id_sequence"
+    __table_args__ = (CheckConstraint("id = 1", name="site_id_sequence_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_id: Mapped[int]
+
 
 class Database(Base):
     __tablename__ = "databases"
+    __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
     name: Mapped[str] = mapped_column(unique=True)
     db_user: Mapped[str] = mapped_column(unique=True)
+    password_reset_required: Mapped[bool] = mapped_column(server_default="0")
+    pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def pending_action(self) -> JsonValue:
+        return (self.pending_operation or {}).get("action")
 
 
 class Certificate(Base):

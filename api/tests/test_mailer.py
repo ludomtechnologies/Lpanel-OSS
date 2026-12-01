@@ -18,7 +18,7 @@ import pytest
 from alembic import command
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -259,15 +259,94 @@ def test_worker_continues_after_recipient_charset_error(
     assert smtp.attempts.empty()
 
 
+def test_worker_reschedules_unexpected_delivery_error(
+    settings: Settings, smtp: FakeSMTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_order(settings, recipient="first@example.test")
+    queue_order(settings)
+    send = mailer._send
+
+    def fail_first(host: str, port: int, message: EmailMessage) -> None:
+        if str(message["To"]) == "first@example.test":
+            raise UnicodeError("private header details")
+        send(host, port, message)
+
+    monkeypatch.setattr(mailer, "_send", fail_first)
+    with TestClient(create_app(settings)):
+        _, recipient, _ = smtp.attempts.get(timeout=5)
+        assert recipient == "<client@example.test>"
+
+    with Session(db.create_db_engine(settings.db_url)) as session:
+        queued, sent = session.scalars(select(OutboxEmail).order_by(OutboxEmail.id))
+        assert (queued.status, queued.attempts) == ("queued", 1)
+        assert queued.last_error == "Unexpected email delivery error."
+        assert queued.next_attempt_at is not None
+        assert sent.status == "sent"
+
+
+def test_api_restarts_mail_worker_after_unexpected_exit(
+    settings: Settings,
+    smtp: FakeSMTP,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    run_worker = mailer.run_worker
+    starts = 0
+
+    async def unstable_worker(
+        engine: Engine, path: Path, config: Settings, stop: asyncio.Event
+    ) -> None:
+        nonlocal starts
+        starts += 1
+        if starts == 1:
+            return
+        if starts == 2:
+            raise RuntimeError("unexpected failure")
+        await run_worker(engine, path, config, stop)
+
+    monkeypatch.setattr(mailer, "run_worker", unstable_worker)
+    monkeypatch.setattr(mailer, "POLL_INTERVAL", 0.01)
+    queue_order(settings)
+    with TestClient(create_app(settings)):
+        smtp.attempts.get(timeout=5)
+    assert starts == 3
+    assert "Mail worker exited unexpectedly" in caplog.text
+    assert "Mail worker crashed (RuntimeError)" in caplog.text
+    assert outbox(settings).status == "sent"
+
+
+def test_worker_cancellation_propagates(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def cancel_worker(
+        engine: Engine, path: Path, config: Settings, stop: asyncio.Event
+    ) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(mailer, "run_worker", cancel_worker)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            mailer.supervise_worker(
+                db.create_db_engine(settings.db_url),
+                db.db_path(settings.db_url),
+                settings,
+                asyncio.Event(),
+            )
+        )
+
+
 @pytest.mark.parametrize(
     ("overrides", "error"),
     [
         ({"smtp_host": ""}, "LPANEL_SMTP_HOST"),
         ({"smtp_host": " \t"}, "LPANEL_SMTP_HOST"),
+        ({"smtp_host": "a" * 64 + ".example.test"}, "LPANEL_SMTP_HOST"),
+        ({"smtp_host": "relay☃.example.test"}, "LPANEL_SMTP_HOST"),
         ({"smtp_port": 0}, "LPANEL_SMTP_PORT"),
         ({"smtp_port": -1}, "LPANEL_SMTP_PORT"),
         ({"smtp_port": 65536}, "LPANEL_SMTP_PORT"),
         ({"smtp_from": "invalid-sender"}, "LPANEL_SMTP_FROM"),
+        ({"smtp_from": ""}, "LPANEL_SMTP_FROM"),
     ],
 )
 def test_invalid_relay_settings_preserve_queued_mail(
@@ -284,7 +363,7 @@ def test_invalid_relay_settings_preserve_queued_mail(
 
     async def run_worker() -> None:
         await asyncio.wait_for(
-            mailer.run_worker(
+            mailer.supervise_worker(
                 db.create_db_engine(settings.db_url),
                 database_path,
                 invalid,

@@ -120,8 +120,14 @@ pub fn rebuild_append_params(
 }
 
 fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError> {
-    params
-        .get("session_id")
+    hex_id(
+        params.get("session_id"),
+        "session_id: expected a 32-character lowercase hex string",
+    )
+}
+
+fn hex_id<'a>(value: Option<&'a Value>, message: &'static str) -> Result<&'a str, ResponseError> {
+    value
         .and_then(Value::as_str)
         .filter(|id| {
             id.len() == 32
@@ -129,7 +135,7 @@ fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
-        .ok_or_else(|| invalid("session_id: expected a 32-character lowercase hex string"))
+        .ok_or_else(|| invalid(message))
 }
 
 fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
@@ -375,6 +381,7 @@ pub struct SiteCreateParams<'a> {
     pub domain: &'a str,
     pub aliases: Vec<String>,
     pub php: &'a str,
+    pub request_id: Option<&'a str>,
 }
 
 pub fn site_create_params<'a>(
@@ -386,9 +393,20 @@ pub fn site_create_params<'a>(
         .get("php")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("expected a string php parameter"))?;
-    if params.len() != 3 + usize::from(params.contains_key("aliases")) {
+    let request_id = params
+        .get("request_id")
+        .map(|value| {
+            hex_id(
+                Some(value),
+                "request_id: expected a 32-character lowercase hex string",
+            )
+        })
+        .transpose()?;
+    if params.len()
+        != 3 + usize::from(params.contains_key("aliases")) + usize::from(request_id.is_some())
+    {
         return Err(invalid(
-            "expected only user, domain, php and optional aliases",
+            "expected only user, domain, php and optional aliases and request_id",
         ));
     }
     let aliases = params
@@ -401,6 +419,7 @@ pub fn site_create_params<'a>(
         domain,
         aliases,
         php,
+        request_id,
     })
 }
 
@@ -493,6 +512,21 @@ pub fn ssl_site_params<'a>(
 
 pub fn ssl_renew_due_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "ssl.renew_due takes no parameters")
+}
+
+/// Extract the optional Linux CLOCK_MONOTONIC dispatch cutoff for a mutation.
+pub fn take_dispatch_deadline(
+    params: &mut Map<String, Value>,
+) -> Result<Option<u64>, ResponseError> {
+    params
+        .remove("dispatch_deadline_ns")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|deadline| *deadline != 0)
+                .ok_or_else(|| invalid("dispatch_deadline_ns: expected a positive integer"))
+        })
+        .transpose()
 }
 
 fn site_identity<'a>(
@@ -700,24 +734,67 @@ pub struct DbIdentity<'a> {
 pub fn db_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
-) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
-    db_set_password_params(params, passwd_path)
+) -> Result<(DbIdentity<'a>, &'a str, Option<&'a str>), ResponseError> {
+    let request_id = db_request_id(params)?;
+    if params.len() != 4 + usize::from(request_id.is_some()) {
+        return Err(invalid(
+            "expected only user, name, db_user, password and optional request_id parameters",
+        ));
+    }
+    Ok((
+        db_identity(params, passwd_path)?,
+        db_password_param(params)?,
+        request_id,
+    ))
+}
+
+pub fn db_receipt_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(DbIdentity<'a>, Option<&'a str>), ResponseError> {
+    let request_id = db_request_id(params)?;
+    if params.len() != 3 + usize::from(request_id.is_some()) {
+        return Err(invalid(
+            "expected only user, name, db_user and optional request_id parameters",
+        ));
+    }
+    Ok((db_identity(params, passwd_path)?, request_id))
+}
+
+fn db_request_id(params: &Map<String, Value>) -> Result<Option<&str>, ResponseError> {
+    params
+        .get("request_id")
+        .map(|value| {
+            hex_id(
+                Some(value),
+                "request_id: expected a 32-character lowercase hex string",
+            )
+        })
+        .transpose()
 }
 
 pub fn db_set_password_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
 ) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
+    if params.len() != 4 {
+        return Err(invalid(
+            "expected only user, name, db_user and password parameters",
+        ));
+    }
+    Ok((
+        db_identity(params, passwd_path)?,
+        db_password_param(params)?,
+    ))
+}
+
+fn db_password_param(params: &Map<String, Value>) -> Result<&str, ResponseError> {
     let password = params
         .get("password")
-        .filter(|_| params.len() == 4)
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            invalid("expected only user, name, db_user and a string password parameter")
-        })?;
-    let identity = db_identity(params, passwd_path)?;
+        .ok_or_else(|| invalid("expected a string password parameter"))?;
     db_password(password)?;
-    Ok((identity, password))
+    Ok(password)
 }
 
 pub fn db_list_params<'a>(
@@ -725,16 +802,6 @@ pub fn db_list_params<'a>(
     passwd_path: &Path,
 ) -> Result<&'a str, ResponseError> {
     account_state_params(params, passwd_path)
-}
-
-pub fn db_delete_params<'a>(
-    params: &'a Map<String, Value>,
-    passwd_path: &Path,
-) -> Result<DbIdentity<'a>, ResponseError> {
-    if params.len() != 3 {
-        return Err(invalid("expected only user, name and db_user parameters"));
-    }
-    db_identity(params, passwd_path)
 }
 
 fn db_identity<'a>(

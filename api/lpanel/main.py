@@ -56,7 +56,7 @@ def create_app(
             )
         )
         mail_worker = asyncio.create_task(
-            mailer.run_worker(engine, database_path, settings, stop)
+            mailer.supervise_worker(engine, database_path, settings, stop)
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         try:

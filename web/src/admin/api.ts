@@ -69,8 +69,11 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/sites', { signal }))
     },
-    async updateSite(id: number, body: AdminSchema['SiteEdit']) {
-      return responseData(await api.PATCH('/api/admin/sites/{id}', { params: { path: { id } }, body }))
+    async setSitePhp(id: number, body: AdminSchema['SitePhp'], signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/admin/sites/{id}/php', { params: { path: { id } }, body, signal }))
+    },
+    async setSiteAliases(id: number, body: AdminSchema['SiteAliases'], signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/admin/sites/{id}/aliases', { params: { path: { id } }, body, signal }))
     },
     async issueSsl(id: number) {
       return responseData(await api.POST('/api/admin/sites/{id}/ssl', { params: { path: { id } } }))

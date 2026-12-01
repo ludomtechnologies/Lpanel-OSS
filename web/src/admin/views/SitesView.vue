@@ -12,7 +12,7 @@ const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.sites, 'Could not load sites.')
 const system = useResource(api.system, 'Could not load installed PHP versions.')
 const { busy, run } = useAction()
-const editing = ref<{ site: AdminSchema['SiteView']; php: string; aliases: string } | null>(null)
+const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string } | null>(null)
 const job = ref<string | null>(null)
 const versions = computed(() => {
   const installed = system.data.value?.php_versions
@@ -20,15 +20,23 @@ const versions = computed(() => {
   return [...new Set([editing.value.site.php_version, ...installed])]
 })
 
-function edit(site: AdminSchema['SiteView']) {
+function edit(site: AdminSchema['AdminSiteView']) {
   editing.value = { site, php: site.php_version, aliases: site.aliases.join('\n') }
 }
 
 function save() {
   if (!editing.value) return
-  const { site, php, aliases } = editing.value
+  const draft = editing.value
+  const { site, php, aliases } = draft
   void run(async (signal) => {
-    await api.updateSite(site.id, { php_version: php, aliases: splitLines(aliases) })
+    if (php !== site.php_version) {
+      draft.site = await api.setSitePhp(site.id, { php_version: php }, signal)
+    }
+    if (signal.aborted) return
+    const names = splitLines(aliases)
+    if (names.length !== site.aliases.length || names.some((name, index) => name !== site.aliases[index])) {
+      draft.site = await api.setSiteAliases(site.id, { aliases: names }, signal)
+    }
     if (signal.aborted) return
     editing.value = null
     toast.show('Site saved.')
@@ -36,7 +44,7 @@ function save() {
   }, 'Could not save the site.')
 }
 
-function issue(site: AdminSchema['SiteView']) {
+function issue(site: AdminSchema['AdminSiteView']) {
   void run(async (signal) => {
     const result = await api.issueSsl(site.id)
     if (signal.aborted) return
@@ -86,7 +94,7 @@ function issue(site: AdminSchema['SiteView']) {
               <td>{{ site.aliases.join(', ') || '—' }}</td>
               <td>
                 {{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}
-                <small v-if="site.certificate_expires_at">Expires {{ formatDate(site.certificate_expires_at) }}</small>
+                <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>
               </td>
               <td>
                 <div class="actions">

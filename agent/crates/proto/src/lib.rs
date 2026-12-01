@@ -66,6 +66,7 @@ pub enum ErrorCode {
     Validation,
     NotFound,
     Conflict,
+    AccountDeleteRefused,
     ConfigTestFailed,
     CommandFailed,
     Internal,

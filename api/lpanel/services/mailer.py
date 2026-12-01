@@ -9,8 +9,10 @@ from email.errors import CharsetError, HeaderParseError
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+from ipaddress import ip_address
 from pathlib import Path
 
+import idna
 from jinja2 import (
     Environment,
     PackageLoader,
@@ -30,6 +32,7 @@ MAX_ATTEMPTS = 5
 INITIAL_RETRY_SECONDS = 60
 SMTP_TIMEOUT = 5.0
 POLL_INTERVAL = 1.0
+MAX_RESTART_DELAY = 30.0
 
 logger = logging.getLogger(__name__)
 templates = Environment(
@@ -56,6 +59,10 @@ class SMTPDeliveryError(MailError):
     """The relay did not confirm acceptance."""
 
 
+class RelayConfigError(MailError):
+    """Mail cannot be claimed until the relay configuration is corrected."""
+
+
 def mailbox_address(value: str, label: str) -> Address:
     try:
         address = Address(addr_spec=value)
@@ -66,14 +73,24 @@ def mailbox_address(value: str, label: str) -> Address:
     return address
 
 
-def _validate_relay(settings: Settings) -> Address:
-    if (
-        not settings.smtp_host
-        or any(char.isspace() or not char.isprintable() for char in settings.smtp_host)
-        or not 0 < settings.smtp_port <= 65535
-    ):
-        raise MailError("Configure LPANEL_SMTP_HOST and LPANEL_SMTP_PORT.")
-    return mailbox_address(settings.smtp_from, "LPANEL_SMTP_FROM")
+def _validate_relay(settings: Settings) -> tuple[str, Address]:
+    host = settings.smtp_host
+    if any(char.isspace() or not char.isprintable() for char in host):
+        raise RelayConfigError("Configure a valid LPANEL_SMTP_HOST.")
+    try:
+        ip_address(host)
+    except ValueError:
+        try:
+            host = idna.encode(host, uts46=True, std3_rules=True).decode("ascii")
+        except UnicodeError:
+            raise RelayConfigError("Configure a valid LPANEL_SMTP_HOST.") from None
+    if not 0 < settings.smtp_port <= 65535:
+        raise RelayConfigError("Configure a valid LPANEL_SMTP_PORT.")
+    try:
+        sender = mailbox_address(settings.smtp_from, "LPANEL_SMTP_FROM")
+    except MailError as exc:
+        raise RelayConfigError(str(exc)) from None
+    return host, sender
 
 
 def _message(sender: Address, to: str, subject: str, text: str) -> EmailMessage:
@@ -142,11 +159,9 @@ def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMes
     return message
 
 
-def _send(settings: Settings, message: EmailMessage) -> None:
+def _send(host: str, port: int, message: EmailMessage) -> None:
     try:
-        with closing(
-            smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=SMTP_TIMEOUT)
-        ) as smtp:
+        with closing(smtplib.SMTP(host, port, timeout=SMTP_TIMEOUT)) as smtp:
             smtp.send_message(message)
             # DATA has been accepted. A disconnect during QUIT is harmless.
             with suppress(OSError):
@@ -163,11 +178,11 @@ def _send(settings: Settings, message: EmailMessage) -> None:
 
 def send_test(settings: Settings, to: str) -> None:
     """Send a diagnostic message and report whether the relay accepted it."""
-    sender = _validate_relay(settings)
+    host, sender = _validate_relay(settings)
     message = _message(
         sender, to, "Lpanel test email", "This is a test of the Lpanel SMTP relay."
     )
-    _send(settings, message)
+    _send(host, settings.smtp_port, message)
 
 
 def _record_failure(email: OutboxEmail, error: str, *, retry: bool) -> None:
@@ -181,7 +196,9 @@ def _record_failure(email: OutboxEmail, error: str, *, retry: bool) -> None:
         email.status = "failed"
 
 
-def _process_due(engine: Engine, settings: Settings, sender: Address) -> bool:
+def _process_due(
+    engine: Engine, settings: Settings, host: str, sender: Address
+) -> bool:
     with Session(engine, expire_on_commit=False) as db:
         with db.begin():
             due = (OutboxEmail.status == "queued") & (
@@ -209,12 +226,20 @@ def _process_due(engine: Engine, settings: Settings, sender: Address) -> bool:
 
         # Commit the claim before SMTP and release SQLite locks during delivery.
         try:
-            _send(settings, _render(settings, email, sender))
+            _send(host, settings.smtp_port, _render(settings, email, sender))
         except MailError as exc:
             with db.begin():
                 _record_failure(
                     email, str(exc), retry=isinstance(exc, SMTPDeliveryError)
                 )
+        except Exception as exc:  # noqa: BLE001 - Unexpected row errors are retryable.
+            logger.warning(
+                "Unexpected delivery error for outbox row %s (%s)",
+                email.id,
+                type(exc).__name__,
+            )
+            with db.begin():
+                _record_failure(email, "Unexpected email delivery error.", retry=True)
         else:
             with db.begin():
                 email.status = "sent"
@@ -224,7 +249,7 @@ def _process_due(engine: Engine, settings: Settings, sender: Address) -> bool:
 
 
 def process_next(engine: Engine, settings: Settings, lock_path: Path) -> bool:
-    sender = _validate_relay(settings)
+    host, sender = _validate_relay(settings)
     # Separate API processes share the same lock, including during SMTP and
     # outcome writes. A released lock makes an interrupted claim recoverable.
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -233,7 +258,7 @@ def process_next(engine: Engine, settings: Settings, lock_path: Path) -> bool:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
-        return _process_due(engine, settings, sender)
+        return _process_due(engine, settings, host, sender)
     finally:
         os.close(fd)
 
@@ -241,18 +266,35 @@ def process_next(engine: Engine, settings: Settings, lock_path: Path) -> bool:
 async def run_worker(
     engine: Engine, database_path: Path, settings: Settings, stop: asyncio.Event
 ) -> None:
-    if not settings.smtp_from:
-        return
     database_path = database_path.resolve()
     lock_path = database_path.with_name(f"{database_path.name}.mail")
     while not stop.is_set():
         try:
             if await asyncio.to_thread(process_next, engine, settings, lock_path):
                 continue
-        except MailError as exc:
-            logger.error("Mail worker disabled: %s", exc)
-            return
         except (OSError, SQLAlchemyError) as exc:
             logger.error("Mail queue operation failed (%s)", type(exc).__name__)
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=POLL_INTERVAL)
+
+
+async def supervise_worker(
+    engine: Engine, database_path: Path, settings: Settings, stop: asyncio.Event
+) -> None:
+    delay = POLL_INTERVAL
+    while not stop.is_set():
+        try:
+            await run_worker(engine, database_path, settings, stop)
+        except RelayConfigError as exc:
+            logger.error("Mail worker disabled: %s", exc)
+            return
+        except Exception as exc:  # noqa: BLE001 - Supervise unexpected worker failures.
+            logger.error("Mail worker crashed (%s)", type(exc).__name__)
+        else:
+            if stop.is_set():
+                return
+            logger.error("Mail worker exited unexpectedly")
+        logger.info("Restarting mail worker in %g seconds", delay)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+        delay = min(delay * 2, MAX_RESTART_DELAY)

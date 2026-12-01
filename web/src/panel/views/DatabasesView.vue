@@ -46,7 +46,7 @@ function create() {
   }, 'Could not create the database. Refresh the list before trying again.', false)
 }
 
-function remove(database: ClientSchema['DatabaseView']) {
+function remove(database: ClientSchema['ClientDatabaseView']) {
   if (pending.value || locked.value || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id, signal)

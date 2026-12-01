@@ -54,7 +54,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0006\n"
+    assert heads.stdout == "0012\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -80,13 +80,18 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "plans",
             "orders",
             "accounts",
+            "account_id_sequence",
+            "pending_account_creates",
+            "account_create_fences",
             "sites",
+            "site_id_sequence",
+            "site_names",
             "databases",
+            "sqlite_sequence",
             "certificates",
             "jobs",
             "outbox_emails",
             "audit_log",
-            "sqlite_sequence",
         }
         connection.execute("INSERT INTO jobs (kind, params) VALUES ('test', '{}')")
 
@@ -112,6 +117,36 @@ def test_failed_migration_rolls_back_schema_changes(db_path: Path) -> None:
         ).fetchall() == [("plans",)]
 
 
+@pytest.mark.parametrize("old_revision", ["0005", "0006"])
+def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) -> None:
+    db_url = f"sqlite:///{db_path}"
+    engine = db.create_db_engine(db_url, mode="rwc")
+    with engine.begin() as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, f"{old_revision}a")
+        connection.exec_driver_sql("UPDATE account_id_sequence SET last_id = 42")
+        connection.exec_driver_sql(
+            "UPDATE alembic_version SET version_num = ?", (old_revision,)
+        )
+
+    db.migrate(db_url)
+
+    assert db.current_revision(db_url) == "0012"
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            "SELECT last_id FROM account_id_sequence"
+        ).fetchone() == (42,)
+        assert ("plans",) in connection.execute(
+            "SELECT name FROM sqlite_sequence"
+        ).fetchall()
+        columns = {
+            row[1]: row[3]
+            for row in connection.execute("PRAGMA table_info(certificates)")
+        }
+        assert columns["expires_at"] == 0
+
+
 def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
     db_url = f"sqlite:///{db_path}"
     with db.create_db_engine(db_url, mode="rwc").begin() as connection:
@@ -128,7 +163,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0006"
+    assert db.current_revision(db_url) == "0012"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"

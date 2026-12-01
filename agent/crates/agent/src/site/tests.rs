@@ -233,9 +233,12 @@ impl Fixture {
                     original_system_domains,
                 )
                 .unwrap();
-                prepare_create(fs, &templates, "alice", "8.3", deadline).unwrap()
+                let (txn, result) =
+                    prepare_create(fs, &templates, "alice", "8.3", None, deadline).unwrap();
+                (txn.unwrap(), result)
             }
             Action::Delete => prepare_delete(fs, "alice", "example.com", deadline).unwrap(),
+            Action::Inspect => unreachable!("inspection does not apply a transaction"),
             Action::SetPhp => (
                 prepare_php_switch(fs, "alice", "example.com", "8.4", deadline)
                     .unwrap()
@@ -408,6 +411,135 @@ async fn create_and_delete_share_a_pool_and_preserve_customer_files() {
     assert_eq!(fs::read_to_string(&index).unwrap(), "Customer content");
     fixture.create("example.com", &[]).await.unwrap();
     assert_eq!(fs::read_to_string(&index).unwrap(), "Customer content");
+}
+
+#[tokio::test]
+async fn site_create_replays_only_the_same_committed_request() {
+    let fixture = Fixture::with_outputs(successful_change());
+    let params = json!({
+        "user": "alice", "domain": "example.com", "aliases": ["www.example.com"],
+        "php": "8.3", "request_id": "11111111111111111111111111111111"
+    });
+    let result = fixture.site(Action::Create, params.clone()).await.unwrap();
+    assert_eq!(result, json!({"docroot": DOCROOT}));
+    let calls = fixture.runner.calls().len();
+    assert_eq!(
+        fixture.site(Action::Create, params.clone()).await.unwrap(),
+        result
+    );
+
+    let mut different = params.clone();
+    different["aliases"] = json!([]);
+    assert!(matches!(
+        fixture
+            .site(Action::Create, different)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    ));
+    let mut different = params.clone();
+    different["request_id"] = json!("22222222222222222222222222222222");
+    assert!(matches!(
+        fixture
+            .site(Action::Create, different)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    ));
+    let mut invalid = params;
+    invalid["request_id"] = json!("invalid");
+    assert!(matches!(
+        fixture
+            .site(Action::Create, invalid)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Validation
+    ));
+    assert_eq!(fixture.runner.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn site_inspection_observes_only_matching_managed_configuration() {
+    let fixture = Fixture::with_outputs(successful_change());
+    let identity = json!({"user": "alice", "domain": "example.com"});
+    assert_eq!(
+        fixture
+            .site(Action::Inspect, identity.clone())
+            .await
+            .unwrap(),
+        json!({"site": null})
+    );
+
+    let request_id = "11111111111111111111111111111111";
+    let mut create = identity.clone();
+    create["aliases"] = json!(["www.example.com"]);
+    create["php"] = json!("8.3");
+    create["request_id"] = json!(request_id);
+    fixture.site(Action::Create, create).await.unwrap();
+
+    let calls = fixture.runner.calls().len();
+    assert_eq!(
+        fixture
+            .site(Action::Inspect, identity.clone())
+            .await
+            .unwrap(),
+        json!({"site": {
+            "aliases": ["www.example.com"], "php": "8.3", "request_id": request_id
+        }})
+    );
+    let mut different_owner = identity.clone();
+    different_owner["user"] = json!("other");
+    assert!(matches!(
+        fixture
+            .site(Action::Inspect, different_owner)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    ));
+    let mut extra_field = identity;
+    extra_field["dispatch_deadline_ns"] = json!(1);
+    assert!(matches!(
+        fixture
+            .site(Action::Inspect, extra_field)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Validation
+    ));
+    assert_eq!(fixture.runner.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn expired_site_mutation_cannot_apply_after_inspection() {
+    let fixture = Fixture::with_outputs([]);
+    let identity = json!({"user": "alice", "domain": "example.com"});
+    assert_eq!(
+        fixture
+            .site(Action::Inspect, identity.clone())
+            .await
+            .unwrap(),
+        json!({"site": null})
+    );
+    let mut delayed = identity;
+    delayed["php"] = json!("8.3");
+    delayed["dispatch_deadline_ns"] = json!(1);
+
+    let error = fixture
+        .site(Action::Create, delayed.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation));
+    assert!(error.message.contains("dispatch deadline has passed"));
+    delayed["dispatch_deadline_ns"] = json!("invalid");
+    let error = fixture.site(Action::Create, delayed).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation));
+    assert!(error.message.contains("positive integer"));
+    assert!(!fixture.root.path().join(VHOST).exists());
+    assert!(fixture.runner.calls().is_empty());
 }
 
 #[tokio::test]

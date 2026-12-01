@@ -41,13 +41,30 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn new(db: &DbIdentity<'_>, phase: Phase) -> Result<Self, ResponseError> {
-        Ok(Self {
+        Ok(Self::with_lock(db, phase, new_operation_lock()?))
+    }
+
+    pub(super) fn create(
+        db: &DbIdentity<'_>,
+        request_id: Option<&str>,
+    ) -> Result<Self, ResponseError> {
+        // The panel's random create ID also fences in-flight SQL. Keeping it in
+        // the existing lock field lets recovery reconstruct the receipt.
+        let lock = match request_id {
+            Some(id) => id.to_owned(),
+            None => new_operation_lock()?,
+        };
+        Ok(Self::with_lock(db, Phase::CreateSchema, lock))
+    }
+
+    fn with_lock(db: &DbIdentity<'_>, phase: Phase, lock: String) -> Self {
+        Self {
             phase,
             name: db.name.to_owned(),
             db_user: db.db_user.to_owned(),
-            lock: new_operation_lock()?,
+            lock,
             legacy: false,
-        })
+        }
     }
 
     pub(super) fn identity(&self) -> DbIdentity<'_> {
@@ -129,6 +146,21 @@ impl Pending {
         fs.remove_file(Path::new(&self.path())).map_err(state_error)
     }
 
+    pub(super) fn store_receipt(&self, fs: &FsRoot) -> Result<(), ResponseError> {
+        let db = self.identity();
+        let owner = Owner {
+            uid: geteuid().as_raw(),
+            gid: getegid().as_raw(),
+        };
+        fs.write_atomic(
+            receipt_path(db.name),
+            receipt_body(db.db_user, self.lock()).as_bytes(),
+            0o600,
+            owner,
+        )
+        .map_err(state_error)
+    }
+
     fn path(&self) -> String {
         if self.legacy {
             LEGACY_PENDING.to_owned()
@@ -140,6 +172,37 @@ impl Pending {
     fn account_path(account: &str) -> String {
         format!("{DIRECTORY}/pending-{account}.json")
     }
+}
+
+pub(super) fn matches_receipt(
+    fs: &FsRoot,
+    db: &DbIdentity<'_>,
+    id: &str,
+) -> Result<bool, ResponseError> {
+    let file = match fs.open_trusted_file(Path::new(&receipt_path(db.name)), 0o7177) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(state_error(error)),
+    };
+    let expected = receipt_body(db.db_user, id);
+    let mut bytes = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(state_error)?;
+    Ok(bytes == expected.as_bytes())
+}
+
+pub(super) fn clear_receipt(fs: &FsRoot, name: &str) -> Result<(), ResponseError> {
+    fs.remove_file(Path::new(&receipt_path(name)))
+        .map_err(state_error)
+}
+
+fn receipt_path(name: &str) -> String {
+    format!("{DIRECTORY}/created-{name}")
+}
+
+fn receipt_body(db_user: &str, id: &str) -> String {
+    format!("{db_user}\n{id}\n")
 }
 
 fn invalid_state() -> ResponseError {

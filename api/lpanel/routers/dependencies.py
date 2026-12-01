@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from ipaddress import IPv6Address, ip_address
+from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal, cast
 
@@ -9,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
+from lpanel.db import db_path
 from lpanel.license.service import LicenseService
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
@@ -21,13 +23,6 @@ CSRF_HEADER = "X-CSRF-Token"
 
 def get_settings(request: Request) -> Settings:
     return cast(Settings, request.app.state.settings)
-
-
-def get_agent(request: Request) -> AgentClient:
-    return cast(AgentClient, request.app.state.agent)
-
-
-Agent = Annotated[AgentClient, Depends(get_agent)]
 
 
 def get_license(request: Request) -> LicenseService:
@@ -55,6 +50,20 @@ def get_db(request: Request) -> Iterator[Session]:
 
 
 Db = Annotated[Session, Depends(get_db)]
+
+
+def get_agent(request: Request) -> AgentClient:
+    return cast(AgentClient, request.app.state.agent)
+
+
+Agent = Annotated[AgentClient, Depends(get_agent)]
+
+
+def get_database_path(request: Request) -> Path:
+    return db_path(get_settings(request).db_url)
+
+
+DatabasePath = Annotated[Path, Depends(get_database_path)]
 
 
 def has_host(request: Request, domain: str) -> bool:

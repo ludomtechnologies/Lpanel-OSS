@@ -25,7 +25,7 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async databases(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/databases', { signal }))
     },
-    async createDatabase(body: ClientSchema['DatabaseCreate'], signal: AbortSignal) {
+    async createDatabase(body: ClientSchema['ClientDatabaseCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases', { body, cache: 'no-store', signal }))
     },
     async deleteDatabase(id: number, signal: AbortSignal) {

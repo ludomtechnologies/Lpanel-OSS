@@ -11,10 +11,64 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_accounts_get"];
+        /** List Accounts */
+        get: operations["list_accounts_api_admin_accounts_get"];
+        put?: never;
+        /** Create Account */
+        post: operations["create_account_api_admin_accounts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Account */
+        get: operations["get_account_api_admin_accounts__id__get"];
         put?: never;
         post?: never;
+        /** Delete Account */
+        delete: operations["delete_account_api_admin_accounts__id__delete"];
+        options?: never;
+        head?: never;
+        /** Update Account */
+        patch: operations["update_account_api_admin_accounts__id__patch"];
+        trace?: never;
+    };
+    "/api/admin/accounts/{id}/suspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Suspend Account */
+        post: operations["suspend_account_api_admin_accounts__id__suspend_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/accounts/{id}/unsuspend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unsuspend Account */
+        post: operations["unsuspend_account_api_admin_accounts__id__unsuspend_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -62,8 +116,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_databases_get"];
+        /** List Databases */
+        get: operations["list_databases_api_admin_databases_get"];
         put?: never;
         /** Create Database */
         post: operations["create_database_api_admin_databases_post"];
@@ -80,11 +134,29 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Get Database */
+        get: operations["get_database_api_admin_databases__id__get"];
         put?: never;
         post?: never;
-        /** Delete */
-        delete: operations["delete_api_admin_databases__id__delete"];
+        /** Delete Database */
+        delete: operations["delete_database_api_admin_databases__id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/databases/{id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reconcile Database */
+        post: operations["reconcile_database_api_admin_databases__id__reconcile_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -99,8 +171,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Enqueue Or Reset */
-        post: operations["enqueue_or_reset_api_admin_databases__id__reset_password_post"];
+        /** Reset Database Password */
+        post: operations["reset_database_password_api_admin_databases__id__reset_password_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -287,10 +359,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_sites_get"];
+        /** List Sites */
+        get: operations["list_sites_api_admin_sites_get"];
         put?: never;
-        post?: never;
+        /** Create Site */
+        post: operations["create_site_api_admin_sites_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -308,11 +381,62 @@ export interface paths {
         get: operations["get_site_api_admin_sites__id__get"];
         put?: never;
         post?: never;
+        /** Delete Site */
+        delete: operations["delete_site_api_admin_sites__id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/aliases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** Update Site */
-        patch: operations["update_site_api_admin_sites__id__patch"];
+        /** Set Aliases */
+        patch: operations["set_aliases_api_admin_sites__id__aliases_patch"];
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/php": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Php */
+        patch: operations["set_php_api_admin_sites__id__php_patch"];
+        trace?: never;
+    };
+    "/api/admin/sites/{id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reconcile Site */
+        post: operations["reconcile_site_api_admin_sites__id__reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/admin/sites/{id}/ssl": {
@@ -866,8 +990,30 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccountCreate */
+        AccountCreate: {
+            /** Owner User Id */
+            owner_user_id: number;
+            /** Plan Id */
+            plan_id: number;
+            /** Username */
+            username: string;
+        };
+        /** AccountUpdate */
+        AccountUpdate: {
+            /**
+             * Plan Id
+             * @description Assigns the panel plan. The filesystem quota is set at provisioning.
+             */
+            plan_id: number;
+        };
         /** AccountView */
         AccountView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
             /** Id */
             id: number;
             /** Owner User Id */
@@ -878,7 +1024,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "active" | "suspended";
+            status: "active" | "suspended" | "deleting";
             /** Username */
             username: string;
         };
@@ -927,7 +1073,7 @@ export interface components {
             account_id: number;
             /** Aliases */
             aliases: string[];
-            certificate: components["schemas"]["CertificateView"] | null;
+            certificate?: components["schemas"]["CertificateView"] | null;
             /**
              * Created At
              * Format: date-time
@@ -937,6 +1083,11 @@ export interface components {
             domain: string;
             /** Id */
             id: number;
+            /**
+             * Pending Action
+             * @description Repeat the pending operation with the same values or reconcile it.
+             */
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
             /** Ssl Enabled */
@@ -994,6 +1145,26 @@ export interface components {
             status: "active" | "suspended";
             /** Username */
             username: string;
+        };
+        /** ClientDatabaseCreate */
+        ClientDatabaseCreate: {
+            /** Account Id */
+            account_id: number;
+            /** Db User */
+            db_user: string;
+            /** Name */
+            name: string;
+        };
+        /** ClientDatabaseView */
+        ClientDatabaseView: {
+            /** Account Id */
+            account_id: number;
+            /** Db User */
+            db_user: string;
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
         };
         /** ClientPasswordChange */
         ClientPasswordChange: {
@@ -1121,26 +1292,73 @@ export interface components {
         DatabaseCreate: {
             /** Account Id */
             account_id: number;
-            /** Db User */
+            /**
+             * Db User
+             * @description Full database login with the account prefix.
+             */
             db_user: string;
-            /** Name */
+            /**
+             * Name
+             * @description Full database name with the account prefix.
+             */
             name: string;
+            /** Password */
+            password?: string | null;
         };
         /** DatabaseCredential */
         DatabaseCredential: {
             /** Password */
             password: string;
         };
-        /** DatabaseView */
-        DatabaseView: {
+        /** DatabaseCredentials */
+        DatabaseCredentials: {
             /** Account Id */
             account_id: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
             /** Db User */
             db_user: string;
             /** Id */
             id: number;
             /** Name */
             name: string;
+            /**
+             * Password
+             * @description Present only when generated.
+             */
+            password?: string | null;
+            /** Password Reset Required */
+            password_reset_required: boolean;
+            /** Pending Action */
+            pending_action: ("create" | "delete" | "set_password") | null;
+        };
+        /** DatabasePassword */
+        DatabasePassword: {
+            /** Password */
+            password?: string | null;
+        };
+        /** DatabaseView */
+        DatabaseView: {
+            /** Account Id */
+            account_id: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Db User */
+            db_user: string;
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Password Reset Required */
+            password_reset_required: boolean;
+            /** Pending Action */
+            pending_action: ("create" | "delete" | "set_password") | null;
         };
         /** EmailRequest */
         EmailRequest: {
@@ -1609,11 +1827,31 @@ export interface components {
             /** Primary Domain */
             primary_domain: string;
         };
-        /** SiteEdit */
-        SiteEdit: {
+        /** SiteAliases */
+        SiteAliases: {
             /** Aliases */
             aliases: string[];
-            /** Php Version */
+        };
+        /** SiteCreate */
+        SiteCreate: {
+            /** Account Id */
+            account_id: number;
+            /** Aliases */
+            aliases?: string[];
+            /** Domain */
+            domain: string;
+            /**
+             * Php Version
+             * @description PHP-FPM version shared by every site on the account.
+             */
+            php_version: string;
+        };
+        /** SitePhp */
+        SitePhp: {
+            /**
+             * Php Version
+             * @description PHP-FPM version shared by every site on the account.
+             */
             php_version: string;
         };
         /** SiteView */
@@ -1748,7 +1986,7 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    collection_api_admin_accounts_get: {
+    list_accounts_api_admin_accounts_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1764,6 +2002,205 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountView"][];
+                };
+            };
+        };
+    };
+    create_account_api_admin_accounts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_account_api_admin_accounts__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_account_api_admin_accounts__id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_account_api_admin_accounts__id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    suspend_account_api_admin_accounts__id__suspend_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unsuspend_account_api_admin_accounts__id__unsuspend_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1830,7 +2267,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_databases_get: {
+    list_databases_api_admin_databases_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1869,7 +2306,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DatabaseCredential"];
+                    "application/json": components["schemas"]["DatabaseCredentials"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1883,12 +2329,43 @@ export interface operations {
             };
         };
     };
-    delete_api_admin_databases__id__delete: {
+    get_database_api_admin_databases__id__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_database_api_admin_databases__id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
             };
             cookie?: never;
         };
@@ -1912,12 +2389,12 @@ export interface operations {
             };
         };
     };
-    enqueue_or_reset_api_admin_databases__id__reset_password_post: {
+    reconcile_database_api_admin_databases__id__reconcile_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
             };
             cookie?: never;
         };
@@ -1929,7 +2406,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DatabaseCredential"];
+                    "application/json": components["schemas"]["DatabaseView"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_database_password_api_admin_databases__id__reset_password_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DatabasePassword"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseCredentials"];
                 };
             };
             /** @description Validation Error */
@@ -2321,7 +2833,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_sites_get: {
+    list_sites_api_admin_sites_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2336,7 +2848,49 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SiteView"][];
+                    "application/json": components["schemas"]["AdminSiteView"][];
+                };
+            };
+        };
+    };
+    create_site_api_admin_sites_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SiteCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -2372,18 +2926,47 @@ export interface operations {
             };
         };
     };
-    update_site_api_admin_sites__id__patch: {
+    delete_site_api_admin_sites__id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_aliases_api_admin_sites__id__aliases_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SiteEdit"];
+                "application/json": components["schemas"]["SiteAliases"];
             };
         };
         responses: {
@@ -2393,7 +2976,73 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SiteView"];
+                    "application/json": components["schemas"]["AdminSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_php_api_admin_sites__id__php_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SitePhp"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reconcile_site_api_admin_sites__id__reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteView"] | null;
                 };
             };
             /** @description Validation Error */
@@ -2856,7 +3505,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DatabaseView"][];
+                    "application/json": components["schemas"]["ClientDatabaseView"][];
                 };
             };
         };
@@ -2870,7 +3519,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DatabaseCreate"];
+                "application/json": components["schemas"]["ClientDatabaseCreate"];
             };
         };
         responses: {

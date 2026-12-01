@@ -566,8 +566,9 @@ async fn suspends_and_restores_only_owned_sites_and_refuses_nonforced_delete() {
     assert_eq!(fixture.expiry(), shadow_line("1"));
     assert_eq!(
         fixture.call("account.delete", user.clone()).await["error"]["code"],
-        "conflict"
+        "account_delete_refused"
     );
+    assert_eq!(fixture.calls(), calls);
     assert_eq!(
         fixture.call("account.unsuspend", user.clone()).await["result"]["suspended"],
         false
@@ -1445,10 +1446,14 @@ async fn account_delete_retries_mariadb_cleanup_after_the_unix_deletion_commits(
         session.rejected = Some(("DROP DATABASE IF EXISTS `alice_store`", 1205));
     }
     let user = json!({"user": "alice"});
+    let record = fs::read(fixture.path(RECORD)).unwrap();
+    let calls = fixture.calls();
     assert_eq!(
         fixture.call("account.delete", user.clone()).await["error"]["code"],
-        "conflict"
+        "account_delete_refused"
     );
+    assert_eq!(fs::read(fixture.path(RECORD)).unwrap(), record);
+    assert_eq!(fixture.calls(), calls);
     assert!(database.lock().await.name_queries.is_empty());
 
     let forced = json!({"user": "alice", "force": true});
@@ -2177,7 +2182,7 @@ async fn mount_points_at_or_below_home_refuse_delete_without_changes() {
         let reply = fixture
             .call("account.delete", json!({"user": "alice", "force": true}))
             .await;
-        assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+        assert_eq!(reply["error"]["code"], "account_delete_refused", "{reply}");
         assert!(
             reply["error"]["message"]
                 .as_str()

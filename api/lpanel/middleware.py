@@ -7,6 +7,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 API_BODY_LIMIT = 64 * 1024
 AUTH_BODY_LIMIT = 16 * 1024
+ACCOUNT_BODY_LIMIT = 16 * 1024
+SITE_BODY_LIMIT = 1024 * 1024
+DATABASE_BODY_LIMIT = 16 * 1024
 PLAN_BODY_LIMIT = 16 * 1024
 REBUILD_BODY_LIMIT = 1024
 PLANS_PATH = "/api/admin/plans"
@@ -52,6 +55,12 @@ class PanelIngress:
         route_path = path.removesuffix("/")
         if path == "/api/auth" or path.startswith("/api/auth/"):
             limit, too_large = AUTH_BODY_LIMIT, "Auth request too large."
+        elif path == "/api/admin/accounts" or path.startswith("/api/admin/accounts/"):
+            limit, too_large = ACCOUNT_BODY_LIMIT, "Account request too large."
+        elif path == "/api/admin/sites" or path.startswith("/api/admin/sites/"):
+            limit, too_large = SITE_BODY_LIMIT, "Site request too large."
+        elif path == "/api/admin/databases" or path.startswith("/api/admin/databases/"):
+            limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
         elif (method == "POST" and route_path == PLANS_PATH) or (

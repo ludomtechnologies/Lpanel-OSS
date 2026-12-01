@@ -12,14 +12,16 @@ from pydantic import JsonValue
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _CONNECT_RETRY_INTERVAL = 0.05
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
 class AgentError(Exception):
     code: str
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, before_dispatch: bool = False) -> None:
         super().__init__(message)
         self.message = message
+        self.before_dispatch = before_dispatch
 
 
 class AgentValidationError(AgentError):
@@ -32,6 +34,10 @@ class AgentNotFoundError(AgentError):
 
 class AgentConflictError(AgentError):
     code = "conflict"
+
+
+class AgentAccountDeleteRefusedError(AgentConflictError):
+    code = "account_delete_refused"
 
 
 class AgentConfigTestFailedError(AgentError):
@@ -64,6 +70,7 @@ _ERROR_TYPES: dict[str, type[AgentError]] = {
         AgentValidationError,
         AgentNotFoundError,
         AgentConflictError,
+        AgentAccountDeleteRefusedError,
         AgentConfigTestFailedError,
         AgentCommandFailedError,
         AgentInternalError,
@@ -87,7 +94,7 @@ class AgentClient:
         *,
         response_timeout: float | None = None,
     ) -> JsonValue:
-        """Call the agent. After a transport failure, the operation may have run."""
+        """Call the agent, marking failures that occurred before sending any bytes."""
         request_id = uuid4().hex
         try:
             request = json.dumps(
@@ -97,13 +104,27 @@ class AgentClient:
                 separators=(",", ":"),
             ).encode("utf-8")
         except (TypeError, ValueError, RecursionError):
-            raise AgentValidationError("Agent request must be valid JSON.") from None
+            raise AgentValidationError(
+                "Agent request must be valid JSON.", before_dispatch=True
+            ) from None
         if len(request) > _MAX_REQUEST_BYTES:
-            raise AgentValidationError("Agent request line exceeds 1 MiB.")
+            raise AgentValidationError(
+                "Agent request line exceeds 1 MiB.", before_dispatch=True
+            )
 
         try:
             async with asyncio.timeout(self.timeout):
                 reader, writer = await self._connect()
+        except TimeoutError:
+            raise AgentTimeoutError(
+                "Agent call timed out.", before_dispatch=True
+            ) from None
+        except OSError as exc:
+            raise AgentConnectionError(
+                "Agent socket I/O failed.", before_dispatch=True
+            ) from exc
+
+        try:
             try:
                 async with asyncio.timeout(
                     self.timeout if response_timeout is None else response_timeout

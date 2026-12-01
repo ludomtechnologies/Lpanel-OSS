@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from lpanel.license.service import LicenseStatus
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers.admin import plans, sites, system
+from lpanel.routers.admin import accounts, databases, plans, sites, system
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, client_ip, get_license, require_admin
 from lpanel.routers.jobs import JobId, JobView
@@ -19,6 +19,8 @@ from lpanel.services.jobs import find_job
 router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
 )
+router.include_router(accounts.router)
+router.include_router(databases.router)
 router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)

@@ -44,6 +44,8 @@ def find_target(db: Session, site_id: int) -> IssueTarget | None:
     if row is None:
         return None
     site, account = row
+    if account.deletion_pending or site.pending_action in ("create", "delete"):
+        return None
     return IssueTarget(
         site_id=site.id,
         site_created_at=site.created_at,
@@ -168,6 +170,9 @@ async def issue(agent: AgentClient, engine: Engine, job: Job) -> JobOutcome:
         return outcome(
             target, None, ISSUE_ERRORS.get(exc.code, "Certificate preparation failed.")
         )
+
+    if not await asyncio.to_thread(target_is_current, engine, target):
+        return JobOutcome(error="Site changed or was removed before issuance.")
 
     try:
         expires_at = parse_timestamp(

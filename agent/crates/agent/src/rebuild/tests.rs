@@ -131,6 +131,10 @@ fn matching_active_and_suspended_configs_are_no_ops() {
     for suspended in [false, true] {
         let fixture = Fixture::new(suspended);
         fixture.seed_current_configs(suspended);
+        let path = if suspended { SAVED_VHOST } else { VHOST };
+        let mut config = fs::read_to_string(fixture.path(path)).unwrap();
+        append_create_marker(&mut config, Some("11111111111111111111111111111111"));
+        fixture.write(path, config);
         assert_eq!(
             fixture.plan(desired(suspended)).unwrap(),
             json!({

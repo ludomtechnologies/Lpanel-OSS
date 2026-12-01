@@ -6,7 +6,7 @@ import pytest
 from alembic import command
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
@@ -442,12 +442,12 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
             ]
         )
         db.flush()
-        db.add_all(
-            [
-                Account(owner_user_id=1, plan_id=1, username="client"),
-                Order(user_id=1, plan_id=1, primary_domain="client.test"),
-            ]
+        db.execute(
+            text(
+                "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
+            )
         )
+        db.add(Order(user_id=1, plan_id=1, primary_domain="client.test"))
 
     migrate(settings.db_url)
 

@@ -421,16 +421,28 @@ impl AccountOperation<'_> {
             // The guard has resolved or refused any outstanding rollback.
             return self.prepare_database_cleanup(&mut account);
         }
+        // The account lock and config guard have resolved any earlier deletion.
+        // A preflight conflict can release the panel's pending flag only while
+        // the account is still ready and has no cleanup to resume.
+        let ready = matches!(account.state, State::Ready { .. }) && !account.deletion_pending();
+        let classify_refusal = |mut error: ResponseError| {
+            if ready && matches!(error.code, ErrorCode::Conflict) {
+                error.code = ErrorCode::AccountDeleteRefused;
+            }
+            error
+        };
         // Refuse even a bind mount on the same device before changing anything.
-        fs.check_account_mounts(self.user).map_err(mount_error)?;
-        let current_owner = self.local_owner()?;
+        fs.check_account_mounts(self.user)
+            .map_err(mount_error)
+            .map_err(classify_refusal)?;
+        let current_owner = self.local_owner().map_err(classify_refusal)?;
         let (owner, quota_enforced, provisioning_home) = match account.state {
             State::Ready {
                 owner,
                 quota_enforced,
                 ..
             } => {
-                verify_owner(current_owner, owner)?;
+                verify_owner(current_owner, owner).map_err(classify_refusal)?;
                 (owner, quota_enforced, false)
             }
             State::Deleting {
@@ -459,14 +471,14 @@ impl AccountOperation<'_> {
         if current_owner.is_some() {
             verify_owner(current_owner, owner)?;
         }
-        identity::verify_partial_owner(fs, self.user, owner)?;
-        identity::require_local_subids(fs)?;
+        identity::verify_partial_owner(fs, self.user, owner).map_err(classify_refusal)?;
+        identity::require_local_subids(fs).map_err(classify_refusal)?;
         let home_exists = fs
             .has_account_home(self.user, owner, provisioning_home)
             .map_err(fs_error)?;
         let site_paths = hosted_sites(fs, self.user)?;
         if !force && !site_paths.is_empty() {
-            return Err(conflict("account still has hosted sites"));
+            return Err(classify_refusal(conflict("account still has hosted sites")));
         }
         let mut txn = ConfigTxn::new(fs.clone());
         if !site_paths.is_empty() {
@@ -483,7 +495,7 @@ impl AccountOperation<'_> {
             )?;
             prepare_nginx(&mut txn, &dependencies)?;
         }
-        remove_pools(fs, self.user, &mut txn)?;
+        remove_pools(fs, self.user, &mut txn).map_err(classify_refusal)?;
         identity::reserve(fs, owner, self.deadline)?;
         account.state = State::Deleting {
             owner,
