@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lpanel-system — system vhosts, SSL and global Cloudflare real client IPs.
 #
-#   lpanel-system render   (re)write the nginx vhosts for the admin panel, client panel, landing page,
+#   lpanel-system render [expected API version]   (re)write the nginx vhosts for the admin panel, client panel, landing page,
 #                          mail host and (author servers only) the account portal
 #   lpanel-system ssl      request/renew Let's Encrypt certificates for domains whose DNS points here
 #   lpanel-system status   show domains, DNS and certificate expiry
@@ -44,7 +44,7 @@ if [[ "${1:-}" != recover-nginx ]]; then
     ACCOUNT_API=unix:/run/lpanel-account/api.sock
   fi
   ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
-  API="${LPANEL_API_LISTEN:-127.0.0.1:8090}"
+  API="unix:${LPANEL_API_PROXY_SOCKET:-/run/lpanel-api/proxy.sock}"
 fi
 
 # Keep these helpers identical in install.sh and scripts/lpanel-system: the
@@ -233,6 +233,10 @@ account_logging() {
 EOF
 }
 
+auth_proxy() {
+  proxy_block /api/auth/ "$API" '        client_max_body_size 16k;'
+}
+
 account_uploads() {
   cat <<'EOF'
         # Let the API charge the IP and enforce its deadline before the body arrives.
@@ -293,6 +297,7 @@ $(security_headers)
     access_log /var/log/nginx/lpanel-panel.access.log;
     error_log  /var/log/nginx/lpanel-panel.error.log;
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
+$(auth_proxy)
 $(proxy_block /api/)
     location / { try_files \$uri \$uri/ /index.html; }
 }
@@ -324,6 +329,7 @@ $(security_headers)
     error_log  /var/log/nginx/lpanel-admin.error.log;
     # Optional: restrict the admin panel to your IPs in /etc/nginx/lpanel/admin-allow.conf
     include /etc/nginx/lpanel/admin-allow*.conf;
+$(auth_proxy)
 $(proxy_block /api/)
     location / { try_files \$uri \$uri/ /index.html; }
 }
@@ -492,6 +498,27 @@ verify_nginx_probe() {
     fi
     sleep 0.1
   done
+  return 1
+}
+
+verify_panel_api() {
+  local expected="$1" response code i
+  # The client vhost and admin vhost share an upstream. The client vhost
+  # allows local probes even when the admin vhost has an IP allowlist.
+  # Initial installs can still be serving the self-signed certificate.
+  for ((i=0; i<30; i++)); do
+    if response="$(curl -q -ksS --max-time 2 --noproxy '*' \
+        --resolve "$PANEL:443:127.0.0.1" --header "Host: $PANEL" \
+        --write-out $'\n%{http_code}' "https://$PANEL/api/health" 2>/dev/null)"; then
+      code="${response##*$'\n'}"
+      if [[ "$code" == 200 ]] && jq -e --arg version "$expected" \
+          '.status == "ok" and .version == $version' <<<"${response%$'\n'*}" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  log "nginx panel API health check failed (last HTTP status ${code:-unavailable})"
   return 1
 }
 
@@ -970,6 +997,7 @@ new_nginx_conflicts() {
 }
 
 cmd_render() (
+  local expected_api_version="${1:-}"
   lock_system_config || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
   install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" || return 1
@@ -1115,6 +1143,9 @@ cmd_render() (
   if ! verify_nginx_probe "$generation" "$NGINX_PROBE_DIR/probe.sock"; then
     die "nginx did not serve the probe generation; restoring previous config"
   fi
+  if [[ -n "$expected_api_version" ]] && ! verify_panel_api "$expected_api_version"; then
+    die "nginx did not serve the expected panel API; restoring previous config"
+  fi
   nginx_render_journal commit || return 1
   committed=1
   for n in "${names[@]}"; do
@@ -1228,7 +1259,7 @@ case "${1:-}" in
       *) die "unknown recovery option: $2" ;;
     esac
     ;;
-  render) cmd_render ;;
+  render) cmd_render "${2:-}" ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;
   *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;

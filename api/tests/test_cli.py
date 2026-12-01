@@ -8,11 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic import command
 from argon2 import PasswordHasher
 from fastapi import FastAPI
 from typer.testing import CliRunner
 
-from lpanel import cli
+from lpanel import cli, db
 
 runner = CliRunner()
 
@@ -30,14 +31,17 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    def run(app: FastAPI, *, host: str, port: int) -> None:
+    def run(app: FastAPI, *, host: str, port: int, proxy_headers: bool) -> None:
         assert (host, port) == ("::1", 8091)
+        assert proxy_headers is False
         assert app.state.settings.admin_domain == "admin.example.com"
         assert app.state.settings.smtp_port == 2525
         assert app.state.settings.auto_update is False
         assert app.state.settings.secret_key.get_secret_value() == "test-secret"
 
     monkeypatch.setattr(cli.uvicorn, "run", run)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(cli.os, "umask", lambda mask: 0o077)
     monkeypatch.setenv("LPANEL_API_LISTEN", "[::1]:8091")
     monkeypatch.setenv("LPANEL_ADMIN_DOMAIN", "admin.example.com")
     monkeypatch.setenv("LPANEL_SMTP_PORT", "2525")
@@ -50,7 +54,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0001\n"
+    assert heads.stdout == "0002\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -72,6 +76,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "users",
             "sessions",
             "email_tokens",
+            "auth_attempts",
             "plans",
             "orders",
             "accounts",
@@ -104,6 +109,30 @@ def test_failed_migration_rolls_back_schema_changes(db_path: Path) -> None:
         assert connection.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table'"
         ).fetchall() == [("plans",)]
+
+
+def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path}"
+    with db.create_db_engine(db_url, mode="rwc").begin() as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0001")
+
+    result = runner.invoke(
+        cli.app,
+        ["admin", "create", "--username", "admin", "--password-stdin"],
+        input="existing-password\n",
+    )
+    assert result.exit_code == 0, result.output
+
+    result = runner.invoke(cli.app, ["db", "migrate"])
+    assert result.exit_code == 0, result.output
+    assert db.current_revision(db_url) == "0002"
+    with closing(sqlite3.connect(db_path)) as connection:
+        (password_hash,) = connection.execute(
+            "SELECT password_hash FROM users WHERE username = 'admin'"
+        ).fetchone()
+        assert PasswordHasher().verify(password_hash, "existing-password")
 
 
 def test_admin_create_reads_stdin_and_rejects_duplicates(db_path: Path) -> None:
@@ -180,8 +209,9 @@ def test_doctor_reports_broken_and_healthy_services(
     assert "Agent socket OK" in healthy.stdout
 
 
-def test_root_migration_drops_privileges_before_db_access(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("command", [("db", "migrate"), ("serve",)])
+def test_root_cli_drops_privileges_before_db_or_app_setup(
+    monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...]
 ) -> None:
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
@@ -197,9 +227,13 @@ def test_root_migration_drops_privileges_before_db_access(
     monkeypatch.setattr(cli.os, "setuid", lambda uid: calls.append(("uid", uid)))
     monkeypatch.setattr(cli.os, "umask", lambda mask: calls.append(("umask", mask)))
     monkeypatch.setattr(cli.db, "migrate", lambda url: calls.append(("db", url)))
+    monkeypatch.setattr(
+        cli, "create_app", lambda settings: calls.append(("app", settings.db_url))
+    )
+    monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
     monkeypatch.setenv("LPANEL_DB_URL", "sqlite:///panel.db")
 
-    result = runner.invoke(cli.app, ["db", "migrate"])
+    result = runner.invoke(cli.app, list(command))
 
     assert result.exit_code == 0, result.output
     assert calls == [
@@ -207,5 +241,5 @@ def test_root_migration_drops_privileges_before_db_access(
         ("gid", 456),
         ("uid", 123),
         ("umask", 0o077),
-        ("db", "sqlite:///panel.db"),
+        ("app" if command == ("serve",) else "db", "sqlite:///panel.db"),
     ]

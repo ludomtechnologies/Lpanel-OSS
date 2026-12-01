@@ -44,8 +44,11 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
 
     @event.listens_for(engine, "begin")
     def begin(connection: Connection) -> None:
-        # Serialize migrations before Alembic reads the current revision.
-        connection.exec_driver_sql("BEGIN IMMEDIATE" if mode == "rwc" else "BEGIN")
+        # Serialize migrations and read-then-write operations that opt in.
+        immediate = mode == "rwc" or connection.get_execution_options().get(
+            "sqlite_begin_immediate", False
+        )
+        connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
     return engine
 

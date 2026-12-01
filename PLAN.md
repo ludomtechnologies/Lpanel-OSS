@@ -123,7 +123,7 @@ Added in M12–M17:
 
 | Prefix | Who | Served on |
 |---|---|---|
-| `/api/health` | anyone | Admin and Client Panel Domains (and 127.0.0.1) |
+| `/api/health` | anyone | Admin and Client Panel Domains (and 127.0.0.1, where installed panels serve only this endpoint) |
 | `/api/auth/*` | anyone (login, logout, password reset, email verify); admin login only on the Admin Panel Domain, client login only on the Client Panel Domain | Admin and Client Panel Domains, with host-only session cookies per domain |
 | `/api/admin/*` | role `admin`; API also requires `Host == LPANEL_ADMIN_DOMAIN` | Admin Panel Domain only |
 | `/api/client/*` | role `client`, always scoped to the caller's own accounts | Client Panel Domain |
@@ -245,7 +245,7 @@ Added in M12–M17:
 - [x] **T5.2 Agent client and FakeAgent**
   Async client for the agent socket (request IDs, timeout, typed errors that map protocol error codes to exceptions). `FakeAgent` test fixture that records calls and returns scripted results.
 
-- [ ] **T5.3 Auth and roles**
+- [x] **T5.3 Auth and roles**
   argon2id hashing, login and logout, server-side sessions, CSRF double-submit token, rate limits (login: 5 per 15 min per IP and per email), dependencies `require_admin` and `require_client`, email verification and password reset via `email_tokens` (hashed tokens, 1 h expiry, single use). Admin login is allowed only on `LPANEL_ADMIN_DOMAIN`, client login only on `LPANEL_PANEL_DOMAIN`; session cookies are host-only per domain (no `Domain` attribute), `HttpOnly; Secure; SameSite=Lax`. The API itself rejects `/api/admin/*` unless `Host == LPANEL_ADMIN_DOMAIN`, even with a valid admin session.
   *Done when:* tests cover a bad password, the lockout, a missing CSRF token, an expired session, a client calling an admin route, reset-token reuse, each role trying to log in on the wrong domain, host-only cookie attributes, and admin API requests with a valid admin session but the wrong Host.
 
@@ -653,3 +653,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T3 follow-up fix) P3: downgrading to a release before per-account database journals while database work or revocation progress is pending leaves state the old agent cannot read; activation rollback should refuse or convert it.
 - (from T5.2 review) P3 — Preserve the agent's error code and message for valid null-ID framing and read-timeout replies. Keep rejecting mismatched IDs on correlated replies.
 - (from T5.2 review) P3 — Close accepted FakeAgent connections during fixture teardown so scripted silence cannot stall cleanup.
+- (from T5.3 review, resolved in T5.3) Installed panels accept API traffic and client IPs from nginx through a permission-restricted Unix socket. The loopback listener serves only health checks.
+- (from T5.3 review) P3 — Add bounded cleanup for expired SQLite sessions.
+- (from T5.3 review) P3 — Add bounded cleanup for expired SQLite email tokens.
+- (from T5.3 fix) P3: the two Argon2 slots refuse immediately when busy; a distributed flood of logins can make legitimate logins return 503. Queue briefly (bounded wait) and prefer sessions with valid prior cookies (services/auth.py ~27).

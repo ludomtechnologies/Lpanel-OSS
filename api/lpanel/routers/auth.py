@@ -1,0 +1,193 @@
+from datetime import datetime
+from secrets import token_urlsafe
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from lpanel.routers.dependencies import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    Authenticated,
+    Db,
+    client_ip,
+    get_settings,
+    require_auth_host,
+    require_csrf,
+)
+from lpanel.services import auth
+from lpanel.services.auth import EmailPurpose, Role
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+AuthHost = Annotated[Role, Depends(require_auth_host)]
+CsrfCheck = Depends(require_csrf)
+
+
+class UserView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str | None
+    email: str | None
+    role: Role
+    name: str
+    email_verified_at: datetime | None
+
+
+class LoginRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=254)
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class CsrfResponse(BaseModel):
+    csrf_token: str
+
+
+class LoginResponse(CsrfResponse):
+    user: UserView
+
+
+class EmailRequest(BaseModel):
+    email: str = Field(min_length=1, max_length=254)
+
+
+class TokenRequest(BaseModel):
+    token: SecretStr = Field(min_length=1, max_length=128)
+
+
+class PasswordResetRequest(TokenRequest):
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+def set_auth_cookie(response: Response, key: str, value: str) -> None:
+    response.set_cookie(
+        key,
+        value,
+        max_age=int(auth.SESSION_LIFETIME.total_seconds()),
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def too_many_attempts() -> HTTPException:
+    return HTTPException(
+        429,
+        "Too many attempts. Try again later.",
+        headers={"Retry-After": str(int(auth.RATE_WINDOW.total_seconds()))},
+    )
+
+
+def password_hash_busy() -> HTTPException:
+    return HTTPException(
+        503,
+        "Password processing is busy. Try again shortly.",
+        headers={"Retry-After": "1"},
+    )
+
+
+@router.get("/csrf")
+def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfResponse:
+    current = auth.find_session(db, role, request.cookies.get(SESSION_COOKIE))
+    token = (
+        current[0].csrf_token
+        if current
+        else request.cookies.get(CSRF_COOKIE) or token_urlsafe(32)
+    )
+    set_auth_cookie(response, CSRF_COOKIE, token)
+    return CsrfResponse(csrf_token=token)
+
+
+@router.post("/login", dependencies=[CsrfCheck])
+def login(
+    data: LoginRequest, request: Request, response: Response, role: AuthHost, db: Db
+) -> LoginResponse:
+    try:
+        result = auth.login(
+            db,
+            role,
+            data.identifier,
+            data.password.get_secret_value(),
+            client_ip(request),
+            request.headers.get("user-agent", "")[:1024],
+            request.cookies.get(SESSION_COOKIE),
+        )
+    except auth.RateLimited:
+        raise too_many_attempts() from None
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if result is None:
+        raise HTTPException(401, "Invalid credentials.")
+    user, session_token, csrf_token = result
+    set_auth_cookie(response, SESSION_COOKIE, session_token)
+    set_auth_cookie(response, CSRF_COOKIE, csrf_token)
+    return LoginResponse(user=UserView.model_validate(user), csrf_token=csrf_token)
+
+
+@router.post("/logout", status_code=204)
+def logout(request: Request, current: Authenticated, db: Db) -> Response:
+    auth.logout(db, current[0], client_ip(request))
+    response = Response(status_code=204)
+    for key in (SESSION_COOKIE, CSRF_COOKIE):
+        response.delete_cookie(key, secure=True, httponly=True, samesite="lax")
+    return response
+
+
+def request_token(
+    data: EmailRequest, request: Request, role: Role, db: Db, purpose: EmailPurpose
+) -> None:
+    settings = get_settings(request)
+    if not settings.secret_key.get_secret_value():
+        raise HTTPException(503, "Email token delivery is unavailable.")
+    try:
+        auth.request_email_token(
+            db, settings, role, data.email, purpose, client_ip(request)
+        )
+    except auth.RateLimited:
+        raise too_many_attempts() from None
+
+
+@router.post("/request-verification", status_code=202, dependencies=[CsrfCheck])
+def request_verification(
+    data: EmailRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    request_token(data, request, role, db, "verify")
+    return Response(status_code=202)
+
+
+@router.post("/forgot-password", status_code=202, dependencies=[CsrfCheck])
+def forgot_password(
+    data: EmailRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    request_token(data, request, role, db, "reset")
+    return Response(status_code=202)
+
+
+@router.post("/verify-email", status_code=204, dependencies=[CsrfCheck])
+def verify_email(
+    data: TokenRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    if not auth.redeem_email_token(
+        db, role, data.token.get_secret_value(), client_ip(request)
+    ):
+        raise HTTPException(400, "Invalid or expired email token.")
+    return Response(status_code=204)
+
+
+@router.post("/reset-password", status_code=204, dependencies=[CsrfCheck])
+def reset_password(
+    data: PasswordResetRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    try:
+        redeemed = auth.redeem_email_token(
+            db,
+            role,
+            data.token.get_secret_value(),
+            client_ip(request),
+            password=data.password.get_secret_value(),
+        )
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if not redeemed:
+        raise HTTPException(400, "Invalid or expired email token.")
+    return Response(status_code=204)

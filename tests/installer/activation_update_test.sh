@@ -30,6 +30,7 @@ for release in "$old" "$new"; do
   touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
+  cp "$ROOT/packaging/systemd/panel/lpanel-api.service" "$release/packaging/systemd/panel/"
   sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
       "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
@@ -78,6 +79,33 @@ set -euo pipefail
 shift 3
 exec "$@"
 STUB
+cat >"$test_root/bin/getent" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == 'group lpanel-proxy' && -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
+STUB
+cat >"$test_root/bin/groupadd" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '--system lpanel-proxy' && ! -e "$ACTIVATION_TEST_ROOT/proxy-group" ]]
+touch "$ACTIVATION_TEST_ROOT/proxy-group"
+STUB
+cat >"$test_root/bin/id" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '-nG www-data' ]]
+if [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]; then
+  printf 'www-data lpanel-proxy\n'
+else
+  printf 'www-data\n'
+fi
+STUB
+cat >"$test_root/bin/usermod" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '-a -G lpanel-proxy www-data' && -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
+[[ ! -e "$ACTIVATION_TEST_ROOT/proxy-member" ]]
+touch "$ACTIVATION_TEST_ROOT/proxy-member"
+STUB
 cat >"$test_root/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -94,17 +122,39 @@ case "$*" in
     ;&
   'reload nginx')
     cp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe" ;;
+  'restart lpanel-api')
+    grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$ACTIVATION_TEST_ROOT/systemd/lpanel-api.service" &&
+    [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]] ;;
 esac
 STUB
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
-if [[ "${!#}" == http://localhost/ ]]; then
-  [[ "$*" == *"--unix-socket $ACTIVATION_TEST_ROOT/run/lpanel-nginx/probe.sock"* ]] || exit 1
-  sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$ACTIVATION_TEST_ROOT/served-probe"
-  exit
-fi
-[[ "${!#}" == http://127.0.0.1:8090/api/health ]] || exit 1
-printf '{"status":"ok","version":"%s"}\n' "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")"
+set -euo pipefail
+version="$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")"
+case "${!#}" in
+  http://localhost/)
+    [[ "$*" == *"--unix-socket $ACTIVATION_TEST_ROOT/run/lpanel-nginx/probe.sock"* ]]
+    sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$ACTIVATION_TEST_ROOT/served-probe" ;;
+  http://127.0.0.1:8090/api/health)
+    printf '{"status":"ok","version":"%s"}\n' "$version" ;;
+  https://panel.example.test/api/health)
+    [[ "$*" == *'--resolve panel.example.test:443:127.0.0.1'* ]]
+    [[ "$*" == *'--header Host: panel.example.test'* ]]
+    cmp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe"
+    grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' \
+      "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf"
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-proxy" ]]; then
+      printf '<html>Bad Gateway</html>\n502'
+    else
+      printf '{"status":"ok","version":"%s"}\n200' "$version"
+    fi ;;
+  *) exit 1 ;;
+esac
+STUB
+cat >"$test_root/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == 1 && -f "$ACTIVATION_TEST_ROOT/fail-proxy" ]]; then exit 0; fi
+exec /bin/sleep "$@"
 STUB
 cat >"$test_root/bin/python3" <<'STUB'
 #!/usr/bin/env bash
@@ -293,4 +343,22 @@ fi
 [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
 if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; then exit 1; fi
 cmp "$test_root/etc/nginx/lpanel/nginx-probe.conf" "$test_root/served-probe"
-printf 'Activation fallback, backup and suspension compatibility tests passed\n'
+
+# The generation probe and direct API can be healthy even when nginx cannot
+# connect to the API socket. Restore the release, DB and live vhost on 502.
+panel_vhost="$test_root/etc/nginx/conf.d/lpanel-panel.conf"
+printf '# prior vhost\n' >>"$panel_vhost"
+cp "$panel_vhost" "$test_root/prior-panel-vhost"
+cp "$test_root/served-probe" "$test_root/prior-served-probe"
+touch "$test_root/fail-proxy"
+if activate "$old" >"$test_root/proxy-output" 2>&1; then
+  echo 'activation accepted an unreachable nginx upstream' >&2
+  exit 1
+fi
+grep -Fq 'nginx panel API health check failed (last HTTP status 502)' "$test_root/proxy-output"
+grep -Fq 'rolled back to 1.2.4' "$test_root/proxy-output"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
+[[ ! -e "$state/transactions/system-nginx.restart" ]]
+cmp "$test_root/prior-panel-vhost" "$panel_vhost"
+cmp "$test_root/prior-served-probe" "$test_root/served-probe"
+printf 'Activation fallback, nginx upstream rollback, backup and suspension compatibility tests passed\n'

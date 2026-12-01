@@ -1,3 +1,4 @@
+import grp
 import os
 import pwd
 import socket
@@ -47,15 +48,38 @@ def main() -> None:
 @app.command()
 def serve() -> None:
     """Start the Lpanel API."""
+    try:
+        _prepare_db_access()
+    except (OSError, RuntimeError) as exc:
+        raise _fail(f"Could not start the API. {exc}") from None
     settings = Settings()
     host, _, port = settings.api_listen.rpartition(":")
     if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
         raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
-    uvicorn.run(
-        create_app(settings),
-        host=host.removeprefix("[").removesuffix("]"),
-        port=int(port),
-    )
+    host = host.removeprefix("[").removesuffix("]")
+    application = create_app(settings)
+    proxy_path = settings.api_proxy_socket
+    if proxy_path is None:
+        uvicorn.run(application, host=host, port=int(port), proxy_headers=False)
+        return
+    if not proxy_path.is_absolute():
+        raise typer.BadParameter("LPANEL_API_PROXY_SOCKET must be an absolute path")
+
+    config = uvicorn.Config(application, host=host, port=int(port), proxy_headers=False)
+    with config.bind_socket() as tcp, socket.socket(socket.AF_UNIX) as proxy:
+        # The service owns the runtime directory. Start with an owner-only
+        # socket and grant nginx workers access before starting either listener.
+        old_umask = os.umask(0o177)
+        try:
+            proxy.bind(os.fspath(proxy_path))
+        finally:
+            os.umask(old_umask)
+        try:
+            os.chown(proxy_path, -1, grp.getgrnam("lpanel-proxy").gr_gid)
+            proxy_path.chmod(0o660)
+            uvicorn.Server(config).run(sockets=[proxy, tcp])
+        finally:
+            proxy_path.unlink(missing_ok=True)
 
 
 @db_app.command("migrate")

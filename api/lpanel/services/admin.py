@@ -1,10 +1,10 @@
 import re
 
-from argon2 import PasswordHasher
 from sqlalchemy.orm import Session
 
 from lpanel.db import create_db_engine
 from lpanel.models import User
+from lpanel.services.auth import password_hasher
 
 
 def create_admin(db_url: str, username: str, email: str | None, password: str) -> None:
@@ -24,7 +24,7 @@ def create_admin(db_url: str, username: str, email: str | None, password: str) -
             User(
                 username=username,
                 email=email,
-                password_hash=PasswordHasher().hash(password),
+                password_hash=password_hasher.hash(password),
                 role="admin",
                 name=username,
             )

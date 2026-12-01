@@ -1,0 +1,100 @@
+from ipaddress import ip_address
+from pathlib import Path
+
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+AUTH_BODY_LIMIT = 16 * 1024
+
+
+class PanelIngress:
+    def __init__(self, app: ASGIApp, proxy_socket: Path | None) -> None:
+        self.app = app
+        self.proxy_socket = proxy_socket
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        headers = Headers(scope=scope)
+        if self.proxy_socket is not None:
+            # Uvicorn reports the Unix listener as (path, None), with no IP peer.
+            if (
+                scope.get("server") == (str(self.proxy_socket), None)
+                and scope.get("client") is None
+            ):
+                forwarded = headers.getlist("x-real-ip")
+                try:
+                    if len(forwarded) != 1 or "%" in forwarded[0]:
+                        raise ValueError
+                    address = ip_address(forwarded[0])
+                except ValueError:
+                    await self.reject(scope, receive, send, 400, "Invalid proxy IP.")
+                    return
+                scope = {**scope, "client": (str(address), 0), "scheme": "https"}
+            elif path != "/api/health":
+                await self.reject(scope, receive, send, 403, "Panel proxy required.")
+                return
+
+        if path == "/api/auth" or path.startswith("/api/auth/"):
+            await self.with_auth_body_limit(scope, receive, send, headers)
+        else:
+            await self.app(scope, receive, send)
+
+    async def with_auth_body_limit(
+        self, scope: Scope, receive: Receive, send: Send, headers: Headers
+    ) -> None:
+        lengths = headers.getlist("content-length")
+        if lengths:
+            try:
+                if (
+                    len(lengths) != 1
+                    or not lengths[0].isascii()
+                    or not lengths[0].isdigit()
+                ):
+                    raise ValueError
+                length = int(lengths[0])
+            except ValueError:
+                await self.reject(scope, receive, send, 400, "Invalid content length.")
+                return
+            if length > AUTH_BODY_LIMIT:
+                await self.reject(scope, receive, send, 413, "Auth request too large.")
+                return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > AUTH_BODY_LIMIT:
+                await self.reject(scope, receive, send, 413, "Auth request too large.")
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        body_message: Message | None = {"type": "http.request", "body": bytes(body)}
+
+        async def receive_body() -> Message:
+            nonlocal body_message
+            if body_message is None:
+                return await receive()
+            result, body_message = body_message, None
+            return result
+
+        await self.app(scope, receive_body, send)
+
+    @staticmethod
+    async def reject(
+        scope: Scope, receive: Receive, send: Send, status: int, detail: str
+    ) -> None:
+        response = JSONResponse(
+            {"detail": detail},
+            status_code=status,
+            headers={"Cache-Control": "no-store"},
+        )
+        await response(scope, receive, send)
