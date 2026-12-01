@@ -615,6 +615,56 @@ pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError>
     }
 }
 
+#[derive(Debug)]
+pub struct DbIdentity<'a> {
+    pub name: &'a str,
+    pub db_user: &'a str,
+}
+
+pub fn db_create_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
+    let password = params
+        .get("password")
+        .filter(|_| params.len() == 4)
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid("expected only user, name, db_user and a string password parameter")
+        })?;
+    let identity = db_identity(params, passwd_path)?;
+    db_password(password)?;
+    Ok((identity, password))
+}
+
+pub fn db_delete_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<DbIdentity<'a>, ResponseError> {
+    if params.len() != 3 {
+        return Err(invalid("expected only user, name and db_user parameters"));
+    }
+    db_identity(params, passwd_path)
+}
+
+fn db_identity<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<DbIdentity<'a>, ResponseError> {
+    let user = account_user_param(params, passwd_path)?;
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string name parameter"))?;
+    let db_user = params
+        .get("db_user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string db_user parameter"))?;
+    db_identifier(user, name)?;
+    db_identifier(user, db_user)?;
+    Ok(DbIdentity { name, db_user })
+}
+
 /// Validate a database name or database username for the owning hosting account.
 pub fn db_identifier(account: &str, value: &str) -> Result<(), ResponseError> {
     account_name(account)?;

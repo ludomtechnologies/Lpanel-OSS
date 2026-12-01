@@ -4,6 +4,7 @@ use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::unistd::{getegid, geteuid};
 use serde_json::{Map, Value, json};
 use tokio::{
+    sync::Mutex,
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
@@ -12,6 +13,7 @@ use crate::{
     account::{self, Action},
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
+    database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     pki, rebuild, site,
     system_info::{self, PHP_ROOT},
@@ -32,6 +34,7 @@ pub(crate) struct Operations {
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
+    pub(crate) database_lock: Arc<Mutex<()>>,
 }
 
 type Op = for<'a> fn(
@@ -117,6 +120,22 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.create", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::Create,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.delete", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::Delete,
+            params,
+            deadline,
+        ))
+    }),
 ];
 
 impl Operations {
@@ -130,6 +149,7 @@ impl Operations {
             runner,
             recovery,
             rebuild_sessions: Arc::default(),
+            database_lock: Arc::default(),
         }
     }
 
@@ -208,10 +228,21 @@ impl Operations {
         let fs = self.fs.clone();
         let runner = self.runner.clone();
         let recovery = self.recovery.clone();
+        let database_lock = self.database_lock.clone();
         // Dropping the RPC waiter leaves the worker and its config lock alive.
         // The durable guard also covers interruption of the agent process.
         let worker = tokio::spawn(async move {
             let _lock = lock;
+            // A panel-initiated MariaDB restart must wait for database DDL and cleanup.
+            let _database_lock = if unit == "mariadb.service" {
+                Some(
+                    timeout_at(deadline, database_lock.lock())
+                        .await
+                        .map_err(|_| timed_out())?,
+                )
+            } else {
+                None
+            };
             recovery
                 .finish_startup_recovery(&fs, runner.as_ref())
                 .await

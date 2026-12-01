@@ -210,9 +210,11 @@ Added in M12–M17:
 
 ## M3 — Databases (agent)
 
-- [ ] **T3.1 DB create/delete**
+- [x] **T3.1 DB create/delete**
   Use `mysql_async` over the root Unix socket (no passwords in argv), behind a trait seam so no live server is needed. Ops: `db.create` (database plus user `@localhost` with full rights on that database only) and `db.delete`. Identifiers are validated, forced to the `<account>_` prefix so a tenant cannot name or reach another account's database, then backtick-quoted. Password literals are escaped by the library. `db.create` cleans up the database if creating the user or the grant fails; `db.delete` acts only on databases owned by the requesting account.
-  *Done when:* unit tests cover the generated SQL, cross-account rejection, and cleanup after a partial create.
+  Both ops take `user` (the hosting account), `name`, and `db_user`. Create also takes `password` and returns `name` and `db_user`. Delete returns `deleted: true` and can be retried.
+  The agent journals pending database changes without storing credentials. The next database request recovers interrupted work before making changes. Create unlocks the login only after the commit journal is durable, including on replay. A completed create can be retried with its original credentials. Delete requires an exact schema grant for the named local login. It records a durable delete decision, locks the login, drains its sessions, then drops the schema before removing the login. Recovery finishes committed deletes and retains ambiguous legacy delete journals for administrator review.
+  *Done when:* unit tests cover the generated SQL, cross-account rejection, interrupted-create recovery and journal sync failure, session drain before a schema drop, replay of partial deletes, and rejection of mismatched pairs within the same account.
 
 - [ ] **T3.2 DB password, list and account cleanup**
   Ops: `db.set_password` and `db.list`, both scoped to the owning account. Account deletion drops that account's databases and users (hook into the existing account-deletion flow).
@@ -637,3 +639,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T2.8 review) P3 — A successful main nginx config rewrite keeps the numeric mode but can change ownership and discard ACLs and extended attributes.
 - (from T2.8 review) P3 — An administrator's direct `systemctl reload nginx` during a render can load a mixed configuration because reloads bypass `ExecStartPre`.
 - (from T2.8 fix) P3: add an installer test that activating a release without `nginx.service.d/50-lpanel-probe.conf` strips the `recover-nginx --boot` hook and restores the distro ExecStartPre (lpanel-activate ~207).
+- (from T3.1 review) P3: A queued MariaDB restart holds the shared configuration lock while it waits for database operations, delaying unrelated configuration changes.
+- (from T3.1 review) P3: Create rollback can drop a schema created concurrently by an out-of-band administrator between preflight and `CREATE DATABASE` if the agent stops before handling the duplicate error.
+- (from T3.1 review) **P2 — One tenant’s deletion can block database management for every account.** A prepared MariaDB XA transaction can survive disconnection and keep the tenant’s own tables locked. If that prevents `DROP DATABASE` from finishing, the agent retains the single global delete journal. Every subsequent create or delete must replay that same deletion successfully before it can proceed. Scope pending recovery and conflict checks to the affected schema and login so unrelated accounts can continue. This finding is based on code inspection and documented MariaDB behavior. [database.rs:108](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:108), [database.rs:186](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:186), [database.rs:375](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:375), [journal.rs:18](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database/journal.rs:18), [MariaDB XA transactions](https://mariadb.com/docs/server/reference/sql-statements/transactions/xa-transactions)

@@ -641,12 +641,22 @@ impl FsRoot {
     }
 
     pub(crate) fn private_directory(&self, path: &Path) -> io::Result<File> {
+        self.open_private_directory(path, false)
+    }
+
+    pub(crate) fn durable_private_directory(&self, path: &Path) -> io::Result<File> {
+        self.open_private_directory(path, true)
+    }
+
+    fn open_private_directory(&self, path: &Path, sync_parents: bool) -> io::Result<File> {
         let mut directory = self.root.try_clone()?;
         for component in path.components() {
             if let Component::Normal(name) = component {
                 check_directory(&directory, 0o022)?;
                 match mkdirat(&directory, name, Mode::S_IRWXU) {
                     Ok(()) => directory.sync_all()?,
+                    // A previous mkdir may have succeeded before its parent sync failed.
+                    Err(Errno::EEXIST) if sync_parents => directory.sync_all()?,
                     Err(Errno::EEXIST) => {}
                     Err(error) => return Err(error.into()),
                 }
