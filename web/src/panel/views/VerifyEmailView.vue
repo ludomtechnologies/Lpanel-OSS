@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { ApiError, checkResponse, responseData, usePanelApi } from '../../shared/api/panel'
@@ -21,20 +21,23 @@ const pending = ref(false)
 const error = ref('')
 const review = ref<components['schemas']['SignupReview']>()
 const reviewing = ref(false)
-const controller = new globalThis.AbortController()
-onScopeDispose(() => controller.abort())
+let controller: globalThis.AbortController
 
-watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], _, onCleanup) => {
+watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], previous, onCleanup) => {
+  const request = new globalThis.AbortController()
+  controller = request
+  onCleanup(() => request.abort())
   review.value = undefined
   error.value = ''
+  password.value = ''
+  pending.value = false
   reviewing.value = Boolean(value && isSignup)
+  if (value || confirmOnly !== previous?.[2]) confirmed.value = false
   if (!value) return
   if (!isSignup) {
     if (confirmOnly) error.value = 'This signup link has expired. Sign up again.'
     return
   }
-  const request = new globalThis.AbortController()
-  onCleanup(() => request.abort())
   try {
     const details = responseData(await api.client.POST('/api/auth/signup-details', {
       body: { token: value },
@@ -58,36 +61,38 @@ watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], _, onCl
 }, { immediate: true })
 
 async function verify() {
-  if (pending.value || !token.value || ((signup.value || orderOnly.value) && !review.value)) return
+  const value = token.value
+  if (pending.value || !value || ((signup.value || orderOnly.value) && !review.value)) return
   if (!orderOnly.value && (!password.value || [...password.value].length > MAX_PASSWORD_LENGTH)) {
     error.value = 'Enter a password of up to 1,024 characters.'
     return
   }
   pending.value = true
   error.value = ''
+  const { signal } = controller
   try {
     if (orderOnly.value) {
       checkResponse(await api.client.POST('/api/auth/confirm-order', {
-        body: { token: token.value },
+        body: { token: value },
         cache: 'no-store',
-        signal: controller.signal,
+        signal,
       }))
-      if (controller.signal.aborted) return
+      if (signal.aborted) return
       confirmed.value = true
       await router.replace({ name: 'confirm-order' })
     } else {
       checkResponse(await api.client.POST('/api/auth/verify-email', {
-        body: { token: token.value, password: password.value, ...(signup.value ? { signup: true } : {}) },
+        body: { token: value, password: password.value, ...(signup.value ? { signup: true } : {}) },
         cache: 'no-store',
-        signal: controller.signal,
+        signal,
       }))
-      if (controller.signal.aborted) return
+      if (signal.aborted) return
       password.value = ''
       await router.replace({ name: 'login' })
       toasts.show('Email verified. You can now sign in with your new password.')
     }
   } catch (failure) {
-    if (controller.signal.aborted) return
+    if (signal.aborted) return
     if (failure instanceof ApiError && failure.status === 409) {
       review.value = undefined
       error.value = 'This plan is unavailable or its terms changed. Sign up again.'
@@ -103,7 +108,7 @@ async function verify() {
       error.value = orderOnly.value ? 'Could not confirm your order. Please try again.' : 'Could not verify your email. Please try again.'
     }
   } finally {
-    pending.value = false
+    if (!signal.aborted) pending.value = false
   }
 }
 </script>
@@ -133,6 +138,9 @@ async function verify() {
     </form>
     <p v-else-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else role="alert">Open the verification link from your email to continue.</p>
+    <p v-if="!signup && !orderOnly && (!token || error)">
+      <RouterLink :to="{ name: 'request-verification' }" replace>Request a verification email</RouterLink>
+    </p>
     <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
   </section>
 </template>

@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +10,7 @@ from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
-from sqlalchemy import event, select
+from sqlalchemy import event, insert, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -446,6 +447,51 @@ def test_replacement_attempts_are_limited_by_client_and_ip_before_writing(
         ]
 
 
+@pytest.mark.parametrize("disk_mb", [0, 1, 2**32 - 1, 2**32])
+def test_replacement_plan_must_have_a_provisionable_disk_quota(
+    app: FastAPI, disk_mb: int
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.delete(db.get_one(Account, 1))
+        now = auth.utcnow()
+        db.get_one(User, 1).email_verified_at = now
+        plan = db.get_one(Plan, 1)
+        plan.is_public = True
+        plan.disk_mb = disk_mb
+        snapshot = plans.PlanSnapshot.model_validate(plan)
+        db.add(Setting(key="signups_open", value=True))
+        rejected = Order(
+            user_id=1,
+            plan_id=plan.id,
+            plan_snapshot=snapshot.model_dump(),
+            primary_domain="old.example.test",
+            status="rejected",
+            confirmed_at=now,
+        )
+        db.add(rejected)
+        db.flush()
+        rejected_id = rejected.id
+
+    alice = TestClient(app, base_url=ORIGIN, headers=headers())
+    offered = alice.get(f"{BASE}/upgrade-options").json()["replacement"]["plans"]
+    eligible = 1 <= disk_mb <= 2**32 - 1
+    assert [plan["slug"] for plan in offered] == ([snapshot.slug] if eligible else [])
+    result = alice.post(
+        f"{BASE}/orders/replacement",
+        json={
+            "rejected_order_id": rejected_id,
+            "plan_slug": snapshot.slug,
+            "plan_revision": snapshot.signup_revision("test-secret"),
+            "primary_domain": "new.example.test",
+        },
+    )
+    assert result.status_code == (201 if eligible else 409)
+    if not eligible:
+        assert "disk quota" in result.json()["detail"]
+        with Session(app.state.db) as db:
+            assert db.scalars(select(Order.status)).all() == ["rejected"]
+
+
 def test_profile_and_password_require_csrf_and_change_only_the_caller(
     app: FastAPI,
 ) -> None:
@@ -511,6 +557,75 @@ def test_profile_and_password_require_csrf_and_change_only_the_caller(
             ("client.profile.update", 1),
             ("auth.password_change", 1),
         }
+
+
+def test_client_site_list_bounds_pending_ssl_lookup_with_completed_history(
+    app: FastAPI,
+) -> None:
+    domains = {site_id: f"site-{site_id}.example.test" for site_id in range(10, 30)}
+    target = {"site_id": 10, "account_id": 1, "domain": domains[10]}
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            Site(id=site_id, account_id=1, domain=domain, php_version="8.3")
+            for site_id, domain in domains.items()
+        )
+        db.add_all(
+            [
+                Job(kind=ssl.ISSUE, params=target, status="running"),
+                Job(
+                    kind=ssl.ISSUE,
+                    params={"site_id": 11, "domain": domains[11]},
+                    status="queued",
+                    account_id=1,
+                ),
+                Job(
+                    kind=ssl.ISSUE,
+                    params={"site_id": 12, "account_id": 1},
+                    status="queued",
+                ),
+                Job(
+                    kind=ssl.ISSUE,
+                    params={"site_id": 13, "account_id": 2, "domain": domains[13]},
+                    status="queued",
+                ),
+                Job(
+                    kind=ssl.ISSUE,
+                    params=target | {"site_id": 14},
+                    status="queued",
+                ),
+            ]
+        )
+        completed_target = target | {"site_id": 15, "domain": domains[15]}
+        db.execute(
+            insert(Job),
+            [{"kind": ssl.ISSUE, "params": completed_target, "status": "ok"}] * 10_000,
+        )
+
+    progress_calls = 0
+
+    def count_progress() -> int:
+        nonlocal progress_calls
+        progress_calls += 1
+        return 0
+
+    def count_sqlite_steps(connection: sqlite3.Connection, _: object) -> None:
+        connection.set_progress_handler(count_progress, 1_000)
+
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    event.listen(app.state.db, "connect", count_sqlite_steps)
+    try:
+        response = browser.get(f"{BASE}/sites")
+    finally:
+        event.remove(app.state.db, "connect", count_sqlite_steps)
+
+    assert response.status_code == 200, response.text
+    listed = response.json()
+    assert [site["id"] for site in listed] == list(domains)
+    assert [site["id"] for site in listed if site["ssl_issue_pending"]] == [10, 11]
+    assert listed[0]["ssl_job"] is None
+    assert listed[1]["ssl_job"]["pending"] is True
+    # Even one scan of the completed jobs would exceed this instruction budget.
+    assert progress_calls < 10
 
 
 def test_client_provisioning_limits_ssl_progress_and_deletion(
@@ -582,6 +697,12 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
             )
             assert admin_job.status_code == 202
             job_id = str(admin_job.json()["id"])
+            job_path = f"{BASE}/jobs/{job_id}"
+            listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
+            assert listed_site["ssl_issue_pending"] is True
+            assert listed_site["ssl_job"] is None
+            assert (await browser.get(job_path)).status_code == 404
+
             requested = await browser.post(issue)
             assert requested.status_code == 202
             assert (
@@ -589,12 +710,15 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
                 == (await browser.post(issue)).json()
                 == {"job_id": job_id}
             )
-            job_path = f"{BASE}/jobs/{job_id}"
             assert (await browser.get(job_path)).json()["status"] == "queued"
             listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
+            assert listed_site["ssl_issue_pending"] is True
             assert listed_site["ssl_job"] == {"id": job_id, "pending": True}
             foreign_sites = await browser.get(f"{BASE}/sites", headers=headers("bob"))
-            assert all(site["ssl_job"] is None for site in foreign_sites.json())
+            assert all(
+                site["ssl_job"] is None and site["ssl_issue_pending"] is False
+                for site in foreign_sites.json()
+            )
             assert (
                 await browser.get(job_path, headers=headers("bob"))
             ).status_code == 404
@@ -614,6 +738,7 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
             assert 0 < int(cooldown.headers["Retry-After"]) <= 900
             listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
             assert listed_site["certificate_expires_at"] == "2099-07-15T00:00:00Z"
+            assert listed_site["ssl_issue_pending"] is False
             assert listed_site["ssl_job"] == {"id": job_id, "pending": False}
 
             second_site_id = second.json()["id"]

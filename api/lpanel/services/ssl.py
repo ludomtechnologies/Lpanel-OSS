@@ -10,10 +10,12 @@ from sqlalchemy import (
     Engine,
     Integer,
     ScalarSelect,
+    case,
     cast,
     func,
     or_,
     select,
+    tuple_,
 )
 from sqlalchemy.orm import Session
 
@@ -68,6 +70,18 @@ def latest_client_job() -> ScalarSelect[int]:
         .limit(1)
         .scalar_subquery()
     )
+
+
+def pending_issue() -> ColumnElement[bool]:
+    # Build the target set once using the job status index. Admin jobs record
+    # their target account only in params until a client adopts the job.
+    pending_targets = select(
+        Job.params["site_id"].as_integer(),
+        func.coalesce(Job.account_id, Job.params["account_id"].as_integer()),
+        Job.params["domain"].as_string(),
+    ).where(Job.kind == ISSUE, Job.status.in_(PENDING_STATUSES))
+    matches = tuple_(Site.id, Site.account_id, Site.domain).in_(pending_targets)
+    return case((matches, True), else_=False)
 
 
 def find_target(

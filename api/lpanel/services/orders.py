@@ -261,7 +261,9 @@ def replacement_options(db: Session, user: User) -> tuple[Order, list[Plan]] | N
     if not site_settings.signups_open(db) or not _can_replace_order(db, latest):
         return None
     return latest, [
-        plan for plan in plans.list_plans(db, public_only=True) if plan.max_sites >= 1
+        plan
+        for plan in plans.list_plans(db, public_only=True)
+        if plan.max_sites >= 1 and accounts.valid_disk_quota(plan.disk_mb)
     ]
 
 
@@ -402,6 +404,8 @@ def request_replacement(
         plan, snapshot = _reviewed_plan(db, slug, revision, settings)
         if plan.max_sites < 1:
             raise OrderConflict("The plan must allow at least one site.")
+        if not accounts.valid_disk_quota(plan.disk_mb):
+            raise OrderConflict("The plan disk quota must be 1–4,294,967,295 MiB.")
         domain = _available_primary_domain(db, user.id, domain, settings)
         return _new_client_order(db, user, snapshot, domain, ip)
 

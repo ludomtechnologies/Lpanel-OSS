@@ -1,0 +1,92 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+
+import { ApiError, checkResponse, usePanelApi } from '../../shared/api/panel'
+import { useToasts } from '../../shared/toasts'
+import { MAX_PASSWORD_LENGTH } from '../../shared/validation'
+
+const route = useRoute()
+const router = useRouter()
+const api = usePanelApi()
+const toast = useToasts()
+const token = computed(() => /^#token=([a-f0-9]{64})$/.exec(route.hash)?.[1])
+const password = ref('')
+const confirmation = ref('')
+const pending = ref(false)
+const expired = ref(false)
+const error = ref('')
+let controller: globalThis.AbortController
+
+watch(token, (_, _previous, onCleanup) => {
+  const current = new globalThis.AbortController()
+  controller = current
+  onCleanup(() => current.abort())
+  password.value = ''
+  confirmation.value = ''
+  pending.value = false
+  expired.value = false
+  error.value = ''
+}, { immediate: true })
+
+async function reset() {
+  const value = token.value
+  if (pending.value || expired.value || !value) return
+  if (!password.value || [...password.value].length > MAX_PASSWORD_LENGTH) {
+    error.value = 'Enter a password of up to 1,024 characters.'
+    return
+  }
+  if (password.value !== confirmation.value) {
+    error.value = 'Enter the same password in both fields.'
+    return
+  }
+  const { signal } = controller
+  pending.value = true
+  error.value = ''
+  try {
+    checkResponse(await api.client.POST('/api/auth/reset-password', {
+      body: { token: value, password: password.value }, cache: 'no-store', signal,
+    }))
+    if (signal.aborted) return
+    password.value = ''
+    confirmation.value = ''
+    await router.replace({ name: 'login' })
+    toast.show('Password reset. Sign in with your new password.')
+  } catch (failure) {
+    if (signal.aborted) return
+    expired.value = failure instanceof ApiError && failure.status === 400
+    if (expired.value) {
+      password.value = ''
+      confirmation.value = ''
+      error.value = 'This password reset link has expired or already been used.'
+    } else {
+      error.value = 'Could not reset your password. Please try again.'
+    }
+  } finally {
+    if (!signal.aborted) pending.value = false
+  }
+}
+</script>
+
+<template>
+  <section class="card" aria-labelledby="reset-password-title">
+    <h2 id="reset-password-title">Reset your password</h2>
+    <form v-if="token && !expired" method="post" @submit.prevent="reset">
+      <fieldset :disabled="pending">
+        <label class="field">New password
+          <input v-model="password" type="password" autocomplete="new-password" required>
+        </label>
+        <label class="field">Confirm new password
+          <input v-model="confirmation" type="password" autocomplete="new-password" required>
+        </label>
+        <button class="primary" type="submit">{{ pending ? 'Resetting…' : 'Reset password' }}</button>
+      </fieldset>
+    </form>
+    <p v-else-if="!error" role="alert">Open the password reset link from your email to continue.</p>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="!token || expired">
+      <RouterLink :to="{ name: 'forgot-password' }" replace>Request a password reset email</RouterLink>
+    </p>
+    <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
+  </section>
+</template>

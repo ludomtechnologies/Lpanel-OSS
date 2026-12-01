@@ -9,15 +9,36 @@ export const clientRoutes = [
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] satisfies RouteRecordRaw[]
 
-export const verifyEmailRoute = {
+const verifyEmailRoute = {
   path: '/verify-email',
   name: 'verify-email',
   meta: { public: true },
   component: () => import('./views/VerifyEmailView.vue'),
 } satisfies RouteRecordRaw
 
-export const confirmOrderRoute = {
-  ...verifyEmailRoute,
-  path: '/confirm-order',
-  name: 'confirm-order',
-} satisfies RouteRecordRaw
+const clientAuthRoutes = [
+  verifyEmailRoute,
+  { ...verifyEmailRoute, path: '/confirm-order', name: 'confirm-order' },
+  {
+    path: '/reset-password',
+    name: 'reset-password',
+    meta: { public: true },
+    component: () => import('./views/ResetPasswordView.vue'),
+  },
+  {
+    path: '/forgot-password',
+    name: 'forgot-password',
+    meta: { public: true },
+    component: () => import('./views/RequestEmailView.vue'),
+    props: { verification: false },
+  },
+  {
+    path: '/request-verification',
+    name: 'request-verification',
+    meta: { public: true },
+    component: () => import('./views/RequestEmailView.vue'),
+    props: { verification: true },
+  },
+] satisfies RouteRecordRaw[]
+
+export const clientPanelRoutes = [...clientRoutes, ...clientAuthRoutes]

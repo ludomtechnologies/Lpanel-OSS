@@ -2275,6 +2275,11 @@ export interface components {
             php_version: string;
             /** Ssl Enabled */
             ssl_enabled: boolean;
+            /**
+             * Ssl Issue Pending
+             * @default false
+             */
+            ssl_issue_pending?: boolean;
             ssl_job?: components["schemas"]["ClientSslJob"] | null;
         };
         /** SystemHealth */

@@ -84,5 +84,6 @@ async function signIn() {
         {{ submitting ? 'Signing in…' : 'Sign in' }}
       </button>
     </form>
+    <slot name="help" />
   </section>
 </template>
