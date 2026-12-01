@@ -50,6 +50,14 @@ curl() {
       fi ;;
     https://api.ipify.org) printf '203.0.113.10'; return ;;
     https://www.cloudflare.com/ips-v4)
+      if [[ "${CHECK_RENDER_DOWNLOAD:-0}" == 1 ]]; then
+        touch "$test_tmp/download-attempted"
+        flock -n "$AGENT_STATE/transactions" true || return 1
+        touch "$test_tmp/download-unlocked"
+        # Simulate the timer publishing its already validated list while
+        # this renderer is still downloading.
+        cp "$test_tmp/good-ips" "$CF_CACHE"
+      fi
       [[ "$DOWNLOAD_MODE" != fail4 ]] || return 7
       case "$DOWNLOAD_MODE" in
         malformed) printf '104.16.0.0/13; include /tmp/bad;\n' >"$output" ;;
@@ -145,6 +153,7 @@ debconf-set-selections() { cat >/dev/null; }
 CLOUDFLARE_TOKEN=test_CF-token-123
 install_packages >/dev/null
 grep -q python3-certbot-dns-cloudflare "$test_tmp/apt"
+grep -qw libnginx-mod-http-lua "$test_tmp/apt"
 if grep -q "$CLOUDFLARE_TOKEN" "$test_tmp/apt"; then exit 1; fi
 
 # Fresh panel installs keep state private before the release renderer runs.
@@ -207,6 +216,8 @@ PREFIX="$test_tmp/prefix"; SNAKE_CERT="$test_tmp/snake.crt"; SNAKE_KEY="$test_tm
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 NGINX_FAIL=0; NGINX_LIVE_FAIL=0; RELOAD_FAIL=0; RELOAD_IGNORED=0
 NGINX_ACTIVE=1; PROBE_WRONG_GENERATION=0
+NGINX_LUA=1
+NGINX_DUMP_INVALID=0
 NAMESPACE_MODE=isolated
 default_conf="$NGINX_DIR/lpanel-00-default.conf"
 ADMIN_HASH_CONF=""
@@ -243,6 +254,14 @@ nginx() {
   for ((i=0; i<count; i++)); do
     printf 'nginx: [warn] conflicting server name "%s" on 0.0.0.0:80, ignored\n' "$PANEL" >&2
   done
+  if [[ "$*" == '-T -q' ]]; then
+    if [[ "$NGINX_DUMP_INVALID" == 1 ]]; then return 1; fi
+    if [[ "$NGINX_LUA" == 0 ]]; then printf '# '; fi
+    printf 'load_module modules/ngx_http_lua_module.so;\n'
+  elif [[ "$NGINX_LUA" == 0 ]] && grep -Fq 'access_by_lua_block' "$config_dir/lpanel-panel.conf"; then
+    printf 'nginx: [emerg] unknown directive "access_by_lua_block"\n' >&2
+    return 1
+  fi
 }
 # shellcheck disable=SC1090
 source <(declare -f test_nginx_candidate | sed '1s/test_nginx_candidate/test_nginx_mount_syscalls/')
@@ -355,6 +374,9 @@ for vhost in admin panel landing mail account; do
 done
 panel_conf="$NGINX_DIR/lpanel-panel.conf"
 grep -Fq 'location ^~ /phpmyadmin/' "$panel_conf"
+default_tls="$(sed -n '/listen 443 ssl http2 default_server;/,/^}$/p' "$default_conf")"
+grep -Fxq '    ssl_protocols TLSv1.2 TLSv1.3;' <<<"$default_tls"
+grep -Fxq '    ssl_reject_handshake on;' <<<"$default_tls"
 grep -Fq 'location = /phpmyadmin/ { rewrite ^ /phpmyadmin/index.php last; }' "$panel_conf"
 for zone in \
   'limit_req_zone $binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;' \
@@ -375,6 +397,7 @@ for role in panel admin; do
   grep -Fxq '    add_header Referrer-Policy "$lpanel_panel_referrer_policy" always;' "$NGINX_DIR/lpanel-$role.conf"
   grep -Fxq '    location ^~ /api/internal/phpmyadmin/ { return 404; }' "$NGINX_DIR/lpanel-$role.conf"
   grep -Fxq '            auth_request /_lpanel_phpmyadmin_auth;' "$NGINX_DIR/lpanel-$role.conf"
+  grep -Fxq '        access_by_lua_block {' "$NGINX_DIR/lpanel-$role.conf"
 done
 auth_location="$(sed -n '/^    location = \/_lpanel_phpmyadmin_auth {$/,/^    }$/p' "$panel_conf")"
 for directive in \
@@ -413,9 +436,10 @@ for directive in \
   'limit_conn lpanel_pma_ip_conn 8;' 'limit_conn lpanel_pma_conn 12;' \
   'limit_req_log_level notice;' 'limit_conn_log_level notice;' \
   'limit_req_status 429;' 'limit_conn_status 429;' \
+  'client_body_timeout 15s;' 'satisfy all;' 'lua_need_request_body off;' 'access_by_lua_block {' \
   'fastcgi_param SCRIPT_FILENAME $lpanel_pma_filename;' \
   'fastcgi_param LPANEL_PMA_SESSION $lpanel_pma_session;' \
-  'fastcgi_request_buffering off;' 'fastcgi_max_temp_file_size 0;' \
+  'fastcgi_request_buffering on;' 'fastcgi_max_temp_file_size 0;' \
   'fastcgi_hide_header Referrer-Policy;' 'fastcgi_read_timeout 70s;' \
   'fastcgi_pass unix:/run/php/lpanel-pma.sock;'; do
   grep -Fxq "        $directive" <<<"$authorized_location"
@@ -425,6 +449,12 @@ grep -Fq "stream_socket_client('unix:///run/lpanel-pma/exchange.sock'" "$ROOT/pa
 grep -Fq "json_encode(['token' => \$token]" "$ROOT/packaging/phpmyadmin/signon.php"
 if grep -Ei '127\.0\.0\.1|tcp://|Cookie:|X-CSRF-Token|\$_COOKIE|\$_SERVER\[.HTTP_' \
     "$ROOT/packaging/phpmyadmin/signon.php"; then exit 1; fi
+for lua_line in \
+  'local upload_timeout = 30' 'ngx.sleep(upload_timeout)' \
+  'ngx.req.read_body()' 'assert(ngx.thread.kill(timer))' 'if ngx.now() >= deadline then'; do
+  grep -Fq "$lua_line" <<<"$authorized_location"
+done
+[[ "$(grep -Fc 'return ngx.exit(ngx.HTTP_REQUEST_TIMEOUT)' <<<"$authorized_location")" == 2 ]]
 if grep -Fq 'zone=lpanel_pma_denied_rate' <<<"$authorized_location"; then exit 1; fi
 grep -Fxq 'worker_shutdown_timeout 30s;' "$NGINX_MAIN_CONFIG"
 [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
@@ -434,15 +464,64 @@ if grep -q '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf"; then exit 1;
 grep -qx 'server_names_hash_bucket_size 512;' "$default_conf"
 [[ "$(stat -c '%u:%a' "$NGINX_PROBE_DIR")" == "$EUID:700" ]]
 grep -Fxq "    listen unix:$NGINX_PROBE_DIR/probe.sock;" "$NGINX_PROBE_CONFIG"
+[[ "$(sed -n '1p' "$test_tmp/services")" == 'nginx -T -q' ]]
+[[ "$(sed -n '2p' "$test_tmp/services")" == 'candidate nginx -t -q' ]]
+
+# Without an installed phpMyAdmin, missing Lua keeps authenticated PHP requests closed.
+NGINX_LUA=0 cmd_render >"$test_tmp/pma-disabled"
+grep -Fq 'phpMyAdmin PHP endpoints disabled' "$test_tmp/pma-disabled"
+grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
+grep -Fq 'auth_request /_lpanel_phpmyadmin_auth;' "$panel_conf"
+if grep -Eq 'fastcgi_pass|access_by_lua_block' "$panel_conf"; then exit 1; fi
+cmd_render
+grep -Fq 'access_by_lua_block' "$panel_conf"
+
+# Repairing an invalid live config validates the Lua-enabled candidate when
+# phpMyAdmin is installed. Missing Lua must preserve the previous vhost.
+mkdir -p "$PREFIX/tools/phpmyadmin/5.2.3"
+ln -s 5.2.3 "$PREFIX/tools/phpmyadmin/current"
+NGINX_DUMP_INVALID=1 cmd_render
+grep -Fq 'access_by_lua_block' "$panel_conf"
+cp "$panel_conf" "$test_tmp/installed-pma.conf"
+: >"$test_tmp/services"
+if NGINX_LUA=0 cmd_render; then exit 1; fi
+cmp "$test_tmp/installed-pma.conf" "$panel_conf"
+if grep -Eq '^systemctl (start|restart|reload|stop) nginx$' "$test_tmp/services"; then exit 1; fi
+
 DOWNLOAD_MODE=good
 cmd_cloudflare_ips
 grep -qx 'set_real_ip_from 104.16.0.0/13;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'set_real_ip_from 2606:4700::/32;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'real_ip_header CF-Connecting-IP;' "$NGINX_DIR/lpanel-00-realip.conf"
 [[ "$(grep -c '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf")" == 4 ]]
-[[ "$(sed -n '1p' "$test_tmp/services")" == 'nginx -t -q' ]]
-[[ "$(sed -n '2p' "$test_tmp/services")" == 'candidate nginx -t -q' ]]
 cp "$NGINX_DIR/lpanel-00-realip.conf" "$test_tmp/good-conf"
+cp "$NGINX_PROBE_CONFIG" "$test_tmp/good-probe"
+
+# A cache miss downloads outside the config lock, then uses the cache if
+# another process published a valid list in the meantime.
+rm "$CF_CACHE"
+(
+  CHECK_RENDER_DOWNLOAD=1 CF4=104.24.0.0/14
+  cmd_render
+)
+[[ -f "$test_tmp/download-unlocked" ]]
+cmp "$test_tmp/good-ips" "$CF_CACHE"
+cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
+
+rm "$CF_CACHE"
+cmd_render
+cmp "$test_tmp/good-ips" "$CF_CACHE"
+
+# Activation supplies the lock and relies on the timer on a cache miss.
+rm "$CF_CACHE" "$test_tmp/download-unlocked" "$test_tmp/download-attempted"
+(
+  lock_panel_config acquire
+  CHECK_RENDER_DOWNLOAD=1 CF4=104.24.0.0/14
+  cmd_render
+)
+[[ ! -e "$CF_CACHE" && ! -e "$test_tmp/download-attempted" ]]
+cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
+cp "$test_tmp/good-ips" "$CF_CACHE"
 cp "$NGINX_PROBE_CONFIG" "$test_tmp/good-probe"
 
 # The agent and the Cloudflare timer must exclude each other before validation.
@@ -741,7 +820,8 @@ if cmd_render >"$test_tmp/enospc-output" 2>&1; then exit 1; fi
 rm "$test_tmp/full-filesystem"
 grep -Fq 'all new block and inode allocations denied' "$test_tmp/enospc-output"
 [[ ! -e "$nginx_journal" && ! -e "${nginx_journal%.restart}.done" ]]
-[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 2 ]]
+[[ "$(grep -Fxc 'nginx -T -q' "$test_tmp/services")" == 1 ]]
+[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 1 ]]
 if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
 cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
 cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
@@ -759,7 +839,8 @@ for NAMESPACE_MODE in denied propagation-denied bind-denied; do
   if cmd_render >"$test_tmp/fallback-output" 2>&1; then exit 1; fi
   grep -Fq 'checking config in place' "$test_tmp/fallback-output"
   grep -Fq 'nginx rejected the new config' "$test_tmp/fallback-output"
-  [[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 3 ]]
+  [[ "$(grep -Fxc 'nginx -T -q' "$test_tmp/services")" == 1 ]]
+  [[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 2 ]]
   if grep -Eq '^systemctl (start|restart|reload|stop|daemon-reload)' "$test_tmp/services"; then exit 1; fi
   cmp "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
   [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
@@ -782,7 +863,7 @@ for NAMESPACE_MODE in bind-failed nginx-failed; do
   if [[ "$NAMESPACE_MODE" == bind-failed ]]; then
     grep -Fq 'bind nginx main config: Not a directory' "$test_tmp/mount-output"
   fi
-  [[ "$(cat "$test_tmp/services")" == 'nginx -t -q' ]]
+  [[ "$(cat "$test_tmp/services")" == 'nginx -T -q' ]]
   [[ "$(stat -c %i "$NGINX_DIR/lpanel-panel.conf")" == "$panel_inode" ]]
 done
 NAMESPACE_MODE=syscalls-ok
@@ -879,15 +960,30 @@ NGINX_ACTIVE=1
 # and unrelated directives on the same line and across multiple lines.
 cat >"$NGINX_MAIN_CONFIG" <<'EOF'
 # worker_shutdown_timeout 90s;
-http { map $host $mapped { worker_shutdown_timeout untouched; } }
+http {
+    map $host $mapped { worker_shutdown_timeout untouched; }
+    map $host $other { default a}b; }
+}
 env 'NAME=worker_shutdown_timeout 90s;'; worker_shutdown_timeout # keep this comment
   60s; events {}
 EOF
+if [[ $EUID == 0 ]]; then chown 65534:65534 "$NGINX_MAIN_CONFIG"; fi
+if command -v setfacl >/dev/null; then
+  setfacl -m g:65533:r-- "$NGINX_MAIN_CONFIG"
+  getfacl -cp "$NGINX_MAIN_CONFIG" >"$test_tmp/main-acl"
+fi
+main_metadata="$(stat -c '%u:%g:%a' "$NGINX_MAIN_CONFIG")"
+python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "user.lpanel-test", b"nginx metadata")' "$NGINX_MAIN_CONFIG"
 sed 's/^  60s;/  30s;/' "$NGINX_MAIN_CONFIG" >"$test_tmp/expected-nginx.conf"
 NAMESPACE_MODE=bind-denied
 : >"$test_tmp/services"
 cmd_render
 cmp "$test_tmp/expected-nginx.conf" "$NGINX_MAIN_CONFIG"
+[[ "$(stat -c '%u:%g:%a' "$NGINX_MAIN_CONFIG")" == "$main_metadata" ]]
+python3 -I -c 'import os, sys; assert os.getxattr(sys.argv[1], "user.lpanel-test") == b"nginx metadata"' "$NGINX_MAIN_CONFIG"
+if [[ -f "$test_tmp/main-acl" ]]; then
+  getfacl -cp "$NGINX_MAIN_CONFIG" | cmp "$test_tmp/main-acl" -
+fi
 cmp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
 grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
 main_inode="$(stat -c %i "$NGINX_MAIN_CONFIG")"
@@ -980,7 +1076,8 @@ for ADMIN_HASH_CONF in "$default_conf" "$admin_conf"; do
   if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then exit 1; fi
   grep -qx 'server_names_hash_bucket_size 1024;' "$admin_conf"
   [[ "$(grep -c '^candidate nginx -t -q$' "$test_tmp/services")" == 2 ]]
-  [[ "$(grep -c '^nginx -t -q$' "$test_tmp/services")" == 2 ]]
+  [[ "$(grep -Fxc 'nginx -T -q' "$test_tmp/services")" == 1 ]]
+  [[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 1 ]]
   grep -qx 'systemctl reload nginx' "$test_tmp/services"
 done
 
@@ -988,7 +1085,8 @@ NAMESPACE_MODE=denied
 : >"$test_tmp/services"
 cmd_render
 if grep -q '^server_names_hash_bucket_size ' "$default_conf"; then exit 1; fi
-[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 3 ]]
+[[ "$(grep -Fxc 'nginx -T -q' "$test_tmp/services")" == 1 ]]
+[[ "$(grep -Fxc 'nginx -t -q' "$test_tmp/services")" == 2 ]]
 grep -Fxq 'systemctl reload nginx' "$test_tmp/services"
 NAMESPACE_MODE=isolated
 
@@ -1003,7 +1101,8 @@ cmp "$test_tmp/good-default" "$default_conf"
 [[ "$(stat -c %i "$default_conf")" == "$default_inode" ]]
 grep -qx 'server_names_hash_bucket_size 1024;' "$admin_conf"
 [[ "$(grep -c '^candidate nginx -t -q$' "$test_tmp/services")" == 2 ]]
-[[ "$(grep -c '^nginx -t -q$' "$test_tmp/services")" == 1 ]]
+  [[ "$(grep -Fxc 'nginx -T -q' "$test_tmp/services")" == 1 ]]
+  if grep -Fxq 'nginx -t -q' "$test_tmp/services"; then exit 1; fi
 if grep -q '^systemctl ' "$test_tmp/services"; then exit 1; fi
 ADMIN_HASH_CONF=""
 ADMIN_HASH_VALID=1

@@ -346,7 +346,8 @@ http, tls = [set(block.splitlines()) for block in re.findall(r"server \{\n([^}]+
 assert http == {"    listen 80 default_server;", "    listen [::]:80 default_server;",
                 "    server_name _;", "    return 444;"}
 assert tls == {"    listen 443 ssl http2 default_server;", "    listen [::]:443 ssl http2 default_server;",
-               "    server_name _;", "    ssl_reject_handshake on;", "    return 444;"}
+               "    server_name _;", "    ssl_protocols TLSv1.2 TLSv1.3;",
+               "    ssl_reject_handshake on;", "    return 444;"}
 assert "include" not in config
 PY
 

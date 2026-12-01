@@ -225,6 +225,15 @@ EOF
     systemctl enable --now lpanel-phpmyadmin-recovery.timer
 )
 
+check_phpmyadmin_compatibility() {
+  local renderer="$1/scripts/lpanel-system"
+  # Older renderers had no Lua requirement.
+  if grep -Fxq '# lpanel-phpmyadmin-lua-preflight-v1' "$renderer"; then
+    "$renderer" check-phpmyadmin-lua ||
+      die "release switch deferred to preserve phpMyAdmin; enable libnginx-mod-http-lua and verify nginx with nginx -t"
+  fi
+}
+
 atomic_link() {  # atomic_link TARGET LINKNAME
   ln -sfn "$1" "$2.new" || return 1
   mv -T "$2.new" "$2"
@@ -792,6 +801,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       fi
       return "$switch_status"
     fi
+    check_phpmyadmin_compatibility "$new"
     if [[ ! -x /usr/bin/git ]]; then
       log "installing Git for Laravel recipes"
       apt-get update 8>&- 9>&- \
@@ -998,6 +1008,7 @@ do_rollback() {
     check_queue_worker_compatibility "$prev" || die "target release is incompatible with Laravel queue workers"
     supports_update_license "$prev" || die "target release cannot verify the license at the release switch"
     authorize_release_switch "$cur_ver" "$cur" || return $?
+    check_phpmyadmin_compatibility "$prev"
     db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
     db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
   fi

@@ -9,6 +9,7 @@
 #   lpanel-system recover-nginx [--boot]   restore an interrupted nginx render
 #   lpanel-system remove-vhosts [--purge]   retire panel vhosts during uninstall
 #   lpanel-system check-panel-api VERSION   verify the panel API through local nginx
+#   lpanel-system check-phpmyadmin-lua   verify Lua support for an installed phpMyAdmin
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
 set -Eeuo pipefail
@@ -126,9 +127,10 @@ sys.exit(1)
 ' "$cidrs"
 }
 
-atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
-  python3 -I - "$1" "$2" "$3" <<'CFPY'
+atomic_install() {  # SOURCE TARGET MODE [METADATA_REFERENCE]; fsync and rename in the target directory
+  python3 -I - "$@" <<'CFPY'
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -140,6 +142,9 @@ try:
         os.fchmod(output.fileno(), int(sys.argv[3], 8))
         output.write(source.read_bytes())
         output.flush()
+        if len(sys.argv) == 5:
+            subprocess.run(["cp", "--attributes-only", "--preserve=mode,ownership,xattr",
+                            "--", sys.argv[4], temporary], check=True)
         os.fsync(output.fileno())
     os.replace(temporary, target)
     directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -308,6 +313,7 @@ server {
     listen 443 ssl http2 default_server;
     listen [::]:443 ssl http2 default_server;
     server_name _;
+    ssl_protocols TLSv1.2 TLSv1.3;
     ssl_reject_handshake on;
 }
 EOF
@@ -343,10 +349,26 @@ $(security_headers '$lpanel_panel_referrer_policy')
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
 $(proxy_block /api/)
-$(phpmyadmin_locations)
+$(phpmyadmin_locations "$1")
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
+}
+
+# lpanel-phpmyadmin-lua-preflight-v1
+phpmyadmin_installed() {
+  local current="$PREFIX/tools/phpmyadmin/current"
+  [[ -e "$current" || -L "$current" ]]
+}
+
+nginx_lua_loaded() {
+  grep -E '^[[:blank:]]*load_module[[:blank:]]+[^;[:space:]]*/ngx_http_lua_module\.so[[:blank:]]*;' >/dev/null
+}
+
+cmd_check_phpmyadmin_lua() {
+  if phpmyadmin_installed && ! { nginx -T -q | nginx_lua_loaded; }; then
+    die "installed phpMyAdmin requires a valid nginx config with libnginx-mod-http-lua enabled"
+  fi
 }
 
 phpmyadmin_locations() {
@@ -403,6 +425,12 @@ EOF
         # Finish after the rate limit phase.
         try_files "" =401;
     }
+EOF
+  if [[ "$1" != 1 ]]; then
+    printf '    location @lpanel_phpmyadmin_authorized { return 503; }\n'
+    return
+  fi
+  cat <<'EOF'
     location @lpanel_phpmyadmin_authorized {
         error_log /dev/null crit;
         # An empty key bypasses Nginx limits. Require a verified user ID.
@@ -421,6 +449,24 @@ EOF
         limit_conn_status 429;
         client_max_body_size 16m;
         client_body_timeout 15s;
+        satisfy all;
+        lua_need_request_body off;
+        access_by_lua_block {
+            -- The limits above run before access. Start an independent timer
+            -- before the first body read and terminate the request on expiry.
+            local upload_timeout = 30
+            local deadline = ngx.now() + upload_timeout
+            local timer = ngx.thread.spawn(function()
+                ngx.sleep(upload_timeout)
+                return ngx.exit(ngx.HTTP_REQUEST_TIMEOUT)
+            end)
+            ngx.req.read_body()
+            assert(ngx.thread.kill(timer))
+            -- The read handler can run before an already-due timer callback.
+            if ngx.now() >= deadline then
+                return ngx.exit(ngx.HTTP_REQUEST_TIMEOUT)
+            end
+        }
         root /opt/lpanel/tools/phpmyadmin/current;
         # Use the versioned filename so PHP's caches see an upgrade immediately.
         if (!-f $lpanel_pma_filename) { return 404; }
@@ -438,7 +484,8 @@ session.gc_maxlifetime=3600
 display_errors=Off";
 EOF
   cat <<'EOF'
-        fastcgi_request_buffering off;
+        # Reuse the complete body, including the decoded length of chunked requests.
+        fastcgi_request_buffering on;
         fastcgi_max_temp_file_size 0;
         fastcgi_ignore_client_abort on;
         fastcgi_hide_header Referrer-Policy;
@@ -478,7 +525,7 @@ $(auth_proxy)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)
-$(phpmyadmin_locations)
+$(phpmyadmin_locations "$1")
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
@@ -1038,10 +1085,17 @@ import sys
 from pathlib import Path
 
 config = Path(sys.argv[1]).read_bytes()
-# Tokenize comments, quoted strings and escaped characters so only a real
-# directive is changed. Keep the rest of the file byte for byte.
-pattern = rb'''#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[;{}]|(?:\\.|\$\{[^}]*\}|[^\s;{}'"\\])+'''
-tokens = [match for match in re.finditer(pattern, config, re.DOTALL) if not match[0].startswith(b"#")]
+# nginx recognizes comments, quotes and a closing brace only at a token
+# boundary. For example, an unquoted value of a}b contains no block delimiter.
+pattern = rb'''
+    \#[^\n]*
+  | "(?:\\.|[^"\\])*"
+  | '(?:\\.|[^'\\])*'
+  | [;{}]
+  | (?:\\.|\$\{|[^ \t\r\n;{\\#}'"])(?:\\.|\$\{|[^ \t\r\n;{\\])*
+'''
+tokens = [match for match in re.finditer(pattern, config, re.DOTALL | re.VERBOSE)
+          if not match[0].startswith(b"#")]
 depth = 0
 for index, name in enumerate(tokens):
     if name[0] == b"{":
@@ -1152,13 +1206,20 @@ NGINX_SYSTEM_VHOSTS=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-land
 
 cmd_render() (
   local expected_api_version="${1:-}"
+  local fetched_ranges=""
+  # Activation already holds the lock. On a cache miss, let the scheduled
+  # refresh fetch the ranges instead of waiting on the network during activation.
+  if ! [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]] &&
+      ! cloudflare_cidrs "$CF_CACHE" >/dev/null; then
+    fetched_ranges="$(cloudflare_download)" || fetched_ranges=""
+  fi
   lock_system_config || return 1
   prepare_acme_webroot || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
   local names=("${NGINX_SYSTEM_VHOSTS[@]}")
   local targets=() stage ranges n probe previous_socket generation conflicts
   local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state
-  local main_config main_mode main_changed=0 in_place=0
+  local main_config main_changed=0 in_place=0 pma_upload_deadline=0
   stage="$(mktemp -d)" || return 1
   cleanup_render() {
     local status=0
@@ -1181,20 +1242,27 @@ cmd_render() (
   render_nginx_main "$main_config" >"$stage/nginx.conf" || return 1
   if ! cmp -s "$stage/nginx.conf" "$main_config"; then
     main_changed=1
-    main_mode="$(stat -c '%a' -- "$main_config")" || return 1
+  fi
+  # A render may repair an invalid live config. Keep any warnings emitted
+  # before the change to detect new server name conflicts. For an installed
+  # phpMyAdmin, always require the candidate to validate with Lua enabled.
+  if nginx -T -q 2>"$stage/nginx-before.log" | nginx_lua_loaded || phpmyadmin_installed; then
+    pma_upload_deadline=1
+  else
+    log "phpMyAdmin PHP endpoints disabled: enable libnginx-mod-http-lua and run lpanel-system render"
   fi
   render_default include_hash_bucket >"$stage/lpanel-00-default.conf" || return 1
-  render_panel   >"$stage/lpanel-panel.conf" || return 1
+  render_panel "$pma_upload_deadline" >"$stage/lpanel-panel.conf" || return 1
   render_landing >"$stage/lpanel-landing.conf" || return 1
   render_mail    >"$stage/lpanel-mail.conf" || return 1
-  if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf" || return 1; fi
+  if [[ -n "$ADMIN" ]]; then render_admin "$pma_upload_deadline" >"$stage/lpanel-admin.conf" || return 1; fi
   if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf" || return 1; fi
   if ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
     printf '%s\n' "$ranges" >"$stage/ips" || return 1
     render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf" || return 1
-  elif ranges="$(cloudflare_download)"; then
+  elif [[ -n "$fetched_ranges" ]]; then
     downloaded=1
-    printf '%s\n' "$ranges" >"$stage/ips" || return 1
+    printf '%s\n' "$fetched_ranges" >"$stage/ips" || return 1
     render_cloudflare_realip "$stage/ips" >"$stage/lpanel-00-realip.conf" || return 1
   elif [[ -f "$NGINX_DIR/lpanel-00-realip.conf" ]]; then
     log "Cloudflare ranges unavailable; retaining existing real IP config"
@@ -1211,9 +1279,6 @@ cmd_render() (
   if [[ "$previous_socket" == "$NGINX_PROBE_DIR/probe.sock" ]]; then
     private_state_dir "$NGINX_PROBE_DIR" || return 1
   fi
-  # A render may repair an invalid live config. Use any warnings emitted
-  # before the change to detect new server name conflicts.
-  nginx -t -q 2>"$stage/nginx-before.log" || true
   # A certificate can change in place even when every vhost renders identically.
   generation="$(new_nginx_generation)" || return 1
   render_nginx_probe "$NGINX_PROBE_DIR/probe.sock" "$generation" >"$stage/nginx-probe.conf" || return 1
@@ -1262,7 +1327,7 @@ cmd_render() (
   sync -- "$NGINX_DIR" || return 1
   atomic_install "$stage/nginx-probe.conf" "$NGINX_PROBE_CONFIG" 0644 || return 1
   if [[ $main_changed -eq 1 ]]; then
-    atomic_install "$stage/nginx.conf" "$main_config" "$main_mode" || return 1
+    atomic_install "$stage/nginx.conf" "$main_config" 0600 "$main_config" || return 1
   fi
   if ! nginx -t -q 2>"$stage/nginx-test.log"; then
     # The isolated test already handles an administrator's hash bucket setting.
@@ -1369,6 +1434,7 @@ server {
     listen 443 ssl http2 default_server;
     listen [::]:443 ssl http2 default_server;
     server_name _;
+    ssl_protocols TLSv1.2 TLSv1.3;
     ssl_reject_handshake on;
     return 444;
 }
@@ -1533,7 +1599,8 @@ case "${1:-}" in
     [[ -n "${2:-}" ]] || die "expected panel API version is required"
     verify_panel_api "$2"
     ;;
+  check-phpmyadmin-lua) cmd_check_phpmyadmin_lua ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
