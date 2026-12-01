@@ -1,6 +1,7 @@
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hmac import digest
+from pathlib import Path
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated, Literal
 
@@ -17,7 +18,9 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from lpanel.models import Order, Plan
+from lpanel.agent import AgentClient
+from lpanel.models import Account, Order, Plan
+from lpanel.services import accounts, hosted_config
 from lpanel.services.audit import audit
 
 PlanPeriod = Literal["monthly", "yearly"]
@@ -27,6 +30,7 @@ Slug = Annotated[
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 Amount = Annotated[int, Field(ge=0, le=2**63 - 1)]
+DatabaseUserConnections = Annotated[int, Field(ge=1, le=100)]
 SortOrder = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
 
 
@@ -76,6 +80,7 @@ class PlanCreate(BaseModel):
     bandwidth_gb: Amount
     max_sites: Amount
     max_databases: Amount
+    max_db_user_connections: DatabaseUserConnections = 20
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -94,6 +99,7 @@ class PlanUpdate(BaseModel):
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
+    max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None
     sort_order: SortOrder | SkipJsonSchema[None] = None
@@ -150,15 +156,32 @@ def create_plan(
 
 
 def update_plan(
-    db: Session, plan_id: int, data: PlanUpdate, user_id: int, ip: str
+    db: Session,
+    plan_id: int,
+    data: PlanUpdate,
+    user_id: int,
+    ip: str,
+    *,
+    agent: AgentClient,
+    database_path: Path,
 ) -> Plan | None:
-    with _write_plan(db):
-        plan = db.get(Plan, plan_id)
-        if plan is None:
-            return None
-        for field, value in data.model_dump(exclude_unset=True).items():
-            setattr(plan, field, value)
-        audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
+    update_limits = data.max_db_user_connections is not None
+    with (
+        hosted_config.lock(db, database_path, rebuild=True)
+        if update_limits
+        else nullcontext()
+    ):
+        with _write_plan(db):
+            plan = db.get(Plan, plan_id)
+            if plan is None:
+                return None
+            for field, value in data.model_dump(exclude_unset=True).items():
+                setattr(plan, field, value)
+            audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
+        if update_limits:
+            accounts.apply_database_connection_limits(
+                db, agent, Account.plan_id == plan_id
+            )
     return plan
 
 

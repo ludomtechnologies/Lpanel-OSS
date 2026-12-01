@@ -163,6 +163,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "created_at": plan["created_at"],
             "is_public": False,
             "sort_order": 0,
+            "max_db_user_connections": 20,
         }
         path = f"{ADMIN_PLANS}/{plan['id']}"
         assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == [plan]
@@ -642,11 +643,22 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                     password_hash="unused",
                     name="Client",
                 ),
-                Plan(**{**PLAN_FIELDS, "features": old_features}, id=1, is_public=True),
                 AuditLog(action="plan.delete", target="plan:5", details={}),
             ]
         )
         db.flush()
+        db.execute(
+            text("""
+                INSERT INTO plans (
+                    id, slug, name, description, price_cents, currency, period,
+                    disk_mb, bandwidth_gb, max_sites, max_databases, features, is_public
+                ) VALUES (
+                    1, :slug, :name, :description, :price_cents, :currency, :period,
+                    :disk_mb, :bandwidth_gb, :max_sites, :max_databases, :features, 1
+                )
+                """),
+            {**PLAN_FIELDS, "features": json.dumps(old_features)},
+        )
         db.execute(
             text(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
@@ -664,6 +676,7 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
         assert db.scalars(select(Account.plan_id)).one() == 1
         assert db.scalars(select(Order.plan_id)).one() == 1
         assert db.scalars(select(AuditLog.target)).one() == "plan:5"
+        assert db.get_one(Plan, 1).max_db_user_connections == 20
         replacement = Plan(**{**PLAN_FIELDS, "slug": "replacement"})
         db.add(replacement)
         db.flush()

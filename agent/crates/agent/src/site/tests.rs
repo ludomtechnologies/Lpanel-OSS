@@ -114,7 +114,7 @@ fn original_system_domains(key: &str) -> Result<String, env::VarError> {
     match key {
         "LPANEL_PANEL_DOMAIN" => Ok("panel.example.net".into()),
         "LPANEL_MAIL_HOST" => Ok("mail.example.net".into()),
-        "LPANEL_LANDING_DOMAIN" => Ok("example.net".into()),
+        "LPANEL_LANDING_DOMAIN" => Ok("landing.example.net".into()),
         _ => Err(env::VarError::NotPresent),
     }
 }
@@ -2651,7 +2651,7 @@ async fn alias_replacement_reserves_other_sites_names_and_keeps_a_disabled_vhost
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
-    for invalid in ["EXAMPLE.COM", "www.example.net"] {
+    for invalid in ["EXAMPLE.COM", "www.landing.example.net"] {
         let error = fixture.set_aliases(&[invalid]).await.unwrap_err();
         assert!(matches!(error.code, ErrorCode::Validation), "{error:?}");
     }

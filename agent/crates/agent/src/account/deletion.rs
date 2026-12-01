@@ -7,7 +7,7 @@ use lpanel_proto::validate;
 use serde::{Deserialize, Serialize};
 use tokio::{task::spawn_blocking, time::Instant};
 
-use super::{database, identity};
+use super::{LoginExpiry, database, identity};
 use crate::{
     command::CommandRunner,
     config_txn::ConfigError,
@@ -99,6 +99,33 @@ impl AccountDeletion {
 
     pub(crate) fn has_snapshot(&self) -> bool {
         self.snapshot.is_some()
+    }
+
+    pub(crate) fn validate_expiry(&self, expiry: &LoginExpiry) -> io::Result<()> {
+        if expiry.locks(&self.user, self.owner) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "account deletion has a mismatched login lock",
+            ))
+        }
+    }
+
+    pub(crate) fn keep_original_expiry(&mut self, expiry: &LoginExpiry) -> Result<(), ConfigError> {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot
+                .set_shadow_expiry(expiry.previous())
+                .map_err(|source| Self::passwd_error("preserve original login expiry", source))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verify_workers_stopped(
+        &self,
+        runner: &dyn CommandRunner,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        drain_workers(runner, self.owner.uid, deadline).await
     }
 
     pub(crate) fn rollback_notice(&self) -> Option<String> {
@@ -214,12 +241,12 @@ impl AccountDeletion {
     }
 }
 
-const WORKER_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
-const SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const WORKER_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+const SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 // pgrep/pkill select the real UID, not a caller-provided PID or command
 // name. The UID remains reserved throughout cleanup, including on failure.
-async fn drain_workers(
+pub(crate) async fn drain_workers(
     runner: &dyn CommandRunner,
     uid: u32,
     deadline: Instant,
@@ -258,7 +285,7 @@ async fn drain_workers(
     }
     Err(AccountDeletion::passwd_error(
         "stop account workers",
-        io::Error::other("processes still run as account UID; refusing deletion"),
+        io::Error::other("processes still run as account UID"),
     ))
 }
 
@@ -349,17 +376,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn workers_receive_term_then_kill_for_only_the_account_uid() {
-        let runner = fake(
-            std::iter::repeat_n(0, 31)
-                .chain([0])
-                .chain(std::iter::repeat_n(0, 6))
-                .chain([0, 1]),
-        );
+        let runner = fake([0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let start = Instant::now();
         drain_workers(&runner, 23001, start + Duration::from_secs(60))
             .await
             .unwrap();
-        assert_eq!(Instant::now() - start, Duration::from_secs(35));
+        assert_eq!(Instant::now() - start, Duration::from_secs(4));
         let signals: Vec<_> = runner
             .calls()
             .into_iter()
@@ -375,7 +397,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn term_can_finish_cleanup_without_kill() {
-        let runner = fake(std::iter::repeat_n(0, 31).chain([0, 1]));
+        let runner = fake([0, 0, 0, 0, 1]);
         drain_workers(&runner, 23001, Instant::now() + Duration::from_secs(60))
             .await
             .unwrap();
@@ -390,14 +412,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn surviving_workers_and_probe_errors_prevent_deletion() {
-        let runner = fake(std::iter::repeat_n(0, 45));
+        let runner = fake(std::iter::repeat_n(0, 11));
         let start = Instant::now();
         assert!(
             drain_workers(&runner, 23001, start + Duration::from_secs(60))
                 .await
                 .is_err()
         );
-        assert_eq!(Instant::now() - start, Duration::from_secs(40));
+        assert_eq!(Instant::now() - start, Duration::from_secs(6));
         let runner = fake([2]);
         assert!(
             drain_workers(&runner, 23001, Instant::now() + Duration::from_secs(60))
@@ -419,8 +441,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn short_request_budget_still_allows_term_and_kill() {
-        // Drain probes at 0,1,2,3; TERM probes at 3,4,4.5; KILL then no workers.
-        let runner = fake([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let runner = fake([0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let start = Instant::now();
         drain_workers(&runner, 23001, start + Duration::from_secs(6))
             .await

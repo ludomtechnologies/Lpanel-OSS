@@ -160,7 +160,10 @@ pub(crate) mod test_support {
     use std::{
         collections::{HashSet, VecDeque},
         fs,
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::{
+            fs::{PermissionsExt, symlink},
+            process::ExitStatusExt,
+        },
         path::{Path, PathBuf},
         sync::{Arc, Mutex},
     };
@@ -479,6 +482,14 @@ pub(crate) mod test_support {
             command: &'a Command,
         ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
             Box::pin(async move {
+                if command.program == "/usr/bin/pgrep" {
+                    // The hosted service fixtures never spawn tenant processes.
+                    return Ok(Output {
+                        status: std::process::ExitStatus::from_raw(1 << 8),
+                        stdout: vec![],
+                        stderr: vec![],
+                    });
+                }
                 let output = self.actions.run(command).await?;
                 self.services.applied(command, &output)?;
                 Ok(output)

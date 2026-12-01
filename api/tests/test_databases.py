@@ -130,6 +130,70 @@ def test_restricted_license_blocks_databases_creation(
     assert fake_agent.calls == []
 
 
+def test_plan_changes_and_rebuild_reconcile_database_logins(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    plan = {"create": [], "change": [], "delete": [], "unmanaged": []}
+    for result in (
+        {"user": "other", "max_user_connections": 7},
+        {"user": "other", "max_user_connections": 13},
+        plan,
+        plan,
+        {"user": "other", "max_user_connections": 13},
+    ):
+        fake_agent.queue_result(result)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            path = "/api/admin/plans"
+            for value in (0, 101):
+                rejected = await client.patch(
+                    f"{path}/1", json={"max_db_user_connections": value}
+                )
+                assert rejected.status_code == 422
+            changed = await client.patch(
+                f"{path}/1", json={"max_db_user_connections": 7}
+            )
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["max_db_user_connections"] == 7
+            new = await client.post(
+                path,
+                json={
+                    "slug": "custom",
+                    "name": "Custom",
+                    "price_cents": 0,
+                    "currency": "USD",
+                    "period": "monthly",
+                    "disk_mb": 512,
+                    "bandwidth_gb": 1,
+                    "max_sites": 1,
+                    "max_databases": 1,
+                    "max_db_user_connections": 13,
+                },
+            )
+            assert new.status_code == 201, new.text
+            moved = await client.patch(
+                "/api/admin/accounts/2", json={"plan_id": new.json()["id"]}
+            )
+            assert moved.status_code == 200, moved.text
+            rebuild = "/api/admin/system/rebuild"
+            assert (await client.post(rebuild, json={"dry_run": True})).json() == plan
+            assert (await client.post(rebuild)).json() == plan
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "db.set_connection_limit",
+        "db.set_connection_limit",
+        "system.rebuild",
+        "system.rebuild",
+        "db.set_connection_limit",
+    ]
+    for index, limit in [(0, 7), (1, 13), (4, 13)]:
+        params = fake_agent.calls[index]["params"].copy()
+        assert isinstance(params.pop("dispatch_deadline_ns"), int)
+        assert params == {"user": "other", "max_user_connections": limit}
+
+
 def test_database_lifecycle(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
@@ -200,6 +264,7 @@ def test_database_lifecycle(
         expected = {"user": "tenant", **PAIR}
         if credential is not None:
             expected["password"] = credential
+            expected["max_user_connections"] = 20
         if call["op"] == "db.create":
             request_id = params.pop("request_id")
             assert isinstance(request_id, str) and re.fullmatch(

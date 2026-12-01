@@ -16,6 +16,8 @@ PREFIX=/opt/lpanel
 ETC=/etc/lpanel
 SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
+PHP_DIR=/etc/php
+PHP_FPM_BIN_DIR=/usr/sbin
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
 export UV_CACHE_DIR=/var/cache/lpanel/uv
@@ -76,6 +78,64 @@ previous_dir() { readlink -f "$PREFIX/previous" 2>/dev/null || true; }
 atomic_link() {  # atomic_link TARGET LINKNAME
   ln -sfn "$1" "$2.new" || return 1
   mv -T "$2.new" "$2"
+}
+
+verify_php_stop_policy() {
+  local properties
+  properties="$(systemctl show --property=TimeoutStopUSec,KillMode,SendSIGKILL,FinalKillSignal -- "$1")" || return 1
+  grep -Fxq 'TimeoutStopUSec=10s' <<<"$properties" &&
+    grep -Fxq 'KillMode=control-group' <<<"$properties" &&
+    grep -Fxq 'SendSIGKILL=yes' <<<"$properties" &&
+    grep -Exq 'FinalKillSignal=(9|SIGKILL)' <<<"$properties"
+}
+
+install_php_stop_policy() (
+  local unit="$1" dir="$SYSTEMD_DIR/$1.d" target work
+  target="$dir/50-lpanel.conf"
+  install -d -m 0755 "$dir" || return 1
+  work="$(mktemp -d "$dir/.lpanel-stop.XXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  # Keep in sync with the agent's templates/php-fpm-stop.conf.
+  cat >"$work/new" <<'EOF' || return 1
+# Managed by Lpanel
+[Service]
+TimeoutStopSec=10s
+KillMode=control-group
+SendSIGKILL=yes
+FinalKillSignal=SIGKILL
+EOF
+  if cmp -s "$work/new" "$target"; then
+    verify_php_stop_policy "$unit" && return 0
+    systemctl daemon-reload && verify_php_stop_policy "$unit"
+    return
+  fi
+  if [[ -e "$target" || -L "$target" ]]; then
+    [[ -f "$target" && ! -L "$target" ]] || return 1
+    cp -a -- "$target" "$work/previous" || return 1
+  fi
+  chmod 0644 "$work/new" && sync -- "$work/new" || return 1
+  if mv -T -- "$work/new" "$target" && sync -- "$dir" &&
+      systemctl daemon-reload && verify_php_stop_policy "$unit"; then
+    return 0
+  fi
+  if [[ -e "$work/previous" ]]; then
+    mv -T -- "$work/previous" "$target" || return 1
+  else
+    rm -f -- "$target" || return 1
+  fi
+  sync -- "$dir" && systemctl daemon-reload || log "could not restore the previous unit state for $unit"
+  return 1
+)
+
+install_php_stop_policies() {
+  local fpm version
+  for fpm in "$PHP_DIR"/*/fpm; do
+    [[ -d "$fpm" ]] || continue
+    version="${fpm%/fpm}"
+    version="${version##*/}"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+$ && -x "$PHP_FPM_BIN_DIR/php-fpm$version" ]] || continue
+    install_php_stop_policy "php$version-fpm.service" || { log "could not verify PHP-FPM stop policy for $version"; return 1; }
+  done
 }
 
 # Use the same check before database work and immediately before the rename.
@@ -589,6 +649,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   chmod -R go-w "$new"
   if [[ "$ROLE" == panel ]]; then
     build_venv "$new"
+    install_php_stop_policies || die "could not configure PHP-FPM units"
     retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
   fi
 
@@ -742,6 +803,7 @@ do_rollback() {
 
   log "rolling back $cur_ver -> $prev_ver"
   if [[ "$ROLE" == panel ]]; then
+    install_php_stop_policies || die "could not configure PHP-FPM units"
     retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
     if [[ $RESTORE_DB -eq 1 ]]; then
       dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"

@@ -167,7 +167,7 @@ pub(super) async fn check_uninstalled_version(
         program: b"/usr/bin/systemctl".to_vec(),
         unit: format!("php{version}-fpm.service"),
         was_active: None,
-        timeout: crate::site::php_command("show", version).timeout,
+        timeout: super::PHP_SERVICE_TIMEOUT,
     };
     // Account sockets are shared across PHP versions. Check whether this
     // specific unit has a master or a pending job before removing its files.

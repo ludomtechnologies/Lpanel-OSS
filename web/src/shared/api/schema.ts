@@ -1242,6 +1242,8 @@ export interface components {
             is_public: boolean;
             /** Max Databases */
             max_databases: number;
+            /** Max Db User Connections */
+            max_db_user_connections: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -1857,6 +1859,11 @@ export interface components {
             is_public?: boolean;
             /** Max Databases */
             max_databases: number;
+            /**
+             * Max Db User Connections
+             * @default 20
+             */
+            max_db_user_connections?: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -1953,6 +1960,8 @@ export interface components {
             is_public?: boolean;
             /** Max Databases */
             max_databases?: number;
+            /** Max Db User Connections */
+            max_db_user_connections?: number;
             /** Max Sites */
             max_sites?: number;
             /** Name */

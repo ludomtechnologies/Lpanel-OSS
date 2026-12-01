@@ -78,10 +78,10 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async plans(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/plans', { signal }))
     },
-    async createPlan(body: AdminSchema['PlanInput']) {
+    async createPlan(body: AdminSchema['PlanCreate']) {
       return responseData(await api.POST('/api/admin/plans', { body }))
     },
-    async updatePlan(id: number, body: AdminSchema['PlanInput']) {
+    async updatePlan(id: number, body: AdminSchema['PlanUpdate']) {
       return responseData(await api.PATCH('/api/admin/plans/{id}', { params: { path: { id } }, body }))
     },
     async deletePlan(id: number) {

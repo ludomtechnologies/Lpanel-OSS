@@ -38,7 +38,7 @@ const SOCKET: &str = "/run/php/lpanel-pma.sock";
 const STORAGE_UNIT: &str = "lpanel-phpmyadmin-storage.service";
 const UNMOUNT_UNIT: &str = "lpanel-phpmyadmin-storage-rollback.service";
 const POOL_MARKER: &[u8] = b"; Managed by Lpanel (phpMyAdmin)\n";
-const POOL: &str = include_str!("../templates/phpmyadmin-pool.conf");
+pub(crate) const POOL: &str = include_str!("../templates/phpmyadmin-pool.conf");
 const CONFIG: &str = include_str!("../templates/phpmyadmin-config.php");
 const MAX_ARCHIVE_SIZE: u64 = 32 * 1024 * 1024;
 // The wire request is small, but its vendor download has a separate I/O budget.
@@ -698,6 +698,16 @@ async fn pool_transaction(ops: &Operations, deadline: Instant) -> Result<ConfigT
         .map_err(fs_error)?;
     txn.require_active_services();
     Ok(txn)
+}
+
+pub(crate) fn managed_pool_update(fs: &FsRoot) -> Result<Option<PathBuf>, ResponseError> {
+    if fs.current_phpmyadmin_version().map_err(fs_error)?.is_some()
+        && let Some((version, PoolConfig::Managed)) = configured_pool(fs)?
+        && php_binary_exists(fs, &version)?
+    {
+        return Ok(Some(pool_config_path(&version)));
+    }
+    Ok(None)
 }
 
 #[derive(PartialEq)]

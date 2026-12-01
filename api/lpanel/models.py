@@ -142,6 +142,7 @@ class Plan(Base):
     bandwidth_gb: Mapped[int]
     max_sites: Mapped[int]
     max_databases: Mapped[int]
+    max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
     features: Mapped[list[str]] = mapped_column(JSON, default=list)
     is_public: Mapped[bool] = mapped_column(server_default="0")
     sort_order: Mapped[int] = mapped_column(server_default="0")

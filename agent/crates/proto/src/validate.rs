@@ -659,7 +659,9 @@ pub fn domain_with_env(
         };
         let reserved = normalize_system_domain(&configured).map_err(|_| config_error())?;
         if name == reserved
-            || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(&reserved))
+            || name
+                .strip_suffix(&reserved)
+                .is_some_and(|prefix| prefix.ends_with('.'))
         {
             return Err(invalid("domain: reserved system domain"));
         }
@@ -792,6 +794,37 @@ pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError>
 pub struct DbIdentity<'a> {
     pub name: &'a str,
     pub db_user: &'a str,
+}
+
+pub const DEFAULT_DB_USER_CONNECTIONS: u16 = 20;
+
+pub fn db_user_connections_param(
+    params: &Map<String, Value>,
+) -> Result<Option<u16>, ResponseError> {
+    params
+        .get("max_user_connections")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|limit| (1..=100).contains(limit))
+                .map(|limit| limit as u16)
+                .ok_or_else(|| invalid("max_user_connections: expected an integer from 1 to 100"))
+        })
+        .transpose()
+}
+
+pub fn db_connection_limit_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, u16), ResponseError> {
+    if params.len() != 2 {
+        return Err(invalid(
+            "expected only user and max_user_connections parameters",
+        ));
+    }
+    let limit = db_user_connections_param(params)?
+        .ok_or_else(|| invalid("expected a max_user_connections parameter"))?;
+    Ok((account_user_param(params, passwd_path)?, limit))
 }
 
 pub fn db_create_params<'a>(

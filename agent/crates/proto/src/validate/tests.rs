@@ -183,7 +183,7 @@ fn system_domain_env(key: &str) -> Result<String, env::VarError> {
 }
 
 #[test]
-fn domains_reserve_each_configured_system_name_and_the_landing_alias() {
+fn domains_reserve_configured_system_names_and_their_subdomains() {
     for value in [
         "ADMIN.EXAMPLE.ORG",
         "panel.example.org",
@@ -192,13 +192,18 @@ fn domains_reserve_each_configured_system_name_and_the_landing_alias() {
         "xn--bcher-kva.example",
         "WWW。BÜCHER.EXAMPLE",
         "www.xn--bcher-kva.example",
+        "deep.sub.admin.example.org",
+        "shop.panel.example.org",
+        "www.mail.example.org",
+        "shop.xn--bcher-kva.example",
+        "shop.account.example.org",
     ] {
         assert_invalid(domain_with_env(value, system_domain_env), value);
     }
     for value in [
         "example.org",
-        "shop.xn--bcher-kva.example",
-        "www.mail.example.org",
+        "notpanel.example.org",
+        "panel.example.org.other.example",
     ] {
         assert_eq!(domain_with_env(value, system_domain_env).unwrap(), value);
     }

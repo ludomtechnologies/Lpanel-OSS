@@ -81,7 +81,7 @@ Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `comma
 ## Validation rules (`agent/crates/proto/src/validate.rs`)
 
 - **username:** `^[a-z][a-z0-9]{2,31}$`. Not a reserved or system name (root, admin, www-data, nginx, mysql, lpanel, postfix, anything already in `/etc/passwd` with uid < 1000).
-- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. **Never** one of the system domains (read from `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, plus `LPANEL_ACCOUNT_PORTAL_DOMAIN` when configured) or `www.<landing>`.
+- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. System domains and their subdomains are reserved (read from `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, plus `LPANEL_ACCOUNT_PORTAL_DOMAIN` when configured).
 - **php version:** must be one of the versions found installed under `/etc/php/*/fpm`.
 - **db name / db user:** `^<user>_[a-z0-9]{1,16}$` (always prefixed with the account name), ≤ 64 characters.
 - **password (db):** 16–128 characters, printable ASCII, no quotes or backslashes.
@@ -481,7 +481,7 @@ Added in M12–M17:
   nginx checks the client-panel session before applying shared PHP request and connection limits. Denied requests have a separate, stricter per-IP rate limit. The pool uses a private tmpfs capped at 64 MiB and 4,096 inodes for sessions and temporary files. The sealed backing directory denies the worker access if the mount is unavailable after activation.
 
 - [ ] **T13.2 Single sign-on**
-  An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
+  An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<32 random hex digits>`@`localhost` with the same grants as the database's user, `MAX_USER_CONNECTIONS 2` and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
   *Done when:* tests show a client token can't open another client's database, and a token works once only.
 
 - [x] **T13.3 Keep phpMyAdmin updated**
@@ -519,6 +519,9 @@ Added in M12–M17:
 - [x] **H1 Agent follow-up hardening**
   Resolve the open P2/P3 items under "## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
   *Done when:* every agent follow-up is resolved with a test or explicitly deferred with a reason; full checks pass.
+
+- [x] **H1a Independent agent security review fixes**
+  Bound PHP-FPM stop and recovery, apply plan-driven MariaDB connection limits, limit phpMyAdmin requests by authenticated user, reserve system subdomains, and stop account processes on suspension and deletion.
 
 - [ ] **H2a API hardening: auth, signup, orders, mail, licensing**
   Resolve the open P2/P3 items under "## Follow-ups" for `api/lpanel` auth, sessions, signup, orders, mailer and license code (routers/auth.py, routers/public, services/auth.py, signup, orders, mailer, license/). Mark each "(resolved in H2a)" or leave it open with a reason.
@@ -659,6 +662,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+
+- (from Claude review, H1a) P2 — Tenant databases are not counted against disk quota; one tenant can fill the disk holding `/var/lib/mysql`. Needs a design decision (size monitor + write-lock over quota, or per-account storage).
 
 - (from licensing merge) Decision needed: manual `lpanel-update --rollback` currently requires an active/grace license (lpanel-activate ~697/725); automatic rollback after a failed switch is unaffected. LICENSING.md blocks "panel updates" when restricted; decide whether rollback to the previous release counts as recovery and should be allowed.
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.

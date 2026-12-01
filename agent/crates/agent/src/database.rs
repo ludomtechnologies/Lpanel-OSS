@@ -89,6 +89,7 @@ pub(crate) enum Action {
     SetPassword,
     List,
     Reconcile,
+    SetConnectionLimit,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -109,11 +110,12 @@ impl CleanupProgress {
 }
 
 enum Request {
-    Create(Names, Zeroizing<String>, Option<String>),
+    Create(Names, Zeroizing<String>, Option<String>, u16),
     Delete(Names, Option<String>),
-    SetPassword(Names, Zeroizing<String>),
+    SetPassword(Names, Zeroizing<String>, Option<u16>),
     List,
     Reconcile(Names, Option<String>),
+    SetConnectionLimit(u16),
 }
 
 #[derive(serde::Serialize)]
@@ -165,8 +167,15 @@ pub(crate) async fn dispatch(
             None => deadline,
         }
     };
-    let params = &params;
     let passwd = ops.fs.system_path("/etc/passwd");
+    let connection_limit = if matches!(action, Action::Create | Action::SetPassword) {
+        let limit = validate::db_user_connections_param(&params)?;
+        params.remove("max_user_connections");
+        limit
+    } else {
+        None
+    };
+    let params = &params;
     let request = match action {
         Action::Create => {
             let (db, password, id) = validate::db_create_params(params, &passwd)?;
@@ -174,6 +183,7 @@ pub(crate) async fn dispatch(
                 db.into(),
                 Zeroizing::new(password.to_owned()),
                 id.map(str::to_owned),
+                connection_limit.unwrap_or(validate::DEFAULT_DB_USER_CONNECTIONS),
             )
         }
         Action::Delete => {
@@ -182,12 +192,20 @@ pub(crate) async fn dispatch(
         }
         Action::SetPassword => {
             let (db, password) = validate::db_set_password_params(params, &passwd)?;
-            Request::SetPassword(db.into(), Zeroizing::new(password.to_owned()))
+            Request::SetPassword(
+                db.into(),
+                Zeroizing::new(password.to_owned()),
+                connection_limit,
+            )
         }
         Action::List => Request::List,
         Action::Reconcile => {
             let (db, id) = validate::db_receipt_params(params, &passwd)?;
             Request::Reconcile(db.into(), id.map(str::to_owned))
+        }
+        Action::SetConnectionLimit => {
+            let (_, limit) = validate::db_connection_limit_params(params, &passwd)?;
+            Request::SetConnectionLimit(limit)
         }
     };
     let user = if matches!(request, Request::List) {
@@ -236,14 +254,15 @@ async fn run_request(
 ) -> Result<Value, ResponseError> {
     recover_pending(fs, session, user).await?;
     match request {
-        Request::Create(db, password, id) => {
-            create_database(
+        Request::Create(db, password, id, limit) => {
+            create_database_with_limit(
                 fs,
                 session,
                 &db.identity(),
                 &password,
                 id.as_deref(),
                 deadline,
+                limit,
             )
             .await?;
             Ok(json!(db))
@@ -252,8 +271,8 @@ async fn run_request(
             delete_database(fs, session, &db.identity(), id.as_deref(), deadline).await?;
             Ok(json!({"deleted": true}))
         }
-        Request::SetPassword(db, password) => {
-            set_password(session, &db.identity(), &password, deadline).await?;
+        Request::SetPassword(db, password, limit) => {
+            set_password_with_limit(session, &db.identity(), &password, deadline, limit).await?;
             Ok(json!(db))
         }
         Request::List => {
@@ -264,6 +283,10 @@ async fn run_request(
             check_deadline(deadline)?;
             let created = reconcile(fs, session, &db.identity(), id.as_deref(), deadline).await?;
             Ok(json!({"name": db.name, "db_user": db.db_user, "created": created}))
+        }
+        Request::SetConnectionLimit(limit) => {
+            reconcile_connection_limit(session, user, limit, deadline).await?;
+            Ok(json!({"user": user, "max_user_connections": limit}))
         }
     }
 }
@@ -456,13 +479,14 @@ async fn reconcile_orphaned_login(
     Ok(false)
 }
 
-async fn create_database(
+async fn create_database_with_limit(
     fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
     password: &str,
     request_id: Option<&str>,
     deadline: Instant,
+    limit: u16,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     check_effective_grants(session, db).await?;
@@ -479,6 +503,7 @@ async fn create_database(
             && is_paired(session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
+            set_connection_limit(session, db.db_user, limit).await?;
             return Ok(());
         }
         return Err(ResponseError::new(
@@ -526,7 +551,7 @@ async fn create_database(
     let user = local_user(db.db_user);
     let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
     let create_login = Zeroizing::new(format!(
-        "CREATE USER {user} IDENTIFIED BY {} ACCOUNT LOCK",
+        "CREATE USER {user} IDENTIFIED BY {} WITH MAX_USER_CONNECTIONS {limit} ACCOUNT LOCK",
         password.as_str()
     ));
     if let Err(error) = session.execute(&create_login).await {
@@ -680,11 +705,12 @@ async fn finish_delete(
     drop_login(session, db.db_user).await
 }
 
-async fn set_password(
+async fn set_password_with_limit(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
     password: &str,
     deadline: Instant,
+    limit: Option<u16>,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
     if !schema_exists(session, db).await? || !login_exists(session, db).await? {
@@ -700,6 +726,10 @@ async fn set_password(
         ));
     }
     check_deadline(deadline)?;
+    if let Some(limit) = limit {
+        set_connection_limit(session, db.db_user, limit).await?;
+        check_deadline(deadline)?;
+    }
     let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
     let sql = Zeroizing::new(format!(
         "SET PASSWORD FOR {} = PASSWORD({})",
@@ -710,6 +740,42 @@ async fn set_password(
         .execute(&sql)
         .await
         .map_err(|error| sql_error("change database password", &error))
+}
+
+async fn set_connection_limit(
+    session: &mut impl SqlSession,
+    login: &str,
+    limit: u16,
+) -> Result<(), ResponseError> {
+    session
+        .execute(&format!(
+            "ALTER USER {} WITH MAX_USER_CONNECTIONS {limit}",
+            local_user(login)
+        ))
+        .await
+        .map_err(|error| sql_error("set database user connection limit", &error))
+}
+
+async fn reconcile_connection_limit(
+    session: &mut impl SqlSession,
+    user: &str,
+    limit: u16,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    check_deadline(deadline)?;
+    let managed = managed_name("User", user);
+    let rows = session
+        .names(&format!(
+            "SELECT 'login', User FROM mysql.global_priv WHERE Host = 'localhost' AND {managed}"
+        ))
+        .await
+        .map_err(|error| sql_error("inspect account database logins", &error))?;
+    for (_, login) in rows {
+        check_deadline(deadline)?;
+        validate::db_identifier(user, &login).map_err(|_| invalid_inventory())?;
+        set_connection_limit(session, &login, limit).await?;
+    }
+    Ok(())
 }
 
 fn namespace(column: &str, user: &str) -> String {

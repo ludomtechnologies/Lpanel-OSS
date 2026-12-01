@@ -359,13 +359,15 @@ for zone in \
   'limit_req_zone $binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;' \
   'limit_req_zone $binary_remote_addr zone=lpanel_pma_denied_rate:1m rate=1r/s;' \
   'limit_req_zone $server_name zone=lpanel_pma_rate:1m rate=20r/s;' \
+  'limit_req_zone $lpanel_pma_user zone=lpanel_pma_user_rate:1m rate=2r/s;' \
   'limit_conn_zone $binary_remote_addr zone=lpanel_pma_ip_conn:1m;' \
+  'limit_conn_zone $lpanel_pma_user zone=lpanel_pma_user_conn:1m;' \
   'limit_conn_zone $server_name zone=lpanel_pma_conn:1m;'; do
   grep -Fxq "$zone" "$panel_conf"
 done
 auth_location="$(sed -n '/^    location = \/_lpanel_phpmyadmin_auth {$/,/^    }$/p' "$panel_conf")"
 for directive in \
-  'internal;' 'proxy_pass http://unix:/run/lpanel-api/proxy.sock:/api/client/me;' \
+  'internal;' 'proxy_pass http://unix:/run/lpanel-api/proxy.sock:/api/client/phpmyadmin/auth;' \
   'proxy_method GET;' 'proxy_pass_request_body off;' 'proxy_cache off;' \
   'proxy_set_header Host $host;' 'proxy_set_header Cookie $http_cookie;'; do
   grep -Fxq "        $directive" <<<"$auth_location"
@@ -374,6 +376,7 @@ php_location="$(sed -n '/^        location .*?<pma_script>/,/^        }$/p' "$pa
 grep -Fq 'index\.php|url\.php|js/messages\.php|lpanel-signon\.php' <<<"$php_location"
 for directive in \
   'set $pma_entry $pma_script;' 'satisfy all;' 'auth_request /_lpanel_phpmyadmin_auth;' \
+  'auth_request_set $lpanel_pma_user $upstream_http_x_lpanel_pma_user;' \
   'error_page 401 403 = @lpanel_phpmyadmin_denied;' \
   'try_files "" @lpanel_phpmyadmin_authorized;'; do
   grep -Fxq "            $directive" <<<"$php_location"
@@ -390,9 +393,12 @@ fi
 authorized_location="$(sed -n '/^    location @lpanel_phpmyadmin_authorized {$/,/^    }$/p' "$panel_conf")"
 [[ "$(grep -Fc 'fastcgi_pass unix:/run/php/lpanel-pma.sock;' "$panel_conf")" == 1 ]]
 for directive in \
+  'if ($lpanel_pma_user = "") { return 403; }' \
   'limit_req zone=lpanel_pma_ip_rate burst=10 nodelay;' \
   'limit_req zone=lpanel_pma_rate burst=20 nodelay;' \
-  'limit_conn lpanel_pma_ip_conn 2;' 'limit_conn lpanel_pma_conn 4;' \
+  'limit_req zone=lpanel_pma_user_rate burst=8 nodelay;' \
+  'limit_conn lpanel_pma_user_conn 2;' \
+  'limit_conn lpanel_pma_ip_conn 8;' 'limit_conn lpanel_pma_conn 12;' \
   'limit_req_log_level notice;' 'limit_conn_log_level notice;' \
   'limit_req_status 429;' 'limit_conn_status 429;' \
   'fastcgi_param SCRIPT_FILENAME $realpath_root/$pma_entry;' \

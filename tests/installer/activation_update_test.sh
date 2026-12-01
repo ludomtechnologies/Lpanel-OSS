@@ -39,6 +39,8 @@ for release in "$old" "$new"; do
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
+      -e "s|^PHP_DIR=.*|PHP_DIR=$test_root/etc/php|" \
+      -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$test_root/bin|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
@@ -145,6 +147,17 @@ cat >"$test_root/bin/systemctl" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
 case "$*" in
+  'show --property=TimeoutStopUSec,KillMode,SendSIGKILL,FinalKillSignal -- php'*-fpm.service)
+    unit="${!#}"
+    if [[ -f "$ACTIVATION_TEST_ROOT/refuse-php-stop-policy" ]]; then
+      printf 'TimeoutStopUSec=90s\nKillMode=control-group\nSendSIGKILL=yes\nFinalKillSignal=9\n'
+    else
+      awk -F= '
+        $1 == "TimeoutStopSec" { print "TimeoutStopUSec=" $2 }
+        $1 == "FinalKillSignal" && $2 == "SIGKILL" { print "FinalKillSignal=9" }
+        $1 == "KillMode" || $1 == "SendSIGKILL" { print }
+      ' "$ACTIVATION_TEST_ROOT/systemd/$unit.d/50-lpanel.conf"
+    fi ;;
   'show --property=ActiveState --value nginx') printf 'active\n' ;;
   'is-active --quiet nginx'|'stop nginx') ;;
   daemon-reload)
@@ -436,6 +449,26 @@ if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; 
 [[ ! -e "$test_root/nginx.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 : >"$test_root/systemctl.calls"
 
+# PHP-FPM is inventoried by configuration and executable path. The stub
+# executables must never be invoked by activation.
+for php in 8.3 8.4; do
+  mkdir -p "$test_root/etc/php/$php/fpm"
+  printf '#!/bin/false\n' >"$test_root/bin/php-fpm$php"
+  chmod +x "$test_root/bin/php-fpm$php"
+done
+mkdir -p "$test_root/etc/php/8.2/fpm"
+php_unit="$test_root/systemd/php8.3-fpm.service.d/50-lpanel.conf"
+mkdir -p "${php_unit%/*}"
+printf '[Service]\nTimeoutStopSec=90s\n' >"$php_unit"
+cp "$php_unit" "$test_root/prior-php-unit"
+touch "$test_root/refuse-php-stop-policy"
+if activate "$new" >"$test_root/php-failure" 2>&1; then exit 1; fi
+grep -Fq 'could not verify PHP-FPM stop policy for 8.3' "$test_root/php-failure"
+cmp "$php_unit" "$test_root/prior-php-unit"
+[[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+rm "$test_root/refuse-php-stop-policy"
+: >"$test_root/systemctl.calls"
+
 # Simulate an upgrade from a release that shipped the retired maintenance units.
 for retired in lpanel-phpmyadmin-update.{timer,service}; do
   touch "$old/packaging/systemd/panel/$retired" "$test_root/systemd/$retired" "$test_root/active/$retired"
@@ -445,6 +478,11 @@ touch "$test_root/enabled/lpanel-phpmyadmin-update.timer"
   flock -n 8
   ACTIVATION_TEST_EXPECT_LICENSE_LOCK=yes activate --update-lock-held "$new"
 ) 8<"$state/transactions"
+for php in 8.3 8.4; do
+  cmp "$ROOT/agent/crates/agent/templates/php-fpm-stop.conf" "$test_root/systemd/php$php-fpm.service.d/50-lpanel.conf"
+  grep -Fqx "show --property=TimeoutStopUSec,KillMode,SendSIGKILL,FinalKillSignal -- php$php-fpm.service" "$test_root/systemctl.calls"
+done
+[[ ! -e "$test_root/systemd/php8.2-fpm.service.d" ]]
 assert_retired_phpmyadmin_units() {
   local unit
   for unit in lpanel-phpmyadmin-update.{timer,service}; do
@@ -471,7 +509,8 @@ grep -Fxq 'After=lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-p
 grep -Fxq 'After=network.target mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 [[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
-[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\ndaemon-reload\nrestart nginx' ]]
+[[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == \
+   $'daemon-reload\ndaemon-reload\ndaemon-reload\ndaemon-reload\nrestart nginx' ]]
 (
   flock -n 8
   "$test_root/usr/local/sbin/lpanel-system" recover-nginx --boot 8<&-

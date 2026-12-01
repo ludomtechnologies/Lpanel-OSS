@@ -3,9 +3,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
+from lpanel.agent import AgentError
 from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Plan, User
 from lpanel.routers.dependencies import (
+    Agent,
+    DatabasePath,
     Db,
     LicenseRestrictionResponse,
     client_ip,
@@ -13,7 +16,7 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.routers.plans import PublicPlanView
-from lpanel.services import plans
+from lpanel.services import hosted_config, plans
 
 router = APIRouter(prefix="/plans")
 PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -22,6 +25,7 @@ AdminUser = Annotated[User, Depends(require_admin)]
 
 class AdminPlanView(PublicPlanView):
     id: int
+    max_db_user_connections: int
     is_public: bool
     sort_order: int
     created_at: datetime
@@ -59,12 +63,28 @@ def create_plan(
 
 @router.patch("/{id}", max_body_size=PLAN_BODY_LIMIT)
 def update_plan(
-    id: PlanId, data: plans.PlanUpdate, request: Request, db: Db, user: AdminUser
+    id: PlanId,
+    data: plans.PlanUpdate,
+    request: Request,
+    db: Db,
+    user: AdminUser,
+    agent: Agent,
+    database_path: DatabasePath,
 ) -> AdminPlanView:
     try:
-        plan = plans.update_plan(db, id, data, user.id, client_ip(request))
-    except plans.PlanConflict as exc:
+        plan = plans.update_plan(
+            db,
+            id,
+            data,
+            user.id,
+            client_ip(request),
+            agent=agent,
+            database_path=database_path,
+        )
+    except (plans.PlanConflict, hosted_config.HostedConfigConflict) as exc:
         raise HTTPException(409, str(exc)) from exc
+    except AgentError as exc:
+        raise HTTPException(502, str(exc)) from exc
     if plan is None:
         raise HTTPException(404, "Plan not found.")
     return AdminPlanView.model_validate(plan)

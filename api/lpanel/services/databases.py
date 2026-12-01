@@ -22,8 +22,8 @@ from lpanel.agent import (
     AgentValidationError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Account, Database
-from lpanel.services import accounts, client_budgets
+from lpanel.models import Account, Database, Plan
+from lpanel.services import accounts, client_budgets, hosted_config
 from lpanel.services.audit import audit
 
 _SUFFIX = re.compile(r"[a-z0-9]{1,16}")
@@ -68,8 +68,11 @@ def _lock_database(
         account_id = db.scalar(query)
         if account_id is None:
             raise DatabaseNotFound("Database not found.")
-    with accounts.lock_existing(
-        db, database_path, account_id, owner_user_id=owner_user_id
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(
+            db, database_path, account_id, owner_user_id=owner_user_id
+        ),
     ):
         yield account_id
 
@@ -157,6 +160,7 @@ def _apply(
     *,
     previous: dict[str, JsonValue] | None,
     password: str | None = None,
+    max_user_connections: int | None = None,
 ) -> None:
     assert database.pending_operation is not None
     params: dict[str, JsonValue] = {
@@ -167,6 +171,8 @@ def _apply(
     }
     if password is not None:
         params["password"] = password
+    if max_user_connections is not None:
+        params["max_user_connections"] = max_user_connections
     if (request_id := _create_request_id(database.pending_operation)) is not None:
         params["request_id"] = request_id
     try:
@@ -226,8 +232,11 @@ def create(
 ) -> tuple[Database, str | None]:
     _check_password(password)
     generated = password is None
-    with accounts.lock_existing(
-        db, database_path, account_id, owner_user_id=owner_user_id
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(
+            db, database_path, account_id, owner_user_id=owner_user_id
+        ),
     ):
         with write_transaction(db):
             account = accounts.get(db, account_id, owner_user_id=owner_user_id)
@@ -235,6 +244,9 @@ def create(
             if account.status == "suspended":
                 raise DatabaseConflict("Reactivate the account to create a database.")
             username = account.username
+            max_user_connections = db.get_one(
+                Plan, account.plan_id
+            ).max_db_user_connections
             _check_identifier(name, username)
             _check_identifier(db_user, username)
 
@@ -305,6 +317,7 @@ def create(
             username,
             previous=previous,
             password=password,
+            max_user_connections=max_user_connections,
         )
 
         with write_transaction(db):
@@ -429,6 +442,9 @@ def set_password(
             username = account.username
             previous = database.pending_operation
             _record_operation(database, "set_password", agent)
+            max_user_connections = db.get_one(
+                Plan, account.plan_id
+            ).max_db_user_connections
             _audit(db, database, "set_password_requested", user_id, ip)
 
         _apply(
@@ -439,6 +455,7 @@ def set_password(
             username,
             previous=previous,
             password=password,
+            max_user_connections=max_user_connections,
         )
 
         with write_transaction(db):

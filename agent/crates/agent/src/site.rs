@@ -1037,7 +1037,11 @@ fn apply_php_pool(
 
 pub(crate) fn php_command(operation: &str, php: &str) -> Command {
     let unit = format!("php{php}-fpm.service");
-    Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "--", &unit])
+    let timeout = match operation {
+        "start" | "stop" | "restart" | "reload" => crate::config_txn::PHP_SERVICE_TIMEOUT,
+        _ => CONFIG_TIMEOUT,
+    };
+    Command::new("/usr/bin/systemctl", timeout).args([operation, "--", &unit])
 }
 
 pub(crate) fn agent_owner() -> Owner {

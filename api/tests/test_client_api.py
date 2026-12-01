@@ -132,6 +132,24 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
     return app
 
 
+def test_phpmyadmin_auth_uses_the_authenticated_user_across_sessions(
+    app: FastAPI,
+) -> None:
+    endpoint = BASE + "/phpmyadmin/auth"
+    with TestClient(app, base_url=ORIGIN) as browser:
+        denied = browser.get(endpoint, headers={"X-Lpanel-Pma-User": "2"})
+        assert denied.status_code == 401
+        assert "X-Lpanel-Pma-User" not in denied.headers
+        for session, user in [("alice", "1"), ("other", "1"), ("bob", "2")]:
+            response = browser.get(
+                endpoint, headers={**headers(session), "X-Lpanel-Pma-User": "99"}
+            )
+            assert response.status_code == 204
+            assert response.headers["X-Lpanel-Pma-User"] == user
+    with TestClient(app, base_url="https://admin.example.test") as browser:
+        assert browser.get(endpoint, headers=headers("admin")).status_code == 403
+
+
 @pytest.mark.parametrize("restricted", [False, True])
 def test_every_client_resource_route_hides_other_clients(
     app: FastAPI, fake_agent: FakeAgent, restricted: bool

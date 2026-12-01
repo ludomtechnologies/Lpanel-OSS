@@ -105,9 +105,11 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         )
         if domain
     }
-    if settings.landing_domain:
-        reserved.add("www." + stored_name(settings.landing_domain))
-    if names & reserved:
+    if any(
+        name == system or name.endswith("." + system)
+        for name in names
+        for system in reserved
+    ):
         raise SiteValidationError("Domain or alias is reserved for the panel.")
 
 

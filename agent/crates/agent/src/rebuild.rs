@@ -142,7 +142,7 @@ async fn apply(
                     .chain(plan.change.values())
                     .filter_map(|file| match file {
                         DesiredFile::Vhost { site, .. } => Some(site),
-                        DesiredFile::Pool { .. } => None,
+                        DesiredFile::Pool { .. } | DesiredFile::PhpMyAdminPool => None,
                     });
             reservations.check_available(changed_sites.flat_map(|site| {
                 std::iter::once(site.domain.as_str()).chain(site.aliases.iter().map(String::as_str))
@@ -187,6 +187,7 @@ enum DesiredFile {
         user: String,
         php: String,
     },
+    PhpMyAdminPool,
 }
 
 struct HostedSite {
@@ -209,6 +210,7 @@ impl DesiredFile {
                 config
             }
             Self::Pool { user, php } => render_php_pool(user, php)?,
+            Self::PhpMyAdminPool => return Ok(crate::phpmyadmin::POOL.to_owned()),
         };
         Ok(config.contents)
     }
@@ -216,7 +218,7 @@ impl DesiredFile {
     fn vhost_owner(&self) -> Option<&str> {
         match self {
             Self::Vhost { site, .. } => Some(&site.user),
-            Self::Pool { .. } => None,
+            Self::Pool { .. } | Self::PhpMyAdminPool => None,
         }
     }
 }
@@ -371,6 +373,9 @@ fn plan(
                 deadline,
             )?;
         }
+    }
+    if let Some(path) = crate::phpmyadmin::managed_pool_update(fs)? {
+        plan.change.insert(path, DesiredFile::PhpMyAdminPool);
     }
     plan.create = desired.files;
     // Check that each new config can render without holding all the rendered text.

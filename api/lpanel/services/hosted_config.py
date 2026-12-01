@@ -8,7 +8,14 @@ from time import monotonic_ns
 
 from sqlalchemy.orm import Session
 
-from lpanel.agent import BOOT_ID_PATH, AgentConflictError
+from lpanel.agent import (
+    BOOT_ID_PATH,
+    AgentConflictError,
+    AgentConnectionError,
+    AgentError,
+    AgentProtocolError,
+    AgentTimeoutError,
+)
 from lpanel.db import write_transaction
 from lpanel.models import RebuildDispatch
 
@@ -34,32 +41,51 @@ def lock(db: Session, database_path: Path, *, rebuild: bool = False) -> Iterator
                 "A rebuild or hosted configuration change is in progress. Retry shortly."
             ) from None
         with db.begin():
-            dispatch = db.get(RebuildDispatch, 1)
-            if (
-                dispatch is not None
-                and dispatch.boot_id == BOOT_ID_PATH.read_text().strip()
-                and monotonic_ns() < dispatch.deadline_ns
-            ):
-                raise HostedConfigConflict(
-                    "A previous rebuild may still be applying. Retry shortly."
-                )
+            _require_settled(db, BOOT_ID_PATH.read_text().strip())
         # Keep the inode in place so all processes continue to share it.
         yield
     finally:
         os.close(fd)
 
 
-def record_dispatch(db: Session, timeout: float) -> int:
+@contextmanager
+def dispatch(db: Session, timeout: float) -> Iterator[int]:
     # The file lock is released if this process dies. Persist a cutoff before
-    # sending the request so a queued rebuild cannot overtake a later mutation.
+    # sending the request so a queued RPC cannot overtake a later mutation.
     boot_id = BOOT_ID_PATH.read_text().strip()
     with write_transaction(db):
+        _require_settled(db, boot_id)
         deadline_ns = monotonic_ns() + int(timeout * 1_000_000_000)
         db.merge(RebuildDispatch(id=1, boot_id=boot_id, deadline_ns=deadline_ns))
-    return deadline_ns
+    try:
+        yield deadline_ns
+    except AgentError as error:
+        if error.before_dispatch or not isinstance(
+            error, (AgentConnectionError, AgentProtocolError, AgentTimeoutError)
+        ):
+            _clear_dispatch(db, boot_id, deadline_ns)
+        raise
+    else:
+        _clear_dispatch(db, boot_id, deadline_ns)
 
 
-def clear_dispatch(db: Session) -> None:
+def _require_settled(db: Session, boot_id: str) -> None:
+    marker = db.get(RebuildDispatch, 1)
+    if (
+        marker is not None
+        and marker.boot_id == boot_id
+        and monotonic_ns() < marker.deadline_ns
+    ):
+        raise HostedConfigConflict(
+            "A previous configuration change may still be applying. Retry shortly."
+        )
+
+
+def _clear_dispatch(db: Session, boot_id: str, deadline_ns: int) -> None:
     with write_transaction(db):
-        dispatch = db.get_one(RebuildDispatch, 1)
-        db.delete(dispatch)
+        marker = db.get(RebuildDispatch, 1)
+        if marker is not None and (marker.boot_id, marker.deadline_ns) == (
+            boot_id,
+            deadline_ns,
+        ):
+            db.delete(marker)
