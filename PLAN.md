@@ -456,8 +456,9 @@ Added in M12–M17:
 
 ## M14 — Quick app installer (v1)
 
-- [ ] **T14.1 Tooling**
-  Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Both are run only as the site's user, never as root.
+- [x] **T14.1 Tooling**
+  Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Recipes run both tools as the site's user.
+  The agent stages both verified releases before taking the shared configuration lock. One ConfigTxn backs up the tool links, switches both releases, runs both version checks as an unprivileged user and commits. Failed publication and startup recovery restore the old links or remove links created by a first install. Panel activation uses the same lock and refuses to proceed while a journal is pending. If a version feed fails, verified installed versions are returned with a warning.
 
 - [ ] **T14.2 Recipe engine (agent)**
   Declarative recipes in `agent/crates/agent/recipes/<app>.toml` with these step kinds: `download` (url plus checksum source), `extract`, `create_database`, `run` (argv only, as the site user, with time and memory limits via `systemd-run --scope`), `write_file` (templated), `set_docroot`, `cron`, `cleanup`.
@@ -682,3 +683,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.1 review, for T13.2) P3 — Keep the one-time sign-on token out of nginx logs. Use query-free logging for the token exchange. Keep PHP admission fail-closed when adding access for admins whose session cookies belong to the admin domain.
 - (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
+- (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
+- (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.

@@ -26,24 +26,9 @@ pub(crate) struct PhpMyAdminStore {
 
 impl FsRoot {
     pub(crate) fn phpmyadmin_store(&self) -> io::Result<PhpMyAdminStore> {
-        let mut directory = self.trusted_directory(Path::new("/opt/lpanel"))?;
-        for name in ["tools", "phpmyadmin"] {
-            let created = match mkdirat(&directory, name, Mode::from_bits_truncate(0o755)) {
-                Ok(()) => true,
-                Err(Errno::EEXIST) => false,
-                Err(error) => return Err(error.into()),
-            };
-            let child = File::from(openat(&directory, name, DIRECTORY, Mode::empty())?);
-            check_directory(&child, 0o022)?;
-            if created {
-                child.set_permissions(Permissions::from_mode(0o755))?;
-                child.sync_all()?;
-            }
-            directory.sync_all()?;
-            directory = child;
-        }
+        self.ensure_public_directory(Path::new("/opt/lpanel/tools"))?;
         Ok(PhpMyAdminStore {
-            path: fs::read_link(directory_path(&directory))?,
+            path: self.ensure_public_directory(Path::new(PMA_ROOT))?,
         })
     }
 

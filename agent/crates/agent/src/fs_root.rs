@@ -24,8 +24,9 @@ use nix::{
         stat::{Mode, SFlag, fstatat, mkdirat},
         statvfs::fstatvfs,
     },
-    unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
+    unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, linkat, unlinkat},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -69,10 +70,22 @@ pub struct FsRoot {
     account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
     #[cfg(test)]
     site_publication: Arc<std::sync::Mutex<Option<site::SitePublicationHook>>>,
+    #[cfg(test)]
+    transaction_write: Arc<std::sync::Mutex<Option<TransactionWriteHook>>>,
 }
 
 #[cfg(test)]
 type AccountDatabaseWriteHook = (&'static str, Box<dyn FnOnce() -> io::Result<()> + Send>);
+
+#[cfg(test)]
+type TransactionWriteHook = Box<dyn FnMut(&Path, TransactionWrite) -> io::Result<()> + Send>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransactionWrite {
+    Write,
+    SyncLink,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -81,11 +94,24 @@ pub struct Backup {
     previous: Option<PathBuf>,
     directory_dev: u64,
     directory_ino: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    symlink: Option<SymlinkBackup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SymlinkBackup {
+    Missing,
+    Present { target: PathBuf, snapshot: String },
 }
 
 impl Backup {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn symlink(&self) -> Option<&SymlinkBackup> {
+        self.symlink.as_ref()
     }
 }
 
@@ -109,7 +135,23 @@ impl FsRoot {
             account_database_write: Arc::default(),
             #[cfg(test)]
             site_publication: Arc::default(),
+            #[cfg(test)]
+            transaction_write: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_transaction_write(
+        &self,
+        hook: impl FnMut(&Path, TransactionWrite) -> io::Result<()> + Send + 'static,
+    ) {
+        *self.transaction_write.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn inject_transaction_write(&self, path: &Path, write: TransactionWrite) -> io::Result<()> {
+        let mut hook = self.transaction_write.lock().unwrap();
+        hook.as_mut().map_or(Ok(()), |hook| hook(path, write))
     }
 
     #[cfg(test)]
@@ -200,6 +242,34 @@ impl FsRoot {
         self.plan_backup_with(path, |name| self.backup_path(name))
     }
 
+    pub(crate) fn read_trusted_symlink(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        self.target(path)?.read_symlink()
+    }
+
+    pub(crate) fn plan_symlink_backup(&self, path: &Path) -> io::Result<Backup> {
+        let path = file_path(path)?;
+        let entry = self.target(&path)?;
+        let symlink = match entry.read_symlink()? {
+            None => SymlinkBackup::Missing,
+            Some(target) => {
+                let mut id = [0; 16];
+                SystemRandom::new()
+                    .fill(&mut id)
+                    .map_err(|_| io::Error::other("random generation unavailable"))?;
+                let snapshot = format!(".stage-link-{}", data_encoding::HEXLOWER.encode(&id));
+                SymlinkBackup::Present { target, snapshot }
+            }
+        };
+        let directory = entry.directory.metadata()?;
+        Ok(Backup {
+            path,
+            previous: None,
+            directory_dev: directory.dev(),
+            directory_ino: directory.ino(),
+            symlink: Some(symlink),
+        })
+    }
+
     pub(crate) fn plan_rebuild_backup(
         &self,
         path: &Path,
@@ -231,6 +301,7 @@ impl FsRoot {
             previous,
             directory_dev: directory.dev(),
             directory_ino: directory.ino(),
+            symlink: None,
         })
     }
 
@@ -249,6 +320,9 @@ impl FsRoot {
 
     pub(crate) fn copy_backup(&self, backup: &Backup) -> io::Result<()> {
         let target = self.backup_target(backup)?;
+        if let Some(symlink) = &backup.symlink {
+            return target.copy_symlink(symlink);
+        }
         if let Some(path) = &backup.previous {
             let mut source = target.open_existing()?.ok_or_else(|| {
                 io::Error::new(
@@ -290,8 +364,28 @@ impl FsRoot {
         self.backup_target(backup)?.remove()
     }
 
+    pub(crate) fn write_backed_up_symlink(&self, backup: &Backup, next: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::Write)?;
+        let target = self.backup_target(backup)?;
+        if target.read_symlink()?.as_deref() != Some(next) {
+            let staging = target.staging_dir()?;
+            let link = staging.path().join("link");
+            std::os::unix::fs::symlink(next, &link)?;
+            File::open(staging.path())?.sync_all()?;
+            fs::rename(link, target.entry_path())?;
+            staging.close()?;
+        }
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncLink)?;
+        target.verify_symlink(Some(next))
+    }
+
     pub(crate) fn restore_backup(&self, backup: &Backup) -> io::Result<()> {
         let target = self.backup_target(backup)?;
+        if let Some(symlink) = &backup.symlink {
+            return target.restore_symlink(symlink);
+        }
         match &backup.previous {
             Some(path) => {
                 let mut source = self.target(path)?.open_existing()?.ok_or_else(|| {
@@ -302,6 +396,21 @@ impl FsRoot {
             }
             None => target.remove(),
         }
+    }
+
+    pub(crate) fn discard_symlink_backup(&self, backup: &Backup) -> io::Result<()> {
+        if let Some(SymlinkBackup::Present { snapshot, .. }) = &backup.symlink {
+            let target = self.backup_target(backup)?;
+            match unlinkat(
+                &target.directory,
+                snapshot.as_str(),
+                UnlinkatFlags::NoRemoveDir,
+            ) {
+                Ok(()) | Err(Errno::ENOENT) => target.directory.sync_all()?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     fn backup_target(&self, backup: &Backup) -> io::Result<Target> {
@@ -324,6 +433,18 @@ impl FsRoot {
                 .map_err(io::Error::other)?;
             if file_path(path)? != *path || relative.components().count() != 2 {
                 return Err(io::Error::other("invalid snapshot path"));
+            }
+        }
+        if let Some(symlink) = &backup.symlink {
+            if backup.previous.is_some() {
+                return Err(io::Error::other("symlink backup has a file snapshot"));
+            }
+            if let SymlinkBackup::Present { snapshot, .. } = symlink
+                && !snapshot.strip_prefix(".stage-link-").is_some_and(|id| {
+                    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                return Err(io::Error::other("invalid symlink snapshot name"));
             }
         }
         Ok(())
@@ -399,6 +520,25 @@ impl FsRoot {
         }
         check_directory(&directory, 0o022)?;
         Ok(directory)
+    }
+
+    pub(crate) fn ensure_public_directory(&self, path: &Path) -> io::Result<PathBuf> {
+        let path = file_path(path)?;
+        let parent = self.trusted_directory(path.parent().ok_or_else(not_regular)?)?;
+        let name = path.file_name().ok_or_else(not_regular)?;
+        let created = match mkdirat(&parent, name, Mode::from_bits_truncate(0o755)) {
+            Ok(()) => true,
+            Err(Errno::EEXIST) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let child = File::from(openat(&parent, name, DIRECTORY, Mode::empty())?);
+        check_directory(&child, 0o022)?;
+        if created {
+            child.set_permissions(Permissions::from_mode(0o755))?;
+            child.sync_all()?;
+        }
+        parent.sync_all()?;
+        fs::read_link(directory_path(&child))
     }
 
     pub(crate) fn path_exists(&self, path: &Path) -> io::Result<bool> {
@@ -767,6 +907,8 @@ impl FsRoot {
     }
 
     pub(crate) fn store_journal(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        self.inject_transaction_write(path, TransactionWrite::Write)?;
         self.journal_directory()?;
         self.write_atomic(
             path,
@@ -787,7 +929,6 @@ impl FsRoot {
         self.target(path)?.remove()
     }
 
-    /// Hold for the agent lifetime so a second process cannot recover live work.
     /// Panel activation also takes an exclusive flock on this directory inode.
     pub(crate) fn lock_configuration(&self) -> io::Result<Flock<File>> {
         Flock::lock(self.journal_directory()?, FlockArg::LockExclusiveNonblock)
@@ -869,6 +1010,87 @@ impl Target {
             .prefix(".lpanel-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(directory_path(&self.directory))
+    }
+
+    fn read_symlink(&self) -> io::Result<Option<PathBuf>> {
+        let path = self.entry_path();
+        let Some(metadata) = symlink_metadata_optional(&path)? else {
+            return Ok(None);
+        };
+        if !metadata.is_symlink() || metadata.uid() != geteuid().as_raw() {
+            return Err(io::Error::other("expected a trusted symlink"));
+        }
+        fs::read_link(path).map(Some)
+    }
+
+    fn verify_symlink(&self, expected: Option<&Path>) -> io::Result<()> {
+        if self.read_symlink()?.as_deref().map(Path::as_os_str) != expected.map(Path::as_os_str) {
+            return Err(io::Error::other("unexpected symlink target"));
+        }
+        self.directory.sync_all()
+    }
+
+    fn copy_symlink(&self, backup: &SymlinkBackup) -> io::Result<()> {
+        match backup {
+            SymlinkBackup::Missing => self.verify_symlink(None),
+            SymlinkBackup::Present { target, snapshot } => {
+                self.verify_symlink(Some(target))?;
+                // Keep the old inode in the same directory so rollback needs no allocation.
+                linkat(
+                    &self.directory,
+                    self.name.as_os_str(),
+                    &self.directory,
+                    snapshot.as_str(),
+                    AtFlags::empty(),
+                )?;
+                self.directory.sync_all()
+            }
+        }
+    }
+
+    fn restore_symlink(&self, backup: &SymlinkBackup) -> io::Result<()> {
+        let current = self.read_symlink()?;
+        match backup {
+            SymlinkBackup::Missing => self.remove_symlink(),
+            SymlinkBackup::Present { target, snapshot } => {
+                if current.as_deref().map(Path::as_os_str) != Some(target.as_os_str()) {
+                    let restored = (|| {
+                        let staged = directory_path(&self.directory).join(snapshot);
+                        if fs::read_link(&staged)?.as_os_str() != target.as_os_str() {
+                            return Err(io::Error::other("unexpected symlink snapshot target"));
+                        }
+                        renameat(
+                            &self.directory,
+                            snapshot.as_str(),
+                            &self.directory,
+                            self.name.as_os_str(),
+                        )?;
+                        Ok(())
+                    })();
+                    if let Err(error) = restored {
+                        // Withdraw the uncommitted link and keep its journal for recovery.
+                        if current.is_some()
+                            && let Err(withdrawal) = self.remove_symlink()
+                        {
+                            tracing::error!(link = ?self.name, %withdrawal, "could not withdraw tool link");
+                        }
+                        return Err(error);
+                    }
+                }
+                self.verify_symlink(Some(target))
+            }
+        }
+    }
+
+    fn remove_symlink(&self) -> io::Result<()> {
+        if self.read_symlink()?.is_some() {
+            unlinkat(
+                &self.directory,
+                self.name.as_os_str(),
+                UnlinkatFlags::NoRemoveDir,
+            )?;
+        }
+        self.verify_symlink(None)
     }
 
     fn open_existing(&self) -> io::Result<Option<File>> {
@@ -1019,7 +1241,7 @@ fn check_directory(directory: &File, forbidden_mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn directory_path(directory: &File) -> PathBuf {
+pub(crate) fn directory_path(directory: &File) -> PathBuf {
     // Keep the parent pinned while tempfile creates and renames entries in it.
     Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
 }

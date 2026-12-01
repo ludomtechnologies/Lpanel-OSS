@@ -21,6 +21,83 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[tokio::test]
+async fn startup_restores_tool_links_after_interruption_between_switches() {
+    for initial in [None, Some("2.1.0")] {
+        let fixture = Fixture::new();
+        let [wp, composer] = tools::current_paths();
+        for path in [&wp, &composer] {
+            let live = fixture.path(path.to_str().unwrap());
+            fs::create_dir_all(live.parent().unwrap()).unwrap();
+            if let Some(version) = initial {
+                symlink(version, live).unwrap();
+            }
+        }
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        for path in [&wp, &composer] {
+            txn.stage_tool_link(path, "2.2.0".into()).unwrap();
+            txn.test(command("/usr/sbin/runuser", &["--version"]));
+        }
+        let deadline = deadline();
+        let journal = plan_journal(
+            &fixture.fs,
+            &txn.files,
+            &txn.reloads,
+            &txn.tests,
+            JournalEffects::default(),
+            deadline,
+        )
+        .unwrap();
+        let bytes = journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap();
+        let lock = fixture.fs.lock_configuration().unwrap();
+        let path = fixture.fs.create_journal(&bytes, false).unwrap();
+        let stopped = install(
+            &fixture.fs,
+            &path,
+            journal,
+            txn.files,
+            deadline,
+            FsRoot::copy_backup,
+            |file, fs, backup| {
+                if file.path == composer {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                file.write(fs, backup)
+            },
+        );
+        assert!(matches!(stopped, Err(ConfigError::File { source, .. })
+            if source.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(
+            fixture.fs.read_trusted_symlink(&wp).unwrap(),
+            Some("2.2.0".into())
+        );
+        assert_eq!(
+            fixture.fs.read_trusted_symlink(&composer).unwrap(),
+            initial.map(PathBuf::from)
+        );
+        assert_eq!(
+            fs::metadata(fixture.path(path.to_str().unwrap()))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        drop(lock);
+
+        let runner = Arc::new(FakeRunner::default());
+        let report = recover(fixture.fs.clone(), runner.clone()).await;
+        assert!(report.service_errors.is_empty(), "{report:?}");
+        assert!(runner.calls().is_empty());
+        for path in [&wp, &composer] {
+            assert_eq!(
+                fixture.fs.read_trusted_symlink(path).unwrap(),
+                initial.map(PathBuf::from)
+            );
+        }
+        assert!(fixture.fs.journals().unwrap().is_empty());
+    }
+}
+
 // Keep the pre-existing action scripts strict. Read-only service probes have
 // independent state and a separate trace so they cannot consume validation or
 // reload outcomes, and tests can assert them explicitly.

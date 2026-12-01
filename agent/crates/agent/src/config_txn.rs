@@ -38,9 +38,10 @@ use crate::{
         MAX_REBUILD_JOURNAL_BYTES, Owner, RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
         file_path,
     },
-    operations::{ServiceState, settled_service_state},
+    operations::{ServiceState, settled_service_state, transient_service_state},
     phpmyadmin::{Activation as PhpMyAdminActivation, PMA_USER, pool_config_path as pma_pool_path},
     templates::{MANAGED_MARKER, SITES_DIR, pool_path},
+    tools,
 };
 
 mod php_switch;
@@ -61,6 +62,7 @@ const LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 4;
 const ACCOUNT_DELETION_JOURNAL_VERSION: u32 = 6;
 const LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 7;
 const SITE_DOCROOT_JOURNAL_VERSION: u32 = 8;
+const TOOL_LINK_JOURNAL_VERSION: u32 = 9;
 const RESTORED_CONFIG_TEST: &str = "restored config test";
 pub(crate) const NGINX_PROBE_CONFIG: &str = "/etc/nginx/lpanel/nginx-probe.conf";
 pub(crate) const NGINX_PROBE_SOCKET: &str = "/run/lpanel-nginx/probe.sock";
@@ -299,6 +301,7 @@ type ConfigRenderer = Box<dyn Fn(&FsRoot) -> io::Result<Vec<u8>> + Send + Sync>;
 enum StagedSource {
     Bytes(Vec<u8>),
     Render(ConfigRenderer),
+    Symlink(PathBuf),
 }
 
 impl StagedContent {
@@ -306,6 +309,7 @@ impl StagedContent {
         match &self.source {
             StagedSource::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
             StagedSource::Render(render) => render(fs).map(std::borrow::Cow::Owned),
+            StagedSource::Symlink(_) => Err(io::Error::other("expected regular file content")),
         }
     }
 
@@ -334,11 +338,25 @@ impl StagedFile {
 
     fn write(&self, fs: &FsRoot, backup: &Backup) -> io::Result<()> {
         match &self.content {
+            Some(StagedContent {
+                source: StagedSource::Symlink(target),
+                ..
+            }) => fs.write_backed_up_symlink(backup, target),
             Some(content) => {
                 fs.write_backed_up(backup, &content.bytes(fs)?, content.mode, content.owner)
             }
             None => fs.remove_backed_up(backup),
         }
+    }
+
+    fn is_symlink(&self) -> bool {
+        matches!(
+            &self.content,
+            Some(StagedContent {
+                source: StagedSource::Symlink(_),
+                ..
+            })
+        )
     }
 }
 
@@ -596,6 +614,10 @@ struct Journal {
 }
 
 impl Journal {
+    fn is_tool_publication(&self) -> bool {
+        self.version == TOOL_LINK_JOURNAL_VERSION
+    }
+
     fn is_offline_config_write(&self) -> bool {
         self.version == JOURNAL_VERSION
             && self.reloads.is_empty()
@@ -754,7 +776,8 @@ impl Journal {
             | LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION
             | LOGIN_EXPIRY_JOURNAL_VERSION
             | ACCOUNT_DELETION_JOURNAL_VERSION
-            | SITE_DOCROOT_JOURNAL_VERSION => {
+            | SITE_DOCROOT_JOURNAL_VERSION
+            | TOOL_LINK_JOURNAL_VERSION => {
                 self.reloads_started.is_some()
                     && self.validators.is_some()
                     && self.services.is_some()
@@ -798,6 +821,7 @@ impl Journal {
                 && !has_expiry
                 && !has_deletion
                 && self.phpmyadmin.is_none()
+                && !self.is_tool_publication()
                 && !self.is_offline_config_write())
             || started > self.reloads.len()
             || self.writes_started.is_some_and(|n| n > self.backups.len())
@@ -841,6 +865,24 @@ impl Journal {
                 return Err(io::Error::other("invalid or repeated journal target"));
             }
             fs.validate_backup(backup)?;
+            if backup.symlink().is_some() != self.is_tool_publication()
+                || self.is_tool_publication() && !tools::valid_backup(backup)
+            {
+                return Err(io::Error::other("invalid tool link backup"));
+            }
+        }
+        if self.is_tool_publication()
+            && (!self.reloads.is_empty()
+                || self.phpmyadmin.is_some()
+                || self
+                    .validators
+                    .as_ref()
+                    .is_none_or(|tests| tests.len() != 2)
+                || !tools::current_paths()
+                    .iter()
+                    .all(|path| paths.contains(path.as_path())))
+        {
+            return Err(io::Error::other("invalid tool publication journal"));
         }
         for reload in &self.reloads {
             if reload.program.is_empty()
@@ -1096,6 +1138,20 @@ impl ConfigTxn {
         self.stage_file(path.as_ref(), None)
     }
 
+    pub(crate) fn stage_tool_link(&mut self, path: &Path, target: PathBuf) -> io::Result<()> {
+        if !tools::valid_link_target(path, Some(&target)) {
+            return Err(io::Error::other("invalid tool symlink"));
+        }
+        self.stage_file(
+            path,
+            Some(StagedContent {
+                source: StagedSource::Symlink(target),
+                mode: 0,
+                owner: Owner { uid: 0, gid: 0 },
+            }),
+        )
+    }
+
     /// Validate a saved vhost after publishing the staged files it references.
     pub(crate) fn stage_saved_vhost_with_live_dependencies(
         &mut self,
@@ -1329,7 +1385,10 @@ impl ConfigTxn {
         if self.tests.is_empty() {
             return Err(ConfigError::MissingCommand("config test"));
         }
-        if self.reloads.is_empty() && self.phpmyadmin.is_none() {
+        if self.reloads.is_empty()
+            && self.phpmyadmin.is_none()
+            && !self.files.iter().any(StagedFile::is_symlink)
+        {
             return Err(ConfigError::MissingCommand("reload"));
         }
         Ok(())
@@ -1940,12 +1999,13 @@ impl ConfigTxn {
         })
         .await;
         let (journal, cause) = match result {
-            Ok((_, Ok(()))) => {
+            Ok((journal, Ok(()))) => {
                 if let Err(error) = cleanup_recovered_journal(&fs, &guard_path).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
                     health.record(report).await;
                 }
+                discard_symlink_backups(&fs, &journal).await;
                 return Ok(());
             }
             Ok((journal, Err(error))) => (journal, error),
@@ -2033,9 +2093,11 @@ fn plan_journal(
             ));
         }
         backups.push(
-            match &snapshot_group {
-                Some(group) => fs.plan_rebuild_backup(&file.path, group, index),
-                None => fs.plan_backup(&file.path),
+            match (&snapshot_group, file.is_symlink()) {
+                (Some(group), false) => fs.plan_rebuild_backup(&file.path, group, index),
+                (None, true) => fs.plan_symlink_backup(&file.path),
+                (None, false) => fs.plan_backup(&file.path),
+                (Some(_), true) => Err(io::Error::other("cannot rebuild tool links")),
             }
             .map_err(|source| ConfigError::File {
                 action: "plan backup",
@@ -2061,6 +2123,8 @@ fn plan_journal(
             ACCOUNT_DELETION_JOURNAL_VERSION
         } else if login_expiry.is_some() {
             LOGIN_EXPIRY_JOURNAL_VERSION
+        } else if backups.iter().any(|backup| backup.symlink().is_some()) {
+            TOOL_LINK_JOURNAL_VERSION
         } else {
             JOURNAL_VERSION
         },
@@ -2125,6 +2189,7 @@ fn install(
     journal.backups_ready = true;
     if !journal.rebuild
         && (journal.has_nginx_probe()
+            || journal.is_tool_publication()
             || journal
                 .reloads
                 .iter()
@@ -2323,6 +2388,10 @@ async fn validate_restored_config(
     runner: &dyn CommandRunner,
     journal: &Journal,
 ) -> Vec<ConfigError> {
+    if journal.is_tool_publication() {
+        // Symlink restoration verifies the saved target, including absent links.
+        return Vec::new();
+    }
     if journal.rebuild || journal.php_pool_switch || journal.is_offline_config_write() {
         // A rebuild or PHP switch validates each restored service independently.
         // An offline vhost is outside the live nginx configuration.
@@ -2575,6 +2644,7 @@ async fn rollback_loaded(
     restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
     failures.extend(stop_errors);
     if failures.is_empty() {
+        discard_symlink_backups(fs, &journal).await;
         let fs = fs.clone();
         let path = path.to_owned();
         match spawn_blocking(move || remove_rollback_journal(&fs, &path)).await {
@@ -2624,6 +2694,24 @@ fn remove_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
 fn remove_rollback_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
     remove_journal(fs, &path.with_extension(COMMIT_GUARD_EXTENSION))?;
     remove_journal(fs, path)
+}
+
+async fn discard_symlink_backups(fs: &FsRoot, journal: &Journal) {
+    if journal.is_tool_publication() {
+        let fs = fs.clone();
+        let backups = journal.backups.clone();
+        let result = spawn_blocking(move || {
+            for backup in &backups {
+                if let Err(error) = fs.discard_symlink_backup(backup) {
+                    tracing::warn!(path = %backup.path().display(), %error, "could not remove tool rollback link");
+                }
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not clean up tool rollback links");
+        }
+    }
 }
 
 /// Attempt recovery before binding the socket. Pending journals block writes
@@ -2807,6 +2895,9 @@ async fn recover_inner(
         })
         .await??;
         failures.extend(restore_phpmyadmin_storage(fs, runner, &journal).await);
+        if failures.is_empty() {
+            discard_symlink_backups(fs, &journal).await;
+        }
         record_account_rollback_notice(&journal, report);
         if journal.backups_ready
             && (failures.is_empty()
@@ -3268,17 +3359,49 @@ impl JournalService {
         runner: &dyn CommandRunner,
         deadline: Instant,
     ) -> Result<(), ConfigError> {
-        run_before_deadline(
+        stop_and_verify(
             runner,
             &self.command("stop"),
+            &self.unit,
             "nginx rollback stop",
             deadline,
+            false,
         )
-        .await?;
-        match restart_state(runner, &self.unit, deadline).await? {
-            ServiceState::Inactive | ServiceState::Failed => Ok(()),
-            _ => Err(ConfigError::ServiceUnsettled(self.unit.clone())),
-        }
+        .await
+    }
+}
+
+pub(crate) async fn stop_transient_unit(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let stop =
+        Command::new("/usr/bin/systemctl", Duration::from_secs(10)).args(["stop", "--", unit]);
+    stop_and_verify(runner, &stop, unit, "stop transient unit", deadline, true).await
+}
+
+async fn stop_and_verify(
+    runner: &dyn CommandRunner,
+    stop: &Command,
+    unit: &str,
+    phase: &'static str,
+    deadline: Instant,
+    transient: bool,
+) -> Result<(), ConfigError> {
+    let stopped = run_before_deadline(runner, stop, phase, deadline).await;
+    let state = if transient {
+        // The unit can be collected before stop reaches systemd.
+        timeout_at(deadline, transient_service_state(runner, unit))
+            .await
+            .map_err(|_| ConfigError::TimedOut)?
+    } else {
+        stopped?;
+        Some(restart_state(runner, unit, deadline).await?)
+    };
+    match state {
+        Some(ServiceState::Inactive | ServiceState::Failed) => Ok(()),
+        _ => Err(ConfigError::ServiceUnsettled(unit.to_owned())),
     }
 }
 

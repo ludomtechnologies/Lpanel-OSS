@@ -250,6 +250,21 @@ if activate "$new"; then
   exit 1
 fi
 rm "$state/transactions/nginx.service.restart"
+(
+  flock -n 7
+  if output="$(activate "$new" 7<&- 2>&1)"; then
+    echo "activation acquired the configuration lock during tool publication" >&2
+    exit 1
+  fi
+  [[ "$output" == *"panel configuration is in use"* ]]
+) 7<"$state/transactions"
+touch "$state/transactions/.pending-tools.json"
+if output="$(activate "$new" 2>&1)"; then
+  echo "activation accepted pending tool publication recovery" >&2
+  exit 1
+fi
+[[ "$output" == *"configuration recovery is pending: $state/transactions/.pending-tools.json"* ]]
+rm "$state/transactions/.pending-tools.json"
 [[ ! -e "$test_root/systemctl.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 
 # A unit installation failure restores the previous drop-in without

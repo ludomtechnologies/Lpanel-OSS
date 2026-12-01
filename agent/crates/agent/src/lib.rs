@@ -11,6 +11,7 @@ mod rebuild;
 mod site;
 mod system_info;
 pub mod templates;
+mod tools;
 
 pub use phpmyadmin::{
     prepare_storage as prepare_phpmyadmin_storage, unmount_storage as unmount_phpmyadmin_storage,

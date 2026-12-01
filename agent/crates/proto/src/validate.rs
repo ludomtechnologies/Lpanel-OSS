@@ -169,6 +169,10 @@ pub fn update_apply_params(params: &Map<String, Value>) -> Result<(), ResponseEr
     empty_params(params, "update.apply requires an empty params object")
 }
 
+pub fn tools_ensure_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "tools.ensure requires an empty params object")
+}
+
 pub fn phpmyadmin_install_params(params: &Map<String, Value>) -> Result<&str, ResponseError> {
     let version = params
         .get("version")
@@ -180,6 +184,10 @@ pub fn phpmyadmin_install_params(params: &Map<String, Value>) -> Result<&str, Re
 }
 
 pub fn phpmyadmin_version(version: &str) -> Result<(), ResponseError> {
+    stable_release_version(version)
+}
+
+pub fn stable_release_version(version: &str) -> Result<(), ResponseError> {
     let parts = version.split('.');
     if version.len() <= 32
         && parts.clone().count() == 3
