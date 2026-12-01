@@ -290,6 +290,8 @@ Added in M12–M17:
 
 - [x] **T6.7 Signup and orders**
   `POST /api/public/signup` (name, email, plan slug, primary domain) stores an expiring signup with the plan terms and sends a confirmation link. Confirmation creates the pending order and lets the mailbox owner set the initial password. Resubmission replaces the unconfirmed signup, and changed or unpublished plans require a fresh signup. After rejection, a verified client can submit and confirm a replacement order using the same email address. Rate-limited, with a honeypot field and JSON content type only. Admins can list, approve and reject orders. Decisions require the order revision the admin reviewed. Rejected orders retain their plan snapshot after plan deletion. Approval runs a provisioning job that creates the account and primary site with current plan limits, then emails the client. A failed provision records the error. A retry retains any intent that may have reached the agent and re-reserves an account after a confirmed pre-dispatch failure.
+- [ ] **T6.7 Signup and orders**
+  `POST /api/public/signup` (name, email, plan slug, primary domain) creates an unverified client user, a `pending` order, and sends the verification email. The client sets their password when redeeming the verification token. Rate-limited, with a honeypot field and JSON content type only. Admin: list, approve and reject orders. Approve runs a provisioning job: create the account (username derived from the email, made unique), create the primary site with the plan's limits, then email the client. A failed provision marks the order `failed` with the error.
 
 - [x] **T6.8 Client API**
   `/api/client/*`: profile and password change, list own accounts, sites and databases, and create or delete sites and databases **within plan limits** (`max_sites`, `max_databases`). Also issue SSL for own sites, and view own jobs.
@@ -330,8 +332,9 @@ Added in M12–M17:
   Wire the client panel to T6.8 (`/api/client/*`: profile, password, accounts, sites, databases, SSL, jobs, plan limits) and upgrade orders via T6.7. Resolve the "(from T8.3)" follow-ups.
   *Done when:* every client API call is typed from the generated client, no client generation-only declarations remain, component tests pass.
 
-- [ ] **T8.5c Wire the landing page to the live API**
+- [x] **T8.5c Wire the landing page to the live API**
   Wire the landing page to T6.6/T6.7 public routes (plans, plan detail, signup with CSRF from `/api/public/site`, signups closed state from T12.2). Resolve the "(from T8.4)" follow-ups.
+  The landing confirmation and client verification pages link to the client panel form for requesting a fresh verification email.
   *Done when:* landing API calls are typed from the generated client, no landing generation-only declarations remain, and an API contract test fails if a route the web uses disappears.
 
 ## M9 — Release and install hardening
@@ -517,17 +520,29 @@ Added in M12–M17:
   Resolve the open P2/P3 items under "## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
   *Done when:* every agent follow-up is resolved with a test or explicitly deferred with a reason; full checks pass.
 
-- [ ] **H2 API follow-up hardening**
-  Same for items in `api/` (after M6, M7 and M12 are merged).
-  *Done when:* every API follow-up is resolved with a test or deferred with a reason.
+- [ ] **H2a API hardening: auth, signup, orders, mail, licensing**
+  Resolve the open P2/P3 items under "## Follow-ups" for `api/lpanel` auth, sessions, signup, orders, mailer and license code (routers/auth.py, routers/public, services/auth.py, signup, orders, mailer, license/). Mark each "(resolved in H2a)" or leave it open with a reason.
+  *Done when:* every follow-up in that scope is resolved with a test or deferred with a reason; full checks pass.
 
-- [ ] **H3 Web follow-up hardening**
-  Same for items in `web/` (after T8.5a–c and T14.6a–b).
-  *Done when:* every web follow-up is resolved with a test or deferred with a reason.
+- [ ] **H2b API hardening: resources, system, CLI**
+  Same for accounts, sites, databases, SSL, plans, system/updates, phpMyAdmin, jobs and the CLI (`api/lpanel/services/{accounts,sites,databases,ssl,plans,system,phpmyadmin,jobs}.py`, routers/admin, routers/client, cli.py).
+  *Done when:* every follow-up in that scope is resolved with a test or deferred with a reason; full checks pass.
 
-- [ ] **H4 Installer and scripts follow-up hardening**
-  Same for items in `install.sh`, `scripts/` and `packaging/` (after all lanes are merged).
-  *Done when:* every installer/scripts follow-up is resolved with an installer test or deferred with a reason.
+- [ ] **H3a Web hardening: admin app**
+  Same for `web/src/admin` and the shared code it uses.
+  *Done when:* every admin web follow-up is resolved with a component test or deferred with a reason.
+
+- [ ] **H3b Web hardening: client panel and landing**
+  Same for `web/src/panel` and `web/src/landing`.
+  *Done when:* every client/landing web follow-up is resolved with a component test or deferred with a reason.
+
+- [ ] **H4a Installer hardening: install, activate, update, uninstall**
+  Same for `install.sh`, `uninstall.sh`, `scripts/lpanel-activate`, `scripts/lpanel-update*`, `scripts/build-release.sh`.
+  *Done when:* every follow-up in that scope is resolved with an installer test or deferred with a reason.
+
+- [ ] **H4b Installer hardening: system scripts and packaging**
+  Same for `scripts/lpanel-system`, the nginx renderer, `packaging/` (systemd units, nginx and PHP templates) and node scripts.
+  *Done when:* every follow-up in that scope is resolved with an installer test or deferred with a reason.
 
 ## M15 — OpenLiteSpeed (v1.1)
 
@@ -738,8 +753,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.3) Wire and verify the client panel against the live T6.8 resource APIs. Integrate upgrade-order persistence and approval with T6.7, including ownership, plan eligibility and duplicate pending requests. Replace the generation-only client declarations in `web/scripts/admin_contract.py` as their live operations land.
 - (from T8.3 review) P3 — Preserve the SSL job link when the client returns from the job progress page.
 - (from T8.3 review) P3 — Keep SSL issuance disabled for a site while its queued job is pending and preserve the job link until it finishes.
-- (from T8.4) Verify the landing flow against the live T6.6 and T6.7 endpoints and replace the generation-only public declarations in `web/scripts/admin_contract.py`. When signups are open, return the signup CSRF token from `/api/public/site` with a matching host-only cookie and `Cache-Control: no-store`. Verify email delivery once T5.5 is available.
-- (from T5.5, for T8.2/T8.3) Add panel pages at `/verify-email` and `/reset-password` that read the emailed `#token` fragment and submit it to the existing auth API with CSRF protection.
+- (from T8.4, resolved in T8.5c) The landing client uses the live public OpenAPI routes. `/api/public/site` returns a signup CSRF token with a matching host-only cookie and `Cache-Control: no-store` when signups are open. An SMTP integration test verifies delivery and redemption of the signup verification email.
+- (from T5.5, for T8.2/T8.3) Add panel pages at `/verify-email` and `/reset-password` that read the emailed `#token` fragment and submit it to the auth API with CSRF protection. T8.5c added client email verification with initial password setup.
 - (from T5.5 review) P3 — A failed SQLite write after SMTP accepts a message can cause duplicate mail. Retry saving the delivery outcome while holding the worker lock before scheduling another delivery.
 - (from T5.5 review, resolved in lane B fix) P3 — A blank `LPANEL_SMTP_FROM` silently disables the worker while API requests can still queue mail. Report the configuration error when the worker starts.
 - (from T5.5 review) P3 — The mail diagnostic reads `lpanel.conf` while systemd also loads `secrets.env`. SMTP overrides in `secrets.env` can make the diagnostic test a different relay from the worker.
@@ -813,3 +828,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T7.1a review) P3 — Escape tabs and newlines in `plan list` names so each plan occupies one row.
 - (from T7.1a review) P3 — Use the installed settings loader for manual `ssl renew` so systemd quoting and `secrets.env` overrides resolve the same agent socket as provisioning.
 - (from T7.1a review) **P2 — The account-deletion test supplies an incomplete agent reply.** The fixture returns only `{"deleted": true}`, while the service also requires the matching `user` field. An in-memory CLI check confirmed exit code 1 with the fixture reply and exit code 0 with the real agent’s reply shape. Add `"user": "tenant"` to the fixture so the test covers successful deletion. [test_cli_provisioning.py](/root/LPanel/lanes/cli/Lpanel-OSS/api/tests/test_cli_provisioning.py:148), [accounts.py](/root/LPanel/lanes/cli/Lpanel-OSS/api/lpanel/services/accounts.py:326), [account.rs](/root/LPanel/lanes/cli/Lpanel-OSS/agent/crates/agent/src/account.rs:649)
+- (from T8.5c review) P3 — Align signup domain validation with the agent for ASCII labels with hyphens in positions three and four, such as `ab--cd.example.test`.
+- (from T8.5c review) P3 — Expire abandoned, unverified signup orders and release their plan references so admins can delete the affected plans.
+- (from T8.5c review) **P2 — An unauthenticated signup can lock in another person’s order details.** The first signup for an email address stores the submitted name, plan, and primary domain before mailbox verification. A later signup by the mailbox owner returns `202` and silently discards their details. The verification page asks only for a password, so completing verification leaves the original order attached to the now-verified account. Require the mailbox owner to confirm or replace the order details when redeeming the token. [Signup persistence](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/services/signup.py:88) · [Token redemption](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/services/auth.py:304) · [Verification form](/root/LPanel/lanes/landing/Lpanel-OSS/web/src/panel/views/VerifyEmailView.vue:50)
+- (from T8.5c review) **P3 — The landing page offers signup while a restricted license blocks it.** `/api/public/site` reports the admin toggle as `signups_open`, so visitors can fill in the form and only learn that signup is unavailable after the POST returns `402`. Expose effective signup availability so the landing page can show the closed state up front. [Site settings response](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/routers/public/__init__.py:51) · [Signup form gate](/root/LPanel/lanes/landing/Lpanel-OSS/web/src/landing/PlanView.vue:36)

@@ -212,6 +212,13 @@ def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
     headers = signup_headers(landing)
     app.state.license.dev = False
 
+    site = landing.get("/api/public/site")
+    assert site.status_code == 200
+    assert site.json()["signups_open"] is False
+    assert site.json()["csrf_token"] is None
+    assert "set-cookie" not in site.headers
+    assert site.headers["cache-control"] == "no-store"
+
     restricted = landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers)
 
     assert restricted.status_code == 402
@@ -223,6 +230,7 @@ def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
         assert db.scalars(select(PendingSignup)).all() == []
 
     app.state.license.dev = True
+    assert signup_headers(landing) == headers
     assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
 
 

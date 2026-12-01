@@ -98,6 +98,7 @@ test('a guest can set a password using the email verification link', async () =>
   const [, post] = requests
   expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await post.json()).toEqual({ token, password })
+  expect(root.content).toContain('You can now sign in with your new password.')
 })
 
 test('a replacement order confirmation sends only the token and clears it from the URL', async () => {
@@ -127,18 +128,22 @@ test('a replacement order confirmation sends only the token and clears it from t
 
 test('an initial signup displays the reviewed terms and asks for a fresh signup after a plan edit', async () => {
   const token = 'c'.repeat(64)
-  const { root } = await mountPanel(`/verify-email#signup=${token}`, (request) => {
+  const password = 'mailbox-owner-password'
+  const { root, requests } = await mountPanel(`/verify-email#signup=${token}`, (request) => {
     if (request.url === `${origin}/api/auth/signup-details`) return Response.json(signupReview)
     expect(request.url).toBe(`${origin}/api/auth/verify-email`)
     return Response.json({ detail: 'Plan changed.' }, { status: 409 })
   })
   await vi.waitFor(() => expect(root.content).toContain('EUR 12.00 / year'))
   const [form] = root.findAll('form')
-  fillInput(form.findAll('input')[0], 'mailbox-owner-password')
+  fillInput(form.findAll('input')[0], password)
   await nextTick()
   submit(form)
   await vi.waitFor(() => expect(root.content).toContain('Sign up again.'))
   expect(root.findAll('form')).toHaveLength(0)
+  const verification = requests.find(({ url }) => url.endsWith('/api/auth/verify-email'))
+  expect(verification?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await verification?.json()).toEqual({ token, password, signup: true })
 })
 
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {

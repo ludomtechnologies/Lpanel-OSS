@@ -9,7 +9,7 @@ import SignupForm from './SignupForm.vue'
 import { useLandingSite } from './site'
 
 const { slug, signup = false } = defineProps<{ slug: string; signup?: boolean }>()
-const { data: site, pending: loadingSite } = useLandingSite()
+const { data: site } = useLandingSite()
 const api = useLandingApi()
 const { data: plan, pending, error, refresh } = useResource((signal) => api.plan(slug, signal), 'Could not load this plan.')
 </script>
@@ -34,14 +34,12 @@ const { data: plan, pending, error, refresh } = useResource((signal) => api.plan
         </template>
       </section>
       <template v-if="signup">
-        <p v-if="loadingSite" role="status">Loading signup settings…</p>
         <SignupForm
-          v-else-if="site?.signups_open && site.csrf_token && plan.signup_revision"
+          v-if="site?.csrf_token && plan.signup_revision"
           :slug="plan.slug"
           :plan-revision="plan.signup_revision"
           :csrf-token="site.csrf_token"
         />
-        <p v-else-if="site && !site.signups_open">Signups are currently closed.</p>
         <p v-else role="status">Signup is currently unavailable.</p>
       </template>
     </div>

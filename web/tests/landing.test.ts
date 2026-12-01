@@ -39,7 +39,7 @@ afterEach(() => {
 async function mountLanding(
   path: string,
   respond: (request: Request) => Response | Promise<Response>,
-  settings = site,
+  settings: PublicSite | (() => PublicSite) = site,
 ) {
   vi.stubGlobal('document', { title: '' })
   vi.stubGlobal('Document', class {})
@@ -51,7 +51,7 @@ async function mountLanding(
     const url = new URL(request.url)
     expect(url.origin).toBe(origin)
     expect(url.pathname).toMatch(/^\/api\/public\//)
-    if (url.pathname === '/api/public/site') return Response.json(settings)
+    if (url.pathname === '/api/public/site') return Response.json(typeof settings === 'function' ? settings() : settings)
     return respond(request)
   })
   const router = createLandingRouter(createMemoryHistory())
@@ -123,6 +123,8 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   submit(form)
 
   await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe('Check your email'))
+  expect(root.content).toContain('confirm your hosting order')
+  expect(root.content).toContain('submit the signup again with the same email address')
   expect(router.currentRoute.value.fullPath).toBe('/check-email')
   expect(root.findAll('form')).toHaveLength(0)
   expect(requests.find(({ url }) => url.endsWith('/site'))?.cache).toBe('no-store')
@@ -132,6 +134,7 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   expect(post.url).toBe(`${origin}/api/public/signup`)
   expect(post.redirect).toBe('error')
   expect(post.mode).toBe('same-origin')
+  expect(post.credentials).toBe('same-origin')
   expect(post.headers.get('Content-Type')).toBe('application/json')
   expect(post.headers.get('X-CSRF-Token')).toBe(site.csrf_token)
   expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus', plan_revision: planRevision })
@@ -169,6 +172,32 @@ test('closed signups show the branded notice on the home page and signup deep li
   await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
   expect(root.findAll('form')).toHaveLength(0)
   expect(requests.map((request) => new URL(request.url).pathname)).toEqual(['/api/public/site'])
+
+  await router.push('/check-email')
+  expect(root.content).toContain('Check your email')
+  expect(root.content).not.toContain('submit the signup again')
+})
+
+test.each([402, 403])('signup refreshes availability after a %i response', async (status) => {
+  let settings = site
+  const { root, router, requests } = await mountLanding('/signup/starter', (request) => {
+    if (request.method === 'POST') {
+      settings = { ...site, signups_open: false, csrf_token: null }
+      return new Response(null, { status })
+    }
+    return Response.json({ ...starter, signup_revision: planRevision })
+  }, () => settings)
+
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
+  const [form] = root.findAll('form')
+  enterDetails(form)
+  await nextTick()
+  submit(form)
+
+  await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(router.currentRoute.value.name).toBe('signup')
+  expect(requests.filter(({ url }) => url.endsWith('/api/public/site'))).toHaveLength(2)
 })
 
 test('plan loading can be retried and a missing signup plan never renders a form', async () => {

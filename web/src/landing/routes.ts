@@ -19,7 +19,8 @@ export function createLandingRouter(history: RouterHistory) {
         path: '/check-email', name: 'check-email', component: NoticeView, meta: { title: 'Check your email' },
         props: {
           title: 'Check your email',
-          message: 'Follow the link in your email to confirm your hosting order. If you’re new to Lpanel, you’ll also set your password.',
+          message: 'Follow the link in your verification email to confirm your hosting order. If you’re new to Lpanel, you’ll also set your password.',
+          signupRecovery: true,
         },
       },
       {

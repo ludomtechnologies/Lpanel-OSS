@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 
 import { ApiError } from '../shared/api/panel'
 import { useLandingApi } from './api'
+import { useLandingSite } from './site'
 
 const { slug, planRevision, csrfToken } = defineProps<{
   slug: string
@@ -11,6 +12,7 @@ const { slug, planRevision, csrfToken } = defineProps<{
   csrfToken: string
 }>()
 const api = useLandingApi()
+const { refresh } = useLandingSite()
 const router = useRouter()
 const name = ref('')
 const email = ref('')
@@ -24,7 +26,8 @@ onScopeDispose(() => controller.abort())
 function signupError(failure: unknown) {
   if (failure instanceof ApiError) {
     switch (failure.status) {
-      case 403: return 'Could not verify the signup request. Reload the page and try again.'
+      case 402: return 'Signup is currently unavailable.'
+      case 403: return 'Could not verify the signup request. Please try again.'
       case 404: return 'This plan is no longer available.'
       case 409: return 'This plan changed. Reload the page and review it before signing up.'
       case 422: return 'Check your signup details and try again.'
@@ -55,6 +58,9 @@ async function submit() {
     if (controller.signal.aborted) return
     await router.replace({ name: 'check-email' })
   } catch (failure) {
+    if (!controller.signal.aborted && failure instanceof ApiError && [402, 403].includes(failure.status)) {
+      await refresh()
+    }
     if (!controller.signal.aborted) error.value = signupError(failure)
   } finally {
     pending.value = false

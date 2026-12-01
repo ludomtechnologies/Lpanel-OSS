@@ -13,10 +13,11 @@ provide(landingSiteKey, settings)
 
 const { data: site, pending, error, refresh } = settings
 const brand = computed(() => site.value?.brand_name.trim() || 'Lpanel Hosting')
+const closed = computed(() => site.value?.signups_open === false && route.name !== 'check-email')
 
 onMounted(() => {
   watchEffect(() => {
-    const title = site.value?.signups_open === false ? 'Coming soon' : route.meta.title
+    const title = closed.value ? 'Coming soon' : route.meta.title
     globalThis.document.title = `${title} | ${brand.value}`
   })
 })
@@ -37,8 +38,8 @@ onMounted(() => {
       <p class="error" role="alert">{{ error }}</p>
       <button type="button" @click="refresh">Retry site settings</button>
     </div>
-    <p v-else-if="pending" role="status">Loading…</p>
-    <section v-else-if="site && !site.signups_open" class="landing-card landing-notice">
+    <p v-else-if="pending && !site" role="status">Loading…</p>
+    <section v-else-if="closed" class="landing-card landing-notice">
       <h1>Coming soon</h1>
       <p>Signups are currently closed.</p>
     </section>

@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { ApiError, checkResponse, responseData, usePanelApi } from '../../shared/api/panel'
 import type { components } from '../../shared/api/schema'
+import { useToasts } from '../../shared/toasts'
 import { MAX_PASSWORD_LENGTH } from '../../shared/validation'
 
 const route = useRoute()
 const router = useRouter()
 const api = usePanelApi()
+const toasts = useToasts()
 const link = computed(() => /^#(token|signup)=([a-f0-9]{64})$/.exec(route.hash))
 const token = computed(() => link.value?.[2])
 const signup = computed(() => link.value?.[1] === 'signup')
@@ -36,6 +38,7 @@ watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], _, onCl
   try {
     const details = responseData(await api.client.POST('/api/auth/signup-details', {
       body: { token: value },
+      cache: 'no-store',
       signal: request.signal,
     }))
     if (request.signal.aborted) return
@@ -66,6 +69,7 @@ async function verify() {
     if (orderOnly.value) {
       checkResponse(await api.client.POST('/api/auth/confirm-order', {
         body: { token: token.value },
+        cache: 'no-store',
         signal: controller.signal,
       }))
       if (controller.signal.aborted) return
@@ -74,11 +78,13 @@ async function verify() {
     } else {
       checkResponse(await api.client.POST('/api/auth/verify-email', {
         body: { token: token.value, password: password.value, ...(signup.value ? { signup: true } : {}) },
+        cache: 'no-store',
         signal: controller.signal,
       }))
       if (controller.signal.aborted) return
       password.value = ''
       await router.replace({ name: 'login' })
+      toasts.show('Email verified. You can now sign in with your new password.')
     }
   } catch (failure) {
     if (controller.signal.aborted) return
@@ -86,7 +92,11 @@ async function verify() {
       review.value = undefined
       error.value = 'This plan is unavailable or its terms changed. Sign up again.'
     } else if (failure instanceof ApiError && failure.status === 400) {
-      error.value = 'This verification link has expired or already been used. Sign up again.'
+      error.value = signup.value || orderOnly.value
+        ? 'This signup link has expired or already been used. Sign up again for a new link.'
+        : 'This verification link has expired or already been used.'
+    } else if (failure instanceof ApiError && failure.status === 402) {
+      error.value = 'Signup confirmation is currently unavailable. Try again later.'
     } else if (failure instanceof ApiError && failure.status === 429) {
       error.value = 'Too many confirmation attempts. Try again later.'
     } else {
@@ -123,5 +133,6 @@ async function verify() {
     </form>
     <p v-else-if="error" class="error" role="alert">{{ error }}</p>
     <p v-else role="alert">Open the verification link from your email to continue.</p>
+    <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
   </section>
 </template>

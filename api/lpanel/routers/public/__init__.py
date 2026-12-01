@@ -11,6 +11,7 @@ from lpanel.routers.dependencies import (
     Db,
     LicenseRestrictionResponse,
     client_ip,
+    get_license,
     get_settings,
     has_host,
     require_csrf,
@@ -80,7 +81,11 @@ def get_plan(slug: str, request: Request, db: Db) -> PublicPlanDetailView:
 def get_site(request: Request, response: Response, db: Db) -> PublicSiteView:
     settings = get_settings(request)
     site = site_settings.read_public_settings(db, settings)
-    signups_open = site.signups_open and has_host(request, settings.landing_domain)
+    signups_open = (
+        site.signups_open
+        and has_host(request, settings.landing_domain)
+        and get_license(request).status().state != "restricted"
+    )
     token = None
     if signups_open:
         token = request.cookies.get(CSRF_COOKIE) or token_urlsafe(32)
