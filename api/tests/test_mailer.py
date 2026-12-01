@@ -181,6 +181,8 @@ def test_app_delivers_redeemable_auth_email(
         link = next(line for line in text.splitlines() if line.startswith("https://"))
         assert f'href="{link}"' in html
         assert ("administrator" if role == "admin" else "&lt;User&gt;") in html
+        if role == "client":
+            assert "set your password" in text and "set your password" in html
         url = urlsplit(link)
         assert (url.scheme, url.netloc, url.path, url.query) == (
             "https",
@@ -189,9 +191,7 @@ def test_app_delivers_redeemable_auth_email(
             "",
         )
         [token] = parse_qs(url.fragment)["token"]
-        payload = {"token": token}
-        if action_path == "reset-password":
-            payload["password"] = "new-password"
+        payload = {"token": token, "password": "new-password"}
         assert (
             client.post(
                 f"/api/auth/{action_path}", json=payload, headers=csrf

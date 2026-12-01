@@ -27,6 +27,7 @@ Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 Amount = Annotated[int, Field(ge=0, le=2**63 - 1)]
 SortOrder = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
+PlanId = Annotated[int, Field(ge=1, le=2**63 - 1)]
 
 
 def _validate_text(value: str) -> str:
@@ -81,6 +82,12 @@ class PlanUpdate(BaseModel):
         if value is None:
             raise ValueError("Omit the field to keep its current value.")
         return value
+
+
+class PlanOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ids: list[PlanId]
 
 
 class PlanConflict(Exception):
@@ -145,3 +152,22 @@ def delete_plan(db: Session, plan_id: int, user_id: int, ip: str) -> bool:
         db.delete(plan)
         audit(db, "plan.delete", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return True
+
+
+def reorder_plans(db: Session, data: PlanOrder, user_id: int, ip: str) -> None:
+    with _write_plan(db):
+        by_id = {plan.id: plan for plan in db.scalars(select(Plan))}
+        if len(data.ids) != len(by_id) or set(data.ids) != by_id.keys():
+            raise PlanConflict(
+                "The plan list changed or contains duplicate IDs. Reload it and try again."
+            )
+        for index, plan_id in enumerate(data.ids):
+            by_id[plan_id].sort_order = index
+        audit(
+            db,
+            "plan.reorder",
+            "plans",
+            user_id=user_id,
+            ip=ip,
+            details={"ids": data.ids},
+        )

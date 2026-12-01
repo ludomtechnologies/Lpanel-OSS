@@ -131,7 +131,10 @@ def _auth_url(settings: Settings, context: dict[str, object], path: str) -> str:
     if expires_at <= datetime.now(UTC):
         raise MailError("Email token expired before delivery.")
     token = email_token_for_delivery(secret, nonce)
-    return f"{origin}/{path}#token={token}"
+    fragment = f"token={token}"
+    if path == "verify-email" and context.get("order_only") is True:
+        fragment += "&order=1"
+    return f"{origin}/{path}#{fragment}"
 
 
 def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMessage:

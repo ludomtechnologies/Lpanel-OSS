@@ -1,3 +1,5 @@
+import hashlib
+import json
 from datetime import datetime
 
 from pydantic import JsonValue
@@ -79,6 +81,9 @@ class EmailToken(Base):
     token_hash: Mapped[str] = mapped_column(unique=True)
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None]
+    signup_details: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
 
 
 class AuthAttempt(Base):
@@ -123,6 +128,8 @@ class Order(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
     primary_domain: Mapped[str]
+    signup_confirmation: Mapped[str | None]
+    revision: Mapped[int] = mapped_column(server_default="0")
     status: Mapped[str] = mapped_column(
         Enum(
             "pending",
@@ -136,10 +143,19 @@ class Order(Base):
         server_default="pending",
     )
     admin_note: Mapped[str | None]
+    provision_error: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
     decided_at: Mapped[datetime | None]
+
+    def signup_details_hash(self) -> str:
+        details = json.dumps((self.id, self.user_id, self.plan_id, self.primary_domain))
+        return hashlib.sha256(details.encode()).hexdigest()
+
+    @property
+    def signup_confirmed(self) -> bool:
+        return self.signup_confirmation == self.signup_details_hash()
 
 
 class Account(Base):

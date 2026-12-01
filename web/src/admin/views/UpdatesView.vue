@@ -15,7 +15,11 @@ const progress = ref('')
 const watching = ref(false)
 const watchAttempt = ref('')
 const status = computed(() => data.value?.status)
-const updateInProgress = computed(() => Boolean(watchAttempt.value || status.value?.state === 'updating'))
+const updateInProgress = computed(() => {
+  const running = data.value?.updater_running
+  return watching.value || running === true ||
+    (running !== false && Boolean(watchAttempt.value || status.value?.state === 'updating'))
+})
 const canApply = computed(() => status.value?.state === 'available' && !updateInProgress.value)
 
 function check() {
@@ -122,7 +126,9 @@ function resume() {
             <dt>Channel</dt><dd>{{ status?.channel || '—' }}</dd>
             <dt>Automatic updates</dt><dd>{{ status ? (status.auto_update ? 'On' : 'Off') : '—' }}</dd>
             <dt>Last checked</dt><dd>{{ formatDate(status?.checked_at ?? null) }}</dd>
-            <dt>Status</dt><dd>{{ status?.message || status?.state || 'Update status is unavailable.' }}</dd>
+            <dt>Status</dt>
+            <dd v-if="status?.state === 'updating' && data.updater_running === false">The updater stopped. Check for updates to refresh the status.</dd>
+            <dd v-else>{{ status?.message || status?.state || 'Update status is unavailable.' }}</dd>
           </dl>
           <div class="actions">
             <button type="button" :disabled="busy || updateInProgress" @click="check">Check now</button>

@@ -1,0 +1,99 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from lpanel.models import User
+from lpanel.routers.dependencies import (
+    Db,
+    LicenseRestrictionResponse,
+    client_ip,
+    require_admin,
+    require_license_active,
+)
+from lpanel.services import orders
+
+router = APIRouter(prefix="/orders")
+Admin = Annotated[User, Depends(require_admin)]
+OrderId = Annotated[int, Path(ge=1, le=2**53 - 1)]
+
+
+class OrderView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    revision: int
+    user_id: int
+    plan_id: int
+    primary_domain: str
+    status: Literal["pending", "approved", "rejected", "provisioned", "failed"]
+    admin_note: str | None
+    provision_error: str | None = None
+    created_at: datetime
+
+
+class OrderDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    admin_note: str | None = Field(default=None, max_length=4096)
+
+
+class OrderApproval(OrderDecision):
+    revision: int = Field(strict=True, ge=0, le=2**53 - 1)
+
+
+class OrderProvisionJob(BaseModel):
+    job_id: str
+
+
+class OrderConflictResponse(BaseModel):
+    detail: str
+
+
+@contextmanager
+def order_errors() -> Iterator[None]:
+    try:
+        yield
+    except orders.OrderNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except orders.OrderConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.get("")
+def list_orders(db: Db) -> list[OrderView]:
+    return [OrderView.model_validate(order) for order in orders.list_orders(db)]
+
+
+@router.post(
+    "/{id}/approve",
+    status_code=202,
+    dependencies=[Depends(require_license_active)],
+    responses={
+        402: {"model": LicenseRestrictionResponse},
+        409: {
+            "model": OrderConflictResponse,
+            "description": "Order changed or is ineligible for approval",
+        },
+    },
+)
+def approve_order(
+    id: OrderId, data: OrderApproval, request: Request, user: Admin, db: Db
+) -> OrderProvisionJob:
+    with order_errors():
+        job = orders.approve(
+            db, id, data.revision, data.admin_note, user.id, client_ip(request)
+        )
+        return OrderProvisionJob(job_id=str(job.id))
+
+
+@router.post("/{id}/reject", status_code=204)
+def reject_order(
+    id: OrderId, data: OrderDecision, request: Request, user: Admin, db: Db
+) -> Response:
+    with order_errors():
+        orders.reject(db, id, data.admin_note, user.id, client_ip(request))
+    return Response(status_code=204)

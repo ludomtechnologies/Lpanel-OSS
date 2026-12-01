@@ -87,8 +87,59 @@ def test_restricted_license_blocks_plan_creation(
         assert db.scalars(select(Plan)).first() is None
 
 
+def test_reorder_plans_saves_the_complete_order_with_one_audit_entry(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    first = browser.post(
+        ADMIN_PLANS, json=PLAN_FIELDS | {"is_public": True}, headers=ADMIN
+    ).json()["id"]
+    second = browser.post(
+        ADMIN_PLANS,
+        json=PLAN_FIELDS | {"slug": "plus", "is_public": True},
+        headers=ADMIN,
+    ).json()["id"]
+    path = f"{ADMIN_PLANS}/order"
+    assert browser.put(path, json={"ids": [second, first]}).status_code == 401
+    no_csrf = {"Cookie": ADMIN["Cookie"]}
+    assert (
+        browser.put(path, json={"ids": [second, first]}, headers=no_csrf).status_code
+        == 403
+    )
+    for invalid in ([first], [first, 999], [first, first]):
+        assert (
+            browser.put(path, json={"ids": invalid}, headers=ADMIN).status_code == 409
+        )
+    assert [row["id"] for row in browser.get(ADMIN_PLANS, headers=ADMIN).json()] == [
+        first,
+        second,
+    ]
+
+    assert (
+        browser.put(path, json={"ids": [second, first]}, headers=ADMIN).status_code
+        == 204
+    )
+    plans = browser.get(ADMIN_PLANS, headers=ADMIN).json()
+    assert [(row["id"], row["sort_order"]) for row in plans] == [
+        (second, 0),
+        (first, 1),
+    ]
+    catalog = browser.get(PUBLIC_PLANS, headers={"Host": "example.test"}).json()
+    assert [row["slug"] for row in catalog] == ["plus", "starter"]
+    with Session(app.state.db) as db:
+        entries = db.scalars(
+            select(AuditLog).where(AuditLog.action == "plan.reorder")
+        ).all()
+        assert [entry.details for entry in entries] == [{"ids": [second, first]}]
+
+
 @pytest.mark.parametrize(
-    ("method", "path"), [("POST", ADMIN_PLANS), ("PATCH", f"{ADMIN_PLANS}/1")]
+    ("method", "path"),
+    [
+        ("POST", ADMIN_PLANS),
+        ("PATCH", f"{ADMIN_PLANS}/1"),
+        ("PUT", f"{ADMIN_PLANS}/order"),
+    ],
 )
 @pytest.mark.parametrize("content_length", [None, PLAN_BODY_LIMIT + 1, 1])
 def test_plan_body_limit_rejects_unauthenticated_requests_before_parsing(
@@ -230,6 +281,8 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert landing.get("/api/public/site").json() == {
         "brand_name": "Example Hosting",
         "panel_url": "https://panel.example.test/",
+        "signups_open": False,
+        "csrf_token": None,
     }
 
 
@@ -447,7 +500,11 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
             )
         )
-        db.add(Order(user_id=1, plan_id=1, primary_domain="client.test"))
+        db.execute(
+            text(
+                "INSERT INTO orders (user_id, plan_id, primary_domain) VALUES (1, 1, 'client.test')"
+            )
+        )
 
     migrate(settings.db_url)
 

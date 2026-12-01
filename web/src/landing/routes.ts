@@ -19,7 +19,7 @@ export function createLandingRouter(history: RouterHistory) {
         path: '/check-email', name: 'check-email', component: NoticeView, meta: { title: 'Check your email' },
         props: {
           title: 'Check your email',
-          message: 'Follow the link in your verification email to verify your address.',
+          message: 'Follow the link in your verification email to verify your address and set your password.',
         },
       },
       {

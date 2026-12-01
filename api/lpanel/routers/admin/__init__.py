@@ -4,12 +4,12 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Select, select
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, InstrumentedAttribute
 from starlette.concurrency import run_in_threadpool
 
 from lpanel.license.service import LicenseStatus
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers.admin import accounts, databases, plans, sites, system
+from lpanel.routers.admin import accounts, databases, orders, plans, sites, system
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, client_ip, get_license, require_admin
 from lpanel.routers.jobs import JobId, JobView
@@ -21,17 +21,20 @@ router = APIRouter(
 )
 router.include_router(accounts.router)
 router.include_router(databases.router)
+router.include_router(orders.router)
 router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)
 
 Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
+Before = Annotated[int, Query(ge=1, le=2**63 - 1)]
 PAGE_SIZE = 50
 
 
 class Page[T: BaseModel](BaseModel):
     items: list[T]
     next_offset: int | None
+    next_cursor: str | None
 
 
 class ClientView(UserView):
@@ -61,12 +64,26 @@ class JobSummary(BaseModel):
 
 
 def page[T: BaseModel, Row: DeclarativeBase](
-    db: Db, query: Select[tuple[Row]], offset: int, view: type[T]
+    db: Db,
+    query: Select[tuple[Row]],
+    id_column: InstrumentedAttribute[int],
+    view: type[T],
+    offset: int,
+    before: int | None,
 ) -> Page[T]:
-    rows = list(db.scalars(query.offset(offset).limit(PAGE_SIZE + 1)))
+    if before is not None:
+        query = query.where(id_column < before)
+    rows = db.execute(
+        query.add_columns(id_column)
+        .order_by(id_column.desc())
+        .offset(offset)
+        .limit(PAGE_SIZE + 1)
+    ).all()
+    has_next = len(rows) > PAGE_SIZE
     return Page[T](
-        items=[view.model_validate(row) for row in rows[:PAGE_SIZE]],
-        next_offset=offset + PAGE_SIZE if len(rows) > PAGE_SIZE else None,
+        items=[view.model_validate(row) for row, _ in rows[:PAGE_SIZE]],
+        next_offset=offset + PAGE_SIZE if has_next and before is None else None,
+        next_cursor=str(rows[PAGE_SIZE - 1][1]) if has_next else None,
     )
 
 
@@ -76,23 +93,29 @@ def me(user: Annotated[User, Depends(require_admin)]) -> UserView:
 
 
 @router.get("/clients")
-def clients(db: Db, offset: Offset = 0) -> Page[ClientView]:
+def clients(
+    db: Db, offset: Offset = 0, before: Before | None = None
+) -> Page[ClientView]:
     return page(
         db,
-        select(User).where(User.role == "client").order_by(User.id.desc()),
-        offset,
+        select(User).where(User.role == "client"),
+        User.id,
         ClientView,
+        offset,
+        before,
     )
 
 
 @router.get("/audit-log")
-def audit_log(db: Db, offset: Offset = 0) -> Page[AuditEntry]:
-    return page(db, select(AuditLog).order_by(AuditLog.id.desc()), offset, AuditEntry)
+def audit_log(
+    db: Db, offset: Offset = 0, before: Before | None = None
+) -> Page[AuditEntry]:
+    return page(db, select(AuditLog), AuditLog.id, AuditEntry, offset, before)
 
 
 @router.get("/jobs")
-def jobs(db: Db, offset: Offset = 0) -> Page[JobSummary]:
-    return page(db, select(Job).order_by(Job.id.desc()), offset, JobSummary)
+def jobs(db: Db, offset: Offset = 0, before: Before | None = None) -> Page[JobSummary]:
+    return page(db, select(Job), Job.id, JobSummary, offset, before)
 
 
 @router.get("/jobs/{id}")

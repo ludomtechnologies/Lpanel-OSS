@@ -26,6 +26,7 @@ from lpanel.models import (
     AccountCreateFence,
     AccountIdSequence,
     Database,
+    Job,
     PendingAccountCreate,
     Plan,
     Site,
@@ -126,6 +127,8 @@ def create(
     username: str,
     user_id: int,
     ip: str,
+    provision_job_id: int | None = None,
+    reserved_account_id: int | None = None,
 ) -> Account:
     with _account_lock(database_path, username):
         with write_transaction(db):
@@ -140,8 +143,35 @@ def create(
                         "Retry account creation shortly."
                     )
                 db.delete(fence)
+            job = (
+                db.get(Job, provision_job_id) if provision_job_id is not None else None
+            )
+            if provision_job_id is not None and job is None:
+                raise AccountConflict("Provisioning job not found.")
+            if reserved_account_id is not None:
+                assert job is not None
+                account = db.get(Account, reserved_account_id)
+                if account is not None:
+                    if (account.username, account.owner_user_id, account.plan_id) != (
+                        username,
+                        owner_user_id,
+                        plan_id,
+                    ):
+                        raise AccountConflict(
+                            "The recorded account no longer matches the order."
+                        )
+                    require_available(account)
+                    job.account_id = account.id
+                    return account
             pending = db.get(PendingAccountCreate, username)
             new_intent = pending is None
+            if (
+                job is not None
+                and (pending.account_id if pending else None) != reserved_account_id
+            ):
+                raise AccountConflict(
+                    "Account username is reserved for another operation."
+                )
             if pending is not None and (owner_user_id, plan_id) != (
                 pending.owner_user_id,
                 pending.plan_id,
@@ -182,6 +212,9 @@ def create(
                 db.add(pending)
             account_id = pending.account_id
             disk_mb = pending.disk_mb
+            if job is not None:
+                # Keep the reservation even if the host changes but the reply is lost.
+                job.params = {**job.params, "account_id": account_id}
             details = {
                 "username": username,
                 "owner_user_id": owner_user_id,
@@ -202,7 +235,7 @@ def create(
                 agent.call("account.create", {"user": username, "disk_mb": disk_mb})
             )
         except AgentError as error:
-            if new_intent and error.before_dispatch:
+            if new_intent and error.before_dispatch and job is None:
                 with write_transaction(db):
                     db.delete(pending)
             raise
@@ -218,6 +251,10 @@ def create(
             )
             db.add(account)
             db.delete(pending)
+            if job is not None:
+                db.flush()
+                # Record the account's identity in the same commit that makes it available.
+                job.account_id = account.id
             audit(
                 db,
                 "account.create",

@@ -254,8 +254,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Collection */
-        get: operations["collection_api_admin_orders_get"];
+        /** List Orders */
+        get: operations["list_orders_api_admin_orders_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -273,8 +273,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Decide */
-        post: operations["decide_api_admin_orders__id__approve_post"];
+        /** Approve Order */
+        post: operations["approve_order_api_admin_orders__id__approve_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -290,8 +290,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Decide */
-        post: operations["decide_api_admin_orders__id__reject_post"];
+        /** Reject Order */
+        post: operations["reject_order_api_admin_orders__id__reject_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1478,10 +1478,27 @@ export interface components {
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed";
         };
+        /** OrderApproval */
+        OrderApproval: {
+            /** Admin Note */
+            admin_note?: string | null;
+            /** Revision */
+            revision: number;
+        };
+        /** OrderConflictResponse */
+        OrderConflictResponse: {
+            /** Detail */
+            detail: string;
+        };
         /** OrderDecision */
         OrderDecision: {
             /** Admin Note */
             admin_note?: string | null;
+        };
+        /** OrderProvisionJob */
+        OrderProvisionJob: {
+            /** Job Id */
+            job_id: string;
         };
         /** OrderView */
         OrderView: {
@@ -1498,6 +1515,10 @@ export interface components {
             plan_id: number;
             /** Primary Domain */
             primary_domain: string;
+            /** Provision Error */
+            provision_error?: string | null;
+            /** Revision */
+            revision: number;
             /**
              * Status
              * @enum {string}
@@ -1510,6 +1531,8 @@ export interface components {
         Page_AuditEntry_: {
             /** Items */
             items: components["schemas"]["AuditEntry"][];
+            /** Next Cursor */
+            next_cursor: string | null;
             /** Next Offset */
             next_offset: number | null;
         };
@@ -1517,6 +1540,8 @@ export interface components {
         Page_ClientView_: {
             /** Items */
             items: components["schemas"]["ClientView"][];
+            /** Next Cursor */
+            next_cursor: string | null;
             /** Next Offset */
             next_offset: number | null;
         };
@@ -1524,6 +1549,8 @@ export interface components {
         Page_JobSummary_: {
             /** Items */
             items: components["schemas"]["JobSummary"][];
+            /** Next Cursor */
+            next_cursor: string | null;
             /** Next Offset */
             next_offset: number | null;
         };
@@ -1581,36 +1608,6 @@ export interface components {
              */
             sort_order?: number;
         };
-        /** PlanInput */
-        PlanInput: {
-            /** Bandwidth Gb */
-            bandwidth_gb: number;
-            /** Currency */
-            currency: string;
-            /** Description */
-            description: string;
-            /** Disk Mb */
-            disk_mb: number;
-            /** Features */
-            features: string[];
-            /** Is Public */
-            is_public: boolean;
-            /** Max Databases */
-            max_databases: number;
-            /** Max Sites */
-            max_sites: number;
-            /** Name */
-            name: string;
-            /**
-             * Period
-             * @enum {string}
-             */
-            period: "monthly" | "yearly";
-            /** Price Cents */
-            price_cents: number;
-            /** Slug */
-            slug: string;
-        };
         /** PlanOrder */
         PlanOrder: {
             /** Ids */
@@ -1647,40 +1644,6 @@ export interface components {
             slug?: string;
             /** Sort Order */
             sort_order?: number;
-        };
-        /** PlanView */
-        PlanView: {
-            /** Bandwidth Gb */
-            bandwidth_gb: number;
-            /** Currency */
-            currency: string;
-            /** Description */
-            description: string;
-            /** Disk Mb */
-            disk_mb: number;
-            /** Features */
-            features: string[];
-            /** Id */
-            id: number;
-            /** Is Public */
-            is_public: boolean;
-            /** Max Databases */
-            max_databases: number;
-            /** Max Sites */
-            max_sites: number;
-            /** Name */
-            name: string;
-            /**
-             * Period
-             * @enum {string}
-             */
-            period: "monthly" | "yearly";
-            /** Price Cents */
-            price_cents: number;
-            /** Slug */
-            slug: string;
-            /** Sort Order */
-            sort_order: number;
         };
         /** PublicPlan */
         PublicPlan: {
@@ -1758,8 +1721,12 @@ export interface components {
         PublicSiteView: {
             /** Brand Name */
             brand_name: string;
+            /** Csrf Token */
+            csrf_token: string | null;
             /** Panel Url */
             panel_url: string | null;
+            /** Signups Open */
+            signups_open: boolean;
         };
         /** QueuedJob */
         QueuedJob: {
@@ -1817,11 +1784,8 @@ export interface components {
             honeypot?: string;
             /** Name */
             name: string;
-            /**
-             * Password
-             * Format: password
-             */
-            password: string;
+            /** Password */
+            password?: string | null;
             /** Plan Slug */
             plan_slug: string;
             /** Primary Domain */
@@ -1900,14 +1864,6 @@ export interface components {
             /** Version */
             version: string | null;
         };
-        /** TokenRequest */
-        TokenRequest: {
-            /**
-             * Token
-             * Format: password
-             */
-            token: string;
-        };
         /** UpdateApply */
         UpdateApply: {
             /** Attempt Id */
@@ -1928,6 +1884,8 @@ export interface components {
             current_version: string;
             manual_status: components["schemas"]["ManualUpdateStatus"] | null;
             status: components["schemas"]["UpdateStatus"] | null;
+            /** Updater Running */
+            updater_running: boolean | null;
         };
         /** UpdateStatus */
         UpdateStatus: {
@@ -1976,6 +1934,16 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** VerifyEmailRequest */
+        VerifyEmailRequest: {
+            /** Password */
+            password?: string | null;
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
         };
     };
     responses: never;
@@ -2208,6 +2176,7 @@ export interface operations {
     audit_log_api_admin_audit_log_get: {
         parameters: {
             query?: {
+                before?: (number | string) | null;
                 offset?: number;
             };
             header?: never;
@@ -2239,6 +2208,7 @@ export interface operations {
     clients_api_admin_clients_get: {
         parameters: {
             query?: {
+                before?: (number | string) | null;
                 offset?: number;
             };
             header?: never;
@@ -2458,6 +2428,7 @@ export interface operations {
     jobs_api_admin_jobs_get: {
         parameters: {
             query?: {
+                before?: (number | string) | null;
                 offset?: number;
             };
             header?: never;
@@ -2557,7 +2528,7 @@ export interface operations {
             };
         };
     };
-    collection_api_admin_orders_get: {
+    list_orders_api_admin_orders_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -2577,7 +2548,7 @@ export interface operations {
             };
         };
     };
-    decide_api_admin_orders__id__approve_post: {
+    approve_order_api_admin_orders__id__approve_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -2588,7 +2559,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["OrderDecision"];
+                "application/json": components["schemas"]["OrderApproval"];
             };
         };
         responses: {
@@ -2598,7 +2569,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["QueuedJob"];
+                    "application/json": components["schemas"]["OrderProvisionJob"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Order changed or is ineligible for approval */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderConflictResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2612,7 +2601,7 @@ export interface operations {
             };
         };
     };
-    decide_api_admin_orders__id__reject_post: {
+    reject_order_api_admin_orders__id__reject_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3448,7 +3437,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TokenRequest"];
+                "application/json": components["schemas"]["VerifyEmailRequest"];
             };
         };
         responses: {
@@ -3949,8 +3938,8 @@ export interface operations {
     signup_api_public_signup_post: {
         parameters: {
             query?: never;
-            header: {
-                "X-CSRF-Token": string;
+            header?: {
+                "X-CSRF-Token"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -3966,8 +3955,15 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
+                content?: never;
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

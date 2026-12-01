@@ -7,14 +7,14 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
-    async clients(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/clients', { params: { query: { offset } }, signal }))
+    async clients(before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/clients', { params: { query: { before } }, signal }))
     },
-    async auditLog(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/audit-log', { params: { query: { offset } }, signal }))
+    async auditLog(before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/audit-log', { params: { query: { before } }, signal }))
     },
-    async jobs(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/jobs', { params: { query: { offset } }, signal }))
+    async jobs(before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/jobs', { params: { query: { before } }, signal }))
     },
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
@@ -42,7 +42,7 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async orders(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/orders', { signal }))
     },
-    async approveOrder(id: number, body: AdminSchema['OrderDecision']) {
+    async approveOrder(id: number, body: AdminSchema['OrderApproval']) {
       return responseData(await api.POST('/api/admin/orders/{id}/approve', { params: { path: { id } }, body }))
     },
     async rejectOrder(id: number, body: AdminSchema['OrderDecision']) {
@@ -51,16 +51,16 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async plans(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/plans', { signal }))
     },
-    async createPlan(body: AdminSchema['PlanInput']) {
+    async createPlan(body: AdminSchema['PlanCreate']) {
       return responseData(await api.POST('/api/admin/plans', { body }))
     },
-    async updatePlan(id: number, body: AdminSchema['PlanInput']) {
+    async updatePlan(id: number, body: AdminSchema['PlanUpdate']) {
       return responseData(await api.PATCH('/api/admin/plans/{id}', { params: { path: { id } }, body }))
     },
     async deletePlan(id: number) {
       checkResponse(await api.DELETE('/api/admin/plans/{id}', { params: { path: { id } } }))
     },
-    async reorderPlans(ids: number[]) {
+    async reorderPlans(ids: AdminSchema['PlanOrder']['ids']) {
       checkResponse(await api.PUT('/api/admin/plans/order', { body: { ids } }))
     },
     async accounts(signal: AbortSignal) {

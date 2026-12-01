@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from datetime import timedelta
+from fcntl import LOCK_EX, flock
 from typing import TYPE_CHECKING
 
 import pytest
@@ -360,8 +361,10 @@ def test_updates_reads_published_status_and_installed_version(
 ) -> None:
     status_file = tmp_path / "update-status.json"
     manual_file = tmp_path / "manual-update-status.json"
+    lock_file = tmp_path / "update.lock"
     monkeypatch.setattr(system, "UPDATE_STATUS_FILE", status_file)
     monkeypatch.setattr(system, "MANUAL_UPDATE_STATUS_FILE", manual_file)
+    monkeypatch.setattr(system, "UPDATER_LOCK", lock_file)
     monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
     monkeypatch.setattr("sys.prefix", str(tmp_path / "venv"))
     (tmp_path / "VERSION").write_text("1.5.0-beta.1\n", encoding="utf-8")
@@ -383,6 +386,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": "1.5.0-beta.1",
             "status": None,
             "manual_status": None,
+            "updater_running": False,
         }
         status_file.write_text(json.dumps(status), encoding="utf-8")
         manual_status = {
@@ -399,6 +403,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": api.get("/api/health").json()["version"],
             "status": status,
             "manual_status": manual_status,
+            "updater_running": False,
         }
         for state in ("rolled_back", "rollback_failed"):
             rollback = manual_status | {"state": state}
@@ -426,3 +431,14 @@ def test_updates_reads_published_status_and_installed_version(
         target.write_text(json.dumps(status), encoding="utf-8")
         status_file.symlink_to(target)
         assert api.get(path).json()["status"] is None
+
+        status_file.unlink()
+        updating = status | {"state": "updating"}
+        status_file.write_text(json.dumps(updating), encoding="utf-8")
+        with lock_file.open("wb") as lock:
+            flock(lock.fileno(), LOCK_EX)
+            assert api.get(path).json()["updater_running"] is True
+        assert api.get(path).json()["updater_running"] is False
+        lock_file.unlink()
+        lock_file.symlink_to(target)
+        assert api.get(path).json()["updater_running"] is None

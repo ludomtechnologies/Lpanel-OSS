@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import stat
+from fcntl import LOCK_NB, LOCK_SH, flock
 from pathlib import Path
 from typing import Literal
 
@@ -15,6 +16,7 @@ from lpanel.models import Account, Site
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
+UPDATER_LOCK = Path("/run/lpanel-update.lock")
 _UPDATE_STATUS_MAX_BYTES = 64 * 1024
 _UPDATER_UID = 0
 _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
@@ -97,6 +99,7 @@ class Updates(BaseModel):
     current_version: str
     status: UpdateStatus | None
     manual_status: ManualUpdateStatus | None
+    updater_running: bool | None
 
 
 class UpdateCheck(BaseModel):
@@ -116,7 +119,32 @@ def read_updates() -> Updates:
         manual_status=read_update_status(
             MANUAL_UPDATE_STATUS_FILE, ManualUpdateStatus, require_updater_owner=True
         ),
+        updater_running=updater_running(),
     )
+
+
+def updater_running() -> bool | None:
+    # The updater holds an exclusive flock through download, activation and cleanup.
+    try:
+        with open(
+            UPDATER_LOCK,
+            "rb",
+            opener=lambda path, flags: os.open(
+                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK
+            ),
+        ) as lock:
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != _UPDATER_UID:
+                return None
+            try:
+                flock(lock.fileno(), LOCK_SH | LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
 
 
 def read_update_status[T: UpdateStatus](

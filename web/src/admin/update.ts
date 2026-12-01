@@ -54,7 +54,7 @@ export function waitForUpdate(
         const updates = await boundedRequest(polling.signal, loadUpdates)
         if (polling.signal.aborted) return
         const status = updates.manual_status
-        if (status?.attempt_id === attemptId) {
+        if (status?.attempt_id === attemptId && updates.updater_running !== true) {
           switch (status.state) {
             case 'updated':
             case 'up_to_date':

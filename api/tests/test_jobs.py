@@ -15,6 +15,7 @@ from lpanel.db import create_db_engine, db_path, migrate, migration_config
 from lpanel.main import create_app
 from lpanel.models import Account, AuditLog, Job, Plan, User
 from lpanel.models import Session as LoginSession
+from lpanel.routers import admin as admin_router
 from lpanel.routers.dependencies import SESSION_COOKIE
 from lpanel.services import auth, jobs
 
@@ -261,7 +262,7 @@ def test_overlapping_lifespans_share_one_worker(
 
 
 def test_job_status_requires_role_host_and_account_ownership(
-    settings: Settings,
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine) as db, db.begin():
@@ -356,6 +357,25 @@ def test_job_status_requires_role_host_and_account_ownership(
         str(unscoped_id),
         str(job_id),
     ]
+
+    monkeypatch.setattr(admin_router, "PAGE_SIZE", 1)
+    first_page = admin_browser.get("/api/admin/jobs", headers=headers("admin")).json()
+    assert first_page["next_cursor"] == str(full_width_id)
+    second_page = admin_browser.get(
+        "/api/admin/jobs",
+        params={"before": first_page["next_cursor"]},
+        headers=headers("admin"),
+    ).json()
+    assert second_page["next_cursor"] == str(unscoped_id)
+    with Session(engine) as db, db.begin():
+        db.add(Job(id=full_width_id - 1, kind="test.run", params={}))
+    final_page = admin_browser.get(
+        "/api/admin/jobs",
+        params={"before": second_page["next_cursor"]},
+        headers=headers("admin"),
+    ).json()
+    assert [item["id"] for item in final_page["items"]] == [str(job_id)]
+    assert final_page["next_cursor"] is None
 
     assert admin_browser.get(admin_path).status_code == 401
     assert client_browser.get(client_path).status_code == 401

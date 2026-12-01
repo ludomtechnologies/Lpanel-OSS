@@ -8,6 +8,7 @@ from time import monotonic_ns
 from uuid import uuid4
 
 from idna import IDNAError
+from idna import encode as idna_encode
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy import delete as sql_delete
@@ -26,7 +27,7 @@ from lpanel.agent import (
 )
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import Account, Certificate, Site, SiteIdSequence, SiteName
+from lpanel.models import Certificate, Plan, Site, SiteIdSequence, SiteName
 from lpanel.services import accounts
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
@@ -98,9 +99,27 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         raise SiteValidationError("Domain or alias is reserved for the panel.")
 
 
+def primary_domain(value: str, settings: Settings) -> str:
+    domain = _domain(value)
+    try:
+        idna_encode(domain)
+    except IDNAError:
+        raise SiteValidationError("Invalid hosted domain.") from None
+    _check_system_names({domain}, settings)
+    return domain
+
+
+def check_primary_domain_available(
+    db: Session, owner_id: int, domain: str, settings: Settings
+) -> str:
+    normalized = _domain(domain)
+    _check_names(db, owner_id, normalized, [], settings)
+    return normalized
+
+
 def _check_names(
     db: Session,
-    account: Account,
+    owner_id: int,
     domain: str,
     aliases: list[str],
     settings: Settings,
@@ -129,7 +148,6 @@ def _check_names(
 
     # Two indexed ranges skip matches owned by this client, even when many
     # of their sites share the same suffix.
-    owner_id = account.owner_user_id
     for kind, keys in (("name", suffixes), ("descendant", names)):
         overlap = query.where(_indexed_names(kind, keys))
         if (
@@ -285,6 +303,7 @@ def create(
     php_version: str,
     user_id: int,
     ip: str,
+    provision_plan_id: int | None = None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
@@ -293,14 +312,35 @@ def create(
         with write_transaction(db):
             account = accounts.get(db, account_id)
             accounts.require_available(account)
-            username = account.username
             site = db.scalar(select(Site).where(Site.domain == domain))
-            pending = site.pending_operation if site is not None else None
-            retrying = (
+            matching_site = (
                 site is not None
                 and site.account_id == account_id
                 and site.aliases == aliases
                 and site.php_version == php_version
+            )
+            if provision_plan_id is not None:
+                plan = db.get(Plan, account.plan_id)
+                if plan is None or plan.id != provision_plan_id:
+                    raise SiteConflict("The account plan changed during provisioning.")
+                if account.status == "suspended":
+                    raise SiteConflict("Reactivate the account before provisioning.")
+                if matching_site:
+                    assert site is not None
+                    if site.pending_operation is None:
+                        return site
+                else:
+                    count = db.scalar(
+                        select(func.count())
+                        .select_from(Site)
+                        .where(Site.account_id == account_id)
+                    )
+                    if count is not None and count >= plan.max_sites:
+                        raise SiteConflict("The plan's site limit has been reached.")
+            username = account.username
+            pending = site.pending_operation if site is not None else None
+            retrying = (
+                matching_site
                 and pending is not None
                 and pending.get("action") == "create"
             )
@@ -312,7 +352,7 @@ def create(
                 _require_no_pending(db, account_id)
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before creating a site.")
-                _check_names(db, account, domain, aliases, settings)
+                _check_names(db, account.owner_user_id, domain, aliases, settings)
                 other_php = db.scalar(
                     select(Site.id)
                     .where(
@@ -496,7 +536,7 @@ def _edit(
                 assert settings is not None
                 _check_names(
                     db,
-                    account,
+                    account.owner_user_id,
                     _domain(site.domain),
                     value,
                     settings,

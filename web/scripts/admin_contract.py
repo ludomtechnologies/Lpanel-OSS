@@ -8,30 +8,15 @@ import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, FastAPI, Header, Path
+from fastapi import APIRouter, FastAPI, Path
 from pydantic import BaseModel, Field, SecretStr
 
 from lpanel.main import create_app
 from lpanel.routers.auth import UserView
 
-router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
 public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
-
-
-class OrderView(BaseModel):
-    id: int
-    user_id: int
-    plan_id: int
-    primary_domain: str
-    status: Literal["pending", "approved", "rejected", "provisioned", "failed"]
-    admin_note: str | None
-    created_at: datetime
-
-
-class OrderDecision(BaseModel):
-    admin_note: str | None = None
 
 
 class QueuedJob(BaseModel):
@@ -52,34 +37,12 @@ class PublicPlan(BaseModel):
     features: list[str]
 
 
-class PlanInput(PublicPlan):
-    is_public: bool
-
-
-class PlanView(PlanInput):
-    id: int
-    sort_order: int
-
-
-class PlanOrder(BaseModel):
-    ids: list[int]
-
-
 class PublicSite(BaseModel):
     brand_name: str
     logo_url: str | None
     panel_url: str | None
     signups_open: bool = False
     csrf_token: str | None = None
-
-
-class SignupRequest(BaseModel):
-    name: str = Field(min_length=1)
-    email: str = Field(min_length=1, max_length=254)
-    password: SecretStr = Field(min_length=1, max_length=1024)
-    plan_slug: str
-    primary_domain: str = Field(min_length=1)
-    honeypot: str = ""
 
 
 @public.get("/site", response_model=PublicSite)
@@ -94,13 +57,6 @@ def public_plans() -> None:
 
 @public.get("/plans/{slug}", response_model=PublicPlan)
 def public_plan(slug: str) -> None:
-    raise NotImplementedError
-
-
-@public.post("/signup", status_code=202)
-def signup(
-    body: SignupRequest, csrf_token: Annotated[str, Header(alias="X-CSRF-Token")]
-) -> None:
     raise NotImplementedError
 
 
@@ -232,45 +188,20 @@ def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
     raise NotImplementedError
 
 
-@router.get("/orders", response_model=list[OrderView])
-@router.get("/plans", response_model=list[PlanView])
-def collection() -> None:
-    raise NotImplementedError
-
-
-@router.post("/orders/{id}/approve", response_model=QueuedJob, status_code=202)
-@router.post("/orders/{id}/reject", status_code=204)
-def decide(id: Id, body: OrderDecision) -> None:
-    raise NotImplementedError
-
-
-@router.post("/plans", response_model=PlanView, status_code=201)
-def create_plan(body: PlanInput) -> None:
-    raise NotImplementedError
-
-
-@router.put("/plans/order", status_code=204)
-def reorder_plans(body: PlanOrder) -> None:
-    raise NotImplementedError
-
-
-@router.patch("/plans/{id}", response_model=PlanView)
-def update_plan(id: Id, body: PlanInput) -> None:
-    raise NotImplementedError
-
-
-@router.delete("/plans/{id}", status_code=204)
-def delete(id: Id) -> None:
-    raise NotImplementedError
-
-
 if __name__ == "__main__":
+    live = create_app().openapi()
+    for method, path in (
+        ("get", "/api/admin/orders"),
+        ("post", "/api/admin/orders/{id}/approve"),
+        ("post", "/api/admin/orders/{id}/reject"),
+    ):
+        if method not in live["paths"].get(path, {}):
+            raise SystemExit(f"Missing live OpenAPI operation: {method.upper()} {path}")
+
     preview = FastAPI()
-    preview.include_router(router)
     preview.include_router(client)
     preview.include_router(public)
     schema = preview.openapi()
-    live = create_app().openapi()
     for path, methods in live["paths"].items():
         schema["paths"].setdefault(path, {}).update(methods)
     schema["components"]["schemas"].update(live["components"]["schemas"])

@@ -1,6 +1,8 @@
 Hello{% if name %} {{ name }}{% endif %},
 
-Verify your Lpanel email address using this link:
+{% if primary_domain|default(false) %}Your signup is for {{ primary_domain }}{% if plan_slug|default(false) %} on the {{ plan_slug }} plan{% endif %}.
+
+{% endif %}{% if order_only|default(false) %}Confirm your signup details{% else %}Verify your Lpanel email address{% if set_password|default(false) %} and set your password{% endif %}{% endif %} using this link:
 {{ action_url }}
 
 The link expires one hour after it was requested. If you did not request it, you can ignore this email.

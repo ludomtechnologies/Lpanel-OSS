@@ -57,6 +57,16 @@ def create_plan(
     return AdminPlanView.model_validate(plan)
 
 
+@router.put("/order", status_code=204, max_body_size=PLAN_BODY_LIMIT)
+def reorder_plans(
+    data: plans.PlanOrder, request: Request, db: Db, user: AdminUser
+) -> None:
+    try:
+        plans.reorder_plans(db, data, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.patch("/{id}", max_body_size=PLAN_BODY_LIMIT)
 def update_plan(
     id: PlanId, data: plans.PlanUpdate, request: Request, db: Db, user: AdminUser

@@ -7,7 +7,7 @@ import { createMemoryHistory } from 'vue-router'
 
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
-import { clientRoutes } from '../src/panel/routes'
+import { clientRoutes, verifyEmailRoute } from '../src/panel/routes'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
@@ -48,7 +48,9 @@ async function mountPanel(
   const app = renderer.createApp(Panel)
   const pinia = createPinia()
   const api = createPanelApi('client', origin)
-  const router = createPanelRouter(createMemoryHistory(), ClientLogin, api, useSessionStore(pinia), clientRoutes)
+  const router = createPanelRouter(
+    createMemoryHistory(), ClientLogin, api, useSessionStore(pinia), [...clientRoutes, verifyEmailRoute],
+  )
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push(path)
   const root = new TestNode('root')
@@ -73,6 +75,42 @@ function fillInput(input: TestNode, value: string) {
   input.value = value
   input.dispatchEvent(new Event('input'))
 }
+
+test('a guest can set a password using the email verification link', async () => {
+  const token = 'a'.repeat(64)
+  const password = 'mailbox-owner-password'
+  const { root, requests, router } = await mountPanel(`/verify-email#token=${token}`, (request) => {
+    expect(request.url).toBe(`${origin}/api/auth/verify-email`)
+    return new Response(null, { status: 204 })
+  })
+  expect(requests).toHaveLength(0)
+  const [form] = root.findAll('form')
+  expect(form.findAll('input')[0].props.autocomplete).toBe('new-password')
+  fillInput(form.findAll('input')[0], password)
+  await nextTick()
+  submit(form)
+  submit(form)
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+  const [, post] = requests
+  expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await post.json()).toEqual({ token, password })
+})
+
+test('an order confirmation link submits without a password', async () => {
+  const token = 'b'.repeat(64)
+  const { root, requests, router } = await mountPanel(`/verify-email#token=${token}&order=1`, (request) => {
+    expect(request.url).toBe(`${origin}/api/auth/verify-email`)
+    return new Response(null, { status: 204 })
+  })
+  const [form] = root.findAll('form')
+  expect(form.findAll('input')).toHaveLength(0)
+  expect(form.button('Confirm signup details')).toBeDefined()
+  submit(form)
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+  expect(await requests[1].json()).toEqual({ token })
+})
 
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {
   const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly' }

@@ -6,8 +6,8 @@ import { useAdminApi, type AdminSchema } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/ResourceState.vue'
 
-type Plan = AdminSchema['PlanView']
-type PlanForm = Omit<AdminSchema['PlanInput'], 'features'> & { featureLines: string }
+type Plan = AdminSchema['AdminPlanView']
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -21,7 +21,7 @@ const dirty = computed(() => plans.value.some((plan, index) => plan.id !== saved
 const locked = computed(() => busy.value || Boolean(editing.value))
 
 watch(data, (rows) => {
-  plans.value = [...(rows ?? [])].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+  plans.value = [...(rows ?? [])]
   savedOrder.value = plans.value.map(({ id }) => id)
 })
 
