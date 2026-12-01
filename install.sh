@@ -103,6 +103,7 @@ Additional server options (Node.js app server, PHP web server, load balancer):
 
 Common options:
   --version X.Y.Z           Install a specific release (nodes default to the panel's version)
+  --local-release PATH      Install a local release tarball with SHA256SUMS beside it
   --force                   Skip the "fresh server" safety checks
   -y, --yes                 Don't ask for confirmation
   -h, --help                Show this help
@@ -121,7 +122,7 @@ ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
 ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_PORT=8201; AUTHOR_PASS=""
-CHANNEL="stable"; WANT_VERSION=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
+CHANNEL="stable"; WANT_VERSION=""; LOCAL_RELEASE=""; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
 CLOUDFLARE_TOKEN="${LPANEL_CLOUDFLARE_TOKEN:-}"
 unset LPANEL_CLOUDFLARE_TOKEN
@@ -155,6 +156,9 @@ while [[ $# -gt 0 ]]; do
     --admin-email)    ADMIN_EMAIL="${2:-}"; shift 2 ;;
     --channel)        CHANNEL="${2:-}"; shift 2 ;;
     --version)        WANT_VERSION="${2#v}"; shift 2 ;;
+    --local-release)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "--local-release requires a tarball path"
+      LOCAL_RELEASE="$2"; shift 2 ;;
     --no-auto-update) AUTO_UPDATE="no"; shift ;;
     --repo)           REPO="${2:-}"; shift 2 ;;
     --skip-ssl)       SKIP_SSL=1; shift ;;
@@ -751,6 +755,9 @@ print_summary_and_confirm() {
     printf '  PHP web server       nginx + PHP-FPM\n'
   fi
   printf '  Server IP            %s   OS %s %s (%s)\n' "$PUBLIC_IP" "$OS_ID" "$OS_VER" "$ARCH"
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    printf '  Release tarball      %s\n' "$LOCAL_RELEASE"
+  fi
   printf '  Updates              channel=%s, automatic=%s, from github.com/%s\n' "$CHANNEL" "$AUTO_UPDATE" "$REPO"
   printf '\n  DNS:\n'
   local row d st
@@ -789,7 +796,6 @@ install_packages() {
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix
   )
-  [[ -n "$LPANEL_PUBKEY" ]] && pkgs+=(minisign)
   [[ -n "$CLOUDFLARE_TOKEN" ]] && pkgs+=(python3-certbot-dns-cloudflare)
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
   ok "packages installed"
@@ -872,20 +878,30 @@ check_account_repo_access() {
 }
 
 # The panel trusts only license-signing keys shipped in the Lpanel release
-# (packaging/license-keys/*.pem). Check ours is one of them BEFORE changing anything.
+# (packaging/license-keys/*.pem). Check the author's key before provisioning the portal.
 check_signing_key_trusted() {
   local mine listing url pem
   mine="$(openssl pkey -in "$SIGNING_KEY_FILE" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)"
-  listing="$(curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/$REPO/contents/packaging/license-keys?ref=$REL_TAG" 2>/dev/null || true)"
-  while IFS= read -r url; do
-    [[ -n "$url" ]] || continue
-    pem="$(curl -fsSL --max-time 20 "$url" 2>/dev/null || true)"
-    if [[ "$(openssl pkey -pubin -in <(printf '%s\n' "$pem") -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)" == "$mine" ]]; then
-      ok "release $REL_TAG trusts your signing key"
-      return 0
-    fi
-  done < <(jq -r '.[]? | select(.name | endswith(".pem")) | .download_url' <<<"$listing" 2>/dev/null)
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    for pem in "$RELEASE_DIR"/packaging/license-keys/*.pem; do
+      [[ -f "$pem" ]] || continue
+      if [[ "$(openssl pkey -pubin -in "$pem" -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)" == "$mine" ]]; then
+        ok "release $REL_TAG trusts your signing key"
+        return 0
+      fi
+    done
+  else
+    listing="$(curl -fsSL --max-time 20 -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/$REPO/contents/packaging/license-keys?ref=$REL_TAG" 2>/dev/null || true)"
+    while IFS= read -r url; do
+      [[ -n "$url" ]] || continue
+      pem="$(curl -fsSL --max-time 20 "$url" 2>/dev/null || true)"
+      if [[ "$(openssl pkey -pubin -in <(printf '%s\n' "$pem") -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)" == "$mine" ]]; then
+        ok "release $REL_TAG trusts your signing key"
+        return 0
+      fi
+    done < <(jq -r '.[]? | select(.name | endswith(".pem")) | .download_url' <<<"$listing" 2>/dev/null)
+  fi
   die "Lpanel $REL_TAG does not trust this signing key. Add its public key to packaging/license-keys/ in $REPO
        (openssl pkey -in $SIGNING_KEY_FILE -pubout), tag a new release, then run the installer again."
 }
@@ -1169,6 +1185,21 @@ gh_api() {
 
 resolve_release() {
   local json
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    REL_ASSET="${LOCAL_RELEASE##*/}"
+    [[ "$REL_ASSET" =~ ^lpanel-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-linux-$ARCH\.tar\.gz$ ]] \
+      || die "expected a local tarball named lpanel-VERSION-linux-$ARCH.tar.gz"
+    REL_VERSION="${BASH_REMATCH[1]}"
+    [[ -z "$WANT_VERSION" || "$WANT_VERSION" == "$REL_VERSION" ]] \
+      || die "local release version $REL_VERSION does not match requested version $WANT_VERSION"
+    REL_TAG="v$REL_VERSION"
+    LOCAL_RELEASE_DIR="$(dirname -- "$LOCAL_RELEASE")"
+    [[ -f "$LOCAL_RELEASE" ]] || die "local release tarball is missing: $LOCAL_RELEASE"
+    [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS" ]] || die "local release requires SHA256SUMS beside the tarball"
+    return
+  fi
+
+  info "Looking up the Lpanel release on github.com/$REPO"
   if [[ -n "$WANT_VERSION" ]]; then
     json=$(gh_api "releases/tags/v$WANT_VERSION") || die "release v$WANT_VERSION not found in $REPO"
   elif [[ "$CHANNEL" == "beta" ]]; then
@@ -1189,43 +1220,128 @@ resolve_release() {
   [[ -n "$REL_SUMS_URL" ]]    || die "release $REL_TAG has no SHA256SUMS asset"
 }
 
-download_and_verify() {
-  WORK=$(mktemp -d /var/cache/lpanel/install.XXXXXX)
-  info "Downloading Lpanel $REL_VERSION ($ARCH)"
-  curl -fsSL --retry 3 -o "$WORK/$REL_ASSET" "$REL_TARBALL_URL"
-  curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$REL_SUMS_URL"
+WORK=""; UNPACKED=""; RELEASE_STAGING=""
+cleanup_release() {
+  if [[ -n "$WORK" ]]; then rm -rf -- "$WORK"; fi
+  if [[ -n "$RELEASE_STAGING" ]]; then rm -rf -- "$RELEASE_STAGING"; fi
+}
 
-  if [[ -s "$ETC/release.pub" ]]; then
-    [[ -n "$REL_SIG_URL" ]] || die "release $REL_TAG is not signed, but this server requires signed releases"
-    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$REL_SIG_URL"
-    minisign -Vqm "$WORK/SHA256SUMS" -p "$ETC/release.pub" || die "signature check FAILED for $REL_TAG — not installing"
+download_and_verify() {
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    WORK=$(mktemp -d /tmp/lpanel-install.XXXXXX)
+    info "Staging local Lpanel $REL_VERSION ($ARCH)"
+    cp -- "$LOCAL_RELEASE" "$WORK/$REL_ASSET"
+    cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS" "$WORK/SHA256SUMS"
+  else
+    install -d -m 0755 /var/cache/lpanel
+    WORK=$(mktemp -d /var/cache/lpanel/install.XXXXXX)
+    info "Downloading Lpanel $REL_VERSION ($ARCH)"
+    curl -fsSL --retry 3 -o "$WORK/$REL_ASSET" "$REL_TARBALL_URL"
+    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$REL_SUMS_URL"
+  fi
+
+  local release_key=""
+  if [[ -n "$LPANEL_PUBKEY" ]]; then
+    release_key="$WORK/release.pub"
+    printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$release_key"
+  elif [[ -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
+    [[ -f "$ETC/release.pub" && -s "$ETC/release.pub" ]] || die "invalid release signing key at $ETC/release.pub"
+    release_key="$ETC/release.pub"
+  fi
+  if [[ -n "$release_key" ]]; then
+    command -v minisign >/dev/null || die "minisign is required to verify the release signature"
+    if [[ -n "$LOCAL_RELEASE" ]]; then
+      [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]] || die "local release requires SHA256SUMS.minisig beside the tarball"
+      cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" "$WORK/SHA256SUMS.minisig"
+    else
+      [[ -n "$REL_SIG_URL" ]] || die "release $REL_TAG is not signed, but this server requires signed releases"
+      curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$REL_SIG_URL"
+    fi
+    minisign -Vqm "$WORK/SHA256SUMS" -p "$release_key" || die "signature check FAILED for $REL_TAG — not installing"
     ok "signature verified"
   else
     warn "no release signing key configured; verifying checksums only"
   fi
 
   local sumline
-  sumline=$(awk -v n="$REL_ASSET" '$2 == n || $2 == "*"n' "$WORK/SHA256SUMS")
+  sumline=$(awk -v n="$REL_ASSET" 'substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67) == n' "$WORK/SHA256SUMS")
   [[ -n "$sumline" && $(wc -l <<<"$sumline") -eq 1 ]] || die "SHA256SUMS has no single entry for $REL_ASSET"
   (cd "$WORK" && sha256sum -c --quiet - <<<"$sumline") || die "checksum mismatch for $REL_ASSET — not installing"
   ok "checksum verified"
 
   # Refuse archives with absolute paths or '..' components.
-  if tar -tzf "$WORK/$REL_ASSET" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
-    die "release archive contains unsafe paths — not installing"
+  if ! tar -tzf "$WORK/$REL_ASSET" | awk '/^\/|(^|\/)\.\.(\/|$)/ { unsafe=1 } END { exit unsafe }'; then
+    die "release archive is invalid or contains unsafe paths — not installing"
   fi
 
-  local dest="$PREFIX/releases/$REL_VERSION" staging
-  staging="$(mktemp -d "$dest.install.XXXXXX")"
-  tar -xzf "$WORK/$REL_ASSET" -C "$staging" --strip-components=1 --no-same-owner
-  [[ -f "$staging/VERSION" && "$(cat "$staging/VERSION")" == "$REL_VERSION" ]] || die "release VERSION file does not match $REL_VERSION"
-  chmod 0755 "$staging"
-  # A same-version reinstall needs a separate candidate so it can still
-  # authorize an actual release switch and roll back to the installed copy.
-  mv -nT -- "$staging" "$dest"
-  if [[ -d "$staging" ]]; then dest="$staging"; fi
+  local activator member link target
+  UNPACKED="$(mktemp -d "$WORK/release.XXXXXX")"
+  UNPACKED="$(realpath -e -- "$UNPACKED")"
+  activator="$UNPACKED/scripts/lpanel-activate"
+  tar -xzf "$WORK/$REL_ASSET" -C "$UNPACKED" --strip-components=1 --no-same-owner --no-same-permissions
+  # Do this inside the private work directory, before any copy or rename into releases/.
+  find "$UNPACKED" ! -type d ! -type f -print0 >"$WORK/release-links"
+  while IFS= read -r -d '' member; do
+    IFS= read -r -d '' link < <(readlink -z -- "$member") || die "release archive contains an unsupported file type"
+    IFS= read -r -d '' target < <(realpath -mz -- "$member") || die "could not resolve a release link"
+    [[ "$link" != /* && ( "$target" == "$UNPACKED/"* || "$target" == "$UNPACKED" ) ]] ||
+      die "release archive contains a link outside the release"
+  done <"$WORK/release-links"
+  if [[ $EUID -eq 0 ]]; then chown -hR root:root -- "$UNPACKED"; fi
+  chmod -R go-w,u-s,g-s,o-t,go+rX -- "$UNPACKED"
+  [[ -f "$UNPACKED/VERSION" && ! -L "$UNPACKED/VERSION" && "$(cat "$UNPACKED/VERSION")" == "$REL_VERSION" ]] ||
+    die "release VERSION file does not match $REL_VERSION"
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    [[ -f "$activator" && ! -L "$activator" && -x "$activator" && -s "$activator" ]] || die "release is missing its activator"
+    if [[ "$ROLE" == node ]]; then
+      # A legacy node activator may lack --check-release-layout.
+      for member in bin/lpanel-node scripts/lpanel-update scripts/lpanel-node-firewall; do
+        [[ -f "$UNPACKED/$member" && -s "$UNPACKED/$member" && -x "$UNPACKED/$member" ]] ||
+          die "local node release is missing executable $member"
+      done
+      for member in lpanel-node.service lpanel-node-firewall.service lpanel-update.service lpanel-update.timer; do
+        [[ -f "$UNPACKED/packaging/systemd/node/$member" && -s "$UNPACKED/packaging/systemd/node/$member" ]] ||
+          die "local node release is missing unit $member"
+      done
+    else
+      member="$UNPACKED/api/python/bin/python3"
+      [[ -f "$member" && -s "$member" && -x "$member" ]] ||
+        die "invalid local panel release layout: bundled Python is missing"
+      [[ -d "$UNPACKED/api/wheels" && -n "$(find "$UNPACKED/api/wheels" -maxdepth 1 -type f -name '*.whl' -size +0c -print -quit)" ]] ||
+        die "invalid local panel release layout: no non-empty wheels"
+      grep -Fxq '# lpanel-local-release-v2' "$activator" ||
+        die "local panel release must support offline activation preflight"
+      grep -Fxq '# lpanel-license-switch-v1' "$activator" ||
+        die "local panel release cannot verify the license at the release switch"
+      "$activator" --check-release-layout panel "$UNPACKED" || die "invalid local panel release layout"
+    fi
+  fi
+}
+
+publish_release() {
+  local dest="$PREFIX/releases/$REL_VERSION" staged target current previous
+  install -d -m 0755 "$PREFIX" "$PREFIX/releases"
+  RELEASE_STAGING="$(mktemp -d "$PREFIX/releases/.install.XXXXXX")"
+  staged="$RELEASE_STAGING/release"
+  mv -T -- "$UNPACKED" "$staged"
+  chmod 0755 "$staged"
+  target="$(realpath -m -- "$dest")"
+  current="$(realpath -m -- "$PREFIX/current")"
+  previous="$(realpath -m -- "$PREFIX/previous")"
+  if [[ -e "$dest" || -L "$dest" || "$target" == "$current" || "$target" == "$previous" ]]; then
+    dest="$RELEASE_STAGING.candidate"
+    target="$(realpath -m -- "$dest")"
+  fi
+  [[ "$target" != "$current" && "$target" != "$previous" ]] ||
+    die "candidate path conflicts with an installed release link"
+  mv -nT -- "$staged" "$dest"
+  [[ ! -d "$staged" ]] || die "could not publish the install candidate"
+  sync -- "$PREFIX/releases"
   RELEASE_DIR="$dest"
-  rm -rf "$WORK"
+  rmdir -- "$RELEASE_STAGING"
+  RELEASE_STAGING=""
+  rm -rf -- "$WORK"
+  WORK=""
 }
 
 # ---------------------------------------------------------------------------
@@ -1317,30 +1433,31 @@ panel_main() {
   PRIVATE_IPS_STR="$(detect_private_ips)"; PRIVATE_IPS_STR="${PRIVATE_IPS_STR% }"
   print_summary_and_confirm
 
-  # Look up the release before changing anything, so a missing release fails early.
-  info "Looking up the Lpanel release on github.com/$REPO"
-  resolve_release
+  if [[ -z "$LOCAL_RELEASE" ]]; then
+    resolve_release
+    download_and_verify
+  fi
   ok "will install $REL_TAG"
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     check_account_repo_access
-    check_signing_key_trusted
+    RELEASE_DIR="$UNPACKED" check_signing_key_trusted
   elif [[ ! -e "$PREFIX/current" ]]; then
     license_activate
   fi
 
+  publish_release
   install_packages
+  SERVER_FP="$(server_fingerprint)"
+  setup_base
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     install_docker
     account_portal_install
     ln -sfn "$PREFIX/current/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update
   fi
-  SERVER_FP="$(server_fingerprint)"
-  setup_base
   setup_pki
   setup_mariadb
   setup_postfix
   setup_nginx_base
-  download_and_verify
   install_panel_license
 
   info "Activating Lpanel $REL_VERSION"
@@ -1374,6 +1491,9 @@ ensure_bootstrap_tools() {
   command -v jq >/dev/null      || need+=(jq)
   command -v openssl >/dev/null || need+=(openssl)
   command -v python3 >/dev/null || need+=(python3)
+  if [[ -n "$LPANEL_PUBKEY" || -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
+    command -v minisign >/dev/null || need+=(minisign)
+  fi
   if [[ ${#need[@]} -gt 0 ]]; then
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates "${need[@]}" >>"$LOG/install.log" 2>&1
@@ -1615,7 +1735,6 @@ node_install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   local pkgs=(ca-certificates curl jq tar gzip xz-utils coreutils acl openssl nftables nginx rsync ssl-cert)
-  [[ -n "$LPANEL_PUBKEY" ]] && pkgs+=(minisign)
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
   ok "base packages installed"
 }
@@ -1788,13 +1907,15 @@ node_main() {
   node_check_panel
   node_summary_and_confirm
 
-  info "Looking up Lpanel $WANT_VERSION on github.com/$REPO"
-  resolve_release
+  if [[ -z "$LOCAL_RELEASE" ]]; then
+    resolve_release
+    download_and_verify
+  fi
   [[ "$REL_VERSION" == "$PANEL_VERSION" ]] || warn "installing $REL_VERSION while the panel runs $PANEL_VERSION"
 
+  publish_release
   node_install_packages
   node_setup_base
-  download_and_verify
   node_join
   node_install_type_packages
   node_write_config
@@ -1809,10 +1930,15 @@ node_main() {
 }
 
 main() {
+  trap cleanup_release EXIT
   preflight
+  choose_role
+  if [[ -n "$LOCAL_RELEASE" ]]; then
+    resolve_release
+    download_and_verify
+  fi
   install -d -m 0750 "$LOG"
   : >"$LOG/install.log"
-  choose_role
   if [[ "$ROLE" == panel ]]; then panel_main; else node_main; fi
 }
 

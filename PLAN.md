@@ -342,10 +342,10 @@ Added in M12–M17:
 - [ ] **T9.1 First green release**
   Make `.github/workflows/release.yml` pass end to end with the real components. Push tag `v0.1.0-beta.1` and confirm the release has both tarballs, `SHA256SUMS` (signed if `MINISIGN_KEY` is set) and `install.sh`. Fix anything in `build-release.sh` the real build needs.
 
-- [ ] **T9.2 Local release install for testing**
+- [x] **T9.2 Local release install for testing**
   Add `--local-release PATH` (a tarball plus its SHA256SUMS) to `install.sh` and `--local PATH` to `lpanel-update`, so E2E tests and air-gapped servers don't need GitHub. Same verification rules.
   Tests use the installer stubs and a locally built tarball; never install onto the dev server.
-  *Done when:* installer tests cover a good local release, a bad checksum and a tarball missing from SHA256SUMS for both install.sh and lpanel-update.
+  *Done when:* installer tests cover a good local release, a bad checksum and a tarball missing from SHA256SUMS for both install.sh and lpanel-update. Incomplete media fails before host setup or enrollment. Verified archives become read-only to unprivileged users before publication. Failed updates reclaim their candidate and temporary database backup after verified rollback, preserving the active and rollback builds and their database backup. Unverified recovery keeps its candidate and blocks retries. Fresh panel activation uses bundled Python without GitHub.
 
 - [x] **T9.3 uninstall.sh**
   Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
@@ -659,6 +659,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+
+- (from T9.2 review) P3 — A crash after the verified-rollback candidate is removed but before `.pending-update` is cleared can leave a dangling marker. Recovery steps are in [RELEASING.md](docs/RELEASING.md).
 
 - (from licensing merge) Decision needed: manual `lpanel-update --rollback` currently requires an active/grace license (lpanel-activate ~697/725); automatic rollback after a failed switch is unaffected. LICENSING.md blocks "panel updates" when restricted; decide whether rollback to the previous release counts as recovery and should be allowed.
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.

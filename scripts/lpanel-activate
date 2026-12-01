@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # lpanel-license-switch-v1
+# lpanel-local-release-v2
+# lpanel-pending-update-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -11,25 +13,103 @@
 # Role-aware: LPANEL_ROLE=panel (default) activates the agent + API + web apps;
 # LPANEL_ROLE=node activates only the node agent and its firewall.
 set -Eeuo pipefail
+umask 022
 
 PREFIX=/opt/lpanel
+PENDING="$PREFIX/releases/.pending-update"
 ETC=/etc/lpanel
 SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
-export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
-export UV_CACHE_DIR=/var/cache/lpanel/uv
-export UV_NO_PROGRESS=1
 
 log()  { printf '[lpanel-activate] %s\n' "$*"; }
-die()  { printf '[lpanel-activate] ERROR: %s\n' "$*" >&2; exit 1; }
+blocked_result() {
+  if [[ ${manage_pending:-0} == 1 ]]; then
+    printf 'blocked %s\n' "$*" >"$activation_result" || log "could not report the preflight failure"
+  fi
+}
+die() {
+  printf '[lpanel-activate] ERROR: %s\n' "$*" >&2
+  if [[ ! -e "$PENDING" && ! -L "$PENDING" ]]; then
+    blocked_result "$@"
+  fi
+  exit 1
+}
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 
-FIRST=0; FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
+check_layout() {
+  local role="$1" r="$2" f
+  local -a files
+  if [[ "$role" == panel ]]; then
+    files=(VERSION bin/lpanel-agent bin/uv api/wheels web/admin/index.html web/panel/index.html web/landing/index.html
+           scripts/lpanel-update scripts/lpanel-update-lock scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
+  else
+    files=(VERSION bin/lpanel-node scripts/lpanel-update scripts/lpanel-activate
+           scripts/lpanel-node-firewall packaging/systemd/node)
+  fi
+  for f in "${files[@]}"; do
+    [[ -e "$r/$f" ]] || die "release $r is incomplete: missing $f"
+  done
+  if [[ "$role" == node ]]; then
+    [[ -f "$r/bin/lpanel-node" && -s "$r/bin/lpanel-node" && -x "$r/bin/lpanel-node" ]] ||
+      die "release is missing executable bin/lpanel-node"
+  fi
+}
+
+FORCE=0
+build_venv() {
+  local r="$1" python="$1/api/python/bin/python3" venv="${2:-$1/venv}"
+  if [[ -x "$venv/bin/lpanel" && $FORCE -eq 0 ]]; then
+    log "venv already present for $(cat "$r/VERSION")"
+    return
+  fi
+  [[ -x "$python" ]] || die "release is missing bundled Python"
+  log "building the environment with bundled Python"
+  rm -rf -- "$venv"
+  "$r/bin/uv" venv --quiet --offline --no-config --no-cache --no-python-downloads --python "$python" "$venv" ||
+    die "could not build the virtual environment with bundled Python"
+  # uv uses a world-writable lock file when it creates the file itself.
+  install -m 0600 -- /dev/null "$venv/.lock"
+  "$r/bin/uv" pip install --quiet --offline --no-config --no-cache --no-index --only-binary=:all: \
+    --python "$venv/bin/python" --find-links "$r/api/wheels" lpanel ||
+    die "could not install the bundled wheels"
+  [[ -x "$venv/bin/lpanel" ]] || die "the lpanel CLI was not installed into the venv"
+}
+
+check_local_panel() (
+  local r="$1" f scratch
+  for f in bin/lpanel-agent bin/uv api/python/bin/python3 scripts/lpanel-system scripts/lpanel-update; do
+    [[ -f "$r/$f" && -s "$r/$f" && -x "$r/$f" ]] || die "release is missing executable $f"
+  done
+  for f in scripts/lpanel-update-lock scripts/lpanel-update-license packaging/systemd/panel/lpanel-{agent,api,update}.service \
+           packaging/systemd/panel/lpanel-update.timer; do
+    [[ -f "$r/$f" && -s "$r/$f" ]] || die "release is missing $f"
+  done
+  [[ -d "$r/api/wheels" && -n "$(find "$r/api/wheels" -maxdepth 1 -type f -name '*.whl' -size +0c -print -quit)" ]] ||
+    die "release has no non-empty wheels"
+  [[ ! -e "$r/venv" && ! -L "$r/venv" ]] || die "release contains a prebuilt virtual environment"
+  scratch="$(mktemp -d "$r/../.preflight.XXXXXX")" || die "could not stage the offline activation check"
+  trap 'rm -rf -- "$scratch"' EXIT
+  # Use a fresh venv to verify the dependency closure and packaged migrations.
+  # The production venv has absolute paths and is built at activation time.
+  build_venv "$r" "$scratch/venv"
+  "$scratch/venv/bin/lpanel" db heads >/dev/null
+)
+
+if [[ "${1:-}" == --check-release-layout ]]; then
+  [[ $# -eq 3 && ( "$2" == panel || "$2" == node ) && -d "$3" ]] ||
+    die "usage: lpanel-activate --check-release-layout panel|node RELEASE_DIR"
+  check_layout "$2" "$3"
+  if [[ "$2" == panel ]]; then check_local_panel "$3"; fi
+  exit 0
+fi
+
+FIRST=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
 # The updater provides a fresh result path in its private work directory.
 activation_result="${LPANEL_ACTIVATION_RESULT:-}"
-unset LPANEL_ACTIVATION_RESULT
+manage_pending="${LPANEL_MANAGE_PENDING_UPDATE:-0}"
+unset LPANEL_ACTIVATION_RESULT LPANEL_MANAGE_PENDING_UPDATE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --first-install) FIRST=1; shift ;;
@@ -100,35 +180,6 @@ authorize_release_switch() (
   fi
 )
 
-check_layout() {
-  local r="$1" f files
-  if [[ "$ROLE" == panel ]]; then
-    files=(VERSION bin/lpanel-agent bin/uv api/wheels web/admin/index.html web/panel/index.html web/landing/index.html
-           scripts/lpanel-update scripts/lpanel-update-lock scripts/lpanel-system scripts/lpanel-activate packaging/systemd/panel)
-  else
-    files=(VERSION bin/lpanel-node scripts/lpanel-update scripts/lpanel-activate
-           scripts/lpanel-node-firewall packaging/systemd/node)
-  fi
-  for f in "${files[@]}"; do
-    [[ -e "$r/$f" ]] || die "release $r is incomplete: missing $f"
-  done
-}
-
-build_venv() {
-  local r="$1" py="3.12"
-  [[ -f "$r/api/PYTHON_VERSION" ]] && py="$(tr -d '[:space:]' <"$r/api/PYTHON_VERSION")"
-  install -d -m 0755 "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR"
-  if [[ -x "$r/venv/bin/lpanel" && $FORCE -eq 0 ]]; then
-    log "venv already present for $(cat "$r/VERSION")"
-    return
-  fi
-  log "building Python $py environment"
-  rm -rf "$r/venv"
-  "$r/bin/uv" venv --quiet --python "$py" --python-preference only-managed "$r/venv"
-  "$r/bin/uv" pip install --quiet --python "$r/venv/bin/python" --no-index --find-links "$r/api/wheels" lpanel
-  [[ -x "$r/venv/bin/lpanel" ]] || die "the lpanel CLI was not installed into the venv"
-}
-
 as_service_user() { runuser -u "$SERVICE_USER" -- "$@" 8<&- 9<&-; }
 
 backup_db() {  # prints the backup path (empty if no DB yet)
@@ -166,7 +217,7 @@ PY
     return 1
   fi
   if [[ -s "$dest" ]]; then
-    sync -- "$dest" || return 1
+    sync -- "$dest" "$BACKUP_DIR" || { rm -f -- "$dest"; return 1; }
     printf '%s\n' "$dest"
   else
     rm -f -- "$dest"
@@ -197,6 +248,11 @@ try:
     os.replace(temporary, target)
     for suffix in ("-wal", "-shm", "-journal"):
         Path(str(target) + suffix).unlink(missing_ok=True)
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 finally:
     Path(temporary).unlink(missing_ok=True)
 ' "$DB_FILE" <"$b"
@@ -207,7 +263,10 @@ restore_activation_db() {
     restore_db "$1"
   else
     # An empty backup path records that migration started without a database.
-    as_service_user rm -f -- "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal"
+    local directory
+    directory="$(dirname -- "$DB_FILE")" || return 1
+    as_service_user rm -f -- "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal" &&
+      { [[ ! -d "$directory" ]] || as_service_user sync -- "$directory"; }
   fi
 }
 
@@ -556,7 +615,7 @@ prune_releases() {
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
   local render_committed=0 marker_attempted=0 old_marker="" had_marker=0 preserve_units=0
-  local switched=0 switch_status=0 license_version="" license_release=""
+  local switched=0 switch_status=0 license_version="" license_release="" db_dirty=0 live_started=0
   local -a unit_names=()
   local -A previous_enablement=() previous_activity=()
   new="$(readlink -f "$new")"
@@ -568,7 +627,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     log "$new_ver is already active"; return 0
   fi
 
-  check_layout "$new"
+  check_layout "$ROLE" "$new"
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
@@ -582,6 +641,8 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ $switch_status -ne 0 ]]; then
       if [[ $switch_status -eq $LICENSE_BLOCKED && -n "$activation_result" ]]; then
         printf 'license_blocked\n' >"$activation_result" || log "could not report the license refusal"
+      else
+        blocked_result "could not prepare license storage"
       fi
       return "$switch_status"
     fi
@@ -592,26 +653,14 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
   fi
 
-  unit_backup="$(mktemp -d "$SYSTEMD_DIR/.lpanel-unit-backup.XXXXXX")"
+  unit_backup="$(mktemp -d "$SYSTEMD_DIR/.lpanel-unit-backup.XXXXXX")" ||
+    die "could not create the systemd unit snapshot directory"
   trap 'if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$unit_backup"; else log "previous unit files saved in $unit_backup"; fi' EXIT
   snapshot_units "$old" "$new" || die "could not snapshot the current systemd units"
 
-  log "activating $new_ver${old_ver:+ (from $old_ver)} as $ROLE"
-  if [[ "$ROLE" == panel ]]; then
-    if [[ -e "$BACKUP_DIR/last-switch-db" ]]; then
-      old_marker="$(cat "$BACKUP_DIR/last-switch-db")" || die "could not read the previous backup marker"
-      had_marker=1
-    fi
-    if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
-      systemctl stop lpanel-api || return 1
-    fi
-    if ! dbbak="$(backup_db)"; then
-      if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
-        systemctl start lpanel-api || die "could not restart the API after the database backup failed"
-      fi
-      die "could not back up the panel database"
-    fi
-    [[ -n "$dbbak" ]] && log "database backed up to $dbbak"
+  if [[ "$ROLE" == panel && -e "$BACKUP_DIR/last-switch-db" ]]; then
+    old_marker="$(cat "$BACKUP_DIR/last-switch-db")" || die "could not read the previous backup marker"
+    had_marker=1
   fi
 
   rollback_now() {
@@ -632,7 +681,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       fi
     fi
     if [[ -z "$old" ]]; then
-      if [[ "$ROLE" == panel && $switched -eq 0 ]]; then
+      if [[ "$ROLE" == panel && $db_dirty -eq 1 && $switched -eq 0 ]]; then
         restore_activation_db "$dbbak" || die "could not restore the panel database"
       fi
       restore_unit_files && restore_unit_activity && verify_restored_units || die "could not restore the systemd units"
@@ -647,7 +696,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       if [[ $switched -eq 1 ]]; then
         systemctl stop lpanel-api || die "could not stop the API before recovery"
       fi
-      restore_activation_db "$dbbak" || die "could not restore the panel database"
+      if [[ $db_dirty -eq 1 ]]; then
+        restore_activation_db "$dbbak" || die "could not restore the panel database"
+      fi
     fi
     if [[ $switched -eq 1 ]]; then
       atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
@@ -671,21 +722,59 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       # Recovery may have reused the previous nginx config without a render.
       "$new/scripts/lpanel-system" check-panel-api "$old_ver" || die "could not verify the restored panel through nginx"
     fi
-    [[ "$(current_dir)" == "$old" ]] || die "could not verify the restored release link"
+    [[ "$(current_dir)" == "$old" ]] && sync -- "$PREFIX" || die "could not persist the restored release link"
     verify_restored_units || die "could not verify the restored systemd unit set"
     preserve_units=0
     log "rolled back to $old_ver"
     if [[ -n "$activation_result" ]]; then
+      if [[ -n "$dbbak" ]]; then
+        rm -f -- "$dbbak" && sync -- "$BACKUP_DIR" || die "could not remove the failed update's database backup"
+      fi
       printf 'rolled_back %s\n' "$old_ver" >"$activation_result" || log "could not report the verified rollback"
     fi
     return 0
   }
 
+  begin_live_update() {
+    if [[ $live_started -eq 1 ]]; then return 0; fi
+    if [[ "$manage_pending" == 1 ]]; then
+      if ! ln -sT -- "$new" "$PENDING"; then
+        blocked_result "could not record the pending update"
+        return 1
+      fi
+      if ! sync -- "$PREFIX/releases"; then
+        rm -f -- "$PENDING" || log "could not clear the pending update record"
+        blocked_result "could not persist the pending update record"
+        return 1
+      fi
+    fi
+    live_started=1
+  }
+
+  log "activating $new_ver${old_ver:+ (from $old_ver)} as $ROLE"
   if [[ "$ROLE" == panel ]]; then
+    if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
+      begin_live_update || return 1
+      systemctl stop lpanel-api || { rollback_now; return 1; }
+    fi
+    if ! dbbak="$(backup_db)"; then
+      if [[ $live_started -eq 0 ]]; then die "could not back up the panel database"; fi
+      log "could not back up the panel database"
+      rollback_now
+      return 1
+    fi
+    [[ -n "$dbbak" ]] && log "database backed up to $dbbak"
+    if ! begin_live_update; then
+      [[ -z "$dbbak" ]] || rm -f -- "$dbbak" || log "could not remove the unused database backup"
+      return 1
+    fi
+    db_dirty=1
     if [[ ! -d "$(dirname "$DB_FILE")" ]]; then
       as_service_user install -d -m 0750 "$(dirname "$DB_FILE")" || { rollback_now; return 1; }
     fi
     if ! as_service_user "$new/venv/bin/lpanel" db migrate; then rollback_now; return 1; fi
+  else
+    begin_live_update || return 1
   fi
 
   authorize_release_switch "$license_version" "$license_release" "$new" || switch_status=$?

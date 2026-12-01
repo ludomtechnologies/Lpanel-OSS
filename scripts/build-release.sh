@@ -6,11 +6,12 @@
 #
 # Env:
 #   WEB_DIST     path to a prebuilt web/dist (with panel/ and landing/). If unset, the web app is built here.
-#   PYTHON       Python version bundled into the venv on servers (default 3.12)
+#   PYTHON       if set, must match the pinned CPython version or its minor version
 #   UV_RELEASE   uv release to bundle (default: latest)
 #
 # Output: dist/lpanel-VERSION-linux-ARCH.tar.gz
 set -Eeuo pipefail
+umask 022
 
 usage="usage: build-release.sh VERSION ARCH [--check-activation]"
 VERSION="${1:?$usage}"
@@ -20,13 +21,22 @@ if [[ $# -gt 3 || ( $# -eq 3 && "$CHECK_ACTIVATION" != --check-activation ) ]]; 
   echo "$usage" >&2
   exit 1
 fi
-PYTHON="${PYTHON:-3.12}"
+case "${PYTHON:-3.12}" in
+  3.12|3.12.16) PYTHON=3.12.16 ;;
+  *) echo "this release builder pins CPython 3.12.16" >&2; exit 1 ;;
+esac
+PYTHON_BUILD=20261124
 UV_RELEASE="${UV_RELEASE:-latest}"
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "VERSION must be semver without 'v'" >&2; exit 1; }
+# Digests from the pinned Astral python-build-standalone release.
 case "$ARCH" in
-  amd64) TRIPLE=x86_64-unknown-linux-musl ;;
-  arm64) TRIPLE=aarch64-unknown-linux-musl ;;
+  amd64)
+    TRIPLE=x86_64-unknown-linux-musl
+    PYTHON_SHA256=7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff ;;
+  arm64)
+    TRIPLE=aarch64-unknown-linux-musl
+    PYTHON_SHA256=518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c ;;
   *) echo "ARCH must be amd64 or arm64" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
@@ -56,12 +66,25 @@ curl -fsSL -o "$TMP/$UV_ASSET.sha256" "$UV_BASE/$UV_ASSET.sha256"
 tar -xzf "$TMP/$UV_ASSET" -C "$TMP"
 install -m 0755 "$TMP/uv-$TRIPLE/uv" "$STAGE/bin/uv"
 
+step "bundled Python ($PYTHON)"
+PYTHON_ASSET="cpython-$PYTHON+$PYTHON_BUILD-${TRIPLE%-musl}-gnu-install_only_stripped.tar.gz"
+curl -fsSL -o "$TMP/$PYTHON_ASSET" \
+  "https://github.com/astral-sh/python-build-standalone/releases/download/$PYTHON_BUILD/$PYTHON_ASSET"
+if ! (cd "$TMP" && sha256sum -c --quiet - <<<"$PYTHON_SHA256  $PYTHON_ASSET"); then
+  echo "bundled CPython checksum mismatch" >&2
+  exit 1
+fi
+mkdir "$STAGE/api/python"
+tar -xzf "$TMP/$PYTHON_ASSET" -C "$STAGE/api/python" --strip-components=1
+BUNDLED_PYTHON="$STAGE/api/python/bin/python3"
+[[ -s "$BUNDLED_PYTHON" && -x "$BUNDLED_PYTHON" ]]
+
 step "api wheels (Python $PYTHON)"
 BUILD_PYTHON="$TMP/build-venv/bin/python"
 ( cd "$ROOT/api"
   uv export --quiet --locked --only-group release --no-emit-project -o "$TMP/build-requirements.txt"
   uv export --quiet --locked --no-dev --no-emit-project -o "$TMP/requirements.txt"
-  uv venv --python "$PYTHON" "$TMP/build-venv"
+  uv venv --offline --no-config --no-python-downloads --python "$BUNDLED_PYTHON" "$TMP/build-venv"
   uv pip sync --python "$BUILD_PYTHON" --no-cache --only-binary=:all: --require-hashes \
     "$TMP/build-requirements.txt"
   uv build --wheel --offline --no-build-isolation --python "$BUILD_PYTHON" --out-dir "$STAGE/api/wheels" )
@@ -72,7 +95,7 @@ find "$STAGE/api/wheels" -mindepth 1 -maxdepth 1 -name 'lpanel-*' -print -quit |
 
 if [[ "$CHECK_ACTIVATION" == --check-activation ]]; then
   step "panel activation smoke test (lpanel db migrate)"
-  "$STAGE/bin/uv" venv --python "$PYTHON" --python-preference only-managed "$TMP/activation-venv"
+  "$STAGE/bin/uv" venv --offline --no-config --no-python-downloads --python "$BUNDLED_PYTHON" "$TMP/activation-venv"
   "$STAGE/bin/uv" pip install --python "$TMP/activation-venv/bin/python" --offline --no-cache \
     --no-index --find-links "$STAGE/api/wheels" --only-binary=:all: lpanel
   db="$TMP/panel.db"
@@ -105,7 +128,7 @@ printf '%s\n' "$VERSION" >"$STAGE/VERSION"
 
 step "tarball"
 EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || date +%s)}"
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" \
+tar --sort=name --owner=0 --group=0 --numeric-owner --mode='u-s,g-s,o-t,go=rX' --mtime="@$EPOCH" \
     -C "$ROOT/dist" -czf "$ROOT/dist/$NAME.tar.gz" "$NAME"
 rm -rf "$STAGE"
 ls -lh "$ROOT/dist/$NAME.tar.gz"

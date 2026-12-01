@@ -29,7 +29,7 @@ git push origin v0.1.0
 The `Release` workflow then:
 1. checks the tag is semver,
 2. builds and tests the web app, then the agent and API on amd64 and arm64 runners,
-3. installs the packaged API wheels offline and runs `lpanel db migrate` twice against a temporary SQLite database on each architecture before uploading its tarball,
+3. uses the packaged Python interpreter and API wheels offline and runs `lpanel db migrate` twice against a temporary SQLite database on each architecture before uploading its tarball,
 4. writes `SHA256SUMS` (also covering `install.sh`) and signs it if `MINISIGN_KEY` is set,
 5. publishes the GitHub release with generated notes.
 
@@ -55,8 +55,9 @@ lpanel-X.Y.Z-linux-ARCH/
   bin/lpanel-agent        Rust root agent for the panel server (static musl build)
   bin/lpanel-node         Rust node agent for Node app servers (static musl build)
   bin/uv                  bundled uv, used to build the Python venv on the server
+  api/python/             standalone CPython used to build and run the panel venv
   api/wheels/*.whl        the `lpanel` wheel plus all dependency wheels (offline install)
-  api/PYTHON_VERSION      e.g. 3.12
+  api/PYTHON_VERSION      exact bundled version, e.g. 3.12.16
   web/panel/              admin + client panel build (served at the Panel Domain)
   web/landing/            landing page build (served at the Landing Page Domain)
   scripts/                lpanel-update, lpanel-activate, lpanel-system, lpanel-node-firewall
@@ -68,6 +69,25 @@ lpanel-X.Y.Z-linux-ARCH/
 
 `scripts/build-release.sh` builds exactly this. `lpanel-activate` refuses a release missing anything its role needs. The same tarball serves both roles: a node simply ignores `api/` and `web/`.
 
+The release builder pins the CPython build and SHA-256 digest for each architecture and checks the downloaded archive before extracting it. Activation builds its venv from the bundled interpreter and wheels with uv in offline mode. [Astral CPython release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261124)
+
+## Install or update from local media
+
+Copy the release tarball for the server's CPU and its `SHA256SUMS` into the same directory. Keep the original `lpanel-VERSION-linux-ARCH.tar.gz` filename. If the installer or server has a release signing key configured, also copy the matching `SHA256SUMS.minisig`. For an unsigned test build, generate the manifest in the output directory with `sha256sum lpanel-0.1.0-beta.1-linux-amd64.tar.gz > SHA256SUMS`.
+
+```bash
+sudo bash install.sh --local-release /mnt/releases/lpanel-0.1.0-beta.1-linux-amd64.tar.gz
+sudo lpanel-update --local /mnt/releases/lpanel-0.1.0-beta.2-linux-amd64.tar.gz
+```
+
+These commands verify the archive and check its role-specific layout in a private staging directory before applying host configuration or enrolling a node. On a fresh install with signing enabled, `minisign` must already be available so the installer can verify the signature before installing packages.
+
+Local panel installs and updates require a release with bundled Python and the offline preflight check. The preflight installs the packaged wheels in a scratch environment and checks that the CLI can read the shipped migration head. Package installation, license activation and node enrollment still need their usual services. The optional author portal setup still fetches its own repository.
+
+Local updates run manually and use the standard license, activation and rollback checks. If you supply `--version` with a local path, it must match the archive's version. An explicit local update with the same `VERSION` installs the supplied build in a separate release directory and keeps the former active build as the rollback target.
+
+On a disconnected server, disable the GitHub update timer with `sudo systemctl disable --now lpanel-update.timer` after installation.
+
 ## License-token verification keys
 
 License-token signing uses Ed25519 separately from the minisign release-signing key above. Commit only public license keys in `packaging/license-keys/<kid>.pem`; JWS tokens carry the matching protected `kid` header. Panels trust only keys shipped in the installed release, with no network key discovery. See [LICENSING.md](LICENSING.md) for token bounds and the shared portal contract.
@@ -78,14 +98,16 @@ Rotate in order: generate a new portal key without changing the signer → ship 
 
 1. `lpanel-update` looks up the newest release on the server's channel and compares semver.
 2. It downloads the tarball and `SHA256SUMS`, verifies the signature (if the server has a key) and the checksum, and rejects unsafe archive paths.
-3. It extracts to `/opt/lpanel/releases/X.Y.Z/` and runs **that release's** `scripts/lpanel-activate`.
-4. `lpanel-activate` builds the venv from the bundled wheels, stops the API, backs up the SQLite DB, runs `lpanel db migrate`, points `/opt/lpanel/current` at the new release, updates systemd units, restarts the services, re-renders nginx, and waits for `GET /api/health` to report `{"status":"ok","version":"X.Y.Z"}`.
-5. If anything fails, it restores the DB backup, switches `current` back, restarts the old version, and the update reports failure.
+3. It extracts the candidate in a private directory, sets root ownership and removes group and world write permissions, then checks the layout of local media. It publishes the candidate under `/opt/lpanel/releases/` and uses a separate directory if either release link refers to the version path or it already exists.
+4. `lpanel-activate` builds the panel venv offline and snapshots the systemd units. Immediately before the first live change it records `.pending-update`. It then stops the panel API, backs up SQLite, migrates the DB, switches `current`, installs units, restarts services, and verifies the new release's health. Local updates of older node builds can use the installed activator to perform this sequence. Older GitHub releases without this recovery protocol get the marker at handoff to their activator.
+5. If activation fails, it attempts to restore the DB, switch `current` back, and restart the old version. After a verified rollback, it removes the failed candidate and that attempt's database backup.
 6. It keeps the last 3 releases and the last 10 DB backups.
 
 Panel updates require a valid signed token for the configured server fingerprint. The privileged checker applies portal refusals and signed subscription grace when deciding whether updates are allowed. The updater holds the agent's configuration lock through activation, and unresolved recovery guards block activation. Panel releases must check the license before migration and recheck it under the license lock at the release switch. If the final check denies the switch, activation restores the existing database or removes the database that migration created.
 
 Panel DB backups and the rollback marker are stored in `/var/lib/lpanel-agent/update-backups/`. A rollback with `--restore-db` requires a backup recorded there. Panel targets must support the shared activation lock.
+
+Preflight failures report `blocked` and leave the updater ready for another attempt. If activation is interrupted after the marker is written or rollback cannot be verified, `/opt/lpanel/releases/.pending-update` points to the retained candidate and blocks new updates. After a verified rollback, a crash between removing the candidate and clearing the marker can leave a dangling symlink. Inspect the update logs and the `current` and `previous` links, recover the host if necessary, and verify service health before removing the pending-update symlink. Keep any release referenced by `current` or `previous`.
 
 The admin panel can show `/var/lib/lpanel/update-status.json`. If publishing final status fails after activation or rollback succeeds, the updater logs the publication error and exits successfully.
 
