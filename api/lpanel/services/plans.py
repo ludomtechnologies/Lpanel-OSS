@@ -13,11 +13,11 @@ from pydantic import (
     field_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from lpanel.models import Plan
+from lpanel.models import Order, Plan
 from lpanel.services.audit import audit
 
 PlanPeriod = Literal["monthly", "yearly"]
@@ -165,6 +165,24 @@ def delete_plan(db: Session, plan_id: int, user_id: int, ip: str) -> bool:
         plan = db.get(Plan, plan_id)
         if plan is None:
             return False
+        # Legacy pending rows may predate explicit confirmation. Preserve their
+        # history without granting an unfinished signup a hold on the plan.
+        live_order = db.scalar(
+            select(Order.id)
+            .where(
+                Order.plan_id == plan_id,
+                Order.status != "rejected",
+                (Order.status != "pending") | Order.confirmed_at.is_not(None),
+            )
+            .limit(1)
+        )
+        if live_order is not None:
+            raise PlanConflict("This plan is referenced by an account or order.")
+        db.execute(
+            update(Order)
+            .where(Order.plan_id == plan_id)
+            .values(plan_id=None, revision=Order.revision + 1)
+        )
         db.delete(plan)
         audit(db, "plan.delete", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return True

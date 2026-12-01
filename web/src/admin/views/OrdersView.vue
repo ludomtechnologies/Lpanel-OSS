@@ -60,7 +60,7 @@ function submit() {
     </p>
     <form v-if="decision" class="admin-surface admin-form" @submit.prevent="submit">
       <h3>{{ decision.order.status === 'failed' ? 'Retry provisioning' : decision.approve ? 'Approve order' : 'Reject order' }} for {{ decision.order.primary_domain }}</h3>
-      <p>Plan ID {{ decision.order.plan_id }}</p>
+      <p>{{ decision.order.plan_snapshot.name }} (Plan ID {{ decision.order.plan_snapshot.id }})</p>
       <label class="field">
         Admin note
         <textarea v-model="note" rows="3" :disabled="busy" />
@@ -77,14 +77,16 @@ function submit() {
         <table aria-label="Orders">
           <thead>
             <tr>
-              <th scope="col">Domain</th><th scope="col">Client ID</th><th scope="col">Plan ID</th>
+              <th scope="col">Domain</th><th scope="col">Client ID</th><th scope="col">Plan</th>
               <th scope="col">Received</th><th scope="col">Status</th><th scope="col">Admin note</th><th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="order in data" :key="order.id">
               <th scope="row">{{ order.primary_domain }}</th>
-              <td>{{ order.user_id }}</td><td>{{ order.plan_id }}</td><td>{{ formatDate(order.created_at) }}</td>
+              <td>{{ order.user_id }}</td>
+              <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
+              <td>{{ formatDate(order.created_at) }}</td>
               <td>
                 {{ order.status }}
                 <p v-if="order.status === 'pending' && !order.confirmed_at">Awaiting order confirmation</p>

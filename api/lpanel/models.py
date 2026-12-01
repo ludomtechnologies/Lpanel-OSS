@@ -136,7 +136,11 @@ class Order(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    plan_id: Mapped[int | None] = mapped_column(
+        ForeignKey("plans.id", name="fk_orders_plan_id_plans", ondelete="SET NULL"),
+        index=True,
+    )
+    plan_snapshot: Mapped[dict[str, object]] = mapped_column(JSON)
     primary_domain: Mapped[str]
     status: Mapped[str] = mapped_column(
         Enum(

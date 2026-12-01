@@ -1538,7 +1538,8 @@ export interface components {
             /** Id */
             id: number;
             /** Plan Id */
-            plan_id: number;
+            plan_id: number | null;
+            plan_snapshot: components["schemas"]["PlanSnapshot"];
             /** Primary Domain */
             primary_domain: string;
             /** Provision Error */
@@ -1662,6 +1663,32 @@ export interface components {
         PlanOrder: {
             /** Ids */
             ids: number[];
+        };
+        /** PlanSnapshot */
+        PlanSnapshot: {
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Currency */
+            currency: string;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Id */
+            id: number;
+            /** Max Databases */
+            max_databases: number;
+            /** Max Sites */
+            max_sites: number;
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Price Cents */
+            price_cents: number;
+            /** Slug */
+            slug: string;
         };
         /** PlanUpdate */
         PlanUpdate: {

@@ -244,6 +244,7 @@ def confirm_signup(
             order = Order(user_id=user.id)
             db.add(order)
         order.plan_id = snapshot.id
+        order.plan_snapshot = snapshot.model_dump()
         order.primary_domain = pending.primary_domain
         order.confirmed_at = now
         db.flush()
@@ -335,6 +336,8 @@ def approve(
         if order.status not in ("pending", "failed"):
             raise OrderConflict("This order has already been decided.")
         user = _confirmed_client(db, order)
+        if order.plan_id is None:
+            raise OrderConflict("The order's plan no longer exists.")
         assert user.email is not None
         if order.status == "failed":
             request = _retry_request(db, order, user_id, ip)
@@ -472,9 +475,14 @@ def _provision(
                 if order is None or order.status != "approved":
                     return jobs.JobOutcome(error="Approved order not found.")
                 _confirmed_client(db, order)
-                plan = db.get(Plan, order.plan_id)
-                if plan is None or plan.max_sites < 1:
+                plan = (
+                    db.get(Plan, order.plan_id) if order.plan_id is not None else None
+                )
+                if plan is None:
+                    raise OrderConflict("The order's plan no longer exists.")
+                if plan.max_sites < 1:
                     raise OrderConflict("The plan must allow at least one site.")
+                plan_id = plan.id
                 domain = sites.primary_domain(order.primary_domain, settings)
                 existing = db.scalar(
                     select(Site).where(
@@ -508,7 +516,7 @@ def _provision(
                 agent,
                 database_path=database_path,
                 owner_user_id=order.user_id,
-                plan_id=order.plan_id,
+                plan_id=plan_id,
                 username=request.username,
                 user_id=request.approver_id,
                 ip=request.ip,
@@ -529,7 +537,7 @@ def _provision(
                 php_version=php,
                 user_id=request.approver_id,
                 ip=request.ip,
-                provision_plan_id=order.plan_id,
+                provision_plan_id=plan_id,
             )
             result["site_id"] = site.id
     except AgentError as exc:

@@ -36,7 +36,7 @@ from lpanel.models import (
 )
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, jobs, mailer, orders, sites
+from lpanel.services import auth, jobs, mailer, orders, plans, sites
 
 LANDING = "https://example.test"
 PANEL = "https://panel.example.test"
@@ -538,7 +538,12 @@ def seed_legacy_order(app: FastAPI, *, verified: bool) -> int:
         db.add(user)
         db.flush()
         plan = db.scalars(select(Plan)).one()
-        order = Order(user_id=user.id, plan_id=plan.id, primary_domain=DOMAIN)
+        order = Order(
+            user_id=user.id,
+            plan_id=plan.id,
+            plan_snapshot=plans.PlanSnapshot.model_validate(plan).model_dump(),
+            primary_domain=DOMAIN,
+        )
         db.add(order)
         db.flush()
         return order.id
@@ -684,6 +689,76 @@ def test_migration_discards_unverified_reservations_and_preserves_verified_histo
         assert redeem(client, csrf, token).status_code == 204
     (confirmed,) = admin.get(ORDERS).json()
     assert confirmed["confirmed_at"] is not None
+
+
+def test_plan_deletion_preserves_rejected_order_terms(panel: TYPE_PANEL) -> None:
+    app, landing, admin = panel
+    terms = landing.get("/api/public/plans/starter").json()
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, token).status_code == 204
+    (pending,) = admin.get(ORDERS).json()
+    path = f"/api/admin/plans/{pending['plan_id']}"
+    assert (
+        admin.patch(path, json={"name": "New name", "disk_mb": 250}).status_code == 200
+    )
+    assert (
+        admin.post(
+            f"{ORDERS}/{pending['id']}/reject",
+            json={"revision": pending["revision"], "admin_note": "Rejected"},
+        ).status_code
+        == 204
+    )
+    (rejected,) = admin.get(ORDERS).json()
+    assert admin.delete(path).status_code == 204
+    assert landing.get("/api/public/plans/starter").status_code == 404
+    (detached,) = admin.get(ORDERS).json()
+    assert detached["plan_id"] is None
+    assert detached["plan_snapshot"] == rejected["plan_snapshot"]
+    assert detached["plan_snapshot"]["id"] == pending["plan_id"]
+    assert detached["plan_snapshot"]["name"] == terms["name"]
+    assert detached["plan_snapshot"]["disk_mb"] == terms["disk_mb"]
+    assert detached["revision"] > rejected["revision"]
+    assert detached["status"] == "rejected" and detached["admin_note"] == "Rejected"
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected"])
+def test_migration_preserves_legacy_order_when_plan_is_deleted(
+    panel: TYPE_PANEL, status: str
+) -> None:
+    app, _, admin = panel
+    order_id = seed_legacy_order(app, verified=True)
+    with app.state.db.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0016")
+        connection.exec_driver_sql(
+            "UPDATE orders SET status = ?, revision = 7 WHERE id = ?",
+            (status, order_id),
+        )
+    migrate(app.state.settings.db_url)
+    (order,) = admin.get(ORDERS).json()
+    assert order["id"] == order_id and order["status"] == status
+    assert order["revision"] == 7 and order["confirmed_at"] is None
+    assert order["plan_snapshot"]["slug"] == "starter"
+    plan_id = order["plan_id"]
+    assert order["plan_snapshot"]["id"] == plan_id
+    assert admin.delete(f"/api/admin/plans/{plan_id}").status_code == 204
+    assert admin.get(ORDERS).json() == [order | {"plan_id": None, "revision": 8}]
+    stale = admin.post(f"{ORDERS}/{order_id}/reject", json={"revision": 7})
+    assert stale.status_code == 409 and "review it again" in stale.text
+
+    with app.state.db.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="orders reference deleted plans"):
+            command.downgrade(config, "0016")
 
 
 def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(

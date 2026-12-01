@@ -27,7 +27,7 @@ from lpanel.config import Settings
 from lpanel.main import create_app
 from lpanel.models import EmailToken, Order, OutboxEmail, Plan, User
 from lpanel.routers.dependencies import CSRF_HEADER
-from lpanel.services import auth, mailer, orders
+from lpanel.services import auth, mailer, orders, plans
 from lpanel.services.admin import create_admin
 
 
@@ -244,6 +244,9 @@ def test_signup_mail_identifies_order_and_confirmation_action(
                     Order(
                         user_id=user.id,
                         plan_id=plan.id,
+                        plan_snapshot=plans.PlanSnapshot.model_validate(
+                            plan
+                        ).model_dump(),
                         primary_domain=domain,
                         status="rejected",
                     )

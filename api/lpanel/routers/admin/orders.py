@@ -14,7 +14,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import orders
+from lpanel.services import orders, plans
 
 router = APIRouter(prefix="/orders")
 Admin = Annotated[User, Depends(require_admin)]
@@ -26,7 +26,8 @@ class OrderView(BaseModel):
 
     id: int
     user_id: int
-    plan_id: int
+    plan_id: int | None
+    plan_snapshot: plans.PlanSnapshot
     primary_domain: str
     revision: int
     confirmed_at: datetime | None

@@ -17,7 +17,7 @@ from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Account, AuditLog, Order, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth
+from lpanel.services import auth, plans
 
 ADMIN = {"Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf", CSRF_HEADER: "csrf"}
 ADMIN_PLANS = "/api/admin/plans"
@@ -308,9 +308,14 @@ def test_plan_conflicts_roll_back_changes_and_audit(
                 Account(owner_user_id=owner_id, plan_id=first["id"], username="client")
             )
         else:
+            plan = db.get_one(Plan, first["id"])
             db.add(
                 Order(
-                    user_id=owner_id, plan_id=first["id"], primary_domain="client.test"
+                    user_id=owner_id,
+                    plan_id=first["id"],
+                    plan_snapshot=plans.PlanSnapshot.model_validate(plan).model_dump(),
+                    primary_domain="client.test",
+                    confirmed_at=auth.utcnow(),
                 )
             )
 

@@ -59,8 +59,15 @@ test('a stale order decision refreshes the details and requires a new review', a
   const order: AdminSchema['OrderView'] = {
     id: 4, user_id: 2, plan_id: 1, revision: 1, primary_domain: 'first.example.test',
     status: 'pending', confirmed_at: null, admin_note: null, created_at: '2026-12-01T10:00:00Z',
+    plan_snapshot: {
+      id: 1, slug: 'starter', name: 'Starter', price_cents: 0, currency: 'USD', period: 'monthly',
+      disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
+    },
   }
-  const latest = { ...order, revision: 2, plan_id: 3, primary_domain: 'owner.example.test', confirmed_at: order.created_at }
+  const latest = {
+    ...order, revision: 2, plan_id: 3, primary_domain: 'owner.example.test', confirmed_at: order.created_at,
+    plan_snapshot: { ...order.plan_snapshot, id: 3, slug: 'pro', name: 'Pro' },
+  }
   const fetchMock = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json([order]))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
@@ -82,6 +89,7 @@ test('a stale order decision refreshes the details and requires a new review', a
   submit(new Event('submit', { cancelable: true }))
 
   await vi.waitFor(() => expect(root.content).toContain('owner.example.test'))
+  expect(root.content).toContain('Pro')
   expect(root.findAll('form')).toHaveLength(0)
   expect(root.button('Approve').props.disabled).toBe(false)
   expect(fetchMock).toHaveBeenCalledTimes(4)
