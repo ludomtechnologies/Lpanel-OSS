@@ -869,11 +869,13 @@ cmp "$state/phpmyadmin-recovery/agent" "$new/bin/lpanel-agent"
 
 # A legacy target has no probe drop-in. Remove the ExecStartPre override so
 # systemd uses the distribution's nginx check again, while keeping the probe runtime.
-rm "$test_root/fail-proxy"
-rm "$old/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+legacy="$prefix/releases/1.2.2"
+cp -a "$old" "$legacy"
+printf '%s\n' "${legacy##*/}" >"$legacy/VERSION"
+rm "$legacy/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
 cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
-activate --force "$old"
-[[ "$(readlink "$prefix/current")" == "$old" ]]
+activate "$legacy"
+[[ "$(readlink "$prefix/current")" == "$legacy" ]]
 grep -Fxq 'RuntimeDirectory=lpanel-nginx' "$unit"
 grep -Fxq 'RuntimeDirectoryMode=0700' "$unit"
 if grep -Eq '^(ExecStartPre|RequiresMountsFor)=' "$unit"; then exit 1; fi
