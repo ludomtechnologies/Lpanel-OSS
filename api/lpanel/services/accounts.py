@@ -170,8 +170,8 @@ def create(
     owner_user_id: int,
     plan_id: int,
     username: str,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     provision_job_id: int | None = None,
     reserved_account_id: int | None = None,
 ) -> Account:

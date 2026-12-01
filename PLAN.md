@@ -303,7 +303,7 @@ Added in M12–M17:
   Typer CLI, runs as root, same service layer as the API: `admin create|reset-password`, `plan list|add`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `rebuild`. Keep existing commands working.
   *Done when:* each command has a test against FakeAgent and the service layer, including license-restricted (402-equivalent) refusals for create commands.
 
-- [ ] **T7.1b CLI: users, orders and doctor**
+- [x] **T7.1b CLI: users, orders and doctor**
   `user list|disable`, `order list|approve|reject` (after T6.7), `mail test`, and `doctor` (agent socket, services, nginx config, DNS of the four system domains, the account portal when configured, certificate expiry, disk space, update status).
   *Done when:* each command has a test; `doctor` reports each check separately and exits non-zero on any failure.
 
@@ -645,6 +645,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 ## Follow-ups
 
+- (from T7.1b review) P3 — Report a fresh install with no updater record as “not checked yet” and distinguish it from an unreadable record.
+- (from T7.1b review) P3 — Distinguish a successful manual rollback from an automatic rollback after failed activation in the status that `doctor` reads.
 - (from licensing merge) Decision needed: manual `lpanel-update --rollback` currently requires an active/grace license (lpanel-activate ~697/725); automatic rollback after a failed switch is unaffected. LICENSING.md blocks "panel updates" when restricted; decide whether rollback to the previous release counts as recovery and should be allowed.
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
@@ -811,3 +813,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T12.2 review, for T6.7) A timer purges expired pending signups (resolved in T6.7 follow-up).
 - (from T12.2 review, for T6.7) The generated signup contract requires `X-CSRF-Token`, addressing the T6.7 review finding (resolved in T6.7 follow-up).
 - (from T12.2 review, for T6.7) Signup checks the license and the local signups setting. The route marks where to wire `require_signups_open` at merge (resolved in T6.7 follow-up).
+- (from T7.1b review) P3 — Check whether a PHP-FPM service unit exists before treating a remaining `/etc/php/<version>/fpm` directory as an installed version.
+- (from T7.1b review, extends the T8.2 updater follow-up) P3 — Have `doctor` detect when `updating` remains after an automatic update has stopped.
+- (from T7.1b review) **P2 — `doctor` can report a healthy agent socket that the API cannot use.** The probe runs as root before the CLI switches to `lpanel`. A root-only socket can pass the ping while every API request to the agent fails. The previous `doctor` checked the socket after dropping privileges. I reproduced the false success with a permission mock. Run the ping as `lpanel` and keep root privileges for `nginx -t`. [Probe order](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/cli.py:346) · [Agent ping](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/services/doctor.py:56) · [API service identity](/root/LPanel/lanes/cli2/Lpanel-OSS/packaging/systemd/panel/lpanel-api.service:9)
+- (from T7.1b review) **P2 — A same-schema rollback can strand CLI-approved orders or stop the job worker during recovery.** The CLI queues jobs with null `approver_id` and `ip`. The previous worker rejects both fields. I verified against `HEAD` that a queued job fails without updating the order, leaving it `approved` and ineligible for retry. An interrupted job raises during recovery, where the queue catches only database errors. Preserve a job format the previous worker can read or handle these jobs before switching releases. [Job payload](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/services/orders.py:52) · [Approval and retry eligibility](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/services/orders.py:344) · [Worker recovery](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/services/jobs.py:232) · [Rollback compatibility check](/root/LPanel/lanes/cli2/Lpanel-OSS/scripts/lpanel-activate:698)
+- (from T7.1b review) **P3 — `doctor` rejects healthy dual-stack DNS.** It compares every A and AAAA answer with one `LPANEL_PUBLIC_IP`. A direct domain with valid IPv4 and IPv6 addresses on the panel fails when either address differs from the configured value. The installer’s direct-domain check accepts the matching IPv4 record. [doctor.py:121](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/services/doctor.py:121) · [install.sh:554](/root/LPanel/lanes/cli2/Lpanel-OSS/install.sh:554)
+- (from T7.1b review) **P3 — CLI settings can resolve to a different database from the API.** The dotenv parser expands `${...}` using the CLI environment, while systemd reads it literally in an `EnvironmentFile` value. I verified the expansion with a custom SQLite path. If both files exist, an order decision can succeed against a different database from the running API. [CLI settings](/root/LPanel/lanes/cli2/Lpanel-OSS/api/lpanel/cli.py:48) · [API environment files](/root/LPanel/lanes/cli2/Lpanel-OSS/packaging/systemd/panel/lpanel-api.service:15)

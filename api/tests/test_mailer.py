@@ -579,7 +579,7 @@ def test_mail_test_cli_reports_relay_result(
         f'LPANEL_SMTP_PORT="{smtp.server_address[1]}"\n'
         'LPANEL_SMTP_FROM="no-reply@example.test"\n'
     )
-    monkeypatch.setitem(cli.MailCommandSettings.model_config, "env_file", panel_config)
+    monkeypatch.setitem(cli.CommandSettings.model_config, "env_file", panel_config)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     monkeypatch.setenv("LPANEL_SMTP_HOST", "127.0.0.1")
     runner = CliRunner()

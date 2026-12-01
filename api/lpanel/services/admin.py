@@ -1,8 +1,11 @@
 import re
+from collections.abc import Sequence
 
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from lpanel.db import create_db_engine
+from lpanel.db import create_db_engine, write_transaction
+from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services.audit import audit
 from lpanel.services.auth import password_hasher
@@ -44,3 +47,19 @@ def create_admin(db_url: str, username: str, email: str | None, password: str) -
         session.add(user)
         session.flush()
         audit(session, "admin.create", f"user:{user.id}")
+
+
+def list_users(db: Session) -> Sequence[User]:
+    return db.scalars(select(User).order_by(User.id)).all()
+
+
+def disable_user(db: Session, user_id: int) -> None:
+    with write_transaction(db):
+        user = db.get(User, user_id)
+        if user is None:
+            raise ValueError("User not found.")
+        if user.status == "disabled":
+            return
+        user.status = "disabled"
+        db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
+        audit(db, "user.disable", f"user:{user_id}")

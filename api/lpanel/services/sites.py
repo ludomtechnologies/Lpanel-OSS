@@ -410,8 +410,8 @@ def create(
     domain: str,
     aliases: list[str],
     php_version: str | None,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     owner_user_id: int | None = None,
     provision_plan_id: int | None = None,
 ) -> Site:
