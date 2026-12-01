@@ -36,4 +36,5 @@ class Settings(BaseSettings):
     server_fingerprint: str = ""
     license_key: SecretStr = SecretStr("")
     license_token_file: Path = Path("/etc/lpanel/license.token")
+    license_dev: str = "0"
     node_pki: Path = Path("/etc/lpanel/pki")

@@ -1,11 +1,15 @@
 use std::{
     fs,
-    os::unix::{fs::symlink, process::ExitStatusExt},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        process::ExitStatusExt,
+    },
     process::ExitStatus,
     sync::Mutex,
     time::Duration,
 };
 
+use nix::fcntl::{Flock, FlockArg};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -46,6 +50,235 @@ fn write(root: &tempfile::TempDir, path: &str, contents: &str) {
     let path = root.path().join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
+}
+
+#[tokio::test]
+async fn license_store_token_persists_refusals_and_only_clears_them_after_renewal() {
+    let root = tempfile::tempdir().unwrap();
+    let token_path = root.path().join("etc/lpanel/license.token");
+    let refusal_path = root.path().join("etc/lpanel/license-status.json");
+    write(&root, "etc/lpanel/license.token", "previous\n");
+    write(
+        &root,
+        "etc/lpanel/license-status.json.next",
+        &" ".repeat(4096),
+    );
+    fs::set_permissions(
+        root.path().join("etc/lpanel/license-status.json.next"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let renewed = format!("e30.e30.{}", "A".repeat(86));
+    let oversized = format!("{}.e30.{}", "A".repeat(16384), "A".repeat(86));
+    let runner = Arc::new(FakeRunner::new([
+        output(0, r#"{"outcome":"refused","code":"suspended"}"#),
+        output(0, r#"{"outcome":"unavailable"}"#),
+        output(0, r#"{"outcome":"renewed","token":"bad.format"}"#),
+        output(
+            0,
+            &json!({"outcome":"renewed", "token": oversized}).to_string(),
+        ),
+        output(
+            0,
+            &json!({"outcome":"renewed", "token": renewed}).to_string(),
+        ),
+    ]));
+    let ops = operations(&root, runner.clone());
+    ops.fs
+        .private_directory(Path::new("/var/lib/lpanel/backups"))
+        .unwrap();
+    let op = "license.store_token";
+    let stats = json!({"stats":{"accounts":2,"sites":3,"apps":0,"servers":0}});
+    for params in [
+        json!({"token": renewed, "path": "/tmp/anything"}),
+        json!({"stats":{"accounts":-1,"sites":3,"apps":0,"servers":0}}),
+    ] {
+        assert_eq!(
+            request(&ops, op, params).await["error"]["code"],
+            "validation"
+        );
+    }
+    assert!(runner.calls().is_empty());
+    assert_eq!(
+        request(&ops, op, stats.clone()).await["result"]["outcome"],
+        "refused"
+    );
+    let refused = serde_json::from_slice::<Value>(&fs::read(&refusal_path).unwrap()).unwrap();
+    assert_eq!(refused["state"], "restricted");
+    assert_eq!(refused["code"], "suspended");
+    assert!(refused["checked_at"].as_u64().unwrap() > 0);
+    assert_eq!(
+        fs::metadata(&refusal_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        request(&ops, op, stats.clone()).await["result"]["outcome"],
+        "unavailable"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            request(&ops, op, stats.clone()).await["error"]["code"],
+            "validation"
+        );
+    }
+    assert!(refusal_path.exists());
+    assert_eq!(fs::read_to_string(&token_path).unwrap(), "previous\n");
+    assert_eq!(
+        request(&ops, op, stats.clone()).await["result"]["outcome"],
+        "renewed"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(refusal_path).unwrap()).unwrap(),
+        json!({"state":"active"})
+    );
+    assert_eq!(
+        fs::read_to_string(&token_path).unwrap(),
+        format!("{renewed}\n")
+    );
+    assert_eq!(
+        fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    for call in runner.calls() {
+        assert_eq!(call.program, "/opt/lpanel/current/venv/bin/python");
+        assert_eq!(
+            call.args,
+            [
+                "-I",
+                "-m",
+                "lpanel.license.portal",
+                &stats["stats"].to_string()
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_refusal_write_quarantines_the_token_until_renewal() {
+    let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("etc/lpanel/license.token");
+    let quarantine = root.path().join("etc/lpanel/license.token.refused");
+    write(&root, "etc/lpanel/license.token", "previous\n");
+    write(&root, "etc/lpanel/license.token.refused", "");
+    write(
+        &root,
+        "etc/lpanel/license-status.json",
+        r#"{"state":"active"}"#,
+    );
+    // A damaged reserved stage makes the overwrite fail before publication.
+    write(&root, "etc/lpanel/license-status.json.next", "damaged");
+    let renewed = format!("e30.e30.{}", "A".repeat(86));
+    let runner = Arc::new(FakeRunner::new([
+        output(0, r#"{"outcome":"refused","code":"suspended"}"#),
+        output(
+            0,
+            &json!({"outcome":"renewed", "token": renewed}).to_string(),
+        ),
+    ]));
+    let ops = operations(&root, runner);
+    ops.fs
+        .private_directory(Path::new("/var/lib/lpanel/backups"))
+        .unwrap();
+    let params = json!({"stats":{"accounts":0,"sites":0,"apps":0,"servers":0}});
+    assert_eq!(
+        request(&ops, "license.store_token", params.clone()).await["result"]["outcome"],
+        "restricted"
+    );
+    assert!(!token.exists());
+    assert_eq!(fs::read_to_string(&quarantine).unwrap(), "previous\n");
+    assert_eq!(
+        request(&ops, "license.store_token", params).await["result"]["outcome"],
+        "renewed"
+    );
+    assert_eq!(fs::read_to_string(token).unwrap(), format!("{renewed}\n"));
+}
+
+#[tokio::test]
+async fn repeat_expiry_and_offline_checks_keep_the_first_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let refusal = r#"{"state":"restricted","code":"expired","checked_at":100}"#;
+    write(&root, "etc/lpanel/license-status.json", refusal);
+    let runner = Arc::new(FakeRunner::new([
+        output(0, r#"{"outcome":"refused","code":"expired"}"#),
+        output(0, r#"{"outcome":"unavailable"}"#),
+    ]));
+    let ops = operations(&root, runner);
+    let params = json!({"stats":{"accounts":0,"sites":0,"apps":0,"servers":0}});
+    for outcome in ["refused", "unavailable"] {
+        assert_eq!(
+            request(&ops, "license.store_token", params.clone()).await["result"]["outcome"],
+            outcome
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("etc/lpanel/license-status.json")).unwrap(),
+            refusal
+        );
+    }
+}
+
+struct RefusingLicenseChecker(FsRoot);
+
+impl CommandRunner for RefusingLicenseChecker {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            let directory = self
+                .0
+                .private_directory(Path::new("/var/lib/lpanel-agent/license"))
+                .unwrap();
+            let (_, error) = Flock::lock(directory, FlockArg::LockExclusiveNonblock).unwrap_err();
+            assert_eq!(error, nix::errno::Errno::EWOULDBLOCK);
+            advance(command.timeout).await;
+            output(0, r#"{"outcome":"refused","code":"suspended"}"#)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn license_refresh_excludes_activation_and_records_a_refusal_at_the_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    write(&root, "etc/lpanel/license.token", "previous\n");
+    write(
+        &root,
+        "etc/lpanel/license-status.json.next",
+        &" ".repeat(4096),
+    );
+    let fs = FsRoot::new(root.path()).unwrap();
+    let ops = Operations::new(
+        fs.clone(),
+        Arc::new(RefusingLicenseChecker(fs.clone())),
+        RecoveryHealth::default(),
+    );
+    let lock_path = Path::new("/var/lib/lpanel-agent/license");
+    let activation = Flock::lock(
+        fs.private_directory(lock_path).unwrap(),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let op = "license.store_token";
+    let stats = json!({"stats":{"accounts":0,"sites":0,"apps":0,"servers":0}});
+    assert_eq!(
+        request(&ops, op, stats.clone()).await["error"]["message"],
+        "could not acquire the license lock"
+    );
+    drop(activation);
+
+    assert_eq!(
+        request(&ops, op, stats).await["result"]["outcome"],
+        "refused"
+    );
+    let _activation = Flock::lock(
+        fs.private_directory(lock_path).unwrap(),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let refused = fs::read(root.path().join("etc/lpanel/license-status.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused).unwrap()["code"],
+        "suspended"
+    );
 }
 
 #[tokio::test]

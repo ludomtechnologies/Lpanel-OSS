@@ -54,6 +54,8 @@ done
 
 # shellcheck disable=SC1091
 . "$ETC/lpanel.conf"
+# shellcheck disable=SC1091
+[[ ! -f "$ETC/secrets.env" ]] || . "$ETC/secrets.env"
 REPO="${LPANEL_REPO:-ludomtechnologies/Lpanel-OSS}"
 CHANNEL="${LPANEL_UPDATE_CHANNEL:-stable}"
 AUTO="${LPANEL_AUTO_UPDATE:-yes}"
@@ -136,104 +138,11 @@ publish_status() {
   fi
 }
 
-license_allows_update() {
-  /usr/bin/python3 -I - "${LPANEL_LICENSE_TOKEN_FILE:-$ETC/license.token}" \
-    "$PREFIX/current/packaging/license-keys" "${LPANEL_SERVER_FINGERPRINT:-}" \
-    "$ETC/license-status.json" <<'PY'
-import base64
-import json
-import os
-from pathlib import Path
-import re
-import stat
-import subprocess
-import sys
-import tempfile
-import time
-
-
-def read_trusted(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise ValueError("untrusted license file")
-        data = source.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("oversized license file")
-    return data
-
-
-def decode(segment):
-    if not re.fullmatch(rb"[A-Za-z0-9_-]+", segment):
-        raise ValueError("invalid JWS encoding")
-    decoded = base64.urlsafe_b64decode(segment + b"=" * (-len(segment) % 4))
-    if base64.urlsafe_b64encode(decoded).rstrip(b"=") != segment:
-        raise ValueError("noncanonical JWS encoding")
-    return decoded
-
-
-try:
-    token, keys, fingerprint, status_path = sys.argv[1:]
-    # The privileged license checker can record an online refusal before a
-    # previously issued token expires. A status entry never grants access.
-    try:
-        status = read_trusted(status_path, 4096)
-    except FileNotFoundError:
-        pass
-    else:
-        if json.loads(status)["state"] not in ("active", "grace"):
-            raise ValueError("license is restricted")
-    # Token paths come from root-owned lpanel.conf. Reject replacement of the
-    # configured entry even when another valid token for this server exists.
-    parent = Path(token).parent.resolve(strict=True)
-    for directory in (parent, *parent.parents):
-        info = directory.stat()
-        if info.st_uid != os.geteuid() or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-            raise ValueError("untrusted token directory")
-    header, payload, sig = read_trusted(parent / Path(token).name, 16384).strip().split(b".")
-    protected = json.loads(decode(header))
-    kid = protected["kid"]
-    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", kid)
-            or protected["alg"] != "EdDSA" or "crit" in protected or "b64" in protected):
-        raise ValueError("unsupported JWS header")
-
-    pem = read_trusted(Path(keys) / (kid + ".pem"), 4096).splitlines()
-    if pem[0] != b"-----BEGIN PUBLIC KEY-----" or pem[-1] != b"-----END PUBLIC KEY-----":
-        raise ValueError("invalid public key PEM")
-    key = base64.b64decode(b"".join(pem[1:-1]), validate=True)
-    signature = decode(sig)
-    if len(key) != 44 or not key.startswith(bytes.fromhex("302a300506032b6570032100")) or len(signature) != 64:
-        raise ValueError("Ed25519 key and signature required")
-
-    # OpenSSL needs seekable input for Ed25519 verification.
-    with tempfile.TemporaryDirectory() as work:
-        key_path, message_path, sig_path = (Path(work) / name for name in ("key", "message", "signature"))
-        key_path.write_bytes(key)
-        message_path.write_bytes(header + b"." + payload)
-        sig_path.write_bytes(signature)
-        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
-                        "-inkey", key_path, "-rawin", "-in", message_path, "-sigfile", sig_path],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    claims = json.loads(decode(payload))
-    issued, expires = claims["iat"], claims["exp"]
-    if (not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or claims["fp"] != fingerprint
-            or claims["status"] != "active" or type(issued) is not int or type(expires) is not int
-            or not (issued <= time.time() < expires <= issued + 30 * 86400)):
-        raise ValueError("license does not permit updates")
-except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError):
-    sys.exit(1)
-PY
-}
-
-enforce_update_license() {
-  if [[ "$ROLE" == panel ]] && ! license_allows_update; then
-    log "license could not authorize the update — check your license at ${LPANEL_ACCOUNT_URL:-the account portal}"
-    publish_status blocked "license could not authorize the update"
-    [[ "$MODE" == auto ]] && exit 0
-    exit 1
-  fi
+deny_update_license() {
+  log "license could not authorize the update — check your license at ${LPANEL_ACCOUNT_URL:-the account portal}"
+  publish_status blocked "license could not authorize the update"
+  [[ "$MODE" == auto ]] && exit 0
+  exit 1
 }
 
 # --- single instance -------------------------------------------------------
@@ -250,12 +159,15 @@ cleanup_update() {
 trap cleanup_update EXIT
 activation_args=()
 if [[ "$ROLE" == panel && "$MODE" != check ]]; then
+  script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
-  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+  . "$script_dir/lpanel-update-lock"
   lock_panel_config acquire || die "panel configuration cannot be changed"
   activation_args+=(--update-lock-held)
+  # shellcheck source=scripts/lpanel-update-license
+  . "$script_dir/lpanel-update-license"
+  license_allows_update "$CURRENT_VERSION" || deny_update_license
 fi
-if [[ "$MODE" != check && "$MODE" != rollback ]]; then enforce_update_license; fi
 # The start job completes only after the updater can proceed.
 if [[ $NOTIFY_READY -eq 1 ]]; then
   /usr/bin/systemd-notify --ready
@@ -263,7 +175,18 @@ fi
 
 if [[ "$MODE" == rollback ]]; then
   args=(--rollback); [[ $RESTORE_DB -eq 1 ]] && args+=(--restore-db)
-  "$PREFIX/current/scripts/lpanel-activate" "${activation_args[@]}" "${args[@]}"
+  if [[ "$ROLE" == panel ]] && ! supports_update_license "$PREFIX/current"; then
+    die "installed activator cannot verify the license at the release switch"
+  fi
+  if "$PREFIX/current/scripts/lpanel-activate" "${activation_args[@]}" "${args[@]}"; then
+    :
+  else
+    activation_status=$?
+    if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" ]]; then
+      deny_update_license
+    fi
+    die "rollback failed"
+  fi
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
   publish_status rolled_back "rolled back to $CURRENT_VERSION"
   exit 0
@@ -418,25 +341,44 @@ if [[ -d "$DEST" && "$(readlink -f "$PREFIX/current")" == "$(readlink -f "$DEST"
 fi
 if [[ "$ROLE" == panel ]]; then
   check_suspension_compatibility "$DEST.tmp" || die "target release is incompatible with suspended sites"
+  if ! supports_update_license "$DEST.tmp"; then
+    rm -rf -- "$DEST.tmp"
+    die "target release cannot verify the license at the release switch"
+  fi
 fi
 rm -rf "$DEST"; mv "$DEST.tmp" "$DEST"
 
 # --- activate (using the NEW release's activation script) -------------------
 write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
-enforce_update_license
+if [[ "$ROLE" == panel ]]; then
+  license_allows_update "$CURRENT_VERSION" || deny_update_license
+fi
 rollback_result="$WORK/activation-result"
-old_release="$(readlink -f -- "$PREFIX/current")"
+old_release="$(readlink -e -- "$PREFIX/current" || true)"
 old_version="$CURRENT_VERSION"
-if LPANEL_ACTIVATION_RESULT="$rollback_result" "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST"; then
+if LPANEL_ACTIVATION_RESULT="$rollback_result" "$DEST/scripts/lpanel-activate" "${activation_args[@]}" "$DEST" 7<&-; then
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
   log "updated $old_version -> $CURRENT_VERSION"
   publish_status updated "updated from $old_version" "$LATEST_VERSION"
 else
+  activation_status=$?
+  result=""
+  if [[ -f "$rollback_result" ]]; then result="$(cat "$rollback_result")"; fi
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || true)"
   if [[ -n "$CURRENT_VERSION" && "$CURRENT_VERSION" == "$old_version" &&
-        "$(readlink -f -- "$PREFIX/current")" == "$old_release" &&
-        -f "$rollback_result" && "$(cat "$rollback_result")" == "rolled_back $old_version" ]]; then
-    fail_update rolled_back "update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
+        "$(readlink -e -- "$PREFIX/current")" == "$old_release" ]]; then
+    if [[ "$result" == "rolled_back $old_version" ]]; then
+      message="update to $LATEST_VERSION failed and was rolled back (now on $CURRENT_VERSION)"
+      if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$MODE" == auto ]]; then
+        log "$message"
+        publish_status rolled_back "$message"
+        exit 0
+      fi
+      fail_update rolled_back "$message"
+    fi
+    if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$result" == license_blocked ]]; then
+      deny_update_license
+    fi
   fi
   fail_update rollback_failed "update to $LATEST_VERSION failed during activation. Rollback could not be verified and needs attention."
 fi

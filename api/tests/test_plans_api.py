@@ -45,6 +45,8 @@ def panel(tmp_path: Path) -> tuple[FastAPI, TestClient]:
         panel_domain="panel.example.test",
         landing_domain="example.test",
         brand_name="Example Hosting",
+        license_dev="1",
+        license_token_file=tmp_path / "license.token",
     )
     migrate(settings.db_url)
     app = create_app(settings)
@@ -69,6 +71,20 @@ def panel(tmp_path: Path) -> tuple[FastAPI, TestClient]:
     return app, TestClient(
         app, base_url=f"https://{settings.admin_domain}", client=("192.0.2.1", 50000)
     )
+
+
+def test_restricted_license_blocks_plan_creation(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    app.state.license.dev = False
+
+    response = browser.post(ADMIN_PLANS, json=PLAN_FIELDS, headers=ADMIN)
+
+    assert response.status_code == 402
+    assert response.json()["code"] == "license_restricted"
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Plan)).first() is None
 
 
 @pytest.mark.parametrize(

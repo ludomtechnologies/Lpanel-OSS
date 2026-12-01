@@ -6,7 +6,13 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from lpanel.models import Certificate, Site, User
-from lpanel.routers.dependencies import Db, client_ip, require_admin
+from lpanel.routers.dependencies import (
+    Db,
+    LicenseRestrictionResponse,
+    client_ip,
+    require_admin,
+    require_license_active,
+)
 from lpanel.routers.jobs import JobView
 from lpanel.services.ssl import enqueue_issue
 
@@ -57,7 +63,12 @@ def get_site(id: SiteId, db: Db) -> AdminSiteView:
     )
 
 
-@router.post("/{id}/ssl", status_code=202)
+@router.post(
+    "/{id}/ssl",
+    status_code=202,
+    dependencies=[Depends(require_license_active)],
+    responses={402: {"model": LicenseRestrictionResponse}},
+)
 def request_ssl(
     id: SiteId, request: Request, db: Db, user: Annotated[User, Depends(require_admin)]
 ) -> JobView:

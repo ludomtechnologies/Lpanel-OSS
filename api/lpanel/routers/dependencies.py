@@ -1,13 +1,15 @@
 from collections.abc import Iterator
 from ipaddress import IPv6Address, ip_address
 from secrets import compare_digest
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 
 from fastapi import Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
+from lpanel.license.service import LicenseService
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services.auth import Role, find_session
@@ -26,6 +28,25 @@ def get_agent(request: Request) -> AgentClient:
 
 
 Agent = Annotated[AgentClient, Depends(get_agent)]
+
+
+def get_license(request: Request) -> LicenseService:
+    return cast(LicenseService, request.app.state.license)
+
+
+class LicenseRestricted(Exception):
+    pass
+
+
+class LicenseRestrictionResponse(BaseModel):
+    code: Literal["license_restricted"]
+    message: str
+
+
+def require_license_active(request: Request) -> None:
+    status = get_license(request).status()
+    if status.state == "restricted":
+        raise LicenseRestricted(status.message)
 
 
 def get_db(request: Request) -> Iterator[Session]:

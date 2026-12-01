@@ -11,6 +11,20 @@ source <(sed -n '/^normalize_license_key()/,/^server_fingerprint()/ {
 }' "$ROOT/install.sh")
 declare -F normalize_license_key valid_license_key >/dev/null
 
+# The Python property tests supply already-normalized mutations in one batch.
+if [[ "${1:-}" == --canonical-stdin ]]; then
+  export LC_ALL=C
+  while IFS=$'\t' read -r expected_valid key; do
+    actual_valid=false
+    if valid_license_key "$key"; then actual_valid=true; fi
+    if [[ "$actual_valid" != "$expected_valid" ]]; then
+      printf 'Installer checksum mismatch for %s\n' "$key" >&2
+      exit 1
+    fi
+  done
+  exit 0
+fi
+
 # Parse first so a jq failure cannot silently truncate a process-substitution loop.
 cases="$(jq -ce '.cases[]' "$FIXTURES")"
 total=0

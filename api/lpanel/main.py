@@ -12,12 +12,17 @@ from starlette.middleware.base import RequestResponseEndpoint
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
+from lpanel.license import release_version
+from lpanel.license.service import LicenseService
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client, public
-from lpanel.routers.dependencies import has_host
+from lpanel.routers.dependencies import (
+    LicenseRestricted,
+    LicenseRestrictionResponse,
+    has_host,
+)
 from lpanel.services import mailer, ssl
 from lpanel.services.jobs import JobHandler, run_worker
-from lpanel.services.system import release_version
 
 JOB_SHUTDOWN_GRACE = 5.0
 
@@ -34,6 +39,7 @@ def create_app(
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
     handlers: dict[str, JobHandler] = {ssl.ISSUE: partial(ssl.issue, agent, engine)}
     handlers.update(job_handlers or {})
+    licensing = LicenseService(settings, engine, agent)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -52,6 +58,7 @@ def create_app(
         mail_worker = asyncio.create_task(
             mailer.run_worker(engine, database_path, settings, stop)
         )
+        license_worker = asyncio.create_task(licensing.run(stop))
         try:
             yield
         finally:
@@ -66,12 +73,13 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
-                await mail_worker
+                await asyncio.gather(mail_worker, license_worker)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
     app.state.agent = agent
     app.state.db = engine
+    app.state.license = licensing
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
@@ -96,6 +104,17 @@ def create_app(
         return response
 
     app.add_middleware(PanelIngress, proxy_socket=settings.api_proxy_socket)
+
+    @app.exception_handler(LicenseRestricted)
+    async def license_restricted(
+        _request: Request, error: LicenseRestricted
+    ) -> JSONResponse:
+        return JSONResponse(
+            LicenseRestrictionResponse(
+                code="license_restricted", message=str(error)
+            ).model_dump(),
+            status_code=402,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(

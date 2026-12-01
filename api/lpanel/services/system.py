@@ -2,7 +2,6 @@ import json
 import logging
 import os
 import stat
-import sys
 from pathlib import Path
 from typing import Literal
 
@@ -11,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentProtocolError, AgentValidationError
+from lpanel.license import release_version
 from lpanel.models import Account, Site
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
@@ -107,17 +107,6 @@ class UpdateApply(BaseModel):
     started: bool
     unit: str
     attempt_id: str = Field(pattern=_ATTEMPT_ID_PATTERN)
-
-
-def release_version() -> str:
-    try:
-        return (
-            (Path(sys.prefix).parent / "VERSION")
-            .read_text(encoding="utf-8")
-            .removesuffix("\n")
-        )
-    except FileNotFoundError:
-        return "dev"
 
 
 def read_updates() -> Updates:

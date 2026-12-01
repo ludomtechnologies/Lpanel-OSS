@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lpanel-license-switch-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -25,13 +26,13 @@ die()  { printf '[lpanel-activate] ERROR: %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 
-FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
+FIRST=0; FORCE=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
 # The updater provides a fresh result path in its private work directory.
 activation_result="${LPANEL_ACTIVATION_RESULT:-}"
 unset LPANEL_ACTIVATION_RESULT
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --first-install) shift ;;
+    --first-install) FIRST=1; shift ;;
     --force)         FORCE=1; shift ;;
     --rollback)      ROLLBACK=1; shift ;;
     --restore-db)    RESTORE_DB=1; shift ;;
@@ -57,9 +58,12 @@ DB_URL="${LPANEL_DB_URL:-}"
 DB_FILE="${DB_URL#sqlite:///}"
 if [[ "$ROLE" == panel ]]; then
   HEALTH_URL="http://${LPANEL_API_LISTEN:-127.0.0.1:8090}/api/health"
+  script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
-  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
+  . "$script_dir/lpanel-update-lock"
   lock_panel_config "$UPDATE_LOCK" || die "panel configuration cannot be changed"
+  # shellcheck source=scripts/lpanel-update-license
+  . "$script_dir/lpanel-update-license"
   BACKUP_DIR="$AGENT_STATE/update-backups"
   private_state_dir "$BACKUP_DIR" || die "untrusted panel database backup directory"
 else
@@ -73,6 +77,28 @@ atomic_link() {  # atomic_link TARGET LINKNAME
   ln -sfn "$1" "$2.new" || return 1
   mv -T "$2.new" "$2"
 }
+
+# Use the same check before database work and immediately before the rename.
+# Closing the subshell also releases the license lock.
+authorize_release_switch() (
+  local version="$1" trusted_release="$2" target="${3:-}"
+  if [[ -n "$target" ]]; then
+    ln -sfn "$target" "$PREFIX/current.new" || exit 1
+  fi
+  if [[ "$ROLE" == panel ]]; then
+    if ! lock_update_license || ! license_allows_update "$version" "$trusted_release"; then
+      [[ -z "$target" ]] || rm -f -- "$PREFIX/current.new"
+      log "license could not authorize the release switch"
+      exit "$LICENSE_BLOCKED"
+    fi
+    if [[ -z "$target" ]]; then
+      reserve_license_storage || exit 1
+    fi
+  fi
+  if [[ -n "$target" ]]; then
+    mv -T "$PREFIX/current.new" "$PREFIX/current"
+  fi
+)
 
 check_layout() {
   local r="$1" f files
@@ -174,6 +200,15 @@ try:
 finally:
     Path(temporary).unlink(missing_ok=True)
 ' "$DB_FILE" <"$b"
+}
+
+restore_activation_db() {
+  if [[ -n "$1" ]]; then
+    restore_db "$1"
+  else
+    # An empty backup path records that migration started without a database.
+    as_service_user rm -f -- "$DB_FILE" "$DB_FILE-wal" "$DB_FILE-shm" "$DB_FILE-journal"
+  fi
 }
 
 record_backup() {
@@ -488,6 +523,7 @@ prune_releases() {
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
   local render_committed=0 marker_attempted=0 old_marker="" had_marker=0 preserve_units=0
+  local switched=0 switch_status=0 license_version="" license_release=""
   local -a unit_names=()
   local -A previous_enablement=() previous_activity=()
   new="$(readlink -f "$new")"
@@ -502,6 +538,20 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   check_layout "$new"
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    supports_update_license "$new" || die "target release cannot verify the license at the release switch"
+    license_version="$old_ver"
+    license_release="$old"
+    if [[ $FIRST -eq 1 || -z "$old" ]]; then
+      license_version="$new_ver"
+      license_release="$new"
+    fi
+    authorize_release_switch "$license_version" "$license_release" || switch_status=$?
+    if [[ $switch_status -ne 0 ]]; then
+      if [[ $switch_status -eq $LICENSE_BLOCKED && -n "$activation_result" ]]; then
+        printf 'license_blocked\n' >"$activation_result" || log "could not report the license refusal"
+      fi
+      return "$switch_status"
+    fi
   fi
   chmod -R go-w "$new"
   [[ "$ROLE" == panel ]] && build_venv "$new"
@@ -546,19 +596,26 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       fi
     fi
     if [[ -z "$old" ]]; then
+      if [[ "$ROLE" == panel && $switched -eq 0 ]]; then
+        restore_activation_db "$dbbak" || die "could not restore the panel database"
+      fi
       restore_unit_files && restore_unit_activity && verify_restored_units || die "could not restore the systemd units"
       if [[ "$(current_dir)" == "$new" ]]; then
         rm -f -- "$PREFIX/current" || die "could not remove the failed release link"
       fi
       preserve_units=0
       log "no previous release to roll back to"
-      return 1
+      return 0
     fi
     if [[ "$ROLE" == panel ]]; then
-      systemctl stop lpanel-api || die "could not stop the API before recovery"
-      [[ -z "$dbbak" ]] || restore_db "$dbbak" || die "could not restore the panel database"
+      if [[ $switched -eq 1 ]]; then
+        systemctl stop lpanel-api || die "could not stop the API before recovery"
+      fi
+      restore_activation_db "$dbbak" || die "could not restore the panel database"
     fi
-    atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
+    if [[ $switched -eq 1 ]]; then
+      atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
+    fi
     restore_unit_files || die "could not restore the systemd unit files and enablement"
     restore_unit_activity || die "could not restore the systemd unit activity"
     if [[ $marker_attempted -eq 1 ]]; then
@@ -585,7 +642,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ -n "$activation_result" ]]; then
       printf 'rolled_back %s\n' "$old_ver" >"$activation_result" || log "could not report the verified rollback"
     fi
-    return 1
+    return 0
   }
 
   if [[ "$ROLE" == panel ]]; then
@@ -595,7 +652,13 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if ! as_service_user "$new/venv/bin/lpanel" db migrate; then rollback_now; return 1; fi
   fi
 
-  if ! atomic_link "$new" "$PREFIX/current" || ! install_links; then rollback_now; return 1; fi
+  authorize_release_switch "$license_version" "$license_release" "$new" || switch_status=$?
+  if [[ $switch_status -ne 0 ]]; then
+    rollback_now
+    return "$switch_status"
+  fi
+  switched=1
+  if ! install_links; then rollback_now; return 1; fi
   if [[ "$ROLE" == panel ]]; then
     if ! install_nginx_probe_unit "$new"; then
       if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
@@ -622,7 +685,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
 )
 
 do_rollback() {
-  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak nginx_unit_backup="" unit_changed=0
+  local prev cur prev_ver cur_ver db_cur db_prev_head dbbak original_db="" nginx_unit_backup="" unit_changed=0 status=0
   prev="$(previous_dir)"; cur="$(current_dir)"
   [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
   prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
@@ -630,6 +693,8 @@ do_rollback() {
   db_cur=""; db_prev_head=""
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$prev" || die "target release is incompatible with suspended sites"
+    supports_update_license "$prev" || die "target release cannot verify the license at the release switch"
+    authorize_release_switch "$cur_ver" "$cur" || return $?
     db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
     db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
   fi
@@ -645,12 +710,28 @@ do_rollback() {
       dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"
     fi
     systemctl stop lpanel-api || die "could not stop the API before rollback"
-    if [[ $RESTORE_DB -eq 1 ]] && ! restore_db "$dbbak"; then
-      systemctl start lpanel-api
-      die "could not restore the panel database"
+    if [[ $RESTORE_DB -eq 1 ]]; then
+      if ! original_db="$(backup_db)"; then
+        systemctl start lpanel-api
+        die "could not back up the panel database before rollback"
+      fi
+      if ! restore_activation_db "$dbbak"; then
+        restore_activation_db "$original_db" || die "could not undo the database restore"
+        systemctl start lpanel-api
+        die "could not restore the panel database"
+      fi
     fi
   fi
-  atomic_link "$prev" "$PREFIX/current"
+  authorize_release_switch "$cur_ver" "$cur" "$prev" || status=$?
+  if [[ $status -ne 0 ]]; then
+    if [[ "$ROLE" == panel ]]; then
+      if [[ $RESTORE_DB -eq 1 ]]; then
+        restore_activation_db "$original_db" || die "could not undo the database restore"
+      fi
+      systemctl start lpanel-api || die "could not restart the existing API"
+    fi
+    return "$status"
+  fi
   atomic_link "$cur" "$PREFIX/previous"
   if [[ "$ROLE" == panel ]]; then
     if ! install_nginx_probe_unit "$prev"; then

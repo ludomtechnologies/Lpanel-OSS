@@ -5,7 +5,13 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
 from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Plan, User
-from lpanel.routers.dependencies import Db, client_ip, require_admin
+from lpanel.routers.dependencies import (
+    Db,
+    LicenseRestrictionResponse,
+    client_ip,
+    require_admin,
+    require_license_active,
+)
 from lpanel.routers.plans import PublicPlanView
 from lpanel.services import plans
 
@@ -34,7 +40,13 @@ def get_plan(id: PlanId, db: Db) -> AdminPlanView:
     return AdminPlanView.model_validate(plan)
 
 
-@router.post("", status_code=201, max_body_size=PLAN_BODY_LIMIT)
+@router.post(
+    "",
+    status_code=201,
+    max_body_size=PLAN_BODY_LIMIT,
+    dependencies=[Depends(require_license_active)],
+    responses={402: {"model": LicenseRestrictionResponse}},
+)
 def create_plan(
     data: plans.PlanCreate, request: Request, db: Db, user: AdminUser
 ) -> AdminPlanView:

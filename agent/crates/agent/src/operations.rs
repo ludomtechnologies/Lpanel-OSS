@@ -27,7 +27,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    pki, rebuild, site,
+    license, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
 };
 
@@ -49,6 +49,7 @@ pub(crate) struct Operations {
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
+    pub(crate) license_refresh: Arc<Mutex<()>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -90,6 +91,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("update.apply", |ops, params, deadline| {
         Box::pin(ops.update_apply(params, deadline))
+    }),
+    ("license.store_token", |ops, params, deadline| {
+        Box::pin(license::store_token(ops, params, deadline))
     }),
     ("pki.ca_pin", |ops, params, deadline| {
         Box::pin(async move {
@@ -195,6 +199,7 @@ impl Operations {
             issuance_reservations: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
+            license_refresh: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

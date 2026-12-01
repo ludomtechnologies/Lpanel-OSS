@@ -1,0 +1,194 @@
+import asyncio
+import logging
+import os
+import random
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+from pydantic import BaseModel, JsonValue
+from sqlalchemy import Engine, func, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from lpanel.agent import AgentClient, AgentError
+from lpanel.config import Settings
+from lpanel.license import release_directory, release_version
+from lpanel.license.decision import (
+    PortalStatus,
+    State,
+    decide_license,
+    parse_portal_status,
+)
+from lpanel.license.token import (
+    DAY,
+    MAX_TOKEN_BYTES,
+    json_object,
+    read_bounded,
+    verify_token,
+)
+from lpanel.models import Account, Site
+
+STATUS_FILE = Path("/var/lib/lpanel/license-status.json")
+REFUSAL_FILE = Path("/etc/lpanel/license-status.json")
+OFFLINE = "The account portal could not verify the license. Using the current token."
+REFUSAL_MESSAGES = {
+    "expired": "The subscription has expired. Renew it at the account portal.",
+    "suspended": "The license is suspended. Contact support through the account portal.",
+    "unknown_key": "The account portal does not recognize the license key.",
+    "fingerprint_mismatch": "The license is bound to another server.",
+    "not_activated": "The license is no longer activated on this server.",
+    "unreadable": "The installed license restriction must be cleared by a successful check.",
+}
+logger = logging.getLogger(__name__)
+
+
+class LicenseStatus(BaseModel):
+    state: State
+    plan: str | None = None
+    expires_at: datetime | None = None
+    checked_at: datetime | None = None
+    message: str
+
+
+class LicenseService:
+    def __init__(self, settings: Settings, engine: Engine, agent: AgentClient) -> None:
+        self.settings = settings
+        self.engine = engine
+        self.agent = agent
+        self.keys = release_directory() / "packaging/license-keys"
+        self.dev = settings.license_dev == "1" and release_version() == "dev"
+        self.configured = bool(
+            settings.account_url and settings.license_key.get_secret_value()
+        )
+        self.lock = asyncio.Lock()
+        self.checked_at: datetime | None = None
+        self.published: LicenseStatus | None = None
+        try:
+            previous = LicenseStatus.model_validate_json(
+                read_bounded(STATUS_FILE, 4096)
+            )
+            if previous.checked_at and previous.checked_at.utcoffset() is not None:
+                self.checked_at = min(previous.checked_at, datetime.now(UTC))
+        except (OSError, ValueError):
+            pass
+
+    def status(self, now: datetime | None = None) -> LicenseStatus:
+        now = now or datetime.now(UTC)
+        portal = _portal_status()
+        try:
+            claims = verify_token(
+                read_bounded(
+                    self.settings.license_token_file, MAX_TOKEN_BYTES + 1
+                ).strip(),
+                self.keys,
+                self.settings.server_fingerprint,
+            )
+        except (OSError, ValueError):
+            claims = None
+
+        timestamp = now.timestamp()
+        state = decide_license(claims, portal, timestamp, self.dev)
+        end = claims.exp_sub if claims is not None else None
+        if end is not None and portal is not None and portal.checked_at is not None:
+            end = min(end, portal.checked_at)
+        portal_message = REFUSAL_MESSAGES.get(portal.code) if portal else None
+
+        if self.dev:
+            message = "Development license bypass is enabled."
+        elif state == "active":
+            message = "The license is active."
+        elif state == "grace":
+            if end is not None and (end <= timestamp or portal_message):
+                message = "The subscription has ended. Renew it at the account portal."
+            else:
+                message = OFFLINE
+        elif portal_message:
+            message = portal_message
+        elif claims is None:
+            message = "A valid license token is required."
+        elif claims.status == "suspended":
+            message = REFUSAL_MESSAGES["suspended"]
+        elif timestamp < claims.iat:
+            message = "The license token is not yet valid."
+        else:
+            message = "The license token has expired. Check the license at the account portal."
+
+        return LicenseStatus(
+            state=state,
+            plan=claims.plan if claims is not None else None,
+            expires_at=datetime.fromtimestamp(end, UTC) if end is not None else None,
+            checked_at=self.checked_at,
+            message=message,
+        )
+
+    def publish(self) -> LicenseStatus:
+        status = self.status()
+        if status != self.published:
+            try:
+                _write_status(status)
+            except OSError:
+                logger.warning("Could not publish license status")
+            else:
+                self.published = status
+        return status
+
+    async def refresh(self) -> LicenseStatus:
+        async with self.lock:
+            if not self.dev and self.configured:
+                try:
+                    stats = await asyncio.to_thread(_stats, self.engine)
+                    await self.agent.call("license.store_token", {"stats": stats})
+                except (AgentError, SQLAlchemyError):
+                    logger.warning("Could not complete license refresh")
+                self.checked_at = datetime.now(UTC)
+            return self.publish()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        # A first check gets a randomized slot across the day. Persisted attempt
+        # times keep frequent API restarts from indefinitely postponing renewal.
+        delay = random.uniform(0, DAY)
+        if self.checked_at is not None:
+            delay = max(0, DAY - (datetime.now(UTC) - self.checked_at).total_seconds())
+        loop = asyncio.get_running_loop()
+        next_check = loop.time() + delay
+        while not stop.is_set():
+            if self.dev or self.configured or STATUS_FILE.parent.is_dir():
+                self.publish()
+            if self.configured and not self.dev and loop.time() >= next_check:
+                await self.refresh()
+                next_check = loop.time() + DAY
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=60)
+            except TimeoutError:
+                continue
+
+
+def _stats(engine: Engine) -> dict[str, JsonValue]:
+    with engine.connect() as db:
+        return {
+            "accounts": db.scalar(select(func.count()).select_from(Account)) or 0,
+            "sites": db.scalar(select(func.count()).select_from(Site)) or 0,
+            "apps": 0,
+            "servers": 0,
+        }
+
+
+def _portal_status() -> PortalStatus | None:
+    try:
+        return parse_portal_status(json_object(read_bounded(REFUSAL_FILE, 4096)))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        return PortalStatus("unreadable")
+
+
+def _write_status(status: LicenseStatus) -> None:
+    with tempfile.NamedTemporaryFile(dir=STATUS_FILE.parent, delete=False) as staged:
+        try:
+            staged.write(status.model_dump_json().encode() + b"\n")
+            staged.flush()
+            os.fsync(staged.fileno())
+            staged.close()
+            os.replace(staged.name, STATUS_FILE)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)

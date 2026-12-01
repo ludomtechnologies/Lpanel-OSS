@@ -141,6 +141,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/license/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check License */
+        post: operations["check_license_api_admin_license_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/me": {
         parameters: {
             query?: never;
@@ -1179,6 +1196,32 @@ export interface components {
              */
             status: "queued" | "running" | "ok" | "failed";
         };
+        /** LicenseRestrictionResponse */
+        LicenseRestrictionResponse: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "license_restricted";
+            /** Message */
+            message: string;
+        };
+        /** LicenseStatus */
+        LicenseStatus: {
+            /** Checked At */
+            checked_at?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Message */
+            message: string;
+            /** Plan */
+            plan?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "grace" | "restricted";
+        };
         /** LoginRequest */
         LoginRequest: {
             /** Identifier */
@@ -1962,6 +2005,26 @@ export interface operations {
             };
         };
     };
+    check_license_api_admin_license_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseStatus"];
+                };
+            };
+        };
+    };
     me_api_admin_me_get: {
         parameters: {
             query?: never;
@@ -2110,6 +2173,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminPlanView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -2353,6 +2425,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JobView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

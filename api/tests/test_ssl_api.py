@@ -39,6 +39,8 @@ def panel(
         admin_domain="admin.example.test",
         panel_domain="panel.example.test",
         agent_socket=fake_agent.socket_path,
+        license_dev="1",
+        license_token_file=tmp_path / "license.token",
     )
     migrate(settings.db_url)
     monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
@@ -105,6 +107,18 @@ def wait_for_job(browser: TestClient, job_id: int) -> dict[str, Any]:
             return job
         sleep(0.01)
     pytest.fail("Issuance job did not finish.")
+
+
+def test_restricted_license_blocks_ssl_issuance(panel: Panel) -> None:
+    app, browser, site_path, _, _ = panel
+    app.state.license.dev = False
+
+    response = browser.post(f"{site_path}/ssl", headers=ADMIN)
+
+    assert response.status_code == 402
+    assert response.json()["code"] == "license_restricted"
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Job)).first() is None
 
 
 def test_issuance_requires_admin_host_role_and_csrf_and_audits_enqueue(
