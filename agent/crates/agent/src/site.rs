@@ -388,12 +388,12 @@ fn prepare_php_switch(
     }
     if !php_binary_exists(fs, &old.version)? {
         txn.check_uninstalled_php_pool(user, old.version);
-        txn.require_php_destination(php);
+        let probe = txn.stage_php_probe(php).map_err(fs_error)?;
         txn.stage(&new.path, new.contents, 0o644, agent_owner())
             .map_err(fs_error)?;
         txn.stage_removal(&old.path).map_err(fs_error)?;
-        txn.test(php_test(php));
-        apply_php_pool(&mut txn, &new.path, php, "start", None)?;
+        txn.test_php_switch(php_test(php));
+        apply_php_pool(&mut txn, &new.path, php, "reload", probe.as_deref())?;
         return Ok(Some(txn));
     }
     let old_probe = txn.stage_php_probe(&old.version).map_err(fs_error)?;

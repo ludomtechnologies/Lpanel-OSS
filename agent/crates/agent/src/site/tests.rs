@@ -1784,6 +1784,7 @@ async fn php_switch_checks_the_uninstalled_source_socket_before_starting_the_des
         service_state("inactive", ""),
         output(0),
         active(),
+        active(),
     ]));
     fixture.create("example.com", &[]).await.unwrap();
     fixture.install_php_84();
@@ -1804,9 +1805,106 @@ async fn php_switch_checks_the_uninstalled_source_socket_before_starting_the_des
     let calls = fixture.runner.calls();
     assert_eq!(
         calls[SUCCESSFUL_CHANGE_CALLS + 5].args,
-        ["start", "--", "php8.4-fpm.service"]
+        ["start", "php8.4-fpm.service"]
     );
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn php_switch_reloads_an_active_destination_when_the_source_is_uninstalled() {
+    let fixture = Fixture::with_outputs(successful_change().chain([
+        output(0), // Stop the source before simulating its removal.
+        output(0),
+        unit_enablement("enabled", 0),
+        output(0),
+        active(),
+        output(0),
+        active(),
+        active(),
+    ]));
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.install_php_84();
+    fixture
+        .runner
+        .run(&php_command("stop", "8.3"))
+        .await
+        .unwrap();
+    fs::remove_file(fixture.path("usr/sbin/php-fpm8.3")).unwrap();
+    let start_of_switch = fixture.runner.calls().len();
+
+    assert_eq!(fixture.set_php("8.4").await.unwrap(), json!({"php": "8.4"}));
+    assert!(!fixture.path(POOL).exists());
+    assert!(fixture.path(NEW_POOL).is_file());
+    assert_eq!(
+        fixture.runner.services.php_version().as_deref(),
+        Some("8.4")
+    );
+    let calls = fixture.runner.calls();
+    let service_changes = calls[start_of_switch..]
+        .iter()
+        .filter(|call| {
+            matches!(
+                call.args[0].to_str(),
+                Some("reload" | "start" | "restart" | "stop")
+            )
+        })
+        .map(|call| call.args.as_slice())
+        .collect::<Vec<_>>();
+    assert_eq!(service_changes, [&["reload", "php8.4-fpm.service"][..]]);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn php_switch_restores_an_active_destination_when_its_probe_fails_without_a_source() {
+    let fixture = Fixture::with_outputs(
+        successful_change()
+            .chain([
+                output(0), // Stop the source before simulating its removal.
+                output(0),
+                unit_enablement("enabled", 0),
+                output(0),
+                active(),
+                output(0),
+                active(),
+            ])
+            .chain([active(), output(0), output(0), active()]),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.install_php_84();
+    fixture
+        .runner
+        .run(&php_command("stop", "8.3"))
+        .await
+        .unwrap();
+    fs::remove_file(fixture.path("usr/sbin/php-fpm8.3")).unwrap();
+    let original = fs::read(fixture.path(POOL)).unwrap();
+    fixture
+        .runner
+        .services
+        .leave_next_php_probe_unresponsive("8.4");
+
+    let error = fixture
+        .apply_with_short_deadline(Action::SetPhp)
+        .await
+        .unwrap_err();
+
+    assert!(error.message.contains("serving FastCGI pings"), "{error:?}");
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), original);
+    assert!(!fixture.path(NEW_POOL).exists());
+    assert!(fixture.runner.services.php_version().is_none());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    let calls = fixture.runner.calls();
+    let service_changes = calls[SUCCESSFUL_CHANGE_CALLS + 1..]
+        .iter()
+        .filter(|call| {
+            matches!(
+                call.args[0].to_str(),
+                Some("reload" | "start" | "restart" | "stop")
+            )
+        })
+        .map(|call| call.args.as_slice())
+        .collect::<Vec<_>>();
+    assert_eq!(service_changes, [&["reload", "php8.4-fpm.service"][..]; 2]);
 }
 
 #[tokio::test]

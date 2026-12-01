@@ -97,6 +97,7 @@ pub(crate) enum CleanupProgress {
     RevokedThrough(String),
     Revoked,
     Complete,
+    GrantsVerified,
 }
 
 impl CleanupProgress {

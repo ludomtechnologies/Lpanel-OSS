@@ -895,6 +895,20 @@ impl Journal {
                 self.reloads.as_slice(),
                 expected.as_slice(),
             ) {
+                ([probes @ .., destination, source], [add], [new]) => {
+                    add.is_reload()
+                        && add.affects_service(new)
+                        && add.php_pool.as_deref() == Some(destination.path())
+                        && is_php_pool_switch(destination.path(), source.path(), "conf")
+                        && php_pool_user(destination.path(), &new.unit).is_some()
+                        && probes.iter().all(|probe| {
+                            php_service_version(&new.unit)
+                                .is_some_and(|version| probe.path() == probe_config_path(version))
+                                && add.paths.as_ref().is_some_and(|paths| {
+                                    paths.iter().any(|path| path == probe.path())
+                                })
+                        })
+                }
                 ([probes @ .., destination, source], [remove, add], [old, new]) => {
                     (remove.is_reload() && add.is_reload()
                         || remove.is_restart() && add.is_restart())
@@ -923,7 +937,7 @@ impl Journal {
                 || self
                     .validators
                     .as_ref()
-                    .is_none_or(|tests| tests.len() != 2)
+                    .is_none_or(|tests| tests.len() != expected.len())
                 || self.backups_ready && self.writes_started.is_none()
             {
                 return Err(io::Error::other("invalid PHP-FPM pool switch"));
@@ -1548,7 +1562,11 @@ impl ConfigTxn {
             }
         }
         if php_pool_switch {
-            let Some([_, destination]) = journal.services.as_deref() else {
+            let Some(destination) = journal
+                .services
+                .as_ref()
+                .and_then(|services| services.last())
+            else {
                 return Err(ConfigError::MissingCommand("PHP-FPM switch services"));
             };
             require_php_boot_enablement(runner, &destination.unit, destination.timeout, deadline)
@@ -1689,7 +1707,13 @@ impl ConfigTxn {
                             .next()
                             .ok_or(ConfigError::MissingCommand("PHP-FPM switch pool"))?;
                         service
-                            .apply_php_switch(&fs, &apply_runner, user, index == 1, deadline)
+                            .apply_php_switch(
+                                &fs,
+                                &apply_runner,
+                                user,
+                                index + 1 == reloads.len(),
+                                deadline,
+                            )
                             .await?;
                         continue;
                     }
@@ -3272,19 +3296,26 @@ fn is_disabled_vhost(path: &Path) -> bool {
 }
 
 fn disabled_php_pool(path: &Path) -> Option<(&str, &str)> {
+    php_pool_identity(path, "off")
+}
+
+fn php_pool_identity<'a>(path: &'a Path, extension: &str) -> Option<(&'a str, &'a str)> {
+    if path.extension()? != extension {
+        return None;
+    }
     let version = path.ancestors().nth(3)?.file_name()?.to_str()?;
-    let user = path
-        .file_name()?
-        .to_str()?
-        .strip_prefix("lp-")?
-        .strip_suffix(".off")?;
+    let user = path.file_stem()?.to_str()?.strip_prefix("lp-")?;
     lpanel_proto::validate::php_version_name(version).ok()?;
     lpanel_proto::validate::account_name(user).ok()?;
-    (path == pool_path(user, version).with_extension("off")).then_some((version, user))
+    (path == pool_path(user, version).with_extension(extension)).then_some((version, user))
 }
 
 fn is_disabled_php_switch(destination: &Path, source: &Path) -> bool {
-    matches!((disabled_php_pool(destination), disabled_php_pool(source)),
+    is_php_pool_switch(destination, source, "off")
+}
+
+fn is_php_pool_switch(destination: &Path, source: &Path, extension: &str) -> bool {
+    matches!((php_pool_identity(destination, extension), php_pool_identity(source, extension)),
         (Some((new, user)), Some((old, owner))) if old != new && user == owner)
 }
 

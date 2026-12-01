@@ -40,6 +40,7 @@ pub(crate) struct FakeSession {
     pub(crate) extra_locked: bool,
     pub(crate) grants: HashSet<(&'static str, &'static str)>,
     pub(crate) rejected: Option<(&'static str, u16)>,
+    pub(crate) unavailable: bool,
     lose_reply: Option<&'static str>,
     slow_statement: Option<&'static str>,
     interrupt_drop: bool,
@@ -66,6 +67,9 @@ impl FakeSession {
 
 impl SqlSession for FakeSession {
     async fn execute(&mut self, sql: &str) -> Result<(), Error> {
+        if self.unavailable {
+            return Err(Error::Driver(DriverError::ConnectionClosed));
+        }
         self.statements.push(sql.to_owned());
         let bravo_sql;
         let sql = if self.bravo {
@@ -139,6 +143,9 @@ impl SqlSession for FakeSession {
     }
 
     async fn predicate(&mut self, sql: &str) -> Result<bool, Error> {
+        if self.unavailable {
+            return Err(Error::Driver(DriverError::ConnectionClosed));
+        }
         let bravo_sql;
         let sql = if self.bravo {
             bravo_sql = sql
@@ -250,6 +257,9 @@ impl SqlSession for FakeSession {
     }
 
     async fn names(&mut self, sql: &str) -> Result<Vec<(String, String)>, Error> {
+        if self.unavailable {
+            return Err(Error::Driver(DriverError::ConnectionClosed));
+        }
         self.name_queries.push(sql.to_owned());
         let mut rows = Vec::new();
         match sql {

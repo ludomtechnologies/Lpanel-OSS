@@ -566,9 +566,15 @@ pub(super) async fn restore_php_switch(
             errors.push(ConfigError::MissingCommand("PHP-FPM switch pool"));
             continue;
         };
-        let destination = index == 1;
+        let validator_index = services.len() - 1 - index;
         if let Err(error) = service
-            .restore_php_pool(fs, runner, &validators[1 - index], user, destination)
+            .restore_php_pool(
+                fs,
+                runner,
+                &validators[validator_index],
+                user,
+                validator_index == 0,
+            )
             .await
         {
             record_service_error(report, &service.unit, error.to_string());
