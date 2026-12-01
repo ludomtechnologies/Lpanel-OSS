@@ -194,11 +194,21 @@ impl FsRoot {
 
     pub(crate) fn open_trusted_file(&self, path: &Path, forbidden_mode: u32) -> io::Result<File> {
         let path = file_path(path)?;
-        let file = self
-            .target(&path)?
-            .open_existing()?
+        let target = self.target(&path)?;
+        Self::open_trusted_file_at(&target.directory, &target.name, forbidden_mode)
+    }
+
+    /// Open a file in an already verified directory, without resolving its parents again.
+    pub(crate) fn open_trusted_file_at(
+        directory: &File,
+        name: &OsStr,
+        forbidden_mode: u32,
+    ) -> io::Result<File> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(not_regular());
+        }
+        let (file, metadata) = open_existing_at(directory, name)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing trusted file"))?;
-        let metadata = file.metadata()?;
         if metadata.uid() != geteuid().as_raw() || metadata.mode() & forbidden_mode != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1014,6 +1024,34 @@ pub(crate) fn file_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path.components().collect())
 }
 
+fn open_existing_at(directory: &File, name: &OsStr) -> io::Result<Option<(File, fs::Metadata)>> {
+    if !exists_regular_at(directory, name)? {
+        return Ok(None);
+    }
+    let file = File::from(openat(
+        directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn exists_regular_at(directory: &File, name: &OsStr) -> io::Result<bool> {
+    match fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG => {
+            Ok(true)
+        }
+        Ok(_) => Err(not_regular()),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 struct Target {
     directory: File,
     name: OsString,
@@ -1113,36 +1151,11 @@ impl Target {
     }
 
     fn open_existing(&self) -> io::Result<Option<File>> {
-        if !self.exists_regular()? {
-            return Ok(None);
-        }
-        let file = File::from(openat(
-            &self.directory,
-            self.name.as_os_str(),
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(not_regular());
-        }
-        Ok(Some(file))
+        Ok(open_existing_at(&self.directory, &self.name)?.map(|(file, _)| file))
     }
 
     fn exists_regular(&self) -> io::Result<bool> {
-        match fstatat(
-            &self.directory,
-            self.name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat)
-                if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG =>
-            {
-                Ok(true)
-            }
-            Ok(_) => Err(not_regular()),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        exists_regular_at(&self.directory, &self.name)
     }
 
     fn write_atomic(&self, content: impl Read, mode: u32, owner: Owner) -> io::Result<()> {

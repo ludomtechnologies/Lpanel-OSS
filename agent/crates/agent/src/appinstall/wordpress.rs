@@ -155,17 +155,6 @@ pub(super) fn archive_url(version: &str, locale: &str) -> Result<String, Respons
     ))
 }
 
-pub(crate) async fn update(
-    ops: &Operations,
-    params: &Map<String, Value>,
-    deadline: Instant,
-) -> Result<Value, ResponseError> {
-    let target = validate::appinstall_target(params, &ops.fs.system_path("/etc/passwd"), |name| {
-        env::var(name)
-    })?;
-    update_target(ops, target, deadline).await
-}
-
 pub(super) async fn update_target(
     ops: &Operations,
     target: AppInstallTarget,
@@ -604,6 +593,7 @@ fn wp_command<'a>(
         owner,
         argv,
         input: None,
+        input_file: None,
         output: None,
         seconds: 90,
         memory: 256,

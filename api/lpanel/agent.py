@@ -15,7 +15,7 @@ _CONNECT_RETRY_INTERVAL = 0.05
 _OPERATION_TIMEOUTS = {
     "tools.ensure": 180.0,
     "appinstall.run": 245.0,
-    "appinstall.update": 200.0,
+    "appinstall.update": 430.0,
     "appinstall.set_queue_worker": 180.0,
     "account.suspend": 180.0,
     "account.unsuspend": 180.0,

@@ -251,6 +251,13 @@ impl AppQueueLimits {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AppUpdateRecipe {
+    WordPress,
+    Joomla,
+}
+
 pub fn appinstall_params(
     params: Map<String, Value>,
     passwd_path: &Path,
@@ -360,6 +367,7 @@ fn composer_constraint(value: &str) -> Result<(), ResponseError> {
 pub struct AppInstallTarget {
     pub site_id: AppInstallSite,
     pub path: String,
+    pub app: Option<AppUpdateRecipe>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -382,6 +390,11 @@ pub fn appinstall_target(
     passwd: &Path,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<AppInstallTarget, ResponseError> {
+    if !params.get("site_id").is_some_and(Value::is_object) {
+        return Err(invalid(
+            "site_id: expected an object containing user and domain",
+        ));
+    }
     let mut input: AppInstallTarget = serde_json::from_value(Value::Object(params.clone()))
         .map_err(|_| invalid("invalid appinstall.update parameters"))?;
     validate_app_site(&mut input.site_id, &input.path, passwd, &read_env)?;
@@ -445,12 +458,14 @@ pub fn appinstall_path(path: &str) -> Result<(), ResponseError> {
     }
 }
 
-pub fn appinstall_password(password: &str) -> Result<(), ResponseError> {
-    if (12..=128).contains(&password.len()) && !password.chars().any(char::is_control) {
+pub fn appinstall_password(app: &str, password: &str) -> Result<(), ResponseError> {
+    let max = if app == "joomla" { 72 } else { 128 };
+    if (12..=max).contains(&password.len()) && !password.chars().any(char::is_control) {
         Ok(())
     } else {
-        Err(invalid(
-            "admin password: expected 12–128 bytes without control characters",
+        Err(ResponseError::new(
+            ErrorCode::Validation,
+            format!("admin password: expected 12–{max} bytes without control characters"),
         ))
     }
 }

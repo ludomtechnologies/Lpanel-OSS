@@ -8,7 +8,7 @@ exercise the engine with fake downloads, commands, and database operations.
 `user` and primary `domain`. Callers resolve the API's numeric site ID to this
 identity before invoking the agent. Send the admin password as a UTF-8 line
 immediately after the JSON request line on the Unix socket. The password must
-be 12–128 bytes and contain no control characters. The agent closes the
+be 12–128 bytes (12–72 for Joomla) and contain no control characters. The agent closes the
 connection after the final response.
 
 The agent sends JSON-lines progress events with the same request `id`,
@@ -18,7 +18,7 @@ agent success or error envelope.
 
 | Step | Fields and behavior |
 | --- | --- |
-| `download` | `url` and `checksum_url` are HTTPS templates. The checksum source supplies a bare SHA-256 or a SHA-256 list naming the archive. The agent verifies the archive before making it available to extraction. |
+| `download` | `url` and `checksum_url` are HTTPS templates. The checksum source supplies a bare SHA-256 or a SHA-256 list naming the archive. With `checksum_format = "github_release"`, it supplies stable release metadata with a SHA-256 digest for the exact asset. Older Joomla releases provide the digest in the release notes. The agent verifies the archive before making it available to extraction. |
 | `composer_project` | Installs Laravel and its production dependencies through the verified Composer PHAR. The launcher fetches the exact Git commit hashes published in Composer package metadata and verifies the objects before checkout. It disables Composer plugins and scripts during installation. |
 | `wordpress_litespeed` | On OpenLiteSpeed, verifies and installs the current LiteSpeed Cache package from WordPress.org. |
 | `wordpress_download` | Fetches the pinned WordPress tarball and its published SHA-1 over HTTPS under a non-tenant UID. Extraction reads a protected copy whose complete contents match the checksum. |
@@ -72,7 +72,8 @@ The optional `load_balanced` flag writes the first valid IPv4 address in
 `LPANEL_PRIVATE_IPS` to `DB_HOST` after setup through the local socket.
 The load-balancing deployment provides remote database connectivity.
 
-`appinstall.update` takes the same `site_id` object and installed `path`.
+`appinstall.update` takes the same `site_id` object and installed `path`. An optional
+`app` value of `wordpress` or `joomla` requires that recipe at the target.
 `appinstall.set_schedule` also takes `schedule` set to `daily`, `weekly`,
 or `null` to disable. Daily and weekly updates first run after the selected
 interval. The timer rechecks the manifest under the configuration lock and
@@ -98,3 +99,31 @@ a job that clients can track through `GET /api/client/jobs/{id}`. A client can
 have one outstanding update and one outstanding schedule change across all
 their sites. Identical requests reuse the existing job. A different request
 of the same kind receives HTTP 429 until the outstanding job finishes.
+
+## Joomla
+
+Joomla uses the site domain as its site name and the requested admin username
+as the administrator's display name. It requires a release with a published
+SHA-256 checksum. The Joomla CLI installer sets its own default language.
+The recipe moves the log and temporary directories into `.lpanel-joomla`
+before publication. The directories are mode 0700, and nginx denies HTTP
+requests to hidden paths at the site root and in subfolders. Before
+publication, the recipe connects with the generated database login and
+checks the core schema, administrator account, and removal of `installation/`.
+
+`appinstall.update` takes the same `site_id` object and the installed app's
+`path`. For a managed Joomla installation, it uses Joomla's configured
+update channel to select the release and verifies the official ZIP against
+its published SHA-256. It snapshots the Joomla tree and local database, then
+runs `core:update` as the site user on the staged tree with the verified ZIP.
+The agent publishes the tree only after the CLI reports completion and the
+installed version and local database connection are verified. Failed updates
+leave the original tree in place or restore it through the engine's journal.
+The agent restores the database from its private dump and retains the
+recovery record for retry if restoration fails. The result includes
+`updated` and, when updated, the resulting `version`.
+
+The backup is capped at 256 MiB. Managed updates require a local recipe
+database and a site tree that can be copied without following symlinks.
+Schedule updates during a quiet period because rollback restores the
+database to its pre-update snapshot.

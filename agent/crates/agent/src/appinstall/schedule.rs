@@ -549,6 +549,7 @@ async fn run_job(
         owner: site.owner,
         argv,
         input: None,
+        input_file: None,
         output: None,
         seconds: 30,
         memory: 256,

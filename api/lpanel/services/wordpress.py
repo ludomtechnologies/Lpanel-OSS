@@ -100,6 +100,8 @@ async def run_job(engine: Engine, agent: AgentClient, job: Job) -> dict[str, obj
         if schedule is not None and schedule not in ("daily", "weekly"):
             raise ValueError("Invalid WordPress update schedule.")
         params["schedule"] = schedule if isinstance(schedule, str) else None
+    elif job.kind == UPDATE:
+        params["app"] = "wordpress"
     result = await agent.call(job.kind, params)
     if not isinstance(result, dict):
         raise TypeError("Invalid WordPress job response.")

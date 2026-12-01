@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader},
+    ffi::OsStr,
+    io::{self, BufRead, BufReader},
+    path::Path,
 };
 
 use lpanel_proto::{
@@ -10,8 +12,8 @@ use lpanel_proto::{
 use tokio::time::Instant;
 
 use super::{
-    check_deadline, conflict, fs_error, identity, login, open_local_db, owned_entry,
-    read_ready_record, verify_owner,
+    STATE_DIR, account_not_found, check_deadline, conflict, decode_account, fs_error, identity,
+    login, open_local_db, owned_entry, ready_record, verify_owner,
 };
 use crate::fs_root::FsRoot;
 
@@ -40,10 +42,21 @@ pub(crate) fn verify_rebuild_accounts(
     let mut passwd = index_local_db(fs, "/etc/passwd", &users, deadline)?;
     let shadow = index_local_db(fs, login::SHADOW, &users, deadline)?;
     let groups = index_local_db(fs, "/etc/group", &users, deadline)?;
+    let records = fs
+        .trusted_directory(Path::new(STATE_DIR))
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                account_not_found()
+            } else {
+                fs_error(error)
+            }
+        })?;
     for account in accounts {
         check_deadline(deadline)?;
         let user = account.user.as_str();
-        let (owner, suspended) = read_ready_record(fs, user)?;
+        let name = format!("{user}.json");
+        let record = FsRoot::open_trusted_file_at(&records, OsStr::new(&name), 0o7077);
+        let (owner, suspended) = ready_record(decode_account(record)?)?;
         verify_owner(
             owned_entry(passwd.remove(user), &format!("/home/{user}"))?,
             owner,

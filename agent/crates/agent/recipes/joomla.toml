@@ -1,0 +1,104 @@
+[[steps]]
+kind = "download"
+url = "https://github.com/joomla/joomla-cms/releases/download/{{ version }}/Joomla_{{ version }}-Stable-Full_Package.tar.gz"
+checksum_url = "https://api.github.com/repos/joomla/joomla-cms/releases/tags/{{ version }}"
+checksum_format = "github_release"
+
+[[steps]]
+kind = "extract"
+
+[[steps]]
+kind = "create_database"
+
+[[steps]]
+kind = "run"
+# Supply Joomla's password options in PHP's own argv array from stdin.
+argv = [
+    "/usr/bin/php", "-d", "zend.exception_ignore_args=1", "-r",
+    """\
+    [$adminPassword, $dbPassword] = explode("\\n", stream_get_contents(STDIN)); \
+    array_shift($argv); \
+    $argv[] = "--admin-password=" . $adminPassword; \
+    $argv[] = "--db-pass=" . $dbPassword; \
+    $_SERVER["argv"] = $argv; \
+    $_SERVER["argc"] = $argc = count($argv); \
+    umask(0077); \
+    require $argv[0];""",
+    "--", "installation/joomla.php", "install", "--no-interaction",
+    "--site-name={{ domain }}", "--admin-user={{ admin_user }}",
+    "--admin-username={{ admin_user }}", "--admin-email={{ admin_email }}",
+    "--db-type=mysqli", "--db-host={{ db_host }}", "--db-user={{ db_user }}",
+    "--db-name={{ db_name }}", "--db-encryption=0",
+]
+stdin = "{{ admin_password }}\n{{ db_password }}\n"
+timeout_seconds = 90
+
+[[steps]]
+kind = "run"
+# Move logs and temporary files into a site-only directory denied by nginx's
+# hidden-path rule. __DIR__ resolves to the app's location after publication.
+# Lpanel's default nginx vhost serves Joomla's query-string URLs.
+argv = [
+    "/usr/bin/php", "-r",
+    """\
+    $file = "configuration.php"; \
+    require $file; \
+    $config = get_object_vars(new JConfig); \
+    $config["sef"] = false; \
+    $private = ".lpanel-joomla"; \
+    if (!mkdir($private, 0700)) exit(1); \
+    $paths = []; \
+    foreach (["log_path" => "administrator/logs", "tmp_path" => "tmp"] as $key => $source) { \
+        $destination = $private . "/" . basename($source); \
+        if (!isset($config[$key]) || !is_dir($source) || is_link($source) \
+            || !rename($source, $destination) || !chmod($destination, 0700)) exit(1); \
+        $paths[$key] = "/" . $destination; \
+    } \
+    $output = "<?php\\nclass JConfig\\n{\\n"; \
+    foreach ($config as $key => $value) { \
+        $expression = isset($paths[$key]) ? "__DIR__ . " . var_export($paths[$key], true) : var_export($value, true); \
+        $output .= "    public $" . $key . " = " . $expression . ";\\n"; \
+    } \
+    $output .= "}\\n"; \
+    if (!chmod($file, 0600) || file_put_contents($file, $output) !== strlen($output)) exit(1);""",
+]
+
+[[steps]]
+kind = "cleanup"
+path = "installation"
+
+[[steps]]
+kind = "run"
+argv = [
+    "/usr/bin/php", "-d", "zend.exception_ignore_args=1", "-r",
+    """\
+    if (@lstat("installation") !== false) exit(1); \
+    require "configuration.php"; \
+    $config = new JConfig; \
+    [$adminPassword, $dbPassword] = explode("\\n", stream_get_contents(STDIN)); \
+    [, $dbName, $dbUser, $admin, $email] = $argv; \
+    if ($config->dbtype !== "mysqli" || $config->host !== "localhost" \
+        || $config->db !== $dbName || $config->user !== $dbUser || $config->password !== $dbPassword \
+        || !preg_match('/\\A[A-Za-z0-9_]{1,32}\\z/D', $config->dbprefix)) exit(1); \
+    mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT); \
+    $db = new mysqli("localhost", $dbUser, $dbPassword, $dbName); \
+    $prefix = $config->dbprefix; \
+    foreach (["assets", "content", "extensions", "menu", "modules", "schemas", "session", \
+              "template_styles", "updates", "update_sites", "users", "usergroups", "user_usergroup_map"] as $table) { \
+        $db->query("SELECT 1 FROM `{$prefix}{$table}` LIMIT 0"); \
+    } \
+    $schema = $db->query("SELECT 1 FROM `{$prefix}schemas` s JOIN `{$prefix}extensions` e \
+        ON e.extension_id = s.extension_id WHERE e.type = 'file' AND e.element = 'joomla'"); \
+    if (!$schema->fetch_row()) exit(1); \
+    $query = $db->prepare("SELECT u.password FROM `{$prefix}users` u \
+        JOIN `{$prefix}user_usergroup_map` m ON m.user_id = u.id \
+        JOIN `{$prefix}usergroups` g ON g.id = m.group_id \
+        WHERE u.username = ? AND u.email = ? AND u.block = 0 AND g.id = 8"); \
+    $query->bind_param("ss", $admin, $email); \
+    $query->execute(); \
+    $query->bind_result($hash); \
+    if (!$query->fetch() || !password_verify($adminPassword, $hash)) exit(1);""",
+    "--", "{{ db_name }}", "{{ db_user }}", "{{ admin_user }}", "{{ admin_email }}",
+]
+stdin = "{{ admin_password }}\n{{ db_password }}\n"
+timeout_seconds = 15

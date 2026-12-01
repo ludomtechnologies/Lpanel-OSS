@@ -563,7 +563,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
 
     identity = {"user": "tenant", "domain": "customer.example.net"}
     expected = [
-        (wordpress.UPDATE, {"site_id": identity, "path": "/"}),
+        (wordpress.UPDATE, {"site_id": identity, "path": "/", "app": "wordpress"}),
         (
             wordpress.SET_SCHEDULE,
             {"site_id": identity, "path": "/blog", "schedule": "weekly"},
@@ -573,6 +573,7 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
             {
                 "site_id": {"user": "othertenant", "domain": "other.example.net"},
                 "path": "/",
+                "app": "wordpress",
             },
         ),
     ]

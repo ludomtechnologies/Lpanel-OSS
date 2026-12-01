@@ -22,6 +22,7 @@ use tokio::{
 use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
+    appinstall,
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
@@ -98,7 +99,7 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
         Box::pin(tools::ensure(ops, params, deadline))
     }),
     ("appinstall.update", |ops, params, deadline| {
-        Box::pin(crate::appinstall::wordpress::update(ops, params, deadline))
+        Box::pin(appinstall::update(ops, params, deadline))
     }),
     ("appinstall.set_schedule", |ops, params, deadline| {
         Box::pin(crate::appinstall::wordpress::set_schedule(

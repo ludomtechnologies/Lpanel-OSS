@@ -317,7 +317,7 @@ async fn serve_appinstall(
             .strip_suffix(b"\n")
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(|password| {
-                validate::appinstall_password(password)?;
+                validate::appinstall_password(&input.app, password)?;
                 Ok(Zeroizing::new(password.to_owned()))
             })
             .unwrap_or_else(|| {

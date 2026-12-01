@@ -1,3 +1,4 @@
+mod joomla;
 mod laravel;
 mod pending;
 mod queue;
@@ -22,11 +23,11 @@ use std::{
 use data_encoding::HEXLOWER;
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{AppInstallParams, DbIdentity, stable_release_version},
+    validate::{self, AppInstallParams, AppUpdateRecipe, DbIdentity, stable_release_version},
 };
 use minijinja::{Value as TemplateValue, context};
-use ring::digest::{Algorithm, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
-use serde_json::{Value, json};
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use serde_json::{Map, Value, json};
 use tokio::{
     task::spawn_blocking,
     time::{Instant, timeout_at},
@@ -49,7 +50,7 @@ use crate::{
 use pending::{Pending, PendingDatabase};
 pub(crate) use queue::{restore_workers, set_worker, stage_account_workers};
 pub(crate) use recipe::relative_path;
-use recipe::{Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
+use recipe::{ChecksumFormat, Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
 pub(crate) use schedule::{lock_schedule_account, lock_schedule_account_for_resume, tick};
 use state::Installed;
@@ -90,6 +91,36 @@ pub(crate) async fn run(
     .await
 }
 
+pub(crate) async fn update(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let target = validate::appinstall_target(params, &ops.fs.system_path("/etc/passwd"), |name| {
+        std::env::var(name)
+    })?;
+    update_target(ops, target, deadline).await
+}
+
+async fn update_target(
+    ops: &Operations,
+    target: validate::AppInstallTarget,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let path = state::install_file(&target.site_id.user, &target.site_id.domain, &target.path);
+    let missing = || ResponseError::new(ErrorCode::NotFound, "managed app update target not found");
+    let app = state::read(&ops.fs, &path)?.ok_or_else(missing)?;
+    match target.app {
+        None | Some(AppUpdateRecipe::WordPress) if app.wordpress.is_some() => {
+            wordpress::update_target(ops, target, deadline).await
+        }
+        None | Some(AppUpdateRecipe::Joomla) if app.is_joomla(&ops.fs)? => {
+            joomla::update_target(ops, target, deadline).await
+        }
+        _ => Err(missing()),
+    }
+}
+
 pub(crate) async fn recover(ops: &Operations) {
     if let Err(error) = pending::recover_all(ops).await {
         tracing::error!(error = %error.message, "cannot discover pending quick app installs");
@@ -112,6 +143,20 @@ pub(crate) fn database_publication_committed(
     id: &str,
 ) -> Result<bool, ResponseError> {
     Pending::publication_committed(fs, user, id)
+}
+
+pub(crate) fn database_update_pending(
+    fs: &FsRoot,
+    user: &str,
+    db: &DbIdentity<'_>,
+) -> Result<bool, ResponseError> {
+    Ok(Pending::load(fs, user)?.is_some_and(|pending| {
+        !pending.committed
+            && pending
+                .update_database
+                .as_deref()
+                .is_some_and(|name| name == db.name || name == db.db_user)
+    }))
 }
 
 async fn install(
@@ -144,6 +189,7 @@ async fn install_with_env(
     environment: &wordpress::InstallEnvironment,
 ) -> Result<Value, ResponseError> {
     let db_host = environment.database_host(input.load_balanced)?;
+    lpanel_proto::validate::appinstall_password(&input.app, &password)?;
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
     if input.app == "laravel" {
@@ -266,6 +312,7 @@ async fn install_with_env(
         project: project.clone(),
         path: input.path.clone(),
         database: None,
+        update_database: None,
         publication: None,
         scope: None,
         committed: false,
@@ -288,6 +335,7 @@ async fn install_with_env(
         site,
         workspace: Arc::new(workspace),
         target: Arc::new(target),
+        app: &input.app,
         admin_password: password,
         db_name: &input.db_name,
         db_password,
@@ -388,6 +436,7 @@ struct Install<'a> {
     site: SiteDocroot,
     workspace: Arc<Workspace>,
     target: Arc<Destination>,
+    app: &'a str,
     admin_password: Zeroizing<String>,
     db_name: &'a str,
     db_password: Zeroizing<String>,
@@ -452,11 +501,15 @@ impl Install<'_> {
                     })?;
                 self.resolved_version = Some(version.to_owned());
             }
-            Step::Download { url, checksum_url } => {
+            Step::Download {
+                url,
+                checksum_url,
+                checksum_format,
+            } => {
                 self.download(
                     &render(&url, public)?,
                     &render(&checksum_url, public)?,
-                    &SHA256,
+                    checksum_format,
                     self.site.owner,
                 )
                 .await?;
@@ -471,7 +524,7 @@ impl Install<'_> {
                 self.download(
                     &url,
                     &format!("{url}.sha1"),
-                    &SHA1_FOR_LEGACY_USE_ONLY,
+                    ChecksumFormat::WordPressSha1,
                     VENDOR_DOWNLOAD_OWNER,
                 )
                 .await?;
@@ -577,106 +630,21 @@ impl Install<'_> {
         &mut self,
         url: &str,
         checksum_url: &str,
-        algorithm: &'static Algorithm,
+        format: ChecksumFormat,
         downloader: Owner,
     ) -> Result<(), ResponseError> {
-        let name = download_name(url)?;
-        download_name(checksum_url)?;
-        let archive = [
-            "package.tar.gz",
-            "package.tar.bz2",
-            "package.tar.xz",
-            "package.tar",
-        ]
-        .into_iter()
-        .find(|extension| name.ends_with(extension.trim_start_matches("package")))
-        .ok_or_else(invalid_recipe)?;
-        let mut checksum = self
-            .fetch(checksum_url, "checksum", 8192, downloader)
-            .await?;
-        let mut file = self
-            .fetch(url, "download", ARCHIVE_LIMIT, downloader)
-            .await?;
-        let mut verified = self.workspace.staging_file(archive).map_err(fs_error)?;
-        let checksum_path = self.workspace.root_path("checksum");
-        let download_path = self.workspace.root_path("download");
-        let name = name.to_owned();
-        let deadline = self.deadline;
-        let owner = self.site.owner;
-        spawn_blocking(move || -> Result<(), ResponseError> {
-            checksum.rewind().map_err(fs_error)?;
-            let mut expected = String::new();
-            checksum
-                .take(8193)
-                .read_to_string(&mut expected)
-                .map_err(fs_error)?;
-            if expected.len() > 8192 {
-                return Err(invalid_recipe());
+        self.archive = Some(
+            Download {
+                ops: self.ops,
+                workspace: &self.workspace,
+                pending: &mut self.pending,
+                deadline: self.deadline,
+                downloader,
             }
-            let expected =
-                checksum_for(&expected, &name, algorithm.output_len() * 2).ok_or_else(|| {
-                    ResponseError::new(
-                        ErrorCode::CommandFailed,
-                        "vendor archive checksum is invalid",
-                    )
-                })?;
-            file.rewind().map_err(fs_error)?;
-            let mut digest = Context::new(algorithm);
-            let mut buffer = [0; 32 * 1024];
-            let mut size = 0;
-            loop {
-                check_deadline(deadline)?;
-                let count = file.read(&mut buffer).map_err(fs_error)?;
-                if count == 0 {
-                    break;
-                }
-                size += count as u64;
-                if size > ARCHIVE_LIMIT {
-                    return Err(fs_error(io::Error::other(
-                        "application archive exceeds size limit",
-                    )));
-                }
-                digest.update(&buffer[..count]);
-                verified.write_all(&buffer[..count]).map_err(fs_error)?;
-            }
-            if size == 0
-                || !HEXLOWER
-                    .encode(digest.finish().as_ref())
-                    .eq_ignore_ascii_case(expected)
-            {
-                return Err(ResponseError::new(
-                    ErrorCode::CommandFailed,
-                    "application archive checksum mismatch",
-                ));
-            }
-            // Extraction opens the verified copy. The downloader was never
-            // given a writable descriptor for this inode.
-            nix::unistd::fchown(&verified, None, Some(nix::unistd::Gid::from_raw(owner.gid)))
-                .map_err(|error| fs_error(error.into()))?;
-            verified
-                .set_permissions(fs::Permissions::from_mode(0o440))
-                .map_err(fs_error)?;
-            fs::remove_file(download_path).map_err(fs_error)?;
-            fs::remove_file(checksum_path).map_err(fs_error)
-        })
-        .await
-        .map_err(|error| fs_error(error.into()))??;
-        self.archive = Some(archive);
+            .verified(url, checksum_url, format)
+            .await?,
+        );
         Ok(())
-    }
-
-    async fn fetch(
-        &mut self,
-        url: &str,
-        name: &str,
-        limit: u64,
-        owner: Owner,
-    ) -> Result<File, ResponseError> {
-        let file = self.workspace.staging_file(name).map_err(fs_error)?;
-        let output = file.try_clone().map_err(fs_error)?;
-        self.run_scoped(fetch_command(url, output, limit, owner, true))
-            .await?;
-        Ok(file)
     }
 
     async fn run_step(
@@ -694,6 +662,7 @@ impl Install<'_> {
             owner: self.site.owner,
             argv,
             input,
+            input_file: None,
             output: None,
             seconds,
             memory,
@@ -703,18 +672,9 @@ impl Install<'_> {
     }
 
     async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<Output, ResponseError> {
-        let id = database::new_operation_lock()?;
-        self.pending.scope = Some(id.clone());
-        self.pending.store(&self.ops.fs)?;
-        let mut unsettled = false;
-        let result = command
-            .run(self.ops, self.deadline, &Pending::unit(&id), &mut unsettled)
-            .await;
-        if !unsettled {
-            self.pending.scope = None;
-            self.pending.store(&self.ops.fs)?;
-        }
-        result
+        self.pending
+            .run_scoped(self.ops, command, self.deadline)
+            .await
     }
 
     async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
@@ -761,16 +721,6 @@ impl Install<'_> {
             ),
             None => state::docroot(fs, &self.site.user, &self.site.domain)?,
         };
-        let has_tls =
-            templates::has_tls(fs, &certificate_dir(&self.site.domain)).map_err(fs_error)?;
-        let vhost = render_vhost_with_root(
-            &self.site.user,
-            &self.site.domain,
-            &names[1..],
-            false,
-            has_tls,
-            &docroot,
-        )?;
         if !self.state.cron.is_empty() {
             self.state.scheduled_from = Some(current_minute()?.saturating_add(1));
         }
@@ -784,11 +734,10 @@ impl Install<'_> {
                 self.php.as_ref().ok_or_else(invalid_recipe)?,
             )?;
         }
-        txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
-            .map_err(fs_error)?;
-        txn.require_active_services();
-        site::test_nginx(&mut txn);
-        site::add_nginx_apply(&mut txn, &vhost.path, "reload")?;
+        if self.app == "joomla" {
+            self.state.stage_joomla_receipt(&mut txn)?;
+        }
+        stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
 
         let publication = self.workspace.publication(&self.target).map_err(fs_error)?;
         self.pending.publication = Some(publication.clone());
@@ -817,6 +766,152 @@ impl Install<'_> {
         )
         .await
         .map_err(config_error)
+    }
+}
+
+fn stage_app_vhost(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    site: &SiteDocroot,
+    names: &[String],
+    docroot: &str,
+) -> Result<(), ResponseError> {
+    let has_tls = templates::has_tls(fs, &certificate_dir(&site.domain)).map_err(fs_error)?;
+    let vhost = render_vhost_with_root(
+        &site.user,
+        &site.domain,
+        &names[1..],
+        false,
+        has_tls,
+        docroot,
+    )?;
+    txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
+        .map_err(fs_error)?;
+    txn.require_active_services();
+    site::test_nginx(txn);
+    site::add_nginx_apply(txn, &vhost.path, "reload")
+}
+
+struct Download<'a> {
+    ops: &'a Operations,
+    workspace: &'a Workspace,
+    pending: &'a mut Pending,
+    deadline: Instant,
+    downloader: Owner,
+}
+
+impl Download<'_> {
+    async fn verified(
+        &mut self,
+        url: &str,
+        checksum_url: &str,
+        checksum_format: ChecksumFormat,
+    ) -> Result<&'static str, ResponseError> {
+        let name = download_name(url)?;
+        download_name(checksum_url)?;
+        let archive = [
+            "package.tar.gz",
+            "package.tar.bz2",
+            "package.tar.xz",
+            "package.tar",
+            "package.zip",
+        ]
+        .into_iter()
+        .find(|extension| name.ends_with(extension.trim_start_matches("package")))
+        .ok_or_else(invalid_recipe)?;
+        let (algorithm, checksum_limit, checksum_name) = match checksum_format {
+            ChecksumFormat::Text => (&SHA256, 8192, "checksum"),
+            ChecksumFormat::GithubRelease => (&SHA256, 128 * 1024, "SHA-256"),
+            ChecksumFormat::WordPressSha1 => (&SHA1_FOR_LEGACY_USE_ONLY, 8192, "checksum"),
+        };
+        let mut checksum = self.fetch(checksum_url, "checksum", checksum_limit).await?;
+        let mut file = self.fetch(url, "download", ARCHIVE_LIMIT).await?;
+        let mut verified = self.workspace.staging_file(archive).map_err(fs_error)?;
+        let checksum_path = self.workspace.root_path("checksum");
+        let download_path = self.workspace.root_path("download");
+        let name = name.to_owned();
+        let url = url.to_owned();
+        let deadline = self.deadline;
+        let owner = self.pending.site.owner;
+        spawn_blocking(move || -> Result<(), ResponseError> {
+            checksum.rewind().map_err(fs_error)?;
+            let mut expected = String::new();
+            checksum
+                .take(checksum_limit + 1)
+                .read_to_string(&mut expected)
+                .map_err(fs_error)?;
+            if expected.len() as u64 > checksum_limit {
+                return Err(invalid_recipe());
+            }
+            let expected = match checksum_format {
+                ChecksumFormat::Text | ChecksumFormat::WordPressSha1 => {
+                    checksum_for(&expected, &name, algorithm.output_len() * 2).map(str::to_owned)
+                }
+                ChecksumFormat::GithubRelease => github_asset_checksum(&expected, &name, &url),
+            }
+            .ok_or_else(|| {
+                ResponseError::new(
+                    ErrorCode::CommandFailed,
+                    format!("vendor archive {checksum_name} is invalid"),
+                )
+            })?;
+            file.rewind().map_err(fs_error)?;
+            let mut digest = Context::new(algorithm);
+            let mut buffer = [0; 32 * 1024];
+            let mut size = 0;
+            loop {
+                check_deadline(deadline)?;
+                let count = file.read(&mut buffer).map_err(fs_error)?;
+                if count == 0 {
+                    break;
+                }
+                size += count as u64;
+                if size > ARCHIVE_LIMIT {
+                    return Err(fs_error(io::Error::other(
+                        "application archive exceeds size limit",
+                    )));
+                }
+                digest.update(&buffer[..count]);
+                verified.write_all(&buffer[..count]).map_err(fs_error)?;
+            }
+            if size == 0
+                || !HEXLOWER
+                    .encode(digest.finish().as_ref())
+                    .eq_ignore_ascii_case(&expected)
+            {
+                return Err(ResponseError::new(
+                    ErrorCode::CommandFailed,
+                    format!("application archive {checksum_name} mismatch"),
+                ));
+            }
+            // Extraction opens the verified copy. The downloader was never
+            // given a writable descriptor for this inode.
+            nix::unistd::fchown(&verified, None, Some(nix::unistd::Gid::from_raw(owner.gid)))
+                .map_err(|error| fs_error(error.into()))?;
+            verified
+                .set_permissions(fs::Permissions::from_mode(0o440))
+                .map_err(fs_error)?;
+            fs::remove_file(download_path).map_err(fs_error)?;
+            fs::remove_file(checksum_path).map_err(fs_error)
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))??;
+        Ok(archive)
+    }
+
+    async fn fetch(&mut self, url: &str, name: &str, limit: u64) -> Result<File, ResponseError> {
+        let file = self.workspace.staging_file(name).map_err(fs_error)?;
+        let command = fetch_command(
+            url,
+            file.try_clone().map_err(fs_error)?,
+            limit,
+            self.downloader,
+            true,
+        );
+        self.pending
+            .run_scoped(self.ops, command, self.deadline)
+            .await?;
+        Ok(file)
     }
 }
 
@@ -857,6 +952,7 @@ fn fetch_command(
         owner,
         argv: argv.into_iter().map(OsString::from).collect(),
         input: None,
+        input_file: None,
         output: Some((output, limit)),
         seconds: 20,
         memory: 64,
@@ -870,6 +966,7 @@ struct ScopedCommand<'a> {
     owner: Owner,
     argv: Vec<OsString>,
     input: Option<Zeroizing<Vec<u8>>>,
+    input_file: Option<File>,
     output: Option<(File, u64)>,
     seconds: u64,
     memory: u32,
@@ -938,6 +1035,9 @@ impl ScopedCommand<'_> {
         if let Some(input) = self.input {
             command = command.input(input);
         }
+        if let Some(file) = self.input_file {
+            command = command.with_input_file(file);
+        }
         if let Some((file, _)) = self.output {
             command = command.with_output_file(file);
         }
@@ -987,6 +1087,10 @@ fn download_name(url: &str) -> Result<&str, ResponseError> {
         .ok_or_else(invalid_recipe)
 }
 
+fn valid_sha256(checksum: &str) -> bool {
+    checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn checksum_for<'a>(contents: &'a str, archive: &str, hex_len: usize) -> Option<&'a str> {
     let valid = |checksum: &str| {
         checksum.len() == hex_len && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1000,6 +1104,41 @@ fn checksum_for<'a>(contents: &'a str, archive: &str, hex_len: usize) -> Option<
     });
     let checksum = matches.next()?;
     matches.next().is_none().then_some(checksum)
+}
+
+fn github_asset_checksum(contents: &str, name: &str, url: &str) -> Option<String> {
+    let release: Value = serde_json::from_str(contents).ok()?;
+    if release["draft"].as_bool()? || release["prerelease"].as_bool()? {
+        return None;
+    }
+    let mut assets = release["assets"]
+        .as_array()?
+        .iter()
+        .filter(|asset| asset["name"].as_str() == Some(name));
+    let asset = assets.next()?;
+    if assets.next().is_some() || asset["browser_download_url"].as_str()? != url {
+        return None;
+    }
+    let digest = if asset["digest"].is_null() {
+        // Older Joomla releases publish the SHA-256 only in the release notes.
+        release_notes_checksum(release["body"].as_str()?, url)?
+    } else {
+        asset["digest"].as_str()?.strip_prefix("sha256:")?
+    };
+    valid_sha256(digest).then(|| digest.to_owned())
+}
+
+fn release_notes_checksum<'a>(notes: &'a str, url: &str) -> Option<&'a str> {
+    let link_suffix = format!("]({url})");
+    let mut rows = notes.lines().filter_map(|line| {
+        let (link, checksum) = line.trim().strip_prefix('|')?.split_once('|')?;
+        (link.trim().starts_with('[') && link.trim().ends_with(&link_suffix)).then_some(checksum)
+    });
+    let checksum = rows.next()?.trim().strip_suffix('|')?.trim();
+    if rows.next().is_some() {
+        return None;
+    }
+    checksum.strip_prefix('`')?.strip_suffix('`')
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), ResponseError> {

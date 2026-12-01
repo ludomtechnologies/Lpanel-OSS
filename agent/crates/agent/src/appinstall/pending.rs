@@ -27,7 +27,7 @@ use crate::{
     site::agent_owner,
 };
 
-use super::{CLEANUP_TIMEOUT, fs_error, state};
+use super::{CLEANUP_TIMEOUT, ScopedCommand, fs_error, state};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/app-install-pending";
 const MAX_BYTES: u64 = 4096;
@@ -42,6 +42,8 @@ pub(super) struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub database: Option<PendingDatabase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_database: Option<String>,
     pub publication: Option<Publication>,
     pub scope: Option<String>,
     pub committed: bool,
@@ -137,6 +139,11 @@ impl Pending {
                         .as_ref()
                         .is_some_and(|password| !database::valid_operation_lock(password))
             })
+            || record.update_database.as_ref().is_some_and(|db| {
+                record.database.is_some()
+                    || !record.transactional
+                    || validate::db_identifier(user, db).is_err()
+            })
         {
             return Err(invalid());
         }
@@ -145,6 +152,26 @@ impl Pending {
 
     pub fn unit(id: &str) -> String {
         format!("lpanel-appinstall-{id}.scope")
+    }
+
+    pub async fn run_scoped(
+        &mut self,
+        ops: &Operations,
+        command: ScopedCommand<'_>,
+        deadline: Instant,
+    ) -> Result<std::process::Output, ResponseError> {
+        let id = database::new_operation_lock()?;
+        self.scope = Some(id.clone());
+        self.store(&ops.fs)?;
+        let mut unsettled = false;
+        let result = command
+            .run(ops, deadline, &Self::unit(&id), &mut unsettled)
+            .await;
+        if !unsettled {
+            self.scope = None;
+            self.store(&ops.fs)?;
+        }
+        result
     }
 
     fn record_path(user: &str) -> PathBuf {
@@ -218,7 +245,7 @@ impl Pending {
     // The caller holds the account database lock. Database compensation and
     // recursive staging cleanup run after the configuration guard is released.
     pub async fn finish(
-        self,
+        mut self,
         ops: &Operations,
         file_error: Option<ResponseError>,
     ) -> Result<bool, ResponseError> {
@@ -237,6 +264,16 @@ impl Pending {
             )
             .await
             .map_err(config_error)?;
+            self.scope = None;
+            self.store(fs)?;
+        }
+        if self.update_database.is_some() {
+            if !self.committed {
+                super::joomla::restore_database(ops, &mut self).await?;
+            }
+            // Durable before deleting the dump so recovery can retry cleanup.
+            self.update_database = None;
+            self.store(fs)?;
         }
         let database = if let Some(db) = &self.database {
             database::app_database(
