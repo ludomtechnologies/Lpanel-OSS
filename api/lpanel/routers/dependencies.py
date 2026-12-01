@@ -29,19 +29,13 @@ def get_license(request: Request) -> LicenseService:
     return cast(LicenseService, request.app.state.license)
 
 
-class LicenseRestricted(Exception):
-    pass
-
-
 class LicenseRestrictionResponse(BaseModel):
     code: Literal["license_restricted"]
     message: str
 
 
 def require_license_active(request: Request) -> None:
-    status = get_license(request).status()
-    if status.state == "restricted":
-        raise LicenseRestricted(status.message)
+    get_license(request).require_active()
 
 
 def get_db(request: Request) -> Iterator[Session]:

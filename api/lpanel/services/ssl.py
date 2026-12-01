@@ -117,8 +117,10 @@ def _check_client_issuance(
         )
 
 
-def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
-    owner_id = user.id if user.role == "client" else None
+def enqueue_issue(
+    db: Session, site_id: int, user: User | None, ip: str | None
+) -> Job | None:
+    owner_id = user.id if user is not None and user.role == "client" else None
     with write_transaction(db):
         target = find_target(db, site_id, owner_user_id=owner_id)
         if target is None:
@@ -144,7 +146,7 @@ def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
                         db,
                         "ssl.issue_requested",
                         f"job:{pending.id}",
-                        user_id=user.id,
+                        user_id=owner_id,
                         ip=ip,
                     )
                 return pending
@@ -158,9 +160,26 @@ def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
             ISSUE,
             params,
             account_id=target.account_id if owner_id is not None else None,
-            user_id=user.id,
+            user_id=user.id if user is not None else None,
             ip=ip,
         )
+
+
+async def renew_due(
+    agent: AgentClient, *, response_timeout: float
+) -> tuple[dict[str, JsonValue], bool]:
+    reply = await agent.call("ssl.renew_due", response_timeout=response_timeout)
+    if isinstance(reply, dict):
+        results = reply.get("results")
+        if isinstance(results, list) and all(
+            isinstance(item, dict) and item.get("status") in ("renewed", "failed")
+            for item in results
+        ):
+            return reply, any(
+                isinstance(item, dict) and item["status"] == "failed"
+                for item in results
+            )
+    raise AgentProtocolError("invalid agent response")
 
 
 def target_is_current(engine: Engine, target: IssueTarget) -> bool:

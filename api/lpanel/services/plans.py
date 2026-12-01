@@ -138,7 +138,9 @@ def _write_plan(db: Session) -> Iterator[None]:
         raise
 
 
-def create_plan(db: Session, data: PlanCreate, user_id: int, ip: str) -> Plan:
+def create_plan(
+    db: Session, data: PlanCreate, user_id: int | None, ip: str | None
+) -> Plan:
     plan = Plan(**data.model_dump())
     with _write_plan(db):
         db.add(plan)

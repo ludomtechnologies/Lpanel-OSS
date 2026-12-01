@@ -193,7 +193,9 @@ def _apply(
         )
 
 
-def _audit(db: Session, database: Database, action: str, user_id: int, ip: str) -> None:
+def _audit(
+    db: Session, database: Database, action: str, user_id: int | None, ip: str | None
+) -> None:
     audit(
         db,
         f"db.{action}",
@@ -218,8 +220,8 @@ def create(
     db_user: str,
     password: str | None,
     secret_key: str,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     owner_user_id: int | None = None,
 ) -> tuple[Database, str | None]:
     _check_password(password)
@@ -379,8 +381,8 @@ def delete(
     database_id: int,
     *,
     database_path: Path,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     owner_user_id: int | None = None,
 ) -> None:
     with _lock_database(

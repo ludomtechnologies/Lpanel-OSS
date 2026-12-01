@@ -36,7 +36,7 @@ from lpanel.models import (
     SiteIdSequence,
     SiteName,
 )
-from lpanel.services import accounts, client_budgets
+from lpanel.services import accounts, client_budgets, hosted_config
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -265,8 +265,11 @@ def _lock_site(
         account_id = db.scalar(query)
         if account_id is None:
             raise SiteNotFound("Site not found.")
-    with accounts.lock_existing(
-        db, database_path, account_id, owner_user_id=owner_user_id
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(
+            db, database_path, account_id, owner_user_id=owner_user_id
+        ),
     ):
         yield
 
@@ -410,8 +413,8 @@ def create(
     domain: str,
     aliases: list[str],
     php_version: str | None,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     owner_user_id: int | None = None,
     provision_plan_id: int | None = None,
 ) -> Site:
@@ -419,8 +422,11 @@ def create(
     aliases = [_domain(alias) for alias in aliases]
     if php_version is not None:
         _check_php_version(php_version)
-    with accounts.lock_existing(
-        db, database_path, account_id, owner_user_id=owner_user_id
+    with (
+        hosted_config.lock(db, database_path),
+        accounts.lock_existing(
+            db, database_path, account_id, owner_user_id=owner_user_id
+        ),
     ):
         reserved = False
         if php_version is None:
@@ -558,8 +564,8 @@ def delete(
     site_id: int,
     *,
     database_path: Path,
-    user_id: int,
-    ip: str,
+    user_id: int | None,
+    ip: str | None,
     owner_user_id: int | None = None,
 ) -> None:
     op = "site.delete"

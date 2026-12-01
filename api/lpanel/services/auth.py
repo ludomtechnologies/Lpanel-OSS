@@ -98,6 +98,14 @@ def cancel_sessions(
     db.execute(statement)
 
 
+def replace_password(
+    db: Session, user: User, password_hash: str, now: datetime
+) -> None:
+    user.password_hash = password_hash
+    cancel_sessions(db, user.id)
+    consume_email_tokens(db, user.id, "reset", now)
+
+
 def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
     audit(db, action, f"user:{user_id}", user_id=user_id, ip=ip)
 
@@ -400,12 +408,9 @@ def redeem_email_token(
         user, _ = found
         if purpose == "verify":
             user.email_verified_at = now
+            consume_email_tokens(db, user.id, purpose, now)
         if new_hash is not None:
-            user.password_hash = new_hash
-            cancel_sessions(db, user.id)
-        consume_email_tokens(db, user.id, purpose, now)
-        if purpose == "verify" and role == "client":
-            consume_email_tokens(db, user.id, "reset", now)
+            replace_password(db, user, new_hash, now)
         record_auth_action(db, f"auth.{purpose}", user.id, ip)
     return True
 

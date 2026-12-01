@@ -241,6 +241,14 @@ class SiteDomainAssignment(Base):
     domain: Mapped[str] = mapped_column(primary_key=True)
 
 
+class RebuildDispatch(Base):
+    __tablename__ = "rebuild_dispatch"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    boot_id: Mapped[str]
+    deadline_ns: Mapped[int]
+
+
 class Site(Base):
     __tablename__ = "sites"
 
