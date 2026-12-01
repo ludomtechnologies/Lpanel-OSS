@@ -51,10 +51,9 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def charge_attempt(
+def check_attempt(
     db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
-) -> None:
-    # The caller holds SQLite's write lock across the checks and all inserts.
+) -> list[tuple[str, str]]:
     cutoff = now - RATE_WINDOW
     buckets = [(f"{role}:{action}:ip", ip)]
     if identity is not None:
@@ -71,7 +70,15 @@ def charge_attempt(
         )
         if count is not None and count >= ATTEMPT_LIMIT:
             raise RateLimited
-    db.execute(delete(AuthAttempt).where(AuthAttempt.attempted_at <= cutoff))
+    return buckets
+
+
+def charge_attempt(
+    db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
+) -> None:
+    # The caller holds SQLite's write lock across the checks and all inserts.
+    buckets = check_attempt(db, action, role, ip, identity, now)
+    db.execute(delete(AuthAttempt).where(AuthAttempt.attempted_at <= now - RATE_WINDOW))
     db.add_all(
         AuthAttempt(scope=scope, subject=subject, attempted_at=now)
         for scope, subject in buckets

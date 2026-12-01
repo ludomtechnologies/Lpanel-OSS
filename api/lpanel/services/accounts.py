@@ -304,6 +304,7 @@ def create(
                 id=account_id,
                 owner_user_id=pending.owner_user_id,
                 plan_id=pending.plan_id,
+                provisioned_disk_mb=pending.disk_mb,
                 username=pending.username,
             )
             db.add(account)

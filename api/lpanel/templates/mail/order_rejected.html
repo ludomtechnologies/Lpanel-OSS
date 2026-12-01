@@ -2,7 +2,11 @@
 <html lang="en">
 <body>
   <p>Hello{% if name %} {{ name }}{% endif %},</p>
+  {% if upgrade_account_id is defined and upgrade_account_id %}
+  <p>Your upgrade to {{ plan_name }} for hosting account #{{ upgrade_account_id }} was rejected.</p>
+  {% else %}
   <p>Your hosting order for {{ primary_domain }} was rejected.</p>
-  <p>To request a replacement, submit the signup form again with this email address.</p>
+  <p>To request a replacement, sign in to the client panel and open Upgrade plan. You can also submit the signup form again with this email address.</p>
+  {% endif %}
 </body>
 </html>

@@ -11,10 +11,8 @@ from fastapi import APIRouter, FastAPI, Path
 from pydantic import BaseModel
 
 from lpanel.main import create_app
-from lpanel.routers.client.resources import ClientPlanLimits
 
 router = APIRouter(prefix="/api/admin")
-client = APIRouter(prefix="/api/client")
 public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
 
@@ -73,36 +71,6 @@ def public_plan(slug: str) -> None:
     raise NotImplementedError
 
 
-class ClientUpgradePlan(ClientPlanLimits):
-    price_cents: int
-    currency: str
-    period: Literal["monthly", "yearly"]
-
-
-class ClientUpgradeOrderCreate(BaseModel):
-    account_id: int
-    plan_slug: str
-
-
-class ClientUpgradeOrder(BaseModel):
-    id: int
-
-
-class ClientUpgradeOptions(BaseModel):
-    account_id: int
-    plans: list[ClientUpgradePlan]
-
-
-@client.get("/upgrade-options", response_model=list[ClientUpgradeOptions])
-def client_upgrade_options() -> None:
-    raise NotImplementedError
-
-
-@client.post("/orders/upgrade", response_model=ClientUpgradeOrder, status_code=201)
-def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
-    raise NotImplementedError
-
-
 @router.get("/plans", response_model=list[PlanView])
 def collection() -> None:
     raise NotImplementedError
@@ -131,7 +99,6 @@ def delete(id: Id) -> None:
 if __name__ == "__main__":
     preview = FastAPI()
     preview.include_router(router)
-    preview.include_router(client)
     preview.include_router(public)
     schema = preview.openapi()
     live = create_app().openapi()

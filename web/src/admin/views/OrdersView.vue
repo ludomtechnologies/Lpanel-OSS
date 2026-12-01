@@ -14,7 +14,11 @@ const { data, pending, error, refresh } = useResource(api.orders, 'Could not loa
 const { busy, run } = useAction()
 const decision = ref<{ order: AdminSchema['OrderView']; approve: boolean } | null>(null)
 const note = ref('')
-const job = ref<string | null>(null)
+const job = ref<{ id: string; message: string } | null>(null)
+
+function target(order: AdminSchema['OrderView']) {
+  return order.upgrade_account_id ? `Hosting account #${order.upgrade_account_id}` : order.primary_domain
+}
 
 function choose(order: AdminSchema['OrderView'], approve: boolean) {
   note.value = order.admin_note ?? ''
@@ -24,13 +28,14 @@ function choose(order: AdminSchema['OrderView'], approve: boolean) {
 function submit() {
   const selection = decision.value
   if (!selection) return
+  const approvalMessage = selection.order.upgrade_account_id ? 'Upgrade approved.' : 'Provisioning queued.'
   const body = { revision: selection.order.revision, admin_note: note.value.trim() || null }
   void run(async (signal) => {
     try {
       if (selection.approve) {
         const result = await api.approveOrder(selection.order.id, body)
         if (signal.aborted) return
-        job.value = result.job_id
+        job.value = { id: result.job_id, message: approvalMessage }
       } else {
         await api.rejectOrder(selection.order.id, body)
         if (signal.aborted) return
@@ -43,7 +48,7 @@ function submit() {
       throw failure
     }
     decision.value = null
-    toast.show(selection.approve ? 'Provisioning queued.' : 'Order rejected.')
+    toast.show(selection.approve ? approvalMessage : 'Order rejected.')
     await refresh()
   }, 'Could not save the order decision.')
 }
@@ -56,10 +61,10 @@ function submit() {
       <button type="button" :disabled="busy || pending || !!decision" @click="refresh">Refresh</button>
     </div>
     <p v-if="job" class="admin-banner" role="status">
-      Provisioning queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
+      {{ job.message }} <RouterLink :to="{ name: 'job', params: { id: job.id } }">View job #{{ job.id }}</RouterLink>
     </p>
     <form v-if="decision" class="admin-surface admin-form" @submit.prevent="submit">
-      <h3>{{ decision.order.status === 'failed' ? 'Retry provisioning' : decision.approve ? 'Approve order' : 'Reject order' }} for {{ decision.order.primary_domain }}</h3>
+      <h3>{{ decision.order.status === 'failed' ? 'Retry provisioning' : decision.approve ? 'Approve order' : 'Reject order' }} for {{ target(decision.order) }}</h3>
       <p>{{ decision.order.plan_snapshot.name }} (Plan ID {{ decision.order.plan_snapshot.id }})</p>
       <label class="field">
         Admin note
@@ -77,13 +82,13 @@ function submit() {
         <table aria-label="Orders">
           <thead>
             <tr>
-              <th scope="col">Domain</th><th scope="col">Client ID</th><th scope="col">Plan</th>
+              <th scope="col">Domain or account</th><th scope="col">Client ID</th><th scope="col">Plan</th>
               <th scope="col">Received</th><th scope="col">Status</th><th scope="col">Admin note</th><th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="order in data" :key="order.id">
-              <th scope="row">{{ order.primary_domain }}</th>
+              <th scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
               <td>{{ order.user_id }}</td>
               <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
               <td>{{ formatDate(order.created_at) }}</td>

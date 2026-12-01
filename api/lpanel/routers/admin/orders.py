@@ -29,6 +29,7 @@ class OrderView(BaseModel):
     plan_id: int | None
     plan_snapshot: plans.PlanSnapshot
     primary_domain: str
+    upgrade_account_id: int | None = None
     revision: int
     confirmed_at: datetime | None
     status: Literal["pending", "approved", "rejected", "provisioned", "failed"]
@@ -56,6 +57,8 @@ def order_errors() -> Iterator[None]:
         raise HTTPException(404, str(exc)) from None
     except orders.OrderConflict as exc:
         raise HTTPException(409, str(exc)) from None
+    except orders.OrderForbidden as exc:
+        raise HTTPException(403, str(exc)) from None
 
 
 @router.get("")
@@ -66,7 +69,6 @@ def list_orders(db: Db) -> list[OrderView]:
 @router.post(
     "/{id}/approve",
     status_code=202,
-    dependencies=[Depends(require_license_active)],
     responses={
         402: {"model": LicenseRestrictionResponse},
         409: {"description": "Order changed or is ineligible for approval"},
@@ -77,7 +79,13 @@ def approve_order(
 ) -> OrderProvisionJob:
     with order_errors():
         job = orders.approve(
-            db, id, data.revision, data.admin_note, user.id, client_ip(request)
+            db,
+            id,
+            data.revision,
+            data.admin_note,
+            user.id,
+            client_ip(request),
+            authorize_provisioning=lambda: require_license_active(request),
         )
         return OrderProvisionJob(job_id=str(job.id))
 

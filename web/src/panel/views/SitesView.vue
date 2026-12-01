@@ -18,6 +18,26 @@ const available = computed(() => data.value?.accounts.filter(
 const { busy, run } = useAction()
 const accountId = ref<number | ''>('')
 const domain = ref('')
+const editing = ref<ClientSchema['SiteView'] | null>(null)
+const phpVersion = ref('')
+
+function editPhp(site: ClientSchema['SiteView']) {
+  editing.value = site
+  phpVersion.value = site.php_version
+}
+
+function savePhp() {
+  const site = editing.value
+  const version = phpVersion.value
+  if (pending.value || !site || !version || version === site.php_version) return
+  void run(async (signal) => {
+    await api.setSitePhp(site.id, { php_version: version }, signal)
+    if (signal.aborted) return
+    editing.value = null
+    toast.show('Account PHP version updated.')
+    await refresh()
+  }, 'Could not change the PHP version.')
+}
 
 function create() {
   const account = available.value.find(({ id }) => id === accountId.value)
@@ -60,11 +80,25 @@ function remove(site: ClientSchema['SiteView']) {
             </select>
           </label>
           <label class="field">Domain<input v-model.trim="domain" required maxlength="253" placeholder="example.com"></label>
+          <p>An administrator must approve the domain for this account before you can add it.</p>
           <button class="primary" type="submit">Create site</button>
         </fieldset>
       </form>
       <p v-else class="client-surface">No active account has room for another site.</p>
 
+      <form v-if="editing" class="client-surface client-form" @submit.prevent="savePhp">
+        <h3>Change PHP for {{ editing.domain }}</h3>
+        <p>This changes the PHP-FPM version for every site on the account.</p>
+        <fieldset :disabled="busy">
+          <label class="field">Installed PHP version
+            <input v-model.trim="phpVersion" required pattern="[0-9]+\.[0-9]+" maxlength="255" placeholder="8.3">
+          </label>
+          <div class="actions">
+            <button class="primary" type="submit" :disabled="phpVersion === editing.php_version">Save PHP version</button>
+            <button type="button" @click="editing = null">Cancel</button>
+          </div>
+        </fieldset>
+      </form>
       <div v-if="data?.sites.length" class="client-table">
         <table aria-label="Sites">
           <thead><tr><th scope="col">Domain</th><th scope="col">Account</th><th scope="col">PHP</th><th scope="col">Aliases</th><th scope="col">Actions</th></tr></thead>
@@ -73,7 +107,11 @@ function remove(site: ClientSchema['SiteView']) {
               <th scope="row">{{ site.domain }}</th>
               <td>{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
               <td>{{ site.php_version }}</td><td>{{ site.aliases.join(', ') || '—' }}</td>
-              <td><button type="button" :disabled="busy" :aria-label="`Delete ${site.domain}`" @click="remove(site)">Delete</button></td>
+              <td><div class="actions">
+                <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
+                  type="button" :disabled="busy" :aria-label="`Change PHP for ${site.domain}`" @click="editPhp(site)">Change PHP</button>
+                <button type="button" :disabled="busy || !!editing" :aria-label="`Delete ${site.domain}`" @click="remove(site)">Delete</button>
+              </div></td>
             </tr>
           </tbody>
         </table>

@@ -326,7 +326,7 @@ Added in M12–M17:
   After M6 is merged: regenerate the API client (`npm run gen:api`), remove the admin generation-only declarations (`web/scripts/admin_contract.py`), wire all admin views to T6.1–T6.7 routes (plan order saving, update reconnect against the updater's terminal status for the attempt id, orders approve/reject). Resolve the "(from T8.2)" follow-ups.
   *Done when:* every admin API call is typed from the generated client, no admin generation-only declarations remain, component tests pass.
 
-- [ ] **T8.5b Wire the client panel to the live API**
+- [x] **T8.5b Wire the client panel to the live API**
   Wire the client panel to T6.8 (`/api/client/*`: profile, password, accounts, sites, databases, SSL, jobs, plan limits) and upgrade orders via T6.7. Resolve the "(from T8.3)" follow-ups.
   *Done when:* every client API call is typed from the generated client, no client generation-only declarations remain, component tests pass.
 
@@ -735,9 +735,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.2) Wire and verify the admin views against the live T6.1–T6.7 routes as they land, including saving plan order and reconnecting after an actual update. Replace the corresponding generation-only declarations in `web/scripts/admin_contract.py` with the live FastAPI schema.
 - (from T8.2 review) P3 — Offset pagination can repeat or skip rows when admins change the list between requests. Use the last returned ID as the next-page cursor.
 - (from T8.2 review) P3 — An updater download failure can leave the status at `updating` and keep the update controls disabled. Verify that the updater has stopped before unlocking the controls.
-- (from T8.3) Wire and verify the client panel against the live T6.8 resource APIs. Integrate upgrade-order persistence and approval with T6.7, including ownership, plan eligibility and duplicate pending requests. Replace the generation-only client declarations in `web/scripts/admin_contract.py` as their live operations land.
-- (from T8.3 review) P3 — Preserve the SSL job link when the client returns from the job progress page.
-- (from T8.3 review) P3 — Keep SSL issuance disabled for a site while its queued job is pending and preserve the job link until it finishes.
+- (from T8.3, resolved in T8.5b) The client panel uses the live T6.8 contract. T6.7 persists and approves upgrades with account ownership and plan eligibility checks, and prevents duplicate pending upgrades.
+- (from T8.3 review, resolved in T8.5b) The SSL view reloads the latest job link when the client returns from job progress.
+- (from T8.3 review, resolved in T8.5b) The SSL view disables issuance while the site's job is queued or running and retains its link after completion.
 - (from T8.4) Verify the landing flow against the live T6.6 and T6.7 endpoints and replace the generation-only public declarations in `web/scripts/admin_contract.py`. When signups are open, return the signup CSRF token from `/api/public/site` with a matching host-only cookie and `Cache-Control: no-store`. Verify email delivery once T5.5 is available.
 - (from T5.5, for T8.2/T8.3) Add panel pages at `/verify-email` and `/reset-password` that read the emailed `#token` fragment and submit it to the existing auth API with CSRF protection.
 - (from T5.5 review) P3 — A failed SQLite write after SMTP accepts a message can cause duplicate mail. Retry saving the delivery outcome while holding the worker lock before scheduling another delivery.
@@ -800,7 +800,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.8 review) P3 — Revoking a domain can block a client's retry when the original site creation succeeded but its reply was lost. Allow a receipt-only retry after revocation.
 - (from T6.8 review) P3 — Add owner-scoped database password reset so clients can recover credentials after a lost create response.
 - (from T6.7 review) P3 — Paginate the admin orders list so each request reads and serializes a bounded number of rows.
-- (from T6.7 second follow-up, for T8.5b) Let verified clients with a rejected first order submit a replacement from the authenticated client panel without an existing hosting account.
+- (from T6.7 second follow-up, resolved in T8.5b) Verified clients with a rejected first order can submit a replacement from the authenticated client panel without an existing hosting account.
 - (from T6.7 review) Pending signups no longer hold plan references, and the cleanup timer removes expired submissions (resolved in T6.7 follow-up).
 - (from T6.7 review) Confirmation compares the saved plan identity and terms with the current published plan (resolved in T6.7 follow-up).
 - (from T6.7 review) Confirmed pre-dispatch failures release account reservations, and uncertain requests retain their original intent (resolved in T6.7 follow-up).
@@ -811,3 +811,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T12.2 review, for T6.7) A timer purges expired pending signups (resolved in T6.7 follow-up).
 - (from T12.2 review, for T6.7) The generated signup contract requires `X-CSRF-Token`, addressing the T6.7 review finding (resolved in T6.7 follow-up).
 - (from T12.2 review, for T6.7) Signup checks the license and the local signups setting. The route marks where to wire `require_signups_open` at merge (resolved in T6.7 follow-up).
+- (from T8.5b review) P3 — Disable client SSL issuance while an administrator-started request is pending. Expose the site's pending status separately from the client-visible job link.
+- (from T8.5b review) P3 — Replacement orders can offer and accept plans with disk quotas outside the 1–4,294,967,295 MiB provisioning range. Reuse the provisioning eligibility check for both listing and submission.
+- (from T8.5b review) **P2 — A failed replacement order can strand the client.** The new endpoint accepts a syntactically valid primary domain even when it is already hosted. If an admin approves the order, provisioning fails before creating an account. The client can no longer submit a corrected order because the latest order is `failed`, and the admin can only retry it with the same domain. I verified this sequence with an in-memory database. Allow admins to reject a preflight failure once the system confirms no resources were created. [Replacement submission](/root/LPanel/lanes/client/Lpanel-OSS/api/lpanel/services/orders.py:377), [provisioning preflight](/root/LPanel/lanes/client/Lpanel-OSS/api/lpanel/services/orders.py:817), [rejection guard](/root/LPanel/lanes/client/Lpanel-OSS/api/lpanel/services/orders.py:730)

@@ -1,5 +1,5 @@
 Hello{% if name %} {{ name }}{% endif %},
 
-Your hosting order for {{ primary_domain }} was rejected.
+{% if upgrade_account_id is defined and upgrade_account_id %}Your upgrade to {{ plan_name }} for hosting account #{{ upgrade_account_id }} was rejected.{% else %}Your hosting order for {{ primary_domain }} was rejected.
 
-To request a replacement, submit the signup form again with this email address.
+To request a replacement, sign in to the client panel and open Upgrade plan. You can also submit the signup form again with this email address.{% endif %}

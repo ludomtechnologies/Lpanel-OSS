@@ -346,6 +346,82 @@ def verification_tokens(app: FastAPI) -> list[str]:
         ]
 
 
+def test_verified_client_can_replace_a_rejected_order_from_the_panel(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, admin = panel
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, token).status_code == 204
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"identifier": SIGNUP_DATA["email"], "password": OWNER_PASSWORD},
+            headers=csrf,
+        ).status_code
+        == 200
+    )
+    csrf = {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
+    (initial,) = admin.get(ORDERS).json()
+    options_path = "/api/client/upgrade-options"
+    order_path = "/api/client/orders/replacement"
+    assert (
+        client.get(options_path).json()["replacement"]["pending_order_id"]
+        == initial["id"]
+    )
+    assert (
+        admin.post(
+            f"{ORDERS}/{initial['id']}/reject", json={"revision": initial["revision"]}
+        ).status_code
+        == 204
+    )
+    options = client.get(options_path).json()
+    assert options["accounts"] == []
+    replacement = options["replacement"]
+    assert replacement["primary_domain"] == DOMAIN
+    (plan,) = replacement["plans"]
+    body = {
+        "primary_domain": "Replacement.Example.net",
+        "rejected_order_id": replacement["rejected_order_id"],
+        "plan_slug": plan["slug"],
+        "plan_revision": plan["plan_revision"],
+    }
+    assert client.post(order_path, json=body).status_code == 403
+    assert (
+        client.post(
+            order_path,
+            json=body | {"rejected_order_id": initial["id"] + 1},
+            headers=csrf,
+        ).status_code
+        == 409
+    )
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Setting, "signups_open").value = False
+    assert client.get(options_path).json()["replacement"] is None
+    assert client.post(order_path, json=body, headers=csrf).status_code == 403
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Setting, "signups_open").value = True
+    new_order = client.post(order_path, json=body, headers=csrf)
+    assert new_order.status_code == 201, new_order.text
+    assert client.post(order_path, json=body, headers=csrf).status_code == 409
+    assert (
+        client.get(options_path).json()["replacement"]["pending_order_id"]
+        == new_order.json()["id"]
+    )
+    resubmitted, original = admin.get(ORDERS).json()
+    assert original["status"] == "rejected"
+    assert resubmitted["status"] == "pending" and resubmitted["confirmed_at"]
+    assert resubmitted["primary_domain"] == "replacement.example.net"
+    assert resubmitted["upgrade_account_id"] is None
+    assert verification_tokens(app) == [token]
+
+
 OWNER_PASSWORD = "mailbox-owner-password"
 SIGNUP_DETAILS = "/api/auth/signup-details"
 
@@ -868,7 +944,12 @@ def approve(panel: TYPE_PANEL) -> tuple[int, int, str]:
         "admin_note": "Approved",
     }
     app.state.license.dev = False
-    assert admin.post(path, json=decision).status_code == 402
+    restricted = admin.post(path, json=decision)
+    assert restricted.status_code == 402
+    assert restricted.json()["code"] == "license_restricted"
+    with Session(app.state.db) as db:
+        assert db.get_one(Order, order_id).status == "pending"
+        assert db.scalars(select(Job)).first() is None
     app.state.license.dev = True
 
     async def approve_twice() -> list:
@@ -1005,6 +1086,7 @@ def test_approval_worker(
             assert account_row is None
         else:
             assert account_row is not None
+            assert account_row.provisioned_disk_mb == 500
             assert (account_row.owner_user_id, account_row.plan_id) == (
                 order.user_id,
                 order.plan_id,
@@ -1027,6 +1109,101 @@ def test_approval_worker(
             )
             assert notices == ["verify_email", "order_approved"]
         assert admin.get(ORDERS).json()[0]["provision_error"] == order.provision_error
+
+
+@pytest.mark.parametrize("receipt", ["current", "foreign_key", "result"])
+def test_upgrade_waits_for_original_order_to_finish_provisioning(
+    panel: TYPE_PANEL, fake_agent: FakeAgent, receipt: str
+) -> None:
+    app, _, admin = panel
+    order_id, job_id, username = approve(panel)
+    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({"user": username})
+    fake_agent.queue_error("config_test_failed", "unavailable")
+
+    async def run_job(id_: int) -> dict:
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, id_)
+
+    failed = asyncio.run(run_job(job_id))
+    assert failed["status"] == "failed"
+    account_id = failed["result"]["account_id"]
+    with Session(app.state.db) as db, db.begin():
+        account = db.get_one(Account, account_id)
+        starter = db.get_one(Plan, account.plan_id)
+        starter_id = starter.id
+        values = plans.PlanSnapshot.model_validate(starter).model_dump(exclude={"id"})
+        values.update(
+            slug="plus", name="Plus", description="", max_sites=2, is_public=True
+        )
+        db.add(Plan(**values))
+        job = db.get_one(Job, job_id)
+        if receipt != "current":
+            job.params = {
+                key: value for key, value in job.params.items() if key != "account_id"
+            }
+        if receipt == "foreign_key":
+            job.result = None
+        if receipt == "result":
+            job.account_id = None
+
+    client, csrf = confirmation_client(app)
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"identifier": SIGNUP_DATA["email"], "password": OWNER_PASSWORD},
+            headers=csrf,
+        ).status_code
+        == 200
+    )
+    csrf = {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
+    (options,) = client.get("/api/client/upgrade-options").json()["accounts"]
+    (plus,) = options["plans"]
+    submitted = client.post(
+        "/api/client/orders/upgrade",
+        json={
+            "account_id": account_id,
+            "plan_slug": plus["slug"],
+            "plan_revision": plus["plan_revision"],
+        },
+        headers=csrf,
+    )
+    assert submitted.status_code == 201, submitted.text
+    upgrade, original = admin.get(ORDERS).json()
+    assert upgrade["id"] == submitted.json()["id"] and original["id"] == order_id
+    path = f"{ORDERS}/{upgrade['id']}/approve"
+    decision = {"revision": upgrade["revision"]}
+
+    def assert_upgrade_blocked() -> None:
+        blocked = admin.post(path, json=decision)
+        assert blocked.status_code == 409, blocked.text
+        assert "provisioning" in blocked.json()["detail"]
+        with Session(app.state.db) as db:
+            assert db.get_one(Account, account_id).plan_id == starter_id
+            assert db.get_one(Order, upgrade["id"]).status == "pending"
+            assert (
+                db.scalars(select(Job).where(Job.kind == "order.upgrade")).first()
+                is None
+            )
+
+    assert_upgrade_blocked()
+    retry = admin.post(
+        f"{ORDERS}/{order_id}/approve", json={"revision": original["revision"]}
+    )
+    assert retry.status_code == 202, retry.text
+    assert_upgrade_blocked()
+
+    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({"docroot": f"/home/{username}/web/{DOMAIN}/public_html"})
+    resumed = asyncio.run(run_job(int(retry.json()["job_id"])))
+    assert resumed["status"] == "ok", resumed
+    assert resumed["result"]["account_id"] == account_id
+    assert admin.post(path, json=decision).status_code == 202
+    with Session(app.state.db) as db:
+        assert db.get_one(Order, order_id).status == "provisioned"
+        assert db.get_one(Order, upgrade["id"]).status == "provisioned"
+        assert db.get_one(Account, account_id).plan_id == upgrade["plan_id"]
+    assert [call["op"] for call in fake_agent.calls].count("account.create") == 1
 
 
 @pytest.mark.parametrize(

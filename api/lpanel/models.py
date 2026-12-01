@@ -149,6 +149,8 @@ class Order(Base):
     )
     plan_snapshot: Mapped[dict[str, object]] = mapped_column(JSON)
     primary_domain: Mapped[str]
+    # Keep the historical target after deletion. Account IDs are never reused.
+    upgrade_account_id: Mapped[int | None]
     status: Mapped[str] = mapped_column(
         Enum(
             "pending",
@@ -179,6 +181,7 @@ class Account(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    provisioned_disk_mb: Mapped[int | None]
     username: Mapped[str] = mapped_column(unique=True)
     status: Mapped[str] = mapped_column(
         Enum("active", "suspended", name="account_status", create_constraint=True),

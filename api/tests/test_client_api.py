@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
@@ -8,16 +9,28 @@ from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import migrate
 from lpanel.main import create_app
-from lpanel.models import Account, AuditLog, Database, EmailToken, Job, Plan, Site, User
+from lpanel.models import (
+    Account,
+    AuditLog,
+    Database,
+    EmailToken,
+    Job,
+    Order,
+    Plan,
+    Setting,
+    Site,
+    User,
+)
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, client_budgets, databases, jobs, sites, ssl
+from lpanel.services import auth, client_budgets, databases, jobs, plans, sites, ssl
 
 BASE = "/api/client"
 ORIGIN = "https://panel.example.test"
@@ -100,7 +113,13 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
         db.flush()
         db.add_all(
             [
-                Account(id=1, owner_user_id=1, plan_id=1, username="alice"),
+                Account(
+                    id=1,
+                    owner_user_id=1,
+                    plan_id=1,
+                    username="alice",
+                    provisioned_disk_mb=512,
+                ),
                 Account(id=2, owner_user_id=2, plan_id=1, username="bob"),
             ]
         )
@@ -149,6 +168,11 @@ def test_every_client_resource_route_hides_other_clients(
         ("PATCH", "/sites/2/php", {"php_version": "8.4"}),
         ("DELETE", "/databases/2", None),
         ("POST", "/sites/2/ssl", None),
+        (
+            "POST",
+            "/orders/upgrade",
+            {"account_id": 2, "plan_slug": "starter", "plan_revision": "a" * 64},
+        ),
         ("GET", "/jobs/2", None),
     ]:
         response = browser.request(method, BASE + path, json=body)
@@ -171,9 +195,255 @@ def test_every_client_resource_route_hides_other_clients(
     for path in ("/me", "/profile"):
         assert "alice@example.test" in browser.get(BASE + path).text
         assert "bob" not in browser.get(BASE + path).text
+    options = browser.get(f"{BASE}/upgrade-options")
+    assert [item["account_id"] for item in options.json()["accounts"]] == [1]
+    assert options.json()["replacement"] is None
     assert fake_agent.calls == []
     with Session(app.state.db) as db:
         assert db.scalars(select(AuditLog)).first() is None
+
+
+def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(User, 1).email_verified_at = auth.utcnow()
+        starter = plans.PlanSnapshot.model_validate(db.get_one(Plan, 1))
+        for slug, overrides in (
+            ("plus", {"max_sites": 4, "max_databases": 3}),
+            ("smaller", {"max_databases": 0, "max_sites": 4}),
+            ("private", {"max_sites": 4, "is_public": False}),
+        ):
+            values = starter.model_dump(exclude={"id"})
+            values.update(slug=slug, name=slug.title(), description="", is_public=True)
+            values.update(overrides)
+            db.add(Plan(**values))
+
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    options = browser.get(f"{BASE}/upgrade-options")
+    assert options.status_code == 200, options.text
+    assert options.headers["cache-control"] == "no-store"
+    (account,) = options.json()["accounts"]
+    assert account["provisioned_disk_mb"] == 512
+    (plus,) = account["plans"]
+    assert plus["slug"] == "plus" and account["pending_order_id"] is None
+    assert "id" not in plus
+    path = f"{BASE}/orders/upgrade"
+    body = {
+        "account_id": 1,
+        "plan_slug": plus["slug"],
+        "plan_revision": plus["plan_revision"],
+    }
+    assert (
+        browser.post(path, json=body, headers={CSRF_HEADER: "wrong"}).status_code == 403
+    )
+    assert (
+        browser.post(path, json=body | {"plan_revision": "a" * 64}).status_code == 409
+    )
+    app.state.license.dev = False
+    assert browser.post(path, json=body).status_code == 402
+    app.state.license.dev = True
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: browser.post(path, json=body), range(2)))
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    order_id = next(
+        response.json()["id"] for response in responses if response.status_code == 201
+    )
+    options = browser.get(f"{BASE}/upgrade-options").json()
+    assert options["accounts"][0]["pending_order_id"] == order_id
+    assert browser.get(f"{BASE}/accounts").json()[0]["plan"]["slug"] == "starter"
+    (review,) = admin.get("/api/admin/orders").json()
+    assert review["upgrade_account_id"] == 1 and review["status"] == "pending"
+
+    path = f"/api/admin/orders/{order_id}/approve"
+    decision = {"revision": review["revision"]}
+    assert (
+        admin.post(path, json={"revision": review["revision"] + 1}).status_code == 409
+    )
+    with Session(app.state.db) as db, db.begin():
+        changed = db.scalar(select(Plan).where(Plan.slug == "plus"))
+        assert changed is not None
+        changed.price_cents = 50
+    assert admin.post(path, json=decision).status_code == 409
+    assert (
+        admin.post(f"/api/admin/orders/{order_id}/reject", json=decision).status_code
+        == 204
+    )
+    (updated,) = browser.get(f"{BASE}/upgrade-options").json()["accounts"][0]["plans"]
+    new_order = browser.post(
+        f"{BASE}/orders/upgrade",
+        json=body | {"plan_revision": updated["plan_revision"]},
+    )
+    assert new_order.status_code == 201
+    new_review = admin.get("/api/admin/orders").json()[0]
+    assert new_review["id"] == new_order.json()["id"]
+    app.state.license.dev = False
+    approved = admin.post(
+        f"/api/admin/orders/{new_review['id']}/approve",
+        json={"revision": new_review["revision"]},
+    )
+    assert approved.status_code == 202, approved.text
+    job_path = f"{BASE}/jobs/{approved.json()['job_id']}"
+    assert browser.get(job_path).json()["status"] == "ok"
+    assert browser.get(job_path, headers=headers("bob")).status_code == 404
+    with Session(app.state.db) as db:
+        assert db.get_one(Order, new_review["id"]).status == "provisioned"
+        assert db.get_one(Account, 1).plan_id == new_review["plan_id"]
+        assert db.get_one(Account, 2).plan_id == 1
+        assert db.scalars(
+            select(AuditLog.action).where(
+                AuditLog.target == f"order:{new_review['id']}"
+            )
+        ).all() == ["order.upgrade_requested", "order.upgrade_approve"]
+    assert (
+        browser.get(f"{BASE}/upgrade-options").json()["accounts"][0]["pending_order_id"]
+        is None
+    )
+    assert fake_agent.calls == []
+
+
+@pytest.mark.parametrize("provisioned_disk_mb", [512, None])
+def test_upgrade_cannot_promise_disk_beyond_the_provisioned_allowance(
+    app: FastAPI, fake_agent: FakeAgent, provisioned_disk_mb: int | None
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(User, 1).email_verified_at = auth.utcnow()
+        db.get_one(Account, 1).provisioned_disk_mb = provisioned_disk_mb
+        current = plans.PlanSnapshot.model_validate(db.get_one(Plan, 1))
+        values = current.model_dump(exclude={"id"})
+        values.update(
+            slug="larger", name="Larger", description="", disk_mb=1024, is_public=True
+        )
+        larger = Plan(**values)
+        db.add(larger)
+        db.flush()
+        snapshot = plans.PlanSnapshot.model_validate(larger)
+
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    path = f"{BASE}/orders/upgrade"
+    body = {
+        "account_id": 1,
+        "plan_slug": snapshot.slug,
+        "plan_revision": snapshot.signup_revision("test-secret"),
+    }
+    for advertised_disk_mb in (512, 1024):
+        with Session(app.state.db) as db, db.begin():
+            db.get_one(Plan, 1).disk_mb = advertised_disk_mb
+        (account,) = browser.get(f"{BASE}/upgrade-options").json()["accounts"]
+        assert account["provisioned_disk_mb"] == provisioned_disk_mb
+        assert account["plans"] == []
+        assert browser.post(path, json=body).status_code == 409
+
+    with Session(app.state.db) as db, db.begin():
+        assert db.scalars(select(Order)).first() is None
+        # This pending order was accepted before the quota check was introduced.
+        pending = Order(
+            user_id=1,
+            plan_id=snapshot.id,
+            plan_snapshot=snapshot.model_dump(),
+            primary_domain="",
+            upgrade_account_id=1,
+            confirmed_at=auth.utcnow(),
+        )
+        db.add(pending)
+        db.flush()
+        order_id, revision = pending.id, pending.revision
+
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    response = admin.post(
+        f"/api/admin/orders/{order_id}/approve", json={"revision": revision}
+    )
+    assert response.status_code == 409
+    with Session(app.state.db) as db:
+        assert db.get_one(Account, 1).plan_id == 1
+        assert db.get_one(Order, order_id).status == "pending"
+        assert (
+            db.scalars(select(Job).where(Job.kind == "order.upgrade")).first() is None
+        )
+        assert db.scalars(select(AuditLog)).first() is None
+    assert fake_agent.calls == []
+
+
+def test_replacement_attempts_are_limited_by_client_and_ip_before_writing(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = auth.utcnow()
+    monkeypatch.setattr(auth, "utcnow", lambda: now)
+    with Session(app.state.db) as db, db.begin():
+        db.delete(db.get_one(Account, 1))
+        db.get_one(User, 1).email_verified_at = now
+        db.get_one(User, 2).email_verified_at = now
+        plan = db.get_one(Plan, 1)
+        plan.is_public = True
+        snapshot = plans.PlanSnapshot.model_validate(plan)
+        db.add(Setting(key="signups_open", value=True))
+        rejected = Order(
+            user_id=1,
+            plan_id=plan.id,
+            plan_snapshot=snapshot.model_dump(),
+            primary_domain="old.example.test",
+            status="rejected",
+            confirmed_at=now,
+        )
+        db.add(rejected)
+        db.flush()
+        rejected_id = rejected.id
+
+    path = f"{BASE}/orders/replacement"
+    body = {
+        "rejected_order_id": rejected_id,
+        "plan_slug": snapshot.slug,
+        "plan_revision": snapshot.signup_revision("test-secret"),
+        "primary_domain": "new.example.test",
+    }
+    alice = TestClient(
+        app, base_url=ORIGIN, headers=headers(), client=("192.0.2.10", 12345)
+    )
+    for _ in range(auth.ATTEMPT_LIMIT):
+        assert (
+            alice.post(
+                path, json=body | {"rejected_order_id": rejected_id + 1}
+            ).status_code
+            == 409
+        )
+
+    moved = TestClient(
+        app, base_url=ORIGIN, headers=headers(), client=("192.0.2.11", 12345)
+    )
+    bob = TestClient(
+        app, base_url=ORIGIN, headers=headers("bob"), client=("192.0.2.10", 12345)
+    )
+    statements: list[str] = []
+
+    def record_statement(
+        _connection: Connection, _cursor: object, statement: str, *_: object
+    ) -> None:
+        statements.append(statement)
+
+    event.listen(app.state.db, "before_cursor_execute", record_statement)
+    try:
+        for browser in (alice, moved, bob):
+            limited = browser.post(path, json=body)
+            assert limited.status_code == 429
+            assert (
+                int(limited.headers["Retry-After"]) == auth.RATE_WINDOW.total_seconds()
+            )
+        assert "BEGIN IMMEDIATE" not in statements
+    finally:
+        event.remove(app.state.db, "before_cursor_execute", record_statement)
+
+    now += auth.RATE_WINDOW
+    assert alice.post(path, json=body).status_code == 201
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Order.status).order_by(Order.id)).all() == [
+            "rejected",
+            "pending",
+        ]
 
 
 def test_profile_and_password_require_csrf_and_change_only_the_caller(
@@ -321,6 +591,10 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
             )
             job_path = f"{BASE}/jobs/{job_id}"
             assert (await browser.get(job_path)).json()["status"] == "queued"
+            listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
+            assert listed_site["ssl_job"] == {"id": job_id, "pending": True}
+            foreign_sites = await browser.get(f"{BASE}/sites", headers=headers("bob"))
+            assert all(site["ssl_job"] is None for site in foreign_sites.json())
             assert (
                 await browser.get(job_path, headers=headers("bob"))
             ).status_code == 404
@@ -340,6 +614,7 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
             assert 0 < int(cooldown.headers["Retry-After"]) <= 900
             listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
             assert listed_site["certificate_expires_at"] == "2099-07-15T00:00:00Z"
+            assert listed_site["ssl_job"] == {"id": job_id, "pending": False}
 
             second_site_id = second.json()["id"]
             another_job = await browser.post(f"{BASE}/sites/{second_site_id}/ssl")

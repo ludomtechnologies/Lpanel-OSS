@@ -5,7 +5,16 @@ from math import ceil
 from uuid import uuid4
 
 from pydantic import BaseModel, JsonValue
-from sqlalchemy import ColumnElement, Engine, Integer, cast, func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    Engine,
+    Integer,
+    ScalarSelect,
+    cast,
+    func,
+    or_,
+    select,
+)
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
@@ -43,6 +52,22 @@ class IssueTarget(BaseModel):
     owner_user_id: int
     user: str
     domain: str
+
+
+def latest_client_job() -> ScalarSelect[int]:
+    return (
+        select(Job.id)
+        .where(
+            Job.account_id == Site.account_id,
+            Job.kind == ISSUE,
+            Job.params["site_id"].as_integer() == Site.id,
+            Job.params["domain"].as_string() == Site.domain,
+        )
+        .correlate(Site)
+        .order_by(Job.status.in_(PENDING_STATUSES).desc(), Job.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
 
 
 def find_target(

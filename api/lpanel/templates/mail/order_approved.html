@@ -2,7 +2,11 @@
 <html lang="en">
 <body>
   <p>Hello{% if name %} {{ name }}{% endif %},</p>
+  {% if upgrade_account_id is defined and upgrade_account_id %}
+  <p>Your upgrade to {{ plan_name }} for hosting account #{{ upgrade_account_id }} was approved.</p>
+  {% else %}
   <p>Your hosting order for {{ primary_domain }} was approved.</p>
+  {% endif %}
   <p><a href="{{ panel_url }}">Sign in to manage your hosting</a>.</p>
 </body>
 </html>

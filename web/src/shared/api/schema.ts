@@ -886,6 +886,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/orders/replacement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Request Replacement */
+        post: operations["request_replacement_api_client_orders_replacement_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/orders/upgrade": {
         parameters: {
             query?: never;
@@ -895,8 +912,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Create Client Upgrade Order */
-        post: operations["create_client_upgrade_order_api_client_orders_upgrade_post"];
+        /** Request Upgrade */
+        post: operations["request_upgrade_api_client_orders_upgrade_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1014,8 +1031,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Client Upgrade Options */
-        get: operations["client_upgrade_options_api_client_upgrade_options_get"];
+        /** Upgrade Options */
+        get: operations["upgrade_options_api_client_upgrade_options_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1265,6 +1282,21 @@ export interface components {
             /** Last Error */
             last_error: string | null;
         };
+        /** ClientAccountUpgrade */
+        ClientAccountUpgrade: {
+            /** Account Id */
+            account_id: number;
+            /** Current Plan Name */
+            current_plan_name: string;
+            /** Pending Order Id */
+            pending_order_id: number | null;
+            /** Plans */
+            plans: components["schemas"]["ClientUpgradePlan"][];
+            /** Provisioned Disk Mb */
+            provisioned_disk_mb: number | null;
+            /** Username */
+            username: string;
+        };
         /** ClientAccountView */
         ClientAccountView: {
             /** Bandwidth Used Gb */
@@ -1305,6 +1337,11 @@ export interface components {
             id: number;
             /** Name */
             name: string;
+        };
+        /** ClientOrderReceipt */
+        ClientOrderReceipt: {
+            /** Id */
+            id: number;
         };
         /** ClientPasswordChange */
         ClientPasswordChange: {
@@ -1350,6 +1387,28 @@ export interface components {
             /** Job Id */
             job_id: string;
         };
+        /** ClientReplacementOptions */
+        ClientReplacementOptions: {
+            /** Pending Order Id */
+            pending_order_id: number | null;
+            /** Plans */
+            plans: components["schemas"]["ClientUpgradePlan"][];
+            /** Primary Domain */
+            primary_domain: string;
+            /** Rejected Order Id */
+            rejected_order_id: number | null;
+        };
+        /** ClientReplacementOrderCreate */
+        ClientReplacementOrderCreate: {
+            /** Plan Revision */
+            plan_revision: string;
+            /** Plan Slug */
+            plan_slug: string;
+            /** Primary Domain */
+            primary_domain: string;
+            /** Rejected Order Id */
+            rejected_order_id: number;
+        };
         /** ClientSiteCreate */
         ClientSiteCreate: {
             /** Account Id */
@@ -1357,22 +1416,25 @@ export interface components {
             /** Domain */
             domain: string;
         };
+        /** ClientSslJob */
+        ClientSslJob: {
+            /** Id */
+            id: string;
+            /** Pending */
+            pending: boolean;
+        };
         /** ClientUpgradeOptions */
         ClientUpgradeOptions: {
-            /** Account Id */
-            account_id: number;
-            /** Plans */
-            plans: components["schemas"]["ClientUpgradePlan"][];
-        };
-        /** ClientUpgradeOrder */
-        ClientUpgradeOrder: {
-            /** Id */
-            id: number;
+            /** Accounts */
+            accounts: components["schemas"]["ClientAccountUpgrade"][];
+            replacement: components["schemas"]["ClientReplacementOptions"] | null;
         };
         /** ClientUpgradeOrderCreate */
         ClientUpgradeOrderCreate: {
             /** Account Id */
             account_id: number;
+            /** Plan Revision */
+            plan_revision: string;
             /** Plan Slug */
             plan_slug: string;
         };
@@ -1395,6 +1457,8 @@ export interface components {
              * @enum {string}
              */
             period: "monthly" | "yearly";
+            /** Plan Revision */
+            plan_revision: string;
             /** Price Cents */
             price_cents: number;
             /** Slug */
@@ -1698,6 +1762,8 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "approved" | "rejected" | "provisioned" | "failed";
+            /** Upgrade Account Id */
+            upgrade_account_id?: number | null;
             /** User Id */
             user_id: number;
         };
@@ -2160,6 +2226,7 @@ export interface components {
             php_version: string;
             /** Ssl Enabled */
             ssl_enabled: boolean;
+            ssl_job?: components["schemas"]["ClientSslJob"] | null;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -4169,7 +4236,56 @@ export interface operations {
             };
         };
     };
-    create_client_upgrade_order_api_client_orders_upgrade_post: {
+    request_replacement_api_client_orders_replacement_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientReplacementOrderCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClientOrderReceipt"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Too many replacement attempts. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    request_upgrade_api_client_orders_upgrade_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -4188,7 +4304,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClientUpgradeOrder"];
+                    "application/json": components["schemas"]["ClientOrderReceipt"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -4487,7 +4612,7 @@ export interface operations {
             };
         };
     };
-    client_upgrade_options_api_client_upgrade_options_get: {
+    upgrade_options_api_client_upgrade_options_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -4502,7 +4627,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClientUpgradeOptions"][];
+                    "application/json": components["schemas"]["ClientUpgradeOptions"];
                 };
             };
         };
