@@ -339,6 +339,31 @@ fn php_versions_require_an_installed_fpm_directory() {
 }
 
 #[test]
+fn phpmyadmin_install_params_accept_only_a_stable_version() {
+    let valid = serde_json::json!({"version": "5.2.3"});
+    assert_eq!(
+        phpmyadmin_install_params(valid.as_object().unwrap()).unwrap(),
+        "5.2.3"
+    );
+    for invalid in [
+        serde_json::json!({}),
+        serde_json::json!({"version": 5}),
+        serde_json::json!({"version": "5.2.3", "url": "https://example.test"}),
+        serde_json::json!({"version": "../5.2.3"}),
+        serde_json::json!({"version": "5.2.3%2F"}),
+        serde_json::json!({"version": "5.2.3-rc1"}),
+        serde_json::json!({"version": "5.02.3"}),
+        serde_json::json!({"version": "５.2.3"}),
+        serde_json::json!({"version": "5.2.3\n"}),
+    ] {
+        assert_invalid(
+            phpmyadmin_install_params(invalid.as_object().unwrap()),
+            &invalid.to_string(),
+        );
+    }
+}
+
+#[test]
 fn database_identifiers_require_the_exact_owning_account_prefix() {
     for value in ["alice_0", "alice_a09", "alice_abcdefghijklmnop"] {
         assert!(db_identifier("alice", value).is_ok(), "{value:?}");

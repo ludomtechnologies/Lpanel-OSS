@@ -1,8 +1,8 @@
 [Unit]
 Description=Lpanel privileged agent
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
-After=network.target mariadb.service
-Wants=mariadb.service
+After=network.target mariadb.service lpanel-phpmyadmin-storage.service
+Wants=mariadb.service lpanel-phpmyadmin-storage.service
 
 [Service]
 Type=simple

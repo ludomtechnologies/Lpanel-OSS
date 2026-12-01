@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
     future::Future,
     io,
     path::Path,
@@ -27,8 +28,9 @@ use crate::{
     config_txn::{CONFIG_LOCK, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, pki, rebuild, site,
+    license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
+    tools,
 };
 
 #[cfg(test)]
@@ -94,6 +96,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("license.store_token", |ops, params, deadline| {
         Box::pin(license::store_token(ops, params, deadline))
+    }),
+    ("tools.ensure", |ops, params, deadline| {
+        Box::pin(tools::ensure(ops, params, deadline))
+    }),
+    ("tools.phpmyadmin.install", |ops, params, deadline| {
+        Box::pin(phpmyadmin::install(ops, params, deadline))
     }),
     ("pki.ca_pin", |ops, params, deadline| {
         Box::pin(async move {
@@ -397,10 +405,10 @@ impl Operations {
         }))
     }
 
-    async fn run<'a>(
+    pub(crate) async fn run(
         &self,
         program: &str,
-        args: impl IntoIterator<Item = &'a str>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
         deadline: Instant,
     ) -> Result<Output, ResponseError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -527,6 +535,22 @@ pub(crate) async fn settled_service_state(
     unit: &str,
     require_main_notify: bool,
 ) -> Option<ServiceState> {
+    service_state(runner, unit, require_main_notify, false).await
+}
+
+pub(crate) async fn transient_service_state(
+    runner: &dyn CommandRunner,
+    unit: &str,
+) -> Option<ServiceState> {
+    service_state(runner, unit, false, true).await
+}
+
+async fn service_state(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    require_main_notify: bool,
+    transient: bool,
+) -> Option<ServiceState> {
     // systemctl may exit normally with a failure before the unit settles.
     let mut command = Command::new(SYSTEMCTL, JOB_PROBE_TIMEOUT).args([
         "show",
@@ -537,18 +561,25 @@ pub(crate) async fn settled_service_state(
     if require_main_notify {
         command = command.args(["--property=Type", "--property=NotifyAccess"]);
     }
+    if transient {
+        command = command.args(["--property=LoadState"]);
+    }
     command = command.args(["--", unit]);
     let output = runner.run(&command).await.ok()?;
     let properties = std::str::from_utf8(&output.stdout).ok()?;
-    if !output.status.success() {
-        return None;
-    }
     let job = properties
         .lines()
         .find_map(|line| line.strip_prefix("Job="))?;
     let active_state = properties
         .lines()
         .find_map(|line| line.strip_prefix("ActiveState="))?;
+    let collected = transient
+        && active_state == "inactive"
+        && job.is_empty()
+        && properties.lines().any(|line| line == "LoadState=not-found");
+    if !output.status.success() && !collected {
+        return None;
+    }
     if systemd_job_pending(job, active_state) {
         return Some(ServiceState::Settling);
     }

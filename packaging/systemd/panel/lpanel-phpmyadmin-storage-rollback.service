@@ -1,0 +1,10 @@
+[Unit]
+Description=Detach phpMyAdmin temporary storage for installation rollback
+After=lpanel-phpmyadmin-storage.service
+RequiresMountsFor=/var/lib/lpanel /opt/lpanel/current
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent unmount-phpmyadmin-storage
+TimeoutStartSec=15s

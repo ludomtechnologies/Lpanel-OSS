@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare capped phpMyAdmin temporary storage
+RequiresMountsFor=/var/lib/lpanel /opt/lpanel/current
+ConditionPathExists=/var/lib/lpanel/pma-tmp
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent prepare-phpmyadmin-storage
+TimeoutStartSec=15s

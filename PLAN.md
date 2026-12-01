@@ -465,9 +465,11 @@ Added in M12–M17:
 
 ## M13 — phpMyAdmin (v1)
 
-- [ ] **T13.1 Install and serve phpMyAdmin**
+- [x] **T13.1 Install and serve phpMyAdmin**
   Agent op `tools.phpmyadmin.install {version}` downloads the release from phpmyadmin.net, verifies its published SHA-256, and extracts it to `/opt/lpanel/tools/phpmyadmin/<version>` with a `current` symlink. It writes `config.inc.php` with a random `blowfish_secret`, `TempDir` under `/var/lib/lpanel/pma-tmp`, `AllowArbitraryServer=false`, signon auth only, and the cookie path `/phpmyadmin`.
   A dedicated PHP-FPM pool runs as user `lpanel-pma` on socket `/run/php/lpanel-pma.sock` (always PHP-FPM, even on OpenLiteSpeed servers). `scripts/lpanel-system` gains a `location ^~ /phpmyadmin/` block in the panel vhost.
+  The agent journals the session directory and mount transition, parent directory ACL, pool configuration, and release publication together. It switches `current` only after the versioned `index.php` returns the expected signon redirect through the dedicated FastCGI socket.
+  nginx checks the client-panel session before applying shared PHP request and connection limits. Denied requests have a separate, stricter per-IP rate limit. The pool uses a private tmpfs capped at 64 MiB and 4,096 inodes for sessions and temporary files. The sealed backing directory denies the worker access if the mount is unavailable after activation.
 
 - [ ] **T13.2 Single sign-on**
   An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
@@ -478,8 +480,9 @@ Added in M12–M17:
 
 ## M14 — Quick app installer (v1)
 
-- [ ] **T14.1 Tooling**
-  Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Both are run only as the site's user, never as root.
+- [x] **T14.1 Tooling**
+  Agent op `tools.ensure` installs and updates **WP-CLI** (phar from the official GitHub release, verified against the published SHA-512) and **Composer** (official installer, verified with its published SHA-384 signature) into `/opt/lpanel/tools/bin`. Recipes run both tools as the site's user.
+  The agent stages both verified releases before taking the shared configuration lock. One ConfigTxn backs up the tool links, switches both releases, runs both version checks as an unprivileged user and commits. Failed publication and startup recovery restore the old links or remove links created by a first install. Panel activation uses the same lock and refuses to proceed while a journal is pending. If a version feed fails, verified installed versions are returned with a warning.
 
 - [ ] **T14.2 Recipe engine (agent)**
   Declarative recipes in `agent/crates/agent/recipes/<app>.toml` with these step kinds: `download` (url plus checksum source), `extract`, `create_database`, `run` (argv only, as the site user, with time and memory limits via `systemd-run --scope`), `write_file` (templated), `set_docroot`, `cron`, `cleanup`.
@@ -763,3 +766,11 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.3 review, for T12.1) Apply restricted-license enforcement to database creation.
 - (from T6.3 review, resolved in lane B fix) **P2 — Administrators cannot rotate database credentials while an account is suspended.** `reset-password` returns `409` before calling the agent. Suspension disables hosted sites and the Unix login while the MariaDB login stays usable. An administrator responding to leaked credentials must reactivate the hosted sites to rotate the password through the panel. Allow password rotation while suspended and keep the account-deletion guard. [API suspension check](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/databases.py:394) · [Agent suspension behavior](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/account.rs:359) · [T6.3 requirements](/root/LPanel/lanes/api/Lpanel-OSS/PLAN.md:269)
 - (from T6.3 review) **P3 — Account cleanup can leave orphaned provisioning receipts.** When the schema is already gone and its login remains, account cleanup drops the login but clears receipts only for schemas in its inventory. Remove receipts for the account namespace when cleanup finishes. The read-only workspace prevented adding this T6.3 follow-up to `PLAN.md`. [database.rs:876](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:876) · [database.rs:898](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/database.rs:898) · [MariaDB `DROP DATABASE`](https://mariadb.com/docs/server/reference/sql-statements/data-definition/drop/drop-database)
+- (from T13.1 review) P3 — Enforce the phpMyAdmin archive size limit during downloads on Debian 12, including when the vendor does not advertise the response length.
+- (from T13.1 review) P3 — Recover a phpMyAdmin pool when an old PHP-FPM package leaves its configuration directory behind and a working default FPM is installed.
+- (from T13.1 review, for T13.3) P3 — Give the phpMyAdmin installer RPC a matching API timeout so a 35-second client timeout cannot precede activation within the agent's 180-second budget.
+- (from T13.1 review, for T13.2) P3 — Keep the one-time sign-on token out of nginx logs. Use query-free logging for the token exchange. Keep PHP admission fail-closed when adding access for admins whose session cookies belong to the admin domain.
+- (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
+- (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
+- (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
+- (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.

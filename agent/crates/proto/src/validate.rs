@@ -219,6 +219,42 @@ pub fn license_token_shape(token: &str) -> Result<(), ResponseError> {
     Err(invalid("expected a compact Ed25519 JWS of at most 16 KiB"))
 }
 
+pub fn tools_ensure_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "tools.ensure requires an empty params object")
+}
+
+pub fn phpmyadmin_install_params(params: &Map<String, Value>) -> Result<&str, ResponseError> {
+    let version = params
+        .get("version")
+        .filter(|_| params.len() == 1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected only a string version parameter"))?;
+    phpmyadmin_version(version)?;
+    Ok(version)
+}
+
+pub fn phpmyadmin_version(version: &str) -> Result<(), ResponseError> {
+    stable_release_version(version)
+}
+
+pub fn stable_release_version(version: &str) -> Result<(), ResponseError> {
+    let parts = version.split('.');
+    if version.len() <= 32
+        && parts.clone().count() == 3
+        && parts.into_iter().all(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "version: expected a stable major.minor.patch release",
+        ))
+    }
+}
+
 pub fn ca_pin_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "pki.ca_pin requires an empty params object")
 }

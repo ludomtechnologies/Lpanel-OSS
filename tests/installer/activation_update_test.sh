@@ -33,7 +33,7 @@ for release in "$old" "$new"; do
   touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
-  cp "$ROOT/packaging/systemd/panel/"lpanel-{api,agent}.service "$release/packaging/systemd/panel/"
+  cp "$ROOT/packaging/systemd/panel/"lpanel-{agent,api,phpmyadmin-storage,phpmyadmin-storage-rollback}.service "$release/packaging/systemd/panel/"
   sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
       "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
@@ -376,6 +376,21 @@ if activate "$new"; then
   exit 1
 fi
 rm "$state/transactions/nginx.service.restart"
+(
+  flock -n 7
+  if output="$(activate "$new" 7<&- 2>&1)"; then
+    echo "activation acquired the configuration lock during tool publication" >&2
+    exit 1
+  fi
+  [[ "$output" == *"panel configuration is in use"* ]]
+) 7<"$state/transactions"
+touch "$state/transactions/.pending-tools.json"
+if output="$(activate "$new" 2>&1)"; then
+  echo "activation accepted pending tool publication recovery" >&2
+  exit 1
+fi
+[[ "$output" == *"configuration recovery is pending: $state/transactions/.pending-tools.json"* ]]
+rm "$state/transactions/.pending-tools.json"
 [[ ! -e "$test_root/systemctl.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 
 # Direct activation from the installed release must also reject an update
@@ -435,6 +450,11 @@ backup="$(cat "$marker")"
 [[ -d "$test_root/acme-fs/var/lib/lpanel-acme/.well-known/acme-challenge" ]]
 [[ "$(wc -l <"$test_root/unshare.calls")" == 1 && "$(wc -l <"$test_root/nginx.calls")" == 2 ]]
 cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+cmp "$test_root/systemd/lpanel-phpmyadmin-storage.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage.service"
+cmp "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage-rollback.service"
+grep -Fxq 'After=lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service"
+grep -Fxq 'After=network.target mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
+grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/systemd/lpanel-agent.service"
 [[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
 [[ "$(grep -E '^(daemon-reload|restart nginx)$' "$test_root/systemctl.calls")" == $'daemon-reload\nrestart nginx' ]]
 (
