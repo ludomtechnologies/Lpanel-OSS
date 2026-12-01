@@ -34,6 +34,10 @@ class AgentConflictError(AgentError):
     code = "conflict"
 
 
+class AgentAccountDeleteRefusedError(AgentConflictError):
+    code = "account_delete_refused"
+
+
 class AgentConfigTestFailedError(AgentError):
     code = "config_test_failed"
 
@@ -64,6 +68,7 @@ _ERROR_TYPES: dict[str, type[AgentError]] = {
         AgentValidationError,
         AgentNotFoundError,
         AgentConflictError,
+        AgentAccountDeleteRefusedError,
         AgentConfigTestFailedError,
         AgentCommandFailedError,
         AgentInternalError,

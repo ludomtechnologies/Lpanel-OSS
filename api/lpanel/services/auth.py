@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
+from lpanel.db import write_transaction
 from lpanel.models import AuthAttempt, EmailToken, OutboxEmail, User
 from lpanel.models import Session as LoginSession
 from lpanel.services.audit import audit
@@ -48,13 +49,6 @@ def utcnow() -> datetime:
 
 def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
-
-
-@contextmanager
-def write_transaction(db: Session) -> Iterator[None]:
-    with db.begin():
-        db.connection(execution_options={"sqlite_begin_immediate": True})
-        yield
 
 
 def charge_attempt(

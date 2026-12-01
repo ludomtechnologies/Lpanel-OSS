@@ -1,4 +1,6 @@
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -9,6 +11,7 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy import URL, create_engine, event, make_url
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 
@@ -54,6 +57,13 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
         connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
     return engine
+
+
+@contextmanager
+def write_transaction(db: Session) -> Iterator[None]:
+    with db.begin():
+        db.connection(execution_options={"sqlite_begin_immediate": True})
+        yield
 
 
 def migration_config() -> Config:

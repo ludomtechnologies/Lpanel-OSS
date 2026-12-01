@@ -6,6 +6,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 AUTH_BODY_LIMIT = 16 * 1024
+ACCOUNT_BODY_LIMIT = 16 * 1024
 
 
 class PanelIngress:
@@ -40,12 +41,34 @@ class PanelIngress:
                 return
 
         if path == "/api/auth" or path.startswith("/api/auth/"):
-            await self.with_auth_body_limit(scope, receive, send, headers)
+            await self.with_body_limit(
+                scope,
+                receive,
+                send,
+                headers,
+                AUTH_BODY_LIMIT,
+                "Auth request too large.",
+            )
+        elif path == "/api/admin/accounts" or path.startswith("/api/admin/accounts/"):
+            await self.with_body_limit(
+                scope,
+                receive,
+                send,
+                headers,
+                ACCOUNT_BODY_LIMIT,
+                "Account request too large.",
+            )
         else:
             await self.app(scope, receive, send)
 
-    async def with_auth_body_limit(
-        self, scope: Scope, receive: Receive, send: Send, headers: Headers
+    async def with_body_limit(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        headers: Headers,
+        limit: int,
+        too_large: str,
     ) -> None:
         lengths = headers.getlist("content-length")
         if lengths:
@@ -60,8 +83,8 @@ class PanelIngress:
             except ValueError:
                 await self.reject(scope, receive, send, 400, "Invalid content length.")
                 return
-            if length > AUTH_BODY_LIMIT:
-                await self.reject(scope, receive, send, 413, "Auth request too large.")
+            if length > limit:
+                await self.reject(scope, receive, send, 413, too_large)
                 return
 
         body = bytearray()
@@ -70,8 +93,8 @@ class PanelIngress:
             if message["type"] == "http.disconnect":
                 return
             chunk = message.get("body", b"")
-            if len(body) + len(chunk) > AUTH_BODY_LIMIT:
-                await self.reject(scope, receive, send, 413, "Auth request too large.")
+            if len(body) + len(chunk) > limit:
+                await self.reject(scope, receive, send, 413, too_large)
                 return
             body.extend(chunk)
             if not message.get("more_body", False):

@@ -76,6 +76,7 @@ JSON-lines over the Unix socket. One request per line, one response per line.
 ```
 
 Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `command_failed`, `internal`.
+`account.delete` also returns `account_delete_refused` for a confirmed preflight conflict on a ready account with no pending cleanup.
 
 ## Validation rules (`agent/crates/proto/src/validate.rs`)
 
@@ -92,7 +93,7 @@ Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `comma
 `email_tokens`(id, user_id, kind[verify|reset], token_hash, expires_at, used_at?) ·
 `plans`(id, slug unique, name, description, price_cents, currency, period[monthly|yearly], disk_mb, bandwidth_gb, max_sites, max_databases, features JSON, is_public, sort_order, created_at) ·
 `orders`(id, user_id, plan_id, primary_domain, status[pending|approved|rejected|provisioned|failed], admin_note, created_at, decided_at) ·
-`accounts`(id, owner_user_id, plan_id, username, status[active|suspended], created_at) ·
+`accounts`(id, owner_user_id, plan_id, username, status[active|suspended], deletion_pending, created_at) ·
 `sites`(id, account_id, domain, aliases JSON, php_version, ssl_enabled, created_at) ·
 `databases`(id, account_id, name, db_user, created_at) ·
 `certificates`(id, site_id, expires_at, last_error?) ·
@@ -258,8 +259,8 @@ Added in M12–M17:
 
 ## M6 — API resources
 
-- [ ] **T6.1 Accounts API (admin)**
-  CRUD plus suspend and unsuspend under `/api/admin/accounts`. Services write to the DB and call the agent. If the agent fails, roll back the DB change.
+- [x] **T6.1 Accounts API (admin)**
+  CRUD plus suspend and unsuspend under `/api/admin/accounts`. Commit audit intent before agent calls and serialize mutations per username without holding a SQLite transaction during the RPC. Only apply creation and suspension changes to the panel record after agent success. Keep deletion pending and block other mutations until the agent confirms cleanup or a preflight refusal on a ready account. Preserve audit intent in either case. Limit account request bodies to 16 KiB before parsing.
 
 - [ ] **T6.2 Sites API (admin)**
   Create, delete, change PHP version, change aliases. Domains are unique across the panel and can't be a system domain.
@@ -666,3 +667,10 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T5.5 review) P3 — The mail diagnostic reads `lpanel.conf` while systemd also loads `secrets.env`. SMTP overrides in `secrets.env` can make the diagnostic test a different relay from the worker.
 - (from T5.5 review) **P2 — Existing administrators with non-ASCII mailbox names cannot recover their passwords by email.** I created an administrator using the `HEAD` implementation, queued a reset with the current code, and confirmed that the worker marked the message permanently failed before contacting SMTP. This also affects relays that support SMTPUTF8. Support delivery to existing addresses or provide a supported way to update them while retaining the administrator account. [admin.py:16](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/admin.py:16) · [mailer.py:59](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:59) · [mailer.py:210](/root/LPanel/lanes/api/LPanel-OSS/api/lpanel/services/mailer.py:210) · [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531.html)
 - (from T5.5 review) **P3 — A malformed SMTP hostname can stop the worker and consume a delivery attempt.** I confirmed that a hostname with an overlong DNS label passes relay validation, raises an uncaught `UnicodeError`, and leaves the message in `sending`. Validate the hostname before claiming mail and report the same configuration error in the CLI diagnostic. [mailer.py:69](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:69) · [mailer.py:206](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:206) · [mailer.py:248](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:248)
+- (from T6.1) Add an agent operation for applying a new plan's filesystem quota to an existing account. Account creation applies the initial quota.
+- (from T6.1) Add durable reconciliation for account creation and suspension operations interrupted after the agent applies the change and before SQLite commits. Retrying the original operation can reconcile the current state.
+- (from T6.1 review, for T12.1) Apply restricted-license enforcement to account creation.
+- (from T6.1 review) P3 — Reject exhaustion of the signed SQLite account ID sequence before provisioning a Unix account.
+- (from T6.1 review) P3 — Bound the persistent account lock files created for failed requests and deleted accounts while preserving a shared inode for concurrent operations.
+- (from T6.1 review) **P2 — A second create can bind an already-provisioned Unix account to a different client.** If provisioning succeeds and the reply or final SQLite commit fails, the panel retains an audit row but no account record. A later create for the same username and disk quota can specify a different client. The agent returns success for the existing Unix account, and the API records the second client as its owner. Persist the intended owner alongside the pending creation and require retries to match it. [API creation](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/accounts.py:119) · [Agent retry behavior](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/account.rs:214)
+- (from T6.1 review) **P3 — A failure before dispatch can leave a live account marked `deleting`.** The API commits the pending flag before connecting to the agent. When connection setup fails before any request is sent, the account stays pending and plan or suspension changes return `409`. Distinguish pre-dispatch failures from uncertain outcomes and restore the previous pending state for confirmed pre-dispatch failures. The read-only workspace prevented appending this follow-up to `PLAN.md`. [Pending state](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/accounts.py:233) · [Connection and send](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/agent.py:105)

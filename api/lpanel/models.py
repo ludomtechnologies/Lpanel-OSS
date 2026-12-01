@@ -136,9 +136,22 @@ class Account(Base):
         Enum("active", "suspended", name="account_status", create_constraint=True),
         server_default="active",
     )
+    deletion_pending: Mapped[bool] = mapped_column(server_default="0")
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def lifecycle_status(self) -> str:
+        return "deleting" if self.deletion_pending else self.status
+
+
+class AccountIdSequence(Base):
+    __tablename__ = "account_id_sequence"
+    __table_args__ = (CheckConstraint("id = 1", name="account_id_sequence_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_id: Mapped[int]
 
 
 class Site(Base):
