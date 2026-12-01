@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { ApiError } from '../../shared/api/panel'
@@ -14,44 +14,57 @@ const { data, pending, error, refresh } = useResource(api.orders, 'Could not loa
 const { busy, run } = useAction()
 const decision = ref<{ order: AdminSchema['OrderView']; approve: boolean } | null>(null)
 const note = ref('')
-const job = ref<string | null>(null)
+const domain = ref('')
+const job = ref<{ id: string; message: string } | null>(null)
+const canEditDomain = computed(() => decision.value?.approve && decision.value.order.retry_mode === 'edit')
+const decisionLabel = computed(() => {
+  if (!decision.value?.approve) return 'Reject order'
+  if (canEditDomain.value) return 'Edit and retry'
+  return decision.value.order.status === 'failed' ? 'Retry provisioning' : 'Approve order'
+})
+
+function target(order: AdminSchema['OrderView']) {
+  return order.upgrade_account_id ? `Hosting account #${order.upgrade_account_id}` : order.primary_domain
+}
 
 function choose(order: AdminSchema['OrderView'], approve: boolean) {
   note.value = order.admin_note ?? ''
+  domain.value = order.primary_domain
   decision.value = { order, approve }
-}
-
-function decisionLabel(selection: NonNullable<typeof decision.value>) {
-  if (selection.order.status === 'failed') return 'Retry provisioning'
-  return selection.approve ? 'Approve order' : 'Reject order'
 }
 
 function submit() {
   const selection = decision.value
   if (!selection) return
+  const approvalMessage = selection.order.upgrade_account_id ? 'Upgrade approved.' : 'Provisioning queued.'
   const body: AdminSchema['OrderDecision'] = {
     revision: selection.order.revision,
     admin_note: note.value.trim() || null,
   }
+  const editedDomain = canEditDomain.value && domain.value !== selection.order.primary_domain ? domain.value : undefined
   void run(async (signal) => {
     try {
       if (selection.approve) {
-        const result = await api.approveOrder(selection.order.id, body, signal)
+        const result = await api.approveOrder(selection.order.id, { ...body, primary_domain: editedDomain }, signal)
         if (signal.aborted) return
-        job.value = result.job_id
+        job.value = { id: result.job_id, message: approvalMessage }
       } else {
         await api.rejectOrder(selection.order.id, body, signal)
         if (signal.aborted) return
       }
     } catch (failure) {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) {
-        decision.value = null
         await refresh()
+        if (signal.aborted) return
+        const latest = data.value?.find(({ id }) => id === selection.order.id)
+        if (editedDomain === undefined || latest?.revision !== selection.order.revision || latest.retry_mode !== 'edit') {
+          decision.value = null
+        }
       }
       throw failure
     }
     decision.value = null
-    toast.show(selection.approve ? 'Provisioning queued.' : 'Order rejected.')
+    toast.show(selection.approve ? approvalMessage : 'Order rejected.')
     await refresh()
   }, 'Could not save the order decision.')
 }
@@ -64,17 +77,23 @@ function submit() {
       <button type="button" :disabled="busy || pending || !!decision" @click="refresh">Refresh</button>
     </div>
     <p v-if="job" class="admin-banner" role="status">
-      Provisioning queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
+      {{ job.message }} <RouterLink :to="{ name: 'job', params: { id: job.id } }">View job #{{ job.id }}</RouterLink>
     </p>
     <form v-if="decision" class="admin-surface admin-form" @submit.prevent="submit">
-      <h3>{{ decisionLabel(decision) }} for {{ decision.order.primary_domain }}</h3>
+      <h3>{{ decisionLabel }} for {{ target(decision.order) }}</h3>
       <p>{{ decision.order.plan_snapshot.name }} (Plan ID {{ decision.order.plan_snapshot.id }})</p>
+      <label v-if="canEditDomain" class="field">
+        Primary domain
+        <input v-model.trim="domain" type="text" maxlength="253" required :disabled="busy">
+      </label>
       <label class="field">
         Admin note
         <textarea v-model="note" rows="3" maxlength="4096" :disabled="busy" />
       </label>
       <div class="actions">
-        <button class="primary" type="submit" :disabled="busy">{{ decisionLabel(decision) }}</button>
+        <button class="primary" type="submit" :disabled="busy">
+          {{ decisionLabel }}
+        </button>
         <button type="button" :disabled="busy" @click="decision = null">Cancel</button>
       </div>
     </form>
@@ -83,13 +102,13 @@ function submit() {
         <table aria-label="Orders">
           <thead>
             <tr>
-              <th scope="col">Domain</th><th scope="col">Client ID</th><th scope="col">Plan</th>
+              <th scope="col">Domain or account</th><th scope="col">Client ID</th><th scope="col">Plan</th>
               <th scope="col">Received</th><th scope="col">Status</th><th scope="col">Admin note</th><th scope="col">Actions</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="order in data" :key="order.id">
-              <th scope="row">{{ order.primary_domain }}</th>
+              <th scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
               <td>{{ order.user_id }}</td>
               <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
               <td>{{ formatDate(order.created_at) }}</td>
@@ -104,7 +123,12 @@ function submit() {
                   <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Approve</button>
                   <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
                 </div>
-                <button v-else-if="order.status === 'failed'" type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Retry provisioning</button>
+                <div v-else-if="order.retry_mode" class="actions">
+                  <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">
+                    {{ order.retry_mode === 'edit' ? 'Edit and retry' : 'Retry provisioning' }}
+                  </button>
+                  <button v-if="order.retry_mode === 'edit'" type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
+                </div>
               </td>
             </tr>
           </tbody>

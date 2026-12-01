@@ -99,6 +99,10 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
     elif revision in {"0013", "0014"} and schema.has_table("phpmyadmin_update"):
         replacement = "0019" if revision == "0013" else "0020"
         legacy = True
+    elif revision in {"0019", "0020"}:
+        legacy = any(
+            col["name"] == "upgrade_account_id" for col in schema.get_columns("orders")
+        )
     elif revision == "0013":
         legacy = schema.has_table("site_domain_assignments")
         if schema.has_table("rebuild_dispatch"):

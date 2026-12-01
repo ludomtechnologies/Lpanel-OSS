@@ -21,6 +21,7 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -111,6 +112,7 @@ class _Panel:
     session: Session
     agent: AgentClient
     database_path: Path
+    engine: Engine
 
 
 def _prepare_db_access() -> None:
@@ -151,7 +153,7 @@ def _panel_session(
         if creating:
             LicenseService(settings, engine, agent).require_active()
         with Session(engine, expire_on_commit=False) as session:
-            yield _Panel(settings, session, agent, db.db_path(settings.db_url))
+            yield _Panel(settings, session, agent, db.db_path(settings.db_url), engine)
     except LicenseRestricted as exc:
         raise _fail(f"license_restricted: {exc}") from None
     except ValidationError as exc:
@@ -613,6 +615,7 @@ def order_list() -> None:
                         "id": order.id,
                         "user_id": order.user_id,
                         "primary_domain": order.primary_domain,
+                        "upgrade_account_id": order.upgrade_account_id,
                         "plan_snapshot": order.plan_snapshot,
                         "revision": order.revision,
                         "status": order.status,
@@ -632,9 +635,22 @@ def order_list() -> None:
 def order_approve(
     order_id: RecordId, revision: OrderRevision, admin_note: AdminNote = None
 ) -> None:
-    """Approve a reviewed order and queue its provisioning job."""
-    with _panel_session(creating=True) as panel:
-        job = orders.approve(panel.session, order_id, revision, admin_note, None, None)
+    """Approve a reviewed hosting or upgrade order."""
+    with _panel_session() as panel:
+        licensing = LicenseService(panel.settings, panel.engine, panel.agent)
+        job = orders.approve(
+            panel.session,
+            order_id,
+            revision,
+            admin_note,
+            None,
+            None,
+            settings=panel.settings,
+            authorize_provisioning=licensing.require_active,
+        )
+    if job.kind == "order.upgrade":
+        typer.echo(f"Order {order_id} upgraded. Job {job.id} completed.")
+        return
     typer.echo(f"Order {order_id} approved. Provisioning job {job.id} queued.")
 
 

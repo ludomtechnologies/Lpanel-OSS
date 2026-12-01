@@ -7,6 +7,7 @@ import { useClientApi } from '../api'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.accounts, 'Could not load your hosting accounts.')
+const statuses = { active: 'Active', suspended: 'Suspended', deleting: 'Deletion pending' }
 </script>
 
 <template>
@@ -21,7 +22,7 @@ const { data, pending, error, refresh } = useResource(api.accounts, 'Could not l
           <h3>{{ account.username }}</h3>
           <dl class="client-details">
             <dt>Plan</dt><dd>{{ account.plan.name }}</dd>
-            <dt>Status</dt><dd>{{ account.status === 'active' ? 'Active' : 'Suspended' }}</dd>
+            <dt>Status</dt><dd>{{ statuses[account.status] }}</dd>
             <dt>Sites</dt><dd>{{ account.site_count }} of {{ account.plan.max_sites }} used</dd>
             <dt>Databases</dt><dd>{{ account.database_count }} of {{ account.plan.max_databases }} used</dd>
             <dt>Disk</dt>
@@ -36,7 +37,9 @@ const { data, pending, error, refresh } = useResource(api.accounts, 'Could not l
           </RouterLink>
         </section>
       </div>
-      <p v-else class="client-surface">You have no hosting accounts yet.</p>
+      <p v-else class="client-surface">
+        You have no hosting accounts yet. <RouterLink :to="{ name: 'upgrade' }">View hosting order options</RouterLink>
+      </p>
     </ResourceState>
   </section>
 </template>

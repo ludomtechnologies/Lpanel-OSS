@@ -69,7 +69,7 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async orders(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/orders', { signal }))
     },
-    async approveOrder(id: number, body: AdminSchema['OrderDecision'], signal: AbortSignal) {
+    async approveOrder(id: number, body: AdminSchema['OrderApproval'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/orders/{id}/approve', { params: { path: { id } }, body, signal }))
     },
     async rejectOrder(id: number, body: AdminSchema['OrderDecision'], signal: AbortSignal) {

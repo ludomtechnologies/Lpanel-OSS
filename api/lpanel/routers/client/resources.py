@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from lpanel.models import Account, Certificate, Database, Plan, Site
+from lpanel.models import Account, Certificate, Database, Job, Plan, Site
 from lpanel.routers.admin.accounts import ReferenceId
 from lpanel.routers.admin.databases import DatabaseId, database_errors
 from lpanel.routers.admin.sites import SiteId, SitePhp, site_errors
@@ -60,6 +60,11 @@ class ClientAccountView(BaseModel):
     bandwidth_used_gb: float | None = None
 
 
+class ClientSslJob(BaseModel):
+    id: str
+    pending: bool
+
+
 class SiteView(BaseModel):
     id: int
     account_id: int
@@ -68,9 +73,15 @@ class SiteView(BaseModel):
     php_version: str
     ssl_enabled: bool
     certificate_expires_at: datetime | None
+    ssl_job: ClientSslJob | None = None
 
     @classmethod
-    def from_site(cls, site: Site, expires_at: datetime | None = None) -> "SiteView":
+    def from_site(
+        cls,
+        site: Site,
+        expires_at: datetime | None = None,
+        ssl_job: Job | None = None,
+    ) -> "SiteView":
         return cls(
             id=site.id,
             account_id=site.account_id,
@@ -80,6 +91,11 @@ class SiteView(BaseModel):
             ssl_enabled=site.ssl_enabled,
             certificate_expires_at=expires_at.replace(tzinfo=UTC)
             if expires_at
+            else None,
+            ssl_job=ClientSslJob(
+                id=str(ssl_job.id), pending=ssl_job.status in ssl.PENDING_STATUSES
+            )
+            if ssl_job is not None
             else None,
         )
 
@@ -147,13 +163,15 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(
-        select(Site, Certificate.expires_at)
-        .join(Account)
+        select(Site, Certificate.expires_at, Job)
+        .select_from(Site)
+        .join(Account, Account.id == Site.account_id)
         .outerjoin(Certificate)
+        .outerjoin(Job, Job.id == ssl.latest_client_job())
         .where(Account.owner_user_id == user.id)
         .order_by(Site.id)
     )
-    return [SiteView.from_site(site, expires_at) for site, expires_at in rows]
+    return [SiteView.from_site(site, expires_at, job) for site, expires_at, job in rows]
 
 
 @router.get("/databases")

@@ -98,7 +98,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0023\n"
+    assert heads.stdout == "0024\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -168,6 +168,54 @@ def test_failed_migration_rolls_back_schema_changes(db_path: Path) -> None:
         ).fetchall() == [("plans",)]
 
 
+@pytest.mark.parametrize("legacy_revision", [None, "0019", "0020"])
+def test_migrate_backfills_provisioned_disk_from_completed_receipts(
+    db_path: Path,
+    legacy_revision: str | None,
+) -> None:
+    db_url = f"sqlite:///{db_path}"
+    with db.create_db_engine(db_url, mode="rwc").begin() as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0019a")
+        connection.exec_driver_sql("""
+            INSERT INTO users (id, email, password_hash, role, name)
+            VALUES (1, 'client@example.test', 'unused', 'client', 'Client')
+            """)
+        connection.exec_driver_sql("""
+            INSERT INTO plans (id, slug, name, description, price_cents, currency,
+                period, disk_mb, bandwidth_gb, max_sites, max_databases, features)
+            VALUES (1, 'starter', 'Starter', '', 0, 'USD', 'monthly', 1024, 4, 1, 0, '[]')
+            """)
+        connection.exec_driver_sql("""
+            INSERT INTO accounts (id, owner_user_id, plan_id, username)
+            VALUES (1, 1, 1, 'confirmed'), (2, 1, 1, 'uncertain'), (3, 1, 1, 'different')
+            """)
+        connection.exec_driver_sql("""
+            INSERT INTO audit_log (action, target, details) VALUES
+                ('account.create', 'account:1', '{"username":"confirmed","disk_mb":512}'),
+                ('account.create_requested', 'account:2', '{"username":"uncertain","disk_mb":512}'),
+                ('account.create', 'account:3', '{"username":"oldname","disk_mb":512}')
+            """)
+        if legacy_revision == "0020":
+            command.upgrade(config, "0020a")
+        if legacy_revision is not None:
+            connection.exec_driver_sql(
+                "UPDATE alembic_version SET version_num = ?", (legacy_revision,)
+            )
+
+    db.migrate(db_url)
+
+    assert db.current_revision(db_url) == "0024"
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(
+            "SELECT auto_update FROM phpmyadmin_update WHERE id = 1"
+        ).fetchone() == (1,)
+        assert connection.execute(
+            "SELECT id, provisioned_disk_mb FROM accounts ORDER BY id"
+        ).fetchall() == [(1, 512), (2, None), (3, None)]
+
+
 @pytest.mark.parametrize("old_revision", ["0005", "0006"])
 def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) -> None:
     db_url = f"sqlite:///{db_path}"
@@ -183,7 +231,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -219,7 +267,7 @@ def test_migrate_from_legacy_panel_settings_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT value FROM settings WHERE key = 'signups_open'"
@@ -246,7 +294,7 @@ def test_migrate_phpmyadmin_signon_and_schedule_lanes(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM phpmyadmin_tokens"
@@ -266,7 +314,7 @@ def test_migrate_from_legacy_client_resources_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         tables = {
             name
@@ -290,7 +338,7 @@ def test_migrate_from_legacy_rebuild_dispatch_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT boot_id, deadline_ns FROM rebuild_dispatch WHERE id = 1"
@@ -331,7 +379,7 @@ def test_migrate_from_legacy_phpmyadmin_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update, next_check_at FROM phpmyadmin_update WHERE id = 1"
@@ -376,11 +424,12 @@ def test_migrate_from_legacy_signup_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("""
-            SELECT provision_error, json_extract(plan_snapshot, '$.slug') FROM orders
-            """).fetchone() == ("Provisioning failed", "starter")
+            SELECT provision_error, json_extract(plan_snapshot, '$.slug'), upgrade_account_id
+            FROM orders
+            """).fetchone() == ("Provisioning failed", "starter", None)
         tables = {
             name
             for (name,) in connection.execute(
@@ -411,7 +460,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0023"
+    assert db.current_revision(db_url) == "0024"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"

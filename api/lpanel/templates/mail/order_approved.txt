@@ -1,4 +1,4 @@
 Hello{% if name %} {{ name }}{% endif %},
 
-Your hosting order for {{ primary_domain }} was approved. Sign in to manage your hosting:
+{% if upgrade_account_id is defined and upgrade_account_id %}Your upgrade to {{ plan_name }} for hosting account #{{ upgrade_account_id }} was approved.{% else %}Your hosting order for {{ primary_domain }} was approved.{% endif %} Sign in to manage your hosting:
 {{ panel_url }}

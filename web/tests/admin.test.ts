@@ -17,6 +17,7 @@ import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
+import { useToasts } from '../src/shared/toasts'
 import { renderer, TestNode } from './renderer'
 
 const origin = 'https://admin.example.test'
@@ -226,6 +227,7 @@ test.each([
   const order: AdminSchema['OrderView'] = {
     id: 42, user_id: 3, plan_id: 7, primary_domain: 'customer.example.test',
     status, revision: 3, admin_note: ' Reviewed ',
+    retry_mode: status === 'failed' ? 'resume' : null,
     provision_error: status === 'failed' ? 'Primary site creation failed.' : null,
     confirmed_at: '2026-12-01T11:00:00Z', created_at: '2026-12-01T10:00:00Z',
     plan_snapshot: {
@@ -280,15 +282,16 @@ test.each([
   }
 })
 
+const order: AdminSchema['OrderView'] = {
+  id: 4, user_id: 2, plan_id: 1, revision: 1, primary_domain: 'first.example.test',
+  status: 'pending', confirmed_at: null, admin_note: null, created_at: '2026-12-01T10:00:00Z',
+  plan_snapshot: {
+    id: 1, slug: 'starter', name: 'Starter', price_cents: 0, currency: 'USD', period: 'monthly',
+    disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
+  },
+}
+
 test('a stale order decision refreshes the details and requires a new review', async () => {
-  const order: AdminSchema['OrderView'] = {
-    id: 4, user_id: 2, plan_id: 1, revision: 1, primary_domain: 'first.example.test',
-    status: 'pending', confirmed_at: null, admin_note: null, created_at: '2026-12-01T10:00:00Z',
-    plan_snapshot: {
-      id: 1, slug: 'starter', name: 'Starter', price_cents: 0, currency: 'USD', period: 'monthly',
-      disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
-    },
-  }
   const latest = {
     ...order, revision: 2, plan_id: 3, primary_domain: 'owner.example.test', confirmed_at: order.created_at,
     plan_snapshot: { ...order.plan_snapshot, id: 3, slug: 'pro', name: 'Pro' },
@@ -366,6 +369,63 @@ test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %
   const pollRequests = requests.filter((request) => request.url === `${origin}/api/admin/jobs/42`)
   expect(pollRequests.map((request) => request.method)).toEqual(['GET', 'GET'])
   expect(requests.filter((request) => request.method === 'POST')).toHaveLength(resumed ? 0 : 1)
+})
+
+test.each([false, true])('a failed order can be edited for retry with the reviewed revision (stale: %s)', async (stale) => {
+  const failed: AdminSchema['OrderView'] = {
+    ...order, status: 'failed', retry_mode: 'edit', confirmed_at: order.created_at,
+  }
+  const latest = stale ? { ...failed, revision: 2, primary_domain: 'updated.example.test' } : failed
+  const conflict = stale ? 'This order changed. Refresh and review it again.' : 'Domain or alias is already in use.'
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([failed]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ detail: conflict }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json([latest]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(Response.json([{ ...latest, status: 'rejected', retry_mode: null }]))
+  const pinia = createPinia()
+  const toast = useToasts(pinia)
+  const app = renderer.createApp(OrdersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(pinia)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => root.button('Edit and retry').click())
+  await nextTick()
+  const [edit] = root.findAll('form')
+  const [domain] = edit.findAll('input')
+  expect(domain.value).toBe(order.primary_domain)
+  domain.value = 'corrected.example.test'
+  domain.dispatchEvent(new Event('input'))
+  const submitEdit = edit.props.onSubmit as (event: Event) => void
+  submitEdit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(toast.message).toBe(conflict))
+  const approval = fetchMock.mock.calls[2][0] as Request
+  expect(approval.url).toBe(`${origin}/api/admin/orders/4/approve`)
+  expect(await approval.json()).toEqual({ revision: 1, admin_note: null, primary_domain: 'corrected.example.test' })
+
+  if (stale) {
+    expect(root.findAll('form')).toHaveLength(0)
+    expect(root.content).toContain(latest.primary_domain)
+  } else {
+    expect(root.findAll('form')).toHaveLength(1)
+    expect(domain.value).toBe('corrected.example.test')
+    root.button('Cancel').click()
+  }
+  root.button('Reject').click()
+  await nextTick()
+  const [reject] = root.findAll('form')
+  expect(reject.content).toContain('Reject order for')
+  expect(reject.findAll('input')).toHaveLength(0)
+  const submit = reject.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(toast.message).toBe('Order rejected.'))
+  const rejection = fetchMock.mock.calls[5][0] as Request
+  expect(rejection.url).toBe(`${origin}/api/admin/orders/4/reject`)
+  expect(await rejection.json()).toEqual({ revision: latest.revision, admin_note: null })
 })
 
 test('update polling shows activation progress and waits through a restart for the manual result', async () => {

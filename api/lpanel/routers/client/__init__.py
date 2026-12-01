@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
 from lpanel.routers.auth import UserView, password_hash_busy, too_many_attempts
-from lpanel.routers.client import resources
+from lpanel.routers.client import orders, resources
 from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services import auth
@@ -12,6 +12,7 @@ from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
 router.include_router(resources.router)
+router.include_router(orders.router)
 
 
 class ClientProfileView(BaseModel):

@@ -147,12 +147,21 @@ test('an initial signup displays the reviewed terms and asks for a fresh signup 
 })
 
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {
-  const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly' }
+  const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly', plan_revision: 'a'.repeat(64) }
+  let pendingOrder: number | null = null
   const { root, requests, router } = await mountPanel('/', (request) => {
     switch (new URL(request.url).pathname) {
       case '/api/client/accounts': return Response.json([{ ...account, disk_used_mb: 0 }])
-      case '/api/client/upgrade-options': return Response.json([{ account_id: account.id, plans: [plus] }])
-      case '/api/client/orders/upgrade': return Response.json({ id: 86 }, { status: 201 })
+      case '/api/client/upgrade-options': return Response.json({
+        accounts: [{
+          account_id: account.id, username: account.username, current_plan_name: 'Starter', provisioned_disk_mb: 512,
+          plans: [plus], pending_order_id: pendingOrder,
+        }],
+        replacement: null,
+      })
+      case '/api/client/orders/upgrade':
+        pendingOrder = 86
+        return Response.json({ id: pendingOrder }, { status: 201 })
       default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
     }
   })
@@ -165,6 +174,8 @@ test('an overview upgrade link selects the owned account and posts one order for
   await router.push(String(link?.props.href))
 
   await vi.waitFor(() => expect(root.content).toContain('Current plan Starter'))
+  expect(root.content).toContain('Provisioned disk allowance 512 MB')
+  expect(root.content).toContain('Upgrades keep the existing filesystem quota.')
   const [, plans] = root.findAll('select')
   selectOption(plans, 'Plus')
   await nextTick()
@@ -178,7 +189,72 @@ test('an overview upgrade link selects the owned account and posts one order for
   expect(orders).toHaveLength(1)
   expect(orders[0].url).toBe(`${origin}/api/client/orders/upgrade`)
   expect(orders[0].headers.get('X-CSRF-Token')).toBe('client-token')
-  expect(await orders[0].json()).toEqual({ account_id: 7, plan_slug: 'plus' })
+  expect(await orders[0].json()).toEqual({ account_id: 7, plan_slug: 'plus', plan_revision: plus.plan_revision })
+  await router.push('/')
+  await router.push('/upgrade?account=7')
+  await vi.waitFor(() => expect(root.content).toContain('Upgrade order #86 submitted for review.'))
+  expect(root.findAll('button').some(({ content }) => content === 'Submit upgrade order')).toBe(false)
+})
+
+test('a client without an account can request a replacement for the rejected order', async () => {
+  const replacement = { primary_domain: 'old.example.test', rejected_order_id: 15, pending_order_id: null }
+  const terms = { ...plan, price_cents: 1200, currency: 'USD', period: 'yearly', plan_revision: 'b'.repeat(64) }
+  const { root, requests } = await mountPanel('/upgrade', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/upgrade-options': return Response.json({ accounts: [], replacement: { ...replacement, plans: [terms] } })
+      case '/api/client/orders/replacement': return Response.json({ id: 16 }, { status: 201 })
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('old.example.test'))
+  fillInput(root.findAll('input')[0], 'replacement.example.test')
+  selectOption(root.findAll('select')[0], 'Starter')
+  await nextTick()
+  expect(root.content).toContain('USD 12.00 / year')
+  submit(root.findAll('form')[0])
+  await vi.waitFor(() => expect(root.content).toContain('Hosting order #16 submitted for review.'))
+  const post = requests.find(({ method }) => method === 'POST')
+  expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await post?.json()).toEqual({
+    rejected_order_id: 15, primary_domain: 'replacement.example.test', plan_slug: 'starter', plan_revision: terms.plan_revision,
+  })
+})
+
+test('an SSL job remains linked and prevents another request after returning from job progress', async () => {
+  const jobId = '9007199254740993'
+  let status = 'idle'
+  const { root, requests, router } = await mountPanel('/ssl', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/sites') {
+      return Response.json([{
+        id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], php_version: '8.3',
+        ssl_enabled: status === 'ok', certificate_expires_at: null,
+        ssl_job: status === 'idle' ? null : { id: jobId, pending: status === 'queued' },
+      }])
+    }
+    if (path === '/api/client/sites/3/ssl') {
+      status = 'queued'
+      return Response.json({ job_id: jobId }, { status: 202 })
+    }
+    if (path === `/api/client/jobs/${jobId}`) return Response.json({ status })
+    throw new Error(`Unexpected request ${request.method} ${request.url}`)
+  })
+  await vi.waitFor(() => expect(root.button('Issue SSL')).toBeDefined())
+  root.button('Issue SSL').click()
+  const pending = () => {
+    expect(root.button('Issue SSL').props.disabled).toBe(true)
+    expect(root.findAll('a').find(({ content }) => content === 'View SSL job')?.props.href).toBe(`/jobs/${jobId}`)
+  }
+  await vi.waitFor(pending)
+  await router.push(`/jobs/${jobId}`)
+  await vi.waitFor(() => expect(root.content).toContain('Queued'))
+  await router.push('/ssl')
+  await vi.waitFor(pending)
+  status = 'ok'
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(root.button('Reissue SSL').props.disabled).toBe(false))
+  expect(root.findAll('a').find(({ content }) => content === 'View SSL job')?.props.href).toBe(`/jobs/${jobId}`)
+  expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
 })
 
 test('database creation only offers accounts with quota and protects the returned password', async () => {
@@ -219,6 +295,34 @@ test('database creation only offers accounts with quota and protects the returne
   expect(root.findAll('input').some(({ value }) => value === 'generated-test-password')).toBe(false)
   await router.push('/')
   expect(router.currentRoute.value.name).toBe('home')
+})
+
+test('a site PHP change is sent to the live account-wide operation', async () => {
+  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], ssl_enabled: false }
+  let phpVersion = '8.3'
+  const { root, requests } = await mountPanel('/sites', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([{ ...site, php_version: phpVersion }])
+      case '/api/client/sites/3/php':
+        phpVersion = '8.4'
+        return Response.json({ ...site, php_version: phpVersion })
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.button('Change PHP')).toBeDefined())
+  root.button('Change PHP').click()
+  await nextTick()
+  const form = root.findAll('form').find(({ content }) => content.includes('Save PHP version'))!
+  expect(form.content).toContain('every site on the account')
+  fillInput(form.findAll('input')[0], '8.4')
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Account PHP version updated.'))
+  const patch = requests.find(({ method }) => method === 'PATCH')
+  expect(patch?.url).toBe(`${origin}/api/client/sites/3/php`)
+  expect(patch?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await patch?.json()).toEqual({ php_version: '8.4' })
 })
 
 test('saving the profile uses its session token and updates the displayed name', async () => {

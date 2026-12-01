@@ -19,6 +19,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async deleteSite(id: number, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/sites/{id}', { params: { path: { id } }, signal }))
     },
+    async setSitePhp(id: number, body: ClientSchema['SitePhp'], signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/client/sites/{id}/php', { params: { path: { id } }, body, signal }))
+    },
     async issueSsl(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },
@@ -54,6 +57,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     },
     async orderUpgrade(body: ClientSchema['ClientUpgradeOrderCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/orders/upgrade', { body, signal }))
+    },
+    async replaceOrder(body: ClientSchema['ClientReplacementOrderCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/orders/replacement', { body, signal }))
     },
   }
 }

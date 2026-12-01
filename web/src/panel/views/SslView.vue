@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import ResourceState from '../../shared/components/ResourceState.vue'
@@ -9,15 +9,23 @@ import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.sites, 'Could not load certificate status.')
+const { data, pending, error, refresh } = useResource(api.sites, 'Could not load certificate status.', { keepDataOnError: true })
 const { busy, run } = useAction()
-const jobs = ref(new Map<number, string>())
+
+watch([data, pending, busy], ([sites, loading, issuing], _previous, onCleanup) => {
+  if (loading || issuing || !sites?.some((site) => site.ssl_job?.pending)) return
+  const timer = globalThis.setTimeout(refresh, 3_000)
+  onCleanup(() => globalThis.clearTimeout(timer))
+})
 
 function issue(site: ClientSchema['SiteView']) {
+  if (pending.value || site.ssl_job?.pending) return
   void run(async (signal) => {
     const { job_id } = await api.issueSsl(site.id, signal)
     if (signal.aborted) return
-    jobs.value.set(site.id, job_id)
+    data.value = data.value?.map(
+      (item) => item.id === site.id ? { ...item, ssl_job: { id: job_id, pending: true } } : item,
+    ) ?? null
     toast.show('SSL issuance queued.')
   }, 'Could not issue SSL.')
 }
@@ -29,7 +37,8 @@ function issue(site: ClientSchema['SiteView']) {
       <h2 id="ssl-title">SSL</h2>
       <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
     </div>
-    <ResourceState :pending="pending" :error="error" @retry="refresh">
+    <p v-if="data && error" class="error" role="alert">{{ error }}</p>
+    <ResourceState :pending="pending && !data" :error="data ? '' : error" @retry="refresh">
       <div v-if="data?.length" class="client-table">
         <table aria-label="Site certificates">
           <thead><tr><th scope="col">Domain</th><th scope="col">SSL status</th><th scope="col">Certificate expires</th><th scope="col">Actions</th></tr></thead>
@@ -40,8 +49,8 @@ function issue(site: ClientSchema['SiteView']) {
               <td>{{ formatDate(site.certificate_expires_at) }}</td>
               <td>
                 <div class="actions">
-                  <button type="button" :disabled="busy" @click="issue(site)">{{ site.ssl_enabled ? 'Reissue SSL' : 'Issue SSL' }}</button>
-                  <RouterLink v-if="jobs.has(site.id)" :to="{ name: 'job', params: { id: jobs.get(site.id) } }">View SSL job</RouterLink>
+                  <button type="button" :disabled="busy || pending || !!site.ssl_job?.pending" @click="issue(site)">{{ site.ssl_enabled ? 'Reissue SSL' : 'Issue SSL' }}</button>
+                  <RouterLink v-if="site.ssl_job" :to="{ name: 'job', params: { id: site.ssl_job.id } }">View SSL job</RouterLink>
                 </div>
               </td>
             </tr>

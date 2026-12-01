@@ -8,7 +8,7 @@ from secrets import compare_digest, token_hex
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, Select, delete, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from lpanel.license.service import LicenseService
 from lpanel.models import (
     Account,
     AuditLog,
+    Database,
     Job,
     Order,
     OutboxEmail,
@@ -28,7 +29,16 @@ from lpanel.models import (
     Site,
     User,
 )
-from lpanel.services import accounts, auth, jobs, mailer, plans, sites, system
+from lpanel.services import (
+    accounts,
+    auth,
+    jobs,
+    mailer,
+    plans,
+    site_settings,
+    sites,
+    system,
+)
 from lpanel.services.audit import audit
 
 PROVISION = "order.provision"
@@ -41,6 +51,10 @@ class OrderNotFound(Exception):
 
 
 class OrderConflict(Exception):
+    pass
+
+
+class OrderForbidden(Exception):
     pass
 
 
@@ -140,8 +154,256 @@ def _latest_signup_order(db: Session, user: User | None) -> Order | None:
     if user is None:
         return None
     return db.scalar(
-        select(Order).where(Order.user_id == user.id).order_by(Order.id.desc()).limit(1)
+        select(Order)
+        .where(Order.user_id == user.id, Order.upgrade_account_id.is_(None))
+        .order_by(Order.id.desc())
+        .limit(1)
     )
+
+
+def _verified_client(user: User | None) -> bool:
+    return (
+        user is not None
+        and user.role == "client"
+        and user.status == "active"
+        and user.email_verified_at is not None
+        and bool(user.email)
+    )
+
+
+def _account_plan_query(owner_id: int) -> Select[tuple[Account, Plan, int, int]]:
+    return (
+        select(
+            Account,
+            Plan,
+            accounts.resource_count(Site),
+            accounts.resource_count(Database),
+        )
+        .join(Plan)
+        .where(Account.owner_user_id == owner_id)
+    )
+
+
+def _eligible_upgrade(
+    plan: Plan,
+    current: Plan,
+    provisioned_disk_mb: int | None,
+    site_count: int,
+    database_count: int,
+) -> bool:
+    return (
+        plan.is_public
+        and plan.id != current.id
+        and plan.disk_mb == provisioned_disk_mb
+        and plan.disk_mb >= current.disk_mb
+        and plan.bandwidth_gb >= current.bandwidth_gb
+        and plan.max_sites >= max(current.max_sites, site_count)
+        and plan.max_databases >= max(current.max_databases, database_count)
+    )
+
+
+def _upgrade_orders(owner_id: int) -> Select[tuple[Order]]:
+    return select(Order).where(
+        Order.user_id == owner_id,
+        Order.status == "pending",
+        Order.upgrade_account_id.is_not(None),
+    )
+
+
+def upgrade_options(
+    db: Session, user: User
+) -> list[tuple[Account, Plan, list[Plan], Order | None]]:
+    public_plans = plans.list_plans(db, public_only=True)
+    pending = {
+        order.upgrade_account_id: order
+        for order in db.scalars(_upgrade_orders(user.id))
+    }
+    return [
+        (
+            account,
+            current,
+            [
+                plan
+                for plan in public_plans
+                if _verified_client(user)
+                and _eligible_upgrade(
+                    plan,
+                    current,
+                    account.provisioned_disk_mb,
+                    site_count,
+                    database_count,
+                )
+            ],
+            pending.get(account.id),
+        )
+        for account, current, site_count, database_count in db.execute(
+            _account_plan_query(user.id)
+            .where(Account.status == "active", Account.deletion_pending.is_(False))
+            .order_by(Account.id)
+        ).tuples()
+    ]
+
+
+def replacement_options(db: Session, user: User) -> tuple[Order, list[Plan]] | None:
+    if (
+        not _verified_client(user)
+        or db.scalar(
+            select(Account.id).where(Account.owner_user_id == user.id).limit(1)
+        )
+        is not None
+    ):
+        return None
+    latest = _latest_signup_order(db, user)
+    if latest is None:
+        return None
+    if latest.status in ("pending", "approved") and latest.confirmed_at is not None:
+        return latest, []
+    if not site_settings.signups_open(db) or not _can_replace_order(db, latest):
+        return None
+    return latest, [
+        plan for plan in plans.list_plans(db, public_only=True) if plan.max_sites >= 1
+    ]
+
+
+def _can_replace_order(db: Session, order: Order) -> bool:
+    return order.status == "rejected" or failed_retry_mode(db, order) == "edit"
+
+
+def _available_primary_domain(
+    db: Session, owner_id: int, domain: str, settings: Settings
+) -> str:
+    try:
+        normalized = sites.primary_domain(domain, settings)
+        return sites.check_primary_domain_available(db, owner_id, normalized, settings)
+    except sites.SiteNameReserved as exc:
+        raise OrderConflict(str(exc)) from None
+
+
+def _reviewed_plan(
+    db: Session, slug: str, revision: str, settings: Settings
+) -> tuple[Plan, plans.PlanSnapshot]:
+    plan = plans.find_public_plan(db, slug)
+    if plan is None:
+        raise OrderConflict("This plan is no longer available.")
+    snapshot = plans.PlanSnapshot.model_validate(plan)
+    if not compare_digest(
+        snapshot.signup_revision(settings.secret_key.get_secret_value()), revision
+    ):
+        raise OrderConflict("This plan changed. Refresh and review it again.")
+    return plan, snapshot
+
+
+def _new_client_order(
+    db: Session,
+    user: User,
+    snapshot: plans.PlanSnapshot,
+    domain: str,
+    ip: str,
+    *,
+    account_id: int | None = None,
+) -> Order:
+    order = Order(
+        user_id=user.id,
+        plan_id=snapshot.id,
+        plan_snapshot=snapshot.model_dump(),
+        primary_domain=domain,
+        upgrade_account_id=account_id,
+        confirmed_at=auth.utcnow(),
+    )
+    db.add(order)
+    db.flush()
+    action = (
+        "order.upgrade_requested"
+        if account_id is not None
+        else "order.replacement_requested"
+    )
+    audit(db, action, f"order:{order.id}", user_id=user.id, ip=ip)
+    return order
+
+
+def request_upgrade(
+    db: Session,
+    settings: Settings,
+    user: User,
+    *,
+    account_id: int,
+    slug: str,
+    revision: str,
+    ip: str,
+    authorize: Callable[[], None],
+) -> Order:
+    with write_transaction(db):
+        target = db.execute(
+            _account_plan_query(user.id).where(Account.id == account_id)
+        ).one_or_none()
+        if target is None:
+            raise OrderNotFound("Account not found.")
+        account, current, site_count, database_count = target
+        authorize()
+        if not _verified_client(user):
+            raise OrderForbidden("Verify your email before submitting an order.")
+        if account.lifecycle_status != "active":
+            raise OrderConflict("This account is unavailable for upgrades.")
+        if (
+            db.scalar(
+                _upgrade_orders(user.id).where(Order.upgrade_account_id == account.id)
+            )
+            is not None
+        ):
+            raise OrderConflict("This account already has a pending upgrade.")
+        plan, snapshot = _reviewed_plan(db, slug, revision, settings)
+        if not _eligible_upgrade(
+            plan, current, account.provisioned_disk_mb, site_count, database_count
+        ):
+            raise OrderConflict(
+                "This plan is unavailable as an upgrade for this account."
+            )
+        return _new_client_order(db, user, snapshot, "", ip, account_id=account.id)
+
+
+def request_replacement(
+    db: Session,
+    settings: Settings,
+    user: User,
+    *,
+    rejected_order_id: int,
+    slug: str,
+    revision: str,
+    domain: str,
+    ip: str,
+) -> Order:
+    identity = str(user.id)
+    # An exhausted budget needs no write lock. Recheck when reserving to
+    # serialize concurrent attempts, and commit before evaluating the order.
+    with db.begin():
+        auth.check_attempt(
+            db, "signup_replacement", "client", ip, identity, auth.utcnow()
+        )
+    with write_transaction(db):
+        auth.charge_attempt(
+            db, "signup_replacement", "client", ip, identity, auth.utcnow()
+        )
+    with write_transaction(db):
+        if not _verified_client(user):
+            raise OrderForbidden("Verify your email before submitting an order.")
+        if not site_settings.signups_open(db):
+            raise OrderForbidden("Signups are currently closed.")
+        latest = _latest_signup_order(db, user)
+        if (
+            latest is None
+            or latest.id != rejected_order_id
+            or not _can_replace_order(db, latest)
+            or db.scalar(
+                select(Account.id).where(Account.owner_user_id == user.id).limit(1)
+            )
+            is not None
+        ):
+            raise OrderConflict("You do not have an order eligible for replacement.")
+        plan, snapshot = _reviewed_plan(db, slug, revision, settings)
+        if plan.max_sites < 1:
+            raise OrderConflict("The plan must allow at least one site.")
+        domain = _available_primary_domain(db, user.id, domain, settings)
+        return _new_client_order(db, user, snapshot, domain, ip)
 
 
 def _signup_eligible(db: Session, user: User | None, order: Order | None) -> bool:
@@ -294,10 +556,12 @@ def _record_decision(
     note: str | None,
     user_id: int | None,
     ip: str | None,
+    *,
+    details: dict[str, object] | None = None,
 ) -> None:
     order.admin_note = note
     order.decided_at = auth.utcnow()
-    audit(db, action, f"order:{order.id}", user_id=user_id, ip=ip)
+    audit(db, action, f"order:{order.id}", user_id=user_id, ip=ip, details=details)
 
 
 def _account_name(db: Session, email: str) -> str:
@@ -320,17 +584,83 @@ def _confirmed_client(db: Session, order: Order) -> User:
     if order.confirmed_at is None:
         raise OrderConflict("The client must confirm the domain and plan by email.")
     user = db.get(User, order.user_id)
-    if (
-        user is None
-        or user.role != "client"
-        or user.status != "active"
-        or user.email_verified_at is None
-        or not user.email
-    ):
+    if user is None or not _verified_client(user):
         raise OrderConflict(
             "The order requires an active client with a verified email."
         )
     return user
+
+
+def _approve_upgrade(
+    db: Session, order: Order, note: str | None, user_id: int | None, ip: str | None
+) -> Job:
+    target = db.execute(
+        _account_plan_query(order.user_id).where(Account.id == order.upgrade_account_id)
+    ).one_or_none()
+    if target is None:
+        raise OrderConflict("The account no longer exists.")
+    account, current, site_count, database_count = target
+    # An unfinished hosting order needs its original plan to resume provisioning.
+    # Older jobs may only record the account ID in their result.
+    unfinished_provisioning = (
+        select(Job.id)
+        .join(Order, Order.id == Job.params["order_id"].as_integer())
+        .where(
+            Order.user_id == account.owner_user_id,
+            Order.upgrade_account_id.is_(None),
+            Order.status.in_(("approved", "failed")),
+            Job.kind == PROVISION,
+            or_(
+                Job.account_id == account.id,
+                Job.params["account_id"].as_integer() == account.id,
+                Job.result["account_id"].as_integer() == account.id,
+            ),
+        )
+        .exists()
+    )
+    if db.scalar(select(unfinished_provisioning)):
+        raise OrderConflict(
+            "Finish provisioning the original hosting order before approving this upgrade."
+        )
+    plan = db.get(Plan, order.plan_id) if order.plan_id is not None else None
+    if (
+        account.lifecycle_status != "active"
+        or plan is None
+        or not _eligible_upgrade(
+            plan, current, account.provisioned_disk_mb, site_count, database_count
+        )
+        or plans.PlanSnapshot.model_validate(plan).model_dump() != order.plan_snapshot
+    ):
+        raise OrderConflict(
+            "This upgrade is no longer eligible. Reject this order so the client can review new options."
+        )
+
+    # Plan assignment is a database-only operation, as in admin account edits.
+    # Commit the account, order, and job receipt together.
+    account.plan_id = plan.id
+    order.status = "provisioned"
+    _record_decision(db, order, "order.upgrade_approve", note, user_id, ip)
+    audit(
+        db,
+        "account.update",
+        f"account:{account.id}",
+        user_id=user_id,
+        ip=ip,
+        details={"previous_plan_id": current.id, "plan_id": plan.id},
+    )
+    _queue_notice(db, order, "order_approved")
+    job = Job(
+        kind="order.upgrade",
+        params={"order_id": order.id},
+        account_id=account.id,
+        status="ok",
+        result={"account_id": account.id},
+        finished_at=auth.utcnow(),
+    )
+    db.add(job)
+    db.flush()
+    audit(db, "job.ok", f"job:{job.id}", user_id=user_id, ip=ip)
+    return job
 
 
 def approve(
@@ -340,17 +670,44 @@ def approve(
     note: str | None,
     user_id: int | None,
     ip: str | None,
+    *,
+    settings: Settings,
+    primary_domain: str | None = None,
+    authorize_provisioning: Callable[[], None],
 ) -> Job:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)
         if order.status not in ("pending", "failed"):
             raise OrderConflict("This order has already been decided.")
+        if primary_domain is not None and (
+            order.status != "failed" or order.upgrade_account_id is not None
+        ):
+            raise OrderConflict("Only a failed hosting order's domain can be edited.")
         user = _confirmed_client(db, order)
         if order.plan_id is None:
             raise OrderConflict("The order's plan no longer exists.")
+        if order.upgrade_account_id is not None:
+            return _approve_upgrade(db, order, note, user_id, ip)
+        authorize_provisioning()
         assert user.email is not None
+        details: dict[str, object] | None = None
         if order.status == "failed":
-            request = _retry_request(db, order, user_id, ip)
+            request = _failed_request(db, order).model_copy(
+                update={"approver_id": user_id, "ip": ip}
+            )
+            if primary_domain is not None:
+                if not _can_abandon_provisioning(db, request):
+                    raise OrderConflict(
+                        "Resume provisioning with the original domain to reconcile the account."
+                    )
+                domain = _available_primary_domain(
+                    db, order.user_id, primary_domain, settings
+                )
+                details = {
+                    "previous_domain": order.primary_domain,
+                    "primary_domain": domain,
+                }
+                order.primary_domain = domain
             action = "order.retry"
             if note is None:
                 note = order.admin_note
@@ -364,13 +721,18 @@ def approve(
             action = "order.approve"
         order.status = "approved"
         order.provision_error = None
-        _record_decision(db, order, action, note, user_id, ip)
+        _record_decision(db, order, action, note, user_id, ip, details=details)
         return jobs.enqueue(db, PROVISION, request.model_dump(), user_id=user_id, ip=ip)
 
 
-def _retry_request(
-    db: Session, order: Order, user_id: int | None, ip: str | None
-) -> ProvisionRequest:
+def _failed_request(db: Session, order: Order) -> ProvisionRequest:
+    newer_order = select(Order.id).where(
+        Order.user_id == order.user_id,
+        Order.upgrade_account_id.is_(None),
+        Order.id > order.id,
+    )
+    if db.scalar(newer_order.limit(1)) is not None:
+        raise OrderConflict("A newer hosting order has replaced this order.")
     previous = db.scalar(
         select(Job)
         .where(Job.kind == PROVISION, Job.params["order_id"].as_integer() == order.id)
@@ -402,13 +764,26 @@ def _retry_request(
                         "The recorded account reservation no longer matches the order."
                     )
                 account_id = pending.account_id
-    return ProvisionRequest(
-        order_id=order.id,
-        approver_id=user_id,
-        ip=ip,
-        username=request.username,
-        account_id=account_id,
+    return request.model_copy(update={"account_id": account_id})
+
+
+def _can_abandon_provisioning(db: Session, request: ProvisionRequest) -> bool:
+    return (
+        request.account_id is None
+        and db.get(PendingAccountCreate, request.username) is None
+        and db.scalar(select(Account.id).where(Account.username == request.username))
+        is None
     )
+
+
+def failed_retry_mode(db: Session, order: Order) -> Literal["edit", "resume"] | None:
+    if order.status != "failed" or order.upgrade_account_id is not None:
+        return None
+    try:
+        request = _failed_request(db, order)
+    except OrderConflict:
+        return None
+    return "edit" if _can_abandon_provisioning(db, request) else "resume"
 
 
 def reject(
@@ -421,7 +796,12 @@ def reject(
 ) -> None:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)
-        if order.status != "pending":
+        if order.status == "failed" and order.upgrade_account_id is None:
+            if not _can_abandon_provisioning(db, _failed_request(db, order)):
+                raise OrderConflict(
+                    "Resume provisioning to reconcile the account before rejecting this order."
+                )
+        elif order.status != "pending":
             raise OrderConflict("This order has already been decided.")
         order.status = "rejected"
         _record_decision(db, order, "order.reject", note, user_id, ip)
@@ -435,7 +815,12 @@ def _queue_notice(db: Session, order: Order, template: str) -> None:
             OutboxEmail(
                 to=user.email,
                 template=template,
-                context={"name": user.name, "primary_domain": order.primary_domain},
+                context={
+                    "name": user.name,
+                    "primary_domain": order.primary_domain,
+                    "upgrade_account_id": order.upgrade_account_id,
+                    "plan_name": order.plan_snapshot["name"],
+                },
             )
         )
 
