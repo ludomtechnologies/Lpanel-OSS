@@ -1,0 +1,4 @@
+Hello{% if name %} {{ name }}{% endif %},
+
+Your hosting order for {{ primary_domain }} was approved. Sign in to manage your hosting:
+{{ panel_url }}

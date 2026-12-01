@@ -215,6 +215,7 @@ class OutboxEmail(Base):
     status: Mapped[str] = mapped_column(server_default="queued", index=True)
     attempts: Mapped[int] = mapped_column(server_default="0")
     last_error: Mapped[str | None]
+    next_attempt_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )

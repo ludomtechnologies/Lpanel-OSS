@@ -252,7 +252,7 @@ Added in M12–M17:
 - [x] **T5.4 Jobs and audit log**
   A DB-backed job queue with an in-process asyncio worker (one worker, so jobs run serially), plus `GET /api/admin/jobs/{id}` (and a client-scoped equivalent). An `audit()` helper that every mutating service calls.
 
-- [ ] **T5.5 Mailer**
+- [x] **T5.5 Mailer**
   Sends mail through `LPANEL_SMTP_HOST:LPANEL_SMTP_PORT` (local Postfix) from `LPANEL_SMTP_FROM`, using the `outbox_emails` table with retries (exponential backoff, max 5). Jinja2 templates (HTML and text) for: verify email, password reset, order received, order approved (with panel URL `https://LPANEL_PANEL_DOMAIN/`), order rejected.
   *Done when:* tests use an in-process fake SMTP server, and `lpanel mail test --to X` exists for admins.
 
@@ -660,3 +660,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T5.4 review) P3 — Idle job polls take SQLite's write lock even when the queue is empty. Check for queued jobs with a read-only query before attempting the atomic claim.
 - (from T5.4 review) P3 — Give a completed job's result write a bounded retry window during graceful shutdown so a transient SQLite error does not discard the result.
 - (from T5.4 review) P3 — Bound the API shutdown wait for stuck job handlers while preserving exclusive worker ownership during cleanup.
+- (from T5.5, for T8.2/T8.3) Add panel pages at `/verify-email` and `/reset-password` that read the emailed `#token` fragment and submit it to the existing auth API with CSRF protection.
+- (from T5.5 review) P3 — A failed SQLite write after SMTP accepts a message can cause duplicate mail. Retry saving the delivery outcome while holding the worker lock before scheduling another delivery.
+- (from T5.5 review) P3 — A blank `LPANEL_SMTP_FROM` silently disables the worker while API requests can still queue mail. Report the configuration error when the worker starts.
+- (from T5.5 review) P3 — The mail diagnostic reads `lpanel.conf` while systemd also loads `secrets.env`. SMTP overrides in `secrets.env` can make the diagnostic test a different relay from the worker.
+- (from T5.5 review) **P2 — Existing administrators with non-ASCII mailbox names cannot recover their passwords by email.** I created an administrator using the `HEAD` implementation, queued a reset with the current code, and confirmed that the worker marked the message permanently failed before contacting SMTP. This also affects relays that support SMTPUTF8. Support delivery to existing addresses or provide a supported way to update them while retaining the administrator account. [admin.py:16](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/admin.py:16) · [mailer.py:59](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:59) · [mailer.py:210](/root/LPanel/lanes/api/LPanel-OSS/api/lpanel/services/mailer.py:210) · [RFC 6531](https://www.rfc-editor.org/rfc/rfc6531.html)
+- (from T5.5 review) **P3 — A malformed SMTP hostname can stop the worker and consume a delivery attempt.** I confirmed that a hostname with an overlong DNS label passes relay validation, raises an uncaught `UnicodeError`, and leaves the message in `sending`. Validate the hostname before claiming mail and report the same configuration error in the CLI diagnostic. [mailer.py:69](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:69) · [mailer.py:206](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:206) · [mailer.py:248](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/mailer.py:248)

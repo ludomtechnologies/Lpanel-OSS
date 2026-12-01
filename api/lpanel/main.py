@@ -16,6 +16,7 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client
 from lpanel.routers.dependencies import has_host
+from lpanel.services import mailer
 from lpanel.services.jobs import JobHandler, run_worker
 
 
@@ -33,11 +34,14 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop = asyncio.Event()
         worker = asyncio.create_task(run_worker(engine, database_path, handlers, stop))
+        mail_worker = asyncio.create_task(
+            mailer.run_worker(engine, database_path, settings, stop)
+        )
         try:
             yield
         finally:
             stop.set()
-            await worker
+            await asyncio.gather(worker, mail_worker)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
