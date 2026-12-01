@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::{
     account::{config_error, ready_account, site_owner},
-    command::Command,
+    command::{Command, CommandRunner},
     config_txn::{ConfigGuard, ConfigTxn},
     fs_root::{FsRoot, Owner, SiteDocroot},
     operations::{Operations, timed_out},
@@ -184,7 +184,15 @@ pub(crate) enum Action {
     Create,
     Delete,
     Inspect,
+    PhpPool,
     SetPhp,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PoolChanges {
+    Preserve,
+    Reload,
+    Restart,
 }
 
 pub(crate) async fn dispatch(
@@ -205,8 +213,25 @@ async fn dispatch_with_env(
 ) -> Result<Value, ResponseError> {
     let mut params = params.clone();
     let dispatch_deadline = match action {
-        Action::Inspect => None,
+        Action::Inspect | Action::PhpPool => None,
         _ => validate::take_dispatch_deadline(&mut params)?,
+    };
+    let preserve_php_pool = match action {
+        Action::Create | Action::Delete => validate::take_preserve_php_pool(&mut params)?,
+        _ => false,
+    };
+    let graceful_php = match action {
+        Action::Create | Action::Delete | Action::SetPhp => {
+            validate::take_graceful_php(&mut params)?
+        }
+        _ => false,
+    };
+    let pool_changes = if preserve_php_pool {
+        PoolChanges::Preserve
+    } else if graceful_php {
+        PoolChanges::Reload
+    } else {
+        PoolChanges::Restart
     };
     let fs = ops.fs.clone();
     let runner = ops.runner.clone();
@@ -221,6 +246,7 @@ async fn dispatch_with_env(
         // Inspect takes the same guard. Once a cutoff passes it can see the
         // settled result of all earlier attempts, including delayed requests.
         check_dispatch_deadline(dispatch_deadline)?;
+        let discovery_fs = fs.clone();
         let (txn, result) = tokio::task::spawn_blocking(move || {
             let passwd = fs.system_path("/etc/passwd");
             match action {
@@ -241,13 +267,14 @@ async fn dispatch_with_env(
                         params.user,
                         params.php,
                         params.request_id,
+                        pool_changes,
                         deadline,
                     )
                 }
                 Action::Delete => {
                     let (user, domain) = validate::site_delete_params(&params, &passwd)?;
                     let domain = validate::normalize_domain(domain)?;
-                    prepare_delete(&fs, user, &domain, deadline)
+                    prepare_delete(&fs, user, &domain, pool_changes, deadline)
                         .map(|(txn, result)| (Some(txn), result))
                 }
                 Action::Inspect => {
@@ -256,16 +283,37 @@ async fn dispatch_with_env(
                     reservations.check_available([domain.as_str()])?;
                     inspect(&fs, user, &domain, deadline).map(|result| (None, result))
                 }
+                Action::PhpPool => {
+                    let user = validate::account_state_params(&params, &passwd)?;
+                    let (_, suspended) = ready_account(&fs, user)?;
+                    if suspended {
+                        return Err(conflict("reactivate the account before creating a site"));
+                    }
+                    let pool = account_pool(&fs, user)?;
+                    if pool.as_ref().is_some_and(Pool::disabled) {
+                        return Err(conflict("the account's PHP-FPM pool is disabled"));
+                    }
+                    Ok((None, json!({"php": pool.map(|pool| pool.version)})))
+                }
                 Action::SetPhp => {
                     let (user, domain, php) =
                         validate::site_set_php_params(&params, &passwd, &fs.system_path(PHP_ROOT))?;
-                    let txn = prepare_php_switch(&fs, user, &domain, php, deadline)?;
+                    let txn = prepare_php_switch(&fs, user, &domain, php, graceful_php, deadline)?;
                     Ok((txn, json!({"php": php})))
                 }
             }
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
+        if matches!(action, Action::PhpPool) {
+            return active_php_version(
+                &discovery_fs,
+                runner.as_ref(),
+                result["php"].as_str(),
+                deadline,
+            )
+            .await;
+        }
         if let Some(txn) = txn {
             txn.apply_locked(&guard, runner.as_ref(), deadline, &recovery)
                 .await
@@ -275,6 +323,42 @@ async fn dispatch_with_env(
     })
     .await
     .map_err(|error| fs_error(error.into()))?
+}
+
+async fn active_php_version(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    existing_pool: Option<&str>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let mut versions = if let Some(version) = existing_pool {
+        vec![version.to_owned()]
+    } else {
+        validate::installed_php_versions(&fs.system_path(PHP_ROOT)).map_err(fs_error)?
+    };
+    versions.sort_by_cached_key(|version| {
+        version
+            .split_once('.')
+            .map(|(major, minor)| (major.parse::<u32>().ok(), minor.parse::<u32>().ok()))
+    });
+    for version in versions.into_iter().rev() {
+        if !php_binary_exists(fs, &version)? {
+            continue;
+        }
+        let command = php_command("is-active", &version);
+        let output = tokio::time::timeout_at(deadline, runner.run(&command))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(fs_error)?;
+        if output.status.success() && output.stdout == b"active\n" {
+            return Ok(json!({"php": version}));
+        }
+    }
+    Err(conflict(if existing_pool.is_some() {
+        "the account's PHP-FPM service is unavailable"
+    } else {
+        "no supported PHP-FPM service is active"
+    }))
 }
 
 fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
@@ -327,6 +411,7 @@ fn prepare_create(
     user: &str,
     php: &str,
     request_id: Option<&str>,
+    pool_changes: PoolChanges,
     deadline: Instant,
 ) -> Result<(Option<ConfigTxn>, Value), ResponseError> {
     let requested = unique_names(templates.names())?;
@@ -365,6 +450,9 @@ fn prepare_create(
     }
 
     let pool = account_pool(fs, user)?;
+    if pool_changes == PoolChanges::Preserve && pool.as_ref().is_none_or(Pool::disabled) {
+        return Err(php_pool_required());
+    }
     if pool.as_ref().is_some_and(|pool| pool.version != php) {
         return Err(conflict(
             "the account already has a pool for a different PHP version",
@@ -391,7 +479,7 @@ fn prepare_create(
         let pool = templates.render_pool()?;
         txn.stage(&pool.path, pool.contents, 0o644, agent)
             .map_err(fs_error)?;
-        add_php_apply(&mut txn, &pool.path, php)?;
+        add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
     }
     add_nginx_apply(&mut txn, &vhost.path, "reload")?;
     Ok((Some(txn), result))
@@ -401,11 +489,16 @@ fn prepare_delete(
     fs: &FsRoot,
     user: &str,
     domain: &str,
+    pool_changes: PoolChanges,
     deadline: Instant,
 ) -> Result<(ConfigTxn, Value), ResponseError> {
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
-    let pool = account_pool(fs, user)?;
+    let pool = if pool_changes == PoolChanges::Preserve {
+        None
+    } else {
+        account_pool(fs, user)?
+    };
     let shared_pool = vhosts.iter().any(|other| {
         other.owner.as_deref() == Some(user)
             && other.path != vhost.path
@@ -427,7 +520,7 @@ fn prepare_delete(
         if !pool.disabled() {
             // Package removal can leave the pool file behind without a validator.
             if php_binary_exists(fs, &pool.version)? {
-                add_php_apply(&mut txn, &pool.path, &pool.version)?;
+                add_php_apply(&mut txn, &pool.path, &pool.version, pool_changes)?;
             } else {
                 txn.check_uninstalled_php_pool(user, pool.version);
             }
@@ -441,6 +534,7 @@ fn prepare_php_switch(
     user: &str,
     domain: &str,
     php: &str,
+    graceful_php: bool,
     deadline: Instant,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
     let (_, suspended) = ready_account(fs, user)?;
@@ -463,6 +557,9 @@ fn prepare_php_switch(
     }
     let new = render_php_pool(user, php)?;
     let mut txn = ConfigTxn::new(fs.clone());
+    if graceful_php {
+        txn.require_active_services();
+    }
     if suspended {
         txn.stage(
             new.path.with_extension("off"),
@@ -895,9 +992,25 @@ pub(crate) fn nginx_command(operation: &str) -> Command {
     Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([operation, "nginx.service"])
 }
 
-fn add_php_apply(txn: &mut ConfigTxn, pool: &Path, php: &str) -> Result<(), ResponseError> {
+fn php_pool_required() -> ResponseError {
+    conflict(
+        "an administrator must provision the account's PHP-FPM pool before you can create a site",
+    )
+}
+
+fn add_php_apply(
+    txn: &mut ConfigTxn,
+    pool: &Path,
+    php: &str,
+    pool_changes: PoolChanges,
+) -> Result<(), ResponseError> {
     txn.test(php_test(php));
-    apply_php_pool(txn, pool, php, "restart", None)
+    if pool_changes == PoolChanges::Reload {
+        let probe = txn.stage_php_probe(php).map_err(fs_error)?;
+        apply_php_pool(txn, pool, php, "reload", probe.as_deref())
+    } else {
+        apply_php_pool(txn, pool, php, "restart", None)
+    }
 }
 
 pub(crate) fn php_test(php: &str) -> Command {

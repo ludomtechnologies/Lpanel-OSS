@@ -508,6 +508,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/sites/domain-assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Domain Assignment
+         * @description Grant or revoke client provisioning for an exact domain vetted by an administrator.
+         */
+        put: operations["set_domain_assignment_api_admin_sites_domain_assignments_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/system/info": {
         parameters: {
             query?: never;
@@ -753,8 +773,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Client Collection */
-        get: operations["client_collection_api_client_accounts_get"];
+        /** List Accounts */
+        get: operations["list_accounts_api_client_accounts_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -770,11 +790,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Client Collection */
-        get: operations["client_collection_api_client_databases_get"];
+        /** List Databases */
+        get: operations["list_databases_api_client_databases_get"];
         put?: never;
-        /** Create Client Database */
-        post: operations["create_client_database_api_client_databases_post"];
+        /** Create Database */
+        post: operations["create_database_api_client_databases_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -791,8 +811,8 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Client Site Or Database */
-        delete: operations["client_site_or_database_api_client_databases__id__delete"];
+        /** Delete Database */
+        delete: operations["delete_database_api_client_databases__id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -863,8 +883,8 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Edit Client Profile */
-        patch: operations["edit_client_profile_api_client_profile_patch"];
+        /** Update Profile */
+        patch: operations["update_profile_api_client_profile_patch"];
         trace?: never;
     };
     "/api/client/profile/password": {
@@ -876,8 +896,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Change Client Password */
-        post: operations["change_client_password_api_client_profile_password_post"];
+        /** Change Password */
+        post: operations["change_password_api_client_profile_password_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -891,11 +911,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Client Collection */
-        get: operations["client_collection_api_client_sites_get"];
+        /** List Sites */
+        get: operations["list_sites_api_client_sites_get"];
         put?: never;
-        /** Create Client Site */
-        post: operations["create_client_site_api_client_sites_post"];
+        /** Create Site */
+        post: operations["create_site_api_client_sites_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -912,11 +932,28 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Client Site Or Database */
-        delete: operations["client_site_or_database_api_client_sites__id__delete"];
+        /** Delete Site */
+        delete: operations["delete_site_api_client_sites__id__delete"];
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/php": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Site Php */
+        patch: operations["set_site_php_api_client_sites__id__php_patch"];
         trace?: never;
     };
     "/api/client/sites/{id}/ssl": {
@@ -928,8 +965,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Client Site Or Database */
-        post: operations["client_site_or_database_api_client_sites__id__ssl_post"];
+        /** Request Ssl */
+        post: operations["request_ssl_api_client_sites__id__ssl_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1211,7 +1248,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "active" | "suspended";
+            status: "active" | "suspended" | "deleting";
             /** Username */
             username: string;
         };
@@ -1273,6 +1310,11 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
             user: components["schemas"]["UserView"];
+        };
+        /** ClientQueuedJob */
+        ClientQueuedJob: {
+            /** Job Id */
+            job_id: string;
         };
         /** ClientSiteCreate */
         ClientSiteCreate: {
@@ -1428,6 +1470,15 @@ export interface components {
             password_reset_required: boolean;
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password") | null;
+        };
+        /** DomainAssignment */
+        DomainAssignment: {
+            /** Account Id */
+            account_id: number;
+            /** Approved */
+            approved: boolean;
+            /** Domain */
+            domain: string;
         };
         /** EmailRequest */
         EmailRequest: {
@@ -3307,6 +3358,37 @@ export interface operations {
             };
         };
     };
+    set_domain_assignment_api_admin_sites_domain_assignments_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainAssignment"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     system_info_api_admin_system_info_get: {
         parameters: {
             query?: never;
@@ -3681,7 +3763,7 @@ export interface operations {
             };
         };
     };
-    client_collection_api_client_accounts_get: {
+    list_accounts_api_client_accounts_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3701,7 +3783,7 @@ export interface operations {
             };
         };
     };
-    client_collection_api_client_databases_get: {
+    list_databases_api_client_databases_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3721,7 +3803,7 @@ export interface operations {
             };
         };
     };
-    create_client_database_api_client_databases_post: {
+    create_database_api_client_databases_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3743,6 +3825,15 @@ export interface operations {
                     "application/json": components["schemas"]["DatabaseCredential"];
                 };
             };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -3752,14 +3843,21 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
-    client_site_or_database_api_client_databases__id__delete: {
+    delete_database_api_client_databases__id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
             };
             cookie?: never;
         };
@@ -3780,6 +3878,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -3887,7 +3992,7 @@ export interface operations {
             };
         };
     };
-    edit_client_profile_api_client_profile_patch: {
+    update_profile_api_client_profile_patch: {
         parameters: {
             query?: never;
             header?: never;
@@ -3920,7 +4025,7 @@ export interface operations {
             };
         };
     };
-    change_client_password_api_client_profile_password_post: {
+    change_password_api_client_profile_password_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3951,7 +4056,7 @@ export interface operations {
             };
         };
     };
-    client_collection_api_client_sites_get: {
+    list_sites_api_client_sites_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3971,7 +4076,7 @@ export interface operations {
             };
         };
     };
-    create_client_site_api_client_sites_post: {
+    create_site_api_client_sites_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3993,6 +4098,22 @@ export interface operations {
                     "application/json": components["schemas"]["SiteView"];
                 };
             };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description An administrator must approve the exact domain. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -4002,14 +4123,21 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
-    client_site_or_database_api_client_sites__id__delete: {
+    delete_site_api_client_sites__id__delete: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
             };
             cookie?: never;
         };
@@ -4031,14 +4159,63 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
-    client_site_or_database_api_client_sites__id__ssl_post: {
+    set_site_php_api_client_sites__id__php_patch: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                id: number;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SitePhp"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    request_ssl_api_client_sites__id__ssl_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
             };
             cookie?: never;
         };
@@ -4050,7 +4227,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["QueuedJob"];
+                    "application/json": components["schemas"]["ClientQueuedJob"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -4061,6 +4247,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Certificate issuance limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

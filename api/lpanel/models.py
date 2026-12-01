@@ -196,6 +196,15 @@ class AccountCreateFence(Base):
     deadline_ns: Mapped[int]
 
 
+class SiteDomainAssignment(Base):
+    __tablename__ = "site_domain_assignments"
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    domain: Mapped[str] = mapped_column(primary_key=True)
+
+
 class Site(Base):
     __tablename__ = "sites"
 
@@ -351,6 +360,16 @@ class OutboxEmail(Base):
         server_default=func.current_timestamp()
     )
     sent_at: Mapped[datetime | None]
+
+
+class ClientOperationBudget(Base):
+    __tablename__ = "client_operation_budgets"
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    operation: Mapped[str] = mapped_column(primary_key=True)
+    attempts: Mapped[list[float]] = mapped_column(JSON)
 
 
 class AuditLog(Base):

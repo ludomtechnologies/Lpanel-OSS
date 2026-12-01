@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -9,9 +9,9 @@ use std::{
 
 use super::{
     Command, ConfigError, ConfigTxn, FsRoot, Journal, JournalCommand, JournalService, Owner,
-    RecoveryReport, record_service_error, run_before_deadline,
+    RecoveryReport, record_service_error, recovery_validators, run_before_deadline,
     unix_listener::{ListenerInventory, listener_inventory},
-    wait_for_service,
+    wait_for_service, with_rollback,
 };
 use crate::{command::CommandRunner, operations::systemd_job_pending};
 use tokio::{
@@ -37,9 +37,16 @@ pub(super) fn probe_config_path(version: &str) -> PathBuf {
         .join("fpm/pool.d/lpanel-probe.conf")
 }
 
-fn probe_contents(version: &str) -> String {
+fn probe_contents(version: &str, graceful: bool) -> String {
+    // This file is included by the master configuration. A global setting
+    // must precede the pool section, and survives deletion of customer pools.
+    let global = if graceful {
+        "[global]\nprocess_control_timeout = 5s\n"
+    } else {
+        ""
+    };
     format!(
-        "; managed-by: lpanel\n[lpanel-probe]\nuser = nobody\ngroup = nogroup\n\
+        "; managed-by: lpanel\n{global}[lpanel-probe]\nuser = nobody\ngroup = nogroup\n\
          listen = {PROBE_DIR}/{version}.sock\nlisten.owner = root\nlisten.group = root\nlisten.mode = 0600\n\
          pm = static\npm.max_children = 1\nping.path = /lpanel-ping\nping.response = lpanel-ready\n"
     )
@@ -65,9 +72,16 @@ impl ConfigTxn {
     pub(crate) fn stage_php_probe(&mut self, version: &str) -> io::Result<Option<PathBuf>> {
         let path = probe_config_path(version);
         if has_probe_config(&self.fs, &path)? {
-            return Ok(None);
+            let mut existing = Vec::new();
+            self.fs
+                .open_trusted_file(&path, 0o022)?
+                .take(4096)
+                .read_to_end(&mut existing)?;
+            if existing != probe_contents(version, false).as_bytes() {
+                return Ok(None);
+            }
         }
-        self.stage(&path, probe_contents(version), 0o644, probe_owner())?;
+        self.stage(&path, probe_contents(version, true), 0o644, probe_owner())?;
         Ok(Some(path))
     }
 }
@@ -94,9 +108,13 @@ impl JournalService {
         runner: &dyn CommandRunner,
         user: &str,
         destination: bool,
+        require_active: bool,
         deadline: Instant,
     ) -> Result<(), ConfigError> {
         let pid = self.php_master(runner, deadline).await?;
+        if require_active && pid.is_none() {
+            return Err(ConfigError::ServiceInactive(self.unit.clone()));
+        }
         if destination {
             let pid = self.load_php(fs, runner, pid, deadline).await?;
             return self
@@ -118,6 +136,49 @@ impl JournalService {
         Ok(())
     }
 
+    pub(super) async fn apply_site_php_reload(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        (pool, user): (&Path, &str),
+        require_active: bool,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        if let Some(pid) = self.php_master(runner, deadline).await? {
+            self.reload_php(fs, runner, pid, deadline).await?;
+            self.verify_site_php_pool(fs, runner, pool, user, pid, deadline)
+                .await
+        } else if require_active || self.was_active == Some(true) {
+            Err(ConfigError::ServiceInactive(self.unit.clone()))
+        } else {
+            verify_php_listener(fs, user, Listener::AvailableTo(None), deadline).await
+        }
+    }
+
+    async fn verify_site_php_pool(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        pool: &Path,
+        user: &str,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
+        let present = fs.path_exists(pool).map_err(|source| ConfigError::File {
+            action: "check PHP-FPM pool",
+            path: pool.to_owned(),
+            source,
+        })?;
+        if present {
+            self.verify_php_pool_ready(fs, runner, user, pid, deadline)
+                .await
+        } else {
+            verify_php_listener(fs, user, Listener::AvailableTo(None), deadline).await?;
+            self.verify_php_service_ready(fs, runner, pid, deadline)
+                .await
+        }
+    }
+
     async fn verify_php_pool_ready(
         &self,
         fs: &FsRoot,
@@ -127,6 +188,17 @@ impl JournalService {
         deadline: Instant,
     ) -> Result<(), ConfigError> {
         verify_php_listener(fs, user, Listener::ServingFrom(pid), deadline).await?;
+        self.verify_php_service_ready(fs, runner, pid, deadline)
+            .await
+    }
+
+    async fn verify_php_service_ready(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<(), ConfigError> {
         self.verify_php_probe(fs, pid, deadline).await?;
         if self.php_master(runner, deadline).await? != Some(pid) {
             return Err(ConfigError::PhpReloadUnconfirmed(self.unit.clone()));
@@ -265,11 +337,61 @@ impl JournalService {
         }
     }
 
+    pub(super) async fn restore_site_php_reload(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+        (journal_path, journal): (&Path, &Journal),
+        (pool, user): (&Path, &str),
+    ) -> Result<(), ConfigError> {
+        let master = self
+            .settle_for_restore(|deadline| self.php_master(runner, deadline))
+            .await?;
+        let deadline = Instant::now() + self.timeout;
+        // Reload cannot start a unit. If a service starts independently
+        // during recovery, reload its restored configuration and leave it up.
+        if master.is_none() && self.was_active != Some(true) {
+            return verify_php_listener(fs, user, Listener::AvailableTo(None), deadline).await;
+        }
+        let version = php_service_version(&self.unit)
+            .ok_or(ConfigError::MissingCommand("PHP-FPM probe version"))?;
+        let validator = recovery_validators(journal)
+            .into_iter()
+            .find(|command| command.program == format!("/usr/sbin/php-fpm{version}").as_str())
+            .ok_or(ConfigError::MissingCommand("restored PHP-FPM config test"))?;
+        self.with_restored_probe(fs, journal_path, async {
+            run_before_deadline(runner, &validator, "restored config test", deadline).await?;
+            let verify =
+                |pid, deadline| self.verify_site_php_pool(fs, runner, pool, user, pid, deadline);
+            let restored = async {
+                let pid = self.load_php(fs, runner, master, deadline).await?;
+                verify(pid, deadline).await
+            }
+            .await;
+            if let Err(error) = restored {
+                if master.is_some()
+                    && self.was_active == Some(true)
+                    && self
+                        .settle_for_restore(|deadline| self.php_master(runner, deadline))
+                        .await?
+                        .is_none()
+                {
+                    let deadline = Instant::now() + self.timeout;
+                    let pid = self.load_php(fs, runner, None, deadline).await?;
+                    return verify(pid, deadline).await;
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn restore_php_pool(
         &self,
         fs: &FsRoot,
         runner: &dyn CommandRunner,
-        validator: &JournalCommand,
+        (journal_path, validator): (&Path, &JournalCommand),
         user: &str,
         destination: bool,
     ) -> Result<(), ConfigError> {
@@ -296,53 +418,80 @@ impl JournalService {
         if !destination {
             verify_php_listener(fs, user, Listener::AvailableTo(pid), deadline).await?;
         }
-        // Older switch journals may predate the probe. Seed it before
-        // validating and applying the restored configuration.
+        self.with_restored_probe(fs, journal_path, async {
+            run_before_deadline(
+                runner,
+                &validator.command(),
+                "restored config test",
+                deadline,
+            )
+            .await?;
+            let pid = self.load_php(fs, runner, pid, deadline).await?;
+            if destination {
+                verify_php_listener(fs, user, Listener::ReleasedBy(pid), deadline).await?;
+                self.verify_php_probe(fs, pid, deadline).await
+            } else {
+                self.verify_php_pool_ready(fs, runner, user, pid, deadline)
+                    .await
+            }
+        })
+        .await
+    }
+
+    async fn with_restored_probe(
+        &self,
+        fs: &FsRoot,
+        journal_path: &Path,
+        recover: impl Future<Output = Result<(), ConfigError>>,
+    ) -> Result<(), ConfigError> {
+        // Older journals may predate the probe.
         let version = php_service_version(&self.unit)
             .ok_or(ConfigError::MissingCommand("PHP-FPM probe version"))?;
         let path = probe_config_path(version);
-        let created = has_probe_config(fs, &path)
-            .and_then(|exists| {
-                if !exists {
-                    fs.write_atomic(
-                        &path,
-                        probe_contents(version).as_bytes(),
-                        0o644,
-                        probe_owner(),
-                    )?;
-                }
-                Ok(!exists)
-            })
-            .map_err(|source| ConfigError::File {
-                action: "prepare PHP-FPM probe for recovery",
-                path: path.clone(),
-                source,
-            })?;
-        if let Err(error) = run_before_deadline(
-            runner,
-            &validator.command(),
-            "restored config test",
-            deadline,
-        )
-        .await
+        let file_error = |action, source| ConfigError::File {
+            action,
+            path: path.clone(),
+            source,
+        };
+        if has_probe_config(fs, &path)
+            .map_err(|source| file_error("check PHP-FPM recovery probe", source))?
         {
-            if created {
-                fs.remove_file(&path).map_err(|source| ConfigError::File {
-                    action: "remove unvalidated PHP-FPM probe",
-                    path,
-                    source,
-                })?;
-            }
-            return Err(error);
+            return recover.await;
         }
-        let pid = self.load_php(fs, runner, pid, deadline).await?;
-        if destination {
-            verify_php_listener(fs, user, Listener::ReleasedBy(pid), deadline).await?;
-            self.verify_php_probe(fs, pid, deadline).await
+        let mut journal = Journal::load(fs, journal_path)?;
+        let backup = if let Some(backup) = journal
+            .recovery_php_probes
+            .iter()
+            .find(|backup| backup.path() == path)
+        {
+            backup.clone()
         } else {
-            self.verify_php_pool_ready(fs, runner, user, pid, deadline)
-                .await
+            let backup = fs
+                .plan_backup(&path)
+                .map_err(|source| file_error("plan PHP-FPM recovery probe", source))?;
+            journal.recovery_php_probes.push(backup.clone());
+            journal.store(fs, journal_path)?;
+            backup
+        };
+        fs.copy_backup(&backup)
+            .map_err(|source| file_error("back up PHP-FPM recovery probe", source))?;
+        let result = async {
+            fs.write_backed_up(
+                &backup,
+                probe_contents(version, true).as_bytes(),
+                0o644,
+                probe_owner(),
+            )
+            .map_err(|source| file_error("write PHP-FPM recovery probe", source))?;
+            recover.await
         }
+        .await;
+        result.map_err(|error| {
+            let rollback = fs
+                .restore_backup(&backup)
+                .map_err(|source| file_error("restore PHP-FPM recovery probe", source));
+            with_rollback(error, rollback.err().into_iter().collect())
+        })
     }
 }
 
@@ -545,6 +694,7 @@ fn is_ping_response(stdout: &[u8]) -> bool {
 
 pub(super) async fn restore_php_switch(
     fs: &FsRoot,
+    journal_path: &Path,
     runner: &dyn CommandRunner,
     journal: &Journal,
     failures: &[ConfigError],
@@ -579,7 +729,7 @@ pub(super) async fn restore_php_switch(
             .restore_php_pool(
                 fs,
                 runner,
-                &validators[validator_index],
+                (journal_path, &validators[validator_index]),
                 user,
                 validator_index == 0,
             )
@@ -664,6 +814,12 @@ mod tests {
         let pool = root.path().join("etc/php/8.3/fpm/pool.d/lp-alice.conf");
         fs::create_dir_all(pool.parent().unwrap()).unwrap();
         fs::write(pool, []).unwrap();
+        fs.private_directory(Path::new(PROBE_DIR)).unwrap();
+        fs::write(
+            root.path().join("etc/php/8.3/fpm/pool.d/lpanel-probe.conf"),
+            probe_contents("8.3", true),
+        )
+        .unwrap();
         let timeout = Duration::from_millis(250);
         let service = JournalService {
             program: b"/usr/bin/systemctl".to_vec(),
@@ -695,7 +851,13 @@ mod tests {
         runner.services.leave_next_php_probe_unresponsive("8.3");
 
         let error = service
-            .restore_php_pool(&fs, &runner, &validator, "alice", false)
+            .restore_php_pool(
+                &fs,
+                &runner,
+                (Path::new("unused"), &validator),
+                "alice",
+                false,
+            )
             .await
             .unwrap_err();
 

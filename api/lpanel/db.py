@@ -77,12 +77,14 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
     if len(heads) != 1:
         return
 
-    # The account and settings lanes used revision IDs shared with other lanes.
+    # Parallel lanes used revision IDs that were already assigned on merge.
     revision = heads[0]
     if revision in {"0005", "0006"}:
         lane_table = "account_id_sequence"
     elif revision == "0007":
         lane_table = "settings"
+    elif revision == "0013":
+        lane_table = "site_domain_assignments"
     else:
         return
 

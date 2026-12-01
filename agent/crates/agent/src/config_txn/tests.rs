@@ -504,6 +504,121 @@ fn command(program: &str, args: &[&str]) -> Command {
     Command::new(program, TIMEOUT).args(args.iter().copied())
 }
 
+#[tokio::test]
+async fn legacy_site_reload_recovery_starts_a_failed_unit_and_requires_a_fastcgi_reply() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage_removal(PHP).unwrap();
+    txn.stage(HOSTED_SITE, b"candidate", 0o644, fixture.owner)
+        .unwrap();
+    txn.test(crate::site::php_test("8.3"));
+    txn.test(command("/usr/sbin/nginx", &["-t"]));
+    txn.apply_php_pool(
+        crate::site::php_command("reload", "8.3"),
+        Path::new(PHP),
+        None,
+    )
+    .unwrap();
+    txn.reload_for(crate::site::nginx_command("reload"), [HOSTED_SITE])
+        .unwrap();
+    txn.set_service_timeout(Duration::from_millis(500));
+    let fs = &fixture.fs;
+    let mut journal = plan_journal(
+        fs,
+        &txn.files,
+        &txn.reloads,
+        &txn.tests,
+        JournalEffects::default(),
+        deadline(),
+    )
+    .unwrap();
+    let path = fs
+        .create_journal(&journal.encode(fs, Path::new(JOURNAL_DIR)).unwrap(), false)
+        .unwrap();
+    journal = install(
+        fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    for service in journal.services.iter_mut().flatten() {
+        service.was_active = Some(!service.is_nginx());
+    }
+    journal.reloads_started = Some(1);
+    journal.store(fs, &path).unwrap();
+    assert!(!fixture.path(PHP).exists());
+
+    let state = |properties: &str| Output {
+        stdout: properties.as_bytes().to_vec(),
+        ..output(0)
+    };
+    let active = state(&format!(
+        "Job=\nActiveState=active\nMainPID={}\nType=notify\nNotifyAccess=main\n",
+        std::process::id()
+    ));
+    let failed = state("Job=\nActiveState=failed\nMainPID=0\n");
+    let inactive_nginx = state("Job=\nActiveState=inactive\n");
+    let runner = Arc::new(HostedRunner::new(
+        fixture.dir.path(),
+        [
+            output(0), // restored nginx validation
+            failed,
+            output(0), // restored PHP validation
+            output(0), // start the previously active PHP service
+            active.clone(),
+            inactive_nginx.clone(),
+            output(0),
+            active.clone(),
+            output(0),
+            output(0), // reload PHP with a working probe
+            active.clone(),
+            active,
+            inactive_nginx,
+        ],
+    ));
+    fs::write(
+        fixture.path(&format!("/proc/{}/maps", std::process::id())),
+        b"master address space",
+    )
+    .unwrap();
+    runner.services.leave_next_php_probe_unresponsive("8.3");
+
+    let report = recover(fs.clone(), runner.clone()).await;
+    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), OLD_PHP);
+    assert_eq!(runner.services.php_version().as_deref(), Some("8.3"));
+    assert_eq!(report.service_errors.len(), 1, "{report:?}");
+    assert!(
+        report.service_errors[0]
+            .message
+            .contains("serving FastCGI pings")
+    );
+    assert!(
+        !fixture
+            .path("/etc/php/8.3/fpm/pool.d/lpanel-probe.conf")
+            .exists()
+    );
+    assert_eq!(fs.journals().unwrap(), std::slice::from_ref(&path));
+    let retained = Journal::load(fs, &path).unwrap();
+    assert_eq!(retained.recovery_php_probes.len(), 1);
+
+    let report = recover(fs.clone(), runner.clone()).await;
+    assert!(report.service_errors.is_empty(), "{report:?}");
+    assert!(fs.journals().unwrap().is_empty());
+    let calls = runner.calls();
+    let actions: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call.args.as_slice() {
+            [action, unit] if unit == "php8.3-fpm.service" => action.to_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, ["start", "reload"]);
+}
+
 fn output(code: i32) -> Output {
     Output {
         status: ExitStatus::from_raw(code << 8),
@@ -1855,19 +1970,22 @@ fn recovers_legacy_backup_paths_and_keeps_new_snapshots_in_agent_state() {
     assert!(new_path.starts_with(CONFIG_BACKUPS));
     let legacy_path = new_path.replacen(CONFIG_BACKUPS, "/var/lib/lpanel/backups/config", 1);
     let legacy = fixture.path(&legacy_path);
-    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    fs::rename(fixture.path(new_path), legacy).unwrap();
+    fixture
+        .fs
+        .private_directory(Path::new(&legacy_path).parent().unwrap())
+        .unwrap();
+    fs::rename(fixture.path(new_path), &legacy).unwrap();
     record["previous"] = serde_json::json!(legacy_path);
     let fields = record.as_object_mut().unwrap();
     fields.remove("root_identity");
     fields.remove("root_filesystem");
     fields.remove("directory_filesystem");
     fs::write(fixture.path(NGINX), b"interrupted").unwrap();
-    fixture
-        .fs
-        .restore(serde_json::from_value(record).unwrap())
-        .unwrap();
+    let backup = serde_json::from_value(record).unwrap();
+    fixture.fs.restore_backup(&backup).unwrap();
     fixture.assert_restored();
+    fixture.fs.discard_backup(&backup).unwrap();
+    assert!(!legacy.parent().unwrap().exists());
 }
 
 #[test]
@@ -2322,16 +2440,28 @@ fn committed(fixture: &Fixture) -> (PathBuf, Journal) {
 
 #[tokio::test]
 async fn startup_deletes_a_committed_journal_and_keeps_the_successful_transaction() {
-    let fixture = Fixture::new();
-    let (path, _) = committed(&fixture);
-    let runner = Arc::new(FakeRunner::default());
-    let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
-    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
-    assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
-    assert_eq!(fs::read(fixture.path(NEW_SITE)).unwrap(), b"new site");
-    assert!(runner.calls().is_empty());
-    assert!(!fixture.path(path.to_str().unwrap()).exists());
-    assert_serves(&fixture, report, "ok").await;
+    for extension in ["json", COMMIT_GUARD_EXTENSION] {
+        let fixture = Fixture::new();
+        let (path, _) = committed(&fixture);
+        let committed_path = path.with_extension(extension);
+        fs::rename(
+            fixture.path(path.to_str().unwrap()),
+            fixture.path(committed_path.to_str().unwrap()),
+        )
+        .unwrap();
+        let runner = Arc::new(FakeRunner::default());
+        let report = recover(FsRoot::new(fixture.dir.path()).unwrap(), runner.clone()).await;
+        assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+        assert_eq!(fs::read(fixture.path(PHP)).unwrap(), b"new PHP");
+        assert_eq!(fs::read(fixture.path(NEW_SITE)).unwrap(), b"new site");
+        assert!(runner.calls().is_empty());
+        assert!(fixture.fs.journals().unwrap().is_empty());
+        assert_eq!(
+            fs::read_dir(fixture.path(CONFIG_BACKUPS)).unwrap().count(),
+            0
+        );
+        assert_serves(&fixture, report, "ok").await;
+    }
 }
 
 #[tokio::test]

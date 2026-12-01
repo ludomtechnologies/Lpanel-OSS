@@ -1,0 +1,50 @@
+from math import ceil
+from time import time
+from typing import Literal
+
+from sqlalchemy.orm import Session
+
+from lpanel.models import ClientOperationBudget
+
+Operation = Literal["sites", "databases", "php"]
+# (rolling window in seconds, maximum dispatches)
+LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
+    "sites": ((60, 4), (3600, 12)),
+    "databases": ((60, 4), (3600, 12)),
+    "php": ((60, 2), (3600, 4)),
+}
+
+
+class RateLimited(Exception):
+    def __init__(self, message: str, retry_after: int) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def reserve(db: Session, account_id: int, operation: Operation) -> None:
+    """Reserve an attempt inside the caller's SQLite write transaction."""
+    now = time()
+    limits = LIMITS[operation]
+    budget = db.get(ClientOperationBudget, (account_id, operation))
+    cutoff = now - max(window for window, _ in limits)
+    recent = sorted(
+        attempt for attempt in (budget.attempts if budget else []) if attempt > cutoff
+    )
+    retry_at = now
+    for window, limit in limits:
+        in_window = [attempt for attempt in recent if attempt > now - window]
+        if len(in_window) >= limit:
+            retry_at = max(retry_at, in_window[-limit] + window)
+    if retry_at > now:
+        raise RateLimited(
+            "Shared-resource operation limit reached. Retry later.",
+            ceil(retry_at - now),
+        )
+    if budget is None:
+        db.add(
+            ClientOperationBudget(
+                account_id=account_id, operation=operation, attempts=[now]
+            )
+        )
+    else:
+        budget.attempts = [*recent, now]

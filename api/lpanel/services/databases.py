@@ -22,8 +22,8 @@ from lpanel.agent import (
     AgentValidationError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Database
-from lpanel.services import accounts
+from lpanel.models import Account, Database
+from lpanel.services import accounts, client_budgets
 from lpanel.services.audit import audit
 
 _SUFFIX = re.compile(r"[a-z0-9]{1,16}")
@@ -54,14 +54,23 @@ def get(db: Session, database_id: int) -> Database:
 
 
 @contextmanager
-def _lock_database(db: Session, database_path: Path, database_id: int) -> Iterator[int]:
+def _lock_database(
+    db: Session,
+    database_path: Path,
+    database_id: int,
+    *,
+    owner_user_id: int | None = None,
+) -> Iterator[int]:
     with db.begin():
-        account_id = db.scalar(
-            select(Database.account_id).where(Database.id == database_id)
-        )
+        query = select(Database.account_id).where(Database.id == database_id)
+        if owner_user_id is not None:
+            query = query.join(Account).where(Account.owner_user_id == owner_user_id)
+        account_id = db.scalar(query)
         if account_id is None:
             raise DatabaseNotFound("Database not found.")
-    with accounts.lock_existing(db, database_path, account_id):
+    with accounts.lock_existing(
+        db, database_path, account_id, owner_user_id=owner_user_id
+    ):
         yield account_id
 
 
@@ -211,12 +220,15 @@ def create(
     secret_key: str,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> tuple[Database, str | None]:
     _check_password(password)
     generated = password is None
-    with accounts.lock_existing(db, database_path, account_id):
+    with accounts.lock_existing(
+        db, database_path, account_id, owner_user_id=owner_user_id
+    ):
         with write_transaction(db):
-            account = accounts.get(db, account_id)
+            account = accounts.get(db, account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             if account.status == "suspended":
                 raise DatabaseConflict("Reactivate the account to create a database.")
@@ -252,6 +264,12 @@ def create(
                     nonce = stored_nonce
                 request_id = _create_request_id(previous)
             else:
+                if owner_user_id is not None and not accounts.has_capacity(
+                    db, account_id, Database
+                ):
+                    raise DatabaseConflict(
+                        "The account has reached its plan's database limit."
+                    )
                 database = Database(account_id=account_id, name=name, db_user=db_user)
                 db.add(database)
                 previous = None
@@ -272,6 +290,8 @@ def create(
             _record_operation(
                 database, "create", agent, nonce=nonce, request_id=request_id
             )
+            if owner_user_id is not None:
+                client_budgets.reserve(db, account_id, "databases")
             db.flush()
             _audit(db, database, "create_requested", user_id, ip)
 
@@ -361,16 +381,21 @@ def delete(
     database_path: Path,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> None:
-    with _lock_database(db, database_path, database_id) as account_id:
+    with _lock_database(
+        db, database_path, database_id, owner_user_id=owner_user_id
+    ) as account_id:
         with write_transaction(db):
             database = get(db, database_id)
-            account = accounts.get(db, account_id)
+            account = accounts.get(db, account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             username = account.username
             previous = database.pending_operation
             request_id = _create_request_id(previous) if previous is not None else None
             _record_operation(database, "delete", agent, request_id=request_id)
+            if owner_user_id is not None:
+                client_budgets.reserve(db, account_id, "databases")
             _audit(db, database, "delete_requested", user_id, ip)
 
         _apply(db, agent, database, "delete", username, previous=previous)

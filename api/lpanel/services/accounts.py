@@ -11,6 +11,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.selectable import ScalarSelect
 
 from lpanel.agent import (
     BOOT_ID_PATH,
@@ -50,11 +51,46 @@ def list_accounts(db: Session) -> Sequence[Account]:
     return db.scalars(select(Account).order_by(Account.id)).all()
 
 
-def get(db: Session, account_id: int) -> Account:
-    account = db.get(Account, account_id)
+def get(db: Session, account_id: int, *, owner_user_id: int | None = None) -> Account:
+    if owner_user_id is None:
+        account = db.get(Account, account_id)
+    else:
+        account = db.scalar(
+            select(Account)
+            .where(Account.id == account_id, Account.owner_user_id == owner_user_id)
+            .execution_options(populate_existing=True)
+        )
     if account is None:
         raise AccountNotFound("Account not found.")
     return account
+
+
+def resource_count(resource: type[Site] | type[Database]) -> ScalarSelect[int]:
+    # Pending creations and deletions still reserve a slot until reconciled.
+    return (
+        select(func.count())
+        .select_from(resource)
+        .where(resource.account_id == Account.id)
+        .correlate(Account)
+        .scalar_subquery()
+    )
+
+
+def has_capacity(
+    db: Session, account_id: int, resource: type[Site] | type[Database]
+) -> bool:
+    limit = Plan.max_sites if resource is Site else Plan.max_databases
+    maximum, used = (
+        db.execute(
+            select(limit, resource_count(resource))
+            .select_from(Account)
+            .join(Plan)
+            .where(Account.id == account_id)
+        )
+        .tuples()
+        .one()
+    )
+    return used < maximum
 
 
 def _get_plan(db: Session, plan_id: int) -> Plan:
@@ -99,9 +135,18 @@ def _account_lock(database_path: Path, username: str) -> Iterator[None]:
 
 
 @contextmanager
-def lock_existing(db: Session, database_path: Path, account_id: int) -> Iterator[None]:
+def lock_existing(
+    db: Session,
+    database_path: Path,
+    account_id: int,
+    *,
+    owner_user_id: int | None = None,
+) -> Iterator[None]:
     with db.begin():
-        username = db.scalar(select(Account.username).where(Account.id == account_id))
+        query = select(Account.username).where(Account.id == account_id)
+        if owner_user_id is not None:
+            query = query.where(Account.owner_user_id == owner_user_id)
+        username = db.scalar(query)
         if username is None:
             raise AccountNotFound("Account not found.")
     with _account_lock(database_path, username):

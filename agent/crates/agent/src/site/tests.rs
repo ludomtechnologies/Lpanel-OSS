@@ -20,6 +20,7 @@ use crate::{
         test_support::{HostedRunner, INITIAL_GENERATION},
     },
     config_txn::{PHP_PROBE_DIR, RecoveryHealth, nginx_generation},
+    fs_root::CONFIG_BACKUPS,
 };
 
 mod ssl;
@@ -215,7 +216,11 @@ impl Fixture {
         .await
     }
 
-    async fn apply_with_short_deadline(&self, action: Action) -> Result<(), ResponseError> {
+    async fn apply_with_short_deadline(
+        &self,
+        action: Action,
+        pool_changes: PoolChanges,
+    ) -> Result<(), ResponseError> {
         // Start the probe deadline after waiting for other tests to release the config lock.
         let fs = &self.ops.fs;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -234,13 +239,18 @@ impl Fixture {
                 )
                 .unwrap();
                 let (txn, result) =
-                    prepare_create(fs, &templates, "alice", "8.3", None, deadline).unwrap();
+                    prepare_create(fs, &templates, "alice", "8.3", None, pool_changes, deadline)
+                        .unwrap();
                 (txn.unwrap(), result)
             }
-            Action::Delete => prepare_delete(fs, "alice", "example.com", deadline).unwrap(),
-            Action::Inspect => unreachable!("inspection does not apply a transaction"),
+            Action::Delete => {
+                prepare_delete(fs, "alice", "example.com", pool_changes, deadline).unwrap()
+            }
+            Action::Inspect | Action::PhpPool => {
+                unreachable!("inspection does not apply a transaction")
+            }
             Action::SetPhp => (
-                prepare_php_switch(fs, "alice", "example.com", "8.4", deadline)
+                prepare_php_switch(fs, "alice", "example.com", "8.4", false, deadline)
                     .unwrap()
                     .unwrap(),
                 Value::Null,
@@ -320,6 +330,243 @@ impl Fixture {
         );
         assert!(self.ops.fs.journals().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn client_site_cycles_reuse_the_pool_without_any_php_service_commands() {
+    let fixture =
+        Fixture::with_outputs(successful_change().chain((0..4).flat_map(|_| shared_pool_change())));
+    fixture.create("example.com", &[]).await.unwrap();
+    let pool = fs::read(fixture.path(POOL)).unwrap();
+    let initial_calls = fixture.runner.calls().len();
+
+    for flag in ["preserve_php_pool", "reload_php_only"] {
+        fixture
+            .site(
+                Action::Delete,
+                json!({"user":"alice", "domain":"example.com", (flag):true}),
+            )
+            .await
+            .unwrap();
+        assert!(!fixture.path(VHOST).exists());
+        assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+        fixture
+            .site(
+                Action::Create,
+                json!({"user":"alice", "domain":"example.com", "php":"8.3", (flag):true}),
+            )
+            .await
+            .unwrap();
+        assert!(fixture.path(VHOST).exists());
+        assert_eq!(fs::read(fixture.path(POOL)).unwrap(), pool);
+    }
+
+    assert_eq!(
+        fixture.runner.services.php_version().as_deref(),
+        Some("8.3")
+    );
+    let calls = fixture.runner.calls();
+    assert!(calls[initial_calls..].iter().all(|call| {
+        call.program == "/usr/sbin/nginx"
+            || call.args.last().is_some_and(|arg| arg == "nginx.service")
+    }));
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn client_create_refuses_an_account_without_a_managed_pool() {
+    let fixture = Fixture::new([]);
+    for flag in ["preserve_php_pool", "reload_php_only"] {
+        let result = fixture
+            .site(
+                Action::Create,
+                json!({"user":"alice", "domain":"example.com", "php":"8.3", (flag):true}),
+            )
+            .await;
+        let error = result.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(error.message.contains("administrator"));
+    }
+    assert!(fixture.runner.calls().is_empty());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    for path in [VHOST, POOL, SITE] {
+        assert!(!fixture.path(path).exists(), "{path} was created");
+    }
+}
+
+#[tokio::test]
+async fn first_site_php_discovery_skips_a_newer_inactive_version() {
+    let fixture =
+        Fixture::with_outputs([unit_enablement("inactive", 3), unit_enablement("active", 0)]);
+    fixture.install_php_84();
+    let result = fixture
+        .site(Action::PhpPool, json!({"user":"alice"}))
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"php":"8.3"}));
+    let calls = fixture.runner.calls();
+    assert_eq!(calls[0].args, ["is-active", "--", "php8.4-fpm.service"]);
+    assert_eq!(calls[1].args, ["is-active", "--", "php8.3-fpm.service"]);
+}
+
+#[tokio::test]
+async fn client_php_switch_refuses_an_inactive_destination_before_changing_the_pool() {
+    let fixture = Fixture::with_outputs(successful_change().chain([output(0), output(3)]));
+    fixture.install_php_84();
+    fixture.create("example.com", &[]).await.unwrap();
+    let original = fs::read(fixture.path(POOL)).unwrap();
+    let error = fixture
+        .site(
+            Action::SetPhp,
+            json!({"user":"alice", "domain":"example.com", "php":"8.4", "graceful_php":true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("inactive"), "{error:?}");
+    assert_eq!(fs::read(fixture.path(POOL)).unwrap(), original);
+    assert!(!fixture.path(NEW_POOL).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    let snapshots = fixture.path(CONFIG_BACKUPS);
+    assert!(!snapshots.exists() || fs::read_dir(snapshots).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn client_first_create_and_last_delete_reload_php_and_discard_snapshots() {
+    let fixture = Fixture::with_outputs((0..50).flat_map(|_| {
+        CHANGE_PREFLIGHT
+            .map(output)
+            .into_iter()
+            .chain(php_source_reload())
+            .chain(successful_restart())
+            .chain(CHANGE_PREFLIGHT.map(output))
+            .chain(successful_restart())
+            .chain(php_source_reload())
+    }));
+    fixture.install_php_84(); // Supplies the fake master's procfs maps file.
+    let snapshots = fixture.path(CONFIG_BACKUPS);
+    let before = fs::read_dir(&snapshots).map_or(0, |entries| entries.count());
+    for _ in 0..50 {
+        fixture
+            .site(
+                Action::Create,
+                json!({"user":"alice", "domain":"example.com", "php":"8.3", "graceful_php":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.runner.services.php_version().as_deref(),
+            Some("8.3")
+        );
+        fixture
+            .site(
+                Action::Delete,
+                json!({"user":"alice", "domain":"example.com", "graceful_php":true}),
+            )
+            .await
+            .unwrap();
+        assert!(fixture.runner.services.php_version().is_none());
+    }
+    let calls = fixture.runner.calls();
+    let service_actions: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            call.args
+                .last()
+                .is_some_and(|arg| arg == "php8.3-fpm.service")
+                && call.args[0] != "show"
+                && call.args[0] != "is-active"
+        })
+        .map(|call| call.args[0].to_str().unwrap())
+        .collect();
+    assert_eq!(service_actions, ["reload"; 100]);
+    assert_eq!(fs::read_dir(snapshots).unwrap().count(), before);
+    assert!(
+        fs::read_to_string(fixture.path("etc/php/8.3/fpm/pool.d/lpanel-probe.conf"))
+            .unwrap()
+            .contains("[global]\nprocess_control_timeout = 5s\n")
+    );
+}
+
+#[tokio::test]
+async fn client_first_create_starts_the_previously_active_service_after_failed_reload() {
+    let failed = || service_state("failed", "");
+    let fixture = Fixture::with_outputs(CHANGE_PREFLIGHT.map(output).into_iter().chain([
+        active(),
+        output(0),
+        failed(),  // reload left the master down
+        output(0), // restored nginx config test
+        failed(),
+        output(0), // restored PHP-FPM config test
+        output(0),
+        active(),
+        active(), // start and verify the restored service
+    ]));
+    fixture.install_php_84();
+    let error = fixture
+        .site(
+            Action::Create,
+            json!({"user":"alice", "domain":"example.com", "php":"8.3", "graceful_php":true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(!error.message.contains("rollback failed"), "{error:?}");
+    fixture.assert_rolled_back();
+    let calls = fixture.runner.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.args == ["reload", "php8.3-fpm.service"])
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.args == ["start", "php8.3-fpm.service"])
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.args[0] == "restart" || call.args[0] == "stop")
+    );
+}
+
+#[tokio::test]
+async fn client_first_create_rolls_back_when_php_fails_to_answer_fastcgi() {
+    let fixture = Fixture::with_outputs(CHANGE_PREFLIGHT.map(output).into_iter().chain([
+        active(),
+        output(0),
+        active(),  // reload succeeded and the pool socket is listening
+        output(0), // rollback nginx validation
+        active(),
+        output(0), // rollback PHP validation
+        output(0),
+        active(),
+        active(), // verified reload of restored PHP
+    ]));
+    fixture.install_php_84();
+    fixture
+        .runner
+        .services
+        .leave_next_php_probe_unresponsive("8.3");
+    let error = fixture
+        .apply_with_short_deadline(Action::Create, PoolChanges::Reload)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("serving FastCGI pings"), "{error:?}");
+    assert!(!error.message.contains("rollback failed"), "{error:?}");
+    fixture.assert_rolled_back();
+    let calls = fixture.runner.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.args == ["reload", "php8.3-fpm.service"])
+            .count(),
+        2
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.args[0] == "stop" || call.args[0] == "restart")
+    );
 }
 
 #[tokio::test]
@@ -721,7 +968,7 @@ async fn creating_with_a_shared_pool_requires_the_existing_socket() {
     fs::remove_file(fixture.path("/run/php/lp-alice.sock")).unwrap();
 
     let error = fixture
-        .apply_with_short_deadline(Action::Create)
+        .apply_with_short_deadline(Action::Create, PoolChanges::Restart)
         .await
         .unwrap_err();
     assert!(
@@ -841,7 +1088,7 @@ async fn a_successful_nginx_reload_serving_the_old_generation_rolls_back() {
     let fixture = Fixture::with_outputs(successful_change().chain(successful_rollback()));
     fixture.runner.services.reject_nginx_reloads(1);
     let error = fixture
-        .apply_with_short_deadline(Action::Create)
+        .apply_with_short_deadline(Action::Create, PoolChanges::Restart)
         .await
         .unwrap_err();
     assert!(
@@ -882,7 +1129,7 @@ async fn a_php_fpm_apply_without_a_listening_socket_rolls_back() {
     );
     fixture.runner.services.keep_php_socket_state();
     let error = fixture
-        .apply_with_short_deadline(Action::Create)
+        .apply_with_short_deadline(Action::Create, PoolChanges::Restart)
         .await
         .unwrap_err();
     assert!(
@@ -964,7 +1211,7 @@ async fn a_removed_pool_with_a_still_listening_socket_rolls_back() {
     fixture.create("example.com", &[]).await.unwrap();
     fixture.runner.services.keep_php_socket_state();
     let error = fixture
-        .apply_with_short_deadline(Action::Delete)
+        .apply_with_short_deadline(Action::Delete, PoolChanges::Restart)
         .await
         .unwrap_err();
     assert!(
@@ -1802,7 +2049,7 @@ async fn php_switch_moves_the_shared_pool_and_starts_the_destination_if_needed()
         assert_eq!(
             contents,
             format!(
-                "; managed-by: lpanel\n[lpanel-probe]\nuser = nobody\ngroup = nogroup\n\
+                "; managed-by: lpanel\n[global]\nprocess_control_timeout = 5s\n[lpanel-probe]\nuser = nobody\ngroup = nogroup\n\
                  listen = {PHP_PROBE_DIR}/{version}.sock\nlisten.owner = root\nlisten.group = root\nlisten.mode = 0600\n\
                  pm = static\npm.max_children = 1\nping.path = /lpanel-ping\nping.response = lpanel-ready\n"
             )
@@ -2016,7 +2263,7 @@ async fn php_switch_restores_an_active_destination_when_its_probe_fails_without_
         .leave_next_php_probe_unresponsive("8.4");
 
     let error = fixture
-        .apply_with_short_deadline(Action::SetPhp)
+        .apply_with_short_deadline(Action::SetPhp, PoolChanges::Restart)
         .await
         .unwrap_err();
 
@@ -2133,7 +2380,7 @@ async fn php_switch_rolls_back_when_the_reloaded_destination_has_no_ready_worker
         .leave_next_php_probe_unresponsive("8.4");
 
     let error = fixture
-        .apply_with_short_deadline(Action::SetPhp)
+        .apply_with_short_deadline(Action::SetPhp, PoolChanges::Restart)
         .await
         .unwrap_err();
 
@@ -2310,7 +2557,7 @@ async fn a_pending_php_job_keeps_the_journal_until_background_recovery_succeeds(
     });
     let old_pool = fs::read(fixture.path(POOL)).unwrap();
     let error = fixture
-        .apply_with_short_deadline(Action::SetPhp)
+        .apply_with_short_deadline(Action::SetPhp, PoolChanges::Restart)
         .await
         .unwrap_err();
     assert!(error.message.contains("rollback failed"), "{error:?}");

@@ -565,6 +565,29 @@ pub fn take_dispatch_deadline(
         .transpose()
 }
 
+/// Site mutations from the client API must leave account pool configuration alone.
+pub fn take_preserve_php_pool(params: &mut Map<String, Value>) -> Result<bool, ResponseError> {
+    let mut preserve = false;
+    // Older panel code used reload_php_only. Keep those callers restricted too.
+    for (key, error) in [
+        ("preserve_php_pool", "preserve_php_pool: expected a boolean"),
+        ("reload_php_only", "reload_php_only: expected a boolean"),
+    ] {
+        if let Some(value) = params.remove(key) {
+            preserve |= value.as_bool().ok_or_else(|| invalid(error))?;
+        }
+    }
+    Ok(preserve)
+}
+
+pub fn take_graceful_php(params: &mut Map<String, Value>) -> Result<bool, ResponseError> {
+    params.remove("graceful_php").map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| invalid("graceful_php: expected a boolean"))
+    })
+}
+
 fn site_identity<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

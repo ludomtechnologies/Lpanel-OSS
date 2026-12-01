@@ -44,6 +44,7 @@ pub(crate) use phpmyadmin::{
 pub(crate) use site::{SiteDocroot, SitePublication};
 
 pub(crate) const CONFIG_BACKUPS: &str = "/var/lib/lpanel-agent/config-backups";
+pub(crate) const REBUILD_SNAPSHOT_PREFIX: &str = "rebuild-";
 pub(crate) const LEGACY_BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
 const LEGACY_CONFIG_BACKUPS: &str = "/var/lib/lpanel/backups/config";
 const DELETING_HOMES: &str = "/home/.lpanel-deleting";
@@ -147,6 +148,10 @@ pub(crate) enum SymlinkBackup {
 }
 
 impl Backup {
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.previous.is_some() || matches!(self.symlink, Some(SymlinkBackup::Present { .. }))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -317,7 +322,7 @@ impl FsRoot {
     }
 
     pub(crate) fn plan_backup(&self, path: &Path) -> io::Result<Backup> {
-        self.plan_backup_with(path, |name| self.backup_path(name))
+        self.plan_backup_with(path, Self::backup_path)
     }
 
     pub(crate) fn read_trusted_symlink(&self, path: &Path) -> io::Result<Option<PathBuf>> {
@@ -390,16 +395,17 @@ impl FsRoot {
     }
 
     pub(crate) fn create_rebuild_snapshots(&self, backups: &[Backup]) -> io::Result<()> {
-        let Some(path) = backups.iter().find_map(|backup| backup.previous.as_deref()) else {
-            return Ok(());
-        };
-        let group = path
-            .parent()
-            .and_then(Path::file_name)
-            .ok_or_else(not_regular)?;
-        let config = self.backup_directory()?;
+        if let Some(path) = backups.iter().find_map(|backup| backup.previous.as_deref()) {
+            self.create_snapshot_group(snapshot_group(path)?)?;
+        }
+        Ok(())
+    }
+
+    fn create_snapshot_group(&self, group: &OsStr) -> io::Result<File> {
+        let config = self.durable_private_directory(Path::new(CONFIG_BACKUPS))?;
         mkdirat(&config, group, Mode::S_IRWXU)?;
-        config.sync_all()
+        config.sync_all()?;
+        Ok(config)
     }
 
     pub(crate) fn copy_backup(&self, backup: &Backup) -> io::Result<()> {
@@ -414,7 +420,18 @@ impl FsRoot {
                     "original disappeared before backup",
                 )
             })?;
-            let destination = self.target(path)?;
+            let group = snapshot_group(path)?;
+            let config = if group
+                .as_bytes()
+                .starts_with(REBUILD_SNAPSHOT_PREFIX.as_bytes())
+            {
+                let config = self.trusted_directory(Path::new(CONFIG_BACKUPS))?;
+                check_directory(&config, 0o077)?;
+                config
+            } else {
+                self.create_snapshot_group(group)?
+            };
+            let destination = Self::snapshot_target(&config, group, path)?;
             if destination.exists_regular()? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -447,8 +464,32 @@ impl FsRoot {
 
     pub(crate) fn discard_backup(&self, backup: &Backup) -> io::Result<()> {
         self.validate_backup(backup)?;
+        if backup.symlink.is_some() {
+            return self.discard_symlink_backup(backup);
+        }
         if let Some(path) = &backup.previous {
-            self.remove_file(path)?;
+            let base = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(not_regular)?;
+            let config = match self.trusted_directory(base) {
+                Ok(config) => config,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            check_directory(&config, 0o077)?;
+            let group = snapshot_group(path)?;
+            match Self::snapshot_target(&config, group, path) {
+                Ok(target) => target.remove()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return config.sync_all(),
+                Err(error) => return Err(error),
+            }
+            match unlinkat(&config, group, UnlinkatFlags::RemoveDir) {
+                Ok(()) | Err(Errno::ENOENT) => config.sync_all()?,
+                // Rebuild snapshots share a directory.
+                Err(Errno::ENOTEMPTY) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -505,7 +546,7 @@ impl FsRoot {
         }
     }
 
-    pub(crate) fn discard_symlink_backup(&self, backup: &Backup) -> io::Result<()> {
+    fn discard_symlink_backup(&self, backup: &Backup) -> io::Result<()> {
         if let Some(SymlinkBackup::Present { snapshot, .. }) = &backup.symlink {
             let target = self.backup_target(backup)?;
             match unlinkat(
@@ -601,28 +642,25 @@ impl FsRoot {
         })
     }
 
-    fn backup_directory(&self) -> io::Result<File> {
-        self.durable_private_directory(Path::new(CONFIG_BACKUPS))
+    fn snapshot_target(config: &File, group: &OsStr, path: &Path) -> io::Result<Target> {
+        let directory = File::from(openat(config, group, DIRECTORY, Mode::empty())?);
+        check_directory(&directory, 0o077)?;
+        Ok(Target {
+            directory,
+            name: path.file_name().ok_or_else(not_regular)?.to_owned(),
+        })
     }
 
-    fn backup_path(&self, name: &OsStr) -> io::Result<PathBuf> {
-        let config = self.backup_directory()?;
+    fn backup_path(name: &OsStr) -> io::Result<PathBuf> {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
-        let snapshot = tempfile::Builder::new()
-            .prefix(&format!("{seconds}-"))
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(directory_path(&config))?;
-        let snapshot_name = snapshot
-            .path()
-            .file_name()
-            .ok_or_else(|| io::Error::other("missing snapshot name"))?
-            .to_owned();
-        File::open(snapshot.path())?.sync_all()?;
-        config.sync_all()?;
-        let _ = snapshot.keep();
+        let mut id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| io::Error::other("cannot generate snapshot name"))?;
+        let snapshot_name = format!("{seconds}-{}", data_encoding::HEXLOWER.encode(&id));
         Ok(Path::new(CONFIG_BACKUPS).join(snapshot_name).join(name))
     }
 
@@ -1465,6 +1503,12 @@ fn check_directory(directory: &File, forbidden_mode: u32) -> io::Result<()> {
 pub(crate) fn directory_path(directory: &File) -> PathBuf {
     // Keep the parent pinned while tempfile creates and renames entries in it.
     Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
+}
+
+fn snapshot_group(path: &Path) -> io::Result<&OsStr> {
+    path.parent()
+        .and_then(Path::file_name)
+        .ok_or_else(not_regular)
 }
 
 fn not_regular() -> io::Error {

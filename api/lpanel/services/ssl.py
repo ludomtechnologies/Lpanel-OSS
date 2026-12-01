@@ -1,14 +1,18 @@
 import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from math import ceil
 from uuid import uuid4
 
 from pydantic import BaseModel, JsonValue
-from sqlalchemy import Engine, select
+from sqlalchemy import ColumnElement, Engine, Integer, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
-from lpanel.models import Account, Certificate, Job, Site, User
+from lpanel.db import write_transaction
+from lpanel.models import Account, AuditLog, Certificate, Job, Site, User
+from lpanel.services.audit import audit
+from lpanel.services.client_budgets import RateLimited
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
 ISSUE = "ssl.issue"
@@ -16,6 +20,10 @@ PREPARE = "ssl.prepare_issue"
 RECOVER = "ssl.recover_issue"
 # The agent allows 30 seconds for preflight, 180 for ACME and 30 for install.
 ISSUE_RESPONSE_TIMEOUT = 270.0
+CLIENT_ISSUE_LIMIT = 3
+CLIENT_ISSUE_WINDOW = timedelta(days=1)
+CLIENT_ISSUE_COOLDOWN = timedelta(minutes=15)
+PENDING_STATUSES = ("queued", "running")
 ISSUE_ERRORS = {
     "conflict": "The site changed or a certificate order is already in progress.",
     "not_found": "The agent could not find the site or account.",
@@ -37,10 +45,13 @@ class IssueTarget(BaseModel):
     domain: str
 
 
-def find_target(db: Session, site_id: int) -> IssueTarget | None:
-    row = db.execute(
-        select(Site, Account).join(Account).where(Site.id == site_id)
-    ).one_or_none()
+def find_target(
+    db: Session, site_id: int, *, owner_user_id: int | None = None
+) -> IssueTarget | None:
+    query = select(Site, Account).join(Account).where(Site.id == site_id)
+    if owner_user_id is not None:
+        query = query.where(Account.owner_user_id == owner_user_id)
+    row = db.execute(query).one_or_none()
     if row is None:
         return None
     site, account = row
@@ -56,28 +67,100 @@ def find_target(db: Session, site_id: int) -> IssueTarget | None:
     )
 
 
+def _check_client_issuance(
+    db: Session, user_id: int, site_jobs: ColumnElement[bool]
+) -> None:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    window_start = now - CLIENT_ISSUE_WINDOW
+    # The enqueue audit records the original requester, even if a site's
+    # account was deleted or a client has adopted an administrator's job.
+    rows = db.execute(
+        select(Job.status, Job.created_at, Job.finished_at)
+        .select_from(AuditLog)
+        .join(Job, Job.id == cast(func.substr(AuditLog.target, 5), Integer))
+        .where(
+            AuditLog.user_id == user_id,
+            AuditLog.action == "job.enqueue",
+            AuditLog.target.startswith("job:"),
+            Job.kind == ISSUE,
+            or_(
+                Job.status.in_(PENDING_STATUSES),
+                Job.created_at > window_start,
+                Job.finished_at > now - CLIENT_ISSUE_COOLDOWN,
+            ),
+        )
+    )
+    recent = []
+    next_attempt = now
+    for status, created_at, finished_at in rows:
+        if status in PENDING_STATUSES:
+            raise RateLimited("A certificate request is already pending.", 60)
+        if created_at > window_start:
+            recent.append(created_at)
+        next_attempt = max(
+            next_attempt, (finished_at or created_at) + CLIENT_ISSUE_COOLDOWN
+        )
+    if len(recent) >= CLIENT_ISSUE_LIMIT:
+        expires_at = sorted(recent)[-CLIENT_ISSUE_LIMIT] + CLIENT_ISSUE_WINDOW
+        next_attempt = max(next_attempt, expires_at)
+    last_site_completion = db.scalar(
+        select(func.max(Job.finished_at)).where(
+            site_jobs, Job.finished_at > now - CLIENT_ISSUE_COOLDOWN
+        )
+    )
+    if last_site_completion is not None:
+        next_attempt = max(next_attempt, last_site_completion + CLIENT_ISSUE_COOLDOWN)
+    if next_attempt > now:
+        raise RateLimited(
+            "Certificate issuance limit reached. Retry later.",
+            ceil((next_attempt - now).total_seconds()),
+        )
+
+
 def enqueue_issue(db: Session, site_id: int, user: User, ip: str) -> Job | None:
-    with db.begin():
-        db.connection(execution_options={"sqlite_begin_immediate": True})
-        target = find_target(db, site_id)
+    owner_id = user.id if user.role == "client" else None
+    with write_transaction(db):
+        target = find_target(db, site_id, owner_user_id=owner_id)
         if target is None:
             return None
         params = target.model_dump(mode="json")
+        site_jobs = (Job.kind == ISSUE) & (
+            Job.params["site_id"].as_integer() == site_id
+        )
         candidates = db.scalars(
             select(Job)
             .where(
-                Job.kind == ISSUE,
-                Job.status.in_(["queued", "running"]),
-                Job.params["site_id"].as_integer() == site_id,
+                site_jobs,
+                Job.status.in_(PENDING_STATUSES),
             )
             .order_by(Job.id)
         )
         for pending in candidates:
             if all(pending.params.get(key) == value for key, value in params.items()):
+                if owner_id is not None and pending.account_id is None:
+                    # A client can track an existing issuance for their site.
+                    pending.account_id = target.account_id
+                    audit(
+                        db,
+                        "ssl.issue_requested",
+                        f"job:{pending.id}",
+                        user_id=user.id,
+                        ip=ip,
+                    )
                 return pending
-        # This job belongs to the administrator workflow.
+            if owner_id is not None:
+                raise RateLimited("A certificate request is already pending.", 60)
+        if owner_id is not None:
+            _check_client_issuance(db, owner_id, site_jobs)
         params["attempt_id"] = uuid4().hex
-        return enqueue(db, ISSUE, params, user_id=user.id, ip=ip)
+        return enqueue(
+            db,
+            ISSUE,
+            params,
+            account_id=target.account_id if owner_id is not None else None,
+            user_id=user.id,
+            ip=ip,
+        )
 
 
 def target_is_current(engine: Engine, target: IssueTarget) -> bool:
