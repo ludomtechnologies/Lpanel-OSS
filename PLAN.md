@@ -299,7 +299,7 @@ Added in M12–M17:
 - [x] **T8.1 Shared scaffold**
   Three Vite entries (`src/admin`, `src/panel` for clients, `src/landing`) sharing `src/shared` (API client generated from OpenAPI via `npm run gen:api`, UI components, form validation), producing `dist/admin/`, `dist/panel/` and `dist/landing/`. Admin and client apps each use Vue Router (history mode), Pinia, their own login page and role guard on their respective domains, toast notifications, and a job-progress component.
 
-- [ ] **T8.2 Admin app (Admin Panel Domain)**
+- [x] **T8.2 Admin app (Admin Panel Domain)**
   Serve the admin SPA at `https://<admin>/` (`LPANEL_ADMIN_DOMAIN`). Dashboard (system info, service status, update banner), Clients, Orders (approve/reject), Plans (CRUD, drag to reorder), Accounts, Sites (PHP and alias editing, "Issue SSL"), Databases (show the generated password once, with a copy button), Updates (current and latest version, channel, "Check now", "Update now" with progress and reconnect), Audit log, Jobs.
 
 - [ ] **T8.3 Client panel (`/*` on the Client Panel Domain)**
@@ -675,3 +675,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T5.4 review) P3 — Idle job polls take SQLite's write lock even when the queue is empty. Check for queued jobs with a read-only query before attempting the atomic claim.
 - (from T5.4 review) P3 — Give a completed job's result write a bounded retry window during graceful shutdown so a transient SQLite error does not discard the result.
 - (from T5.4 review) P3 — Bound the API shutdown wait for stuck job handlers while preserving exclusive worker ownership during cleanup.
+- (from T8.2) Wire and verify the admin views against the live T6.1–T6.7 routes as they land, including saving plan order and reconnecting after an actual update. Replace the corresponding generation-only declarations in `web/scripts/admin_contract.py` with the live FastAPI schema.
+- (from T8.2 review) P3 — Offset pagination can repeat or skip rows when admins change the list between requests. Use the last returned ID as the next-page cursor.
+- (from T8.2 review) P3 — An updater download failure can leave the status at `updating` and keep the update controls disabled. Verify that the updater has stopped before unlocking the controls.

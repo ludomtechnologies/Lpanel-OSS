@@ -310,6 +310,8 @@ def test_job_status_requires_role_host_and_account_ownership(
         )
         job_id, account_id = job.id, account.id
         unscoped_id = jobs.enqueue(db, "test.run", {}).id
+        full_width_id = 2**63 - 1
+        db.add(Job(id=full_width_id, kind="test.run", params={"secret": "private"}))
 
     app = create_app(settings)
     admin_browser = TestClient(app, base_url=f"https://{settings.admin_domain}")
@@ -319,6 +321,41 @@ def test_job_status_requires_role_host_and_account_ownership(
 
     def headers(token: str) -> dict[str, str]:
         return {"Cookie": f"{SESSION_COOKIE}={token}"}
+
+    for path in ("/api/admin/clients", "/api/admin/audit-log", "/api/admin/jobs"):
+        assert admin_browser.get(path).status_code == 401
+        assert admin_browser.get(path, headers=headers("owner")).status_code == 401
+        assert client_browser.get(path, headers=headers("admin")).status_code == 403
+
+    clients = admin_browser.get("/api/admin/clients", headers=headers("admin"))
+    assert clients.status_code == 200
+    assert {item["email"] for item in clients.json()["items"]} == {
+        "owner@example.test",
+        "other@example.test",
+    }
+    assert "password_hash" not in clients.text
+    audit = admin_browser.get("/api/admin/audit-log", headers=headers("admin"))
+    assert audit.status_code == 200
+    assert {item["target"] for item in audit.json()["items"]} == {
+        f"job:{job_id}",
+        f"job:{unscoped_id}",
+    }
+
+    queue = admin_browser.get("/api/admin/jobs", headers=headers("admin"))
+    assert queue.status_code == 200
+    assert queue.headers["cache-control"] == "no-store"
+    assert queue.json()["items"][0]["id"] == str(full_width_id)
+    assert "private" not in queue.text
+    assert {item["id"] for item in queue.json()["items"]} == {
+        str(full_width_id),
+        str(unscoped_id),
+        str(job_id),
+    }
+    remaining = admin_browser.get("/api/admin/jobs?offset=1", headers=headers("admin"))
+    assert [item["id"] for item in remaining.json()["items"]] == [
+        str(unscoped_id),
+        str(job_id),
+    ]
 
     assert admin_browser.get(admin_path).status_code == 401
     assert client_browser.get(client_path).status_code == 401

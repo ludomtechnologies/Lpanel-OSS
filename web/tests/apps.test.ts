@@ -6,6 +6,7 @@ import { createMemoryHistory } from 'vue-router'
 
 import Admin from '../src/admin/App.vue'
 import AdminLogin from '../src/admin/LoginView.vue'
+import { adminRoutes } from '../src/admin/routes'
 import Landing from '../src/landing/App.vue'
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
@@ -28,7 +29,7 @@ test.each(panels)('$role protects deep links and renders its own login', async (
   const api = createPanelApi(role, origin)
   app.provide(panelApiKey, api)
   app.use(pinia)
-  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia))
+  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia), role === 'admin' ? adminRoutes : undefined)
   app.use(router)
 
   await router.push('/jobs/42')
@@ -51,7 +52,7 @@ test('the route guard requires the expected role from the server', async () => {
 
   const api = createPanelApi('admin', 'https://admin.example.test')
   const session = useSessionStore(createPinia())
-  const router = createPanelRouter(createMemoryHistory(), AdminLogin, api, session)
+  const router = createPanelRouter(createMemoryHistory(), AdminLogin, api, session, adminRoutes)
   await router.push('/')
   expect(router.currentRoute.value.name).toBe('login')
   expect(session.user).toBeNull()
@@ -59,6 +60,23 @@ test('the route guard requires the expected role from the server', async () => {
   await router.push('/')
   expect(router.currentRoute.value.name).toBe('home')
   expect(session.user?.role).toBe('admin')
+})
+
+test('every admin section resolves through the guarded history router', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ role: 'admin' }))
+  const app = createSSRApp(Admin)
+  const pinia = createPinia()
+  const api = createPanelApi('admin', 'https://admin.example.test')
+  app.provide(panelApiKey, api)
+  app.use(pinia)
+  const router = createPanelRouter(createMemoryHistory(), AdminLogin, api, useSessionStore(pinia), adminRoutes)
+  app.use(router)
+
+  for (const { path, name, meta } of adminRoutes) {
+    await router.push(path)
+    expect(router.currentRoute.value.name).toBe(name)
+    expect(await renderToString(app)).toContain(`<h2>${meta.label}</h2>`)
+  }
 })
 
 test('landing renders its own heading', async () => {

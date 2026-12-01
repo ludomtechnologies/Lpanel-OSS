@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import { RouterLink, RouterView, useRouter } from 'vue-router'
 
 import { apiErrorMessage, usePanelApi } from '../api/panel'
@@ -14,10 +13,10 @@ const api = usePanelApi()
 const router = useRouter()
 const session = useSessionStore()
 const toast = useToasts()
-const submitting = ref(false)
 
 async function signOut() {
-  submitting.value = true
+  if (session.signingOut || session.signOutBlocked) return
+  session.signingOut = true
   try {
     await session.signOut(api)
     await router.replace({ name: 'login' })
@@ -25,7 +24,7 @@ async function signOut() {
   } catch (error) {
     toast.show(apiErrorMessage(error, 'Could not sign out. Please try again.'), 'error')
   } finally {
-    submitting.value = false
+    session.signingOut = false
   }
 }
 </script>
@@ -34,8 +33,8 @@ async function signOut() {
   <PageLayout :title="title">
     <template v-if="session.user" #actions>
       <nav aria-label="Panel" class="actions">
-        <RouterLink :to="{ name: 'home' }">Home</RouterLink>
-        <button type="button" :disabled="submitting" @click="signOut">Sign out</button>
+        <slot name="navigation"><RouterLink :to="{ name: 'home' }">Home</RouterLink></slot>
+        <button type="button" :disabled="session.signingOut || session.signOutBlocked" @click="signOut">Sign out</button>
       </nav>
     </template>
     <RouterView />

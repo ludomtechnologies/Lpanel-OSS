@@ -1,14 +1,63 @@
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Select, select
+from sqlalchemy.orm import DeclarativeBase
 
-from lpanel.models import User
+from lpanel.models import AuditLog, Job, User
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services.jobs import find_job
 
-router = APIRouter(prefix="/api/admin", tags=["admin"])
+router = APIRouter(
+    prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
+)
+Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
+PAGE_SIZE = 50
+
+
+class Page[T: BaseModel](BaseModel):
+    items: list[T]
+    next_offset: int | None
+
+
+class ClientView(UserView):
+    status: Literal["active", "disabled"]
+    created_at: datetime
+
+
+class AuditEntry(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int | None
+    action: str
+    target: str
+    ip: str | None
+    created_at: datetime
+
+
+class JobSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str = Field(coerce_numbers_to_str=True)
+    kind: str
+    status: Literal["queued", "running", "ok", "failed"]
+    created_at: datetime
+    finished_at: datetime | None
+
+
+def page[T: BaseModel, Row: DeclarativeBase](
+    db: Db, query: Select[tuple[Row]], offset: int, view: type[T]
+) -> Page[T]:
+    rows = list(db.scalars(query.offset(offset).limit(PAGE_SIZE + 1)))
+    return Page[T](
+        items=[view.model_validate(row) for row in rows[:PAGE_SIZE]],
+        next_offset=offset + PAGE_SIZE if len(rows) > PAGE_SIZE else None,
+    )
 
 
 @router.get("/me")
@@ -16,7 +65,27 @@ def me(user: Annotated[User, Depends(require_admin)]) -> UserView:
     return UserView.model_validate(user)
 
 
-@router.get("/jobs/{id}", dependencies=[Depends(require_admin)])
+@router.get("/clients")
+def clients(db: Db, offset: Offset = 0) -> Page[ClientView]:
+    return page(
+        db,
+        select(User).where(User.role == "client").order_by(User.id.desc()),
+        offset,
+        ClientView,
+    )
+
+
+@router.get("/audit-log")
+def audit_log(db: Db, offset: Offset = 0) -> Page[AuditEntry]:
+    return page(db, select(AuditLog).order_by(AuditLog.id.desc()), offset, AuditEntry)
+
+
+@router.get("/jobs")
+def jobs(db: Db, offset: Offset = 0) -> Page[JobSummary]:
+    return page(db, select(Job).order_by(Job.id.desc()), offset, JobSummary)
+
+
+@router.get("/jobs/{id}")
 def get_job(id: JobId, db: Db) -> JobView:
     job = find_job(db, id)
     if job is None:

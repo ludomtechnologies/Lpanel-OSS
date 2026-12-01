@@ -1,0 +1,202 @@
+.admin .page {
+  max-width: 82rem;
+}
+
+.admin .page-header {
+  border-bottom: 1px solid #d6dce6;
+  padding-bottom: 1rem;
+}
+
+.admin .page-header nav {
+  gap: 0.3rem;
+}
+
+.admin .page-header a {
+  display: block;
+  border-radius: 0.375rem;
+  color: inherit;
+  font-weight: 500;
+  padding: 0.45rem 0.65rem;
+  text-decoration: none;
+}
+
+.admin .page-header a:hover,
+.admin .page-header a.router-link-active {
+  background: #e7edf9;
+  color: #234faa;
+}
+
+.admin .page-header button {
+  margin-inline-start: 0.25rem;
+}
+
+.section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.admin h3 {
+  font-size: 1rem;
+  margin: 0 0 0.75rem;
+}
+
+.admin-surface,
+.admin-empty,
+.table-scroll {
+  background: #fff;
+  border: 1px solid #d6dce6;
+  border-radius: 0.75rem;
+}
+
+.admin-surface,
+.admin-empty {
+  padding: clamp(1rem, 3vw, 1.5rem);
+}
+
+.admin-surface .admin-empty {
+  padding: 0.75rem 0 0;
+  border: none;
+  margin: 0;
+}
+
+.dashboard-grid,
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 1rem;
+}
+
+.admin-form,
+.admin-banner {
+  margin-block: 0 1.25rem;
+}
+
+.admin-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  background: #e7edf9;
+  border: 1px solid #c4d2ed;
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+
+.update-progress progress {
+  max-width: 24rem;
+}
+
+.admin-details {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1fr) 1.5fr;
+  gap: 0.65rem 1rem;
+}
+
+.admin-details dd {
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.admin-details dt {
+  color: #4e6079;
+}
+
+.admin .status {
+  border-radius: 1rem;
+  padding: 0.15rem 0.55rem;
+  background: #e7edf2;
+}
+
+.admin .status.healthy {
+  background: #e4f2e9;
+  color: #225439;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.admin table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.admin th,
+.admin td {
+  padding: 0.75rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.admin thead {
+  background: #edf1f7;
+  color: #354660;
+}
+
+.admin tbody tr + tr {
+  border-top: 1px solid #e2e7ef;
+}
+
+.admin tbody tr.dragging {
+  background: #e7edf9;
+}
+
+.admin td small,
+.admin th small {
+  display: block;
+  color: #4e6079;
+  font-weight: 400;
+}
+
+.admin .reorder {
+  flex-wrap: nowrap;
+  gap: 0.35rem;
+}
+
+.admin .drag-handle {
+  cursor: grab;
+  color: #4e6079;
+  font-size: 1.15rem;
+}
+
+.admin .pagination {
+  margin-block: 1rem;
+}
+
+.admin fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.admin .form-grid .field {
+  margin: 0 0 0.75rem;
+}
+
+.admin .form-wide {
+  grid-column: 1 / -1;
+}
+
+.admin select,
+.admin textarea {
+  font: inherit;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #758399;
+  border-radius: 0.375rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.admin textarea {
+  resize: vertical;
+}
+
+.admin .form-actions {
+  margin-top: 1rem;
+}

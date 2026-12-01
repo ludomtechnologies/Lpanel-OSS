@@ -1,0 +1,75 @@
+<script setup lang="ts">
+import { RouterLink } from 'vue-router'
+
+import { useAdminApi, type AdminSchema } from '../api'
+import { useResource } from '../resource'
+import ResourceState from '../ResourceState.vue'
+
+const api = useAdminApi()
+const system = useResource(api.system, 'Could not load system information.')
+const services = useResource(api.services, 'Could not load service status.')
+const updates = useResource(api.updates, 'Could not load update status.')
+
+function capacity(value: AdminSchema['Capacity'] | null) {
+  if (!value) return '—'
+  const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
+  return `${gib(value.total_bytes - value.available_bytes)} / ${gib(value.total_bytes)} GiB used`
+}
+
+function uptime(seconds: number | null) {
+  if (seconds == null) return '—'
+  return `${Math.floor(seconds / 86400)}d ${Math.floor(seconds / 3600) % 24}h ${Math.floor(seconds / 60) % 60}m`
+}
+</script>
+
+<template>
+  <section>
+    <div class="section-heading">
+      <h2>Dashboard</h2>
+      <RouterLink :to="{ name: 'updates' }">Updates</RouterLink>
+    </div>
+
+    <div v-if="updates.data.value?.state === 'available'" class="admin-banner">
+      <span>Lpanel {{ updates.data.value.latest }} is available.</span>
+      <RouterLink :to="{ name: 'updates' }">View update</RouterLink>
+    </div>
+
+    <div class="dashboard-grid">
+      <section class="admin-surface">
+        <h3>System information</h3>
+        <ResourceState :pending="system.pending.value" :error="system.error.value" @retry="system.refresh">
+          <template v-if="system.data.value">
+            <dl class="admin-details">
+              <dt>Distribution</dt><dd>{{ system.data.value.distro ?? '—' }}</dd>
+              <dt>Kernel</dt><dd>{{ system.data.value.kernel ?? '—' }}</dd>
+              <dt>Lpanel version</dt><dd>{{ system.data.value.version ?? '—' }}</dd>
+              <dt>Uptime</dt><dd>{{ uptime(system.data.value.uptime_seconds) }}</dd>
+              <dt>Load averages</dt><dd>{{ system.data.value.load?.join(' / ') ?? '—' }}</dd>
+              <dt>Memory</dt><dd>{{ capacity(system.data.value.memory) }}</dd>
+              <dt>Disk</dt><dd>{{ capacity(system.data.value.disk) }}</dd>
+              <dt>PHP versions</dt><dd>{{ system.data.value.php_versions?.join(', ') || '—' }}</dd>
+            </dl>
+            <ul v-if="system.data.value.health.recovery_errors.length" class="error" aria-label="Recovery errors">
+              <li v-for="error in system.data.value.health.recovery_errors" :key="error.service + error.message">
+                {{ error.service }} · {{ error.message }}
+              </li>
+            </ul>
+          </template>
+        </ResourceState>
+      </section>
+
+      <section class="admin-surface">
+        <h3>Service status</h3>
+        <ResourceState :pending="services.pending.value" :error="services.error.value" @retry="services.refresh">
+          <dl v-if="services.data.value?.length" class="admin-details">
+            <template v-for="service in services.data.value" :key="service.service">
+              <dt>{{ service.service }}</dt>
+              <dd><span class="status" :class="{ healthy: service.status === 'active' }">{{ service.status }}</span></dd>
+            </template>
+          </dl>
+          <p v-else>No services reported.</p>
+        </ResourceState>
+      </section>
+    </div>
+  </section>
+</template>

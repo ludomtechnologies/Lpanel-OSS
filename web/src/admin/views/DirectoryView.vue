@@ -1,0 +1,111 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
+
+import { useAdminApi } from '../api'
+import { formatDate, useResource } from '../resource'
+import ResourceState from '../ResourceState.vue'
+
+const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
+const api = useAdminApi()
+const pages = ref([0])
+const offset = computed(() => pages.value.at(-1) ?? 0)
+
+const directories = {
+  clients: { title: 'Clients', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
+  accounts: { title: 'Accounts', columns: ['Username', 'Client ID', 'Plan ID', 'Status'] },
+  'audit-log': { title: 'Audit log', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
+  jobs: { title: 'Jobs', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
+}
+const directory = computed(() => directories[props.section])
+
+const { data, pending, error, refresh } = useResource(async (signal) => {
+  switch (props.section) {
+    case 'clients': {
+      const page = await api.clients(offset.value, signal)
+      return {
+        next: page.next_offset,
+        rows: page.items.map((item) => ({
+          id: item.id,
+          cells: [item.name, item.email, formatDate(item.email_verified_at), item.status, formatDate(item.created_at)],
+        })),
+      }
+    }
+    case 'accounts': {
+      const accounts = await api.accounts(signal)
+      return {
+        next: null,
+        rows: accounts.map((item) => ({
+          id: item.id,
+          cells: [item.username, item.owner_user_id, item.plan_id, item.status],
+        })),
+      }
+    }
+    case 'audit-log': {
+      const page = await api.auditLog(offset.value, signal)
+      return {
+        next: page.next_offset,
+        rows: page.items.map((item) => ({
+          id: item.id,
+          cells: [item.action, item.target, item.user_id, item.ip, formatDate(item.created_at)],
+        })),
+      }
+    }
+    case 'jobs': {
+      const page = await api.jobs(offset.value, signal)
+      return {
+        next: page.next_offset,
+        rows: page.items.map((item) => ({
+          id: item.id,
+          cells: [`#${item.id}`, item.kind, item.status, formatDate(item.created_at), formatDate(item.finished_at)],
+        })),
+      }
+    }
+  }
+}, 'Could not load this list.')
+
+watch(() => props.section, () => {
+  pages.value = [0]
+  void refresh()
+})
+
+function goTo(next: number | null) {
+  if (next === null) pages.value.pop()
+  else pages.value.push(next)
+  void refresh()
+}
+</script>
+
+<template>
+  <section>
+    <div class="section-heading">
+      <h2>{{ directory.title }}</h2>
+      <button type="button" :disabled="pending" @click="refresh">Refresh</button>
+    </div>
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <div v-if="data?.rows.length" class="table-scroll">
+        <table :aria-label="directory.title">
+          <thead>
+            <tr><th v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in data.rows" :key="row.id">
+              <td v-for="(cell, index) in row.cells" :key="index">
+                <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
+                  {{ cell }}
+                </RouterLink>
+                <template v-else>{{ cell ?? '—' }}</template>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="admin-empty">No results.</p>
+    </ResourceState>
+    <nav v-if="pages.length > 1 || data?.next != null" class="actions pagination" aria-label="List pages">
+      <button type="button" :disabled="pending || pages.length === 1" @click="goTo(null)">Previous</button>
+      <span>Page {{ pages.length }}</span>
+      <button type="button" :disabled="pending || data?.next == null" @click="data?.next != null && goTo(data.next)">Next</button>
+    </nav>
+  </section>
+</template>

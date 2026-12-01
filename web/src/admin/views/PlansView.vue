@@ -1,0 +1,200 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+
+import { useToasts } from '../../shared/toasts'
+import { useAdminApi, type AdminSchema } from '../api'
+import { splitLines, useAction, useResource } from '../resource'
+import ResourceState from '../ResourceState.vue'
+
+type Plan = AdminSchema['PlanView']
+type PlanForm = Omit<AdminSchema['PlanInput'], 'features'> & { featureLines: string }
+
+const api = useAdminApi()
+const toast = useToasts()
+const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
+const { busy, run } = useAction()
+const plans = ref<Plan[]>([])
+const savedOrder = ref<number[]>([])
+const dragging = ref<number | null>(null)
+const editing = ref<{ id: number | null; form: PlanForm } | null>(null)
+const dirty = computed(() => plans.value.some((plan, index) => plan.id !== savedOrder.value[index]))
+const locked = computed(() => busy.value || Boolean(editing.value))
+
+watch(data, (rows) => {
+  plans.value = [...(rows ?? [])].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+  savedOrder.value = plans.value.map(({ id }) => id)
+})
+
+function edit(plan?: Plan) {
+  if (plan) {
+    editing.value = {
+      id: plan.id,
+      form: {
+        name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
+        currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
+        max_sites: plan.max_sites, max_databases: plan.max_databases, is_public: plan.is_public,
+        featureLines: plan.features.join('\n'),
+      },
+    }
+    return
+  }
+  editing.value = {
+    id: null,
+    form: {
+      name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
+      disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, featureLines: '', is_public: false,
+    },
+  }
+}
+
+function save() {
+  if (!editing.value) return
+  const { id, form: { featureLines, ...fields } } = editing.value
+  const body = { ...fields, name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
+  void run(async (signal) => {
+    if (id === null) await api.createPlan(body)
+    else await api.updatePlan(id, body)
+    if (signal.aborted) return
+    editing.value = null
+    toast.show('Plan saved.')
+    await refresh()
+  }, 'Could not save the plan.')
+}
+
+function remove(plan: Plan) {
+  if (!globalThis.confirm(`Delete the plan "${plan.name}"?`)) return
+  void run(async (signal) => {
+    await api.deletePlan(plan.id)
+    if (signal.aborted) return
+    toast.show('Plan deleted.')
+    await refresh()
+  }, 'Could not delete the plan.')
+}
+
+function move(from: number, to: number) {
+  if (locked.value || from === to || !plans.value[from] || !plans.value[to]) return
+  const [plan] = plans.value.splice(from, 1)
+  plans.value.splice(to, 0, plan)
+}
+
+function startDrag(event: InstanceType<typeof globalThis.DragEvent>, id: number) {
+  if (!event.dataTransfer || locked.value) return
+  dragging.value = id
+  event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer.setData('text/plain', String(id))
+}
+
+function drop(index: number) {
+  const from = plans.value.findIndex(({ id }) => id === dragging.value)
+  dragging.value = null
+  move(from, index)
+}
+
+function cancelOrder() {
+  const byId = new Map(plans.value.map((plan) => [plan.id, plan]))
+  plans.value = savedOrder.value.flatMap((id) => byId.get(id) ?? [])
+  dragging.value = null
+}
+
+function saveOrder() {
+  const ids = plans.value.map(({ id }) => id)
+  void run(async (signal) => {
+    await api.reorderPlans(ids)
+    if (signal.aborted) return
+    savedOrder.value = ids
+    toast.show('Plan order saved.')
+    await refresh()
+  }, 'Could not save the plan order.')
+}
+</script>
+
+<template>
+  <section>
+    <div class="section-heading">
+      <h2>Plans</h2>
+      <div class="actions">
+        <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
+        <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">New plan</button>
+      </div>
+    </div>
+
+    <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">
+      <h3>{{ editing.id === null ? 'New plan' : 'Edit plan' }}</h3>
+      <fieldset :disabled="busy">
+        <div class="form-grid">
+          <label class="field">Name<input v-model="editing.form.name" required pattern=".*\S.*"></label>
+          <label class="field">Slug<input v-model.trim="editing.form.slug" required pattern="[a-z0-9]+(-[a-z0-9]+)*"></label>
+          <label class="field form-wide">Description<textarea v-model.trim="editing.form.description" rows="3" /></label>
+          <label class="field">Price (cents)<input v-model.number="editing.form.price_cents" type="number" min="0" required></label>
+          <label class="field">Currency<input v-model.trim="editing.form.currency" required pattern="[A-Za-z]{3}" maxlength="3"></label>
+          <label class="field">Billing period
+            <select v-model="editing.form.period">
+              <option value="monthly">Monthly</option><option value="yearly">Yearly</option>
+            </select>
+          </label>
+          <label class="field">Disk (MB)<input v-model.number="editing.form.disk_mb" type="number" min="0" required></label>
+          <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
+          <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
+          <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
+          <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
+        </div>
+        <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
+        <div class="actions form-actions">
+          <button class="primary" type="submit">Save plan</button>
+          <button type="button" @click="editing = null">Cancel</button>
+        </div>
+      </fieldset>
+    </form>
+
+    <div v-if="dirty" class="admin-banner">
+      <span role="status">Plan order has unsaved changes.</span>
+      <div class="actions">
+        <button class="primary" type="button" :disabled="locked" @click="saveOrder">Save order</button>
+        <button type="button" :disabled="locked" @click="cancelOrder">Cancel</button>
+      </div>
+    </div>
+
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <div v-if="plans.length" class="table-scroll">
+        <table aria-label="Plans">
+          <thead>
+            <tr>
+              <th scope="col">Order</th><th scope="col">Plan</th><th scope="col">Price</th>
+              <th scope="col">Visibility</th><th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(plan, index) in plans" :key="plan.id" :class="{ dragging: dragging === plan.id }"
+              @dragover="dragging !== null && $event.preventDefault()" @drop.prevent="drop(index)">
+              <td>
+                <div class="actions reorder">
+                  <span
+                    v-if="plans.length > 1"
+                    :draggable="!locked"
+                    class="drag-handle"
+                    title="Drag to reorder"
+                    aria-hidden="true"
+                    @dragstart="startDrag($event, plan.id)"
+                    @dragend="dragging = null"
+                  >⠿</span>
+                  <button type="button" :disabled="locked || index === 0" :aria-label="`Move ${plan.name} up`" @click="move(index, index - 1)">↑</button>
+                  <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="`Move ${plan.name} down`" @click="move(index, index + 1)">↓</button>
+                </div>
+              </td>
+              <th scope="row">{{ plan.name }} <small>{{ plan.slug }}</small></th>
+              <td>{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</td>
+              <td>{{ plan.is_public ? 'Published' : 'Private' }}</td>
+              <td>
+                <div class="actions">
+                  <button type="button" :disabled="locked || dirty" @click="edit(plan)">Edit</button>
+                  <button type="button" :disabled="locked || dirty" @click="remove(plan)">Delete</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="admin-empty">No plans.</p>
+    </ResourceState>
+  </section>
+</template>

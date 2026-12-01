@@ -16,14 +16,16 @@ export class ApiError extends Error {
   }
 }
 
-function checkResponse({ response, error }: { response: Response; error?: unknown }) {
+export function checkResponse({ response, error }: { response: Response; error?: unknown }) {
   if (response.ok) return
 
-  const detail = error && typeof error === 'object' && 'detail' in error ? error.detail : null
+  const detail = error && typeof error === 'object'
+    ? ('detail' in error ? error.detail : 'message' in error ? error.message : null)
+    : null
   throw new ApiError(response.status, typeof detail === 'string' ? detail : '')
 }
 
-function responseData<T>(result: { response: Response; data?: T; error?: unknown }): T {
+export function responseData<T>(result: { response: Response; data?: T; error?: unknown }): T {
   checkResponse(result)
   if (result.data === undefined) throw new Error('Expected a response body.')
   return result.data
@@ -33,7 +35,7 @@ export function apiErrorMessage(error: unknown, fallback: string) {
   return error instanceof ApiError && error.message ? error.message : fallback
 }
 
-export function createPanelApi(role: PanelRole, origin = window.location.origin) {
+export function createPanelClient(origin = window.location.origin) {
   const api = createClient<paths>({
     baseUrl: origin,
     credentials: 'same-origin',
@@ -51,8 +53,15 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     },
   })
 
+  return api
+}
+
+export function createPanelApi(role: PanelRole, origin = window.location.origin) {
+  const api = createPanelClient(origin)
+
   return {
     role,
+    client: api,
     async currentUser() {
       return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/client/me'))
     },

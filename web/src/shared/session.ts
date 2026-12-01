@@ -6,6 +6,8 @@ import { ApiError, type LoginData, type PanelApi, type PanelUser } from './api/p
 export const useSessionStore = defineStore('session', () => {
   const user = ref<PanelUser | null>(null)
   const restoreError = ref('')
+  const signingOut = ref(false)
+  const signOutBlocked = ref(false)
 
   async function restore(api: PanelApi) {
     restoreError.value = ''
@@ -36,5 +38,5 @@ export const useSessionStore = defineStore('session', () => {
     user.value = null
   }
 
-  return { user, restoreError, restore, signIn, signOut }
+  return { user, restoreError, signingOut, signOutBlocked, restore, signIn, signOut }
 })

@@ -1,5 +1,5 @@
 import type { Component } from 'vue'
-import { createRouter, type Router, type RouterHistory } from 'vue-router'
+import { createRouter, type RouteRecordRaw, type Router, type RouterHistory } from 'vue-router'
 
 import type { PanelApi } from './api/panel'
 import JobProgress from './components/JobProgress.vue'
@@ -11,11 +11,12 @@ export function createPanelRouter(
   login: Component,
   api: PanelApi,
   session: ReturnType<typeof useSessionStore>,
+  sections: RouteRecordRaw[] = [{ path: '/', name: 'home', component: PanelHome }],
 ) {
   const router = createRouter({
     history,
     routes: [
-      { path: '/', name: 'home', component: PanelHome },
+      ...sections,
       { path: '/login', name: 'login', component: login },
       {
         path: '/jobs/:id(\\d+)',

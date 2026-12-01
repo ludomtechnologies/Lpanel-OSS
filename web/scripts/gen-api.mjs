@@ -5,8 +5,7 @@ import openapiTS, { astToString, COMMENT_HEADER, NUMBER, STRING } from 'openapi-
 import ts from 'typescript'
 
 const schema = execFileSync('uv', [
-  'run', '--frozen', 'python', '-c',
-  'import json; from lpanel.main import create_app; print(json.dumps(create_app().openapi()))',
+  'run', '--frozen', 'python', '../web/scripts/admin_contract.py',
 ], { cwd: new URL('../../api/', import.meta.url), encoding: 'utf8' })
 
 const types = await openapiTS(JSON.parse(schema), {
