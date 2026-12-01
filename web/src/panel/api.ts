@@ -1,0 +1,58 @@
+import { CSRF_HEADER, checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
+import type { components } from '../shared/api/schema'
+
+export type ClientSchema = components['schemas']
+
+export function createClientApi({ role, client: api }: PanelApi) {
+  if (role !== 'client') throw new Error('Client API requires the client panel.')
+
+  return {
+    async accounts(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts', { signal }))
+    },
+    async sites(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites', { signal }))
+    },
+    async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites', { body, signal }))
+    },
+    async deleteSite(id: number, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/sites/{id}', { params: { path: { id } }, signal }))
+    },
+    async issueSsl(id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
+    },
+    async databases(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/databases', { signal }))
+    },
+    async createDatabase(body: ClientSchema['DatabaseCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/databases', { body, cache: 'no-store', signal }))
+    },
+    async deleteDatabase(id: number, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/databases/{id}', { params: { path: { id } }, signal }))
+    },
+    async profile(signal: AbortSignal) {
+      const profile = responseData(await api.GET('/api/client/profile', { cache: 'no-store', signal }))
+      if (profile.user?.role !== 'client' || typeof profile.csrf_token !== 'string' || !profile.csrf_token.trim()) {
+        throw new Error('Expected an authenticated client profile.')
+      }
+      return profile
+    },
+    async updateProfile(body: ClientSchema['ClientProfileEdit'], token: string, signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/client/profile', { body, headers: { [CSRF_HEADER]: token }, signal }))
+    },
+    async changePassword(body: ClientSchema['ClientPasswordChange'], token: string, signal: AbortSignal) {
+      checkResponse(await api.POST('/api/client/profile/password', { body, headers: { [CSRF_HEADER]: token }, signal }))
+    },
+    async upgradeOptions(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/upgrade-options', { signal }))
+    },
+    async orderUpgrade(body: ClientSchema['ClientUpgradeOrderCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/orders/upgrade', { body, signal }))
+    },
+  }
+}
+
+export function useClientApi() {
+  return createClientApi(usePanelApi())
+}

@@ -192,6 +192,7 @@ def test_role_domains_and_admin_host_check(settings: Settings) -> None:
             == 200
         )
         assert client.get("/api/client/me").json()["email"] == "customer@example.test"
+        assert admin.get("/api/client/profile").status_code == 403
         assert client.get("/api/admin/me").status_code == 403
         client_cookie = {"Cookie": f"{SESSION_COOKIE}={client.cookies[SESSION_COOKIE]}"}
         assert admin.get("/api/admin/me", headers=client_cookie).status_code == 401
@@ -218,6 +219,50 @@ def test_role_domains_and_admin_host_check(settings: Settings) -> None:
             admin.get(f"https://{settings.landing_domain}/api/auth/csrf").status_code
             == 403
         )
+
+
+def test_profile_token_is_bound_to_the_loading_session(settings: Settings) -> None:
+    with Session(create_db_engine(settings.db_url)) as db, db.begin():
+        db.add(
+            User(
+                email="second@example.test",
+                password_hash=auth.password_hasher.hash("second-password"),
+                role="client",
+                name="Second customer",
+                email_verified_at=auth.utcnow(),
+            )
+        )
+
+    with browser(settings, "client") as client:
+        assert client.get("/api/client/profile").status_code == 401
+        first = login(client, "customer@example.test", "customer-password")
+        assert first.status_code == 200
+        profile = client.get("/api/client/profile")
+        assert profile.status_code == 200
+        assert profile.json() == first.json()
+        assert profile.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in profile.headers
+
+        second = login(client, "second@example.test", "second-password")
+        assert second.status_code == 200
+        assert client.get("/api/client/profile").json() == second.json()
+        assert profile.json()["csrf_token"] != second.json()["csrf_token"]
+        # Logout uses the same authenticated CSRF check as client mutations.
+        stale = {CSRF_HEADER: profile.json()["csrf_token"]}
+        assert client.post("/api/auth/logout", headers=stale).status_code == 403
+        stale_cookie = (
+            f"{SESSION_COOKIE}={client.cookies[SESSION_COOKIE]}; "
+            f"{CSRF_COOKIE}={stale[CSRF_HEADER]}"
+        )
+        assert (
+            client.post(
+                "/api/auth/logout", headers=stale | {"Cookie": stale_cookie}
+            ).status_code
+            == 403
+        )
+        assert client.get("/api/client/me").json() == second.json()["user"]
+        current = {CSRF_HEADER: second.json()["csrf_token"]}
+        assert client.post("/api/auth/logout", headers=current).status_code == 204
 
 
 def test_session_expires(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:

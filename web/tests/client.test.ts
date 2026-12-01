@@ -1,0 +1,247 @@
+// @vitest-environment vue-renderer
+
+import { createPinia } from 'pinia'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { createMemoryHistory } from 'vue-router'
+
+import Panel from '../src/panel/App.vue'
+import ClientLogin from '../src/panel/LoginView.vue'
+import { clientRoutes } from '../src/panel/routes'
+import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
+import { createPanelRouter } from '../src/shared/router'
+import { useSessionStore } from '../src/shared/session'
+import { renderer, TestNode } from './renderer'
+
+const origin = 'https://panel.example.test'
+const plan = { slug: 'starter', name: 'Starter', disk_mb: 512, bandwidth_gb: 10, max_sites: 2, max_databases: 1 }
+const account = { id: 7, username: 'alice', status: 'active', plan, site_count: 1, database_count: 0 }
+const user = { id: 1, role: 'client', name: 'Alice', email: 'alice@example.test', username: null, email_verified_at: null }
+const otherUser = { ...user, id: 2, email: 'other@example.test' }
+const clientSession = { user, csrf_token: 'client-token' }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+async function mountPanel(
+  path: string,
+  respond: (request: Request) => Response,
+  readSession: (request: Request) => typeof clientSession = () => clientSession,
+) {
+  vi.stubGlobal('Document', class {})
+  vi.stubGlobal('ShadowRoot', class {})
+  const requests: Request[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    requests.push(request)
+    switch (new URL(request.url).pathname) {
+      case '/api/client/me': return Response.json(readSession(request).user)
+      case '/api/auth/csrf': return Response.json({ csrf_token: readSession(request).csrf_token })
+      case '/api/client/profile':
+        if (request.method === 'GET') return Response.json(readSession(request))
+        break
+    }
+    return respond(request)
+  })
+  const app = renderer.createApp(Panel)
+  const pinia = createPinia()
+  const api = createPanelApi('client', origin)
+  const router = createPanelRouter(createMemoryHistory(), ClientLogin, api, useSessionStore(pinia), clientRoutes)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push(path)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  return { root, requests, router }
+}
+
+function selectOption(select: TestNode, label: string) {
+  for (const option of select.options) option.selected = option.content === label
+  select.dispatchEvent(new Event('change'))
+}
+
+function submit(form: TestNode) {
+  const onSubmit = form.props.onSubmit as (event: Event) => void
+  const event = new Event('submit', { cancelable: true })
+  onSubmit(event)
+  expect(event.defaultPrevented).toBe(true)
+}
+
+function fillInput(input: TestNode, value: string) {
+  input.value = value
+  input.dispatchEvent(new Event('input'))
+}
+
+test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {
+  const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly' }
+  const { root, requests, router } = await mountPanel('/', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([{ ...account, disk_used_mb: 0 }])
+      case '/api/client/upgrade-options': return Response.json([{ account_id: account.id, plans: [plus] }])
+      case '/api/client/orders/upgrade': return Response.json({ id: 86 }, { status: 201 })
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('1 of 2 used'))
+  expect(root.content).toContain('0 of 512 MB used')
+  expect(root.content).toContain('10 GB allowance')
+  const link = root.findAll('a').find(({ props }) => props.href === '/upgrade?account=7')
+  expect(link).toBeDefined()
+  await router.push(String(link?.props.href))
+
+  await vi.waitFor(() => expect(root.content).toContain('Current plan Starter'))
+  const [, plans] = root.findAll('select')
+  selectOption(plans, 'Plus')
+  await nextTick()
+  expect(root.content).toContain('USD 15.00 / month')
+  const [form] = root.findAll('form')
+  submit(form)
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Upgrade order #86 submitted for review.'))
+
+  const orders = requests.filter(({ method }) => method === 'POST')
+  expect(orders).toHaveLength(1)
+  expect(orders[0].url).toBe(`${origin}/api/client/orders/upgrade`)
+  expect(orders[0].headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await orders[0].json()).toEqual({ account_id: 7, plan_slug: 'plus' })
+})
+
+test('database creation only offers accounts with quota and protects the returned password', async () => {
+  const full = { ...account, id: 8, username: 'fullaccount', database_count: 1 }
+  const suspended = { ...account, id: 9, username: 'suspendedaccount', status: 'suspended' }
+  const { root, requests, router } = await mountPanel('/databases', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account, full, suspended])
+      case '/api/client/databases': return request.method === 'POST'
+        ? Response.json({ password: 'generated-test-password' }, { status: 201 })
+        : Response.json([])
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('Add a database'))
+  const [select] = root.findAll('select')
+  expect(select.options.map(({ content }) => content)).toEqual(['Select an account', 'alice'])
+  selectOption(select, 'alice')
+  for (const input of root.findAll('input')) {
+    input.value = 'app'
+    input.dispatchEvent(new Event('input'))
+  }
+  await nextTick()
+  submit(root.findAll('form')[0])
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('generated-test-password'))
+  expect(root.button('Sign out').props.disabled).toBe(true)
+  await router.push('/')
+  expect(router.currentRoute.value.name).toBe('databases')
+
+  const mutation = requests.find(({ method }) => method === 'POST')
+  expect(mutation?.cache).toBe('no-store')
+  expect(mutation?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await mutation?.json()).toEqual({ account_id: 7, name: 'alice_app', db_user: 'alice_app' })
+
+  root.button('Done').click()
+  await nextTick()
+  expect(root.findAll('input').some(({ value }) => value === 'generated-test-password')).toBe(false)
+  await router.push('/')
+  expect(router.currentRoute.value.name).toBe('home')
+})
+
+test('saving the profile uses its session token and updates the displayed name', async () => {
+  const saved = { ...user, name: 'Alice updated' }
+  const { root, requests } = await mountPanel('/profile', () => Response.json(saved))
+  await vi.waitFor(() => expect(root.button('Save profile').props.disabled).toBe(true))
+  const [form] = root.findAll('form')
+  const [name] = form.findAll('input')
+  expect(name.value).toBe('Alice')
+
+  fillInput(name, saved.name)
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Profile saved.'))
+  expect(root.button('Save profile').props.disabled).toBe(true)
+
+  const [, load, mutation] = requests
+  expect(requests).toHaveLength(3)
+  expect(load.url).toBe(`${origin}/api/client/profile`)
+  expect(load.cache).toBe('no-store')
+  expect(mutation.url).toBe(load.url)
+  expect(mutation.method).toBe('PATCH')
+  expect(mutation.headers.get('X-CSRF-Token')).toBe(clientSession.csrf_token)
+  expect(await mutation.json()).toEqual({ name: saved.name })
+})
+
+test.each([
+  { label: 'name save', formIndex: 0, values: ['Draft name'], method: 'PATCH', replacement: otherUser },
+  { label: 'password change', formIndex: 1, values: ['current', 'replacement', 'replacement'], method: 'POST', replacement: otherUser },
+  { label: 'name save after signing back in', formIndex: 0, values: ['Draft name'], method: 'PATCH', replacement: user },
+])('a stale $label is rejected without getting a replacement CSRF token', async ({ formIndex, values, method, replacement }) => {
+  let activeSession = clientSession
+  const { root, requests } = await mountPanel('/profile', (request) => {
+    if (request.headers.get('X-CSRF-Token') !== activeSession.csrf_token) {
+      return Response.json({ detail: 'Invalid CSRF token.' }, { status: 403 })
+    }
+    return request.method === 'PATCH' ? Response.json(activeSession.user) : new Response(null, { status: 204 })
+  }, () => activeSession)
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(2))
+  const form = root.findAll('form')[formIndex]
+  form.findAll('input').forEach((input, index) => fillInput(input, values[index]))
+  await nextTick()
+
+  activeSession = { user: replacement, csrf_token: 'replacement-token' }
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Your session changed.'))
+  expect(root.findAll('form')).toHaveLength(0)
+
+  expect(requests).toHaveLength(3)
+  expect(requests[2].method).toBe(method)
+  expect(requests[2].headers.get('X-CSRF-Token')).toBe(clientSession.csrf_token)
+})
+
+test('the form stays closed if the account changes while the profile loads', async () => {
+  const { root, requests } = await mountPanel('/profile', () => {
+    throw new Error('Unexpected mutation')
+  }, (request) => new URL(request.url).pathname === '/api/client/me'
+    ? clientSession
+    : { user: otherUser, csrf_token: 'replacement-token' })
+
+  await vi.waitFor(() => expect(root.content).toContain('Your session changed.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(requests).toHaveLength(2)
+})
+
+test('password changes require matching confirmation, preserve input, and clear the fields on success', async () => {
+  const endpoint = '/api/client/profile/password'
+  const { root, requests } = await mountPanel('/profile', (request) => {
+    if (request.url === `${origin}${endpoint}` && request.method === 'POST') return new Response(null, { status: 204 })
+    throw new Error(`Unexpected request ${request.method} ${request.url}`)
+  })
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(2))
+  const [, form] = root.findAll('form')
+  expect(form.props.method).toBe('post')
+  expect(form.findAll('input').map(({ props }) => props.name)).toEqual([undefined, undefined, undefined])
+  const [current, replacement, confirmation] = form.findAll('input')
+  const newPassword = ' 🔑 password with spaces '
+  current.value = ' current password '
+  replacement.value = newPassword
+  confirmation.value = newPassword.trim()
+  for (const input of [current, replacement, confirmation]) input.dispatchEvent(new Event('input'))
+  await nextTick()
+  submit(form)
+  await nextTick()
+  expect(root.content).toContain('Enter the same new password in both fields.')
+  expect(requests.some(({ method }) => method === 'POST')).toBe(false)
+
+  confirmation.value = newPassword
+  confirmation.dispatchEvent(new Event('input'))
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Password changed.'))
+
+  const mutation = requests.find(({ method }) => method === 'POST')
+  expect(mutation?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await mutation?.json()).toEqual({ current_password: ' current password ', new_password: newPassword })
+  expect(form.findAll('input').map(({ value }) => value)).toEqual(['', '', ''])
+})

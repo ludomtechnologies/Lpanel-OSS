@@ -46,6 +46,7 @@
 
 .admin-surface,
 .admin-empty,
+.admin .resource-state,
 .table-scroll {
   background: #fff;
   border: 1px solid #d6dce6;
@@ -53,11 +54,13 @@
 }
 
 .admin-surface,
-.admin-empty {
+.admin-empty,
+.admin .resource-state {
   padding: clamp(1rem, 3vw, 1.5rem);
 }
 
-.admin-surface .admin-empty {
+.admin-surface .admin-empty,
+.admin-surface .resource-state {
   padding: 0.75rem 0 0;
   border: none;
   margin: 0;

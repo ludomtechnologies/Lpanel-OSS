@@ -1,4 +1,4 @@
-"""FastAPI schema for the M6 routes consumed by T8.2.
+"""FastAPI schema for the planned routes consumed by the admin and client apps.
 
 Used by gen:api only. Once a live route is implemented, its OpenAPI operation
 takes precedence and the corresponding declaration can be removed here.
@@ -9,11 +9,13 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, FastAPI, Path
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 
 from lpanel.main import create_app
+from lpanel.routers.auth import UserView
 
 router = APIRouter(prefix="/api/admin")
+client = APIRouter(prefix="/api/client")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
 
 
@@ -147,6 +149,104 @@ class DatabaseCredential(BaseModel):
     password: str
 
 
+class ClientPlanLimits(BaseModel):
+    slug: str
+    name: str
+    disk_mb: int
+    bandwidth_gb: int
+    max_sites: int
+    max_databases: int
+
+
+class ClientAccountView(BaseModel):
+    id: int
+    username: str
+    status: Literal["active", "suspended"]
+    plan: ClientPlanLimits
+    site_count: int
+    database_count: int
+    disk_used_mb: float | None = None
+    bandwidth_used_gb: float | None = None
+
+
+class ClientSiteCreate(BaseModel):
+    account_id: int
+    domain: str
+
+
+class ClientProfileEdit(BaseModel):
+    name: str
+
+
+class ClientPasswordChange(BaseModel):
+    current_password: SecretStr = Field(min_length=1, max_length=1024)
+    new_password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class ClientUpgradePlan(ClientPlanLimits):
+    price_cents: int
+    currency: str
+    period: Literal["monthly", "yearly"]
+
+
+class ClientUpgradeOrderCreate(BaseModel):
+    account_id: int
+    plan_slug: str
+
+
+class ClientUpgradeOrder(BaseModel):
+    id: int
+
+
+class ClientUpgradeOptions(BaseModel):
+    account_id: int
+    plans: list[ClientUpgradePlan]
+
+
+@client.get("/accounts", response_model=list[ClientAccountView])
+@client.get("/sites", response_model=list[SiteView])
+@client.get("/databases", response_model=list[DatabaseView])
+def client_collection() -> None:
+    raise NotImplementedError
+
+
+@client.post("/sites", response_model=SiteView, status_code=201)
+def create_client_site(body: ClientSiteCreate) -> None:
+    raise NotImplementedError
+
+
+@client.delete("/sites/{id}", status_code=204)
+@client.delete("/databases/{id}", status_code=204)
+@client.post("/sites/{id}/ssl", response_model=QueuedJob, status_code=202)
+def client_site_or_database(id: Id) -> None:
+    raise NotImplementedError
+
+
+@client.post("/databases", response_model=DatabaseCredential, status_code=201)
+def create_client_database(body: DatabaseCreate) -> None:
+    raise NotImplementedError
+
+
+@client.patch("/profile", response_model=UserView)
+def edit_client_profile(body: ClientProfileEdit) -> None:
+    raise NotImplementedError
+
+
+@client.post("/profile/password", status_code=204)
+def change_client_password(body: ClientPasswordChange) -> None:
+    raise NotImplementedError
+
+
+@client.get("/upgrade-options", response_model=list[ClientUpgradeOptions])
+def client_upgrade_options() -> None:
+    raise NotImplementedError
+
+
+@client.post("/orders/upgrade", response_model=ClientUpgradeOrder, status_code=201)
+def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
+    raise NotImplementedError
+
+
 @router.get("/system", response_model=SystemInfo)
 @router.get("/system/services", response_model=list[ServiceStatus])
 @router.get("/updates", response_model=UpdateStatus)
@@ -207,6 +307,7 @@ def create_database(body: DatabaseCreate) -> None:
 if __name__ == "__main__":
     preview = FastAPI()
     preview.include_router(router)
+    preview.include_router(client)
     schema = preview.openapi()
     live = create_app().openapi()
     for path, methods in live["paths"].items():

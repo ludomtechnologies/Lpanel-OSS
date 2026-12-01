@@ -1,0 +1,103 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+
+import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
+import { useDatabaseCredential } from '../../shared/databaseCredential'
+import { useAction, useResource } from '../../shared/resource'
+import { useSessionStore } from '../../shared/session'
+import { useToasts } from '../../shared/toasts'
+import { useClientApi, type ClientSchema } from '../api'
+
+const api = useClientApi()
+const session = useSessionStore()
+const toast = useToasts()
+const { data, pending, error, refresh } = useResource(async (signal) => {
+  const [accounts, databases] = await Promise.all([api.accounts(signal), api.databases(signal)])
+  return { accounts, databases }
+}, 'Could not load your databases.')
+const available = computed(() => data.value?.accounts.filter(
+  (item) => item.status === 'active' && item.database_count < item.plan.max_databases,
+) ?? [])
+const { busy: generating, run: runCreate } = useAction()
+const { busy: deleting, run: runDelete } = useAction()
+const { credential, passwordProtected, copyPassword } = useDatabaseCredential('databases', generating)
+const locked = computed(() => passwordProtected.value || deleting.value || session.signingOut)
+const accountId = ref<number | ''>('')
+const account = computed(() => available.value.find(({ id }) => id === accountId.value))
+const suffix = ref('')
+const userSuffix = ref('')
+
+function create() {
+  const owner = account.value
+  if (pending.value || locked.value || !owner) return
+  const body = {
+    account_id: owner.id,
+    name: `${owner.username}_${suffix.value}`,
+    db_user: `${owner.username}_${userSuffix.value}`,
+  }
+  void runCreate(async (signal) => {
+    const { password } = await api.createDatabase(body, signal)
+    if (signal.aborted) return
+    credential.value = { dbUser: body.db_user, password }
+    suffix.value = ''
+    userSuffix.value = ''
+    void refresh()
+  }, 'Could not create the database. Refresh the list before trying again.', false)
+}
+
+function remove(database: ClientSchema['DatabaseView']) {
+  if (pending.value || locked.value || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
+  void runDelete(async (signal) => {
+    await api.deleteDatabase(database.id, signal)
+    if (signal.aborted) return
+    toast.show('Database deleted.')
+    await refresh()
+  }, 'Could not delete the database.')
+}
+</script>
+
+<template>
+  <section aria-labelledby="databases-title">
+    <div class="client-heading">
+      <h2 id="databases-title">Databases</h2>
+      <button type="button" :disabled="pending || locked" @click="refresh">Refresh</button>
+    </div>
+    <DatabaseCredential v-if="credential" v-bind="credential" class="client-surface client-form"
+      @copy="copyPassword" @done="credential = null" />
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <form v-if="available.length && !credential" class="client-surface client-form" @submit.prevent="create">
+        <h3>Add a database</h3>
+        <fieldset :disabled="locked">
+          <label class="field">Account
+            <select v-model="accountId" required>
+              <option value="" disabled>Select an account</option>
+              <option v-for="item in available" :key="item.id" :value="item.id">{{ item.username }}</option>
+            </select>
+          </label>
+          <p v-if="account">Names start with <code>{{ account.username }}_</code>.</p>
+          <div class="client-grid">
+            <label class="field">Database suffix<input v-model.trim="suffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
+            <label class="field">Database user suffix<input v-model.trim="userSuffix" required pattern="[a-z0-9]{1,16}" maxlength="16"></label>
+          </div>
+          <button class="primary" type="submit" :disabled="!account">Create database</button>
+        </fieldset>
+      </form>
+      <p v-else-if="!credential" class="client-surface">No active account has room for another database.</p>
+
+      <div v-if="data?.databases.length" class="client-table">
+        <table aria-label="Databases">
+          <thead><tr><th scope="col">Database</th><th scope="col">User</th><th scope="col">Account</th><th scope="col">Actions</th></tr></thead>
+          <tbody>
+            <tr v-for="database in data.databases" :key="database.id">
+              <th scope="row">{{ database.name }}</th><td>{{ database.db_user }}</td>
+              <td>{{ data.accounts.find(({ id }) => id === database.account_id)?.username || '—' }}</td>
+              <td><button type="button" :disabled="locked" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="client-surface">You have no databases yet.</p>
+    </ResourceState>
+  </section>
+</template>

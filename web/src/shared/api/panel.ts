@@ -9,6 +9,7 @@ export type PanelRole = PanelUser['role']
 export type LoginData = Schemas['LoginRequest']
 export type Job = Schemas['JobView']
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
+export const CSRF_HEADER = 'X-CSRF-Token'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -46,10 +47,12 @@ export function createPanelClient(origin = window.location.origin) {
   api.use({
     async onRequest({ request }) {
       if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) return
+      // Profile writes carry the token from the session that loaded the form.
+      if (request.headers.has(CSRF_HEADER)) return
 
       const { csrf_token: token } = responseData(await api.GET('/api/auth/csrf', { signal: request.signal }))
       if (typeof token !== 'string' || !token) throw new Error('Expected a CSRF token.')
-      request.headers.set('X-CSRF-Token', token)
+      request.headers.set(CSRF_HEADER, token)
     },
   })
 

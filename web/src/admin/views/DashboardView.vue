@@ -3,7 +3,7 @@ import { RouterLink } from 'vue-router'
 
 import { useAdminApi, type AdminSchema } from '../api'
 import { useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
 const system = useResource(api.system, 'Could not load system information.')

@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router'
 
 import { useAdminApi } from '../api'
 import { formatDate, useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()

@@ -302,7 +302,7 @@ Added in M12–M17:
 - [x] **T8.2 Admin app (Admin Panel Domain)**
   Serve the admin SPA at `https://<admin>/` (`LPANEL_ADMIN_DOMAIN`). Dashboard (system info, service status, update banner), Clients, Orders (approve/reject), Plans (CRUD, drag to reorder), Accounts, Sites (PHP and alias editing, "Issue SSL"), Databases (show the generated password once, with a copy button), Updates (current and latest version, channel, "Check now", "Update now" with progress and reconnect), Audit log, Jobs.
 
-- [ ] **T8.3 Client panel (`/*` on the Client Panel Domain)**
+- [x] **T8.3 Client panel (`/*` on the Client Panel Domain)**
   Overview (plan, usage against limits), Sites, Databases, SSL, Profile and password, and "Upgrade plan" (creates an order).
 
 - [ ] **T8.4 Landing page**
@@ -678,3 +678,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.2) Wire and verify the admin views against the live T6.1–T6.7 routes as they land, including saving plan order and reconnecting after an actual update. Replace the corresponding generation-only declarations in `web/scripts/admin_contract.py` with the live FastAPI schema.
 - (from T8.2 review) P3 — Offset pagination can repeat or skip rows when admins change the list between requests. Use the last returned ID as the next-page cursor.
 - (from T8.2 review) P3 — An updater download failure can leave the status at `updating` and keep the update controls disabled. Verify that the updater has stopped before unlocking the controls.
+- (from T8.3) Wire and verify the client panel against the live T6.8 resource APIs. Integrate upgrade-order persistence and approval with T6.7, including ownership, plan eligibility and duplicate pending requests. Replace the generation-only client declarations in `web/scripts/admin_contract.py` as their live operations land.
+- (from T8.3 review) P3 — Preserve the SSL job link when the client returns from the job progress page.
+- (from T8.3 review) P3 — Keep SSL issuance disabled for a site while its queued job is pending and preserve the job link until it finishes.

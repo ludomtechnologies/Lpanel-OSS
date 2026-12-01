@@ -46,13 +46,12 @@ async function signIn() {
 <template>
   <section class="card" aria-labelledby="login-title">
     <h2 id="login-title">{{ title }}</h2>
-    <form novalidate @submit.prevent="signIn">
+    <form method="post" novalidate @submit.prevent="signIn">
       <div class="field">
         <label for="login-identifier">{{ identifierLabel }}</label>
         <input
           id="login-identifier"
           v-model="identifier"
-          name="identifier"
           autocomplete="username"
           autocapitalize="none"
           required
@@ -68,7 +67,6 @@ async function signIn() {
         <input
           id="login-password"
           v-model="password"
-          name="password"
           type="password"
           autocomplete="current-password"
           required

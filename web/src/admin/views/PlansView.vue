@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 
 type Plan = AdminSchema['PlanView']
 type PlanForm = Omit<AdminSchema['PlanInput'], 'features'> & { featureLines: string }

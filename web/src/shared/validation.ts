@@ -1,12 +1,14 @@
 import type { LoginData } from './api/panel'
 
+export const MAX_PASSWORD_LENGTH = 1024
+
 export function validateLogin({ identifier, password }: LoginData): Partial<Record<keyof LoginData, string>> {
   const errors: Partial<Record<keyof LoginData, string>> = {}
   if (!identifier.trim()) errors.identifier = 'Enter your username or email address.'
   else if ([...identifier].length > 254) errors.identifier = 'Use 254 characters or fewer.'
 
   if (!password) errors.password = 'Enter your password.'
-  else if ([...password].length > 1024) errors.password = 'Use 1,024 characters or fewer.'
+  else if ([...password].length > MAX_PASSWORD_LENGTH) errors.password = 'Use 1,024 characters or fewer.'
   return errors
 }
 

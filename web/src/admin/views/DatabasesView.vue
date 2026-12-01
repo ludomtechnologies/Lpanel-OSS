@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { computed, ref } from 'vue'
 
+import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
+import { useDatabaseCredential } from '../../shared/databaseCredential'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
-const router = useRouter()
 const session = useSessionStore()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.databases, 'Could not load databases.')
@@ -21,45 +21,9 @@ const accountId = ref<number | null>(null)
 const databaseSuffix = ref('')
 const userSuffix = ref('')
 const account = computed(() => accounts.data.value?.find(({ id }) => id === accountId.value))
-const credential = ref<{ dbUser: string; password: string } | null>(null)
+const { credential, passwordProtected, copyPassword } = useDatabaseCredential('databases', generatingPassword)
 const busy = computed(() => generatingPassword.value || deleting.value)
-const passwordProtected = computed(() => generatingPassword.value || credential.value !== null)
 const locked = computed(() => passwordProtected.value || deleting.value || session.signingOut)
-
-function allowNavigation() {
-  if (!passwordProtected.value) return true
-  toast.show(credential.value
-    ? 'Copy the database password and select Done before leaving.'
-    : 'Wait for the database password request to finish before leaving.', 'error')
-  return false
-}
-
-onBeforeRouteLeave(allowNavigation)
-let removeResolveGuard: (() => void) | undefined
-onMounted(() => {
-  // A request can start while a navigation is waiting for session validation.
-  removeResolveGuard = router.beforeResolve((to, from) =>
-    from.name === 'databases' && to.name !== from.name ? allowNavigation() : true,
-  )
-})
-
-function warnBeforeUnload(event: globalThis.BeforeUnloadEvent) {
-  event.preventDefault()
-  event.returnValue = true
-}
-
-watch(passwordProtected, (protect) => {
-  session.signOutBlocked = protect
-  if (protect) globalThis.window?.addEventListener('beforeunload', warnBeforeUnload)
-  else globalThis.window?.removeEventListener('beforeunload', warnBeforeUnload)
-}, { flush: 'sync' })
-
-onScopeDispose(() => {
-  removeResolveGuard?.()
-  globalThis.window?.removeEventListener('beforeunload', warnBeforeUnload)
-  session.signOutBlocked = false
-  credential.value = null
-})
 
 function create() {
   const owner = account.value
@@ -99,17 +63,6 @@ function remove(database: AdminSchema['DatabaseView']) {
     await refresh()
   }, 'Could not delete the database.')
 }
-
-async function copyPassword() {
-  const current = credential.value
-  if (!current) return
-  try {
-    await globalThis.navigator.clipboard.writeText(current.password)
-    if (credential.value === current) toast.show('Password copied.')
-  } catch {
-    if (credential.value === current) toast.show('Clipboard access failed. Select the password to copy it manually.', 'error')
-  }
-}
 </script>
 
 <template>
@@ -122,15 +75,8 @@ async function copyPassword() {
       </div>
     </div>
 
-    <section v-if="credential" class="admin-surface admin-form" aria-labelledby="generated-password-title">
-      <h3 id="generated-password-title">Generated password</h3>
-      <p>Copy the password for <strong>{{ credential.dbUser }}</strong> before closing this section.</p>
-      <label class="field">Password<input :value="credential.password" readonly autocomplete="off" spellcheck="false"></label>
-      <div class="actions">
-        <button class="primary" type="button" @click="copyPassword">Copy password</button>
-        <button type="button" @click="credential = null">Done</button>
-      </div>
-    </section>
+    <DatabaseCredential v-if="credential" v-bind="credential" class="admin-surface admin-form"
+      @copy="copyPassword" @done="credential = null" />
 
     <form v-if="creating" class="admin-surface admin-form" @submit.prevent="create">
       <h3>New database</h3>

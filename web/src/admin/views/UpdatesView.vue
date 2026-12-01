@@ -5,7 +5,7 @@ import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 import { boundedRequest, waitForUpdate } from '../update'
 
 const api = useAdminApi()

@@ -5,7 +5,7 @@ import { RouterLink } from 'vue-router'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
-import ResourceState from '../ResourceState.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
