@@ -369,23 +369,6 @@ export interface paths {
         patch: operations["update_plan_api_admin_plans__id__patch"];
         trace?: never;
     };
-    "/api/admin/plans/order": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Reorder Plans */
-        put: operations["reorder_plans_api_admin_plans_order_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/admin/settings": {
         parameters: {
             query?: never;
@@ -1876,41 +1859,6 @@ export interface components {
              */
             sort_order?: number;
         };
-        /** PlanInput */
-        PlanInput: {
-            /** Bandwidth Gb */
-            bandwidth_gb: number;
-            /** Currency */
-            currency: string;
-            /** Description */
-            description: string;
-            /** Disk Mb */
-            disk_mb: number;
-            /** Features */
-            features: string[];
-            /** Is Public */
-            is_public: boolean;
-            /** Max Databases */
-            max_databases: number;
-            /** Max Sites */
-            max_sites: number;
-            /** Name */
-            name: string;
-            /**
-             * Period
-             * @enum {string}
-             */
-            period: "monthly" | "yearly";
-            /** Price Cents */
-            price_cents: number;
-            /** Slug */
-            slug: string;
-        };
-        /** PlanOrder */
-        PlanOrder: {
-            /** Ids */
-            ids: number[];
-        };
         /** PlanSnapshot */
         PlanSnapshot: {
             /** Bandwidth Gb */
@@ -1968,40 +1916,6 @@ export interface components {
             slug?: string;
             /** Sort Order */
             sort_order?: number;
-        };
-        /** PlanView */
-        PlanView: {
-            /** Bandwidth Gb */
-            bandwidth_gb: number;
-            /** Currency */
-            currency: string;
-            /** Description */
-            description: string;
-            /** Disk Mb */
-            disk_mb: number;
-            /** Features */
-            features: string[];
-            /** Id */
-            id: number;
-            /** Is Public */
-            is_public: boolean;
-            /** Max Databases */
-            max_databases: number;
-            /** Max Sites */
-            max_sites: number;
-            /** Name */
-            name: string;
-            /**
-             * Period
-             * @enum {string}
-             */
-            period: "monthly" | "yearly";
-            /** Price Cents */
-            price_cents: number;
-            /** Slug */
-            slug: string;
-            /** Sort Order */
-            sort_order: number;
         };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
@@ -3214,37 +3128,6 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AdminPlanView"];
                 };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    reorder_plans_api_admin_plans_order_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PlanOrder"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
             };
             /** @description Validation Error */
             422: {

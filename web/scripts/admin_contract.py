@@ -5,45 +5,15 @@ takes precedence and the corresponding declaration can be removed here.
 """
 
 import json
-from typing import Annotated, Literal
+from typing import Literal
 
-from fastapi import APIRouter, FastAPI, Path
+from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel
 
 from lpanel.main import create_app
 from lpanel.routers.client.resources import ClientPlanLimits
 
-router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
-Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
-
-
-class QueuedJob(BaseModel):
-    job_id: str
-
-
-class PlanInput(BaseModel):
-    name: str
-    slug: str
-    description: str
-    price_cents: int
-    currency: str
-    period: Literal["monthly", "yearly"]
-    disk_mb: int
-    bandwidth_gb: int
-    max_sites: int
-    max_databases: int
-    features: list[str]
-    is_public: bool
-
-
-class PlanView(PlanInput):
-    id: int
-    sort_order: int
-
-
-class PlanOrder(BaseModel):
-    ids: list[int]
 
 
 class ClientUpgradePlan(ClientPlanLimits):
@@ -76,37 +46,19 @@ def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
     raise NotImplementedError
 
 
-@router.get("/plans", response_model=list[PlanView])
-def collection() -> None:
-    raise NotImplementedError
-
-
-@router.post("/plans", response_model=PlanView, status_code=201)
-def create_plan(body: PlanInput) -> None:
-    raise NotImplementedError
-
-
-@router.put("/plans/order", status_code=204)
-def reorder_plans(body: PlanOrder) -> None:
-    raise NotImplementedError
-
-
-@router.patch("/plans/{id}", response_model=PlanView)
-def update_plan(id: Id, body: PlanInput) -> None:
-    raise NotImplementedError
-
-
-@router.delete("/plans/{id}", status_code=204)
-def delete(id: Id) -> None:
-    raise NotImplementedError
-
-
 if __name__ == "__main__":
+    live = create_app().openapi()
+    for method, path in (
+        ("get", "/api/admin/orders"),
+        ("post", "/api/admin/orders/{id}/approve"),
+        ("post", "/api/admin/orders/{id}/reject"),
+    ):
+        if method not in live["paths"].get(path, {}):
+            raise SystemExit(f"Missing live OpenAPI operation: {method.upper()} {path}")
+
     preview = FastAPI()
-    preview.include_router(router)
     preview.include_router(client)
     schema = preview.openapi()
-    live = create_app().openapi()
     for path, methods in live["paths"].items():
         schema["paths"].setdefault(path, {}).update(methods)
     schema["components"]["schemas"].update(live["components"]["schemas"])

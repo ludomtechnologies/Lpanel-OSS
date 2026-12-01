@@ -3,7 +3,7 @@
 import { createPinia } from 'pinia'
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { createMemoryHistory } from 'vue-router'
+import { createMemoryHistory, createRouter } from 'vue-router'
 
 import Admin from '../src/admin/App.vue'
 import LoginView from '../src/admin/LoginView.vue'
@@ -11,6 +11,7 @@ import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
 import OrdersView from '../src/admin/views/OrdersView.vue'
+import PlansView from '../src/admin/views/PlansView.vue'
 import ToolsView from '../src/admin/views/ToolsView.vue'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
@@ -159,20 +160,47 @@ test('admin settings guard stale saves and the license view follows the current 
   expect(root.content).not.toContain('License status refresh failed.')
 })
 
-test('a reordered plan list is saved in a single CSRF-protected request', async () => {
+test('a reordered plan list is saved through CSRF-protected plan updates', async () => {
+  const starter: AdminSchema['AdminPlanView'] = {
+    id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
+    period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
+    disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, is_public: true,
+  }
+  const plus = { ...starter, id: 2, name: 'Plus', slug: 'plus', sort_order: 1 }
+  const saved = [{ ...plus, sort_order: 0 }, { ...starter, sort_order: 1 }]
   const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([starter, plus]))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-    .mockResolvedValueOnce(new Response(null, { status: 204 }))
-  const api = createAdminApi(createPanelApi('admin', origin))
+    .mockResolvedValueOnce(Response.json(saved[0]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json(saved[1]))
+    .mockResolvedValueOnce(Response.json(saved))
+  const app = renderer.createApp(PlansView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  const down = () => root.findAll('button').find((node) => node.props['aria-label'] === 'Move Starter down')
+  await vi.waitFor(() => expect(down()?.props.disabled).toBe(false))
+  down()?.click()
+  await nextTick()
+  root.button('Save order').click()
 
-  await api.reorderPlans([3, 1, 2])
-
-  const [csrf, save] = fetchMock.mock.calls.map(([request]) => request as Request)
-  expect(csrf.url).toBe(`${origin}/api/auth/csrf`)
-  expect(save.url).toBe(`${origin}/api/admin/plans/order`)
-  expect(save.method).toBe('PUT')
-  expect(save.headers.get('X-CSRF-Token')).toBe('admin-token')
-  expect(await save.json()).toEqual({ ids: [3, 1, 2] })
+  await vi.waitFor(() => {
+    expect(down()?.props.disabled).toBe(true)
+    expect(root.content).not.toContain('Plan order has unsaved changes.')
+  })
+  const requests = fetchMock.mock.calls.map(([request]) => request as Request)
+  expect(requests.map(({ method, url }) => [method, new URL(url).pathname])).toEqual([
+    ['GET', '/api/admin/plans'],
+    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/2'],
+    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/1'],
+    ['GET', '/api/admin/plans'],
+  ])
+  for (const [sortOrder, patch] of requests.filter(({ method }) => method === 'PATCH').entries()) {
+    expect(patch.headers.get('X-CSRF-Token')).toBe('admin-token')
+    expect(await patch.json()).toEqual({ sort_order: sortOrder })
+  }
 })
 
 test('database password reset uses only the one-time response and skips the cache', async () => {
@@ -188,6 +216,68 @@ test('database password reset uses only the one-time response and skips the cach
   expect(reset.url).toBe(`${origin}/api/admin/databases/42/reset-password`)
   expect(reset.cache).toBe('no-store')
   expect(await reset.text()).toBe('')
+})
+
+test.each([
+  ['approve', 'pending', 'Approve', 'Approve order', 202],
+  ['reject', 'pending', 'Reject', 'Reject order', 204],
+  ['approve', 'failed', 'Retry provisioning', 'Retry provisioning', 202],
+] as const)('the Orders view submits %s of a %s order with the reviewed revision', async (decision, status, action, submitLabel, statusCode) => {
+  const order: AdminSchema['OrderView'] = {
+    id: 42, user_id: 3, plan_id: 7, primary_domain: 'customer.example.test',
+    status, revision: 3, admin_note: ' Reviewed ',
+    provision_error: status === 'failed' ? 'Primary site creation failed.' : null,
+    confirmed_at: '2026-12-01T11:00:00Z', created_at: '2026-12-01T10:00:00Z',
+    plan_snapshot: {
+      id: 7, slug: 'starter', name: 'Starter', price_cents: 0, currency: 'USD', period: 'monthly',
+      disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
+    },
+  }
+  const approving = decision === 'approve'
+  const nextOrder = { ...order, status: approving ? 'approved' : 'rejected', revision: 4 }
+  const decisionResponse = approving
+    ? Response.json({ job_id: '9223372036854775807' }, { status: statusCode })
+    : new Response(null, { status: statusCode })
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([order]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(decisionResponse)
+    .mockResolvedValueOnce(Response.json([nextOrder]))
+
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: OrdersView },
+      { path: '/jobs/:id', name: 'job', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/')
+  const app = renderer.createApp(OrdersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia()).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button(action).props.disabled).toBe(false))
+  if (order.provision_error) expect(root.content).toContain(order.provision_error)
+  root.button(action).click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  expect(form.content).toContain('Starter (Plan ID 7)')
+  expect(form.button(submitLabel).props.disabled).toBe(false)
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+
+  await vi.waitFor(() => expect(root.content).toContain(nextOrder.status))
+  const requests = fetchMock.mock.calls.map(([request]) => request as Request)
+  expect(requests.map(({ method, url }) => [method, new URL(url).pathname])).toEqual([
+    ['GET', '/api/admin/orders'], ['GET', '/api/auth/csrf'],
+    ['POST', `/api/admin/orders/42/${decision}`], ['GET', '/api/admin/orders'],
+  ])
+  expect(requests[2].headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await requests[2].json()).toEqual({ admin_note: 'Reviewed', revision: order.revision })
+  if (approving) {
+    expect(root.findAll('a').some((link) => link.props.href === '/jobs/9223372036854775807')).toBe(true)
+  }
 })
 
 test('a stale order decision refreshes the details and requires a new review', async () => {
@@ -285,7 +375,9 @@ test('update polling shows activation progress and waits through a restart for t
   const updates = vi.fn()
     .mockResolvedValueOnce({ current_version: baseline.current, status: updating, manual_status: null })
     .mockRejectedValueOnce(new Error('Panel is restarting'))
-    .mockResolvedValueOnce({ current_version: committed.current, status: committed, manual_status: null })
+    .mockResolvedValueOnce({
+      current_version: committed.current, status: committed, manual_status: { ...manualStatus, attempt_id: 'b'.repeat(32) },
+    })
     .mockResolvedValue({ current_version: committed.current, status: committed, manual_status: manualStatus })
   const progress = vi.fn()
   const finished = vi.fn()

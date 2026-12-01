@@ -6,8 +6,8 @@ import { useAdminApi, type AdminSchema } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/ResourceState.vue'
 
-type Plan = AdminSchema['PlanView']
-type PlanForm = Omit<AdminSchema['PlanInput'], 'features'> & { featureLines: string }
+type Plan = AdminSchema['AdminPlanView']
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -21,7 +21,7 @@ const dirty = computed(() => plans.value.some((plan, index) => plan.id !== saved
 const locked = computed(() => busy.value || Boolean(editing.value))
 
 watch(data, (rows) => {
-  plans.value = [...(rows ?? [])].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+  plans.value = [...(rows ?? [])]
   savedOrder.value = plans.value.map(({ id }) => id)
 })
 
@@ -53,7 +53,7 @@ function save() {
   const body = { ...fields, name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (id === null) await api.createPlan(body)
-    else await api.updatePlan(id, body)
+    else await api.updatePlan(id, body, signal)
     if (signal.aborted) return
     editing.value = null
     toast.show('Plan saved.')
@@ -97,13 +97,18 @@ function cancelOrder() {
 }
 
 function saveOrder() {
-  const ids = plans.value.map(({ id }) => id)
+  const reordered = [...plans.value]
   void run(async (signal) => {
-    await api.reorderPlans(ids)
-    if (signal.aborted) return
-    savedOrder.value = ids
-    toast.show('Plan order saved.')
-    await refresh()
+    try {
+      for (const [sortOrder, plan] of reordered.entries()) {
+        if (signal.aborted) return
+        if (plan.sort_order !== sortOrder) await api.updatePlan(plan.id, { sort_order: sortOrder }, signal)
+      }
+      if (!signal.aborted) toast.show('Plan order saved.')
+    } finally {
+      // Earlier PATCH requests may have succeeded even if a later one failed.
+      if (!signal.aborted) await refresh()
+    }
   }, 'Could not save the plan order.')
 }
 </script>

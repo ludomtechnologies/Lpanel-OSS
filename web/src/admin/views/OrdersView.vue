@@ -21,18 +21,26 @@ function choose(order: AdminSchema['OrderView'], approve: boolean) {
   decision.value = { order, approve }
 }
 
+function decisionLabel(selection: NonNullable<typeof decision.value>) {
+  if (selection.order.status === 'failed') return 'Retry provisioning'
+  return selection.approve ? 'Approve order' : 'Reject order'
+}
+
 function submit() {
   const selection = decision.value
   if (!selection) return
-  const body = { revision: selection.order.revision, admin_note: note.value.trim() || null }
+  const body: AdminSchema['OrderDecision'] = {
+    revision: selection.order.revision,
+    admin_note: note.value.trim() || null,
+  }
   void run(async (signal) => {
     try {
       if (selection.approve) {
-        const result = await api.approveOrder(selection.order.id, body)
+        const result = await api.approveOrder(selection.order.id, body, signal)
         if (signal.aborted) return
         job.value = result.job_id
       } else {
-        await api.rejectOrder(selection.order.id, body)
+        await api.rejectOrder(selection.order.id, body, signal)
         if (signal.aborted) return
       }
     } catch (failure) {
@@ -59,16 +67,14 @@ function submit() {
       Provisioning queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
     </p>
     <form v-if="decision" class="admin-surface admin-form" @submit.prevent="submit">
-      <h3>{{ decision.order.status === 'failed' ? 'Retry provisioning' : decision.approve ? 'Approve order' : 'Reject order' }} for {{ decision.order.primary_domain }}</h3>
+      <h3>{{ decisionLabel(decision) }} for {{ decision.order.primary_domain }}</h3>
       <p>{{ decision.order.plan_snapshot.name }} (Plan ID {{ decision.order.plan_snapshot.id }})</p>
       <label class="field">
         Admin note
-        <textarea v-model="note" rows="3" :disabled="busy" />
+        <textarea v-model="note" rows="3" maxlength="4096" :disabled="busy" />
       </label>
       <div class="actions">
-        <button class="primary" type="submit" :disabled="busy">
-          {{ decision.order.status === 'failed' ? 'Retry provisioning' : decision.approve ? 'Approve order' : 'Reject order' }}
-        </button>
+        <button class="primary" type="submit" :disabled="busy">{{ decisionLabel(decision) }}</button>
         <button type="button" :disabled="busy" @click="decision = null">Cancel</button>
       </div>
     </form>
@@ -98,9 +104,7 @@ function submit() {
                   <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Approve</button>
                   <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
                 </div>
-                <button v-else-if="order.status === 'failed'" type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">
-                  Retry provisioning
-                </button>
+                <button v-else-if="order.status === 'failed'" type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Retry provisioning</button>
               </td>
             </tr>
           </tbody>
