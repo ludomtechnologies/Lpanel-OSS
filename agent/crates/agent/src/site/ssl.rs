@@ -12,7 +12,10 @@ use std::{
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::time::Instant;
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::Instant,
+};
 
 use super::{
     CONFIG_TIMEOUT, Vhost, agent_owner, alias_target, conflict, fs_error, hosted_vhosts,
@@ -38,13 +41,31 @@ pub(crate) use renewal::renew_due;
 pub(super) use renewal::renew_due_with_env;
 
 pub(super) const ACME_ISSUANCE_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const MAX_CONCURRENT_ORDERS: usize = 4;
 
-#[derive(Default)]
-pub(crate) struct IssuanceReservations(Mutex<ReservedNames>);
+pub(crate) struct IssuanceReservations {
+    names: Mutex<ReservedNames>,
+    slots: Semaphore,
+}
 
 type ReservedNames = HashMap<String, Weak<()>>;
 
+impl Default for IssuanceReservations {
+    fn default() -> Self {
+        Self {
+            names: Mutex::default(),
+            slots: Semaphore::new(MAX_CONCURRENT_ORDERS),
+        }
+    }
+}
+
 impl IssuanceReservations {
+    fn acquire_slot(&self) -> Result<SemaphorePermit<'_>, ResponseError> {
+        self.slots
+            .try_acquire()
+            .map_err(|_| conflict("certificate issuance is busy; retry later"))
+    }
+
     // The caller holds the configuration lock through the name check and
     // any subsequent reservation or configuration change.
     pub(crate) fn check_available<'a>(
@@ -66,7 +87,7 @@ impl IssuanceReservations {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, ReservedNames>, ResponseError> {
-        self.0.lock().map_err(|_| {
+        self.names.lock().map_err(|_| {
             ResponseError::new(ErrorCode::Internal, "certificate reservations unavailable")
         })
     }
@@ -105,6 +126,7 @@ pub(super) async fn dispatch_with_env(
     let ops = ops.clone();
     let params = params.clone();
     tokio::spawn(async move {
+        let slot = ops.issuance_reservations.acquire_slot()?;
         let order = {
             let guard = lock_config(&ops, preflight_deadline).await?;
             let fs = ops.fs.clone();
@@ -122,7 +144,7 @@ pub(super) async fn dispatch_with_env(
             })
             .await
             .map_err(|error| fs_error(error.into()))??;
-            Order::prepare(&ops, &guard, site, None, preflight_deadline).await?
+            Order::prepare(&ops, &guard, site, None, slot, preflight_deadline).await?
         };
         let expires_at = order.install(&ops).await?;
         Ok(json!({"expires_at": expires_at}))
@@ -187,7 +209,9 @@ pub(super) async fn set_aliases_with_env(
         .map_err(|error| fs_error(error.into()))??;
         match reissue {
             AliasUpdate::Reissue(site) => {
-                let order = Order::prepare(&ops, &guard, site, Some(&aliases), deadline).await?;
+                let slot = ops.issuance_reservations.acquire_slot()?;
+                let order =
+                    Order::prepare(&ops, &guard, site, Some(&aliases), slot, deadline).await?;
                 // nginx's default HTTP vhost serves the shared challenge
                 // directory for the new names until the change is committed.
                 drop(guard);
@@ -211,20 +235,22 @@ async fn lock_config(ops: &Operations, deadline: Instant) -> Result<ConfigGuard,
         .map_err(config_error)
 }
 
-struct Order {
+struct Order<'a> {
     site: Site,
     names: Vec<String>,
     vhosts: Vec<File>,
     issuer: Arc<dyn AcmeIssuer>,
     _reservation: Arc<()>,
+    _slot: SemaphorePermit<'a>,
 }
 
-impl Order {
+impl<'a> Order<'a> {
     async fn prepare(
         ops: &Operations,
         guard: &ConfigGuard,
         site: Site,
         aliases: Option<&[String]>,
+        slot: SemaphorePermit<'a>,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
         let names = std::iter::once(&site.names[0])
@@ -267,6 +293,7 @@ impl Order {
             vhosts,
             issuer,
             _reservation: reservation,
+            _slot: slot,
         })
     }
 
@@ -298,6 +325,7 @@ impl Order {
             names,
             vhosts,
             _reservation,
+            _slot,
             ..
         } = self;
         let txn = tokio::task::spawn_blocking(move || {

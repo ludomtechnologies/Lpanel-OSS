@@ -368,6 +368,7 @@ enum Phase {
     Applied,
     Committed,
     RollingBack,
+    RolledBack,
     DeletingAccount,
     // Older site journals recorded this before the docroot rename.
     PublishingSite,
@@ -592,6 +593,24 @@ struct Journal {
 }
 
 impl Journal {
+    fn tls_key_snapshots(&self) -> impl Iterator<Item = &Backup> {
+        self.backups
+            .iter()
+            .filter(|backup| backup.has_tls_key_snapshot())
+    }
+
+    fn discard_tls_key_snapshots(&self, fs: &FsRoot) -> Result<(), ConfigError> {
+        for backup in self.tls_key_snapshots() {
+            fs.discard_backup(backup)
+                .map_err(|source| ConfigError::File {
+                    action: "discard TLS key snapshot",
+                    path: backup.path().to_owned(),
+                    source,
+                })?;
+        }
+        Ok(())
+    }
+
     fn is_offline_config_write(&self) -> bool {
         self.version == JOURNAL_VERSION
             && self.reloads.is_empty()
@@ -778,7 +797,8 @@ impl Journal {
             || (self.phase == Phase::DeletingAccount && !has_deletion)
             || (self.phase == Phase::PublishingSite && !has_site)
             || (self.site_publication.is_some() && self.phase != Phase::PublishingSite)
-            || (self.phase != Phase::Staged && !self.backups_ready)
+            || (!matches!(self.phase, Phase::Staged | Phase::RolledBack) && !self.backups_ready)
+            || (self.phase == Phase::RolledBack && self.tls_key_snapshots().next().is_none())
             || (self.phase == Phase::Staged && started != 0)
             || (matches!(
                 self.phase,
@@ -1852,6 +1872,24 @@ impl ConfigTxn {
             ));
         }
 
+        // Record the commit before deleting rollback keys, and keep the
+        // committed journal available to retry cleanup after an interruption.
+        if journal.tls_key_snapshots().next().is_some() {
+            if let Err(cause) = check_deadline(deadline) {
+                return Err(with_rollback(
+                    cause,
+                    rollback_loaded(&fs, &path, runner, journal, health, &attempted).await,
+                ));
+            }
+            let result = record_commit(&fs, &path, journal, finish_commit).await;
+            if let Err(error) = &result {
+                let mut report = RecoveryReport::default();
+                record_service_error(&mut report, "lpanel-agent", error.to_string());
+                health.record(report).await;
+            }
+            return result;
+        }
+
         // Keep a durable copy until the active journal's unlink is confirmed.
         // If unlink succeeded but its sync failed, the guard prevents startup
         // from ignoring the transaction even if we cannot rearm or restore it.
@@ -2332,6 +2370,7 @@ async fn record_commit(
         // uncertain outcome, recovery must inspect the journal before writing.
         journal.phase = Phase::Committed;
         journal.store(&fs, &path)?;
+        journal.discard_tls_key_snapshots(&fs)?;
         cleanup(&fs, &path)
     })
     .await?
@@ -2482,7 +2521,7 @@ async fn rollback_loaded(
     if failures.is_empty() {
         let fs = fs.clone();
         let path = path.to_owned();
-        match spawn_blocking(move || remove_rollback_journal(&fs, &path)).await {
+        match spawn_blocking(move || finish_rollback(&fs, &path, journal)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => failures.push(error),
             Err(error) => failures.push(error.into()),
@@ -2529,6 +2568,17 @@ fn remove_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
 fn remove_rollback_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
     remove_journal(fs, &path.with_extension(COMMIT_GUARD_EXTENSION))?;
     remove_journal(fs, path)
+}
+
+fn finish_rollback(fs: &FsRoot, path: &Path, mut journal: Arc<Journal>) -> Result<(), ConfigError> {
+    if journal.tls_key_snapshots().next().is_some() {
+        // A later recovery must skip restoration once any key copy is removed.
+        let journal = mutable_journal(&mut journal, path)?;
+        journal.phase = Phase::RolledBack;
+        journal.store(fs, path)?;
+        journal.discard_tls_key_snapshots(fs)?;
+    }
+    remove_rollback_journal(fs, path)
 }
 
 /// Attempt recovery before binding the socket. Pending journals block writes
@@ -2685,8 +2735,16 @@ async fn recover_inner(
     let mut service_recovery_pending = None;
     for path in &paths {
         let journal = load_journal(fs, path).await?;
-        if journal.phase == Phase::Committed {
-            if let Err(error) = cleanup_recovered_journal(fs, path).await {
+        if matches!(journal.phase, Phase::Committed | Phase::RolledBack) {
+            record_account_rollback_notice(&journal, report);
+            let cleanup_fs = fs.clone();
+            let cleanup_path = path.clone();
+            let cleanup = spawn_blocking(move || {
+                journal.discard_tls_key_snapshots(&cleanup_fs)?;
+                remove_rollback_journal(&cleanup_fs, &cleanup_path)
+            })
+            .await?;
+            if let Err(error) = cleanup {
                 record_service_error(report, "lpanel-agent", error.to_string());
             }
             continue;
@@ -2724,18 +2782,11 @@ async fn recover_inner(
         }
         let restored = failures.is_empty();
         let rebuild = journal.rebuild;
+        let mut journal = Arc::new(journal);
         if journal.backups_ready {
             let service_failures = if rebuild {
-                reapply_rebuild_services(
-                    fs,
-                    path,
-                    runner,
-                    &mut Arc::new(journal),
-                    &failures,
-                    None,
-                    report,
-                )
-                .await
+                reapply_rebuild_services(fs, path, runner, &mut journal, &failures, None, report)
+                    .await
             } else {
                 reconcile_services(fs, runner, &journal, report, &failures).await
             };
@@ -2771,7 +2822,7 @@ async fn recover_inner(
         // Until cleanup is durable this record can still undo newer writes.
         let cleanup_fs = fs.clone();
         let cleanup_path = path.clone();
-        spawn_blocking(move || remove_rollback_journal(&cleanup_fs, &cleanup_path)).await??;
+        spawn_blocking(move || finish_rollback(&cleanup_fs, &cleanup_path, journal)).await??;
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
     }
     service_recovery_pending.map_or(Ok(()), Err)
@@ -3982,7 +4033,7 @@ fn record_service_error(report: &mut RecoveryReport, service: &str, message: Str
 }
 
 fn record_account_rollback_notice(journal: &Journal, report: &mut RecoveryReport) {
-    if journal.phase == Phase::RollingBack
+    if matches!(journal.phase, Phase::RollingBack | Phase::RolledBack)
         && let Some(deletion) = &journal.account_deletion
         && let Some(notice) = deletion.rollback_notice()
     {

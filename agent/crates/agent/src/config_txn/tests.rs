@@ -218,6 +218,58 @@ fn output(code: i32) -> Output {
 }
 
 #[tokio::test]
+async fn startup_finishes_tls_snapshot_cleanup_without_replaying_terminal_journals() {
+    const KEY: &str = "/etc/lpanel/ssl/example.com/privkey.pem";
+    const OLD_KEY: &[u8] = b"old private key";
+    const NEW_KEY: &[u8] = b"new private key";
+
+    for (phase, live_key) in [(Phase::Committed, NEW_KEY), (Phase::RolledBack, OLD_KEY)] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.path("/etc/lpanel/ssl/example.com")).unwrap();
+        fixture
+            .fs
+            .write_atomic(KEY, OLD_KEY, 0o600, fixture.owner)
+            .unwrap();
+        let mut txn = ConfigTxn::new(fixture.fs.clone());
+        txn.stage(KEY, NEW_KEY, 0o600, fixture.owner).unwrap();
+        txn.reload(command("systemctl", &["reload", "nginx.service"]));
+        let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+        let mut journal = install(
+            &fixture.fs,
+            &path,
+            journal,
+            txn.files,
+            deadline(),
+            FsRoot::copy_backup,
+            StagedFile::write,
+        )
+        .unwrap();
+        let backup = journal.tls_key_snapshots().next().unwrap();
+        if phase == Phase::RolledBack {
+            fixture.fs.restore_backup(backup).unwrap();
+        }
+        journal.phase = phase;
+        journal.reloads_started = Some(1);
+        journal.store(&fixture.fs, &path).unwrap();
+        let snapshot = fs::read_dir(fixture.path("/var/lib/lpanel/backups/config"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("privkey.pem");
+        assert_eq!(fs::read(&snapshot).unwrap(), OLD_KEY);
+        let runner = Arc::new(FakeRunner::default());
+        let report = recover(fixture.fs.clone(), runner.clone()).await;
+        assert!(report.service_errors.is_empty(), "{report:?}");
+        assert_eq!(fs::read(fixture.path(KEY)).unwrap(), live_key);
+        assert!(!snapshot.exists());
+        assert!(fixture.fs.journals().unwrap().is_empty());
+        assert!(runner.calls().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn site_recovery_rolls_back_configuration_even_when_the_docroot_was_published() {
     for (phase, published, recorded, replaced_web) in [
         (Phase::Applied, false, false, false),

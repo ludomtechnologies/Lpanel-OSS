@@ -11,12 +11,19 @@ use super::*;
 use crate::{
     REQUEST_TIMEOUT,
     acme::{AcmeError, AcmeIssuer, StagedCertificate},
-    site::ssl::{ACME_ISSUANCE_TIMEOUT, renew_due_with_env},
+    site::ssl::{ACME_ISSUANCE_TIMEOUT, MAX_CONCURRENT_ORDERS, renew_due_with_env},
     templates::{TLS_CERT_FILE, TLS_KEY_FILE},
 };
 
 const TLS_DIR: &str = "/etc/lpanel/ssl/example.com";
 const EXPIRY: OffsetDateTime = datetime!(2099-06-15 12:34:56 UTC);
+
+fn assert_no_key_snapshots(fixture: &Fixture) {
+    let snapshots = fixture.path("var/lib/lpanel/backups/config");
+    for snapshot in fs::read_dir(snapshots).unwrap() {
+        assert!(!snapshot.unwrap().path().join(TLS_KEY_FILE).exists());
+    }
+}
 
 struct Issuer {
     root: PathBuf,
@@ -275,6 +282,23 @@ async fn failed_reissue_and_delete_restore_the_existing_pair() {
     );
     assert_eq!(fs::metadata(&paths[2]).unwrap().mode() & 0o777, 0o600);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert_no_key_snapshots(&fixture);
+}
+
+#[tokio::test]
+async fn committed_reissue_removes_the_retired_key_snapshot() {
+    let mut fixture =
+        Fixture::with_outputs(successful_change().chain((0..2).flat_map(|_| shared_pool_change())));
+    use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    issue(&fixture).await.unwrap();
+    let key = fixture.path(TLS_DIR).join(TLS_KEY_FILE);
+    let retired = fs::read(&key).unwrap();
+
+    issue(&fixture).await.unwrap();
+    assert_ne!(fs::read(key).unwrap(), retired);
+    assert_no_key_snapshots(&fixture);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
 }
 
 fn seed_certificate(fixture: &Fixture, domain: &str, expiry: OffsetDateTime) -> PathBuf {
@@ -328,6 +352,18 @@ async fn renewal_skips_fresh_and_http_sites_and_continues_after_a_failed_order()
     );
     let [old_failed, old_due, old_fresh] =
         [&failed, &due, &fresh].map(|path| fs::read(path).unwrap());
+    let sites = fixture.path("etc/nginx/lpanel/sites");
+    fs::write(
+        sites.join("bad-encoding.conf"),
+        b"# non-UTF-8 comment \xff\n",
+    )
+    .unwrap();
+    let unsafe_path = sites.join("unsafe-mode.conf");
+    fs::write(&unsafe_path, b"# unmanaged vhost\n").unwrap();
+    fs::set_permissions(&unsafe_path, fs::Permissions::from_mode(0o666)).unwrap();
+    let target = sites.join("unmanaged.inc");
+    fs::write(&target, b"# unmanaged include\n").unwrap();
+    symlink(target, sites.join("symlink.conf")).unwrap();
 
     let result = renew_due_with_env(
         &fixture.ops,
@@ -341,6 +377,16 @@ async fn renewal_skips_fresh_and_http_sites_and_continues_after_a_failed_order()
     assert_eq!(result["results"][0]["domain"], "a.example.org");
     assert_eq!(result["results"][0]["status"], "failed");
     assert_eq!(result["results"][0]["error"]["code"], "command_failed");
+    let errors = result["discovery_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    for (error, name) in
+        errors
+            .iter()
+            .zip(["bad-encoding.conf", "symlink.conf", "unsafe-mode.conf"])
+    {
+        assert_eq!(error["path"], format!("/etc/nginx/lpanel/sites/{name}"));
+        assert_eq!(error["error"]["code"], "internal");
+    }
     assert_eq!(
         result["results"][1],
         json!({
@@ -354,6 +400,7 @@ async fn renewal_skips_fresh_and_http_sites_and_continues_after_a_failed_order()
     assert_eq!(fs::read(failed).unwrap(), old_failed);
     assert_ne!(fs::read(due).unwrap(), old_due);
     assert_eq!(fs::read(fresh).unwrap(), old_fresh);
+    assert_no_key_snapshots(&fixture);
 }
 
 #[tokio::test]
@@ -684,6 +731,82 @@ async fn a_pending_order_reserves_its_site_and_allows_an_unrelated_site_create()
         "2099-06-15T12:34:56Z"
     );
     assert_eq!(*issuer.orders.lock().unwrap(), [["example.com"]]);
+}
+
+#[tokio::test]
+async fn all_acme_entry_points_share_a_fail_fast_panel_limit() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain((0..(2 * MAX_CONCURRENT_ORDERS + 2)).flat_map(|_| shared_pool_change())),
+    );
+    let domains = (0..MAX_CONCURRENT_ORDERS)
+        .map(|index| format!("site{index}.example.com"))
+        .collect::<Vec<_>>();
+    for domain in domains.iter().map(String::as_str).chain(["example.com"]) {
+        fixture.create(domain, &[]).await.unwrap();
+    }
+    seed_certificate(&fixture, "example.com", OffsetDateTime::now_utc());
+    let issuer = set_issuer(&mut fixture, Some(OrderPause::default()));
+    let order_pause = issuer.pause.as_ref().unwrap();
+    let mut pending = Vec::new();
+    for domain in domains {
+        let ops = fixture.ops.clone();
+        pending.push(tokio::spawn(
+            async move { issue_with_ops(&ops, &domain).await },
+        ));
+        timeout(CONFIG_TIMEOUT, order_pause.started.notified())
+            .await
+            .unwrap();
+    }
+
+    let busy = timeout(Duration::from_secs(1), issue(&fixture))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(busy.code, ErrorCode::Conflict));
+    assert!(busy.message.contains("busy"));
+    let busy = timeout(
+        Duration::from_secs(1),
+        fixture.set_aliases(&["new.example.com"]),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(busy.code, ErrorCode::Conflict));
+    assert!(busy.message.contains("busy"));
+    let renewal = timeout(
+        Duration::from_secs(1),
+        renew_due_with_env(
+            &fixture.ops,
+            &Map::new(),
+            Instant::now() + REQUEST_TIMEOUT,
+            original_system_domains,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(renewal["results"][0]["domain"], "example.com");
+    assert_eq!(renewal["results"][0]["status"], "failed");
+    assert!(
+        renewal["results"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("busy")
+    );
+
+    timeout(CONFIG_TIMEOUT, fixture.create("free.example.com", &[]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.iter().all(|task| !task.is_finished()));
+    assert_eq!(issuer.orders.lock().unwrap().len(), MAX_CONCURRENT_ORDERS);
+    order_pause.resume.notify_waiters();
+    for order in pending {
+        order.await.unwrap().unwrap();
+    }
+    use_faked_issuer(&mut fixture);
+    issue(&fixture).await.unwrap();
 }
 
 struct DelayedNginxTest(Arc<HostedRunner>);

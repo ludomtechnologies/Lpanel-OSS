@@ -581,28 +581,33 @@ fn hosted_vhosts(
     deadline: Instant,
     owner: Option<&str>,
 ) -> Result<Vec<Vhost>, ResponseError> {
-    let directory = Path::new(SITES_DIR);
     let mut vhosts = Vec::new();
-    let files = match fs.protected_names(directory) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vhosts),
-        Err(error) => return Err(fs_error(error)),
-    };
-    for name in files {
+    for path in hosted_vhost_paths(fs)? {
         if Instant::now() >= deadline {
             return Err(timed_out());
-        }
-        let path = directory.join(name);
-        if !matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("conf" | "off")
-        ) {
-            continue;
         }
         let file = fs.open_trusted_file(&path, 0o022).map_err(fs_error)?;
         vhosts.push(read_vhost(file, path, owner)?);
     }
     Ok(vhosts)
+}
+
+fn hosted_vhost_paths(fs: &FsRoot) -> Result<impl Iterator<Item = PathBuf>, ResponseError> {
+    let directory = Path::new(SITES_DIR);
+    let files = match fs.protected_names(directory) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(fs_error(error)),
+    };
+    Ok(files
+        .into_iter()
+        .map(|name| directory.join(name))
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("conf" | "off")
+            )
+        }))
 }
 
 fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, ResponseError> {
@@ -634,6 +639,10 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             )));
         }
     };
+    Ok(parse_vhost(path, &contents))
+}
+
+fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
     let managed = contents.as_bytes().starts_with(MANAGED_MARKER);
     let mut lines = contents.lines();
     if managed {
@@ -643,13 +652,13 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
         .next()
         .and_then(|line| line.strip_prefix("# lpanel-account: "))
         .map(str::to_owned);
-    Ok(Vhost {
+    Vhost {
         path,
         managed,
         suspended: lines.next() == Some(SUSPENDED_MARKER),
         owner,
-        names: server_names(&contents),
-    })
+        names: server_names(contents),
+    }
 }
 
 pub(crate) fn server_names(contents: &str) -> Vec<String> {

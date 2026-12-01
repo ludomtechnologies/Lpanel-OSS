@@ -29,6 +29,8 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use crate::templates::TLS_KEY_FILE;
+
 pub(crate) mod acme;
 mod site;
 
@@ -81,6 +83,15 @@ pub struct Backup {
 impl Backup {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn has_tls_key_snapshot(&self) -> bool {
+        self.previous.is_some()
+            && self
+                .path
+                .file_name()
+                .is_some_and(|name| name == TLS_KEY_FILE)
+            && self.path.parent().and_then(Path::parent) == Some(Path::new("/etc/lpanel/ssl"))
     }
 }
 
@@ -259,12 +270,35 @@ impl FsRoot {
                 ));
             }
             let metadata = source.metadata()?;
+            if backup.has_tls_key_snapshot() {
+                // The journal prevents live writes until the snapshot is durable.
+                // Use its recorded name from the start so even a partial key copy
+                // can be removed during recovery.
+                let mut file = File::from(openat(
+                    &destination.directory,
+                    destination.name.as_os_str(),
+                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+                    Mode::S_IRUSR | Mode::S_IWUSR,
+                )?);
+                io::copy(&mut source, &mut file)?;
+                set_attributes(&file, metadata.mode() & 0o7777, owner_of(&metadata))?;
+                file.sync_all()?;
+                return destination.directory.sync_all();
+            }
             destination.write_atomic(&mut source, metadata.mode() & 0o7777, owner_of(&metadata))
         } else if target.exists_regular()? {
             Err(io::Error::other("target appeared before backup"))
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn discard_backup(&self, backup: &Backup) -> io::Result<()> {
+        self.validate_backup(backup)?;
+        if let Some(path) = &backup.previous {
+            self.remove_file(path)?;
+        }
+        Ok(())
     }
 
     pub fn restore(&self, backup: Backup) -> io::Result<()> {

@@ -661,7 +661,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T4.1 review) P3: Reject expired leaf certificates and malformed trailing PEM before staging an ACME response.
 - (from T4.1 review fix) Existing Certbot HTTP-01 lineages with the previous webroot saved in their renewal settings need to be reconfigured for `/var/lib/lpanel-acme`.
 - (from T4.2) Decide whether `system.rebuild` should clean up installed certificate pairs when pruning stale hosted vhosts.
-- (from T4.2 review) P3: Reissue and deletion retain retired TLS private keys in root-only config snapshots. Keep the backups while rollback is possible and remove them after commit.
+- (from T4.2 review) P3: Reissue and deletion retain retired TLS private keys in root-only config snapshots. Keep the backups while rollback is possible and remove them after commit. (resolved in M4 follow-up fix)
 - (from T4.2 review) P3: Check the issuer's identifier limit before preparing a vhost or opening an order. The default Let's Encrypt certificate supports up to 100 names including the primary domain. [Let's Encrypt identifier limit](https://letsencrypt.org/docs/rate-limits/#new-orders-per-account)
-- (from T4.3 review) P3 — Report individual vhost discovery errors and continue scanning trusted entries for renewal when an unrelated vhost cannot be read.
+- (from T4.3 review) P3 — Report individual vhost discovery errors and continue scanning trusted entries for renewal when an unrelated vhost cannot be read. (resolved in M4 follow-up fix)
 - (from T4.3 review) P3 — Bound the renewal batch or report progress with a deadline so a stalled agent reply cannot prevent subsequent timer runs.
+- (from T4.3 review) P3: Resubmitting unchanged aliases rewrites the vhost and discards a pending renewal. Return early when the rendered vhost is unchanged (`ssl.rs`).

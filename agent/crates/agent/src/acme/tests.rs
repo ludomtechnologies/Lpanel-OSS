@@ -19,7 +19,13 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateSigningRequestParams, CertifiedIssuer, IsCa};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
+    sync::Notify,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 const WEBROOT: &str = "var/lib/lpanel-acme/.well-known/acme-challenge";
@@ -313,6 +319,59 @@ fn deadline() -> Instant {
 }
 
 #[tokio::test]
+async fn a_held_account_key_lock_times_out_while_the_agent_serves_rpc() {
+    let fixture = Fixture::new(Behavior::Issue).await;
+    let client = fixture.client();
+    let lock = Flock::lock(
+        client
+            .fs
+            .durable_private_directory(Path::new(ACCOUNT_DIR))
+            .unwrap(),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    // Release the lock from outside Tokio if the runtime ever blocks on it.
+    let (release, requested) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let result = requested.recv_timeout(Duration::from_secs(3));
+        drop(lock);
+        result
+    });
+    let (mut rpc, agent) = UnixStream::pair().unwrap();
+    let server = tokio::spawn(crate::serve_connection(agent));
+    let started = Notify::new();
+    let timeout_at = Instant::now() + Duration::from_millis(500);
+    let order = client.issue_with(BTreeSet::from(["example.test".into()]), timeout_at, || {
+        started.notify_one();
+        Account::builder()
+    });
+    let ping = async {
+        started.notified().await;
+        // Allow the order to enter the lock retry before sending the ping.
+        sleep(ACCOUNT_LOCK_RETRY).await;
+        rpc.write_all(b"{\"id\":\"ping\",\"op\":\"system.ping\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut rpc).read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["result"]["pong"],
+            true
+        );
+        assert!(Instant::now() < timeout_at);
+    };
+    let (result, ping) = tokio::join!(order, timeout(Duration::from_secs(1), ping));
+    let finished = Instant::now();
+    release.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    server.abort();
+    ping.unwrap();
+    assert!(matches!(result, Err(AcmeError::Timeout)));
+    assert!(finished >= timeout_at);
+    assert!(finished < timeout_at + Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn issues_for_primary_and_alias_and_reuses_private_account_key() {
     assert_eq!(DEFAULT_DIRECTORY.url(), LetsEncrypt::Staging.url());
     let fixture = Fixture::new(Behavior::Issue).await;
@@ -417,7 +476,7 @@ async fn rejects_a_certificate_for_different_names() {
 async fn refuses_unsafe_credentials_and_challenge_directories() {
     let fixture = Fixture::new(Behavior::Issue).await;
     let client = fixture.client();
-    client.account_key().unwrap();
+    client.account_key(deadline()).await.unwrap();
     let account_dir = fixture
         .root
         .path()
@@ -430,7 +489,7 @@ async fn refuses_unsafe_credentials_and_challenge_directories() {
         .path();
     fs::set_permissions(key, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
-        matches!(client.account_key(), Err(AcmeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(client.account_key(deadline()).await, Err(AcmeError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
     );
 
     fs::set_permissions(

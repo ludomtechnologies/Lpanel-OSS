@@ -6,11 +6,12 @@ use time::{Duration, OffsetDateTime};
 use tokio::time::Instant;
 use x509_parser::pem::parse_x509_pem;
 
-use super::{Order, Site, fs_error, hosted_vhosts, lock_config, vhost_path};
+use super::{Order, Site, fs_error, lock_config, vhost_path};
 use crate::{
     REQUEST_TIMEOUT,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
+    site::{hosted_vhost_paths, parse_vhost},
     templates::{TLS_CERT_FILE, certificate_dir},
 };
 
@@ -34,7 +35,7 @@ pub(in crate::site) async fn renew_due_with_env(
     let ops = ops.clone();
     tokio::spawn(async move {
         let cutoff = OffsetDateTime::now_utc() + RENEWAL_WINDOW;
-        let candidates = {
+        let (candidates, discovery_errors) = {
             let _guard = lock_config(&ops, deadline).await?;
             let fs = ops.fs.clone();
             tokio::task::spawn_blocking(move || candidates(&fs, cutoff, deadline))
@@ -53,22 +54,39 @@ pub(in crate::site) async fn renew_due_with_env(
                 })),
             }
         }
-        Ok(json!({"results": results}))
+        let mut reply = json!({"results": results});
+        if !discovery_errors.is_empty() {
+            reply["discovery_errors"] = json!(discovery_errors);
+        }
+        Ok(reply)
     })
     .await
     .map_err(|error| fs_error(error.into()))?
 }
 
+type Candidates = (BTreeMap<String, String>, Vec<Value>);
+
 fn candidates(
     fs: &FsRoot,
     cutoff: OffsetDateTime,
     deadline: Instant,
-) -> Result<BTreeMap<String, String>, ResponseError> {
+) -> Result<Candidates, ResponseError> {
     let mut candidates = BTreeMap::new();
-    for vhost in hosted_vhosts(fs, deadline, None)? {
+    let mut errors = Vec::new();
+    for path in hosted_vhost_paths(fs)? {
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
+        let mut contents = String::new();
+        if let Err(error) = fs
+            .open_trusted_file(&path, 0o022)
+            .and_then(|mut file| file.read_to_string(&mut contents))
+        {
+            tracing::warn!(path = %path.display(), %error, "skipping vhost during certificate renewal discovery");
+            errors.push(json!({"path": path.display().to_string(), "error": fs_error(error)}));
+            continue;
+        }
+        let vhost = parse_vhost(path, &contents);
         let (Some(user), Some(domain)) = (vhost.owner, vhost.names.first()) else {
             continue;
         };
@@ -83,7 +101,7 @@ fn candidates(
             candidates.insert(domain.clone(), user);
         }
     }
-    Ok(candidates)
+    Ok((candidates, errors))
 }
 
 async fn renew_site(
@@ -93,6 +111,7 @@ async fn renew_site(
     cutoff: OffsetDateTime,
     read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Option<String>, ResponseError> {
+    let slot = ops.issuance_reservations.acquire_slot()?;
     let order = {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let guard = lock_config(ops, deadline).await?;
@@ -111,7 +130,7 @@ async fn renew_site(
         .await
         .map_err(|error| fs_error(error.into()))??;
         let Some(site) = site else { return Ok(None) };
-        Order::prepare(ops, &guard, site, None, deadline).await?
+        Order::prepare(ops, &guard, site, None, slot, deadline).await?
     };
     order.install(ops).await.map(Some)
 }

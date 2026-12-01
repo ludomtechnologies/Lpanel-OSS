@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     pin::Pin,
+    time::Duration,
 };
 
 use data_encoding::HEXLOWER;
@@ -18,6 +19,7 @@ use instant_acme::{
 };
 use lpanel_proto::{ResponseError, validate};
 use nix::{
+    errno::Errno,
     fcntl::{Flock, FlockArg},
     unistd::{getegid, geteuid},
 };
@@ -28,7 +30,8 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::{
     sync::OnceCell,
-    time::{Instant, timeout_at},
+    task::spawn_blocking,
+    time::{Instant, sleep_until, timeout_at},
 };
 use x509_parser::{extensions::GeneralName, pem::parse_x509_pem};
 use zeroize::Zeroizing;
@@ -38,6 +41,7 @@ use crate::fs_root::{FsRoot, Owner, acme::HttpChallenges};
 
 const ACCOUNT_DIR: &str = "/var/lib/lpanel-agent/acme/accounts";
 const MAX_ACCOUNT_KEY_BYTES: u64 = 1024;
+const ACCOUNT_LOCK_RETRY: Duration = Duration::from_millis(50);
 const DEFAULT_DIRECTORY: LetsEncrypt = if cfg!(any(test, debug_assertions)) {
     LetsEncrypt::Staging
 } else {
@@ -102,13 +106,41 @@ impl InstantAcme {
         })
     }
 
-    fn account_key(&self) -> Result<PrivatePkcs8KeyDer<'static>, AcmeError> {
-        let directory = self.fs.durable_private_directory(Path::new(ACCOUNT_DIR))?;
-        let lock = Flock::lock(directory, FlockArg::LockExclusive)
-            .map_err(|(_, error)| io::Error::from(error))?;
+    async fn account_key(
+        &self,
+        deadline: Instant,
+    ) -> Result<PrivatePkcs8KeyDer<'static>, AcmeError> {
         let directory_id = HEXLOWER.encode(digest(&SHA256, self.directory_url.as_bytes()).as_ref());
         let path = Path::new(ACCOUNT_DIR).join(format!("{directory_id}.pk8"));
-        match self.fs.open_trusted_file(&path, 0o177) {
+        let fs = self.fs.clone();
+        let mut directory =
+            spawn_blocking(move || fs.durable_private_directory(Path::new(ACCOUNT_DIR)))
+                .await
+                .map_err(io::Error::other)??;
+        let lock = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(AcmeError::Timeout);
+            }
+            match Flock::lock(directory, FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => break lock,
+                Err((file, Errno::EWOULDBLOCK | Errno::EINTR)) => directory = file,
+                Err((_, error)) => return Err(io::Error::from(error).into()),
+            }
+            sleep_until(deadline.min(now + ACCOUNT_LOCK_RETRY)).await;
+        };
+        let fs = self.fs.clone();
+        spawn_blocking(move || Self::load_or_create_key(&fs, &path, &lock))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn load_or_create_key(
+        fs: &FsRoot,
+        path: &Path,
+        lock: &Flock<std::fs::File>,
+    ) -> Result<PrivatePkcs8KeyDer<'static>, AcmeError> {
+        match fs.open_trusted_file(path, 0o177) {
             Ok(file) => {
                 if file.metadata()?.mode() & 0o7777 != 0o600 {
                     return Err(io::Error::new(
@@ -133,7 +165,7 @@ impl InstantAcme {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (_, key) = Key::generate_pkcs8()?;
-                self.fs.write_atomic(
+                fs.write_atomic(
                     path,
                     key.secret_pkcs8_der(),
                     0o600,
@@ -165,7 +197,7 @@ impl InstantAcme {
                     let builder = builder()?;
                     // Persist before registration so a retry uses the same account
                     // even if the registration response or the agent is lost.
-                    let pkcs8 = self.account_key()?;
+                    let pkcs8 = self.account_key(deadline).await?;
                     let key = Key::from_pkcs8_der(pkcs8.clone_key())?;
                     let (account, _) = builder
                         .create_from_key(
