@@ -3,12 +3,15 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
+from lpanel.agent import AgentClient
 from lpanel.config import Settings
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = Settings() if settings is None else settings
     app = FastAPI(title="Lpanel")
-    app.state.settings = Settings() if settings is None else settings
+    app.state.settings = settings
+    app.state.agent = AgentClient(settings.agent_socket)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:

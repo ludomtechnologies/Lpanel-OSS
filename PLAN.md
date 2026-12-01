@@ -242,7 +242,7 @@ Added in M12–M17:
   FastAPI app factory, pydantic-settings config (`LPANEL_*` env vars, see AGENTS.md), SQLAlchemy 2 models from the data model, Alembic migrations. CLI commands `serve`, `db migrate`, `db current`, `db heads`, `admin create --password-stdin`, and a minimal `doctor`. `/api/health` as specified.
   *Done when:* tests cover every installer-contract command, including `db migrate` on an empty path and running it twice.
 
-- [ ] **T5.2 Agent client and FakeAgent**
+- [x] **T5.2 Agent client and FakeAgent**
   Async client for the agent socket (request IDs, timeout, typed errors that map protocol error codes to exceptions). `FakeAgent` test fixture that records calls and returns scripted results.
 
 - [ ] **T5.3 Auth and roles**
@@ -586,7 +586,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.
 - (from T0.1 review) P3: the migration smoke test accepts any non-empty file — check it is a valid SQLite database with the expected Alembic revision.
-- (from T1.1 review, for T5.2) Verify that the API client handles startup before the agent socket is ready. The agent's systemd service uses `Type=simple`, so systemd can start the API before the socket is bound.
+- (from T1.1 review, resolved in T5.2) The API client connects on demand and retries connection failures during agent startup. Tests cover a missing socket and a stale socket left by an earlier agent process.
 - (from T1.2 review, for T2.2/T2.3) P3: DNS names can be 253 bytes. Account for the 255-byte filename limit when deriving nginx config and log filenames with suffixes.
 - (from T1.3 review) P3: Bind each config backup to its source filesystem root so it cannot be restored into another tree.
 - (from T1.3 review) Protect the backup directory entry from renames by the API service user. The installer places it under the `lpanel`-owned state directory.
@@ -651,3 +651,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T3.2 review, resolved in T3 follow-up fix) **P2 — A database request for another account can unlock a login pending account deletion.** `db.create` and `db.delete` check the caller’s account, then replay the global database journal. If the journal belongs to a deleting account and is in `CreateReady`, replay can unlock that account’s login before its cleanup worker acquires the database lock. Make replay consult the journal owner’s deletion state before enabling a login. [database.rs:148](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:148), [database.rs:183](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:183), [database.rs:283](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:283), [account.rs:597](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/account.rs:597)
 - (from T3.2 review, resolved in T3 follow-up fix) **P2 — Legacy wildcard grants can give another MariaDB principal access to a newly provisioned database.** The namespace check recognizes grants for matching local usernames and database grants whose stored pattern starts with the escaped account prefix. A pre-existing grant to another principal can match the namespace through an unescaped wildcard and pass this check. Database creation also checks the exact stored grant name, so it can proceed while that principal retains effective access. Evaluate effective database-pattern matches before provisioning. [database.rs:575](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:575), [database.rs:319](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:319), [database.rs:775](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:775), [MariaDB grant matching](https://mariadb.com/docs/server/reference/sql-statements/account-management-sql-statements/grant#database-name-wildcard-matching-order)
 - (from T3 follow-up fix) P3: downgrading to a release before per-account database journals while database work or revocation progress is pending leaves state the old agent cannot read; activation rollback should refuse or convert it.
+- (from T5.2 review) P3 — Preserve the agent's error code and message for valid null-ID framing and read-timeout replies. Keep rejecting mismatched IDs on correlated replies.
+- (from T5.2 review) P3 — Close accepted FakeAgent connections during fixture teardown so scripted silence cannot stall cleanup.

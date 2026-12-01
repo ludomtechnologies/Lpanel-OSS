@@ -1,0 +1,72 @@
+import asyncio
+import json
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import TypedDict
+
+import pytest
+from pydantic import JsonValue
+
+
+class AgentCall(TypedDict):
+    id: str
+    op: str
+    params: dict[str, JsonValue]
+
+
+class FakeAgent:
+    """Script replies in order and record requests on a temporary Unix socket."""
+
+    def __init__(self, socket_path: Path) -> None:
+        self.socket_path = socket_path
+        self.calls: list[AgentCall] = []
+        self._responses: deque[dict[str, JsonValue] | bytes | None] = deque()
+
+    def queue_result(self, result: JsonValue) -> None:
+        self.queue_response({"ok": True, "result": result})
+
+    def queue_error(self, code: str, message: str) -> None:
+        self.queue_response({"ok": False, "error": {"code": code, "message": message}})
+
+    def queue_response(self, response: dict[str, JsonValue] | bytes | None) -> None:
+        """Queue an envelope, raw wire bytes, or silence until the client closes."""
+        self._responses.append(response)
+
+    @asynccontextmanager
+    async def serve(self) -> AsyncIterator[None]:
+        server = await asyncio.start_unix_server(
+            self._handle_connection, self.socket_path, limit=1024 * 1024
+        )
+        try:
+            async with server:
+                yield
+        finally:
+            self.socket_path.unlink(missing_ok=True)
+
+    async def _handle_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            line = await reader.readline()
+            if not line:
+                return
+            call: AgentCall = json.loads(line)
+            self.calls.append(call)
+            reply = self._responses.popleft() if self._responses else b""
+            if reply is None:
+                await reader.read()
+                return
+            if isinstance(reply, dict):
+                reply = json.dumps({"id": call["id"], **reply}).encode() + b"\n"
+            writer.write(reply)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.fixture
+def fake_agent(tmp_path: Path) -> FakeAgent:
+    return FakeAgent(tmp_path / "agent.sock")
