@@ -556,6 +556,8 @@ struct Journal {
     // has itself been durably stored. A crash during backup needs no restore.
     backups_ready: bool,
     backups: Vec<Backup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_php_probes: Vec<Backup>,
     // The prefix that may have been written. Older journals only record
     // whether all backups were available before writing began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,11 +601,11 @@ impl Journal {
             .filter(|backup| backup.has_tls_key_snapshot())
     }
 
-    fn discard_tls_key_snapshots(&self, fs: &FsRoot) -> Result<(), ConfigError> {
-        for backup in self.tls_key_snapshots() {
+    fn discard_snapshots(&self, fs: &FsRoot) -> Result<(), ConfigError> {
+        for backup in &self.backups {
             fs.discard_backup(backup)
                 .map_err(|source| ConfigError::File {
-                    action: "discard TLS key snapshot",
+                    action: "discard config snapshot",
                     path: backup.path().to_owned(),
                     source,
                 })?;
@@ -681,6 +683,18 @@ impl Journal {
                         && command.php_pools(service).next().is_some())
     }
 
+    fn site_php_reload_pool<'a>(
+        &self,
+        command: &'a JournalCommand,
+        service: &JournalService,
+    ) -> Option<(&'a Path, &'a str)> {
+        if self.is_site_transaction() && command.is_reload() && command.php_pool.is_some() {
+            command.php_pools(service).next()
+        } else {
+            None
+        }
+    }
+
     fn can_reload(&self, command: &JournalCommand, failures: &[ConfigError]) -> bool {
         let home = self
             .account_deletion
@@ -693,6 +707,15 @@ impl Journal {
                     !AccountDeletion::is_database(path)
                         && home.as_ref() != Some(path)
                         && !paths.contains(path)
+                        && !self.recovery_php_probes.iter().any(|probe| {
+                            probe.path() == path
+                                && self.services.iter().flatten().any(|service| {
+                                    command.affects_service(service)
+                                        && php_service_version(&service.unit).is_some_and(
+                                            |version| probe_config_path(version) == *path,
+                                        )
+                                })
+                        })
                 }
                 _ => false,
             })
@@ -798,7 +821,6 @@ impl Journal {
             || (self.phase == Phase::PublishingSite && !has_site)
             || (self.site_publication.is_some() && self.phase != Phase::PublishingSite)
             || (!matches!(self.phase, Phase::Staged | Phase::RolledBack) && !self.backups_ready)
-            || (self.phase == Phase::RolledBack && self.tls_key_snapshots().next().is_none())
             || (self.phase == Phase::Staged && started != 0)
             || (matches!(
                 self.phase,
@@ -853,6 +875,24 @@ impl Journal {
                 return Err(io::Error::other("invalid or repeated journal target"));
             }
             fs.validate_backup(backup)?;
+        }
+        let mut probe_paths = HashSet::new();
+        for backup in &self.recovery_php_probes {
+            fs.validate_backup(backup)?;
+            if !self.backups_ready
+                || backup.has_snapshot()
+                || !probe_paths.insert(backup.path())
+                || !self.services.iter().flatten().any(|service| {
+                    php_service_version(&service.unit)
+                        .is_some_and(|version| backup.path() == probe_config_path(version))
+                        && self.reloads.iter().any(|reload| {
+                            self.site_php_reload_pool(reload, service).is_some()
+                                || self.php_pool_switch && reload.affects_service(service)
+                        })
+                })
+            {
+                return Err(io::Error::other("invalid recovery PHP-FPM probe"));
+            }
         }
         for reload in &self.reloads {
             if reload.program.is_empty()
@@ -1546,9 +1586,16 @@ impl ConfigTxn {
             }
         }
         if php_pool_switch {
-            let Some([_, destination]) = journal.services.as_deref() else {
+            let Some([source, destination]) = journal.services.as_deref() else {
                 return Err(ConfigError::MissingCommand("PHP-FPM switch services"));
             };
+            if require_active_services
+                && let Some(service) = [source, destination]
+                    .into_iter()
+                    .find(|service| service.was_active != Some(true))
+            {
+                return Err(ConfigError::ServiceInactive(service.unit.clone()));
+            }
             require_php_boot_enablement(runner, &destination.unit, destination.timeout, deadline)
                 .await?;
         }
@@ -1687,7 +1734,26 @@ impl ConfigTxn {
                             .next()
                             .ok_or(ConfigError::MissingCommand("PHP-FPM switch pool"))?;
                         service
-                            .apply_php_switch(&fs, &apply_runner, user, index == 1, deadline)
+                            .apply_php_switch(
+                                &fs,
+                                &apply_runner,
+                                user,
+                                index == 1,
+                                require_active_services,
+                                deadline,
+                            )
+                            .await?;
+                        continue;
+                    }
+                    if let Some(pool) = journal.site_php_reload_pool(command, service) {
+                        service
+                            .apply_site_php_reload(
+                                &fs,
+                                &apply_runner,
+                                pool,
+                                require_active_services,
+                                deadline,
+                            )
                             .await?;
                         continue;
                     }
@@ -1907,8 +1973,8 @@ impl ConfigTxn {
         })
         .await;
         let (journal, cause) = match result {
-            Ok((_, Ok(()))) => {
-                if let Err(error) = cleanup_recovered_journal(&fs, &guard_path).await {
+            Ok((journal, Ok(()))) => {
+                if let Err(error) = record_commit(&fs, &guard_path, journal, remove_journal).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
                     health.record(report).await;
@@ -2032,6 +2098,7 @@ fn plan_journal(
         phase: Phase::RollingBack,
         backups_ready: true,
         backups,
+        recovery_php_probes: Vec::new(),
         writes_started: None,
         reloads: commands,
         reloads_started: Some(reloads.len()),
@@ -2073,11 +2140,6 @@ fn install(
     backup: impl Fn(&FsRoot, &Backup) -> io::Result<()>,
     write: impl Fn(&StagedFile, &FsRoot, &Backup) -> io::Result<()>,
 ) -> Result<Journal, ConfigError> {
-    if journal.rebuild {
-        check_deadline(deadline)?;
-        fs.create_rebuild_snapshots(&journal.backups)
-            .map_err(|source| journal_error(path, source))?;
-    }
     for entry in &journal.backups {
         check_deadline(deadline)?;
         backup(fs, entry).map_err(|source| ConfigError::File {
@@ -2180,6 +2242,15 @@ fn restore(
             .collect());
     }
     let mut failures = Vec::new();
+    for backup in &journal.recovery_php_probes {
+        if let Err(source) = fs.restore_backup(backup) {
+            failures.push(ConfigError::File {
+                action: "restore PHP-FPM recovery probe",
+                path: backup.path().to_owned(),
+                source,
+            });
+        }
+    }
     if let Some(site) = &journal.site_docroot {
         if let Some(publication) = journal.site_publication
             && let Err(source) = site.unpublish(fs, path, publication)
@@ -2289,6 +2360,21 @@ async fn validate_restored_config(
     }
     let mut failures = Vec::new();
     for command in &validators {
+        if journal.services.iter().flatten().any(|service| {
+            php_service_version(&service.unit).is_some_and(|version| {
+                command.program == format!("/usr/sbin/php-fpm{version}").as_str()
+            }) && journal
+                .reloads
+                .iter()
+                .any(|reload| journal.site_php_reload_pool(reload, service).is_some())
+        }) {
+            // A PHP service that may have applied the candidate validates
+            // after its probe has been prepared. If no reload was possible,
+            // its restored files are still checked as part of rollback.
+            if journal.started() > 0 {
+                continue;
+            }
+        }
         if let Err(error) = validate_restored_command(fs, runner, journal, command).await {
             failures.push(error);
         }
@@ -2369,8 +2455,9 @@ async fn record_commit(
         // Publish the decision before unlinking. If publication itself has an
         // uncertain outcome, recovery must inspect the journal before writing.
         journal.phase = Phase::Committed;
+        journal.site_publication = None;
         journal.store(&fs, &path)?;
-        journal.discard_tls_key_snapshots(&fs)?;
+        journal.discard_snapshots(&fs)?;
         cleanup(&fs, &path)
     })
     .await?
@@ -2444,6 +2531,7 @@ async fn rollback_loaded(
         } else {
             reapply_verified_services(
                 fs,
+                path,
                 runner,
                 &journal,
                 &failures,
@@ -2571,14 +2659,16 @@ fn remove_rollback_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> 
 }
 
 fn finish_rollback(fs: &FsRoot, path: &Path, mut journal: Arc<Journal>) -> Result<(), ConfigError> {
-    if journal.tls_key_snapshots().next().is_some() {
-        // A later recovery must skip restoration once any key copy is removed.
+    remove_journal(fs, &path.with_extension(COMMIT_GUARD_EXTENSION))?;
+    if journal.backups.iter().any(Backup::has_snapshot) {
+        // A later recovery must skip restoration once any snapshot is removed.
         let journal = mutable_journal(&mut journal, path)?;
         journal.phase = Phase::RolledBack;
+        journal.site_publication = None;
         journal.store(fs, path)?;
-        journal.discard_tls_key_snapshots(fs)?;
+        journal.discard_snapshots(fs)?;
     }
-    remove_rollback_journal(fs, path)
+    remove_journal(fs, path)
 }
 
 /// Attempt recovery before binding the socket. Pending journals block writes
@@ -2724,6 +2814,17 @@ async fn recover_inner(
     });
     for guard in &guards {
         if paths.binary_search(&guard.with_extension("json")).is_err() {
+            let journal = load_journal(fs, guard).await?;
+            if journal.phase == Phase::Committed {
+                let cleanup_fs = fs.clone();
+                let guard = guard.clone();
+                spawn_blocking(move || {
+                    journal.discard_snapshots(&cleanup_fs)?;
+                    remove_journal(&cleanup_fs, &guard)
+                })
+                .await??;
+                continue;
+            }
             return Err(journal_error(
                 guard,
                 io::Error::other(
@@ -2740,7 +2841,7 @@ async fn recover_inner(
             let cleanup_fs = fs.clone();
             let cleanup_path = path.clone();
             let cleanup = spawn_blocking(move || {
-                journal.discard_tls_key_snapshots(&cleanup_fs)?;
+                journal.discard_snapshots(&cleanup_fs)?;
                 remove_rollback_journal(&cleanup_fs, &cleanup_path)
             })
             .await?;
@@ -2788,7 +2889,7 @@ async fn recover_inner(
                 reapply_rebuild_services(fs, path, runner, &mut journal, &failures, None, report)
                     .await
             } else {
-                reconcile_services(fs, runner, &journal, report, &failures).await
+                reconcile_services(fs, path, runner, &journal, report, &failures).await
             };
             failures.extend(service_failures);
         }
@@ -2826,12 +2927,6 @@ async fn recover_inner(
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
     }
     service_recovery_pending.map_or(Ok(()), Err)
-}
-
-async fn cleanup_recovered_journal(fs: &FsRoot, path: &Path) -> Result<(), ConfigError> {
-    let cleanup_fs = fs.clone();
-    let cleanup_path = path.to_owned();
-    spawn_blocking(move || remove_journal(&cleanup_fs, &cleanup_path)).await?
 }
 
 fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {
@@ -3541,6 +3636,7 @@ async fn wait_for_service(deadline: Instant) -> bool {
 
 async fn reapply_verified_services(
     fs: &FsRoot,
+    path: &Path,
     runner: &dyn CommandRunner,
     journal: &Journal,
     failures: &[ConfigError],
@@ -3548,7 +3644,7 @@ async fn reapply_verified_services(
     report: &mut RecoveryReport,
 ) -> Vec<ConfigError> {
     if journal.php_pool_switch {
-        return restore_php_switch(fs, runner, journal, failures, attempted, report).await;
+        return restore_php_switch(fs, path, runner, journal, failures, attempted, report).await;
     }
     let startup = attempted.is_none();
     let unsuspend = journal.reloads.iter().any(JournalCommand::starts_php_pool);
@@ -3611,6 +3707,12 @@ async fn reapply_verified_services(
                                     .any(|path| is_disabled_vhost(path))
                         }),
                 )
+                .await
+        } else if let Some(pool) =
+            commands().find_map(|command| journal.site_php_reload_pool(command, service))
+        {
+            service
+                .restore_site_php_reload(fs, runner, (path, journal), pool)
                 .await
         } else {
             service
@@ -3875,13 +3977,14 @@ fn recovery_validators(journal: &Journal) -> Vec<Command> {
 
 async fn reconcile_services(
     fs: &FsRoot,
+    path: &Path,
     runner: &dyn CommandRunner,
     journal: &Journal,
     report: &mut RecoveryReport,
     failures: &[ConfigError],
 ) -> Vec<ConfigError> {
     let mut service_failures =
-        reapply_verified_services(fs, runner, journal, failures, None, report).await;
+        reapply_verified_services(fs, path, runner, journal, failures, None, report).await;
     let legacy;
     let services = if let Some(services) = &journal.services {
         services

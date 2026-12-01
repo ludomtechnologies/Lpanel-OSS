@@ -26,6 +26,7 @@ use nix::{
     },
     unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -81,6 +82,10 @@ pub struct Backup {
 }
 
 impl Backup {
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -203,7 +208,7 @@ impl FsRoot {
     }
 
     pub(crate) fn plan_backup(&self, path: &Path) -> io::Result<Backup> {
-        self.plan_backup_with(path, |name| self.backup_path(name))
+        self.plan_backup_with(path, Self::backup_path)
     }
 
     pub(crate) fn plan_rebuild_backup(
@@ -240,19 +245,6 @@ impl FsRoot {
         })
     }
 
-    pub(crate) fn create_rebuild_snapshots(&self, backups: &[Backup]) -> io::Result<()> {
-        let Some(path) = backups.iter().find_map(|backup| backup.previous.as_deref()) else {
-            return Ok(());
-        };
-        let group = path
-            .parent()
-            .and_then(Path::file_name)
-            .ok_or_else(not_regular)?;
-        let config = self.backup_directory()?;
-        mkdirat(&config, group, Mode::S_IRWXU)?;
-        config.sync_all()
-    }
-
     pub(crate) fn copy_backup(&self, backup: &Backup) -> io::Result<()> {
         let target = self.backup_target(backup)?;
         if let Some(path) = &backup.previous {
@@ -262,7 +254,14 @@ impl FsRoot {
                     "original disappeared before backup",
                 )
             })?;
-            let destination = self.target(path)?;
+            let config = self.backup_directory(true)?;
+            let group = snapshot_group(path)?;
+            match mkdirat(&config, group, Mode::S_IRWXU) {
+                Ok(()) => config.sync_all()?,
+                Err(Errno::EEXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let destination = Self::snapshot_target(&config, group, path)?;
             if destination.exists_regular()? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -296,7 +295,23 @@ impl FsRoot {
     pub(crate) fn discard_backup(&self, backup: &Backup) -> io::Result<()> {
         self.validate_backup(backup)?;
         if let Some(path) = &backup.previous {
-            self.remove_file(path)?;
+            let config = match self.backup_directory(false) {
+                Ok(config) => config,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let group = snapshot_group(path)?;
+            match Self::snapshot_target(&config, group, path) {
+                Ok(target) => target.remove()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return config.sync_all(),
+                Err(error) => return Err(error),
+            }
+            match unlinkat(&config, group, UnlinkatFlags::RemoveDir) {
+                Ok(()) | Err(Errno::ENOENT) => config.sync_all()?,
+                // Rebuild snapshots share a directory.
+                Err(Errno::ENOTEMPTY) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -384,37 +399,40 @@ impl FsRoot {
         })
     }
 
-    fn backup_directory(&self) -> io::Result<File> {
+    fn snapshot_target(config: &File, group: &OsStr, path: &Path) -> io::Result<Target> {
+        let directory = File::from(openat(config, group, DIRECTORY, Mode::empty())?);
+        check_directory(&directory, 0o077)?;
+        Ok(Target {
+            directory,
+            name: path.file_name().ok_or_else(not_regular)?.to_owned(),
+        })
+    }
+
+    fn backup_directory(&self, create: bool) -> io::Result<File> {
         let parent = self.directory(Path::new(BACKUP_PARENT))?;
         check_directory(&parent, 0o077)?;
-        match mkdirat(&parent, "config", Mode::S_IRWXU) {
-            Ok(()) => parent.sync_all()?,
-            Err(Errno::EEXIST) => {}
-            Err(error) => return Err(error.into()),
+        if create {
+            match mkdirat(&parent, "config", Mode::S_IRWXU) {
+                Ok(()) => parent.sync_all()?,
+                Err(Errno::EEXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let config = File::from(openat(&parent, "config", DIRECTORY, Mode::empty())?);
         check_directory(&config, 0o077)?;
         Ok(config)
     }
 
-    fn backup_path(&self, name: &OsStr) -> io::Result<PathBuf> {
-        let config = self.backup_directory()?;
+    fn backup_path(name: &OsStr) -> io::Result<PathBuf> {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_secs();
-        let snapshot = tempfile::Builder::new()
-            .prefix(&format!("{seconds}-"))
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(directory_path(&config))?;
-        let snapshot_name = snapshot
-            .path()
-            .file_name()
-            .ok_or_else(|| io::Error::other("missing snapshot name"))?
-            .to_owned();
-        File::open(snapshot.path())?.sync_all()?;
-        config.sync_all()?;
-        let _ = snapshot.keep();
+        let mut id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| io::Error::other("cannot generate snapshot name"))?;
+        let snapshot_name = format!("{seconds}-{}", data_encoding::HEXLOWER.encode(&id));
         Ok(Path::new(CONFIG_BACKUPS).join(snapshot_name).join(name))
     }
 
@@ -1091,6 +1109,12 @@ fn check_directory(directory: &File, forbidden_mode: u32) -> io::Result<()> {
 fn directory_path(directory: &File) -> PathBuf {
     // Keep the parent pinned while tempfile creates and renames entries in it.
     Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
+}
+
+fn snapshot_group(path: &Path) -> io::Result<&OsStr> {
+    path.parent()
+        .and_then(Path::file_name)
+        .ok_or_else(not_regular)
 }
 
 fn not_regular() -> io::Error {

@@ -1,0 +1,334 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+
+from lpanel.models import Account, Certificate, Database, Plan, Site
+from lpanel.routers.admin.accounts import ReferenceId
+from lpanel.routers.admin.databases import DatabaseId, database_errors
+from lpanel.routers.admin.sites import SiteId, SitePhp, site_errors
+from lpanel.routers.dependencies import (
+    Agent,
+    Client,
+    DatabasePath,
+    Db,
+    LicenseRestrictionResponse,
+    client_ip,
+    get_settings,
+    require_license_active,
+)
+from lpanel.services import accounts, databases, sites, ssl
+from lpanel.services.client_budgets import RateLimited
+
+router = APIRouter()
+RATE_LIMITED = {"description": "Operation limit reached. See Retry-After."}
+
+
+@contextmanager
+def client_budget_errors() -> Iterator[None]:
+    try:
+        yield
+    except RateLimited as error:
+        raise HTTPException(
+            429, str(error), headers={"Retry-After": str(error.retry_after)}
+        ) from None
+
+
+class ClientPlanLimits(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    slug: str
+    name: str
+    disk_mb: int
+    bandwidth_gb: int
+    max_sites: int
+    max_databases: int
+
+
+class ClientAccountView(BaseModel):
+    id: int
+    username: str
+    status: Literal["active", "suspended", "deleting"]
+    plan: ClientPlanLimits
+    site_count: int
+    database_count: int
+    disk_used_mb: float | None = None
+    bandwidth_used_gb: float | None = None
+
+
+class SiteView(BaseModel):
+    id: int
+    account_id: int
+    domain: str
+    aliases: list[str]
+    php_version: str
+    ssl_enabled: bool
+    certificate_expires_at: datetime | None
+
+    @classmethod
+    def from_site(cls, site: Site, expires_at: datetime | None = None) -> "SiteView":
+        return cls(
+            id=site.id,
+            account_id=site.account_id,
+            domain=site.domain,
+            aliases=site.aliases,
+            php_version=site.php_version,
+            ssl_enabled=site.ssl_enabled,
+            certificate_expires_at=expires_at.replace(tzinfo=UTC)
+            if expires_at
+            else None,
+        )
+
+
+class ClientDatabaseView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    account_id: int
+    name: str
+    db_user: str
+
+
+class ClientSiteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: ReferenceId
+    domain: str
+
+
+class ClientDatabaseCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: ReferenceId
+    name: str = Field(max_length=64)
+    db_user: str = Field(max_length=64)
+
+
+class DatabaseCredential(BaseModel):
+    password: str
+
+
+class ClientQueuedJob(BaseModel):
+    job_id: str
+
+
+@router.get("/accounts")
+def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
+    rows = db.execute(
+        select(
+            Account,
+            Plan,
+            accounts.resource_count(Site),
+            accounts.resource_count(Database),
+        )
+        .join(Plan)
+        .where(Account.owner_user_id == user.id)
+        .order_by(Account.id)
+    )
+    return [
+        ClientAccountView.model_validate(
+            {
+                "id": account.id,
+                "username": account.username,
+                "status": account.lifecycle_status,
+                "plan": plan,
+                "site_count": site_count,
+                "database_count": database_count,
+            }
+        )
+        for account, plan, site_count, database_count in rows
+    ]
+
+
+@router.get("/sites")
+def list_sites(user: Client, db: Db) -> list[SiteView]:
+    rows = db.execute(
+        select(Site, Certificate.expires_at)
+        .join(Account)
+        .outerjoin(Certificate)
+        .where(Account.owner_user_id == user.id)
+        .order_by(Site.id)
+    )
+    return [SiteView.from_site(site, expires_at) for site, expires_at in rows]
+
+
+@router.get("/databases")
+def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
+    rows = db.scalars(
+        select(Database)
+        .join(Account)
+        .where(Account.owner_user_id == user.id)
+        .order_by(Database.id)
+    )
+    return [ClientDatabaseView.model_validate(database) for database in rows]
+
+
+def require_owned_account_for_creation(
+    request: Request, db: Db, account_id: int, owner_user_id: int
+) -> None:
+    # Respond with 404 for foreign accounts even when provisioning is restricted.
+    with db.begin():
+        accounts.get(db, account_id, owner_user_id=owner_user_id)
+    require_license_active(request)
+
+
+@router.post(
+    "/sites",
+    status_code=201,
+    responses={
+        402: {"model": LicenseRestrictionResponse},
+        403: {"description": "An administrator must approve the exact domain."},
+        429: RATE_LIMITED,
+    },
+)
+def create_site(
+    data: ClientSiteCreate,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> SiteView:
+    with site_errors(), client_budget_errors():
+        require_owned_account_for_creation(request, db, data.account_id, user.id)
+        site = sites.create(
+            db,
+            agent,
+            database_path=database_path,
+            settings=get_settings(request),
+            account_id=data.account_id,
+            domain=data.domain,
+            aliases=[],
+            php_version=None,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+        return SiteView.from_site(site)
+
+
+@router.delete("/sites/{id}", status_code=204, responses={429: RATE_LIMITED})
+def delete_site(
+    id: SiteId,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> Response:
+    with site_errors(), client_budget_errors():
+        sites.delete(
+            db,
+            agent,
+            id,
+            database_path=database_path,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+    return Response(status_code=204)
+
+
+@router.patch("/sites/{id}/php", responses={429: RATE_LIMITED})
+def set_site_php(
+    id: SiteId,
+    data: SitePhp,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> SiteView:
+    with site_errors(), client_budget_errors():
+        site = sites.set_php(
+            db,
+            agent,
+            id,
+            database_path=database_path,
+            php_version=data.php_version,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+        expires_at = db.scalar(
+            select(Certificate.expires_at).where(Certificate.site_id == id)
+        )
+        return SiteView.from_site(site, expires_at)
+
+
+@router.post(
+    "/databases",
+    status_code=201,
+    responses={402: {"model": LicenseRestrictionResponse}, 429: RATE_LIMITED},
+)
+def create_database(
+    data: ClientDatabaseCreate,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> DatabaseCredential:
+    with database_errors(), client_budget_errors():
+        require_owned_account_for_creation(request, db, data.account_id, user.id)
+        _, password = databases.create(
+            db,
+            agent,
+            database_path=database_path,
+            account_id=data.account_id,
+            name=data.name,
+            db_user=data.db_user,
+            password=None,
+            secret_key=get_settings(request).secret_key.get_secret_value(),
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+        assert password is not None
+        return DatabaseCredential(password=password)
+
+
+@router.delete("/databases/{id}", status_code=204, responses={429: RATE_LIMITED})
+def delete_database(
+    id: DatabaseId,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> Response:
+    with database_errors(), client_budget_errors():
+        databases.delete(
+            db,
+            agent,
+            id,
+            database_path=database_path,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+    return Response(status_code=204)
+
+
+@router.post(
+    "/sites/{id}/ssl",
+    status_code=202,
+    responses={
+        402: {"model": LicenseRestrictionResponse},
+        429: {"description": "Certificate issuance limit reached. See Retry-After."},
+    },
+)
+def request_ssl(id: SiteId, request: Request, user: Client, db: Db) -> ClientQueuedJob:
+    with db.begin():
+        if ssl.find_target(db, id, owner_user_id=user.id) is None:
+            raise HTTPException(404, "Site not found.")
+    require_license_active(request)
+    with client_budget_errors():
+        job = ssl.enqueue_issue(db, id, user, client_ip(request))
+    if job is None:
+        raise HTTPException(404, "Site not found.")
+    return ClientQueuedJob(job_id=str(job.id))

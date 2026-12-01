@@ -90,12 +90,70 @@ def password_hash_slot() -> Iterator[None]:
         _password_hash_slots.release()
 
 
-def cancel_sessions(db: Session, user_id: int) -> None:
-    db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
+def cancel_sessions(
+    db: Session, user_id: int, *, keep_session_id: int | None = None
+) -> None:
+    statement = delete(LoginSession).where(LoginSession.user_id == user_id)
+    if keep_session_id is not None:
+        statement = statement.where(LoginSession.id != keep_session_id)
+    db.execute(statement)
 
 
 def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
     audit(db, action, f"user:{user_id}", user_id=user_id, ip=ip)
+
+
+def update_client_name(db: Session, user_id: int, name: str, ip: str) -> User | None:
+    with write_transaction(db):
+        user = db.get(User, user_id, populate_existing=True)
+        if user is None or user.role != "client" or user.status != "active":
+            return None
+        user.name = name
+        record_auth_action(db, "client.profile.update", user_id, ip)
+        return user
+
+
+def change_client_password(
+    db: Session,
+    user: User,
+    session: LoginSession,
+    current_password: str,
+    new_password: str,
+    ip: str,
+) -> bool:
+    user_id, stored_hash = user.id, user.password_hash
+    with password_hash_slot():
+        with write_transaction(db):
+            charge_attempt(db, "password_change", "client", ip, str(user_id), utcnow())
+        try:
+            password_hasher.verify(stored_hash, current_password)
+        except (VerificationError, InvalidHashError):
+            return False
+        new_hash = password_hasher.hash(new_password)
+
+    with write_transaction(db):
+        now = utcnow()
+        current = db.scalar(
+            select(User)
+            .join(LoginSession, LoginSession.user_id == User.id)
+            .where(
+                User.id == user_id,
+                User.role == "client",
+                User.status == "active",
+                User.password_hash == stored_hash,
+                LoginSession.id == session.id,
+                LoginSession.token_hash == session.token_hash,
+                LoginSession.expires_at > now,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if current is None:
+            return False
+        current.password_hash = new_hash
+        cancel_sessions(db, user_id, keep_session_id=session.id)
+        consume_email_tokens(db, user_id, "reset", now)
+        record_auth_action(db, "auth.password_change", user_id, ip)
+    return True
 
 
 def login(
@@ -291,14 +349,20 @@ def redeem_email_token(
         else:
             user.password_hash = new_hash
             cancel_sessions(db, user.id)
-        db.execute(
-            update(EmailToken)
-            .where(
-                EmailToken.user_id == user.id,
-                EmailToken.kind == purpose,
-                EmailToken.used_at.is_(None),
-            )
-            .values(used_at=now)
-        )
+        consume_email_tokens(db, user.id, purpose, now)
         record_auth_action(db, f"auth.{purpose}", user.id, ip)
     return True
+
+
+def consume_email_tokens(
+    db: Session, user_id: int, purpose: EmailPurpose, now: datetime
+) -> None:
+    db.execute(
+        update(EmailToken)
+        .where(
+            EmailToken.user_id == user_id,
+            EmailToken.kind == purpose,
+            EmailToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )

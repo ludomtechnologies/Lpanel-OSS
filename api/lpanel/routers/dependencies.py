@@ -136,3 +136,6 @@ def require_client(current: Authenticated) -> User:
     if current[1].role != "client":
         raise HTTPException(403, "Client access required.")
     return current[1]
+
+
+Client = Annotated[User, Depends(require_client)]

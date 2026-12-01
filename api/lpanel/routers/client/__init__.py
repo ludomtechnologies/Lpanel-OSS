@@ -1,15 +1,17 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
-from lpanel.models import User
-from lpanel.routers.auth import UserView
-from lpanel.routers.dependencies import Authenticated, Db, require_client
+from lpanel.routers.auth import UserView, password_hash_busy, too_many_attempts
+from lpanel.routers.client import resources
+from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.services import auth
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
+router.include_router(resources.router)
 
 
 class ClientProfileView(BaseModel):
@@ -17,24 +19,71 @@ class ClientProfileView(BaseModel):
     csrf_token: str
 
 
+class ClientProfileEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=254)
+    ]
+
+
+class ClientPasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: SecretStr = Field(min_length=1, max_length=1024)
+    new_password: SecretStr = Field(min_length=1, max_length=1024)
+
+
 @router.get("/me")
-def me(user: Annotated[User, Depends(require_client)]) -> UserView:
+def me(user: Client) -> UserView:
     return UserView.model_validate(user)
 
 
 @router.get("/profile")
-def get_profile(
-    current: Authenticated, user: Annotated[User, Depends(require_client)]
-) -> ClientProfileView:
+def get_profile(current: Authenticated, user: Client) -> ClientProfileView:
     return ClientProfileView(
         user=UserView.model_validate(user), csrf_token=current[0].csrf_token
     )
 
 
+@router.patch("/profile")
+def update_profile(
+    data: ClientProfileEdit, request: Request, user: Client, db: Db
+) -> UserView:
+    updated = auth.update_client_name(db, user.id, data.name, client_ip(request))
+    if updated is None:
+        raise HTTPException(401, "Authentication required.")
+    return UserView.model_validate(updated)
+
+
+@router.post("/profile/password", status_code=204)
+def change_password(
+    data: ClientPasswordChange,
+    request: Request,
+    current: Authenticated,
+    user: Client,
+    db: Db,
+) -> Response:
+    try:
+        changed = auth.change_client_password(
+            db,
+            user,
+            current[0],
+            data.current_password.get_secret_value(),
+            data.new_password.get_secret_value(),
+            client_ip(request),
+        )
+    except auth.RateLimited:
+        raise too_many_attempts() from None
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if not changed:
+        raise HTTPException(400, "Could not verify the current password.")
+    return Response(status_code=204)
+
+
 @router.get("/jobs/{id}")
-def get_job(
-    id: JobId, user: Annotated[User, Depends(require_client)], db: Db
-) -> JobView:
+def get_job(id: JobId, user: Client, db: Db) -> JobView:
     job = find_job(db, id, owner_user_id=user.id)
     if job is None:
         raise HTTPException(404, "Job not found.")

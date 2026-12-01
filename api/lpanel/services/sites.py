@@ -26,8 +26,15 @@ from lpanel.agent import (
 )
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import Account, Certificate, Site, SiteIdSequence, SiteName
-from lpanel.services import accounts
+from lpanel.models import (
+    Account,
+    Certificate,
+    Site,
+    SiteDomainAssignment,
+    SiteIdSequence,
+    SiteName,
+)
+from lpanel.services import accounts, client_budgets
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -45,6 +52,10 @@ class SiteConflict(Exception):
 
 
 class SiteValidationError(Exception):
+    pass
+
+
+class SiteDomainUnassigned(Exception):
     pass
 
 
@@ -96,6 +107,53 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         reserved.add("www." + stored_name(settings.landing_domain))
     if names & reserved:
         raise SiteValidationError("Domain or alias is reserved for the panel.")
+
+
+def set_domain_assignment(
+    db: Session,
+    *,
+    settings: Settings,
+    account_id: int,
+    domain: str,
+    approved: bool,
+    user_id: int,
+    ip: str,
+) -> None:
+    domain = _domain(domain)
+    with write_transaction(db):
+        account = accounts.get(db, account_id)
+        assignment = db.get(SiteDomainAssignment, (account_id, domain))
+        if approved:
+            accounts.require_available(account)
+            _check_system_names({domain}, settings)
+            if assignment is not None:
+                return
+            db.add(SiteDomainAssignment(account_id=account_id, domain=domain))
+        else:
+            if assignment is None:
+                return
+            db.delete(assignment)
+        audit(
+            db,
+            "site.domain_assign" if approved else "site.domain_revoke",
+            f"account:{account_id}",
+            user_id=user_id,
+            ip=ip,
+            details={"domain": domain},
+        )
+
+
+def _require_domain_assignment(db: Session, account_id: int, domain: str) -> None:
+    assigned = db.scalar(
+        select(SiteDomainAssignment.domain).where(
+            SiteDomainAssignment.account_id == account_id,
+            SiteDomainAssignment.domain == domain,
+        )
+    )
+    if assigned is None:
+        raise SiteDomainUnassigned(
+            "An administrator must approve this exact domain for the account."
+        )
 
 
 def _check_names(
@@ -178,16 +236,66 @@ def _require_no_pending(
 
 
 @contextmanager
-def _lock_site(db: Session, database_path: Path, site_id: int) -> Iterator[None]:
+def _lock_site(
+    db: Session, database_path: Path, site_id: int, *, owner_user_id: int | None = None
+) -> Iterator[None]:
     with db.begin():
-        account_id = get(db, site_id).account_id
-    with accounts.lock_existing(db, database_path, account_id):
+        query = select(Site.account_id).where(Site.id == site_id)
+        if owner_user_id is not None:
+            query = query.join(Account).where(Account.owner_user_id == owner_user_id)
+        account_id = db.scalar(query)
+        if account_id is None:
+            raise SiteNotFound("Site not found.")
+    with accounts.lock_existing(
+        db, database_path, account_id, owner_user_id=owner_user_id
+    ):
         yield
 
 
 def _check_php_version(php_version: str) -> None:
     if len(php_version) > 255 or not _PHP_VERSION.fullmatch(php_version):
         raise SiteValidationError("PHP version must use major.minor format.")
+
+
+def _require_creation_capacity(db: Session, account: Account) -> None:
+    if not accounts.has_capacity(db, account.id, Site):
+        raise SiteConflict("The account has reached its plan's site limit.")
+
+
+def _php_for_account(
+    db: Session,
+    agent: AgentClient,
+    account_id: int,
+    owner_user_id: int | None,
+    domain: str,
+) -> tuple[str, bool]:
+    with write_transaction(db):
+        account = accounts.get(db, account_id, owner_user_id=owner_user_id)
+        accounts.require_available(account)
+        if owner_user_id is not None:
+            _require_domain_assignment(db, account_id, domain)
+        php = db.scalar(
+            select(Site.php_version)
+            .where(Site.account_id == account_id)
+            .order_by(Site.id)
+            .limit(1)
+        )
+        if php is not None:
+            return php, False
+        if account.status == "suspended":
+            raise SiteConflict("Reactivate the account before creating a site.")
+        if owner_user_id is not None:
+            _require_creation_capacity(db, account)
+            # PHP discovery itself uses the agent configuration lock.
+            client_budgets.reserve(db, account_id, "sites")
+        username = account.username
+    result = asyncio.run(agent.call("site.php_pool", {"user": username}))
+    pool_php = result.get("php") if isinstance(result, dict) else None
+    if not isinstance(pool_php, str) or not _PHP_VERSION.fullmatch(pool_php):
+        raise AgentProtocolError(
+            "Agent did not report a valid account PHP-FPM version."
+        )
+    return pool_php, owner_user_id is not None
 
 
 def _require_settled(pending: dict[str, JsonValue], boot_id: str) -> None:
@@ -282,17 +390,29 @@ def create(
     account_id: int,
     domain: str,
     aliases: list[str],
-    php_version: str,
+    php_version: str | None,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
-    _check_php_version(php_version)
-    with accounts.lock_existing(db, database_path, account_id):
+    if php_version is not None:
+        _check_php_version(php_version)
+    with accounts.lock_existing(
+        db, database_path, account_id, owner_user_id=owner_user_id
+    ):
+        reserved = False
+        if php_version is None:
+            php_version, reserved = _php_for_account(
+                db, agent, account_id, owner_user_id, domain
+            )
         with write_transaction(db):
-            account = accounts.get(db, account_id)
+            account = accounts.get(db, account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
+            if owner_user_id is not None:
+                for name in (domain, *aliases):
+                    _require_domain_assignment(db, account_id, name)
             username = account.username
             site = db.scalar(select(Site).where(Site.domain == domain))
             pending = site.pending_operation if site is not None else None
@@ -312,6 +432,8 @@ def create(
                 _require_no_pending(db, account_id)
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before creating a site.")
+                if owner_user_id is not None:
+                    _require_creation_capacity(db, account)
                 _check_names(db, account, domain, aliases, settings)
                 other_php = db.scalar(
                     select(Site.id)
@@ -335,6 +457,8 @@ def create(
             previous, cutoff = _record_operation(
                 site, {"action": "create", "request_id": request_id}, agent
             )
+            if owner_user_id is not None and not reserved:
+                client_budgets.reserve(db, account_id, "sites")
             target = f"site:{site_id}"
             details: dict[str, object] = {
                 "account_id": account_id,
@@ -351,17 +475,20 @@ def create(
                 details=details,
             )
 
+        params: dict[str, JsonValue] = {
+            "user": username,
+            "domain": domain,
+            "aliases": list(aliases),
+            "php": php_version,
+            "request_id": request_id,
+        }
+        if owner_user_id is not None:
+            params["graceful_php"] = True
         result = _call(
             db,
             agent,
             "site.create",
-            {
-                "user": username,
-                "domain": domain,
-                "aliases": list(aliases),
-                "php": php_version,
-                "request_id": request_id,
-            },
+            params,
             site_id,
             previous=previous,
             cutoff=cutoff,
@@ -387,13 +514,14 @@ def delete(
     database_path: Path,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> None:
     op = "site.delete"
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id):
+    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
-            account = accounts.get(db, site.account_id)
+            account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             _require_no_pending(db, account.id, site_id)
             pending: dict[str, JsonValue] = {"action": "delete"}
@@ -402,6 +530,9 @@ def delete(
                 "user": account.username,
                 "domain": site.domain,
             }
+            if owner_user_id is not None:
+                client_budgets.reserve(db, account.id, "sites")
+                params["graceful_php"] = True
             audit(
                 db,
                 f"{op}_requested",
@@ -433,6 +564,7 @@ def set_php(
     php_version: str,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> Site:
     _check_php_version(php_version)
     return _edit(
@@ -443,6 +575,7 @@ def set_php(
         value=php_version,
         user_id=user_id,
         ip=ip,
+        owner_user_id=owner_user_id,
     )
 
 
@@ -479,16 +612,17 @@ def _edit(
     user_id: int,
     ip: str,
     settings: Settings | None = None,
+    owner_user_id: int | None = None,
 ) -> Site:
     key = "php" if isinstance(value, str) else "aliases"
     action = f"set_{key}"
     op = f"site.{action}"
     agent_value: JsonValue = value if isinstance(value, str) else list(value)
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id):
+    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
-            account = accounts.get(db, site.account_id)
+            account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             account_id = account.id
             _require_no_pending(db, account_id, site_id)
@@ -510,6 +644,11 @@ def _edit(
                 "domain": site.domain,
                 key: agent_value,
             }
+            if owner_user_id is not None and isinstance(value, str):
+                if account.status == "suspended":
+                    raise SiteConflict("Reactivate the account before changing PHP.")
+                client_budgets.reserve(db, account_id, "php")
+                params["graceful_php"] = True
             audit(
                 db,
                 f"{op}_requested",

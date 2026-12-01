@@ -12,7 +12,7 @@ from fastapi import APIRouter, FastAPI, Header, Path
 from pydantic import BaseModel, Field, SecretStr
 
 from lpanel.main import create_app
-from lpanel.routers.auth import UserView
+from lpanel.routers.client.resources import ClientPlanLimits
 
 router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
@@ -104,70 +104,6 @@ def signup(
     raise NotImplementedError
 
 
-class SiteEdit(BaseModel):
-    php_version: str
-    aliases: list[str]
-
-
-class SiteView(SiteEdit):
-    id: int
-    account_id: int
-    domain: str
-    ssl_enabled: bool
-    certificate_expires_at: datetime | None
-
-
-class ClientDatabaseView(BaseModel):
-    id: int
-    account_id: int
-    name: str
-    db_user: str
-
-
-class ClientDatabaseCreate(BaseModel):
-    account_id: int
-    name: str
-    db_user: str
-
-
-class DatabaseCredential(BaseModel):
-    password: str
-
-
-class ClientPlanLimits(BaseModel):
-    slug: str
-    name: str
-    disk_mb: int
-    bandwidth_gb: int
-    max_sites: int
-    max_databases: int
-
-
-class ClientAccountView(BaseModel):
-    id: int
-    username: str
-    status: Literal["active", "suspended"]
-    plan: ClientPlanLimits
-    site_count: int
-    database_count: int
-    disk_used_mb: float | None = None
-    bandwidth_used_gb: float | None = None
-
-
-class ClientSiteCreate(BaseModel):
-    account_id: int
-    domain: str
-
-
-class ClientProfileEdit(BaseModel):
-    name: str
-
-
-class ClientPasswordChange(BaseModel):
-    current_password: SecretStr = Field(min_length=1, max_length=1024)
-    new_password: SecretStr = Field(min_length=1, max_length=1024)
-
-
 class ClientUpgradePlan(ClientPlanLimits):
     price_cents: int
     currency: str
@@ -186,40 +122,6 @@ class ClientUpgradeOrder(BaseModel):
 class ClientUpgradeOptions(BaseModel):
     account_id: int
     plans: list[ClientUpgradePlan]
-
-
-@client.get("/accounts", response_model=list[ClientAccountView])
-@client.get("/sites", response_model=list[SiteView])
-@client.get("/databases", response_model=list[ClientDatabaseView])
-def client_collection() -> None:
-    raise NotImplementedError
-
-
-@client.post("/sites", response_model=SiteView, status_code=201)
-def create_client_site(body: ClientSiteCreate) -> None:
-    raise NotImplementedError
-
-
-@client.delete("/sites/{id}", status_code=204)
-@client.delete("/databases/{id}", status_code=204)
-@client.post("/sites/{id}/ssl", response_model=QueuedJob, status_code=202)
-def client_site_or_database(id: Id) -> None:
-    raise NotImplementedError
-
-
-@client.post("/databases", response_model=DatabaseCredential, status_code=201)
-def create_client_database(body: ClientDatabaseCreate) -> None:
-    raise NotImplementedError
-
-
-@client.patch("/profile", response_model=UserView)
-def edit_client_profile(body: ClientProfileEdit) -> None:
-    raise NotImplementedError
-
-
-@client.post("/profile/password", status_code=204)
-def change_client_password(body: ClientPasswordChange) -> None:
-    raise NotImplementedError
 
 
 @client.get("/upgrade-options", response_model=list[ClientUpgradeOptions])

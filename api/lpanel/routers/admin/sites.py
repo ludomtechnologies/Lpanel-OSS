@@ -57,6 +57,14 @@ class SiteCreate(SiteAliases, SitePhp):
     aliases: list[str] = Field(default_factory=list)
 
 
+class DomainAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: int = Field(strict=True, ge=1, le=2**63 - 1)
+    domain: str
+    approved: bool = Field(strict=True)
+
+
 class CertificateView(BaseModel):
     expires_at: datetime | None
     last_error: str | None
@@ -105,6 +113,8 @@ def site_errors() -> Iterator[None]:
         raise HTTPException(409, str(error)) from None
     except (sites.SiteValidationError, AgentValidationError) as error:
         raise HTTPException(422, str(error)) from None
+    except sites.SiteDomainUnassigned as error:
+        raise HTTPException(403, str(error)) from None
     except AgentConnectionError:
         raise HTTPException(503, "The agent is unavailable.") from None
     except AgentTimeoutError:
@@ -121,6 +131,28 @@ def list_sites(db: Db) -> list[AdminSiteView]:
         select(Site, Certificate).outerjoin(Certificate).order_by(Site.id)
     )
     return [site_view(site, certificate) for site, certificate in rows]
+
+
+@router.put("/domain-assignments", status_code=204)
+def set_domain_assignment(
+    data: DomainAssignment,
+    request: Request,
+    user: Admin,
+    db: Db,
+    settings: PanelSettings,
+) -> Response:
+    """Grant or revoke client provisioning for an exact domain vetted by an administrator."""
+    with site_errors():
+        sites.set_domain_assignment(
+            db,
+            settings=settings,
+            account_id=data.account_id,
+            domain=data.domain,
+            approved=data.approved,
+            user_id=user.id,
+            ip=client_ip(request),
+        )
+    return Response(status_code=204)
 
 
 @router.get("/{id}", dependencies=[Depends(require_admin)])
