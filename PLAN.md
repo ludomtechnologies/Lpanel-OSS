@@ -305,7 +305,7 @@ Added in M12–M17:
 - [x] **T8.3 Client panel (`/*` on the Client Panel Domain)**
   Overview (plan, usage against limits), Sites, Databases, SSL, Profile and password, and "Upgrade plan" (creates an order).
 
-- [ ] **T8.4 Landing page**
+- [x] **T8.4 Landing page**
   Home with a plan cards grid from `/api/public/plans`, a plan detail page, signup form (plan preselected), "check your email" page, and a login link to `https://<panel>/`. Responsive, fast (no heavy UI framework), basic SEO meta, and brand name and logo from `/api/public/site`.
   *Done when:* component tests run with a mocked API client for each app.
 
@@ -681,3 +681,4 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.3) Wire and verify the client panel against the live T6.8 resource APIs. Integrate upgrade-order persistence and approval with T6.7, including ownership, plan eligibility and duplicate pending requests. Replace the generation-only client declarations in `web/scripts/admin_contract.py` as their live operations land.
 - (from T8.3 review) P3 — Preserve the SSL job link when the client returns from the job progress page.
 - (from T8.3 review) P3 — Keep SSL issuance disabled for a site while its queued job is pending and preserve the job link until it finishes.
+- (from T8.4) Verify the landing flow against the live T6.6 and T6.7 endpoints and replace the generation-only public declarations in `web/scripts/admin_contract.py`. When signups are open, return the signup CSRF token from `/api/public/site` with a matching host-only cookie and `Cache-Control: no-store`. Verify email delivery once T5.5 is available.

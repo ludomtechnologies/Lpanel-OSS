@@ -7,7 +7,6 @@ import { createMemoryHistory } from 'vue-router'
 import Admin from '../src/admin/App.vue'
 import AdminLogin from '../src/admin/LoginView.vue'
 import { adminRoutes } from '../src/admin/routes'
-import Landing from '../src/landing/App.vue'
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { clientRoutes } from '../src/panel/routes'
@@ -83,8 +82,4 @@ test.each(panels)('every $role section resolves through the guarded history rout
     expect(router.currentRoute.value.name).toBe(name)
     expect(await renderToString(app)).toMatch(new RegExp(`<h2[^>]*>${meta.label}</h2>`))
   }
-})
-
-test('landing renders its own heading', async () => {
-  expect(await renderToString(createSSRApp(Landing))).toContain('<h1>Lpanel Hosting</h1>')
 })

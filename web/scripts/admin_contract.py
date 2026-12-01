@@ -1,4 +1,4 @@
-"""FastAPI schema for the planned routes consumed by the admin and client apps.
+"""FastAPI schema for the planned routes consumed by the web apps.
 
 Used by gen:api only. Once a live route is implemented, its OpenAPI operation
 takes precedence and the corresponding declaration can be removed here.
@@ -8,7 +8,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, FastAPI, Path
+from fastapi import APIRouter, FastAPI, Header, Path
 from pydantic import BaseModel, Field, SecretStr
 
 from lpanel.main import create_app
@@ -16,6 +16,7 @@ from lpanel.routers.auth import UserView
 
 router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
+public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
 
 
@@ -87,7 +88,7 @@ class QueuedJob(BaseModel):
     job_id: str
 
 
-class PlanInput(BaseModel):
+class PublicPlan(BaseModel):
     name: str
     slug: str
     description: str
@@ -99,6 +100,9 @@ class PlanInput(BaseModel):
     max_sites: int
     max_databases: int
     features: list[str]
+
+
+class PlanInput(PublicPlan):
     is_public: bool
 
 
@@ -109,6 +113,45 @@ class PlanView(PlanInput):
 
 class PlanOrder(BaseModel):
     ids: list[int]
+
+
+class PublicSite(BaseModel):
+    brand_name: str
+    logo_url: str | None
+    panel_url: str | None
+    signups_open: bool = False
+    csrf_token: str | None = None
+
+
+class SignupRequest(BaseModel):
+    name: str = Field(min_length=1)
+    email: str = Field(min_length=1, max_length=254)
+    password: SecretStr = Field(min_length=1, max_length=1024)
+    plan_slug: str
+    primary_domain: str = Field(min_length=1)
+    honeypot: str = ""
+
+
+@public.get("/site", response_model=PublicSite)
+def public_site() -> None:
+    raise NotImplementedError
+
+
+@public.get("/plans", response_model=list[PublicPlan])
+def public_plans() -> None:
+    raise NotImplementedError
+
+
+@public.get("/plans/{slug}", response_model=PublicPlan)
+def public_plan(slug: str) -> None:
+    raise NotImplementedError
+
+
+@public.post("/signup", status_code=202)
+def signup(
+    body: SignupRequest, csrf_token: Annotated[str, Header(alias="X-CSRF-Token")]
+) -> None:
+    raise NotImplementedError
 
 
 class AccountView(BaseModel):
@@ -308,6 +351,7 @@ if __name__ == "__main__":
     preview = FastAPI()
     preview.include_router(router)
     preview.include_router(client)
+    preview.include_router(public)
     schema = preview.openapi()
     live = create_app().openapi()
     for path, methods in live["paths"].items():
