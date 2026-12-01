@@ -8,7 +8,7 @@ from alembic import command
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
@@ -199,6 +199,74 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             (f"plan.{action}", f"plan:{plan['id']}", admin_id, "192.0.2.1")
             for action in ["create", "update", "update", "delete"]
         ]
+
+
+def test_plan_reorder_checks_revision_membership_and_csrf_before_writing(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    for slug in ("starter", "plus", "pro"):
+        assert (
+            browser.post(
+                ADMIN_PLANS, headers=ADMIN, json=PLAN_FIELDS | {"slug": slug}
+            ).status_code
+            == 201
+        )
+    catalog = browser.get(ADMIN_PLANS, headers=ADMIN)
+    revision_header = "X-Plan-Order-Revision"
+    ids = [plan["id"] for plan in catalog.json()]
+    revision = catalog.headers[revision_header]
+    body = {"ids": ids[::-1], "revision": revision}
+    path = f"{ADMIN_PLANS}/order"
+    assert (
+        browser.put(path, json=body, headers={"Cookie": ADMIN["Cookie"]}).status_code
+        == 403
+    )
+    client_headers = ADMIN | {"Cookie": ADMIN["Cookie"].replace("=admin", "=client")}
+    assert browser.put(path, json=body, headers=client_headers).status_code == 401
+    with TestClient(app, base_url="https://panel.example.test") as client:
+        assert client.put(path, json=body, headers=ADMIN).status_code == 403
+    for invalid in (ids[:-1], [*ids[:-1], ids[0]], [*ids[:-1], ids[-1] + 10]):
+        assert (
+            browser.put(path, headers=ADMIN, json=body | {"ids": invalid}).status_code
+            == 409
+        )
+        assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == catalog.json()
+
+    changed = browser.put(path, headers=ADMIN, json=body)
+    assert changed.status_code == 200, changed.text
+    assert [plan["id"] for plan in changed.json()] == ids[::-1]
+    assert [plan["sort_order"] for plan in changed.json()] == [0, 1, 2]
+    assert changed.headers[revision_header] != revision
+    assert browser.put(path, headers=ADMIN, json=body).status_code == 409
+    assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == changed.json()
+    with Session(app.state.db) as db:
+        assert (
+            len(
+                db.scalars(
+                    select(AuditLog).where(AuditLog.action == "plan.reorder")
+                ).all()
+            )
+            == 1
+        )
+
+
+def test_plan_reorder_accepts_catalogs_above_the_edit_body_limit(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    ids = list(range(2**53 - 1100, 2**53))
+    with Session(app.state.db) as db, db.begin():
+        db.execute(
+            insert(Plan),
+            [PLAN_FIELDS | {"id": value, "slug": f"plan-{value}"} for value in ids],
+        )
+    revision = browser.get(ADMIN_PLANS, headers=ADMIN).headers["X-Plan-Order-Revision"]
+    body = {"ids": ids[::-1], "revision": revision}
+    assert len(json.dumps(body, separators=(",", ":")).encode()) > PLAN_BODY_LIMIT
+    changed = browser.put(f"{ADMIN_PLANS}/order", json=body, headers=ADMIN)
+    assert changed.status_code == 200, changed.text
+    assert [plan["id"] for plan in changed.json()] == ids[::-1]
 
 
 def test_public_catalog_orders_and_projects_existing_plans(

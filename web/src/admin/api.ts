@@ -3,6 +3,10 @@ import type { components } from '../shared/api/schema'
 
 export type AdminSchema = components['schemas']
 
+function planCatalog(result: { response: Response; data?: AdminSchema['AdminPlanView'][]; error?: unknown }) {
+  return { plans: responseData(result), revision: result.response.headers.get('X-Plan-Order-Revision') }
+}
+
 export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
@@ -22,14 +26,14 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
     },
-    async clients(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/clients', { params: { query: { offset } }, signal }))
+    async clients(beforeId: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/clients', { params: { query: { before_id: beforeId } }, signal }))
     },
-    async auditLog(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/audit-log', { params: { query: { offset } }, signal }))
+    async auditLog(beforeId: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/audit-log', { params: { query: { before_id: beforeId } }, signal }))
     },
-    async jobs(offset: number, signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/jobs', { params: { query: { offset } }, signal }))
+    async jobs(beforeId: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/jobs', { params: { query: { before_id: beforeId } }, signal }))
     },
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
@@ -66,8 +70,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async setPhpMyAdminAutoUpdate(autoUpdate: boolean, signal: AbortSignal) {
       checkResponse(await api.PATCH('/api/admin/tools/phpmyadmin/settings', { body: { auto_update: autoUpdate }, signal }))
     },
-    async orders(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/orders', { signal }))
+    async orders(beforeId: string | undefined, signal: AbortSignal) {
+      const result = await api.GET('/api/admin/orders', { params: { query: { before_id: beforeId } }, signal })
+      return { items: responseData(result), next_before_id: result.response.headers.get('X-Next-Before-Id') }
     },
     async approveOrder(id: number, body: AdminSchema['OrderApproval'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/orders/{id}/approve', { params: { path: { id } }, body, signal }))
@@ -76,7 +81,10 @@ export function createAdminApi({ role, client: api }: PanelApi) {
       checkResponse(await api.POST('/api/admin/orders/{id}/reject', { params: { path: { id } }, body, signal }))
     },
     async plans(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/plans', { signal }))
+      return planCatalog(await api.GET('/api/admin/plans', { signal }))
+    },
+    async reorderPlans(body: AdminSchema['PlanOrder'], signal: AbortSignal) {
+      return planCatalog(await api.PUT('/api/admin/plans/order', { body, signal }))
     },
     async createPlan(body: AdminSchema['PlanCreate']) {
       return responseData(await api.POST('/api/admin/plans', { body }))

@@ -15,8 +15,10 @@ AUTH_BODY_LIMIT = 16 * 1024
 ACCOUNT_BODY_LIMIT = 16 * 1024
 DATABASE_BODY_LIMIT = 16 * 1024
 PLAN_BODY_LIMIT = 16 * 1024
+PLAN_ORDER_BODY_LIMIT = 256 * 1024
 REBUILD_BODY_LIMIT = 1024
 PLANS_PATH = "/api/admin/plans"
+PLAN_ORDER_PATH = f"{PLANS_PATH}/order"
 REBUILD_PATH = "/api/admin/system/rebuild"
 SIGNUP_PATH = "/api/public/signup"
 PMA_EXCHANGE_LIMIT = 1024
@@ -115,6 +117,8 @@ class PanelIngress:
             limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
+        elif method == "PUT" and route_path == PLAN_ORDER_PATH:
+            limit, too_large = PLAN_ORDER_BODY_LIMIT, "Content Too Large"
         elif (method == "POST" and route_path == PLANS_PATH) or (
             method == "PATCH" and route_path.rpartition("/")[0] == PLANS_PATH
         ):

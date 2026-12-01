@@ -262,6 +262,7 @@ def test_overlapping_lifespans_share_one_worker(
 
 def test_job_status_requires_role_host_and_account_ownership(
     settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine) as db, db.begin():
@@ -351,11 +352,22 @@ def test_job_status_requires_role_host_and_account_ownership(
         str(unscoped_id),
         str(job_id),
     }
-    remaining = admin_browser.get("/api/admin/jobs?offset=1", headers=headers("admin"))
+    monkeypatch.setattr("lpanel.routers.admin.pagination.PAGE_SIZE", 1)
+    first = admin_browser.get("/api/admin/jobs", headers=headers("admin")).json()
+    assert [item["id"] for item in first["items"]] == [str(full_width_id)]
+    assert first["next_before_id"] == str(full_width_id)
+    # A deletion before the next request must not move the cursor past a job.
+    with Session(engine) as db, db.begin():
+        db.delete(db.get_one(Job, full_width_id))
+    remaining = admin_browser.get(
+        "/api/admin/jobs",
+        params={"before_id": first["next_before_id"]},
+        headers=headers("admin"),
+    )
     assert [item["id"] for item in remaining.json()["items"]] == [
         str(unscoped_id),
-        str(job_id),
     ]
+    assert remaining.json()["next_before_id"] == str(unscoped_id)
 
     assert admin_browser.get(admin_path).status_code == 401
     assert client_browser.get(client_path).status_code == 401

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
+import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
@@ -20,8 +21,8 @@ const editing = ref<{ id: number | null; form: PlanForm } | null>(null)
 const dirty = computed(() => plans.value.some((plan, index) => plan.id !== savedOrder.value[index]))
 const locked = computed(() => busy.value || Boolean(editing.value))
 
-watch(data, (rows) => {
-  plans.value = [...(rows ?? [])]
+watch(data, (catalog) => {
+  plans.value = [...(catalog?.plans ?? [])]
   savedOrder.value = plans.value.map(({ id }) => id)
 })
 
@@ -97,17 +98,25 @@ function cancelOrder() {
 }
 
 function saveOrder() {
-  const reordered = [...plans.value]
+  const revision = data.value?.revision
+  const ids = plans.value.map(({ id }) => id)
+  if (!revision) {
+    toast.show('Reload the catalog to get the plan order revision.', 'error')
+    return
+  }
+  if (ids.some((id) => !Number.isSafeInteger(id))) {
+    toast.show('The catalog contains a plan ID outside the supported range.', 'error')
+    return
+  }
   void run(async (signal) => {
     try {
-      for (const [sortOrder, plan] of reordered.entries()) {
-        if (signal.aborted) return
-        if (plan.sort_order !== sortOrder) await api.updatePlan(plan.id, { sort_order: sortOrder }, signal)
-      }
-      if (!signal.aborted) toast.show('Plan order saved.')
-    } finally {
-      // Earlier PATCH requests may have succeeded even if a later one failed.
-      if (!signal.aborted) await refresh()
+      const catalog = await api.reorderPlans({ ids, revision }, signal)
+      if (signal.aborted) return
+      data.value = catalog
+      toast.show('Plan order saved.')
+    } catch (failure) {
+      if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh()
+      throw failure
     }
   }, 'Could not save the plan order.')
 }

@@ -1,7 +1,7 @@
 // @vitest-environment vue-renderer
 
 import { createPinia } from 'pinia'
-import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
@@ -10,6 +10,7 @@ import LoginView from '../src/admin/LoginView.vue'
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
+import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
 import ToolsView from '../src/admin/views/ToolsView.vue'
@@ -28,10 +29,89 @@ const baseline: AdminSchema['UpdateStatus'] = {
 const updating = { ...baseline, state: 'updating', message: 'Activating 1.0.1' }
 const committed = { ...baseline, state: 'updated', current: '1.0.1', message: 'Updated from 1.0.0' }
 
+beforeEach(() => {
+  vi.stubGlobal('Document', class {})
+  vi.stubGlobal('ShadowRoot', class {})
+})
+
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test.each(['verify-email', 'reset-password', 'forgot-password'] as const)('admin /%s uses the auth API with CSRF', async (page) => {
+  const token = 'a'.repeat(64)
+  const password = 'a replacement password'
+  const email = 'admin@example.test'
+  const requesting = page === 'forgot-password'
+  const resetting = page === 'reset-password'
+  const path = requesting ? `/${page}` : `/${page}#token=${token}`
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(new Response(null, { status: requesting ? 202 : 204 }))
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push(path)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  expect(fetchMock).not.toHaveBeenCalled()
+  const [form] = root.findAll('form')
+  const [input] = form.findAll('input')
+  if (requesting || resetting) {
+    input.value = requesting ? email : password
+    input.dispatchEvent(new Event('input'))
+  } else {
+    expect(input).toBeUndefined()
+  }
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  if (requesting) {
+    await vi.waitFor(() => expect(root.content).toContain('If the address belongs to an administrator'))
+  } else {
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+    expect(root.findAll('a').some(({ props }) => props.href === '/forgot-password')).toBe(true)
+  }
+  const [csrf, post] = fetchMock.mock.calls.map(([input]) => input as Request)
+  expect(csrf.url).toBe(`${origin}/api/auth/csrf`)
+  expect(post.url).toBe(`${origin}/api/auth/${page}`)
+  expect(post.headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(post.cache).toBe('no-store')
+  expect(await post.json()).toEqual(requesting ? { email } : resetting ? { token, password } : { token })
+})
+
+test('the admin reset screen ignores tokens in query parameters and rejects expired links', async () => {
+  const token = 'a'.repeat(64)
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ detail: 'Invalid or expired email token.' }, { status: 400 }))
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  await router.push(`/reset-password?token=${token}`)
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  expect(root.content).toContain('Open the link from your email to continue.')
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(fetchMock).not.toHaveBeenCalled()
+  await router.push(`/reset-password#token=${token}`)
+  const [form] = root.findAll('form')
+  const [input] = form.findAll('input')
+  input.value = 'replacement password'
+  input.dispatchEvent(new Event('input'))
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).toContain('This email link has expired or already been used.'))
+  expect(root.findAll('a').some(({ props }) => props.href === '/forgot-password')).toBe(true)
 })
 
 test('admin settings guard stale saves and the license view follows the current license state', async () => {
@@ -41,8 +121,6 @@ test('admin settings guard stale saves and the license view follows the current 
   const portal = 'https://account.example.test/'
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
-  vi.stubGlobal('Document', class {})
-  vi.stubGlobal('ShadowRoot', class {})
   const settings: AdminSchema['AdminSiteSettingsView'] = {
     brand_name: 'Example Hosting', logo_url: null, signups_open: false, revision: 0,
     branding_configured: true, has_public_plan: false, smtp_sender: null,
@@ -161,7 +239,7 @@ test('admin settings guard stale saves and the license view follows the current 
   expect(root.content).not.toContain('License status refresh failed.')
 })
 
-test('a reordered plan list is saved through CSRF-protected plan updates', async () => {
+test.each([false, true])('a plan reorder uses one CSRF-protected write (conflict: %s)', async (conflict) => {
   const starter: AdminSchema['AdminPlanView'] = {
     id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
     period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
@@ -169,15 +247,18 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   }
   const plus = { ...starter, id: 2, name: 'Plus', slug: 'plus', sort_order: 1 }
   const saved = [{ ...plus, sort_order: 0 }, { ...starter, sort_order: 1 }]
+  const revision = 'a'.repeat(64)
+  const headers = { 'X-Plan-Order-Revision': revision }
   const fetchMock = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([starter, plus]))
+    .mockResolvedValueOnce(Response.json([starter, plus], { headers }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-    .mockResolvedValueOnce(Response.json(saved[0]))
-    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-    .mockResolvedValueOnce(Response.json(saved[1]))
-    .mockResolvedValueOnce(Response.json(saved))
+    .mockResolvedValueOnce(conflict
+      ? Response.json({ detail: 'The plan order changed.' }, { status: 409 })
+      : Response.json(saved, { headers }))
+    .mockResolvedValueOnce(Response.json([starter, plus], { headers }))
+  const pinia = createPinia()
   const app = renderer.createApp(PlansView)
-  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(pinia)
   const root = new TestNode('root')
   app.mount(root)
   onTestFinished(() => app.unmount())
@@ -188,20 +269,48 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   root.button('Save order').click()
 
   await vi.waitFor(() => {
-    expect(down()?.props.disabled).toBe(true)
+    expect(down()?.props.disabled).toBe(!conflict)
     expect(root.content).not.toContain('Plan order has unsaved changes.')
   })
+  expect(useToasts(pinia).message).toBe(conflict ? 'The plan order changed.' : 'Plan order saved.')
   const requests = fetchMock.mock.calls.map(([request]) => request as Request)
   expect(requests.map(({ method, url }) => [method, new URL(url).pathname])).toEqual([
     ['GET', '/api/admin/plans'],
-    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/2'],
-    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/1'],
-    ['GET', '/api/admin/plans'],
+    ['GET', '/api/auth/csrf'], ['PUT', '/api/admin/plans/order'],
+    ...(conflict ? [['GET', '/api/admin/plans']] : []),
   ])
-  for (const [sortOrder, patch] of requests.filter(({ method }) => method === 'PATCH').entries()) {
-    expect(patch.headers.get('X-CSRF-Token')).toBe('admin-token')
-    expect(await patch.json()).toEqual({ sort_order: sortOrder })
-  }
+  expect(requests[2].headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await requests[2].json()).toEqual({ ids: [2, 1], revision })
+})
+
+test('the Jobs view sends the exact next-page cursor and can return to the first page', async () => {
+  const cursor = '9223372036854775804'
+  const job = { id: cursor, kind: 'first.page', status: 'ok', created_at: baseline.checked_at, finished_at: null }
+  const first = { items: [job], next_before_id: cursor }
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(first))
+    .mockResolvedValueOnce(Response.json({ items: [{ ...job, id: '42', kind: 'next.page' }], next_before_id: null }))
+    .mockResolvedValueOnce(Response.json(first))
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/', component: DirectoryView },
+    { path: '/jobs/:id', name: 'job', component: { template: '<div />' } },
+  ] })
+  await router.push('/')
+  const app = renderer.createApp(DirectoryView, { section: 'jobs' })
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia()).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('first.page'))
+  root.button('Next').click()
+  await vi.waitFor(() => expect(root.content).toContain('next.page'))
+  expect(root.button('Next').props.disabled).toBe(true)
+  root.button('Previous').click()
+  await vi.waitFor(() => expect(root.content).toContain('first.page'))
+  expect(fetchMock.mock.calls.map(([input]) => (input as Request).url)).toEqual([
+    `${origin}/api/admin/jobs`, `${origin}/api/admin/jobs?before_id=${cursor}`, `${origin}/api/admin/jobs`,
+  ])
 })
 
 test('database password reset uses only the one-time response and skips the cache', async () => {
@@ -290,6 +399,30 @@ const order: AdminSchema['OrderView'] = {
     disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
   },
 }
+
+test('the Orders view pages through orders by their last ID', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([order], { headers: { 'X-Next-Before-Id': '4' } }))
+    .mockResolvedValueOnce(Response.json([{ ...order, id: 3, primary_domain: 'older.example.test' }]))
+  const app = renderer.createApp(OrdersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain(order.primary_domain))
+  root.button('Reject').click()
+  await nextTick()
+  expect(root.button('Next').props.disabled).toBe(true)
+  root.button('Cancel').click()
+  await nextTick()
+  root.button('Next').click()
+  await vi.waitFor(() => expect(root.content).toContain('older.example.test'))
+  expect(root.content).not.toContain(order.primary_domain)
+  expect(fetchMock.mock.calls.map(([input]) => (input as Request).url)).toEqual([
+    `${origin}/api/admin/orders`, `${origin}/api/admin/orders?before_id=4`,
+  ])
+})
 
 test('a stale order decision refreshes the details and requires a new review', async () => {
   const latest = {
@@ -482,6 +615,56 @@ test.each([
 
   await vi.waitFor(() => expect(root.content).toContain(expected))
   expect(root.findAll('progress')).toHaveLength(0)
+  expect(root.button('Check now').props.disabled).toBe(false)
+})
+
+test('the Updates screen unlocks a stale status after the updater stops', async () => {
+  vi.useFakeTimers()
+  const observed = { current_version: baseline.current, status: updating, manual_status: null, updater_running: true }
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(observed))
+    .mockResolvedValueOnce(Response.json({ ...observed, updater_running: false }))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ exit_code: 10 }))
+    .mockResolvedValueOnce(Response.json({ ...observed, status: baseline, updater_running: false }))
+  const app = renderer.createApp(UpdatesView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.button('Check now').props.disabled).toBe(true))
+  await vi.advanceTimersByTimeAsync(2_000)
+  expect(root.content).toContain('The updater stopped before reporting a result.')
+  expect(root.button('Check now').props.disabled).toBe(false)
+  expect(root.button('Update now').props.disabled).toBe(true)
+  root.button('Check now').click()
+  await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
+  expect((fetchMock.mock.calls[3][0] as Request).url).toBe(`${origin}/api/admin/updates/check`)
+})
+
+test('a stopped manual update without a result leaves Check now and Reconnect available', async () => {
+  const attemptId = 'a'.repeat(32)
+  const initial = { current_version: baseline.current, status: baseline, manual_status: null, updater_running: false }
+  const interrupted = { ...initial, status: updating }
+  vi.stubGlobal('confirm', () => true)
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(initial))
+    .mockResolvedValueOnce(Response.json({ status: 'ok', version: baseline.current }))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ started: true, attempt_id: attemptId }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json(interrupted))
+    .mockResolvedValueOnce(Response.json(interrupted))
+  const app = renderer.createApp(UpdatesView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
+  root.button('Update now').click()
+  await vi.waitFor(() => expect(root.button('Reconnect').props.disabled).toBe(false))
+  expect(root.content).toContain('The update result could not be confirmed yet.')
   expect(root.button('Check now').props.disabled).toBe(false)
 })
 

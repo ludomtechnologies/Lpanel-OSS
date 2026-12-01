@@ -1,9 +1,9 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 
-from lpanel.middleware import PLAN_BODY_LIMIT
+from lpanel.middleware import PLAN_BODY_LIMIT, PLAN_ORDER_BODY_LIMIT
 from lpanel.models import Plan, User
 from lpanel.routers.dependencies import (
     Db,
@@ -18,6 +18,10 @@ from lpanel.services import plans
 router = APIRouter(prefix="/plans")
 PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]
 AdminUser = Annotated[User, Depends(require_admin)]
+ORDER_REVISION_HEADER = "X-Plan-Order-Revision"
+ORDER_REVISION_RESPONSE = {
+    "headers": {ORDER_REVISION_HEADER: {"schema": {"type": "string"}}}
+}
 
 
 class AdminPlanView(PublicPlanView):
@@ -27,9 +31,29 @@ class AdminPlanView(PublicPlanView):
     created_at: datetime
 
 
-@router.get("", dependencies=[Depends(require_admin)])
-def list_plans(db: Db) -> list[AdminPlanView]:
-    return [AdminPlanView.model_validate(plan) for plan in plans.list_plans(db)]
+@router.get(
+    "", dependencies=[Depends(require_admin)], responses={200: ORDER_REVISION_RESPONSE}
+)
+def list_plans(db: Db, response: Response) -> list[AdminPlanView]:
+    rows = plans.list_plans(db)
+    response.headers[ORDER_REVISION_HEADER] = plans.order_revision(rows)
+    return [AdminPlanView.model_validate(plan) for plan in rows]
+
+
+@router.put(
+    "/order",
+    max_body_size=PLAN_ORDER_BODY_LIMIT,
+    responses={200: ORDER_REVISION_RESPONSE},
+)
+def reorder_plans(
+    data: plans.PlanOrder, request: Request, db: Db, user: AdminUser, response: Response
+) -> list[AdminPlanView]:
+    try:
+        rows = plans.reorder_plans(db, data, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers[ORDER_REVISION_HEADER] = plans.order_revision(rows)
+    return [AdminPlanView.model_validate(plan) for plan in rows]
 
 
 @router.get("/{id}", dependencies=[Depends(require_admin)])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 from datetime import timedelta
@@ -883,8 +884,10 @@ def test_updates_reads_published_status_and_installed_version(
 ) -> None:
     status_file = tmp_path / "update-status.json"
     manual_file = tmp_path / "manual-update-status.json"
+    lock_file = tmp_path / "lpanel-update.lock"
     monkeypatch.setattr(system, "UPDATE_STATUS_FILE", status_file)
     monkeypatch.setattr(system, "MANUAL_UPDATE_STATUS_FILE", manual_file)
+    monkeypatch.setattr(system, "UPDATE_LOCK_FILE", lock_file)
     monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
     monkeypatch.setattr("sys.prefix", str(tmp_path / "venv"))
     (tmp_path / "VERSION").write_text("1.5.0-beta.1\n", encoding="utf-8")
@@ -906,6 +909,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": "1.5.0-beta.1",
             "status": None,
             "manual_status": None,
+            "updater_running": False,
         }
         status_file.write_text(json.dumps(status), encoding="utf-8")
         manual_status = {
@@ -922,6 +926,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": api.get("/api/health").json()["version"],
             "status": status,
             "manual_status": manual_status,
+            "updater_running": False,
         }
         for state in ("rolled_back", "rollback_failed"):
             rollback = manual_status | {"state": state}
@@ -949,3 +954,17 @@ def test_updates_reads_published_status_and_installed_version(
         target.write_text(json.dumps(status), encoding="utf-8")
         status_file.symlink_to(target)
         assert api.get(path).json()["status"] is None
+
+        status_file.unlink()
+        status_file.write_text(
+            json.dumps(status | {"state": "updating"}), encoding="utf-8"
+        )
+        with lock_file.open("wb") as lock:
+            lock_file.chmod(0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert api.get(path).json()["updater_running"] is True
+        observed = api.get(path).json()
+        assert observed["status"]["state"] == "updating"
+        assert observed["updater_running"] is False
+        monkeypatch.setattr(system, "PROC_LOCKS_FILE", tmp_path / "unavailable")
+        assert api.get(path).json()["updater_running"] is None

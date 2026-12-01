@@ -1,6 +1,6 @@
 import type { RouteRecordRaw } from 'vue-router'
 
-export const adminRoutes = [
+export const adminSections = [
   { path: '/', name: 'home', meta: { label: 'Dashboard' }, component: () => import('./views/DashboardView.vue') },
   { path: '/clients', name: 'clients', meta: { label: 'Clients' }, props: { section: 'clients' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/orders', name: 'orders', meta: { label: 'Orders' }, component: () => import('./views/OrdersView.vue') },
@@ -14,4 +14,11 @@ export const adminRoutes = [
   { path: '/settings', name: 'settings', meta: { label: 'Settings' }, component: () => import('./views/SettingsView.vue') },
   { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, props: { section: 'audit-log' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/jobs', name: 'jobs', meta: { label: 'Jobs' }, props: { section: 'jobs' }, component: () => import('./views/DirectoryView.vue') },
+] satisfies RouteRecordRaw[]
+
+export const adminRoutes = [
+  ...adminSections,
+  { path: '/verify-email', name: 'verify-email', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },
+  { path: '/reset-password', name: 'reset-password', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },
+  { path: '/forgot-password', name: 'forgot-password', meta: { public: true }, component: () => import('./views/EmailLinkView.vue') },
 ] satisfies RouteRecordRaw[]

@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from hashlib import sha256
 from hmac import digest
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated, Literal
@@ -110,11 +111,24 @@ class PlanConflict(Exception):
     pass
 
 
+class PlanOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]]
+    revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+
+
 def list_plans(db: Session, *, public_only: bool = False) -> Sequence[Plan]:
     query = select(Plan).order_by(Plan.sort_order, Plan.id)
     if public_only:
         query = query.where(Plan.is_public.is_(True))
     return db.scalars(query).all()
+
+
+def order_revision(plans: Sequence[Plan]) -> str:
+    return sha256(
+        ",".join(f"{plan.id}:{plan.sort_order}" for plan in plans).encode()
+    ).hexdigest()
 
 
 def find_public_plan(db: Session, slug: str) -> Plan | None:
@@ -160,6 +174,23 @@ def update_plan(
             setattr(plan, field, value)
         audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return plan
+
+
+def reorder_plans(db: Session, data: PlanOrder, user_id: int, ip: str) -> list[Plan]:
+    with _write_plan(db):
+        current = list_plans(db)
+        if data.revision != order_revision(current):
+            raise PlanConflict(
+                "The plan order changed. Review the current order and try again."
+            )
+        plans_by_id = {plan.id: plan for plan in current}
+        if len(data.ids) != len(current) or set(data.ids) != plans_by_id.keys():
+            raise PlanConflict("The new order must include every plan exactly once.")
+        ordered = [plans_by_id[plan_id] for plan_id in data.ids]
+        for index, plan in enumerate(ordered):
+            plan.sort_order = index
+        audit(db, "plan.reorder", "plans", user_id=user_id, ip=ip)
+    return ordered
 
 
 def delete_plan(db: Session, plan_id: int, user_id: int, ip: str) -> bool:

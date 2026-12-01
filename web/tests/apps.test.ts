@@ -6,7 +6,7 @@ import { createMemoryHistory } from 'vue-router'
 
 import Admin from '../src/admin/App.vue'
 import AdminLogin from '../src/admin/LoginView.vue'
-import { adminRoutes } from '../src/admin/routes'
+import { adminRoutes, adminSections } from '../src/admin/routes'
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
 import { clientRoutes } from '../src/panel/routes'
@@ -17,11 +17,11 @@ import { useSessionStore } from '../src/shared/session'
 afterEach(() => vi.restoreAllMocks())
 
 const panels = [
-  { role: 'admin', root: Admin, login: AdminLogin, title: 'Administrator sign-in', sections: adminRoutes },
-  { role: 'client', root: Panel, login: ClientLogin, title: 'Client sign-in', sections: clientRoutes },
+  { role: 'admin', root: Admin, login: AdminLogin, title: 'Administrator sign-in', routes: adminRoutes, sections: adminSections },
+  { role: 'client', root: Panel, login: ClientLogin, title: 'Client sign-in', routes: clientRoutes, sections: clientRoutes },
 ] as const
 
-test.each(panels)('$role protects deep links and renders its own login', async ({ role, root, login, title, sections }) => {
+test.each(panels)('$role protects deep links and renders its own login', async ({ role, root, login, title, routes }) => {
   const origin = `https://${role}.example.test`
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({}, { status: 401 }))
   const app = createSSRApp(root)
@@ -29,7 +29,7 @@ test.each(panels)('$role protects deep links and renders its own login', async (
   const api = createPanelApi(role, origin)
   app.provide(panelApiKey, api)
   app.use(pinia)
-  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia), sections)
+  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia), routes)
   app.use(router)
 
   await router.push('/jobs/42')
@@ -67,14 +67,14 @@ test('the route guard requires the expected role from the server', async () => {
   expect(session.user?.role).toBe('admin')
 })
 
-test.each(panels)('every $role section resolves through the guarded history router', async ({ role, root, login, sections }) => {
+test.each(panels)('every $role section resolves through the guarded history router', async ({ role, root, login, routes, sections }) => {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ role }))
   const app = createSSRApp(root)
   const pinia = createPinia()
   const api = createPanelApi(role, `https://${role}.example.test`)
   app.provide(panelApiKey, api)
   app.use(pinia)
-  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia), sections)
+  const router = createPanelRouter(createMemoryHistory(), login, api, useSessionStore(pinia), routes)
   app.use(router)
 
   for (const { path, name, meta } of sections) {

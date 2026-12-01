@@ -66,6 +66,10 @@ export function waitForUpdate(
               return
           }
         }
+        if (updates.updater_running === false) {
+          finish(null)
+          return
+        }
         if (updates.status?.state === 'updating' && updates.status.message) {
           onProgress?.(updates.status.message)
         }

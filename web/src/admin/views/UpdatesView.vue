@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi } from '../api'
@@ -15,8 +15,19 @@ const progress = ref('')
 const watching = ref(false)
 const watchAttempt = ref('')
 const status = computed(() => data.value?.status)
-const updateInProgress = computed(() => Boolean(watchAttempt.value || status.value?.state === 'updating'))
+const updaterRunning = computed(() => data.value?.updater_running ?? status.value?.state === 'updating')
+const updateInProgress = computed(() => watching.value || updaterRunning.value
+  || (Boolean(watchAttempt.value) && data.value?.updater_running !== false))
+const interrupted = computed(() => status.value?.state === 'updating' && data.value?.updater_running === false)
 const canApply = computed(() => status.value?.state === 'available' && !updateInProgress.value)
+
+watch(() => updaterRunning.value && !watching.value, (running, _, onCleanup) => {
+  if (!running) return
+  const timer = globalThis.setInterval(() => {
+    if (!pending.value && !busy.value) void refresh()
+  }, 2_000)
+  onCleanup(() => globalThis.clearInterval(timer))
+})
 
 function check() {
   void run(async (signal) => {
@@ -114,7 +125,7 @@ function resume() {
     </div>
 
     <section class="admin-surface" aria-label="Release status">
-      <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
         <template v-if="data">
           <dl class="admin-details">
             <dt>Current release</dt><dd>{{ data.current_version }}</dd>
@@ -122,11 +133,11 @@ function resume() {
             <dt>Channel</dt><dd>{{ status?.channel || '—' }}</dd>
             <dt>Automatic updates</dt><dd>{{ status ? (status.auto_update ? 'On' : 'Off') : '—' }}</dd>
             <dt>Last checked</dt><dd>{{ formatDate(status?.checked_at ?? null) }}</dd>
-            <dt>Status</dt><dd>{{ status?.message || status?.state || 'Update status is unavailable.' }}</dd>
+            <dt>Status</dt><dd>{{ interrupted ? 'The updater stopped before reporting a result. Check again for updates.' : status?.message || status?.state || 'Update status is unavailable.' }}</dd>
           </dl>
           <div class="actions">
-            <button type="button" :disabled="busy || updateInProgress" @click="check">Check now</button>
-            <button class="primary" type="button" :disabled="busy || !canApply" @click="apply">Update now</button>
+            <button type="button" :disabled="busy || pending || updateInProgress" @click="check">Check now</button>
+            <button class="primary" type="button" :disabled="busy || pending || !canApply" @click="apply">Update now</button>
           </div>
         </template>
       </ResourceState>
