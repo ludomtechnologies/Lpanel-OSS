@@ -91,6 +91,18 @@ class AuthAttempt(Base):
     attempted_at: Mapped[datetime] = mapped_column(index=True)
 
 
+class PhpMyAdminUpdate(Base):
+    __tablename__ = "phpmyadmin_update"
+    __table_args__ = (CheckConstraint("id = 1", name="phpmyadmin_update_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    auto_update: Mapped[bool] = mapped_column(server_default="1")
+    versions: Mapped[list[str]] = mapped_column(JSON)
+    checked_at: Mapped[datetime | None]
+    check_failed: Mapped[bool] = mapped_column(server_default="0")
+    next_check_at: Mapped[datetime | None]
+
+
 class Plan(Base):
     __tablename__ = "plans"
     __table_args__ = ({"sqlite_autoincrement": True},)

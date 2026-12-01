@@ -14,6 +14,7 @@ from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from lpanel.db import write_transaction
 from lpanel.models import Account, Job
 from lpanel.services.audit import audit
 
@@ -104,8 +105,7 @@ def claim_next_job(engine: Engine) -> Job | None:
 
 
 def finish_job(engine: Engine, job_id: int, outcome: JobOutcome) -> None:
-    with Session(engine) as db, db.begin():
-        db.connection(execution_options={"sqlite_begin_immediate": True})
+    with Session(engine) as db, write_transaction(db):
         job = db.get(Job, job_id)
         if job is None or job.status != "running":
             return

@@ -103,6 +103,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("tools.phpmyadmin.install", |ops, params, deadline| {
         Box::pin(phpmyadmin::install(ops, params, deadline))
     }),
+    ("tools.phpmyadmin.status", |ops, params, deadline| {
+        Box::pin(phpmyadmin::status(ops, params, deadline))
+    }),
     ("pki.ca_pin", |ops, params, deadline| {
         Box::pin(async move {
             validate::ca_pin_params(params)?;

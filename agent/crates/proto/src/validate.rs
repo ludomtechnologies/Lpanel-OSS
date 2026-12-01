@@ -233,6 +233,10 @@ pub fn phpmyadmin_install_params(params: &Map<String, Value>) -> Result<&str, Re
     Ok(version)
 }
 
+pub fn phpmyadmin_status_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "tools.phpmyadmin.status takes no parameters")
+}
+
 pub fn phpmyadmin_version(version: &str) -> Result<(), ResponseError> {
     stable_release_version(version)
 }

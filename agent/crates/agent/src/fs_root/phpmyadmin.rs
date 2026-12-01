@@ -32,6 +32,18 @@ impl FsRoot {
         })
     }
 
+    pub(crate) fn current_phpmyadmin_version(&self) -> io::Result<Option<String>> {
+        let directory = match self.trusted_directory(Path::new(PMA_ROOT)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        PhpMyAdminStore {
+            path: directory_path(&directory),
+        }
+        .current()
+    }
+
     fn phpmyadmin_state(&self) -> io::Result<File> {
         // The API owns /var/lib/lpanel. Use directory descriptors and refuse
         // symlinks when preparing the worker's private directory beneath it.

@@ -425,6 +425,57 @@ async fn agent_dispatch_rejects_untrusted_install_parameters() {
 }
 
 #[tokio::test]
+async fn status_only_reports_the_committed_version_after_installation_settles() {
+    let runner = Arc::new(FakeRunner::new([]));
+    let (_root, ops) = root(runner.clone());
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let request = br#"{"id":"pma","op":"tools.phpmyadmin.status","params":{}}"#;
+    let response = dispatch_with_context(request, deadline(), &ops).await;
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["result"],
+        json!({"version": null})
+    );
+    let store = ops.fs.phpmyadmin_store().unwrap();
+    store.switch_current(None, Some(VERSION)).unwrap();
+    let lock = ops.fs.lock_configuration().unwrap();
+    let response = dispatch_with_context(request, deadline(), &ops).await;
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["error"]["code"],
+        "conflict"
+    );
+    drop(lock);
+    let journal = ops.fs.create_journal(b"{}", false).unwrap();
+    assert!(matches!(
+        status(&ops, &Map::new(), deadline()).await,
+        Err(ResponseError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    ops.fs.remove_file(&journal).unwrap();
+    let lock = INSTALL_LOCK.lock().await;
+    assert!(matches!(
+        status(&ops, &Map::new(), deadline()).await,
+        Err(ResponseError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    drop(lock);
+    let response = dispatch_with_context(request, deadline(), &ops).await;
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["result"],
+        json!({"version": VERSION})
+    );
+    let expired = json!({"version": VERSION, "dispatch_deadline_ns": 1});
+    assert!(matches!(
+        install(&ops, expired.as_object().unwrap(), deadline()).await,
+        Err(error) if error.message.contains("timed out")
+    ));
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
 async fn failed_mount_restores_existing_directory_and_keeps_the_previous_pool_running() {
     let runner = Arc::new(FakeRunner::new([
         Ok(output(0, ACTIVE)),

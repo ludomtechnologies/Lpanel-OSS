@@ -5,6 +5,7 @@ import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
+import ToolsView from '../src/admin/views/ToolsView.vue'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { renderer, TestNode } from './renderer'
@@ -52,6 +53,51 @@ test('database password reset uses only the one-time response and skips the cach
   expect(reset.url).toBe(`${origin}/api/admin/databases/42/reset-password`)
   expect(reset.cache).toBe('no-store')
   expect(await reset.text()).toBe('')
+})
+
+test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %s)', async (resumed) => {
+  vi.useFakeTimers()
+  const status: AdminSchema['PhpMyAdminStatus'] = {
+    installed_version: '5.2.9', latest_version: '5.2.10', update_available: true,
+    auto_update: true, checked_at: null, check_failed: false, pending_job_id: resumed ? '42' : null,
+  }
+  const job: AdminSchema['JobView'] = {
+    id: 42, kind: 'tools.phpmyadmin.install', status: 'running', result: null, error: null,
+    created_at: '2026-12-01T10:00:00Z', finished_at: null,
+  }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(status))
+  if (!resumed) {
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+      .mockResolvedValueOnce(Response.json({ job_id: '42' }, { status: 202 }))
+  }
+  fetchMock
+    .mockResolvedValueOnce(Response.json(job))
+    .mockResolvedValueOnce(Response.json({ ...job, status: 'ok', result: { version: '5.2.10' } }))
+    .mockResolvedValueOnce(Response.json({
+      ...status, installed_version: '5.2.10', update_available: false, pending_job_id: null,
+    }))
+
+  const app = renderer.createApp(ToolsView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.advanceTimersByTimeAsync(0)
+  if (!resumed) root.button('Update').click()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(root.content).toContain('Running')
+  expect(root.button('Updating…').props.disabled).toBe(true)
+
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(root.content).toContain('Completed')
+  expect(root.findAll('dd')[0].content).toBe('5.2.10')
+  expect(root.findAll('progress')).toHaveLength(0)
+  expect(root.button('Check now').props.disabled).toBe(false)
+  const requests = fetchMock.mock.calls.map(([request]) => request as Request)
+  const pollRequests = requests.filter((request) => request.url === `${origin}/api/admin/jobs/42`)
+  expect(pollRequests.map((request) => request.method)).toEqual(['GET', 'GET'])
+  expect(requests.filter((request) => request.method === 'POST')).toHaveLength(resumed ? 0 : 1)
 })
 
 test('update polling shows activation progress and waits through a restart for the manual result', async () => {

@@ -308,6 +308,36 @@ unit_activity() {
   esac
 }
 
+retired_panel_unit() {
+  [[ "$1" == lpanel-phpmyadmin-update.timer || "$1" == lpanel-phpmyadmin-update.service ]]
+}
+
+retire_phpmyadmin_units() {
+  local name activity state changed=0
+  # Remove the old trigger before draining its writer. Neither is part of a
+  # release switch once the API owns the schedule.
+  for name in lpanel-phpmyadmin-update.timer lpanel-phpmyadmin-update.service; do
+    state="$(unit_enablement "$name")" && activity="$(unit_activity "$name")" || return 1
+    if [[ "$state" == absent && "$activity" == stopped &&
+          ! -e "$SYSTEMD_DIR/$name" && ! -L "$SYSTEMD_DIR/$name" ]]; then
+      continue
+    fi
+    if [[ "$activity" != stopped || "$state" != absent ]]; then
+      systemctl stop -- "$name" && [[ "$(unit_activity "$name")" == stopped ]] || return 1
+    fi
+    if [[ "$state" == enabled ]]; then
+      systemctl disable --no-reload -- "$name" || return 1
+      state="$(unit_enablement "$name")" || return 1
+    fi
+    if [[ "$state" == enabled-runtime ]]; then
+      systemctl disable --runtime --no-reload -- "$name" || return 1
+    fi
+    rm -f -- "$SYSTEMD_DIR/$name" || return 1
+    changed=1
+  done
+  if [[ $changed -eq 1 ]]; then sync -- "$SYSTEMD_DIR" && systemctl daemon-reload || return 1; fi
+}
+
 snapshot_units() {
   local release suffix file name
   # Keep timers first so rollback can stop them before removing their services.
@@ -317,6 +347,7 @@ snapshot_units() {
       for file in "$release/packaging/systemd/$ROLE"/*."$suffix"; do
         [[ -f "$file" ]] || continue
         name="${file##*/}"
+        if retired_panel_unit "$name"; then continue; fi
         [[ -z "${previous_activity[$name]:-}" ]] || continue
         unit_names+=("$name")
         previous_enablement[$name]="$(unit_enablement "$name")" || return 1
@@ -436,6 +467,7 @@ install_units() (
   for f in "$r/packaging/systemd/$ROLE"/*.service "$r/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
+    if retired_panel_unit "$name"; then continue; fi
     if ! cmp -s -- "$f" "$SYSTEMD_DIR/$name"; then
       install -m 0644 -- "$f" "$work/next" &&
         sync -- "$work/next" && mv -fT -- "$work/next" "$SYSTEMD_DIR/$name" || return 1
@@ -479,6 +511,7 @@ enable_timers() {
   local t
   for t in "$PREFIX/current/packaging/systemd/$ROLE"/*.timer; do
     [[ -e "$t" ]] || continue
+    if retired_panel_unit "${t##*/}"; then continue; fi
     systemctl enable --now "${t##*/}" || return 1
   done
 }
@@ -554,7 +587,10 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   fi
   chmod -R go-w "$new"
-  [[ "$ROLE" == panel ]] && build_venv "$new"
+  if [[ "$ROLE" == panel ]]; then
+    build_venv "$new"
+    retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
+  fi
 
   unit_backup="$(mktemp -d "$SYSTEMD_DIR/.lpanel-unit-backup.XXXXXX")"
   trap 'if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$unit_backup"; else log "previous unit files saved in $unit_backup"; fi' EXIT
@@ -706,6 +742,7 @@ do_rollback() {
 
   log "rolling back $cur_ver -> $prev_ver"
   if [[ "$ROLE" == panel ]]; then
+    retire_phpmyadmin_units || die "could not remove the retired phpMyAdmin update units"
     if [[ $RESTORE_DB -eq 1 ]]; then
       dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"
     fi

@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     LicenseRestrictionResponse,
     has_host,
 )
-from lpanel.services import mailer, ssl
+from lpanel.services import mailer, phpmyadmin, ssl
 from lpanel.services.jobs import JobHandler, run_worker
 
 JOB_SHUTDOWN_GRACE = 5.0
@@ -37,7 +37,11 @@ def create_app(
     database_path = db_path(settings.db_url)
     agent = AgentClient(settings.agent_socket)
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
-    handlers: dict[str, JobHandler] = {ssl.ISSUE: partial(ssl.issue, agent, engine)}
+    handlers: dict[str, JobHandler] = {
+        ssl.ISSUE: partial(ssl.issue, agent, engine),
+        phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
+        phpmyadmin.CHECK: phpmyadmin.run_check,
+    }
     handlers.update(job_handlers or {})
     licensing = LicenseService(settings, engine, agent)
 
@@ -51,7 +55,11 @@ def create_app(
                 handlers,
                 stop,
                 recovery_handlers={
-                    ssl.ISSUE: partial(ssl.recover, recovery_agent, engine)
+                    ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
+                    phpmyadmin.INSTALL: partial(
+                        phpmyadmin.recover_install, recovery_agent
+                    ),
+                    phpmyadmin.CHECK: phpmyadmin.run_check,
                 },
             )
         )
@@ -59,12 +67,13 @@ def create_app(
             mailer.supervise_worker(engine, database_path, settings, stop)
         )
         license_worker = asyncio.create_task(licensing.run(stop))
+        phpmyadmin_schedule = asyncio.create_task(phpmyadmin.run_schedule(engine, stop))
         try:
             yield
         finally:
             stop.set()
             # Give the current job time to finish. Cancellation closes the
-            # SSL RPC and leaves the running job for startup reconciliation.
+            # active RPC and leaves the running job for startup reconciliation.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
             try:
                 async with grace:
@@ -73,7 +82,7 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
-                await asyncio.gather(mail_worker, license_worker)
+                await asyncio.gather(mail_worker, license_worker, phpmyadmin_schedule)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings

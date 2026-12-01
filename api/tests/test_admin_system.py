@@ -13,14 +13,16 @@ from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
+from lpanel.agent import AgentClient
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate
 from lpanel.main import create_app
 from lpanel.middleware import API_BODY_LIMIT, REBUILD_BODY_LIMIT
-from lpanel.models import Account, AuditLog, Plan, Site, User
+from lpanel.models import Account, AuditLog, Job, PhpMyAdminUpdate, Plan, Site, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import system
+from lpanel.services import jobs as job_service
+from lpanel.services import phpmyadmin, system
 from lpanel.services.auth import token_hash, utcnow
 
 if TYPE_CHECKING:
@@ -32,6 +34,7 @@ ADMIN_COOKIES = {SESSION_COOKIE: "admin-session", CSRF_COOKIE: "admin-csrf"}
 ADMIN_HEADERS = {CSRF_HEADER: "admin-csrf"}
 REBUILD_PLAN = {"create": [], "change": [], "delete": [], "unmanaged": []}
 UPDATE_ATTEMPT_ID = "a" * 32
+PHPMYADMIN = "tools/phpmyadmin"
 
 
 @pytest.fixture
@@ -118,10 +121,15 @@ def test_system_routes_require_admin_host_role_and_csrf(
         ("GET", "/system/info"),
         ("GET", "/system/services/nginx"),
         ("GET", "/updates"),
+        ("GET", "/jobs/1"),
         ("POST", "/system/services/nginx/restart"),
         ("POST", "/system/rebuild"),
         ("POST", "/updates/check"),
         ("POST", "/updates/apply"),
+        ("GET", f"/{PHPMYADMIN}"),
+        ("POST", f"/{PHPMYADMIN}/check"),
+        ("POST", f"/{PHPMYADMIN}/update"),
+        ("PATCH", f"/{PHPMYADMIN}/settings"),
     ]
     with TestClient(
         create_app(settings), base_url=f"https://{settings.admin_domain}"
@@ -140,12 +148,346 @@ def test_system_routes_require_admin_host_role_and_csrf(
                 ).status_code
                 == 403
             )
-            if method == "POST":
-                assert api.post(path).status_code == 403
+            if method != "GET":
+                assert api.request(method, path).status_code == 403
             api.cookies.clear()
     assert fake_agent.calls == []
     with Session(create_db_engine(settings.db_url)) as db:
         assert db.scalars(select(AuditLog)).all() == []
+
+
+@pytest.fixture
+def pma_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    current = tmp_path / "tools" / "phpmyadmin" / "current"
+    release = current.parent / "5.2.9"
+    release.mkdir(parents=True)
+    (release / "index.php").touch()
+    current.symlink_to(release.name)
+    monkeypatch.setattr(phpmyadmin, "CURRENT_LINK", current)
+    return current
+
+
+@pytest.mark.parametrize("outcome", ["installed", "rejected", "unconfirmed"])
+def test_phpmyadmin_tools_update_from_feed(
+    settings: Settings,
+    fake_agent: FakeAgent,
+    pma_current: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    feed_checks = 0
+
+    def feed() -> list[str]:
+        nonlocal feed_checks
+        feed_checks += 1
+        return ["6.0.0", "5.2.10"]
+
+    monkeypatch.setattr(phpmyadmin, "fetch_versions", feed)
+    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.01)
+    call = AgentClient.call
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    now_ns = phpmyadmin.monotonic_ns
+    dispatch_expired = False
+
+    async def install(self, op, params=None, *, response_timeout=None):
+        nonlocal dispatch_expired
+        if op != phpmyadmin.INSTALL:
+            return await call(self, op, params, response_timeout=response_timeout)
+        assert response_timeout > 180
+        assert params["dispatch_deadline_ns"] > now_ns()
+        started.set()
+        await finish.wait()
+        result = await call(self, op, params, response_timeout=response_timeout)
+        dispatch_expired = True
+        if outcome == "installed":
+            release = pma_current.parent / params["version"]
+            release.mkdir()
+            (release / "index.php").touch()
+            pma_current.unlink()
+            pma_current.symlink_to(release.name)
+        return result
+
+    monkeypatch.setattr(AgentClient, "call", install)
+    monkeypatch.setattr(
+        phpmyadmin,
+        "monotonic_ns",
+        lambda: now_ns() + 60_000_000_000 * dispatch_expired,
+    )
+    if outcome == "installed":
+        fake_agent.queue_result({"installed": True, "version": "6.0.0"})
+    elif outcome == "rejected":
+        fake_agent.queue_error("config_test_failed", "internal path")
+    else:
+        fake_agent.queue_result({"installed": True, "version": "5.2.10"})
+        fake_agent.queue_result({"version": "5.2.9"})
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        async with (
+            fake_agent.serve(),
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS,
+            ) as api,
+        ):
+            status = (await api.get(PHPMYADMIN)).json()
+            assert status["installed_version"] == "5.2.9"
+            assert status["latest_version"] is None
+            assert status["pending_job_id"] is None
+            assert status["auto_update"] is True
+            assert (await api.post(f"{PHPMYADMIN}/check")).status_code == 204
+            status = (await api.get(PHPMYADMIN)).json()
+            assert status["latest_version"] == "6.0.0"
+            assert status["update_available"] is True
+            assert status["checked_at"] is not None
+
+            for version, code in [("../6.0.0", 422), ("5.2.10", 409)]:
+                updated = await api.post(
+                    f"{PHPMYADMIN}/update", json={"version": version}
+                )
+                assert updated.status_code == code
+
+            try:
+                async with asyncio.timeout(3):
+                    accepted = await api.post(
+                        f"{PHPMYADMIN}/update", json={"version": "6.0.0"}
+                    )
+                    assert accepted.status_code == 202
+                    job_id = accepted.json()["job_id"]
+                    await started.wait()
+                assert (await api.get(PHPMYADMIN)).json()["pending_job_id"] == job_id
+                assert (await api.get(f"jobs/{job_id}")).json()["status"] == "running"
+                duplicate = await api.post(
+                    f"{PHPMYADMIN}/update", json={"version": "6.0.0"}
+                )
+                assert (
+                    duplicate.status_code == 202 and duplicate.json() == accepted.json()
+                )
+                assert (await api.post(f"{PHPMYADMIN}/check")).status_code == 409
+                assert (
+                    await api.patch(
+                        f"{PHPMYADMIN}/settings", json={"auto_update": False}
+                    )
+                ).status_code == 409
+                assert feed_checks == 1
+                assert fake_agent.calls == []
+            finally:
+                finish.set()
+
+            async with asyncio.timeout(3):
+                while True:
+                    job = (await api.get(f"jobs/{job_id}")).json()
+                    if job["status"] in {"ok", "failed"}:
+                        break
+                    await asyncio.sleep(0.01)
+            status = (await api.get(PHPMYADMIN)).json()
+            assert status["pending_job_id"] is None
+            assert status["update_available"] == (outcome != "installed")
+            if outcome == "installed":
+                assert status["installed_version"] == "6.0.0"
+                assert (job["status"], job["result"], job["error"]) == (
+                    "ok",
+                    {"version": "6.0.0"},
+                    None,
+                )
+            else:
+                assert status["installed_version"] == "5.2.9"
+                assert job["status"] == "failed" and job["result"] is None
+                assert job["error"] == (
+                    "The agent could not install the phpMyAdmin release."
+                    if outcome == "rejected"
+                    else "The agent did not confirm the phpMyAdmin installation."
+                )
+            assert (
+                await api.patch(f"{PHPMYADMIN}/settings", json={"auto_update": False})
+            ).status_code == 204
+
+    asyncio.run(exercise())
+    assert fake_agent.calls[0]["params"]["version"] == "6.0.0"
+    assert [item["op"] for item in fake_agent.calls] == [phpmyadmin.INSTALL] + (
+        [phpmyadmin.STATUS] if outcome == "unconfirmed" else []
+    )
+    with TestClient(
+        create_app(settings), base_url=f"https://{settings.admin_domain}"
+    ) as api:
+        api.cookies.update(ADMIN_COOKIES)
+        assert api.get(f"/api/admin/{PHPMYADMIN}").json()["auto_update"] is False
+    with Session(create_db_engine(settings.db_url)) as db:
+        items = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action.like("tools.phpmyadmin.%"))
+            .order_by(AuditLog.id)
+        ).all()
+        assert [(item.action, item.user_id, item.details) for item in items] == [
+            ("tools.phpmyadmin.check", 1, {}),
+            ("tools.phpmyadmin.install", 1, {"version": "6.0.0", "automatic": False}),
+            ("tools.phpmyadmin.settings", 1, {"auto_update": False}),
+        ]
+
+
+@pytest.mark.parametrize(
+    "case", ["patch", "minor", "disabled", "uninstalled", "offline", "pending"]
+)
+def test_scheduled_phpmyadmin_check(
+    settings: Settings,
+    fake_agent: FakeAgent,
+    pma_current: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    def feed() -> list[str]:
+        if case == "offline":
+            raise phpmyadmin.FeedUnavailable
+        return ["6.0.0", "5.3.0", "5.2.10"] if case != "minor" else ["5.3.0", "5.2.9"]
+
+    monkeypatch.setattr(phpmyadmin, "fetch_versions", feed)
+    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.01)
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        state = db.get_one(PhpMyAdminUpdate, 1)
+        state.versions = ["5.2.10"]
+        state.auto_update = case != "disabled"
+        state.next_check_at = utcnow() - timedelta(days=1)
+        if case == "pending":
+            db.add(
+                Job(
+                    kind=phpmyadmin.INSTALL,
+                    status="running",
+                    params={
+                        "version": "6.0.0",
+                        "boot_id": phpmyadmin.BOOT_ID_PATH.read_text().strip(),
+                        "deadline_ns": phpmyadmin.monotonic_ns() + 60_000_000_000,
+                    },
+                )
+            )
+    if case == "uninstalled":
+        pma_current.unlink()
+    if case == "patch":
+        fake_agent.queue_result({"installed": True, "version": "5.2.10"})
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        async with (
+            fake_agent.serve(),
+            app.router.lifespan_context(app),
+            asyncio.timeout(3),
+        ):
+            while True:
+                with Session(engine) as db:
+                    check = db.scalar(select(Job).where(Job.kind == phpmyadmin.CHECK))
+                    installed = db.scalar(
+                        select(Job).where(
+                            Job.kind == phpmyadmin.INSTALL, Job.status == "ok"
+                        )
+                    )
+                    if (
+                        check is not None
+                        and check.status in {"ok", "failed"}
+                        and (case != "patch" or installed is not None)
+                    ):
+                        assert check.status == ("failed" if case == "offline" else "ok")
+                        break
+                await asyncio.sleep(0.01)
+
+    asyncio.run(exercise())
+    assert [(item["op"], item["params"]["version"]) for item in fake_agent.calls] == (
+        [(phpmyadmin.INSTALL, "5.2.10")] if case == "patch" else []
+    )
+    with Session(engine) as db:
+        status = phpmyadmin.status(db)
+        assert status.check_failed == (case == "offline")
+        assert status.latest_version == ("5.2.10" if case == "offline" else feed()[0])
+        assert status.checked_at is not None
+        assert db.get_one(PhpMyAdminUpdate, 1).next_check_at > utcnow() + timedelta(
+            days=6
+        )
+        items = db.scalars(
+            select(AuditLog).where(AuditLog.action == phpmyadmin.INSTALL)
+        ).all()
+        if case == "patch":
+            assert [(item.user_id, item.details) for item in items] == [
+                (None, {"version": "5.2.10", "automatic": True}),
+            ]
+        else:
+            assert items == []
+
+
+def test_first_phpmyadmin_check_keeps_its_due_time_across_restarts(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db:
+        due = db.get_one(PhpMyAdminUpdate, 1).next_check_at
+        assert due is not None and utcnow() < due < utcnow() + phpmyadmin.CHECK_INTERVAL
+
+    enqueue_due_check = phpmyadmin._enqueue_due_check
+
+    async def start() -> None:
+        loop = asyncio.get_running_loop()
+        scheduled = asyncio.Event()
+
+        def record_schedule(engine):
+            enqueue_due_check(engine)
+            loop.call_soon_threadsafe(scheduled.set)
+
+        monkeypatch.setattr(phpmyadmin, "_enqueue_due_check", record_schedule)
+        app = create_app(settings)
+        async with app.router.lifespan_context(app), asyncio.timeout(3):
+            await scheduled.wait()
+            with Session(engine) as db:
+                assert db.get_one(PhpMyAdminUpdate, 1).next_check_at == due
+                assert db.scalars(select(Job)).all() == []
+
+    asyncio.run(start())
+    asyncio.run(start())
+
+
+@pytest.mark.parametrize("installed", [None, "6.0.0"])
+def test_interrupted_phpmyadmin_job_reconciles_with_agent(
+    settings: Settings,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: str | None,
+) -> None:
+    monkeypatch.setattr(job_service, "POLL_INTERVAL", 0.01)
+    fake_agent.queue_error("conflict", "installation is in progress")
+    fake_agent.queue_result({"version": installed})
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        db.add(
+            Job(kind=phpmyadmin.INSTALL, status="running", params={"version": "6.0.0"})
+        )
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        async with (
+            fake_agent.serve(),
+            app.router.lifespan_context(app),
+            asyncio.timeout(3),
+        ):
+            while True:
+                with Session(engine) as db:
+                    job = db.get_one(Job, 1)
+                    if job.status != "running":
+                        if installed is None:
+                            assert (job.status, job.error) == (
+                                "failed",
+                                phpmyadmin.INSTALL_UNCONFIRMED,
+                            )
+                        else:
+                            assert (job.status, job.result) == (
+                                "ok",
+                                {"version": installed},
+                            )
+                        break
+                await asyncio.sleep(0.01)
+
+    asyncio.run(exercise())
+    assert [item["op"] for item in fake_agent.calls] == [phpmyadmin.STATUS] * 2
 
 
 @pytest.mark.parametrize(
