@@ -342,6 +342,33 @@ def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> N
         assert actions.count("order.confirm") == actions.count("order.reject") == 1
 
 
+def test_mailbox_owner_can_replace_unconfirmed_signup_details(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, admin = panel
+    headers = signup_headers(landing)
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
+    invalid = SIGNUP_DATA | {"primary_domain": "xn--a.test"}
+    assert landing.post(SIGNUP, json=invalid, headers=headers).status_code == 422
+    replacement = SIGNUP_DATA | {
+        "name": "Mailbox Owner",
+        "primary_domain": "Ab--Cd.test",
+    }
+    assert landing.post(SIGNUP, json=replacement, headers=headers).status_code == 202
+
+    original, current = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, original).status_code == 400
+    details = client.post(SIGNUP_DETAILS, json={"token": current}, headers=csrf)
+    assert details.json()["primary_domain"] == "ab--cd.test"
+    assert admin.get(ORDERS).json() == []
+    assert redeem(client, csrf, current).status_code == 204
+    (order,) = admin.get(ORDERS).json()
+    assert order["primary_domain"] == "ab--cd.test"
+    with Session(app.state.db) as db:
+        assert db.get_one(User, order["user_id"]).name == "Mailbox Owner"
+
+
 def verification_tokens(app: FastAPI) -> list[str]:
     with Session(app.state.db) as db:
         emails = db.scalars(

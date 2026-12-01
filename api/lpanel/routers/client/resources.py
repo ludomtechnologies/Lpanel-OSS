@@ -74,6 +74,7 @@ class SiteView(BaseModel):
     ssl_enabled: bool
     certificate_expires_at: datetime | None
     ssl_job: ClientSslJob | None = None
+    ssl_issue_pending: bool = False
 
     @classmethod
     def from_site(
@@ -81,7 +82,11 @@ class SiteView(BaseModel):
         site: Site,
         expires_at: datetime | None = None,
         ssl_job: Job | None = None,
+        issue_pending: bool = False,
     ) -> "SiteView":
+        client_issue_pending = (
+            ssl_job is not None and ssl_job.status in ssl.PENDING_STATUSES
+        )
         return cls(
             id=site.id,
             account_id=site.account_id,
@@ -92,11 +97,10 @@ class SiteView(BaseModel):
             certificate_expires_at=expires_at.replace(tzinfo=UTC)
             if expires_at
             else None,
-            ssl_job=ClientSslJob(
-                id=str(ssl_job.id), pending=ssl_job.status in ssl.PENDING_STATUSES
-            )
+            ssl_job=ClientSslJob(id=str(ssl_job.id), pending=client_issue_pending)
             if ssl_job is not None
             else None,
+            ssl_issue_pending=issue_pending,
         )
 
 
@@ -163,7 +167,7 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(
-        select(Site, Certificate.expires_at, Job)
+        select(Site, Certificate.expires_at, Job, ssl.pending_issue())
         .select_from(Site)
         .join(Account, Account.id == Site.account_id)
         .outerjoin(Certificate)
@@ -171,7 +175,10 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
         .where(Account.owner_user_id == user.id)
         .order_by(Site.id)
     )
-    return [SiteView.from_site(site, expires_at, job) for site, expires_at, job in rows]
+    return [
+        SiteView.from_site(site, expires_at, job, issue_pending)
+        for site, expires_at, job, issue_pending in rows
+    ]
 
 
 @router.get("/databases")

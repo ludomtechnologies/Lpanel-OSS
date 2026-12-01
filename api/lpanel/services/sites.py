@@ -167,7 +167,11 @@ def _require_domain_assignment(db: Session, account_id: int, domain: str) -> Non
 def primary_domain(value: str, settings: Settings) -> str:
     domain = _domain(value)
     try:
-        idna_encode(domain)
+        # The agent permits ordinary ASCII labels with internal double hyphens.
+        # A-labels still need IDNA validation, including their decoded form.
+        for label in domain.split("."):
+            if label.startswith("xn--"):
+                idna_encode(label)
     except IDNAError:
         raise SiteValidationError("Invalid hosted domain.") from None
     _check_system_names({domain}, settings)

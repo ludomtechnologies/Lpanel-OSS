@@ -28,7 +28,7 @@ const plus: PublicPlan = {
 const planRevision = 'a'.repeat(64)
 const signup = {
   name: 'Alice Example', email: 'alice@example.test',
-  primary_domain: 'my-site.example.test', honeypot: '',
+  primary_domain: 'ab--cd.example.test', honeypot: '',
 }
 
 afterEach(() => {
@@ -125,6 +125,8 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe('Check your email'))
   expect(root.content).toContain('confirm your hosting order')
   expect(root.content).toContain('submit the signup again with the same email address')
+  expect(root.findAll('a').find(({ content }) => content === 'Request a verification email')?.props.href)
+    .toBe('https://panel.example.test/request-verification')
   expect(router.currentRoute.value.fullPath).toBe('/check-email')
   expect(root.findAll('form')).toHaveLength(0)
   expect(requests.find(({ url }) => url.endsWith('/site'))?.cache).toBe('no-store')

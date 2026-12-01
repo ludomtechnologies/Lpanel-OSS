@@ -99,6 +99,10 @@ def has_capacity(
     return used < maximum
 
 
+def valid_disk_quota(disk_mb: int) -> bool:
+    return 1 <= disk_mb <= 2**32 - 1
+
+
 def _get_plan(db: Session, plan_id: int) -> Plan:
     plan = db.get(Plan, plan_id, populate_existing=True)
     if plan is None:
@@ -286,7 +290,7 @@ def create(
                 disk_mb = plan.disk_mb
                 if job is not None and plan.max_sites < 1:
                     raise AccountConflict("The plan must allow at least one site.")
-                if not 1 <= disk_mb <= 2**32 - 1:
+                if not valid_disk_quota(disk_mb):
                     raise AccountValidationError(
                         "Plan disk quota must be 1–4,294,967,295 MiB."
                     )

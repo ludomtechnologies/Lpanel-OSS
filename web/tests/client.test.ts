@@ -7,7 +7,7 @@ import { createMemoryHistory } from 'vue-router'
 
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
-import { clientRoutes, confirmOrderRoute, verifyEmailRoute } from '../src/panel/routes'
+import { clientPanelRoutes } from '../src/panel/routes'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
@@ -30,7 +30,7 @@ afterEach(() => {
 
 async function mountPanel(
   path: string,
-  respond: (request: Request) => Response,
+  respond: (request: Request) => Response | Promise<Response>,
   readSession: (request: Request) => typeof clientSession = () => clientSession,
 ) {
   vi.stubGlobal('Document', class {})
@@ -52,7 +52,7 @@ async function mountPanel(
   const pinia = createPinia()
   const api = createPanelApi('client', origin)
   const router = createPanelRouter(
-    createMemoryHistory(), ClientLogin, api, useSessionStore(pinia), [...clientRoutes, verifyEmailRoute, confirmOrderRoute],
+    createMemoryHistory(), ClientLogin, api, useSessionStore(pinia), clientPanelRoutes,
   )
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push(path)
@@ -78,6 +78,67 @@ function fillInput(input: TestNode, value: string) {
   input.value = value
   input.dispatchEvent(new Event('input'))
 }
+
+test.each([
+  ['/forgot-password', 'Forgot your password?', 'a password reset link'],
+  ['/request-verification', 'Request a verification email', 'a verification link'],
+])('a guest can request email from %s using CSRF protection', async (path, label, link) => {
+  const { root, requests, router } = await mountPanel('/login', (request) => {
+    expect(request.url).toBe(`${origin}/api/auth${path}`)
+    return new Response(null, { status: 202 })
+  })
+  expect(root.findAll('a').find(({ content }) => content === label)?.props.href).toBe(path)
+  await router.push(path)
+  const [form] = root.findAll('form')
+  fillInput(form.findAll('input')[0], 'alice@example.test')
+  submit(form)
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain(`If an account is eligible, we’ll send ${link}`))
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+  const [, post] = requests
+  expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await post.json()).toEqual({ email: 'alice@example.test' })
+})
+
+test('password reset takes the token from the email fragment and confirms the password before submitting', async () => {
+  const token = 'd'.repeat(64)
+  const password = ' new password with spaces '
+  const { root, requests, router } = await mountPanel('/reset-password?token=' + token, (request) => {
+    expect(request.url).toBe(`${origin}/api/auth/reset-password`)
+    return new Response(null, { status: 204 })
+  })
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(requests).toHaveLength(0)
+  await router.replace(`/reset-password#token=${token}`)
+  const [form] = root.findAll('form')
+  const [first, second] = form.findAll('input')
+  fillInput(first, password)
+  fillInput(second, password.trim())
+  submit(form)
+  await nextTick()
+  expect(root.content).toContain('Enter the same password in both fields.')
+  expect(requests).toHaveLength(0)
+  fillInput(second, password)
+  submit(form)
+  submit(form)
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+  expect(root.content).toContain('Password reset. Sign in with your new password.')
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+  const [, post] = requests
+  expect(post.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(post.cache).toBe('no-store')
+  expect(await post.json()).toEqual({ token, password })
+})
+
+test('an expired reset link prompts the client to request a fresh email', async () => {
+  const { root } = await mountPanel(`/reset-password#token=${'e'.repeat(64)}`, () => new Response(null, { status: 400 }))
+  const [form] = root.findAll('form')
+  for (const input of form.findAll('input')) fillInput(input, 'a new password')
+  submit(form)
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(0))
+  expect(root.content).toContain('This password reset link has expired or already been used.')
+  expect(root.findAll('a').find(({ content }) => content === 'Request a password reset email')?.props.href).toBe('/forgot-password')
+})
 
 test('a guest can set a password using the email verification link', async () => {
   const token = 'a'.repeat(64)
@@ -146,6 +207,44 @@ test('an initial signup displays the reviewed terms and asks for a fresh signup 
   expect(await verification?.json()).toEqual({ token, password, signup: true })
 })
 
+test('an expired signup link asks for a new signup without offering confirmation', async () => {
+  const token = 'c'.repeat(64)
+  const { root, requests } = await mountPanel(`/verify-email#signup=${token}`, (request) => {
+    expect(request.url).toBe(`${origin}/api/auth/signup-details`)
+    return new Response(null, { status: 400 })
+  })
+  await vi.waitFor(() => expect(root.content).toContain('This signup link has expired or already been used. Sign up again.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+})
+
+test('a response for a previously opened verification link leaves the current link available', async () => {
+  const first = 'a'.repeat(64)
+  const second = 'b'.repeat(64)
+  let finishFirst: (response: Response) => void = () => {}
+  const oldVerification = new Promise<Response>((resolve) => { finishFirst = resolve })
+  const { root, requests, router } = await mountPanel(`/verify-email#token=${first}`, async (request) => {
+    const { token } = await request.clone().json()
+    return token === first ? oldVerification : new Response(null, { status: 204 })
+  })
+  const [form] = root.findAll('form')
+  fillInput(form.findAll('input')[0], 'first password')
+  submit(form)
+  const path = `/verify-email#token=${second}`
+  await vi.waitFor(() => expect(requests).toHaveLength(2))
+  await router.push(path)
+  expect(root.findAll('form')[0].findAll('input')[0].value).toBe('')
+  finishFirst(new Response(null, { status: 204 }))
+  const [currentForm] = root.findAll('form')
+  fillInput(currentForm.findAll('input')[0], 'second password')
+  submit(currentForm)
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login'))
+  const redemptions = requests.filter(({ method }) => method === 'POST')
+  expect(redemptions).toHaveLength(2)
+  expect(redemptions[0].signal.aborted).toBe(true)
+  expect(await redemptions[1].json()).toEqual({ token: second, password: 'second password' })
+})
+
 test('an overview upgrade link selects the owned account and posts one order for the chosen plan', async () => {
   const plus = { ...plan, slug: 'plus', name: 'Plus', price_cents: 1500, currency: 'USD', period: 'monthly', plan_revision: 'a'.repeat(64) }
   let pendingOrder: number | null = null
@@ -199,13 +298,20 @@ test('an overview upgrade link selects the owned account and posts one order for
 test('a client without an account can request a replacement for the rejected order', async () => {
   const replacement = { primary_domain: 'old.example.test', rejected_order_id: 15, pending_order_id: null }
   const terms = { ...plan, price_cents: 1200, currency: 'USD', period: 'yearly', plan_revision: 'b'.repeat(64) }
+  let plans: (typeof terms)[] = []
   const { root, requests } = await mountPanel('/upgrade', (request) => {
     switch (new URL(request.url).pathname) {
-      case '/api/client/upgrade-options': return Response.json({ accounts: [], replacement: { ...replacement, plans: [terms] } })
+      case '/api/client/upgrade-options': return Response.json({ accounts: [], replacement: { ...replacement, plans } })
       case '/api/client/orders/replacement': return Response.json({ id: 16 }, { status: 201 })
       default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
     }
   })
+  await vi.waitFor(() => expect(root.content).toContain('No plans are available for a replacement order.'))
+  expect(root.findAll('select')).toHaveLength(0)
+  expect(root.findAll('button').some(({ content }) => content === 'Submit replacement order')).toBe(false)
+
+  plans = [terms]
+  root.button('Refresh').click()
   await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('old.example.test'))
   fillInput(root.findAll('input')[0], 'replacement.example.test')
   selectOption(root.findAll('select')[0], 'Starter')
@@ -255,6 +361,32 @@ test('an SSL job remains linked and prevents another request after returning fro
   await vi.waitFor(() => expect(root.button('Reissue SSL').props.disabled).toBe(false))
   expect(root.findAll('a').find(({ content }) => content === 'View SSL job')?.props.href).toBe(`/jobs/${jobId}`)
   expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
+})
+
+test('admin SSL issuance disables the client action and preserves only the client-visible job link', async () => {
+  let adminPending = true
+  const { root, requests } = await mountPanel('/ssl', (request) => {
+    expect(request.url).toBe(`${origin}/api/client/sites`)
+    return Response.json([{
+      id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], php_version: '8.3',
+      ssl_enabled: true, certificate_expires_at: null,
+      ssl_issue_pending: adminPending, ssl_job: { id: '42', pending: false },
+    }, {
+      id: 4, account_id: account.id, domain: 'second.example.test', aliases: [], php_version: '8.3',
+      ssl_enabled: false, certificate_expires_at: null, ssl_issue_pending: adminPending, ssl_job: null,
+    }])
+  })
+  await vi.waitFor(() => expect(root.content).toContain('SSL issuance in progress.'))
+  expect(root.button('Reissue SSL').props.disabled).toBe(true)
+  expect(root.button('Issue SSL').props.disabled).toBe(true)
+  expect(root.findAll('a').filter(({ content }) => content === 'View SSL job').map(({ props }) => props.href)).toEqual(['/jobs/42'])
+  root.button('Issue SSL').click()
+  expect(requests.every(({ method }) => method === 'GET')).toBe(true)
+
+  adminPending = false
+  await vi.waitFor(() => expect(root.button('Reissue SSL').props.disabled).toBe(false), { timeout: 4_000 })
+  expect(root.button('Issue SSL').props.disabled).toBe(false)
+  expect(root.content).not.toContain('SSL issuance in progress.')
 })
 
 test('database creation only offers accounts with quota and protects the returned password', async () => {

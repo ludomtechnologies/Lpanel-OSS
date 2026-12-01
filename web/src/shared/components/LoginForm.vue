@@ -85,5 +85,6 @@ async function signIn() {
       </button>
     </form>
     <slot />
+    <slot name="help" />
   </section>
 </template>

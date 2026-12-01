@@ -9,7 +9,7 @@ import AdminLogin from '../src/admin/LoginView.vue'
 import { adminRoutes, adminSections } from '../src/admin/routes'
 import Panel from '../src/panel/App.vue'
 import ClientLogin from '../src/panel/LoginView.vue'
-import { clientRoutes } from '../src/panel/routes'
+import { clientPanelRoutes, clientRoutes } from '../src/panel/routes'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { createPanelRouter, loginDestination } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
@@ -18,7 +18,7 @@ afterEach(() => vi.restoreAllMocks())
 
 const panels = [
   { role: 'admin', root: Admin, login: AdminLogin, title: 'Administrator sign-in', routes: adminRoutes, sections: adminSections },
-  { role: 'client', root: Panel, login: ClientLogin, title: 'Client sign-in', routes: clientRoutes, sections: clientRoutes },
+  { role: 'client', root: Panel, login: ClientLogin, title: 'Client sign-in', routes: clientPanelRoutes, sections: clientRoutes },
 ] as const
 
 test.each(panels)('$role protects deep links and renders its own login', async ({ role, root, login, title, routes }) => {
