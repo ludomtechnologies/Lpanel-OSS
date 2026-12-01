@@ -54,7 +54,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0003\n"
+    assert heads.stdout == "0004\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -127,7 +127,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0003"
+    assert db.current_revision(db_url) == "0004"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
@@ -193,6 +193,36 @@ def test_admin_create_requires_stdin_password(db_path: Path) -> None:
     )
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("SELECT count(*) FROM users").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "email",
+    ["joël@example.test", "admin..ops@example.test", "admin@example.test(other)"],
+)
+def test_admin_create_rejects_unsupported_recovery_addresses(
+    db_path: Path, email: str
+) -> None:
+    migrated = runner.invoke(cli.app, ["db", "migrate"])
+    assert migrated.exit_code == 0, migrated.output
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "admin",
+            "create",
+            "--username",
+            "admin",
+            "--email",
+            email,
+            "--password-stdin",
+        ],
+        input="admin-password\n",
+    )
+    assert result.exit_code == 1
+    assert "Invalid admin email address" in result.stderr
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT count(*) FROM users").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM audit_log").fetchone() == (0,)
 
 
 def test_doctor_reports_broken_and_healthy_services(

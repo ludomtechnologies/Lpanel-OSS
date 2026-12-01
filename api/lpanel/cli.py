@@ -15,15 +15,25 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from lpanel import db
 from lpanel.config import Settings
 from lpanel.main import create_app
+from lpanel.services import mailer
 from lpanel.services.admin import create_admin
 
 app = typer.Typer(help="Lpanel control panel commands.")
 db_app = typer.Typer(help="Manage the panel database.")
 admin_app = typer.Typer(help="Manage panel administrators.")
 ssl = typer.Typer(help="Manage hosted-site certificates.")
+mail_app = typer.Typer(help="Check the panel mail relay.")
 app.add_typer(db_app, name="db")
 app.add_typer(admin_app, name="admin")
 app.add_typer(ssl, name="ssl")
+app.add_typer(mail_app, name="mail")
+
+
+class MailCommandSettings(Settings):
+    # Interactive CLI invocations do not get systemd's EnvironmentFile.
+    model_config = SettingsConfigDict(
+        env_file="/etc/lpanel/lpanel.conf", extra="ignore"
+    )
 
 
 def _prepare_db_access() -> None:
@@ -134,6 +144,28 @@ def admin_create(
     except (OSError, RuntimeError, SQLAlchemyError, ValueError) as exc:
         raise _fail(f"Could not create the administrator. {exc}") from None
     typer.echo("Administrator created.")
+
+
+@mail_app.command("test")
+def mail_test(to: str = typer.Option(..., "--to")) -> None:
+    """Send a diagnostic message through the configured SMTP relay."""
+    uid = os.geteuid()
+    if uid != 0:
+        try:
+            username = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            username = None
+        if username != "lpanel":
+            raise _fail("Run this command as root or the lpanel service user.")
+    try:
+        settings = MailCommandSettings()
+    except (OSError, ValueError):
+        raise _fail("Could not load the panel configuration.") from None
+    try:
+        mailer.send_test(settings, to)
+    except mailer.MailError as exc:
+        raise _fail(f"Test email failed. {exc}") from None
+    typer.echo("Test email accepted by the SMTP relay.")
 
 
 @app.command()
