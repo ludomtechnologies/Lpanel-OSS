@@ -8,8 +8,8 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()
-const pages = ref([0])
-const offset = computed(() => pages.value.at(-1) ?? 0)
+const pages = ref<(string | undefined)[]>([undefined])
+const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
   clients: { title: 'Clients', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
@@ -22,9 +22,9 @@ const directory = computed(() => directories[props.section])
 const { data, pending, error, refresh } = useResource(async (signal) => {
   switch (props.section) {
     case 'clients': {
-      const page = await api.clients(offset.value, signal)
+      const page = await api.clients(beforeId.value, signal)
       return {
-        next: page.next_offset,
+        next: page.next_before_id,
         rows: page.items.map((item) => ({
           id: item.id,
           cells: [item.name, item.email, formatDate(item.email_verified_at), item.status, formatDate(item.created_at)],
@@ -42,9 +42,9 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
       }
     }
     case 'audit-log': {
-      const page = await api.auditLog(offset.value, signal)
+      const page = await api.auditLog(beforeId.value, signal)
       return {
-        next: page.next_offset,
+        next: page.next_before_id,
         rows: page.items.map((item) => ({
           id: item.id,
           cells: [item.action, item.target, item.user_id, item.ip, formatDate(item.created_at)],
@@ -52,9 +52,9 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
       }
     }
     case 'jobs': {
-      const page = await api.jobs(offset.value, signal)
+      const page = await api.jobs(beforeId.value, signal)
       return {
-        next: page.next_offset,
+        next: page.next_before_id,
         rows: page.items.map((item) => ({
           id: item.id,
           cells: [`#${item.id}`, item.kind, item.status, formatDate(item.created_at), formatDate(item.finished_at)],
@@ -65,11 +65,11 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
 }, 'Could not load this list.')
 
 watch(() => props.section, () => {
-  pages.value = [0]
+  pages.value = [undefined]
   void refresh()
 })
 
-function goTo(next: number | null) {
+function goTo(next: string | null) {
   if (next === null) pages.value.pop()
   else pages.value.push(next)
   void refresh()

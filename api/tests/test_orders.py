@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -706,6 +706,34 @@ def seed_legacy_order(app: FastAPI, *, verified: bool) -> int:
         db.add(order)
         db.flush()
         return order.id
+
+
+def test_admin_orders_page_is_bounded_and_uses_the_last_id(panel: TYPE_PANEL) -> None:
+    app, _, admin = panel
+    first_id = seed_legacy_order(app, verified=True)
+    with Session(app.state.db) as db, db.begin():
+        order = db.get_one(Order, first_id)
+        db.execute(
+            insert(Order),
+            [
+                {
+                    "user_id": order.user_id,
+                    "plan_id": order.plan_id,
+                    "plan_snapshot": order.plan_snapshot,
+                    "primary_domain": f"host-{index}.example.test",
+                }
+                for index in range(51)
+            ],
+        )
+
+    first = admin.get(ORDERS)
+    rows = first.json()
+    assert len(rows) == 50
+    before_id = first.headers["X-Next-Before-Id"]
+    assert before_id == str(rows[-1]["id"])
+    rest = admin.get(ORDERS, params={"before_id": before_id})
+    assert [row["id"] for row in rest.json()] == [first_id + 1, first_id]
+    assert "X-Next-Before-Id" not in rest.headers
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject"])

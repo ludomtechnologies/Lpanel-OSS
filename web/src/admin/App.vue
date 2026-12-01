@@ -7,13 +7,13 @@ import { useSessionStore } from '../shared/session'
 import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
-import { adminRoutes } from './routes'
+import { adminSections } from './routes'
 import './styles.css'
 
 const api = useAdminApi()
 const session = useSessionStore()
 const route = useRoute()
-const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login'))
+const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login' && !route.meta.public))
 const license = useResource(
   (signal) => authenticated.value ? api.license(signal) : Promise.resolve(null),
   'Could not load the license.',
@@ -36,7 +36,7 @@ onScopeDispose(() => globalThis.clearInterval(poll))
   <div class="admin">
     <PanelShell title="Lpanel Admin">
       <template #navigation>
-        <RouterLink v-for="{ name, meta } in adminRoutes" :key="name" :to="{ name }">
+        <RouterLink v-for="{ name, meta } in adminSections" :key="name" :to="{ name }">
           {{ meta.label }}
         </RouterLink>
       </template>

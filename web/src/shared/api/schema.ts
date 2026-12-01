@@ -386,6 +386,23 @@ export interface paths {
         patch: operations["update_plan_api_admin_plans__id__patch"];
         trace?: never;
     };
+    "/api/admin/plans/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Reorder Plans */
+        put: operations["reorder_plans_api_admin_plans_order_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/settings": {
         parameters: {
             query?: never;
@@ -1932,22 +1949,22 @@ export interface components {
         Page_AuditEntry_: {
             /** Items */
             items: components["schemas"]["AuditEntry"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Before Id */
+            next_before_id: string | null;
         };
         /** Page[ClientView] */
         Page_ClientView_: {
             /** Items */
             items: components["schemas"]["ClientView"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Before Id */
+            next_before_id: string | null;
         };
         /** Page[JobSummary] */
         Page_JobSummary_: {
             /** Items */
             items: components["schemas"]["JobSummary"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Before Id */
+            next_before_id: string | null;
         };
         /** PasswordResetRequest */
         PasswordResetRequest: {
@@ -2044,6 +2061,13 @@ export interface components {
              * @default 0
              */
             sort_order?: number;
+        };
+        /** PlanOrder */
+        PlanOrder: {
+            /** Ids */
+            ids: number[];
+            /** Revision */
+            revision: string;
         };
         /** PlanSnapshot */
         PlanSnapshot: {
@@ -2377,6 +2401,8 @@ export interface components {
             current_version: string;
             manual_status: components["schemas"]["ManualUpdateStatus"] | null;
             status: components["schemas"]["UpdateStatus"] | null;
+            /** Updater Running */
+            updater_running: boolean | null;
         };
         /** UpdateSchedule */
         UpdateSchedule: {
@@ -2690,7 +2716,7 @@ export interface operations {
     audit_log_api_admin_audit_log_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: (number | string) | null;
             };
             header?: never;
             path?: never;
@@ -2721,7 +2747,7 @@ export interface operations {
     clients_api_admin_clients_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: (number | string) | null;
             };
             header?: never;
             path?: never;
@@ -2971,7 +2997,7 @@ export interface operations {
     jobs_api_admin_jobs_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: (number | string) | null;
             };
             header?: never;
             path?: never;
@@ -3112,7 +3138,9 @@ export interface operations {
     };
     list_orders_api_admin_orders_get: {
         parameters: {
-            query?: never;
+            query?: {
+                before_id?: (number | string) | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3122,10 +3150,20 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    "X-Next-Before-Id"?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["OrderView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -3233,6 +3271,7 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    "X-Plan-Order-Revision"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3365,6 +3404,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminPlanView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reorder_plans_api_admin_plans_order_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanOrder"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    "X-Plan-Order-Revision"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanView"][];
                 };
             };
             /** @description Validation Error */

@@ -22,6 +22,8 @@ from lpanel.services.audit import audit
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
+UPDATE_LOCK_FILE = Path("/run/lpanel-update.lock")
+PROC_LOCKS_FILE = Path("/proc/locks")
 _UPDATE_STATUS_MAX_BYTES = 64 * 1024
 _UPDATER_UID = 0
 _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
@@ -104,6 +106,7 @@ class Updates(BaseModel):
     current_version: str
     status: UpdateStatus | None
     manual_status: ManualUpdateStatus | None
+    updater_running: bool | None
 
 
 class UpdateCheck(BaseModel):
@@ -117,13 +120,43 @@ class UpdateApply(BaseModel):
 
 
 def read_updates() -> Updates:
+    running = updater_running()
     return Updates(
         current_version=release_version(),
         status=read_update_status(UPDATE_STATUS_FILE, UpdateStatus),
         manual_status=read_update_status(
             MANUAL_UPDATE_STATUS_FILE, ManualUpdateStatus, require_updater_owner=True
         ),
+        updater_running=running,
     )
+
+
+def updater_running() -> bool | None:
+    # Inspect the kernel's lock table without opening the root-owned file or
+    # briefly taking a lock that would make a concurrent updater exit.
+    try:
+        info = UPDATE_LOCK_FILE.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != _UPDATER_UID:
+        return None
+
+    inode = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    try:
+        with PROC_LOCKS_FILE.open(encoding="ascii") as source:
+            for line in source:
+                fields = line.split()
+                if (
+                    len(fields) >= 6
+                    and fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"]
+                    and fields[5] == inode
+                ):
+                    return True
+        return False
+    except OSError:
+        return None
 
 
 def read_update_status[T: UpdateStatus](

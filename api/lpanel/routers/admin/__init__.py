@@ -1,10 +1,9 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Select, select
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy import select
 
 from lpanel.models import AuditLog, Job, User
 from lpanel.routers.admin import (
@@ -18,6 +17,7 @@ from lpanel.routers.admin import (
     system,
     tools,
 )
+from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
@@ -35,14 +35,6 @@ router.include_router(system.router)
 router.include_router(license.router)
 router.include_router(settings.router)
 router.include_router(tools.router)
-
-Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
-PAGE_SIZE = 50
-
-
-class Page[T: BaseModel](BaseModel):
-    items: list[T]
-    next_offset: int | None
 
 
 class ClientView(UserView):
@@ -71,39 +63,30 @@ class JobSummary(BaseModel):
     finished_at: datetime | None
 
 
-def page[T: BaseModel, Row: DeclarativeBase](
-    db: Db, query: Select[tuple[Row]], offset: int, view: type[T]
-) -> Page[T]:
-    rows = list(db.scalars(query.offset(offset).limit(PAGE_SIZE + 1)))
-    return Page[T](
-        items=[view.model_validate(row) for row in rows[:PAGE_SIZE]],
-        next_offset=offset + PAGE_SIZE if len(rows) > PAGE_SIZE else None,
-    )
-
-
 @router.get("/me")
 def me(user: Annotated[User, Depends(require_admin)]) -> UserView:
     return UserView.model_validate(user)
 
 
 @router.get("/clients")
-def clients(db: Db, offset: Offset = 0) -> Page[ClientView]:
+def clients(db: Db, before_id: BeforeId | None = None) -> Page[ClientView]:
     return page(
         db,
-        select(User).where(User.role == "client").order_by(User.id.desc()),
-        offset,
-        ClientView,
+        select(User).where(User.role == "client"),
+        User.id,
+        before_id,
+        ClientView.model_validate,
     )
 
 
 @router.get("/audit-log")
-def audit_log(db: Db, offset: Offset = 0) -> Page[AuditEntry]:
-    return page(db, select(AuditLog).order_by(AuditLog.id.desc()), offset, AuditEntry)
+def audit_log(db: Db, before_id: BeforeId | None = None) -> Page[AuditEntry]:
+    return page(db, select(AuditLog), AuditLog.id, before_id, AuditEntry.model_validate)
 
 
 @router.get("/jobs")
-def jobs(db: Db, offset: Offset = 0) -> Page[JobSummary]:
-    return page(db, select(Job).order_by(Job.id.desc()), offset, JobSummary)
+def jobs(db: Db, before_id: BeforeId | None = None) -> Page[JobSummary]:
+    return page(db, select(Job), Job.id, before_id, JobSummary.model_validate)
 
 
 @router.get("/jobs/{id}")

@@ -5,8 +5,10 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 
-from lpanel.models import User
+from lpanel.models import Order, User
+from lpanel.routers.admin.pagination import BeforeId, page
 from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
     Agent,
@@ -23,6 +25,7 @@ from lpanel.services import orders, plans
 router = APIRouter(prefix="/orders")
 Admin = Annotated[User, Depends(require_admin)]
 OrderId = Annotated[int, Path(ge=1, le=2**53 - 1)]
+NEXT_CURSOR_HEADER = "X-Next-Before-Id"
 
 
 class OrderView(BaseModel):
@@ -70,14 +73,22 @@ def order_errors() -> Iterator[None]:
         raise HTTPException(403, str(exc)) from None
 
 
-@router.get("")
-def list_orders(db: Db) -> list[OrderView]:
-    result = []
-    for order in orders.list_orders(db):
+@router.get(
+    "",
+    responses={200: {"headers": {NEXT_CURSOR_HEADER: {"schema": {"type": "string"}}}}},
+)
+def list_orders(
+    db: Db, response: Response, before_id: BeforeId | None = None
+) -> list[OrderView]:
+    def order_view(order: Order) -> OrderView:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
-        result.append(view)
-    return result
+        return view
+
+    result = page(db, select(Order), Order.id, before_id, order_view)
+    if result.next_before_id is not None:
+        response.headers[NEXT_CURSOR_HEADER] = result.next_before_id
+    return result.items
 
 
 @router.post(
