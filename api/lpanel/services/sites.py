@@ -1,0 +1,689 @@
+import asyncio
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from time import monotonic_ns
+from uuid import uuid4
+
+from idna import IDNAError, uts46_remap
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from sqlalchemy import delete as sql_delete
+from sqlalchemy import func, select
+from sqlalchemy import update as sql_update
+from sqlalchemy.orm import Session
+
+from lpanel.agent import (
+    AgentClient,
+    AgentCommandFailedError,
+    AgentConfigTestFailedError,
+    AgentConflictError,
+    AgentError,
+    AgentNotFoundError,
+    AgentProtocolError,
+    AgentValidationError,
+)
+from lpanel.config import Settings
+from lpanel.db import write_transaction
+from lpanel.models import Account, Certificate, Site, SiteIdSequence
+from lpanel.services import accounts
+from lpanel.services.audit import audit
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_PHP_VERSION = re.compile(r"[0-9]+\.[0-9]+")
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+class SiteNotFound(Exception):
+    pass
+
+
+class SiteConflict(Exception):
+    pass
+
+
+class SiteValidationError(Exception):
+    pass
+
+
+class _AgentSite(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    aliases: list[str]
+    php: str
+    request_id: str | None
+
+
+class _SiteInspection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    site: _AgentSite | None
+
+
+def list_sites(db: Session) -> Sequence[Site]:
+    return db.scalars(select(Site).order_by(Site.id)).all()
+
+
+def get(db: Session, site_id: int) -> Site:
+    site = db.get(Site, site_id)
+    if site is None:
+        raise SiteNotFound("Site not found.")
+    return site
+
+
+def _domain_key(value: str) -> str:
+    # Use the same non-transitional mapping as the agent for namespace lookups.
+    # The agent also validates IDNA context rules before applying any changes.
+    mapped = uts46_remap(value, std3_rules=True, transitional=False)
+    labels = [
+        label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii")
+        for label in mapped.split(".")
+    ]
+    name = ".".join(labels)
+    if (
+        len(name) > 253
+        or len(labels) < 2
+        or any(not _DNS_LABEL.fullmatch(label) for label in labels)
+        or _is_ipv4(labels)
+    ):
+        raise ValueError("Invalid DNS name.")
+    return name
+
+
+def _is_ipv4(labels: list[str]) -> bool:
+    if len(labels) > 4:
+        return False
+    for index, label in enumerate(labels):
+        if label.startswith("0x"):
+            digits, base, pattern = label[2:] or "0", 16, r"[0-9a-f]+"
+        elif label.startswith("0"):
+            digits, base, pattern = label, 8, r"[0-7]+"
+        else:
+            digits, base, pattern = label, 10, r"[0-9]+"
+        limit = (
+            (2**32 - 1) >> (8 * (len(labels) - 1)) if index == len(labels) - 1 else 255
+        )
+        if not re.fullmatch(pattern, digits) or int(digits, base) > limit:
+            return False
+    return True
+
+
+def _domain(value: str) -> str:
+    try:
+        return _domain_key(value)
+    except (IDNAError, ValueError):
+        raise SiteValidationError("Invalid hosted domain or alias.") from None
+
+
+def _stored_name(value: str) -> str:
+    # Include existing names even if they were stored by older code without
+    # normalization or use nginx's wildcard notation.
+    wildcard = "*." if value.startswith("*.") else "." if value.startswith(".") else ""
+    trailing = ".*" if value.endswith(".*") else ""
+    value = value[len(wildcard) :].rstrip(".")
+    if trailing:
+        value = value.removesuffix(trailing)
+    try:
+        return wildcard + _domain_key(value) + trailing
+    except (IDNAError, ValueError):
+        return wildcard + value.lower() + trailing
+
+
+def _check_system_names(names: set[str], settings: Settings) -> None:
+    reserved = {
+        _stored_name(domain)
+        for domain in (
+            settings.admin_domain,
+            settings.panel_domain,
+            settings.mail_host,
+            settings.landing_domain,
+            settings.account_portal_domain,
+        )
+        if domain
+    }
+    if settings.landing_domain:
+        reserved.add("www." + _stored_name(settings.landing_domain))
+    if names & reserved:
+        raise SiteValidationError("Domain or alias is reserved for the panel.")
+
+
+def _check_names(
+    db: Session,
+    account: Account,
+    domain: str,
+    aliases: list[str],
+    settings: Settings,
+    *,
+    site_id: int | None = None,
+) -> None:
+    names = {domain, *aliases}
+    if len(names) != 1 + len(aliases):
+        raise SiteValidationError("The domain and aliases must be distinct.")
+    _check_system_names(names, settings)
+    query = select(Site, Account.owner_user_id).join(
+        Account, Site.account_id == Account.id
+    )
+    if site_id is not None:
+        query = query.where(Site.id != site_id)
+    for existing, owner_id in db.execute(query):
+        existing_names = [existing.domain, *existing.aliases]
+        pending = (existing.pending_operation or {}).get("aliases")
+        if isinstance(pending, list):
+            existing_names.extend(alias for alias in pending if isinstance(alias, str))
+        for value in existing_names:
+            other = _stored_name(value)
+            if other in names:
+                raise SiteConflict("Domain or alias is already in use.")
+            if other.startswith(("*.", ".")):
+                suffix = other.removeprefix("*").removeprefix(".")
+                if any(
+                    name.endswith("." + suffix)
+                    or (other.startswith(".") and name == suffix)
+                    for name in names
+                ):
+                    raise SiteConflict(
+                        "Domain or alias is already covered by a hosted wildcard."
+                    )
+            elif other.endswith(".*"):
+                if any(name.startswith(other[:-1]) for name in names):
+                    raise SiteConflict(
+                        "Domain or alias is already covered by a hosted wildcard."
+                    )
+            elif owner_id != account.owner_user_id and any(
+                name.endswith("." + other) or other.endswith("." + name)
+                for name in names
+            ):
+                raise SiteConflict(
+                    "Domain or alias overlaps a different client's hosted name."
+                )
+
+
+def _next_id(db: Session) -> int:
+    highest = db.scalar(
+        select(
+            func.max(
+                SiteIdSequence.last_id,
+                select(func.coalesce(func.max(Site.id), 0)).scalar_subquery(),
+            )
+        )
+    )
+    assert highest is not None
+    if highest >= 2**63 - 1:
+        raise SiteConflict("Site IDs have been exhausted.")
+    db.execute(sql_update(SiteIdSequence).values(last_id=highest + 1))
+    return highest + 1
+
+
+def _require_no_pending(
+    db: Session, account_id: int, site_id: int | None = None
+) -> None:
+    query = select(Site.id).where(
+        Site.account_id == account_id, Site.pending_operation.is_not(None)
+    )
+    if site_id is not None:
+        query = query.where(Site.id != site_id)
+    if db.scalar(query.limit(1)) is not None:
+        raise SiteConflict(
+            "Retry or reconcile the account's pending site operation first."
+        )
+
+
+@contextmanager
+def _lock_site(db: Session, database_path: Path, site_id: int) -> Iterator[None]:
+    with db.begin():
+        account_id = get(db, site_id).account_id
+    with accounts.lock_existing(db, database_path, account_id):
+        yield
+
+
+def _check_php_version(php_version: str) -> None:
+    if len(php_version) > 255 or not _PHP_VERSION.fullmatch(php_version):
+        raise SiteValidationError("PHP version must use major.minor format.")
+
+
+def _require_settled(pending: dict[str, JsonValue], boot_id: str) -> None:
+    # Pending rows written before the cutoff was introduced survive upgrades.
+    # Requests from the previous agent process cannot survive its replacement.
+    if "dispatch" not in pending:
+        return
+    dispatch = pending["dispatch"]
+    if (
+        not isinstance(dispatch, dict)
+        or not isinstance(cutoff := dispatch.get("deadline_ns"), int)
+        or not isinstance(dispatch.get("boot_id"), str)
+    ):
+        raise SiteConflict("The previous site operation has invalid dispatch state.")
+    if dispatch["boot_id"] == boot_id and monotonic_ns() < cutoff:
+        raise SiteConflict(
+            "The previous site operation may still be running. Retry shortly."
+        )
+
+
+def _record_operation(
+    site: Site, pending: dict[str, JsonValue], agent: AgentClient
+) -> tuple[dict[str, JsonValue] | None, int]:
+    previous = site.pending_operation
+    boot_id = _BOOT_ID.read_text().strip()
+    if previous is not None:
+        if {
+            key: value for key, value in previous.items() if key != "dispatch"
+        } != pending:
+            raise SiteConflict(
+                "Retry the site's pending operation with the same values or reconcile it first."
+            )
+        _require_settled(previous, boot_id)
+    cutoff = monotonic_ns() + int(agent.timeout * 1_000_000_000)
+    site.pending_operation = {
+        **pending,
+        "dispatch": {"boot_id": boot_id, "deadline_ns": cutoff},
+    }
+    return previous, cutoff
+
+
+def _call(
+    db: Session,
+    agent: AgentClient,
+    op: str,
+    params: dict[str, JsonValue],
+    site_id: int,
+    *,
+    previous: dict[str, JsonValue] | None,
+    cutoff: int,
+) -> JsonValue:
+    try:
+        return asyncio.run(agent.call(op, {**params, "dispatch_deadline_ns": cutoff}))
+    except AgentError as error:
+        if op == "site.delete" and isinstance(error, AgentNotFoundError):
+            return {"deleted": True}
+        if error.before_dispatch or isinstance(
+            error,
+            (
+                AgentNotFoundError,
+                AgentConflictError,
+                AgentValidationError,
+                AgentConfigTestFailedError,
+                AgentCommandFailedError,
+            ),
+        ):
+            # Restore any earlier unresolved intent when this attempt is
+            # known to have made no changes. Failed rollback is an internal error.
+            with write_transaction(db):
+                site = get(db, site_id)
+                if op == "site.create" and previous is None:
+                    db.delete(site)
+                else:
+                    site.pending_operation = previous
+        raise
+
+
+def create(
+    db: Session,
+    agent: AgentClient,
+    *,
+    database_path: Path,
+    settings: Settings,
+    account_id: int,
+    domain: str,
+    aliases: list[str],
+    php_version: str,
+    user_id: int,
+    ip: str,
+) -> Site:
+    domain = _domain(domain)
+    aliases = [_domain(alias) for alias in aliases]
+    _check_php_version(php_version)
+    with accounts.lock_existing(db, database_path, account_id):
+        with write_transaction(db):
+            account = accounts.get(db, account_id)
+            accounts.require_available(account)
+            username = account.username
+            site = db.scalar(select(Site).where(Site.domain == domain))
+            pending = site.pending_operation if site is not None else None
+            retrying = (
+                site is not None
+                and site.account_id == account_id
+                and site.aliases == aliases
+                and site.php_version == php_version
+                and pending is not None
+                and pending.get("action") == "create"
+            )
+            if retrying:
+                assert site is not None and pending is not None
+                request_id = pending["request_id"]
+                site_id = site.id
+            else:
+                _require_no_pending(db, account_id)
+                if account.status == "suspended":
+                    raise SiteConflict("Reactivate the account before creating a site.")
+                _check_names(db, account, domain, aliases, settings)
+                other_php = db.scalar(
+                    select(Site.id)
+                    .where(
+                        Site.account_id == account_id, Site.php_version != php_version
+                    )
+                    .limit(1)
+                )
+                if other_php is not None:
+                    raise SiteConflict("Sites on this account share a PHP version.")
+                site_id = _next_id(db)
+                request_id = uuid4().hex
+                site = Site(
+                    id=site_id,
+                    account_id=account_id,
+                    domain=domain,
+                    aliases=aliases,
+                    php_version=php_version,
+                )
+                db.add(site)
+            previous, cutoff = _record_operation(
+                site, {"action": "create", "request_id": request_id}, agent
+            )
+            target = f"site:{site_id}"
+            details: dict[str, object] = {
+                "account_id": account_id,
+                "domain": domain,
+                "aliases": aliases,
+                "php_version": php_version,
+            }
+            audit(
+                db,
+                "site.create_requested",
+                target,
+                user_id=user_id,
+                ip=ip,
+                details=details,
+            )
+
+        result = _call(
+            db,
+            agent,
+            "site.create",
+            {
+                "user": username,
+                "domain": domain,
+                "aliases": list(aliases),
+                "php": php_version,
+                "request_id": request_id,
+            },
+            site_id,
+            previous=previous,
+            cutoff=cutoff,
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("docroot"), str)
+            or not result["docroot"]
+        ):
+            raise AgentProtocolError("Agent did not confirm site creation.")
+        with write_transaction(db):
+            site = get(db, site_id)
+            site.pending_operation = None
+            audit(db, "site.create", target, user_id=user_id, ip=ip, details=details)
+            return site
+
+
+def delete(
+    db: Session,
+    agent: AgentClient,
+    site_id: int,
+    *,
+    database_path: Path,
+    user_id: int,
+    ip: str,
+) -> None:
+    op = "site.delete"
+    target = f"site:{site_id}"
+    with _lock_site(db, database_path, site_id):
+        with write_transaction(db):
+            site = get(db, site_id)
+            account = accounts.get(db, site.account_id)
+            accounts.require_available(account)
+            _require_no_pending(db, account.id, site_id)
+            pending: dict[str, JsonValue] = {"action": "delete"}
+            previous, cutoff = _record_operation(site, pending, agent)
+            params: dict[str, JsonValue] = {
+                "user": account.username,
+                "domain": site.domain,
+            }
+            audit(
+                db,
+                f"{op}_requested",
+                target,
+                user_id=user_id,
+                ip=ip,
+                details=dict(params),
+            )
+
+        result = _call(db, agent, op, params, site_id, previous=previous, cutoff=cutoff)
+        if not isinstance(result, dict) or result.get("deleted") is not True:
+            raise AgentProtocolError("Agent did not confirm site deletion.")
+        with write_transaction(db):
+            _delete_site(db, get(db, site_id))
+            audit(db, op, target, user_id=user_id, ip=ip, details=dict(params))
+
+
+def _delete_site(db: Session, site: Site) -> None:
+    db.execute(sql_delete(Certificate).where(Certificate.site_id == site.id))
+    db.delete(site)
+
+
+def set_php(
+    db: Session,
+    agent: AgentClient,
+    site_id: int,
+    *,
+    database_path: Path,
+    php_version: str,
+    user_id: int,
+    ip: str,
+) -> Site:
+    _check_php_version(php_version)
+    return _edit(
+        db,
+        agent,
+        site_id,
+        database_path=database_path,
+        value=php_version,
+        user_id=user_id,
+        ip=ip,
+    )
+
+
+def set_aliases(
+    db: Session,
+    agent: AgentClient,
+    site_id: int,
+    *,
+    database_path: Path,
+    settings: Settings,
+    aliases: list[str],
+    user_id: int,
+    ip: str,
+) -> Site:
+    return _edit(
+        db,
+        agent,
+        site_id,
+        database_path=database_path,
+        value=[_domain(alias) for alias in aliases],
+        settings=settings,
+        user_id=user_id,
+        ip=ip,
+    )
+
+
+def _edit(
+    db: Session,
+    agent: AgentClient,
+    site_id: int,
+    *,
+    database_path: Path,
+    value: str | list[str],
+    user_id: int,
+    ip: str,
+    settings: Settings | None = None,
+) -> Site:
+    key = "php" if isinstance(value, str) else "aliases"
+    action = f"set_{key}"
+    op = f"site.{action}"
+    agent_value: JsonValue = value if isinstance(value, str) else list(value)
+    target = f"site:{site_id}"
+    with _lock_site(db, database_path, site_id):
+        with write_transaction(db):
+            site = get(db, site_id)
+            account = accounts.get(db, site.account_id)
+            accounts.require_available(account)
+            account_id = account.id
+            _require_no_pending(db, account_id, site_id)
+            if isinstance(value, list):
+                assert settings is not None
+                _check_names(
+                    db,
+                    account,
+                    _domain(site.domain),
+                    value,
+                    settings,
+                    site_id=site_id,
+                )
+            previous, cutoff = _record_operation(
+                site, {"action": action, key: agent_value}, agent
+            )
+            params: dict[str, JsonValue] = {
+                "user": account.username,
+                "domain": site.domain,
+                key: agent_value,
+            }
+            audit(
+                db,
+                f"{op}_requested",
+                target,
+                user_id=user_id,
+                ip=ip,
+                details=dict(params),
+            )
+
+        result = _call(db, agent, op, params, site_id, previous=previous, cutoff=cutoff)
+        if not isinstance(result, dict) or result.get(key) != value:
+            raise AgentProtocolError("Agent did not confirm the site change.")
+        with write_transaction(db):
+            site = get(db, site_id)
+            _apply_edit(db, site, value)
+            site.pending_operation = None
+            audit(db, op, target, user_id=user_id, ip=ip, details=dict(params))
+            return site
+
+
+def _apply_edit(db: Session, site: Site, value: str | list[str]) -> None:
+    if isinstance(value, str):
+        db.execute(
+            sql_update(Site)
+            .where(Site.account_id == site.account_id)
+            .values(php_version=value)
+        )
+    else:
+        site.aliases = value
+
+
+def reconcile(
+    db: Session,
+    agent: AgentClient,
+    site_id: int,
+    *,
+    database_path: Path,
+    user_id: int,
+    ip: str,
+) -> Site | None:
+    with _lock_site(db, database_path, site_id):
+        with db.begin():
+            site = get(db, site_id)
+            pending = site.pending_operation
+            if pending is None:
+                return site
+            account = accounts.get(db, site.account_id)
+            accounts.require_available(account)
+            _require_settled(pending, _BOOT_ID.read_text().strip())
+            params: dict[str, JsonValue] = {
+                "user": account.username,
+                "domain": site.domain,
+            }
+
+        result = asyncio.run(agent.call("site.inspect", params))
+        try:
+            observed = _SiteInspection.model_validate(result).site
+        except ValidationError:
+            raise AgentProtocolError(
+                "Agent did not return the site's configuration."
+            ) from None
+
+        with write_transaction(db):
+            site = get(db, site_id)
+            action = pending["action"]
+            applied = _observed_outcome(site, pending, observed)
+            audit(
+                db,
+                "site.reconcile",
+                f"site:{site_id}",
+                user_id=user_id,
+                ip=ip,
+                details={**params, "action": action, "applied": applied},
+            )
+            if (action == "create" and not applied) or (action == "delete" and applied):
+                _delete_site(db, site)
+                return None
+            if applied and observed is not None:
+                if action == "set_php":
+                    _apply_edit(db, site, observed.php)
+                elif action == "set_aliases":
+                    _apply_edit(db, site, observed.aliases)
+            site.pending_operation = None
+            return site
+
+
+def _observed_outcome(
+    site: Site, pending: dict[str, JsonValue], observed: _AgentSite | None
+) -> bool:
+    action = pending["action"]
+    if observed is None:
+        if action in ("create", "delete"):
+            return action == "delete"
+    else:
+        before_matches = _matches_configuration(
+            observed, aliases=site.aliases, php=site.php_version
+        )
+        if action == "create":
+            if before_matches and observed.request_id == pending["request_id"]:
+                return True
+        else:
+            if action == "set_php" and _matches_configuration(
+                observed, aliases=site.aliases, php=pending["php"]
+            ):
+                return True
+            if action == "set_aliases" and _matches_configuration(
+                observed, aliases=pending["aliases"], php=site.php_version
+            ):
+                return True
+            if before_matches and action in ("delete", "set_php", "set_aliases"):
+                return False
+    raise SiteConflict(
+        "The agent configuration does not match the pending site operation."
+    )
+
+
+def _matches_configuration(
+    observed: _AgentSite, *, aliases: object, php: object
+) -> bool:
+    if (
+        observed.php != php
+        or not isinstance(aliases, list)
+        or len(aliases) != len(observed.aliases)
+    ):
+        return False
+    try:
+        # Legacy nginx names such as wildcards can also match literally.
+        return all(
+            isinstance(expected, str)
+            and (expected == reported or _domain_key(expected) == _domain_key(reported))
+            for expected, reported in zip(aliases, observed.aliases, strict=True)
+        )
+    except (IDNAError, ValueError):
+        return False

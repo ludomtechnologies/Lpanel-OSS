@@ -262,8 +262,9 @@ Added in M12–M17:
 - [x] **T6.1 Accounts API (admin)**
   CRUD plus suspend and unsuspend under `/api/admin/accounts`. Commit audit intent before agent calls and serialize mutations per username without holding a SQLite transaction during the RPC. Only apply creation and suspension changes to the panel record after agent success. Keep deletion pending and block other mutations until the agent confirms cleanup or a preflight refusal on a ready account. Preserve audit intent in either case. Limit account request bodies to 16 KiB before parsing.
 
-- [ ] **T6.2 Sites API (admin)**
+- [x] **T6.2 Sites API (admin)**
   Create, delete, change PHP version, change aliases. Domains are unique across the panel and can't be a system domain.
+  Release a new reservation when an operation fails before dispatch. After an uncertain result, retry the same request or call `POST /api/admin/sites/{id}/reconcile` once the previous dispatch window closes. Reconciliation compares the pending intent with settled agent state and returns the confirmed site or `null` when creation did not apply or deletion applied.
 
 - [ ] **T6.3 Databases API (admin)**
   Create (generate a password if none is given and return it once), delete, reset password.
@@ -674,3 +675,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.1 review) P3 — Bound the persistent account lock files created for failed requests and deleted accounts while preserving a shared inode for concurrent operations.
 - (from T6.1 review) **P2 — A second create can bind an already-provisioned Unix account to a different client.** If provisioning succeeds and the reply or final SQLite commit fails, the panel retains an audit row but no account record. A later create for the same username and disk quota can specify a different client. The agent returns success for the existing Unix account, and the API records the second client as its owner. Persist the intended owner alongside the pending creation and require retries to match it. [API creation](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/accounts.py:119) · [Agent retry behavior](/root/LPanel/lanes/api/Lpanel-OSS/agent/crates/agent/src/account.rs:214)
 - (from T6.1 review) **P3 — A failure before dispatch can leave a live account marked `deleting`.** The API commits the pending flag before connecting to the agent. When connection setup fails before any request is sent, the account stays pending and plan or suspension changes return `409`. Distinguish pre-dispatch failures from uncertain outcomes and restore the previous pending state for confirmed pre-dispatch failures. The read-only workspace prevented appending this follow-up to `PLAN.md`. [Pending state](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/services/accounts.py:233) · [Connection and send](/root/LPanel/lanes/api/Lpanel-OSS/api/lpanel/agent.py:105)
+- (from T6.2 review, for T6.5) P3 — Preserve the site-create request marker when rebuilding a hosted vhost. Applying a rebuild before the API reconciles a lost create reply can remove the receipt for that creation.
+- (from T6.2 review) P3 — An expired site dispatch window returns HTTP 422. Return a retryable timeout status when a valid request expires while connecting or waiting for the agent's configuration lock.

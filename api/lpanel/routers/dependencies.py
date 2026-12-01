@@ -1,12 +1,15 @@
 from collections.abc import Iterator
 from ipaddress import IPv6Address, ip_address
+from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from lpanel.agent import AgentClient
 from lpanel.config import Settings
+from lpanel.db import db_path
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services.auth import Role, find_session
@@ -26,6 +29,20 @@ def get_db(request: Request) -> Iterator[Session]:
 
 
 Db = Annotated[Session, Depends(get_db)]
+
+
+def get_agent(request: Request) -> AgentClient:
+    return cast(AgentClient, request.app.state.agent)
+
+
+Agent = Annotated[AgentClient, Depends(get_agent)]
+
+
+def get_database_path(request: Request) -> Path:
+    return db_path(get_settings(request).db_url)
+
+
+DatabasePath = Annotated[Path, Depends(get_database_path)]
 
 
 def has_host(request: Request, domain: str) -> bool:

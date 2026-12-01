@@ -1,5 +1,6 @@
 from datetime import datetime
 
+from pydantic import JsonValue
 from sqlalchemy import JSON, CheckConstraint, Enum, ForeignKey, Index, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -163,9 +164,24 @@ class Site(Base):
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def pending_action(self) -> JsonValue:
+        return (self.pending_operation or {}).get("action")
+
+
+class SiteIdSequence(Base):
+    __tablename__ = "site_id_sequence"
+    __table_args__ = (CheckConstraint("id = 1", name="site_id_sequence_singleton"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_id: Mapped[int]
 
 
 class Database(Base):

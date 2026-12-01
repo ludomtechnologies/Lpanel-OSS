@@ -120,8 +120,14 @@ pub fn rebuild_append_params(
 }
 
 fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError> {
-    params
-        .get("session_id")
+    hex_id(
+        params.get("session_id"),
+        "session_id: expected a 32-character lowercase hex string",
+    )
+}
+
+fn hex_id<'a>(value: Option<&'a Value>, message: &'static str) -> Result<&'a str, ResponseError> {
+    value
         .and_then(Value::as_str)
         .filter(|id| {
             id.len() == 32
@@ -129,7 +135,7 @@ fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
-        .ok_or_else(|| invalid("session_id: expected a 32-character lowercase hex string"))
+        .ok_or_else(|| invalid(message))
 }
 
 fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
@@ -331,6 +337,7 @@ pub struct SiteCreateParams<'a> {
     pub domain: &'a str,
     pub aliases: Vec<String>,
     pub php: &'a str,
+    pub request_id: Option<&'a str>,
 }
 
 pub fn site_create_params<'a>(
@@ -342,9 +349,20 @@ pub fn site_create_params<'a>(
         .get("php")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("expected a string php parameter"))?;
-    if params.len() != 3 + usize::from(params.contains_key("aliases")) {
+    let request_id = params
+        .get("request_id")
+        .map(|value| {
+            hex_id(
+                Some(value),
+                "request_id: expected a 32-character lowercase hex string",
+            )
+        })
+        .transpose()?;
+    if params.len()
+        != 3 + usize::from(params.contains_key("aliases")) + usize::from(request_id.is_some())
+    {
         return Err(invalid(
-            "expected only user, domain, php and optional aliases",
+            "expected only user, domain, php and optional aliases and request_id",
         ));
     }
     let aliases = params
@@ -357,6 +375,7 @@ pub fn site_create_params<'a>(
         domain,
         aliases,
         php,
+        request_id,
     })
 }
 
@@ -417,6 +436,21 @@ pub fn site_delete_params<'a>(
         return Err(invalid("expected only user and domain parameters"));
     }
     site_identity(params, passwd_path)
+}
+
+/// Extract the optional Linux CLOCK_MONOTONIC dispatch cutoff for a site mutation.
+pub fn take_site_dispatch_deadline(
+    params: &mut Map<String, Value>,
+) -> Result<Option<u64>, ResponseError> {
+    params
+        .remove("dispatch_deadline_ns")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|deadline| *deadline != 0)
+                .ok_or_else(|| invalid("dispatch_deadline_ns: expected a positive integer"))
+        })
+        .transpose()
 }
 
 fn site_identity<'a>(

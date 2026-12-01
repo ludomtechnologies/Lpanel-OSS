@@ -86,9 +86,7 @@ def _account_lock(database_path: Path, username: str) -> Iterator[None]:
 
 
 @contextmanager
-def _lock_existing_account(
-    db: Session, database_path: Path, account_id: int
-) -> Iterator[None]:
+def lock_existing(db: Session, database_path: Path, account_id: int) -> Iterator[None]:
     with db.begin():
         username = db.scalar(select(Account.username).where(Account.id == account_id))
         if username is None:
@@ -98,7 +96,7 @@ def _lock_existing_account(
         yield
 
 
-def _require_available(account: Account) -> None:
+def require_available(account: Account) -> None:
     if account.deletion_pending:
         raise AccountConflict(
             "Account deletion is pending. Retry deletion to continue."
@@ -187,9 +185,9 @@ def update(
     user_id: int,
     ip: str,
 ) -> Account:
-    with _lock_existing_account(db, database_path, account_id), write_transaction(db):
+    with lock_existing(db, database_path, account_id), write_transaction(db):
         account = get(db, account_id)
-        _require_available(account)
+        require_available(account)
         plan = _get_plan(db, plan_id)
         previous_plan_id = account.plan_id
         # The agent applies the OS quota at provisioning. There is no quota update RPC.
@@ -214,7 +212,7 @@ def delete(
     user_id: int,
     ip: str,
 ) -> None:
-    with _lock_existing_account(db, database_path, account_id):
+    with lock_existing(db, database_path, account_id):
         with write_transaction(db):
             account = get(db, account_id)
             if (
@@ -322,11 +320,11 @@ def _set_suspended(
     user_id: int,
     ip: str,
 ) -> Account:
-    with _lock_existing_account(db, database_path, account_id):
+    with lock_existing(db, database_path, account_id):
         op = "account.suspend" if suspended else "account.unsuspend"
         with write_transaction(db):
             account = get(db, account_id)
-            _require_available(account)
+            require_available(account)
             username = account.username
             audit(
                 db, f"{op}_requested", f"account:{account_id}", user_id=user_id, ip=ip

@@ -144,8 +144,9 @@ def test_startup_retries_preserve_mutation_reply_timeout(tmp_path: Path) -> None
 
 def test_times_out_if_socket_never_becomes_ready(fake_agent: FakeAgent) -> None:
     client = AgentClient(fake_agent.socket_path, timeout=0.1)
-    with pytest.raises(AgentTimeoutError):
+    with pytest.raises(AgentTimeoutError) as error:
         asyncio.run(client.call("system.ping"))
+    assert error.value.before_dispatch
 
 
 def test_times_out_waiting_for_reply_without_replaying(fake_agent: FakeAgent) -> None:
@@ -155,8 +156,9 @@ def test_times_out_waiting_for_reply_without_replaying(fake_agent: FakeAgent) ->
     async def exercise() -> None:
         async with fake_agent.serve():
             client = AgentClient(fake_agent.socket_path, timeout=0.1)
-            with pytest.raises(AgentTimeoutError):
+            with pytest.raises(AgentTimeoutError) as error:
                 await client.call("site.delete")
+            assert not error.value.before_dispatch
             assert await client.call("system.ping") == {"pong": True}
 
     asyncio.run(exercise())

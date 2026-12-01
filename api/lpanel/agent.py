@@ -17,9 +17,10 @@ _CONNECT_RETRY_INTERVAL = 0.05
 class AgentError(Exception):
     code: str
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, before_dispatch: bool = False) -> None:
         super().__init__(message)
         self.message = message
+        self.before_dispatch = before_dispatch
 
 
 class AgentValidationError(AgentError):
@@ -88,7 +89,7 @@ class AgentClient:
     async def call(
         self, op: str, params: Mapping[str, JsonValue] | None = None
     ) -> JsonValue:
-        """Call the agent. After a transport failure, the operation may have run."""
+        """Call the agent, marking failures that occurred before sending any bytes."""
         request_id = uuid4().hex
         try:
             request = json.dumps(
@@ -98,13 +99,27 @@ class AgentClient:
                 separators=(",", ":"),
             ).encode("utf-8")
         except (TypeError, ValueError, RecursionError):
-            raise AgentValidationError("Agent request must be valid JSON.") from None
+            raise AgentValidationError(
+                "Agent request must be valid JSON.", before_dispatch=True
+            ) from None
         if len(request) > _MAX_REQUEST_BYTES:
-            raise AgentValidationError("Agent request line exceeds 1 MiB.")
+            raise AgentValidationError(
+                "Agent request line exceeds 1 MiB.", before_dispatch=True
+            )
 
         try:
             async with asyncio.timeout(self.timeout):
                 reader, writer = await self._connect()
+        except TimeoutError:
+            raise AgentTimeoutError(
+                "Agent call timed out.", before_dispatch=True
+            ) from None
+        except OSError as exc:
+            raise AgentConnectionError(
+                "Agent socket I/O failed.", before_dispatch=True
+            ) from exc
+
+        try:
             try:
                 async with asyncio.timeout(self.timeout):
                     writer.write(request + b"\n")

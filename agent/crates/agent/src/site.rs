@@ -9,6 +9,7 @@ use std::{
 };
 
 use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::time::{ClockId, clock_gettime};
 use nix::unistd::{getegid, geteuid};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -30,6 +31,7 @@ use crate::{
 mod tests;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const CREATE_MARKER: &str = "# lpanel-create-request: ";
 
 pub(crate) fn stage_suspension(
     fs: &FsRoot,
@@ -179,6 +181,7 @@ fn stage_pool_suspension(
 pub(crate) enum Action {
     Create,
     Delete,
+    Inspect,
     SetPhp,
     SetAliases,
 }
@@ -199,7 +202,11 @@ async fn dispatch_with_env(
     deadline: Instant,
     read_env: impl Fn(&str) -> Result<String, env::VarError> + Send + 'static,
 ) -> Result<Value, ResponseError> {
-    let params = params.clone();
+    let mut params = params.clone();
+    let dispatch_deadline = match action {
+        Action::Inspect => None,
+        _ => validate::take_site_dispatch_deadline(&mut params)?,
+    };
     let fs = ops.fs.clone();
     let runner = ops.runner.clone();
     let recovery = ops.recovery.clone();
@@ -209,6 +216,20 @@ async fn dispatch_with_env(
         let guard = ConfigGuard::acquire(&fs, runner.as_ref(), deadline, &recovery)
             .await
             .map_err(config_error)?;
+        // Inspect takes the same guard. Once a cutoff passes it can see the
+        // settled result of all earlier attempts, including delayed requests.
+        if let Some(cutoff) = dispatch_deadline {
+            let now =
+                clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
+            if Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32)
+                >= Duration::from_nanos(cutoff)
+            {
+                return Err(ResponseError::new(
+                    ErrorCode::Validation,
+                    "site request dispatch deadline has passed",
+                ));
+            }
+        }
         let (txn, result) = tokio::task::spawn_blocking(move || {
             let passwd = fs.system_path("/etc/passwd");
             match action {
@@ -222,14 +243,25 @@ async fn dispatch_with_env(
                         params.php,
                         read_env,
                     )?;
-                    prepare_create(&fs, &templates, params.user, params.php, deadline)
-                        .map(|(txn, result)| (Some(txn), result))
+                    prepare_create(
+                        &fs,
+                        &templates,
+                        params.user,
+                        params.php,
+                        params.request_id,
+                        deadline,
+                    )
                 }
                 Action::Delete => {
                     let (user, domain) = validate::site_delete_params(&params, &passwd)?;
                     let domain = validate::normalize_domain(domain)?;
                     prepare_delete(&fs, user, &domain, deadline)
                         .map(|(txn, result)| (Some(txn), result))
+                }
+                Action::Inspect => {
+                    let (user, domain) = validate::site_delete_params(&params, &passwd)?;
+                    let domain = validate::normalize_domain(domain)?;
+                    inspect(&fs, user, &domain, deadline).map(|result| (None, result))
                 }
                 Action::SetPhp => {
                     let (user, domain, php) =
@@ -258,19 +290,74 @@ async fn dispatch_with_env(
     .map_err(|error| fs_error(error.into()))?
 }
 
+fn inspect(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    let (vhost, _) = match managed_vhost(&vhosts, user, domain) {
+        Err(error) if matches!(error.code, ErrorCode::NotFound) => {
+            return Ok(json!({"site": null}));
+        }
+        result => result?,
+    };
+    let (_, suspended) = ready_account(fs, user)?;
+    if suspended != (vhost.path.extension().and_then(|ext| ext.to_str()) == Some("off")) {
+        return Err(conflict(
+            "vhost does not match the account suspension state",
+        ));
+    }
+    let pool = account_pool(fs, user)?
+        .filter(|pool| pool.disabled() == suspended)
+        .ok_or_else(|| conflict("PHP-FPM pool does not match the account suspension state"))?;
+    Ok(json!({"site": {
+        "aliases": &vhost.names[1..],
+        "php": pool.version,
+        "request_id": vhost.create_request,
+    }}))
+}
+
 fn prepare_create(
     fs: &FsRoot,
     templates: &SiteTemplates<'_>,
     user: &str,
     php: &str,
+    request_id: Option<&str>,
     deadline: Instant,
-) -> Result<(ConfigTxn, Value), ResponseError> {
+) -> Result<(Option<ConfigTxn>, Value), ResponseError> {
     let requested = unique_names(templates.names())?;
     let domain = templates.domain();
+    let result = json!({"docroot": docroot(user, domain)});
+    let existing_vhosts = hosted_vhosts(fs, deadline, None)?;
+    if let Some(request_id) = request_id
+        && let Ok((existing, _)) = managed_vhost(&existing_vhosts, user, domain)
+        && existing.create_request.as_deref() == Some(request_id)
+        && existing
+            .names
+            .iter()
+            .map(String::as_str)
+            .eq(templates.names())
+    {
+        // The marker is published in the same verified transaction as the
+        // vhost. Acquiring the guard above first recovers any interrupted write.
+        let (_, suspended) = ready_account(fs, user)?;
+        if account_pool(fs, user)?
+            .is_some_and(|pool| pool.version == php && pool.disabled() == suspended)
+        {
+            return Ok((None, result));
+        }
+    }
     let (owner, web_gid) = site_owner(fs, user)?;
-    let vhost = templates.render_vhost(false)?;
+    let mut vhost = templates.render_vhost(false)?;
+    if let Some(request_id) = request_id {
+        vhost
+            .contents
+            .push_str(&format!("{CREATE_MARKER}{request_id}\n"));
+    }
     let disabled = vhost.path.with_extension("off");
-    for existing in hosted_vhosts(fs, deadline, None)? {
+    for existing in existing_vhosts {
         if existing.path == vhost.path
             || existing.path == disabled
             || existing.overlaps(requested.iter().copied())
@@ -309,7 +396,7 @@ fn prepare_create(
         add_php_apply(&mut txn, &pool.path, php)?;
     }
     add_nginx_apply(&mut txn, &vhost.path, "reload")?;
-    Ok((txn, json!({"docroot": docroot(user, domain)})))
+    Ok((Some(txn), result))
 }
 
 fn prepare_delete(
@@ -557,6 +644,7 @@ struct Vhost {
     suspended: bool,
     owner: Option<String>,
     names: Vec<String>,
+    create_request: Option<String>,
 }
 
 impl Vhost {
@@ -604,6 +692,7 @@ fn hosted_vhosts(
                 suspended: false,
                 owner: None,
                 names: Vec::new(),
+                create_request: None,
             });
             continue;
         }
@@ -636,6 +725,11 @@ fn hosted_vhosts(
             suspended: lines.next() == Some(SUSPENDED_MARKER),
             owner,
             names: server_names(&contents),
+            create_request: contents
+                .lines()
+                .next_back()
+                .and_then(|line| line.strip_prefix(CREATE_MARKER))
+                .map(str::to_owned),
         });
     }
     Ok(vhosts)

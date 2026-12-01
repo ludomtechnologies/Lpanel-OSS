@@ -1,14 +1,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path as FilePath
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lpanel.agent import (
-    AgentClient,
     AgentConflictError,
     AgentConnectionError,
     AgentError,
@@ -16,9 +14,14 @@ from lpanel.agent import (
     AgentTimeoutError,
     AgentValidationError,
 )
-from lpanel.db import db_path
 from lpanel.models import User
-from lpanel.routers.dependencies import Db, client_ip, get_settings, require_admin
+from lpanel.routers.dependencies import (
+    Agent,
+    DatabasePath,
+    Db,
+    client_ip,
+    require_admin,
+)
 from lpanel.services import accounts
 
 router = APIRouter(prefix="/accounts")
@@ -54,20 +57,6 @@ class AccountView(BaseModel):
         validation_alias="lifecycle_status"
     )
     created_at: datetime
-
-
-def get_agent(request: Request) -> AgentClient:
-    return cast(AgentClient, request.app.state.agent)
-
-
-Agent = Annotated[AgentClient, Depends(get_agent)]
-
-
-def get_database_path(request: Request) -> FilePath:
-    return db_path(get_settings(request).db_url)
-
-
-DatabasePath = Annotated[FilePath, Depends(get_database_path)]
 
 
 @contextmanager

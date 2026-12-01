@@ -9,7 +9,7 @@ data-encoding = "2"
 lpanel-proto = { path = "../proto" }
 minijinja = { version = "2", default-features = false, features = ["multi_template", "serde"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust"] }
-nix = { version = "0.31", features = ["dir", "fs", "signal", "user"] }
+nix = { version = "0.31", features = ["dir", "fs", "signal", "time", "user"] }
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 pkcs8 = { version = "0.11", features = ["alloc"] }
 rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }
