@@ -56,6 +56,12 @@ def rebuild_apply_params(call: AgentCall) -> dict[str, JsonValue]:
     return params
 
 
+def queue_rebuild_with_connection_limits(fake_agent: FakeAgent) -> None:
+    fake_agent.queue_result(REBUILD_PLAN)
+    for user in ("activeuser", "pauseduser"):
+        fake_agent.queue_result({"user": user, "max_user_connections": 20})
+
+
 @pytest.fixture
 def settings(tmp_path: Path, fake_agent: FakeAgent) -> Settings:
     config = Settings(
@@ -687,7 +693,7 @@ def test_large_rebuild_sends_complete_session(
     fake_agent.queue_result({"session_id": session_id})
     fake_agent.queue_result({"next_index": 1})
     fake_agent.queue_result({"next_index": 2})
-    fake_agent.queue_result(REBUILD_PLAN)
+    queue_rebuild_with_connection_limits(fake_agent)
 
     async def exercise() -> None:
         async with (
@@ -702,7 +708,8 @@ def test_large_rebuild_sends_complete_session(
             assert (await api.post("/api/admin/system/rebuild")).json() == REBUILD_PLAN
 
     asyncio.run(exercise())
-    begin, first, second, apply = fake_agent.calls
+    begin, first, second, apply, *limits = fake_agent.calls
+    assert [call["op"] for call in limits] == ["db.set_connection_limit"] * 2
     assert (begin["op"], begin["params"]) == ("system.rebuild_begin", {"chunks": 2})
     for index, call in enumerate([first, second]):
         assert call["op"] == "system.rebuild_append"
@@ -735,12 +742,12 @@ def test_rebuild_and_site_delete_exclude_each_other_across_entry_points(
     monkeypatch.setattr(cli, "_prepare_db_access", lambda: None)
     monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
     monkeypatch.setenv("LPANEL_AGENT_SOCKET", str(fake_agent.socket_path))
-    fake_agent.queue_result(
-        {"deleted": True} if first == "cli_delete" else REBUILD_PLAN
-    )
-    if first != "cli_delete":
+    if first == "cli_delete":
         fake_agent.queue_result({"deleted": True})
-    fake_agent.queue_result(REBUILD_PLAN)
+    else:
+        queue_rebuild_with_connection_limits(fake_agent)
+        fake_agent.queue_result({"deleted": True})
+    queue_rebuild_with_connection_limits(fake_agent)
 
     async def exercise() -> None:
         entered_rpc = asyncio.Event()
@@ -806,12 +813,17 @@ def test_rebuild_and_site_delete_exclude_each_other_across_entry_points(
             assert (await api.post("system/rebuild")).status_code == 200
 
     asyncio.run(exercise())
+    rebuild_calls = [
+        "system.rebuild",
+        "db.set_connection_limit",
+        "db.set_connection_limit",
+    ]
     assert [call["op"] for call in fake_agent.calls] == (
-        ["site.delete", "system.rebuild"]
+        ["site.delete", *rebuild_calls]
         if first == "cli_delete"
-        else ["system.rebuild", "site.delete", "system.rebuild"]
+        else [*rebuild_calls, "site.delete", *rebuild_calls]
     )
-    assert fake_agent.calls[-1]["params"]["sites"] == []
+    assert fake_agent.calls[-3]["params"]["sites"] == []
 
 
 def test_rebuild_refuses_to_restore_a_site_with_an_unconfirmed_delete(

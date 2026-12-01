@@ -138,6 +138,18 @@ impl LoginExpiry {
         self.previous != self.target()
     }
 
+    pub(crate) fn suspended_uid(&self) -> Option<u32> {
+        self.suspended.then_some(self.owner.uid)
+    }
+
+    pub(super) fn locks(&self, user: &str, owner: Owner) -> bool {
+        self.suspended && self.user == user && self.owner == owner
+    }
+
+    pub(super) fn previous(&self) -> Option<i64> {
+        self.previous
+    }
+
     pub(crate) fn validate(&self) -> io::Result<()> {
         validate::account_name(&self.user).map_err(|error| io::Error::other(error.message))?;
         if self.owner.uid < 1000

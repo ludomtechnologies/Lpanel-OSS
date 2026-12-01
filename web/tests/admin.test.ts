@@ -165,7 +165,8 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   const starter: AdminSchema['AdminPlanView'] = {
     id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
     period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
-    disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, is_public: true,
+    disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+    max_db_user_connections: 20, is_public: true,
   }
   const plus = { ...starter, id: 2, name: 'Plus', slug: 'plus', sort_order: 1 }
   const saved = [{ ...plus, sort_order: 0 }, { ...starter, sort_order: 1 }]

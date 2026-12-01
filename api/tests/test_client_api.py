@@ -8,7 +8,7 @@ import pytest
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx2 import ASGITransport, AsyncClient
+from httpx2 import ASGITransport, AsyncClient, Response
 from sqlalchemy import event, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
@@ -151,6 +151,36 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
     return app
 
 
+@pytest.mark.parametrize("internal", [False, True])
+def test_phpmyadmin_auth_uses_the_authenticated_user_across_sessions(
+    app: FastAPI,
+    internal: bool,
+) -> None:
+    endpoint = (
+        "/api/internal/phpmyadmin/session" if internal else BASE + "/phpmyadmin/auth"
+    )
+    with TestClient(app, base_url=ORIGIN) as browser:
+        denied = browser.get(endpoint, headers={"X-Lpanel-Pma-User": "2"})
+        assert denied.status_code == 401
+        assert "X-Lpanel-Pma-User" not in denied.headers
+        for session, user in [("alice", "1"), ("other", "1"), ("bob", "2")]:
+            response = browser.get(
+                endpoint, headers={**headers(session), "X-Lpanel-Pma-User": "99"}
+            )
+            assert response.status_code == 204
+            assert response.headers["X-Lpanel-Pma-User"] == user
+            if internal:
+                token_hash = auth.token_hash(session)
+                assert response.headers["X-Lpanel-Pma-Session"] == auth.token_hash(
+                    f"phpmyadmin:{token_hash}"
+                )
+    with TestClient(app, base_url="https://admin.example.test") as browser:
+        response = browser.get(endpoint, headers=headers("admin"))
+        assert response.status_code == (204 if internal else 403)
+        if internal:
+            assert response.headers["X-Lpanel-Pma-User"] == "3"
+
+
 @pytest.mark.parametrize("restricted", [False, True])
 def test_every_client_resource_route_hides_other_clients(
     app: FastAPI, fake_agent: FakeAgent, restricted: bool
@@ -210,7 +240,10 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
         db.get_one(User, 1).email_verified_at = auth.utcnow()
         starter = plans.PlanSnapshot.model_validate(db.get_one(Plan, 1))
         for slug, overrides in (
-            ("plus", {"max_sites": 4, "max_databases": 3}),
+            (
+                "plus",
+                {"max_sites": 4, "max_databases": 3, "max_db_user_connections": 24},
+            ),
             ("smaller", {"max_databases": 0, "max_sites": 4}),
             ("private", {"max_sites": 4, "is_public": False}),
         ):
@@ -281,10 +314,17 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
     new_review = admin.get("/api/admin/orders").json()[0]
     assert new_review["id"] == new_order.json()["id"]
     app.state.license.dev = False
-    approved = admin.post(
-        f"/api/admin/orders/{new_review['id']}/approve",
-        json={"revision": new_review["revision"]},
-    )
+    fake_agent.queue_result({"user": "alice", "max_user_connections": 24})
+
+    async def approve_upgrade() -> Response:
+        async with fake_agent.serve():
+            return await asyncio.to_thread(
+                admin.post,
+                f"/api/admin/orders/{new_review['id']}/approve",
+                json={"revision": new_review["revision"]},
+            )
+
+    approved = asyncio.run(approve_upgrade())
     assert approved.status_code == 202, approved.text
     job_path = f"{BASE}/jobs/{approved.json()['job_id']}"
     assert browser.get(job_path).json()["status"] == "ok"
@@ -302,7 +342,13 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
         browser.get(f"{BASE}/upgrade-options").json()["accounts"][0]["pending_order_id"]
         is None
     )
-    assert fake_agent.calls == []
+    (call,) = fake_agent.calls
+    params = call["params"].copy()
+    assert isinstance(params.pop("dispatch_deadline_ns"), int)
+    assert (call["op"], params) == (
+        "db.set_connection_limit",
+        {"user": "alice", "max_user_connections": 24},
+    )
 
 
 @pytest.mark.parametrize("provisioned_disk_mb", [512, None])

@@ -12,15 +12,12 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import (
     AgentClient,
-    AgentConnectionError,
-    AgentError,
     AgentProtocolError,
-    AgentTimeoutError,
     AgentValidationError,
 )
 from lpanel.license import release_version
 from lpanel.models import Account, Site
-from lpanel.services import hosted_config
+from lpanel.services import accounts, hosted_config
 from lpanel.services.audit import audit
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
@@ -251,7 +248,10 @@ def rebuild(
                 ip=ip,
                 details={"dry_run": dry_run},
             )
-        return asyncio.run(_apply_rebuild(db, agent, chunks, dry_run))
+        result = asyncio.run(_apply_rebuild(db, agent, chunks, dry_run))
+        if not dry_run:
+            accounts.apply_database_connection_limits(db, agent)
+        return result
 
 
 async def _apply_rebuild(
@@ -281,16 +281,6 @@ async def _apply_rebuild(
     if dry_run:
         return await call_agent(agent, "system.rebuild", RebuildPlan, params)
 
-    params["dispatch_deadline_ns"] = hosted_config.record_dispatch(db, agent.timeout)
-    try:
-        result = await call_agent(agent, "system.rebuild", RebuildPlan, params)
-    except AgentError as error:
-        # A correlated agent error settles the request. An interrupted or
-        # unreadable reply leaves the deadline in place.
-        if error.before_dispatch or not isinstance(
-            error, (AgentConnectionError, AgentProtocolError, AgentTimeoutError)
-        ):
-            hosted_config.clear_dispatch(db)
-        raise
-    hosted_config.clear_dispatch(db)
-    return result
+    with hosted_config.dispatch(db, agent.timeout) as deadline:
+        params["dispatch_deadline_ns"] = deadline
+        return await call_agent(agent, "system.rebuild", RebuildPlan, params)

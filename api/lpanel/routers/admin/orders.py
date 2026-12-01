@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from lpanel.models import User
 from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
+    Agent,
+    DatabasePath,
     Db,
     LicenseRestrictionResponse,
     client_ip,
@@ -87,7 +89,13 @@ def list_orders(db: Db) -> list[OrderView]:
     },
 )
 def approve_order(
-    id: OrderId, data: OrderApproval, request: Request, user: Admin, db: Db
+    id: OrderId,
+    data: OrderApproval,
+    request: Request,
+    user: Admin,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
 ) -> OrderProvisionJob:
     with order_errors(), site_errors():
         job = orders.approve(
@@ -98,6 +106,8 @@ def approve_order(
             user.id,
             client_ip(request),
             settings=get_settings(request),
+            agent=agent,
+            database_path=database_path,
             primary_domain=data.primary_domain,
             authorize_provisioning=lambda: require_license_active(request),
         )

@@ -542,7 +542,8 @@ fn only_the_capped_storage_is_used_for_php_temporary_files() {
         format!("php_admin_value[session.save_path] = {PMA_STATE}/pma-tmp"),
         format!("php_admin_value[upload_tmp_dir] = {PMA_STATE}/pma-tmp"),
         format!("php_admin_value[sys_temp_dir] = {PMA_STATE}/pma-tmp"),
-        "listen.backlog = 4".to_owned(),
+        "listen.backlog = 16".to_owned(),
+        "pm.max_children = 16".to_owned(),
         "request_terminate_timeout = 60s".to_owned(),
         "request_terminate_timeout_track_finished = yes".to_owned(),
     ] {

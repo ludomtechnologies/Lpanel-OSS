@@ -3378,7 +3378,7 @@ async fn account_deletion_never_rolls_back_after_commit_unlink_sync_fails() {
             journal.store(&fixture.fs, &path).unwrap();
             recover_inner(
                 &fixture.fs,
-                &FakeRunner::default(),
+                &FakeRunner::new([Ok(output(1))]),
                 &mut RecoveryReport::default(),
                 fail_after_unlink,
             )
@@ -3386,7 +3386,7 @@ async fn account_deletion_never_rolls_back_after_commit_unlink_sync_fails() {
         } else {
             txn.set_account_deletion(deletion);
             txn.apply_inner(
-                &FakeRunner::new([Ok(output(1))]),
+                &FakeRunner::new([Ok(output(1)), Ok(output(1))]),
                 deadline(),
                 &RecoveryHealth::default(),
                 fail_after_unlink,

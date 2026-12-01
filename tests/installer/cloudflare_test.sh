@@ -360,7 +360,9 @@ for zone in \
   'limit_req_zone $binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;' \
   'limit_req_zone $binary_remote_addr zone=lpanel_pma_denied_rate:1m rate=1r/s;' \
   'limit_req_zone $lpanel_pma_service zone=lpanel_pma_rate:1m rate=20r/s;' \
+  'limit_req_zone $lpanel_pma_user zone=lpanel_pma_user_rate:1m rate=2r/s;' \
   'limit_conn_zone $binary_remote_addr zone=lpanel_pma_ip_conn:1m;' \
+  'limit_conn_zone $lpanel_pma_user zone=lpanel_pma_user_conn:1m;' \
   'limit_conn_zone $lpanel_pma_service zone=lpanel_pma_conn:1m;'; do
   grep -Fxq "$zone" "$default_conf"
 done
@@ -386,6 +388,7 @@ grep -Fq 'index\.php|url\.php|js/messages\.php|lpanel-signon\.php' <<<"$php_loca
 for directive in \
   'set $pma_entry $pma_script;' 'satisfy all;' 'auth_request /_lpanel_phpmyadmin_auth;' \
   'auth_request_set $lpanel_pma_session $upstream_http_x_lpanel_pma_session;' \
+  'auth_request_set $lpanel_pma_user $upstream_http_x_lpanel_pma_user;' \
   'error_page 401 403 = @lpanel_phpmyadmin_denied;' \
   'try_files "" @lpanel_phpmyadmin_authorized;'; do
   grep -Fxq "            $directive" <<<"$php_location"
@@ -402,15 +405,18 @@ fi
 authorized_location="$(sed -n '/^    location @lpanel_phpmyadmin_authorized {$/,/^    }$/p' "$panel_conf")"
 [[ "$(grep -Fc 'fastcgi_pass unix:/run/php/lpanel-pma.sock;' "$panel_conf")" == 1 ]]
 for directive in \
+  'if ($lpanel_pma_user = "") { return 403; }' \
   'limit_req zone=lpanel_pma_ip_rate burst=10 nodelay;' \
   'limit_req zone=lpanel_pma_rate burst=20 nodelay;' \
-  'limit_conn lpanel_pma_ip_conn 2;' 'limit_conn lpanel_pma_conn 4;' \
+  'limit_req zone=lpanel_pma_user_rate burst=8 nodelay;' \
+  'limit_conn lpanel_pma_user_conn 2;' \
+  'limit_conn lpanel_pma_ip_conn 8;' 'limit_conn lpanel_pma_conn 12;' \
   'limit_req_log_level notice;' 'limit_conn_log_level notice;' \
   'limit_req_status 429;' 'limit_conn_status 429;' \
   'fastcgi_param SCRIPT_FILENAME $lpanel_pma_filename;' \
   'fastcgi_param LPANEL_PMA_SESSION $lpanel_pma_session;' \
   'fastcgi_request_buffering off;' 'fastcgi_max_temp_file_size 0;' \
-  'fastcgi_hide_header Referrer-Policy;' \
+  'fastcgi_hide_header Referrer-Policy;' 'fastcgi_read_timeout 70s;' \
   'fastcgi_pass unix:/run/php/lpanel-pma.sock;'; do
   grep -Fxq "        $directive" <<<"$authorized_location"
 done

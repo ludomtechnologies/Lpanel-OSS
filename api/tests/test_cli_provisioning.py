@@ -342,6 +342,8 @@ def test_rebuild_uses_panel_state(
         "unmanaged": [],
     }
     fake_agent.queue_result(changes)
+    if not dry_run:
+        fake_agent.queue_result({"user": "tenant", "max_user_connections": 20})
 
     async def run() -> None:
         async with fake_agent.serve():
@@ -351,7 +353,10 @@ def test_rebuild_uses_panel_state(
             assert json.loads(result.stdout) == changes
 
     asyncio.run(run())
-    (call,) = fake_agent.calls
+    assert [call["op"] for call in fake_agent.calls] == (
+        ["system.rebuild"] if dry_run else ["system.rebuild", "db.set_connection_limit"]
+    )
+    call = fake_agent.calls[0]
     assert call["op"] == "system.rebuild"
     params = call["params"].copy()
     if not dry_run:

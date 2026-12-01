@@ -129,12 +129,14 @@ def update_account(
     request: Request,
     user: Admin,
     db: Db,
+    agent: Agent,
     database_path: DatabasePath,
 ) -> AccountView:
     with account_errors():
         account = accounts.update(
             db,
             id,
+            agent=agent,
             database_path=database_path,
             plan_id=data.plan_id,
             user_id=user.id,

@@ -5,6 +5,7 @@ use ring::digest::{SHA256, digest};
 use super::*;
 
 const LIFETIME: u64 = 60 * 60;
+const MAX_USER_CONNECTIONS: u16 = 2;
 const NAME_PATTERN: &str = "^pma_[0-9]{10}_[0-9a-f]{32}_[0-9a-fxy][0-9a-f]{31}$";
 const CLIENTS_PER_SCHEMA: usize = 32;
 const ADMINS_PER_SCHEMA: usize = 8;
@@ -186,7 +187,7 @@ pub(super) async fn create(
     let user = local_user(&username);
     check_deadline(deadline)?;
     let sql = Zeroizing::new(format!(
-        "CREATE USER {user} IDENTIFIED BY '{}' ACCOUNT LOCK",
+        "CREATE USER {user} IDENTIFIED BY '{}' WITH MAX_USER_CONNECTIONS {MAX_USER_CONNECTIONS} ACCOUNT LOCK",
         password.as_str(),
     ));
     // An ambiguous CREATE can leave a locked login. Its name already

@@ -31,7 +31,7 @@ mod rebuild;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use deletion::AccountDeletion;
+pub(crate) use deletion::{AccountDeletion, drain_workers};
 pub(crate) use login::{ExpiryWrite, LoginExpiry};
 pub(crate) use rebuild::verify_rebuild_accounts;
 
@@ -147,7 +147,7 @@ async fn dispatch_with_quota(
         };
         // Take the account lock first so a database wait cannot hold the
         // configuration guard. It also serializes login unlock with deletion.
-        let _database = if matches!(action, Action::Create | Action::Delete) {
+        let _database = if matches!(action, Action::Create | Action::Suspend | Action::Delete) {
             Some(ops.lock_account_database(&user, deadline).await?)
         } else {
             None
@@ -395,7 +395,7 @@ impl AccountOperation<'_> {
         } else {
             None
         }
-        .filter(|expiry| state_changed || expiry.needs_write());
+        .filter(|expiry| suspended || state_changed || expiry.needs_write());
         let update_expiry = expiry.is_some();
         if let Some(expiry) = expiry {
             if state_changed {
@@ -516,6 +516,11 @@ impl AccountOperation<'_> {
         let lock = mariadb::new_operation_lock()?;
         account.database_cleanup_lock = Some(lock.clone());
         self.stage_record(&mut txn, &account)?;
+        // On supported hosts both login and cron enforce the shadow account
+        // expiry through PAM. Partial accounts may never have acquired a login.
+        if current_owner.is_some() && local_entry(fs, login::SHADOW, self.user)?.is_some() {
+            txn.set_login_expiry(LoginExpiry::transition(fs, self.user, owner, true, None)?);
+        }
         txn.set_account_deletion(AccountDeletion::new(
             self.user,
             owner,
@@ -974,20 +979,12 @@ fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), Resp
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(fs_error(error)),
         }
-        let service = format!("php{version}-fpm");
         txn.stage_removal(&pool).map_err(fs_error)?;
         txn.test(Command::new(format!("/usr/sbin/php-fpm{version}"), CONFIG_TIMEOUT).args(["-t"]));
         // Confirm that the removed pool no longer accepts connections
         // before draining the deleted account's workers.
-        txn.restart_php_pool(
-            Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args([
-                "restart",
-                "--",
-                &format!("{service}.service"),
-            ]),
-            &pool,
-        )
-        .map_err(fs_error)?;
+        txn.restart_php_pool(crate::site::php_command("restart", &version), &pool)
+            .map_err(fs_error)?;
     }
     Ok(())
 }

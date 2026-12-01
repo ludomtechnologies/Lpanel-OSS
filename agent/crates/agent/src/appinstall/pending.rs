@@ -27,7 +27,7 @@ use crate::{
     site::agent_owner,
 };
 
-use super::{CLEANUP_TIMEOUT, ScopedCommand, fs_error, state};
+use super::{CLEANUP_TIMEOUT, ScopedCommand, fs_error, schedule, state};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/app-install-pending";
 const MAX_BYTES: u64 = 4096;
@@ -154,19 +154,78 @@ impl Pending {
         format!("lpanel-appinstall-{id}.scope")
     }
 
+    pub async fn interrupt_scope(
+        ops: &Operations,
+        user: &str,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        if let Some(id) = Self::load(&ops.fs, user)?.and_then(|record| record.scope) {
+            stop_transient_unit(ops.runner.as_ref(), &Self::unit(&id), deadline)
+                .await
+                .map_err(config_error)?;
+        }
+        Ok(())
+    }
+
     pub async fn run_scoped(
         &mut self,
         ops: &Operations,
         command: ScopedCommand<'_>,
         deadline: Instant,
     ) -> Result<std::process::Output, ResponseError> {
+        let account = schedule::lock_account_for_launch(&ops.fs, &self.site.user)
+            .map_err(schedule::schedule_busy)?;
+        crate::site::active_app_site(&ops.fs, &self.site.user, &self.site.domain)?;
+        self.run_scope(
+            ops,
+            command,
+            deadline,
+            Some(schedule::LaunchLocks {
+                account,
+                config: None,
+            }),
+        )
+        .await
+    }
+
+    pub async fn run_recovery_scope(
+        &mut self,
+        ops: &Operations,
+        command: ScopedCommand<'_>,
+        deadline: Instant,
+    ) -> Result<std::process::Output, ResponseError> {
+        // Lifecycle operations wait for the database lock before expiring the
+        // account. Recovery can restore the database while they hold the launch lock.
+        self.run_scope(ops, command, deadline, None).await
+    }
+
+    async fn run_scope(
+        &mut self,
+        ops: &Operations,
+        command: ScopedCommand<'_>,
+        deadline: Instant,
+        locks: Option<schedule::LaunchLocks>,
+    ) -> Result<std::process::Output, ResponseError> {
         let id = database::new_operation_lock()?;
         self.scope = Some(id.clone());
         self.store(&ops.fs)?;
         let mut unsettled = false;
-        let result = command
-            .run(ops, deadline, &Self::unit(&id), &mut unsettled)
-            .await;
+        let unit = Self::unit(&id);
+        let result = match locks {
+            Some(locks) => {
+                schedule::run_scope(
+                    command,
+                    ops,
+                    &unit,
+                    &self.site.user,
+                    deadline,
+                    locks,
+                    &mut unsettled,
+                )
+                .await
+            }
+            None => command.run(ops, deadline, &unit, &mut unsettled).await,
+        };
         if !unsettled {
             self.scope = None;
             self.store(&ops.fs)?;

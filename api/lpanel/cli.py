@@ -646,6 +646,8 @@ def order_approve(
             None,
             None,
             settings=panel.settings,
+            agent=panel.agent,
+            database_path=panel.database_path,
             authorize_provisioning=licensing.require_active,
         )
     if job.kind == "order.upgrade":

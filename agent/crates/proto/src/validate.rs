@@ -281,6 +281,8 @@ pub struct AppInstallParams {
     pub admin_user: String,
     pub admin_email: String,
     pub locale: String,
+    #[serde(default = "default_db_user_connections")]
+    pub max_user_connections: u16,
     #[serde(default)]
     pub load_balanced: bool,
     #[serde(default)]
@@ -324,6 +326,7 @@ pub fn appinstall_params(
     }
     let mut input: AppInstallParams = serde_json::from_value(Value::Object(params))
         .map_err(|_| invalid("invalid appinstall.run parameters"))?;
+    validate_db_user_connections(u64::from(input.max_user_connections))?;
     validate_app_site(&mut input.site_id, &input.path, passwd_path, &read_env)?;
     if !matches!(input.app.as_str(), "wordpress" | "laravel" | "joomla") {
         return Err(invalid("app: unknown quick app"));
@@ -958,7 +961,9 @@ impl<F: Fn(&str) -> Result<String, env::VarError>> DomainValidator<F> {
             })?;
             if let Some(reserved) = reserved.as_deref()
                 && (name == reserved
-                    || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(reserved)))
+                    || name
+                        .strip_suffix(reserved)
+                        .is_some_and(|prefix| prefix.ends_with('.')))
             {
                 return Err(invalid("domain: reserved system domain"));
             }
@@ -1092,6 +1097,45 @@ pub fn php_version_at(value: &str, php_root: &Path) -> Result<(), ResponseError>
 pub struct DbIdentity<'a> {
     pub name: &'a str,
     pub db_user: &'a str,
+}
+
+pub const DEFAULT_DB_USER_CONNECTIONS: u16 = 20;
+
+fn default_db_user_connections() -> u16 {
+    DEFAULT_DB_USER_CONNECTIONS
+}
+
+fn validate_db_user_connections(limit: u64) -> Result<u16, ResponseError> {
+    if (1..=100).contains(&limit) {
+        Ok(limit as u16)
+    } else {
+        Err(invalid(
+            "max_user_connections: expected an integer from 1 to 100",
+        ))
+    }
+}
+
+pub fn db_user_connections_param(
+    params: &Map<String, Value>,
+) -> Result<Option<u16>, ResponseError> {
+    params
+        .get("max_user_connections")
+        .map(|value| validate_db_user_connections(value.as_u64().unwrap_or(0)))
+        .transpose()
+}
+
+pub fn db_connection_limit_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(&'a str, u16), ResponseError> {
+    if params.len() != 2 {
+        return Err(invalid(
+            "expected only user and max_user_connections parameters",
+        ));
+    }
+    let limit = db_user_connections_param(params)?
+        .ok_or_else(|| invalid("expected a max_user_connections parameter"))?;
+    Ok((account_user_param(params, passwd_path)?, limit))
 }
 
 pub fn db_create_params<'a>(

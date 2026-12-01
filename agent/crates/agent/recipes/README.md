@@ -11,6 +11,10 @@ immediately after the JSON request line on the Unix socket. The password must
 be 12–128 bytes (12–72 for Joomla) and contain no control characters. The agent closes the
 connection after the final response.
 
+Pass the hosting plan's `max_db_user_connections` as `max_user_connections`
+to cap concurrent connections for the new database login. It accepts integers
+from 1 to 100 and defaults to 20 when omitted.
+
 The agent sends JSON-lines progress events with the same request `id`,
 `event` set to `progress`, a one-based `step`, and the step `kind`. Step
 zero is used for `publish` and `rollback`. The final line uses the normal

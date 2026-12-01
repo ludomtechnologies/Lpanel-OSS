@@ -81,7 +81,7 @@ Error codes: `validation`, `not_found`, `conflict`, `config_test_failed`, `comma
 ## Validation rules (`agent/crates/proto/src/validate.rs`)
 
 - **username:** `^[a-z][a-z0-9]{2,31}$`. Not a reserved or system name (root, admin, www-data, nginx, mysql, lpanel, postfix, anything already in `/etc/passwd` with uid < 1000).
-- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. **Never** one of the system domains (read from `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, plus `LPANEL_ACCOUNT_PORTAL_DOMAIN` when configured) or `www.<landing>`.
+- **domain:** lowercase, IDNA → punycode, total length ≤ 253, each label 1–63 characters `[a-z0-9-]` with no leading/trailing `-`, at least 2 labels. No IP addresses. System domains and their subdomains are reserved (read from `LPANEL_ADMIN_DOMAIN`, `LPANEL_PANEL_DOMAIN`, `LPANEL_MAIL_HOST`, `LPANEL_LANDING_DOMAIN`, plus `LPANEL_ACCOUNT_PORTAL_DOMAIN` when configured).
 - **php version:** must be one of the versions found installed under `/etc/php/*/fpm`.
 - **db name / db user:** `^<user>_[a-z0-9]{1,16}$` (always prefixed with the account name), ≤ 64 characters.
 - **password (db):** 16–128 characters, printable ASCII, no quotes or backslashes.
@@ -484,6 +484,8 @@ Added in M12–M17:
 - [x] **T13.2 Single sign-on**
   An "Open phpMyAdmin" button is enabled for available databases when phpMyAdmin is installed. The launch API rate-limits by user and database and returns a one-time 30-second token bound to the issuing browser session. `/phpmyadmin/lpanel-signon.php?t=…` checks that binding, sends only the token to the API over the root-owned `/run/lpanel-pma/exchange.sock` socket, sets the phpMyAdmin sessions and redirects. The direct login form is disabled.
   Agent op `db.temp_user_create` provisions a database-scoped MariaDB login with a 60-minute lifetime and retires the browser session's previous login. Temporary client and administrator logins have separate per-schema caps. The expiry timer processes bounded batches, saves its cursor and retries failures. Use a permanent login to create or alter views, routines, events, and triggers. The panel session binds both phpMyAdmin sessions and writes require a matching HTTPS Origin. Account deletion revokes temporary logins alongside permanent logins. Activation revokes them before switching to a release without expiry support, and automatic recovery retains a revocation retry if it has to restore services after a failed attempt.
+- [ ] **T13.2 Single sign-on**
+  An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<32 random hex digits>`@`localhost` with the same grants as the database's user, `MAX_USER_CONNECTIONS 2` and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
   *Done when:* tests show a client token can't open another client's database, and a token works once only.
 
 - [x] **T13.3 Keep phpMyAdmin updated**
@@ -526,6 +528,9 @@ Added in M12–M17:
 - (from admin merge, for H2b/H3a) P3: atomic bulk plan reorder endpoint (the admin view now saves order with individual PATCHes; a partial failure leaves some changes saved).
 - (from admin merge, for H2b/H3a) P3: cursor (last-id) pagination for admin lists instead of offsets.
 - (from admin merge, for H2b/H3a) P3: an updater-liveness check so a stale `updating` status cannot keep the update controls disabled.
+- [x] **H1a Independent agent security review fixes**
+  Bound PHP-FPM stop and recovery, apply plan-driven MariaDB connection limits, limit phpMyAdmin requests by authenticated user, reserve system subdomains, and stop account processes on suspension and deletion.
+
 - [ ] **H2a API hardening: auth, signup, orders, mail, licensing**
   Resolve the open P2/P3 items under "## Follow-ups" for `api/lpanel` auth, sessions, signup, orders, mailer and license code (routers/auth.py, routers/public, services/auth.py, signup, orders, mailer, license/). Mark each "(resolved in H2a)" or leave it open with a reason.
   *Done when:* every follow-up in that scope is resolved with a test or deferred with a reason; full checks pass.
@@ -672,6 +677,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 
 - (from T7.1b review) P3 — Report a fresh install with no updater record as “not checked yet” and distinguish it from an unreadable record.
 - (from T7.1b review) P3 — Distinguish a successful manual rollback from an automatic rollback after failed activation in the status that `doctor` reads.
+- (from Claude review, H1a) P2 — Tenant databases are not counted against disk quota; one tenant can fill the disk holding `/var/lib/mysql`. Needs a design decision (size monitor + write-lock over quota, or per-account storage).
+
 - (from licensing merge) Decision needed: manual `lpanel-update --rollback` currently requires an active/grace license (lpanel-activate ~697/725); automatic rollback after a failed switch is unaffected. LICENSING.md blocks "panel updates" when restricted; decide whether rollback to the previous release counts as recovery and should be allowed.
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.

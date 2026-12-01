@@ -17,8 +17,7 @@ const PASSWORD: &str = "a test value ; # !";
 const BROWSER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 const CREATE_DB: &str = "CREATE DATABASE `alice_store`";
-const CREATE_USER: &str =
-    "CREATE USER `alice_app`@'localhost' IDENTIFIED BY 'a test value ; # !' ACCOUNT LOCK";
+const CREATE_USER: &str = "CREATE USER `alice_app`@'localhost' IDENTIFIED BY 'a test value ; # !' WITH MAX_USER_CONNECTIONS 20 ACCOUNT LOCK";
 const GRANT: &str = "GRANT ALL PRIVILEGES ON `alice\\_store`.* TO `alice_app`@'localhost'";
 const UNLOCK: &str = "ALTER USER `alice_app`@'localhost' ACCOUNT UNLOCK";
 const LOCK_USER: &str = "ALTER USER IF EXISTS `alice_app`@'localhost' ACCOUNT LOCK";
@@ -30,6 +29,35 @@ const ACCOUNT_CLEANUP: &[&str] = &[LOCK_USER, KILL_USER, DROP_USER, DROP_DB];
 const EXACT_SCHEMA_GRANT: &str = "BINARY Db = X'616c6963655c5f73746f7265'";
 const CHANGE_PASSWORD: &str =
     "SET PASSWORD FOR `alice_app`@'localhost' = PASSWORD('a test value ; # !')";
+
+async fn create_database(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    password: &str,
+    request_id: Option<&str>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    create_database_with_limit(
+        fs,
+        session,
+        db,
+        password,
+        request_id,
+        deadline,
+        validate::DEFAULT_DB_USER_CONNECTIONS,
+    )
+    .await
+}
+
+async fn set_password(
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    password: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    set_password_with_limit(session, db, password, deadline, None).await
+}
 
 #[derive(Default)]
 pub(crate) struct FakeSession {
@@ -118,7 +146,7 @@ impl SqlSession for FakeSession {
             if let Some((_, password)) = quick_app_sql
                 .strip_prefix("CREATE USER ")
                 .and_then(|sql| sql.split_once(" IDENTIFIED BY '"))
-                && let Some(password) = password.strip_suffix("' ACCOUNT LOCK")
+                && let Some((password, _)) = password.split_once("' WITH MAX_USER_CONNECTIONS ")
             {
                 self.quick_app_password = Some(password.to_owned());
                 CREATE_USER
@@ -151,6 +179,12 @@ impl SqlSession for FakeSession {
                 self.login = true;
                 self.locked = true;
             }
+            s if s.starts_with("CREATE USER `alice_app`")
+                && s.contains(" WITH MAX_USER_CONNECTIONS ") =>
+            {
+                self.login = true;
+                self.locked = true;
+            }
             GRANT => {
                 self.grants.insert(("alice_app", "alice\\_store"));
             }
@@ -179,6 +213,14 @@ impl SqlSession for FakeSession {
             }
             UNLOCK => self.locked = false,
             CHANGE_PASSWORD => assert!(self.login),
+            s if s.starts_with("ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS ") => {
+                assert!(self.login)
+            }
+            s if s
+                .starts_with("ALTER USER `alice_extra`@'localhost' WITH MAX_USER_CONNECTIONS ") =>
+            {
+                assert!(self.inventory_rows.contains(&("login", "alice_extra")));
+            }
             "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK" => {
                 self.extra_locked = true;
             }
@@ -188,7 +230,7 @@ impl SqlSession for FakeSession {
                     .retain(|&row| row != ("login", "alice_extra"));
             }
             s if s.starts_with("CREATE USER `pma_") => {
-                assert!(s.ends_with("ACCOUNT LOCK"));
+                assert!(s.ends_with("WITH MAX_USER_CONNECTIONS 2 ACCOUNT LOCK"));
                 let name = s.split('`').nth(1).unwrap().to_owned();
                 self.pma_locked.insert(name.clone());
                 self.pma_logins.push(name);
@@ -465,18 +507,16 @@ impl SqlSession for FakeSession {
                 let account = prefix.strip_suffix('_').unwrap();
                 let after = s
                     .split_once("AND User > '")
-                    .unwrap()
-                    .1
-                    .split_once('\'')
-                    .unwrap()
-                    .0;
+                    .map_or("", |(_, suffix)| suffix.split_once('\'').unwrap().0);
                 rows.retain(|(kind, name)| {
                     *kind == "login"
                         && validate::db_identifier(account, name).is_ok()
                         && *name > after
                 });
                 rows.sort_unstable();
-                rows.truncate(CLEANUP_BATCH);
+                if !after.is_empty() {
+                    rows.truncate(CLEANUP_BATCH);
+                }
             }
             s if s.starts_with("SELECT 'login' AS kind, User AS name") => {
                 if self.schema {
@@ -1070,7 +1110,12 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
             &fs,
             &mut session,
             "bravo",
-            Request::Create(db.into(), Zeroizing::new(PASSWORD.to_owned()), None),
+            Request::Create(
+                db.into(),
+                Zeroizing::new(PASSWORD.to_owned()),
+                None,
+                validate::DEFAULT_DB_USER_CONNECTIONS,
+            ),
             deadline(),
         )
         .await
@@ -1108,7 +1153,10 @@ async fn a_completed_create_can_be_acknowledged_again_with_the_same_credentials(
     .await
     .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
-    assert!(session.statements.is_empty());
+    assert_eq!(
+        session.statements,
+        ["ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 20"]
+    );
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
@@ -1248,6 +1296,36 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
 }
 
 #[tokio::test]
+async fn plan_connection_limit_is_in_create_and_reconciles_existing_local_logins() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::default();
+    create_database_with_limit(&fs, &mut session, &DB, PASSWORD, None, deadline(), 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.statements[1],
+        CREATE_USER.replace("CONNECTIONS 20", "CONNECTIONS 7")
+    );
+    session.statements.clear();
+    session.inventory_rows.extend([
+        ("login", "alice_extra"),
+        ("login", "bravo_app"),
+        ("login", "pma_session"),
+        ("login", "root"),
+    ]);
+    reconcile_connection_limit(&mut session, "alice", 12, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.statements,
+        [
+            "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 12",
+            "ALTER USER `alice_extra`@'localhost' WITH MAX_USER_CONNECTIONS 12",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
     let (root, fs) = state_dir();
     let mut session = FakeSession {
@@ -1288,7 +1366,13 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
     create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
-    assert_eq!(session.statements, [UNLOCK]);
+    assert_eq!(
+        session.statements,
+        [
+            UNLOCK,
+            "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 20",
+        ]
+    );
     assert!(session.login && session.schema && session.grants.len() == 1);
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
@@ -1306,12 +1390,19 @@ async fn app_database_receipt_fences_reconciliation_and_phpmyadmin_until_publica
         &mut session,
         &app_db(),
         REQUEST_ID,
-        AppDatabaseAction::Create(PASSWORD),
+        AppDatabaseAction::Create {
+            password: PASSWORD,
+            limit: 7,
+        },
         deadline(),
     )
     .await
     .unwrap();
 
+    assert!(session.statements.iter().any(|statement| {
+        statement.starts_with("CREATE USER `alice_store`@'localhost' ")
+            && statement.ends_with("WITH MAX_USER_CONNECTIONS 7 ACCOUNT LOCK")
+    }));
     let pending = Pending::load_app(&fs, "alice").unwrap().unwrap();
     assert_ne!(pending.lock(), REQUEST_ID);
     assert!(!journal::matches_receipt(&fs, &app_db(), REQUEST_ID).unwrap());

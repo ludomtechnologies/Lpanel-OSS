@@ -123,6 +123,7 @@ struct Runner {
     queue: Mutex<FakeArtisan>,
     scheduler: Mutex<FakeArtisan>,
     queue_stop_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    install_scope_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     wordpress_update_started: Mutex<Option<oneshot::Sender<()>>>,
     wordpress_probe_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     expect_wordpress_schedule_lock: AtomicBool,
@@ -267,6 +268,14 @@ impl CommandRunner for Runner {
                     }
                 }
                 "/usr/bin/systemd-run" => {
+                    let gate = self.install_scope_gate.lock().unwrap().take();
+                    if let Some((started, stopped)) = gate {
+                        self.cron_scope_active.store(true, Ordering::Relaxed);
+                        started.send(()).unwrap();
+                        stopped.await.unwrap();
+                        assert!(!self.cron_scope_active.load(Ordering::Relaxed));
+                        return Err(io::Error::other("installation scope stopped"));
+                    }
                     let cwd = argv
                         .iter()
                         .find_map(|arg| arg.strip_prefix("--chdir="))
@@ -910,6 +919,11 @@ impl CommandRunner for Runner {
                         ));
                     }
                 }
+                "/usr/bin/systemctl"
+                    if argv[0] == "show" && argv[1].starts_with("--property=TimeoutStopUSec,") =>
+                {
+                    output.stdout = b"TimeoutStopUSec=10s\nKillMode=control-group\nSendSIGKILL=yes\nFinalKillSignal=9\n".to_vec();
+                }
                 "/usr/bin/systemctl" if argv[0] == "show" => {
                     if argv
                         .last()
@@ -1059,6 +1073,7 @@ impl Fixture {
             queue: Mutex::default(),
             scheduler: Mutex::default(),
             queue_stop_gate: Mutex::default(),
+            install_scope_gate: Mutex::default(),
             wordpress_update_started: Mutex::default(),
             wordpress_probe_gate: Mutex::default(),
             expect_wordpress_schedule_lock: AtomicBool::default(),
@@ -2528,6 +2543,61 @@ async fn suspension_fails_closed_if_an_interrupted_wordpress_scope_cannot_stop()
 }
 
 #[tokio::test]
+async fn suspension_stops_an_active_quick_app_install_scope() {
+    let fixture = Fixture::new(Failure::None);
+    let (started, wait_for_start) = oneshot::channel();
+    let (stopped, wait_for_stop) = oneshot::channel();
+    *fixture.runner.install_scope_gate.lock().unwrap() = Some((started, wait_for_stop));
+    let (stopping, wait_for_stop_request) = oneshot::channel();
+    let (resume, finish_stop) = oneshot::channel();
+    *fixture.runner.wordpress_stop_gate.lock().unwrap() = Some((stopping, finish_stop));
+
+    let ops = fixture.ops.clone();
+    let install = tokio::spawn(async move {
+        let mut input = params();
+        input.version = JOOMLA_VERSION.into();
+        super::run(ops, input, Zeroizing::new(PASSWORD.to_owned()), |_, _| {}).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait_for_start)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = Pending::load(&fixture.ops.fs, "alice")
+        .unwrap()
+        .unwrap()
+        .scope
+        .unwrap();
+
+    let ops = fixture.ops.clone();
+    let suspension = tokio::spawn(async move { suspend_wordpress_account(&ops).await });
+    tokio::time::timeout(Duration::from_secs(5), wait_for_stop_request)
+        .await
+        .unwrap()
+        .unwrap();
+    let unit = Pending::unit(&scope);
+    assert!(fixture.runner.calls.lock().unwrap().iter().any(|call| {
+        call.program == "/usr/bin/systemctl" && call.args == ["stop", "--", &unit]
+    }));
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.runner.cron_scope_active.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stopped.send(()).unwrap();
+    assert!(install.await.unwrap().is_err());
+    suspension.await.unwrap().unwrap();
+    assert!(
+        crate::account::ready_account(&fixture.ops.fs, "alice")
+            .unwrap()
+            .1
+    );
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
 async fn laravel_publishes_only_public_and_schedules_the_opt_in_worker() {
     for queue_worker in [false, true] {
         let fixture = Fixture::new(Failure::None);
@@ -3315,7 +3385,10 @@ async fn database_cleanup_times_out_and_preserves_ownership_for_retry() {
         &fixture.ops,
         &db,
         &id,
-        database::AppDatabaseAction::Create(PASSWORD),
+        database::AppDatabaseAction::Create {
+            password: PASSWORD,
+            limit: validate::DEFAULT_DB_USER_CONNECTIONS,
+        },
         make_deadline(),
     )
     .await
@@ -3423,7 +3496,10 @@ async fn recover_after_password_change(move_payload: bool, replace: bool) {
             db_user: "alice_store",
         },
         &id,
-        database::AppDatabaseAction::Create(&password),
+        database::AppDatabaseAction::Create {
+            password: &password,
+            limit: validate::DEFAULT_DB_USER_CONNECTIONS,
+        },
         Instant::now() + INSTALL_TIMEOUT,
     )
     .await

@@ -339,6 +339,7 @@ async fn install_with_env(
         admin_password: password,
         db_name: &input.db_name,
         db_password,
+        max_user_connections: input.max_user_connections,
         php,
         resolved_version: None,
         pending,
@@ -440,6 +441,7 @@ struct Install<'a> {
     admin_password: Zeroizing<String>,
     db_name: &'a str,
     db_password: Zeroizing<String>,
+    max_user_connections: u16,
     php: Option<laravel::Php>,
     resolved_version: Option<String>,
     pending: Pending,
@@ -568,7 +570,10 @@ impl Install<'_> {
                         db_user: self.db_name,
                     },
                     &self.pending.id,
-                    database::AppDatabaseAction::Create(&self.db_password),
+                    database::AppDatabaseAction::Create {
+                        password: &self.db_password,
+                        limit: self.max_user_connections,
+                    },
                     self.deadline,
                 )
                 .await?;

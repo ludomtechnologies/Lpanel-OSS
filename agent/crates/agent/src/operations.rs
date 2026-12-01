@@ -209,6 +209,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.set_connection_limit", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::SetConnectionLimit,
+            params,
+            deadline,
+        ))
+    }),
     ("db.list", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -514,7 +522,11 @@ async fn restart_with_guard(
     .map_err(io::Error::other)
     .map_err(restart_guard_error)??;
 
-    let result = if Instant::now() >= deadline {
+    let result = if let Err(error) =
+        crate::config_txn::ensure_php_stop_policy(&fs, runner, unit, deadline).await
+    {
+        Err(account::config_error(error))
+    } else if Instant::now() >= deadline {
         Err(timed_out())
     } else {
         let command = Command::new(SYSTEMCTL, RESTART_TIMEOUT).args(["restart", "--", unit]);

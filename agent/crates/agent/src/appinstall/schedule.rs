@@ -5,13 +5,17 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    process::Output,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use lpanel_proto::{ErrorCode, ResponseError};
 use nix::fcntl::Flock;
-use tokio::{task::JoinSet, time::Instant};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
 
 use super::{
     Pending, ScopedCommand, fs_error, laravel,
@@ -19,7 +23,9 @@ use super::{
     wordpress,
 };
 use crate::{
+    account::config_error,
     command::RealRunner,
+    config_txn::stop_transient_unit,
     fs_root::{FsRoot, SiteDocroot, appinstall::app_root},
     operations::{Operations, ServiceState, timed_out, transient_service_state},
     site,
@@ -28,6 +34,7 @@ use crate::{
 const DIRECTORY: &str = "/var/lib/lpanel-agent/app-cron";
 const LEGACY_CURSOR: &str = "/var/lib/lpanel-agent/app-cron/next-minute";
 const CONCURRENCY: usize = 8;
+const SCOPE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 const LARAVEL_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -395,6 +402,9 @@ pub(crate) async fn lock_schedule_account(
     deadline: Instant,
 ) -> Result<ScheduleAccountLock, ResponseError> {
     let lock = lock_account_launches(&ops.fs, user, deadline).await?;
+    if domain.is_none() {
+        Pending::interrupt_scope(ops, user, deadline).await?;
+    }
     wordpress::interrupt(ops, user, domain, deadline).await?;
     laravel_units::cancel_account(&ops.fs, ops.runner.as_ref(), user, domain, deadline).await?;
     Ok(lock)
@@ -608,6 +618,54 @@ pub(super) async fn scope_idle(ops: &Operations, unit: &str) -> bool {
         transient_service_state(ops.runner.as_ref(), unit).await,
         Some(ServiceState::Inactive | ServiceState::Failed)
     )
+}
+
+pub(super) struct LaunchLocks {
+    pub account: Flock<File>,
+    pub config: Option<Flock<File>>,
+}
+
+pub(super) async fn run_scope(
+    command: ScopedCommand<'_>,
+    ops: &Operations,
+    unit: &str,
+    user: &str,
+    deadline: Instant,
+    locks: LaunchLocks,
+    unsettled: &mut bool,
+) -> Result<Output, ResponseError> {
+    // If a lifecycle operation is already waiting, do not start another scope.
+    drop(lock_launch_intent(&ops.fs, user).map_err(schedule_busy)?);
+    let LaunchLocks { account, config } = locks;
+    let cleanup_timeout = command.cleanup_timeout;
+    let outcome = {
+        let run = command.run(ops, deadline, unit, unsettled);
+        tokio::pin!(run);
+        let start_by = deadline.min(Instant::now() + SCOPE_START_TIMEOUT);
+        tokio::select! {
+            result = &mut run => Some(result),
+            started = timeout_at(start_by, wait_for_scope(ops, unit)) => {
+                if started.is_ok() {
+                    // systemd owns the scope. Suspension can stop it independently
+                    // of the launcher, which still owns the update slot.
+                    drop(account);
+                    drop(config);
+                    Some(run.await)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    if let Some(outcome) = outcome {
+        return outcome;
+    }
+    *unsettled = true;
+    stop_transient_unit(ops.runner.as_ref(), unit, Instant::now() + cleanup_timeout)
+        .await
+        .map_err(config_error)?;
+    *unsettled = false;
+    Err(timed_out())
 }
 
 pub(super) async fn wait_for_scope(ops: &Operations, unit: &str) {

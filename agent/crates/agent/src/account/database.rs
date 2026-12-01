@@ -74,6 +74,13 @@ struct Entries {
 pub(super) struct Snapshot([Entries; PATHS.len()]);
 
 impl Snapshot {
+    pub(super) fn set_shadow_expiry(&mut self, expiry: Option<i64>) -> io::Result<()> {
+        for row in &mut self.0[1].rows {
+            replace_expiry(&mut row.bytes, expiry)?;
+        }
+        Ok(())
+    }
+
     // The caller holds the Unix database locks through capture, journal
     // publication and removal.
     pub(super) fn capture(fs: &FsRoot, user: &str, owner: Owner) -> io::Result<Self> {
@@ -641,6 +648,11 @@ pub(super) fn write_expiry(
         .iter_mut()
         .find(|row| field(row, 0) == Some(user.as_bytes()))
         .ok_or_else(|| io::Error::other("local shadow entry disappeared"))?;
+    replace_expiry(row, expiry)?;
+    db.write_before_rename(fs, path, &rows, before_rename)
+}
+
+fn replace_expiry(row: &mut Vec<u8>, expiry: Option<i64>) -> io::Result<()> {
     let mut fields: Vec<_> = row.split(|&byte| byte == b':').collect();
     let expiry = expiry.map_or_else(String::new, |day| day.to_string());
     let field = fields
@@ -648,7 +660,7 @@ pub(super) fn write_expiry(
         .ok_or_else(|| io::Error::other("invalid local shadow expiry"))?;
     *field = expiry.as_bytes();
     *row = fields.join(&b':');
-    db.write_before_rename(fs, path, &rows, before_rename)
+    Ok(())
 }
 
 pub(super) fn sync(fs: &FsRoot, path: &str) -> io::Result<()> {

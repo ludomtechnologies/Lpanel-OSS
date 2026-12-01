@@ -50,9 +50,12 @@ use crate::{
 mod app_tree;
 pub(crate) use app_tree::WordPressTree;
 mod php_switch;
+mod php_unit;
 pub(crate) mod queue;
 mod rebuild_php;
 mod unix_listener;
+
+pub(crate) use php_unit::{PHP_SERVICE_TIMEOUT, ensure_php_stop_policy};
 
 pub(crate) use php_switch::fastcgi_probe;
 #[cfg(test)]
@@ -70,6 +73,7 @@ const LOGIN_EXPIRY_JOURNAL_VERSION: u32 = 7;
 const SITE_DOCROOT_JOURNAL_VERSION: u32 = 8;
 const TOOL_LINK_JOURNAL_VERSION: u32 = 9;
 const APP_JOURNAL_VERSION: u32 = 10;
+const LOCKED_DELETION_JOURNAL_VERSION: u32 = 11;
 const RESTORED_CONFIG_TEST: &str = "restored config test";
 pub(crate) const NGINX_PROBE_CONFIG: &str = "/etc/nginx/lpanel/nginx-probe.conf";
 pub(crate) const NGINX_PROBE_SOCKET: &str = "/run/lpanel-nginx/probe.sock";
@@ -245,6 +249,8 @@ pub enum ConfigError {
     ServiceInactive(String),
     #[error("PHP-FPM destination {0} must be persistently enabled at boot")]
     PhpDestinationDisabled(String),
+    #[error("PHP-FPM unit {0} does not have the managed stop policy")]
+    PhpStopPolicy(String),
     #[error("PHP-FPM master for {0} did not confirm re-execution")]
     PhpReloadUnconfirmed(String),
     #[error("nginx did not serve the expected generation before the deadline")]
@@ -843,7 +849,8 @@ impl Journal {
             | ACCOUNT_DELETION_JOURNAL_VERSION
             | SITE_DOCROOT_JOURNAL_VERSION
             | TOOL_LINK_JOURNAL_VERSION
-            | APP_JOURNAL_VERSION => {
+            | APP_JOURNAL_VERSION
+            | LOCKED_DELETION_JOURNAL_VERSION => {
                 self.reloads_started.is_some()
                     && self.validators.is_some()
                     && self.services.is_some()
@@ -862,14 +869,24 @@ impl Journal {
             || has_expiry
                 != matches!(
                     self.version,
-                    LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION | LOGIN_EXPIRY_JOURNAL_VERSION
+                    LEGACY_LOGIN_EXPIRY_JOURNAL_VERSION
+                        | LOGIN_EXPIRY_JOURNAL_VERSION
+                        | LOCKED_DELETION_JOURNAL_VERSION
                 )
-            || self.expiry_write.is_some() != (self.version == LOGIN_EXPIRY_JOURNAL_VERSION)
+            || self.expiry_write.is_some()
+                != matches!(
+                    self.version,
+                    LOGIN_EXPIRY_JOURNAL_VERSION | LOCKED_DELETION_JOURNAL_VERSION
+                )
             || (self.phase == Phase::Staged
                 && self
                     .expiry_write
                     .is_some_and(|progress| progress != ExpiryWrite::Pending))
-            || has_deletion != (self.version == ACCOUNT_DELETION_JOURNAL_VERSION)
+            || has_deletion
+                != matches!(
+                    self.version,
+                    ACCOUNT_DELETION_JOURNAL_VERSION | LOCKED_DELETION_JOURNAL_VERSION
+                )
             || has_site != (self.version == SITE_DOCROOT_JOURNAL_VERSION)
             || self.app_publication.is_some() != (self.version == APP_JOURNAL_VERSION)
             || (self.app_publication_started
@@ -917,6 +934,9 @@ impl Journal {
         }
         if let Some(deletion) = &self.account_deletion {
             deletion.validate()?;
+            if let Some(expiry) = &self.login_expiry {
+                deletion.validate_expiry(expiry)?;
+            }
             if deletion.has_snapshot() && matches!(self.phase, Phase::Staged | Phase::Applied)
                 || !deletion.has_snapshot() && self.phase == Phase::Committed
             {
@@ -1738,6 +1758,9 @@ impl ConfigTxn {
             Ok::<_, ConfigError>((journal, files))
         })
         .await??;
+        for service in journal.services.iter().flatten() {
+            ensure_php_stop_policy(&fs, runner, &service.unit, deadline).await?;
+        }
         let site_transaction = journal.is_site_transaction();
         let baseline = if site_transaction {
             prepare_nginx_probe_directory(&fs)?;
@@ -2063,6 +2086,14 @@ impl ConfigTxn {
                 })
                 .await??;
             }
+            if journal.account_deletion.is_none()
+                && let Some(uid) = journal
+                    .login_expiry
+                    .as_ref()
+                    .and_then(LoginExpiry::suspended_uid)
+            {
+                account::drain_workers(runner, uid, deadline).await?;
+            }
             check_deadline(deadline)?;
             if journal.account_deletion.is_some() {
                 journal.phase = Phase::DeletingAccount;
@@ -2180,6 +2211,9 @@ impl ConfigTxn {
                     journal_error(&snapshot_path, io::Error::other("missing account deletion"))
                 })?;
                 let locks = deletion.capture(&snapshot_fs, deadline)?;
+                if let Some(expiry) = &journal.login_expiry {
+                    deletion.keep_original_expiry(expiry)?;
+                }
                 check_deadline(deadline)?;
                 journal.store(&snapshot_fs, &snapshot_path)?;
                 let result = journal
@@ -2201,7 +2235,8 @@ impl ConfigTxn {
                     ));
                 }
             };
-            let completion = account_deletion_complete(&fs, &path, &journal).await;
+            let completion =
+                account_deletion_complete(&fs, &path, &journal, runner, deadline).await;
             if matches!(completion, Ok(true)) {
                 if let Err(error) = record_commit(&fs, &path, journal, finish_commit).await {
                     let mut report = RecoveryReport::default();
@@ -2415,7 +2450,11 @@ fn plan_journal(
     };
     let mut journal = Journal {
         version: if account_deletion.is_some() {
-            ACCOUNT_DELETION_JOURNAL_VERSION
+            if login_expiry.is_some() {
+                LOCKED_DELETION_JOURNAL_VERSION
+            } else {
+                ACCOUNT_DELETION_JOURNAL_VERSION
+            }
         } else if login_expiry.is_some() {
             LOGIN_EXPIRY_JOURNAL_VERSION
         } else if backups.iter().any(|backup| backup.symlink().is_some()) {
@@ -2823,6 +2862,8 @@ async fn account_deletion_complete(
     fs: &FsRoot,
     path: &Path,
     journal: &Journal,
+    runner: &dyn CommandRunner,
+    deadline: Instant,
 ) -> Result<bool, ConfigError> {
     if journal.phase != Phase::DeletingAccount {
         return Ok(false);
@@ -2831,7 +2872,13 @@ async fn account_deletion_complete(
         .account_deletion
         .as_ref()
         .ok_or_else(|| journal_error(path, io::Error::other("missing account deletion")))?;
-    deletion.removal_complete(fs).await
+    if !deletion.removal_complete(fs).await? {
+        return Ok(false);
+    }
+    // A job admitted just before expiry can finish changing to the account
+    // UID while the Unix records are being removed.
+    deletion.verify_workers_stopped(runner, deadline).await?;
+    Ok(true)
 }
 
 async fn record_commit(
@@ -3304,7 +3351,15 @@ async fn recover_inner(
             }
             continue;
         }
-        if account_deletion_complete(fs, path, &journal).await? {
+        if account_deletion_complete(
+            fs,
+            path,
+            &journal,
+            runner,
+            Instant::now() + crate::REQUEST_TIMEOUT,
+        )
+        .await?
+        {
             record_commit(fs, path, journal, finish_commit).await?;
             continue;
         }

@@ -65,6 +65,8 @@ struct ShadowRunner {
     interrupt_after: Mutex<Option<InterruptCommand>>,
     after_command: Mutex<Option<CommandHook>>,
     worker_probe_status: Mutex<i32>,
+    worker_calls: Mutex<Vec<(String, String, String)>>,
+    worker_running: Mutex<bool>,
 }
 
 impl CommandRunner for ShadowRunner {
@@ -73,14 +75,43 @@ impl CommandRunner for ShadowRunner {
         command: &'a Command,
     ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
         Box::pin(async move {
-            if command.program == "/usr/bin/pgrep" {
-                assert!(
-                    !self
-                        .root
-                        .join("etc/php/8.3/fpm/pool.d/lp-alice.conf")
-                        .exists()
-                );
-                let status = *self.worker_probe_status.lock().unwrap();
+            if matches!(
+                command.program.to_str(),
+                Some("/usr/bin/pgrep" | "/usr/bin/pkill")
+            ) {
+                if command.args.last() == Some(&account_owner().uid.to_string().into()) {
+                    assert!(
+                        !self
+                            .root
+                            .join("etc/php/8.3/fpm/pool.d/lp-alice.conf")
+                            .exists()
+                    );
+                }
+                let program = command.program.to_string_lossy().into_owned();
+                let shadow = fs::read_to_string(self.root.join("etc/shadow"))?;
+                let passwd = fs::read_to_string(self.root.join("etc/passwd"))?;
+                self.worker_calls
+                    .lock()
+                    .unwrap()
+                    .push((program, shadow, passwd));
+                let mut running = self.worker_running.lock().unwrap();
+                let status = if command.program == "/usr/bin/pkill" {
+                    assert_eq!(
+                        command.args,
+                        [
+                            "--signal",
+                            "TERM",
+                            "--uid",
+                            &account_owner().uid.to_string()
+                        ]
+                    );
+                    *running = false;
+                    0
+                } else if *running {
+                    0
+                } else {
+                    *self.worker_probe_status.lock().unwrap()
+                };
                 return Ok(Output {
                     status: ExitStatus::from_raw(status << 8),
                     stdout: vec![],
@@ -235,6 +266,8 @@ impl Fixture {
             interrupt_after: Mutex::new(None),
             after_command: Mutex::new(None),
             worker_probe_status: Mutex::new(1),
+            worker_calls: Mutex::new(Vec::new()),
+            worker_running: Mutex::new(false),
             fake: FakeRunner::new(codes.into_iter().map(|code| {
                 Ok(Output {
                     status: ExitStatus::from_raw(code << 8),
@@ -1033,6 +1066,35 @@ async fn bad_config_restores_the_vhost_record_and_account_expiry() {
     assert_eq!(calls[3], ["/usr/sbin/nginx", "-t"]);
     assert_eq!(calls.len(), 4);
     assert_eq!(fixture.expiry(), previous_expiry);
+}
+
+#[tokio::test]
+async fn suspension_and_deletion_lock_login_before_signalling_account_workers() {
+    for op in ["account.suspend", "account.delete"] {
+        let fixture = Fixture::new([0]);
+        fixture.create().await;
+        *fixture.runner.worker_running.lock().unwrap() = true;
+
+        let reply = fixture.call(op, json!({"user": "alice"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let calls = fixture.runner.worker_calls.lock().unwrap();
+        let (program, shadow, passwd) = calls
+            .iter()
+            .find(|call| call.0 == "/usr/bin/pkill")
+            .unwrap();
+        assert_eq!(program, "/usr/bin/pkill");
+        assert_eq!(*shadow, shadow_line("1"));
+        assert!(passwd.lines().any(|line| line.starts_with("alice:")));
+        let (program, shadow, passwd) = calls.last().unwrap();
+        assert_eq!(program, "/usr/bin/pgrep");
+        if op == "account.delete" {
+            assert!(shadow.is_empty());
+            assert!(!passwd.lines().any(|line| line.starts_with("alice:")));
+        } else {
+            assert_eq!(*shadow, shadow_line("1"));
+            assert!(passwd.lines().any(|line| line.starts_with("alice:")));
+        }
+    }
 }
 
 #[tokio::test]
@@ -2186,6 +2248,7 @@ async fn quota_retry_and_deletion_preserve_quota_when_worker_state_is_unknown() 
     .unwrap_err();
     assert!(matches!(probe_error.code, ErrorCode::CommandFailed));
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_some());
+    assert_eq!(fixture.expiry(), shadow_line(""));
     *fixture.runner.worker_probe_status.lock().unwrap() = 1;
     assert_eq!(
         dispatch_with_quota(

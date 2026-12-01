@@ -32,7 +32,8 @@ function edit(plan?: Plan) {
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
-        max_sites: plan.max_sites, max_databases: plan.max_databases, is_public: plan.is_public,
+        max_sites: plan.max_sites, max_databases: plan.max_databases,
+        max_db_user_connections: plan.max_db_user_connections, is_public: plan.is_public,
         featureLines: plan.features.join('\n'),
       },
     }
@@ -42,7 +43,8 @@ function edit(plan?: Plan) {
     id: null,
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
-      disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, featureLines: '', is_public: false,
+      disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+      max_db_user_connections: 20, featureLines: '', is_public: false,
     },
   }
 }
@@ -141,6 +143,7 @@ function saveOrder() {
           <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
+          <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
         <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>

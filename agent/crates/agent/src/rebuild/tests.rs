@@ -126,6 +126,28 @@ fn desired(suspended: bool) -> Value {
     })
 }
 
+#[test]
+fn preview_updates_the_installed_managed_phpmyadmin_pool() {
+    let fixture = Fixture::new(false);
+    fixture.seed_current_configs(false);
+    fixture.write("/usr/sbin/php-fpm8.3", b"fake binary");
+    let pool = "/etc/php/8.3/fpm/pool.d/lpanel-pma.conf";
+    fixture.write(
+        pool,
+        crate::phpmyadmin::POOL.replace("pm.max_children = 16", "pm.max_children = 4"),
+    );
+    let tool = fixture.path("/opt/lpanel/tools/phpmyadmin");
+    fs::create_dir_all(&tool).unwrap();
+    symlink("5.2.3", tool.join("current")).unwrap();
+    let result = fixture.plan(desired(false)).unwrap();
+    assert_eq!(result["change"], json!([pool]));
+    assert!(
+        fs::read_to_string(fixture.path(pool))
+            .unwrap()
+            .contains("pm.max_children = 4")
+    );
+}
+
 #[tokio::test]
 async fn expired_rebuild_cannot_apply_after_waiting_for_config_lock() {
     let fixture = Fixture::new(false);

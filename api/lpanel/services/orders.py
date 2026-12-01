@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from secrets import compare_digest, token_hex
 from typing import Literal
@@ -32,6 +32,7 @@ from lpanel.models import (
 from lpanel.services import (
     accounts,
     auth,
+    hosted_config,
     jobs,
     mailer,
     plans,
@@ -593,7 +594,7 @@ def _confirmed_client(db: Session, order: Order) -> User:
 
 def _approve_upgrade(
     db: Session, order: Order, note: str | None, user_id: int | None, ip: str | None
-) -> Job:
+) -> tuple[Job, bool]:
     target = db.execute(
         _account_plan_query(order.user_id).where(Account.id == order.upgrade_account_id)
     ).one_or_none()
@@ -635,7 +636,6 @@ def _approve_upgrade(
             "This upgrade is no longer eligible. Reject this order so the client can review new options."
         )
 
-    # Plan assignment is a database-only operation, as in admin account edits.
     # Commit the account, order, and job receipt together.
     account.plan_id = plan.id
     order.status = "provisioned"
@@ -660,7 +660,7 @@ def _approve_upgrade(
     db.add(job)
     db.flush()
     audit(db, "job.ok", f"job:{job.id}", user_id=user_id, ip=ip)
-    return job
+    return job, current.max_db_user_connections != plan.max_db_user_connections
 
 
 def approve(
@@ -672,57 +672,90 @@ def approve(
     ip: str | None,
     *,
     settings: Settings,
+    agent: AgentClient,
+    database_path: Path,
     primary_domain: str | None = None,
     authorize_provisioning: Callable[[], None],
 ) -> Job:
-    with write_transaction(db):
-        order = _reviewed_order(db, order_id, revision)
-        if order.status not in ("pending", "failed"):
-            raise OrderConflict("This order has already been decided.")
-        if primary_domain is not None and (
-            order.status != "failed" or order.upgrade_account_id is not None
-        ):
-            raise OrderConflict("Only a failed hosting order's domain can be edited.")
-        user = _confirmed_client(db, order)
-        if order.plan_id is None:
-            raise OrderConflict("The order's plan no longer exists.")
-        if order.upgrade_account_id is not None:
-            return _approve_upgrade(db, order, note, user_id, ip)
-        authorize_provisioning()
-        assert user.email is not None
-        details: dict[str, object] | None = None
-        if order.status == "failed":
-            request = _failed_request(db, order).model_copy(
-                update={"approver_id": user_id, "ip": ip}
-            )
-            if primary_domain is not None:
-                if not _can_abandon_provisioning(db, request):
-                    raise OrderConflict(
-                        "Resume provisioning with the original domain to reconcile the account."
-                    )
-                domain = _available_primary_domain(
-                    db, order.user_id, primary_domain, settings
+    with db.begin():
+        upgrade_account_id = db.scalar(
+            select(Order.upgrade_account_id).where(Order.id == order_id)
+        )
+    with (
+        hosted_config.lock(db, database_path, rebuild=True)
+        if upgrade_account_id is not None
+        else nullcontext()
+    ):
+        with write_transaction(db):
+            order = _reviewed_order(db, order_id, revision)
+            if order.status not in ("pending", "failed"):
+                raise OrderConflict("This order has already been decided.")
+            if primary_domain is not None and (
+                order.status != "failed" or order.upgrade_account_id is not None
+            ):
+                raise OrderConflict(
+                    "Only a failed hosting order's domain can be edited."
                 )
-                details = {
-                    "previous_domain": order.primary_domain,
-                    "primary_domain": domain,
-                }
-                order.primary_domain = domain
-            action = "order.retry"
-            if note is None:
-                note = order.admin_note
-        else:
-            request = ProvisionRequest(
-                order_id=order.id,
-                approver_id=user_id,
-                ip=ip,
-                username=_account_name(db, user.email),
+            user = _confirmed_client(db, order)
+            if order.plan_id is None:
+                raise OrderConflict("The order's plan no longer exists.")
+            if order.upgrade_account_id is None:
+                authorize_provisioning()
+                return _approve_hosting(
+                    db, order, user, note, user_id, ip, settings, primary_domain
+                )
+            job, limit_changed = _approve_upgrade(db, order, note, user_id, ip)
+        if limit_changed:
+            accounts.apply_database_connection_limits(
+                db, agent, Account.id == job.account_id
             )
-            action = "order.approve"
-        order.status = "approved"
-        order.provision_error = None
-        _record_decision(db, order, action, note, user_id, ip, details=details)
-        return jobs.enqueue(db, PROVISION, request.model_dump(), user_id=user_id, ip=ip)
+    return job
+
+
+def _approve_hosting(
+    db: Session,
+    order: Order,
+    user: User,
+    note: str | None,
+    user_id: int | None,
+    ip: str | None,
+    settings: Settings,
+    primary_domain: str | None,
+) -> Job:
+    assert user.email is not None
+    details: dict[str, object] | None = None
+    if order.status == "failed":
+        request = _failed_request(db, order).model_copy(
+            update={"approver_id": user_id, "ip": ip}
+        )
+        if primary_domain is not None:
+            if not _can_abandon_provisioning(db, request):
+                raise OrderConflict(
+                    "Resume provisioning with the original domain to reconcile the account."
+                )
+            domain = _available_primary_domain(
+                db, order.user_id, primary_domain, settings
+            )
+            details = {
+                "previous_domain": order.primary_domain,
+                "primary_domain": domain,
+            }
+            order.primary_domain = domain
+        action = "order.retry"
+        if note is None:
+            note = order.admin_note
+    else:
+        request = ProvisionRequest(
+            order_id=order.id,
+            approver_id=user_id,
+            ip=ip,
+            username=_account_name(db, user.email),
+        )
+        action = "order.approve"
+    order.status = "approved"
+    order.provision_error = None
+    _record_decision(db, order, action, note, user_id, ip, details=details)
+    return jobs.enqueue(db, PROVISION, request.model_dump(), user_id=user_id, ip=ip)
 
 
 def _failed_request(db: Session, order: Order) -> ProvisionRequest:

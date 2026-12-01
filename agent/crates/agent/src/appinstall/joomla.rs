@@ -452,7 +452,7 @@ pub(super) async fn restore_database(
     }
     let options = workspace.path(DB_OPTIONS).map_err(fs_error)?;
     pending
-        .run_scoped(
+        .run_recovery_scope(
             ops,
             ScopedCommand {
                 workdir: Path::new("/"),

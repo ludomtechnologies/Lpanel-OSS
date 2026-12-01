@@ -54,8 +54,14 @@ def launch(
 
 @router.get("/api/internal/phpmyadmin/session", include_in_schema=False)
 def authorize(current: Authenticated) -> Response:
-    binding = phpmyadmin.session_binding(current[0])
-    return Response(status_code=204, headers={"X-Lpanel-Pma-Session": binding})
+    session, user = current
+    return Response(
+        status_code=204,
+        headers={
+            "X-Lpanel-Pma-Session": phpmyadmin.session_binding(session),
+            "X-Lpanel-Pma-User": str(user.id),
+        },
+    )
 
 
 class ExchangeRequest(BaseModel):

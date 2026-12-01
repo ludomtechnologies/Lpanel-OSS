@@ -20,14 +20,11 @@ use lpanel_proto::{
 use nix::fcntl::Flock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::{
-    task::spawn_blocking,
-    time::{Instant, timeout_at},
-};
+use tokio::{task::spawn_blocking, time::Instant};
 
 use super::{
     Pending, ScopedCommand, VENDOR_DOWNLOAD_OWNER, check_deadline, fs_error,
-    schedule::{self, schedule_busy},
+    schedule::{self, LaunchLocks, run_scope, schedule_busy},
     state::Installed,
 };
 use crate::{
@@ -46,7 +43,6 @@ pub(super) use recovery::UpdateRecord;
 
 const WP: &str = "/opt/lpanel/tools/bin/wp";
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
-const SCOPE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SCOPE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEAR_CORE_LOCK: &str = r#"
@@ -496,7 +492,7 @@ impl Update<'_> {
     async fn run_wp(&mut self, argv: Vec<OsString>) -> Result<Output, ResponseError> {
         let launch = self.take_launch(self.deadline).await?;
         let command = wp_command(&self.workdir, &self.home, self.site.owner, argv);
-        run_phase(
+        run_scope(
             command,
             self.ops,
             self.unit,
@@ -516,7 +512,7 @@ impl Update<'_> {
         command: ScopedCommand<'static>,
     ) -> Result<Output, ResponseError> {
         let launch = self.take_launch(self.deadline).await?;
-        run_phase(
+        run_scope(
             command,
             self.ops,
             self.unit,
@@ -609,57 +605,6 @@ fn wp_command<'a>(
         memory: 256,
         cleanup_timeout: SCOPE_CLEANUP_TIMEOUT,
     }
-}
-
-struct LaunchLocks {
-    account: Flock<File>,
-    config: Option<Flock<File>>,
-}
-
-async fn run_phase(
-    command: ScopedCommand<'_>,
-    ops: &Operations,
-    unit: &str,
-    user: &str,
-    deadline: Instant,
-    locks: LaunchLocks,
-    unsettled: &mut bool,
-) -> Result<Output, ResponseError> {
-    // If a lifecycle operation is already waiting, do not start another scope.
-    drop(schedule::lock_launch_intent(&ops.fs, user).map_err(schedule_busy)?);
-    let LaunchLocks { account, config } = locks;
-    let outcome = {
-        let run = command.run(ops, deadline, unit, unsettled);
-        tokio::pin!(run);
-        let start_by = deadline.min(Instant::now() + SCOPE_START_TIMEOUT);
-        tokio::select! {
-            result = &mut run => Some(result),
-            started = timeout_at(start_by, schedule::wait_for_scope(ops, unit)) => {
-                if started.is_ok() {
-                    // systemd owns the scope. Suspension can stop it independently
-                    // of the launcher, which still owns the update slot.
-                    drop(account);
-                    drop(config);
-                    Some(run.await)
-                } else {
-                    None
-                }
-            }
-        }
-    };
-    if let Some(outcome) = outcome {
-        return outcome;
-    }
-    *unsettled = true;
-    stop_transient_unit(
-        ops.runner.as_ref(),
-        unit,
-        Instant::now() + SCOPE_CLEANUP_TIMEOUT,
-    )
-    .await
-    .map_err(config_error)?;
-    *unsettled = false;
-    Err(timed_out())
 }
 
 pub(super) async fn interrupt(
@@ -770,7 +715,7 @@ async fn recover_update(
         record.needs_repair = false;
         record.store(fs, user)?;
         let mut unsettled = false;
-        let result = run_phase(
+        let result = run_scope(
             command,
             ops,
             &unit,

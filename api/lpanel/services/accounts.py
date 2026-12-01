@@ -12,6 +12,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import ScalarSelect
 
 from lpanel.agent import (
@@ -116,6 +117,39 @@ def _next_account_id(db: Session) -> int:
         .values(last_id=func.max(AccountIdSequence.last_id, highest_existing_id) + 1)
         .returning(AccountIdSequence.last_id)
     ).one()
+
+
+def apply_database_connection_limits(
+    db: Session, agent: AgentClient, *filters: ColumnElement[bool]
+) -> None:
+    with db.begin():
+        # The agent also owns quick-app logins without a SQLite database row.
+        limits = db.execute(
+            select(Account.username, Plan.max_db_user_connections)
+            .join(Plan, Plan.id == Account.plan_id)
+            .where(
+                Account.deletion_pending.is_(False),
+                *filters,
+            )
+            .order_by(Account.id)
+        ).all()
+    if not limits:
+        return
+
+    async def apply() -> None:
+        for user, limit in limits:
+            params = {"user": user, "max_user_connections": limit}
+            with hosted_config.dispatch(db, agent.timeout) as deadline:
+                result = await agent.call(
+                    "db.set_connection_limit",
+                    {**params, "dispatch_deadline_ns": deadline},
+                )
+                if result != params:
+                    raise AgentProtocolError(
+                        "Agent did not confirm the database connection limit."
+                    )
+
+    asyncio.run(apply())
 
 
 @contextmanager
@@ -334,27 +368,38 @@ def update(
     db: Session,
     account_id: int,
     *,
+    agent: AgentClient,
     database_path: Path,
     plan_id: int,
     user_id: int,
     ip: str,
 ) -> Account:
-    with lock_existing(db, database_path, account_id), write_transaction(db):
-        account = get(db, account_id)
-        require_available(account)
-        plan = _get_plan(db, plan_id)
-        previous_plan_id = account.plan_id
-        # The agent applies the OS quota at provisioning. There is no quota update RPC.
-        account.plan_id = plan.id
-        audit(
-            db,
-            "account.update",
-            f"account:{account.id}",
-            user_id=user_id,
-            ip=ip,
-            details={"previous_plan_id": previous_plan_id, "plan_id": plan.id},
-        )
-        return account
+    with (
+        hosted_config.lock(db, database_path),
+        lock_existing(db, database_path, account_id),
+    ):
+        with write_transaction(db):
+            account = get(db, account_id)
+            require_available(account)
+            plan = _get_plan(db, plan_id)
+            previous_plan_id = account.plan_id
+            previous_plan = _get_plan(db, previous_plan_id)
+            account.plan_id = plan.id
+            audit(
+                db,
+                "account.update",
+                f"account:{account.id}",
+                user_id=user_id,
+                ip=ip,
+                details={"previous_plan_id": previous_plan_id, "plan_id": plan.id},
+            )
+        # An explicit reapplication also lets callers retry a lost agent reply.
+        if (
+            previous_plan_id == plan.id
+            or previous_plan.max_db_user_connections != plan.max_db_user_connections
+        ):
+            apply_database_connection_limits(db, agent, Account.id == account_id)
+    return account
 
 
 def delete(
