@@ -1,0 +1,303 @@
+//! Hosted-site ACME issuance. The caller supplies the names of a verified site
+//! and owns the separate decision to install the resulting certificate.
+
+use std::{
+    collections::BTreeSet,
+    env,
+    future::Future,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    pin::Pin,
+};
+
+use data_encoding::HEXLOWER;
+use instant_acme::{
+    Account, AccountBuilder, AuthorizationStatus, ChallengeType, Identifier, Key, LetsEncrypt,
+    NewOrder, Order, OrderStatus, RetryPolicy,
+};
+use lpanel_proto::{ResponseError, validate};
+use nix::{
+    fcntl::{Flock, FlockArg},
+    unistd::{getegid, geteuid},
+};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair, PublicKeyData};
+use ring::digest::{SHA256, digest};
+use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use thiserror::Error;
+use tokio::{
+    sync::OnceCell,
+    time::{Instant, timeout_at},
+};
+use x509_parser::{extensions::GeneralName, pem::parse_x509_pem};
+use zeroize::Zeroizing;
+
+pub use crate::fs_root::acme::StagedCertificate;
+use crate::fs_root::{FsRoot, Owner, acme::HttpChallenges};
+
+const ACCOUNT_DIR: &str = "/var/lib/lpanel-agent/acme/accounts";
+const MAX_ACCOUNT_KEY_BYTES: u64 = 1024;
+const DEFAULT_DIRECTORY: LetsEncrypt = if cfg!(any(test, debug_assertions)) {
+    LetsEncrypt::Staging
+} else {
+    LetsEncrypt::Production
+};
+
+pub trait AcmeIssuer: Send + Sync {
+    fn issue<'a>(
+        &'a self,
+        domains: &'a [String],
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedCertificate, AcmeError>> + Send + 'a>>;
+}
+
+pub struct InstantAcme {
+    fs: FsRoot,
+    directory_url: String,
+    account: OnceCell<Account>,
+}
+
+#[derive(Debug, Error)]
+pub enum AcmeError {
+    #[error("ACME directory configuration is invalid")]
+    Directory,
+    #[error("invalid ACME certificate names: {}", .0.message)]
+    Names(ResponseError),
+    #[error("ACME certificate issuance timed out")]
+    Timeout,
+    #[error("ACME filesystem operation failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("ACME request failed: {0}")]
+    Protocol(#[from] instant_acme::Error),
+    #[error("ACME server did not authorize the requested names")]
+    Authorization,
+    #[error("ACME server did not provide an HTTP-01 challenge")]
+    Challenge,
+    #[error("could not generate certificate key or CSR: {0}")]
+    Csr(#[from] rcgen::Error),
+    #[error("issued certificate does not match the requested names and key")]
+    Certificate,
+}
+
+impl InstantAcme {
+    /// Set `LPANEL_ACME_DIRECTORY_URL` to override the default HTTPS directory.
+    pub fn from_env(fs: FsRoot) -> Result<Self, AcmeError> {
+        let directory_url = match env::var("LPANEL_ACME_DIRECTORY_URL") {
+            Ok(value) => value,
+            Err(env::VarError::NotPresent) => DEFAULT_DIRECTORY.url().to_owned(),
+            Err(env::VarError::NotUnicode(_)) => return Err(AcmeError::Directory),
+        };
+        Self::new(fs, directory_url)
+    }
+
+    fn new(fs: FsRoot, directory_url: String) -> Result<Self, AcmeError> {
+        if !directory_url.starts_with("https://") || directory_url.len() == "https://".len() {
+            return Err(AcmeError::Directory);
+        }
+        Ok(Self {
+            fs,
+            directory_url,
+            account: OnceCell::new(),
+        })
+    }
+
+    fn account_key(&self) -> Result<PrivatePkcs8KeyDer<'static>, AcmeError> {
+        let directory = self.fs.durable_private_directory(Path::new(ACCOUNT_DIR))?;
+        let lock = Flock::lock(directory, FlockArg::LockExclusive)
+            .map_err(|(_, error)| io::Error::from(error))?;
+        let directory_id = HEXLOWER.encode(digest(&SHA256, self.directory_url.as_bytes()).as_ref());
+        let path = Path::new(ACCOUNT_DIR).join(format!("{directory_id}.pk8"));
+        match self.fs.open_trusted_file(&path, 0o177) {
+            Ok(file) => {
+                if file.metadata()?.mode() & 0o7777 != 0o600 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "ACME account key must have mode 0600",
+                    )
+                    .into());
+                }
+                let mut bytes = Zeroizing::new(Vec::new());
+                file.take(MAX_ACCOUNT_KEY_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_ACCOUNT_KEY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ACME account key exceeds size limit",
+                    )
+                    .into());
+                }
+                // A previous write may have published the key before its parent sync failed.
+                lock.sync_all()?;
+                Ok(std::mem::take(&mut *bytes).into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (_, key) = Key::generate_pkcs8()?;
+                self.fs.write_atomic(
+                    path,
+                    key.secret_pkcs8_der(),
+                    0o600,
+                    Owner {
+                        uid: geteuid().as_raw(),
+                        gid: getegid().as_raw(),
+                    },
+                )?;
+                Ok(key)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn issue_with(
+        &self,
+        names: BTreeSet<String>,
+        deadline: Instant,
+        builder: impl FnOnce() -> Result<AccountBuilder, instant_acme::Error>,
+    ) -> Result<StagedCertificate, AcmeError> {
+        if Instant::now() >= deadline {
+            return Err(AcmeError::Timeout);
+        }
+        timeout_at(deadline, async {
+            let mut challenges = self.fs.http_challenges()?;
+            let account = self
+                .account
+                .get_or_try_init(|| async {
+                    let builder = builder()?;
+                    // Persist before registration so a retry uses the same account
+                    // even if the registration response or the agent is lost.
+                    let pkcs8 = self.account_key()?;
+                    let key = Key::from_pkcs8_der(pkcs8.clone_key())?;
+                    let (account, _) = builder
+                        .create_from_key(
+                            (key, PrivateKeyDer::Pkcs8(pkcs8)),
+                            self.directory_url.clone(),
+                        )
+                        .await?;
+                    Ok::<_, AcmeError>(account)
+                })
+                .await?;
+            let identifiers = names
+                .iter()
+                .cloned()
+                .map(Identifier::Dns)
+                .collect::<Vec<_>>();
+            let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+            let retries =
+                RetryPolicy::default().timeout(deadline.saturating_duration_since(Instant::now()));
+            let result = authorize(&mut order, &names, &mut challenges, &retries).await;
+            challenges.clear()?;
+            result?;
+
+            let key = KeyPair::generate()?;
+            let mut params = CertificateParams::new(names.iter().cloned().collect::<Vec<_>>())?;
+            params.distinguished_name = DistinguishedName::new();
+            order
+                .finalize_csr(params.serialize_request(&key)?.der())
+                .await?;
+            let chain = order.poll_certificate(&retries).await?;
+            verify_leaf(&chain, &key, &names)?;
+            let pem = Zeroizing::new(key.serialize_pem());
+            Ok(self
+                .fs
+                .stage_acme_certificate(chain.as_bytes(), pem.as_bytes())?)
+        })
+        .await
+        .map_err(|_| AcmeError::Timeout)?
+    }
+}
+
+impl AcmeIssuer for InstantAcme {
+    fn issue<'a>(
+        &'a self,
+        domains: &'a [String],
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<StagedCertificate, AcmeError>> + Send + 'a>> {
+        Box::pin(async move {
+            let names = certificate_names(domains, validate::domain)?;
+            self.issue_with(names, deadline, Account::builder).await
+        })
+    }
+}
+
+fn certificate_names(
+    domains: &[String],
+    validate_domain: impl Fn(&str) -> Result<String, ResponseError>,
+) -> Result<BTreeSet<String>, AcmeError> {
+    if domains.is_empty() {
+        return Err(AcmeError::Authorization);
+    }
+    domains
+        .iter()
+        .map(|name| validate_domain(name).map_err(AcmeError::Names))
+        .collect()
+}
+
+async fn authorize(
+    order: &mut Order,
+    names: &BTreeSet<String>,
+    challenges: &mut HttpChallenges,
+    retries: &RetryPolicy,
+) -> Result<(), AcmeError> {
+    let mut remaining = names.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let mut authorizations = order.authorizations();
+    while let Some(result) = authorizations.next().await {
+        let mut auth = result?;
+        let identifier = auth.identifier();
+        let Identifier::Dns(name) = identifier.identifier else {
+            return Err(AcmeError::Authorization);
+        };
+        if identifier.wildcard || !remaining.remove(name.as_str()) {
+            return Err(AcmeError::Authorization);
+        }
+        match auth.status {
+            AuthorizationStatus::Valid => continue,
+            AuthorizationStatus::Pending => {}
+            _ => return Err(AcmeError::Authorization),
+        }
+        let mut challenge = auth
+            .challenge(ChallengeType::Http01)
+            .ok_or(AcmeError::Challenge)?;
+        challenges.publish(&challenge.token, challenge.key_authorization().as_str())?;
+        challenge.set_ready().await?;
+    }
+    if !remaining.is_empty() {
+        return Err(AcmeError::Authorization);
+    }
+    if order.state().status != OrderStatus::Ready
+        && order.poll_ready(retries).await? != OrderStatus::Ready
+    {
+        return Err(AcmeError::Authorization);
+    }
+    Ok(())
+}
+
+fn verify_leaf(chain: &str, key: &KeyPair, names: &BTreeSet<String>) -> Result<(), AcmeError> {
+    let (_, leaf) = parse_x509_pem(chain.as_bytes()).map_err(|_| AcmeError::Certificate)?;
+    if leaf.label != "CERTIFICATE" {
+        return Err(AcmeError::Certificate);
+    }
+    let leaf = leaf.parse_x509().map_err(|_| AcmeError::Certificate)?;
+    let san = leaf
+        .subject_alternative_name()
+        .map_err(|_| AcmeError::Certificate)?
+        .ok_or(AcmeError::Certificate)?;
+    let actual_names = san
+        .value
+        .general_names
+        .iter()
+        .map(|name| match name {
+            GeneralName::DNSName(name) => Ok(*name),
+            _ => Err(AcmeError::Certificate),
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if leaf.public_key().raw != key.subject_public_key_info()
+        || !actual_names
+            .into_iter()
+            .eq(names.iter().map(String::as_str))
+    {
+        return Err(AcmeError::Certificate);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

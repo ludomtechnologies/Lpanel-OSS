@@ -147,6 +147,30 @@ install_packages >/dev/null
 grep -q python3-certbot-dns-cloudflare "$test_tmp/apt"
 if grep -q "$CLOUDFLARE_TOKEN" "$test_tmp/apt"; then exit 1; fi
 
+# Fresh panel installs keep state private before the release renderer runs.
+(
+  PREFIX="$test_tmp/fresh/opt"; VAR="$test_tmp/fresh/var"
+  ETC="$test_tmp/fresh/etc"; LOG="$test_tmp/fresh/log"
+  SERVICE_USER="$(id -un)"
+  LICENSE_TOKEN=test-license-token; SERVER_FP=test-server-fingerprint
+  PRIVATE_IPS_STR=""
+  install() {
+    local args=()
+    while (( $# )); do
+      case "$1" in
+        -o|-g) shift ;;
+        /var/cache/lpanel) args+=("$test_tmp/fresh/cache") ;;
+        *) args+=("$1") ;;
+      esac
+      shift
+    done
+    command install "${args[@]}"
+  }
+  chown() { :; }
+  setup_base >/dev/null
+  [[ "$(stat -c %a "$VAR")" == 750 && ! -e "$VAR/acme" ]]
+)
+
 # Both standalone bootstrap and installed system management use the same helpers.
 sed -n '/^# Keep these helpers/,/^store_cloudflare_token()/ { /^store_cloudflare_token()/!p; }' \
   "$ROOT/install.sh" >"$test_tmp/installer-helpers"
@@ -164,9 +188,15 @@ NGINX_PROBE_CONFIG="$test_tmp/nginx-probe.conf"
 NGINX_PROBE_DIR="$test_tmp/run/lpanel-nginx"
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
 nginx_journal="$NGINX_RENDER_JOURNAL"
-ACME_ROOT="$test_tmp/acme"; LE="$test_tmp/certs"
+ACME_ROOT="$test_tmp/acme-fs/var/lib/lpanel-acme"; LE="$test_tmp/certs"
+panel_state="${ACME_ROOT%/*}/lpanel"
 SYSTEM_SSL="$test_tmp/system-ssl"
 mkdir -p "$NGINX_DIR" "$LE" "$test_tmp/run"
+install -d -m 0755 "$test_tmp/acme-fs" "$test_tmp/acme-fs/var" "${ACME_ROOT%/*}"
+install -d -m 0750 "$panel_state"
+printf 'private panel state\n' >"$panel_state/panel.db"
+chmod 0644 "$panel_state/panel.db"
+ln -s "$test_tmp/legacy-webroot" "$panel_state/acme"
 printf '# main nginx config\nevents {}\nhttp {}\n' >"$NGINX_MAIN_CONFIG"
 chmod 0640 "$NGINX_MAIN_CONFIG"
 cp -p "$NGINX_MAIN_CONFIG" "$test_tmp/original-nginx.conf"
@@ -269,6 +299,24 @@ systemctl() {
 }
 update_postfix_tls() { :; }
 
+# Refuse an untrusted webroot before running nginx or creating a challenge directory.
+mkdir -m 0755 "$test_tmp/legacy-webroot"
+ln -s "$test_tmp/legacy-webroot" "$ACME_ROOT"
+: >"$test_tmp/services"
+if cmd_render; then exit 1; fi
+[[ -L "$ACME_ROOT" && ! -e "$test_tmp/legacy-webroot/.well-known" ]]
+[[ ! -s "$test_tmp/services" ]]
+rm -- "$ACME_ROOT"
+mkdir -m 0775 "$ACME_ROOT"
+if cmd_render; then exit 1; fi
+[[ "$(stat -c %a "$ACME_ROOT")" == 775 && ! -e "$ACME_ROOT/.well-known" ]]
+[[ ! -s "$test_tmp/services" ]]
+rmdir -- "$ACME_ROOT"
+chmod 0775 "${ACME_ROOT%/*}"
+if cmd_render; then exit 1; fi
+[[ ! -e "$ACME_ROOT" && ! -s "$test_tmp/services" ]]
+chmod 0755 "${ACME_ROOT%/*}"
+
 # Initial offline installation must not trust arbitrary client headers.
 rm "$CF_CACHE"
 DOWNLOAD_MODE=fail4
@@ -284,6 +332,7 @@ for failure in candidate live probe; do
   [[ ! -e "$default_conf" ]]
   cmp "$test_tmp/original-nginx.conf" "$NGINX_MAIN_CONFIG"
   [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
+  [[ "$(stat -c %a "$panel_state")" == 750 ]]
   if [[ "$failure" == probe ]]; then
     grep -Fxq 'systemctl stop nginx' "$test_tmp/services"
   fi
@@ -292,6 +341,16 @@ for failure in candidate live probe; do
 done
 : >"$test_tmp/services"
 cmd_render
+[[ "$(stat -c %a "$panel_state")" == 750 ]]
+[[ "$(stat -c %a "$panel_state/panel.db")" == 644 ]]
+[[ "$(readlink "$panel_state/acme")" == "$test_tmp/legacy-webroot" ]]
+[[ ! -e "$test_tmp/legacy-webroot/.well-known" ]]
+for directory in "$ACME_ROOT" "$ACME_ROOT/.well-known" "$ACME_ROOT/.well-known/acme-challenge"; do
+  [[ "$(stat -c '%u:%a' "$directory")" == "$EUID:755" ]]
+done
+for vhost in admin panel landing mail account; do
+  grep -Fxq "        root $ACME_ROOT;" "$NGINX_DIR/lpanel-$vhost.conf"
+done
 grep -Fxq 'worker_shutdown_timeout 30s;' "$NGINX_MAIN_CONFIG"
 [[ "$(stat -c %a "$NGINX_MAIN_CONFIG")" == 640 ]]
 if grep -q '^set_real_ip_from ' "$NGINX_DIR/lpanel-00-realip.conf"; then exit 1; fi
@@ -392,6 +451,7 @@ NGINX_FAIL=0
 RELOAD_FAIL=1
 if cmd_render; then exit 1; fi
 cmp "$test_tmp/good-panel" "$NGINX_DIR/lpanel-panel.conf"
+[[ "$(stat -c %a "$panel_state")" == 750 ]]
 RELOAD_FAIL=0
 cp "$NGINX_PROBE_CONFIG" "$test_tmp/good-probe"
 RELOAD_IGNORED=1
@@ -879,7 +939,7 @@ public_ip() { printf '203.0.113.10'; }
 cmd_ssl
 [[ "$(wc -l <"$test_tmp/certbot")" == 5 ]]
 [[ "$(grep -c -- --dns-cloudflare "$test_tmp/certbot")" == 4 ]]
-grep -q -- '--webroot .*--cert-name mail.example.test' "$test_tmp/certbot"
+grep -Fq -- "--webroot -w $ACME_ROOT --cert-name mail.example.test" "$test_tmp/certbot"
 grep -q -- '--cert-name example.test -d example.test -d www.example.test' "$test_tmp/certbot"
 [[ "$(grep -c -- '--deploy-hook /usr/local/sbin/lpanel-system render' "$test_tmp/certbot")" == 5 ]]
 if grep -q "$CLOUDFLARE_TOKEN" "$test_tmp/certbot"; then exit 1; fi

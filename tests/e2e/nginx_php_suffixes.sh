@@ -21,7 +21,7 @@ sed -n '/^# managed-by: lpanel$/,$p' "$snapshot" | sed \
   -e '/^    listen \[::\]:80;$/d' \
   -e "s|/home/alice/web/example.com/public_html|$test_tmp/public_html|" \
   -e "s|/var/log/nginx/domains/|$test_tmp/|" \
-  -e "s|/var/lib/lpanel/acme|$test_tmp/acme|" \
+  -e "s|/var/lib/lpanel-acme|$test_tmp/acme|" \
   -e "s|/run/php/lp-alice.sock|$test_tmp/unused-fpm.sock|" >"$test_tmp/site.conf"
 printf '%s\n' 'fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;' >"$test_tmp/fastcgi.conf"
 cat >"$test_tmp/nginx.conf" <<EOF

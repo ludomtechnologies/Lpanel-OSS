@@ -13,7 +13,7 @@ set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
 ETC=/etc/lpanel
-ACME_ROOT=/var/lib/lpanel/acme
+ACME_ROOT=/var/lib/lpanel-acme
 NGINX_DIR=/etc/nginx/conf.d
 NGINX_MAIN_CONFIG=/etc/nginx/nginx.conf
 NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
@@ -181,6 +181,26 @@ acme_block() {
         try_files \$uri =404;
     }
 EOF
+}
+
+prepare_acme_webroot() {
+  local parent="${ACME_ROOT%/*}" directory mode
+  local grandparent="${parent%/*}" fs_root
+  fs_root="${grandparent%/*}"
+  # Check parents before creating a child. nginx resolves these paths as an
+  # unprivileged worker, so each component must be trusted and traversable.
+  for directory in "${fs_root:-/}" "$grandparent" "$parent" "$ACME_ROOT" \
+      "$ACME_ROOT/.well-known" "$ACME_ROOT/.well-known/acme-challenge"; do
+    if [[ "$directory" == "$ACME_ROOT"* && ! -e "$directory" && ! -L "$directory" ]]; then
+      mkdir -m 0755 -- "$directory" || return 1
+    fi
+    if [[ -L "$directory" || ! -d "$directory" || ! -O "$directory" ]] ||
+        ! mode="$(stat -c '%a' -- "$directory")" ||
+        (( (8#$mode & 022) != 0 || (8#$mode & 001) == 0 )); then
+      printf 'Untrusted or inaccessible ACME directory: %s\n' "$directory" >&2
+      return 1
+    fi
+  done
 }
 
 tls_block() {  # tls_block CERT KEY
@@ -971,8 +991,8 @@ new_nginx_conflicts() {
 
 cmd_render() (
   lock_system_config || return 1
+  prepare_acme_webroot || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
-  install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge" || return 1
   local names=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
   local targets=() stage ranges n probe previous_socket generation conflicts
   local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state

@@ -58,7 +58,7 @@ The **account portal** (`account.sampleLpanel.com`, where admins get license key
 | Site logs | `/var/log/nginx/domains/<domain>.{access,error}.log` | root-owned directory, 0700 |
 | Hosted site certificates (agent) | `/etc/lpanel/ssl/<domain>/{fullchain,privkey}.pem` | root 0600 key |
 | System domain certificates | `/etc/letsencrypt/live/<domain>/` (certbot via `lpanel-system ssl`) | root |
-| ACME webroot (shared) | `/var/lib/lpanel/acme/.well-known/acme-challenge/` | root 0755 |
+| ACME webroot (shared) | `/var/lib/lpanel-acme/.well-known/acme-challenge/` | root 0755 |
 | Panel DB | `/var/lib/lpanel/panel.db` | `lpanel` 0600 |
 | DB backups and rollback marker | `/var/lib/lpanel-agent/update-backups/` | root 0700 directory, 0600 files |
 | Update status | `/var/lib/lpanel/update-status.json` | root 0644 |
@@ -224,12 +224,14 @@ Added in M12–M17:
 
 ## M4 — SSL for hosted sites (agent)
 
-- [ ] **T4.1 ACME client core**
+- [x] **T4.1 ACME client core**
   ACME issuance using `instant-acme` behind a trait seam, with HTTP-01 through the shared ACME webroot. The directory URL is configurable, and dev/test defaults to Let's Encrypt staging. Persist the ACME account key with mode 0600. Challenge files are written only by the agent (not tenant-writable) and removed after success or failure. Issued certificate and key go to a private staging location only; no vhost changes in this task.
+  Use `LPANEL_ACME_DIRECTORY_URL` to override the directory. Release builds default to Let's Encrypt production. The agent stores one account key per directory URL under `/var/lib/lpanel-agent/acme/accounts/` and stages verified certificate pairs under `/var/lib/lpanel-agent/acme/staging/`. The shared HTTP-01 webroot uses root-owned directories outside the API's private state tree.
   *Done when:* tests against a mock ACME server cover issuance, challenge cleanup on failure, and key file modes.
 
 - [ ] **T4.2 Certificate install**
   `ssl.issue` for a site's domain and aliases: issue via T4.1, store the key with mode 0600 and the certificate, then re-render the vhost with HTTPS inside `ConfigTxn`. Return `expires_at`. Site deletion removes the site's certificate and key.
+  Ensure existing hosted vhosts serve the current shared webroot before starting HTTP-01.
   *Done when:* tests show a failed apply rolls back to the HTTP-only vhost and leaves no new key/cert installed, plus a site-delete cleanup test.
 
 - [ ] **T4.3 Renewal**
@@ -651,3 +653,6 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T3.2 review, resolved in T3 follow-up fix) **P2 — A database request for another account can unlock a login pending account deletion.** `db.create` and `db.delete` check the caller’s account, then replay the global database journal. If the journal belongs to a deleting account and is in `CreateReady`, replay can unlock that account’s login before its cleanup worker acquires the database lock. Make replay consult the journal owner’s deletion state before enabling a login. [database.rs:148](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:148), [database.rs:183](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:183), [database.rs:283](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:283), [account.rs:597](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/account.rs:597)
 - (from T3.2 review, resolved in T3 follow-up fix) **P2 — Legacy wildcard grants can give another MariaDB principal access to a newly provisioned database.** The namespace check recognizes grants for matching local usernames and database grants whose stored pattern starts with the escaped account prefix. A pre-existing grant to another principal can match the namespace through an unescaped wildcard and pass this check. Database creation also checks the exact stored grant name, so it can proceed while that principal retains effective access. Evaluate effective database-pattern matches before provisioning. [database.rs:575](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:575), [database.rs:319](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:319), [database.rs:775](/root/LPanel/Lpanel-OSS/agent/crates/agent/src/database.rs:775), [MariaDB grant matching](https://mariadb.com/docs/server/reference/sql-statements/account-management-sql-statements/grant#database-name-wildcard-matching-order)
 - (from T3 follow-up fix) P3: downgrading to a release before per-account database journals while database work or revocation progress is pending leaves state the old agent cannot read; activation rollback should refuse or convert it.
+- (from T4.1) P3: Recover ACME challenge files and private staging directories orphaned by abrupt agent termination. Preserve challenges belonging to Certbot.
+- (from T4.1 review) P3: Reject expired leaf certificates and malformed trailing PEM before staging an ACME response.
+- (from T4.1 review fix) Existing Certbot HTTP-01 lineages with the previous webroot saved in their renewal settings need to be reconfigured for `/var/lib/lpanel-acme`.

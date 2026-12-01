@@ -1,4 +1,5 @@
 mod account;
+pub mod acme;
 pub mod command;
 pub mod config_txn;
 mod database;

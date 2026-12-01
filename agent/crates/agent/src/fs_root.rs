@@ -29,6 +29,7 @@ use nix::{
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+pub(crate) mod acme;
 mod site;
 
 pub(crate) use site::{SiteDocroot, SitePublication};

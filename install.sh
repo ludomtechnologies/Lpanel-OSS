@@ -980,7 +980,6 @@ setup_base() {
   install -d -m 0750 -o root -g "$SERVICE_USER" "$ETC"
   install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VAR"
   install -d -m 0700 -o root -g root "$VAR/backups"
-  install -d -m 0755 "$VAR/acme/.well-known/acme-challenge"
   install -d -m 0750 -o root -g "$SERVICE_USER" "$LOG"
   install -d -m 0755 /var/cache/lpanel
   store_cloudflare_token

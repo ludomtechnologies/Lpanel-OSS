@@ -15,6 +15,7 @@ new="$prefix/releases/1.2.4"
 state="$test_root/var/lpanel-agent"
 db="$test_root/var/lpanel/panel.db"
 mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,usr/local/bin,usr/local/sbin,var/lpanel,protected}
+install -d -m 0755 "$test_root/acme-fs" "$test_root/acme-fs/var" "$test_root/acme-fs/var/lib"
 cat >"$test_root/etc/lpanel.conf" <<EOF
 LPANEL_ROLE=panel
 LPANEL_DB_URL="sqlite:///$db"
@@ -63,6 +64,7 @@ STUB
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/var/log/nginx|$test_root/nginx-log|g" \
       -e "s|/var/lib/lpanel/|$test_root/var/lpanel/|g" \
+      -e "s|^ACME_ROOT=.*|ACME_ROOT=$test_root/acme-fs/var/lib/lpanel-acme|" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
@@ -223,6 +225,7 @@ backup="$(cat "$marker")"
 [[ "$(stat -c '%a' "$state/update-backups" "$marker" "$backup")" == $'700\n600\n600' ]]
 [[ "$(db_value "$backup")" == 'before update' && "$(db_value "$db")" == 'after update' ]]
 [[ "$(readlink "$prefix/current")" == "$new" ]]
+[[ -d "$test_root/acme-fs/var/lib/lpanel-acme/.well-known/acme-challenge" ]]
 [[ "$(wc -l <"$test_root/unshare.calls")" == 1 && "$(wc -l <"$test_root/nginx.calls")" == 2 ]]
 cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
 [[ "$(find "${unit%/*}" -maxdepth 1 -type f -printf '%f\n')" == 50-lpanel-probe.conf ]]
