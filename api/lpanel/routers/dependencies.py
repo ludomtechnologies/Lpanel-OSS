@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
+from lpanel.license.service import LicenseService
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services.auth import Role, find_session
@@ -18,6 +19,20 @@ CSRF_HEADER = "X-CSRF-Token"
 
 def get_settings(request: Request) -> Settings:
     return cast(Settings, request.app.state.settings)
+
+
+def get_license(request: Request) -> LicenseService:
+    return cast(LicenseService, request.app.state.license)
+
+
+class LicenseRestricted(Exception):
+    pass
+
+
+def require_license_active(request: Request) -> None:
+    status = get_license(request).status()
+    if status.state == "restricted":
+        raise LicenseRestricted(status.message)
 
 
 def get_db(request: Request) -> Iterator[Session]:

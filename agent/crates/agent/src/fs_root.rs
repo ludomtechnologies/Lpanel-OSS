@@ -402,6 +402,46 @@ impl FsRoot {
         Ok(symlink_metadata_optional(&directory_path(&parent).join(name))?.is_some())
     }
 
+    pub(crate) fn replace_from_reserved_file(
+        &self,
+        directory: &Path,
+        staged: &str,
+        destination: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let directory = self.trusted_directory(directory)?;
+        let mut file = File::from(openat(
+            &directory,
+            staged,
+            OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?);
+        let info = file.metadata()?;
+        if !info.is_file()
+            || info.uid() != geteuid().as_raw()
+            || info.mode() & 0o022 != 0
+            || info.nlink() != 1
+            || info.len() != bytes.len() as u64
+        {
+            return Err(io::Error::other("invalid reserved file"));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        renameat(&directory, staged, &directory, destination)?;
+        directory.sync_all()
+    }
+
+    pub(crate) fn quarantine_file(&self, path: &Path, suffix: &str) -> io::Result<()> {
+        let directory = self.trusted_directory(path.parent().ok_or_else(not_regular)?)?;
+        let name = path.file_name().ok_or_else(not_regular)?;
+        let mut quarantine = name.to_os_string();
+        quarantine.push(suffix);
+        match renameat(&directory, name, &directory, quarantine.as_os_str()) {
+            Ok(()) | Err(Errno::ENOENT) => directory.sync_all(),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Resolve a config entry within this root without opening its contents.
     pub(crate) fn resolved_config_path(&self, path: &Path) -> io::Result<PathBuf> {
         let path = file_path(path)?;

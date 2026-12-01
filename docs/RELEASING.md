@@ -83,7 +83,7 @@ Rotate in order: generate a new portal key without changing the signer → ship 
 5. If anything fails, it restores the DB backup, switches `current` back, restarts the old version, and the update reports failure.
 6. It keeps the last 3 releases and the last 10 DB backups.
 
-Panel updates require a valid signed token for the configured server fingerprint. A protected restriction recorded by the license checker blocks updates while an earlier token is still valid. The updater holds the agent's configuration lock through activation, and unresolved recovery guards block activation.
+Panel updates require a valid signed token for the configured server fingerprint. The privileged checker applies portal refusals and signed subscription grace when deciding whether updates are allowed. The updater holds the agent's configuration lock through activation, and unresolved recovery guards block activation. Panel releases must check the license before migration and recheck it under the license lock at the release switch. If the final check denies the switch, activation restores the existing database or removes the database that migration created.
 
 Panel DB backups and the rollback marker are stored in `/var/lib/lpanel-agent/update-backups/`. A rollback with `--restore-db` requires a backup recorded there. Panel targets must support the shared activation lock.
 

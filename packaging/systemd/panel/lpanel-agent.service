@@ -8,6 +8,7 @@ Wants=mariadb.service
 Type=simple
 User=root
 EnvironmentFile=/etc/lpanel/lpanel.conf
+EnvironmentFile=/etc/lpanel/secrets.env
 Environment=LPANEL_ALLOWED_USER=lpanel
 ExecStart=/opt/lpanel/current/bin/lpanel-agent
 RuntimeDirectory=lpanel

@@ -3,6 +3,7 @@ pub mod command;
 pub mod config_txn;
 mod database;
 pub mod fs_root;
+mod license;
 mod operations;
 mod pki;
 mod rebuild;

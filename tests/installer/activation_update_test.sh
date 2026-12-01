@@ -15,9 +15,11 @@ new="$prefix/releases/1.2.4"
 state="$test_root/var/lpanel-agent"
 db="$test_root/var/lpanel/panel.db"
 mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,usr/local/bin,usr/local/sbin,var/lpanel,protected}
+fingerprint="$(printf '%064d' 0)"
 cat >"$test_root/etc/lpanel.conf" <<EOF
 LPANEL_ROLE=panel
 LPANEL_DB_URL="sqlite:///$db"
+LPANEL_SERVER_FINGERPRINT=$fingerprint
 LPANEL_PANEL_DOMAIN=panel.example.test
 LPANEL_MAIL_HOST=mail.example.test
 LPANEL_LANDING_DOMAIN=example.test
@@ -45,6 +47,8 @@ for release in "$old" "$new"; do
       -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
       -e "s|/etc/php|$test_root/etc/php|" \
       "$ROOT/scripts/lpanel-update-lock" >"$release/scripts/lpanel-update-lock"
+  sed -e 's/time.time(), dev)/float(os.environ["ACTIVATION_TEST_TIME"]) + int(Path(token).with_name("clock-step").exists()) * 7200, dev)/' \
+    "$ROOT/scripts/lpanel-update-license" >"$release/scripts/lpanel-update-license"
   cat >"$release/venv/bin/lpanel" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -55,8 +59,19 @@ import sqlite3
 import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE IF NOT EXISTS version (name TEXT)")
     db.execute("UPDATE version SET name = 'after update'")
 PY
+if [[ -f "$ACTIVATION_TEST_ROOT/expire-during-migration" ]]; then
+  touch "$ACTIVATION_TEST_ROOT/etc/clock-step"
+fi
+if [[ -f "$ACTIVATION_TEST_ROOT/refuse-during-migration" ]]; then
+  (
+    flock -n 5
+    printf '{"state":"restricted","code":"suspended"}\n' >"$ACTIVATION_TEST_ROOT/etc/license-status.json.new"
+    mv -T "$ACTIVATION_TEST_ROOT/etc/license-status.json.new" "$ACTIVATION_TEST_ROOT/etc/license-status.json"
+  ) 5<"$ACTIVATION_TEST_ROOT/var/lpanel-agent/license"
+fi
 STUB
   sed -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/nginx/|$test_root/etc/nginx/|g" \
@@ -70,6 +85,20 @@ STUB
 done
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
+
+mkdir -p "$old/packaging/license-keys" "$new/packaging/license-keys"
+openssl genpkey -algorithm ED25519 -out "$test_root/signing.pem"
+openssl pkey -in "$test_root/signing.pem" -pubout -out "$old/packaging/license-keys/test.pem"
+cp "$old/packaging/license-keys/test.pem" "$new/packaging/license-keys/"
+encode_jws() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+issued="$(date +%s)"
+export ACTIVATION_TEST_TIME="$issued"
+header="$(printf '{"alg":"EdDSA","kid":"test"}' | encode_jws)"
+claims="$(jq -nc --arg fp "$fingerprint" --argjson iat "$issued" --argjson exp "$((issued + 3600))" \
+  '{iss:"https://account.example.test",sub:"test",plan:"lifetime",max_servers:null,status:"active",fp:$fp,iat:$iat,exp:$exp}')"
+printf '%s.%s' "$header" "$(printf '%s' "$claims" | encode_jws)" >"$test_root/message"
+signature="$(openssl pkeyutl -sign -rawin -inkey "$test_root/signing.pem" -in "$test_root/message" | encode_jws)"
+printf '%s.%s\n' "$(cat "$test_root/message")" "$signature" >"$test_root/etc/license.token"
 
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
@@ -122,10 +151,34 @@ case "$*" in
     ;&
   'reload nginx')
     cp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe" ;;
+  'stop lpanel-api')
+    if [[ -f "$ACTIVATION_TEST_ROOT/refuse-during-rollback" ]]; then
+      (
+        flock -n 5
+        printf '{"state":"restricted","code":"suspended"}\n' >"$ACTIVATION_TEST_ROOT/etc/license-status.json.new"
+        mv -T "$ACTIVATION_TEST_ROOT/etc/license-status.json.new" "$ACTIVATION_TEST_ROOT/etc/license-status.json"
+      ) 5<"$ACTIVATION_TEST_ROOT/var/lpanel-agent/license"
+    fi ;;
+  'start lpanel-api')
+    if [[ -f "$ACTIVATION_TEST_ROOT/expect-db-absent" ]]; then
+      [[ ! -e "$ACTIVATION_TEST_ROOT/var/lpanel/panel.db" ]]
+    fi ;;
   'restart lpanel-api')
     grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$ACTIVATION_TEST_ROOT/systemd/lpanel-api.service" &&
     [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]] ;;
 esac
+STUB
+cat >"$test_root/bin/mv" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == "-T $ACTIVATION_TEST_ROOT/opt/current.new $ACTIVATION_TEST_ROOT/opt/current" &&
+      "${ACTIVATION_TEST_EXPECT_LICENSE_LOCK:-}" == yes ]]; then
+  if flock -n "$ACTIVATION_TEST_ROOT/var/lpanel-agent/license" true; then
+    echo "release switched without the license lock" >&2
+    exit 1
+  fi
+fi
+exec /usr/bin/mv "$@"
 STUB
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -250,6 +303,78 @@ fi
 rm "$state/transactions/nginx.service.restart"
 [[ ! -e "$test_root/systemctl.calls" && "$(readlink "$prefix/current")" == "$old" ]]
 
+# Direct activation from the installed release must also reject an update
+# target that would install an updater without the final license check.
+mv -- "$new/scripts/lpanel-update-license" "$test_root/target-license-helper"
+if output="$(bash "$old/scripts/lpanel-activate" "$new" 2>&1)"; then
+  echo "direct activation accepted a legacy release" >&2
+  exit 1
+fi
+[[ "$output" == *'target release cannot verify the license at the release switch'* ]]
+[[ ! -e "$test_root/systemctl.calls" && "$(readlink "$prefix/current")" == "$old" ]]
+mv -- "$test_root/target-license-helper" "$new/scripts/lpanel-update-license"
+
+assert_license_denied_at_switch() {
+  local result=0
+  : >"$test_root/systemctl.calls"
+  activate "$new" 5<&- || result=$?
+  [[ $result == 11 ]]
+  [[ "$(readlink "$prefix/current")" == "$old" && ! -e "$prefix/previous" ]]
+  [[ "$(db_value "$db")" == 'before update' ]]
+  [[ "$(cat "$test_root/systemctl.calls")" == $'stop lpanel-api\nstart lpanel-api' ]]
+}
+
+# An in-flight refresh has no refusal file yet. Activation must leave the
+# original release and DB in place without restarting the agent mid-refresh.
+mkdir -m 0700 "$state/license"
+(
+  flock -n 5
+  result=0
+  activate "$new" 5<&- || result=$?
+  [[ $result == 11 && ! -s "$test_root/systemctl.calls" ]]
+  [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+) 5<"$state/license"
+
+# A refresh that publishes during migrations must also block the switch.
+touch "$test_root/refuse-during-migration"
+assert_license_denied_at_switch
+[[ -f "$test_root/etc/license-status.json" ]]
+rm "$test_root/refuse-during-migration" "$test_root/etc/license-status.json"
+: >"$test_root/systemctl.calls"
+
+# A refusal before migration leaves the DB and services alone.
+printf '{"state":"restricted","code":"suspended"}\n' >"$test_root/etc/license-status.json"
+result=0
+activate "$new" || result=$?
+[[ $result == 11 && ! -s "$test_root/systemctl.calls" ]]
+[[ "$(db_value "$db")" == 'before update' ]]
+rm "$test_root/etc/license-status.json"
+
+# An update starting without a DB can migrate, but must restore its absence
+# before restarting the old API if authorization changes at the switch.
+mv -- "$db" "$db.saved"
+touch "$test_root/refuse-during-migration" "$test_root/expect-db-absent"
+result=0
+activate "$new" || result=$?
+[[ $result == 11 && -f "$test_root/etc/license-status.json" ]]
+[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$prefix/previous" ]]
+[[ ! -e "$db" ]]
+[[ "$(cat "$test_root/systemctl.calls")" == $'stop lpanel-api\nstart lpanel-api' ]]
+mv -- "$db.saved" "$db"
+rm -- "$test_root/refuse-during-migration" "$test_root/expect-db-absent" "$test_root/etc/license-status.json"
+: >"$test_root/systemctl.calls"
+
+# The installer-style invocation also rechecks the clock after migration.
+touch "$test_root/expire-during-migration"
+result=0
+activate --first-install "$new" || result=$?
+[[ $result == 11 && -f "$test_root/etc/clock-step" ]]
+[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$prefix/previous" ]]
+[[ "$(db_value "$db")" == 'before update' ]]
+[[ "$(cat "$test_root/systemctl.calls")" == $'stop lpanel-api\nstart lpanel-api' ]]
+rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
+: >"$test_root/systemctl.calls"
+
 # A unit installation failure restores the previous drop-in without
 # touching the running nginx service or starting a render.
 unit="$test_root/systemd/nginx.service.d/50-lpanel-probe.conf"
@@ -265,8 +390,9 @@ if grep -Eq '^(start|restart|reload|stop) nginx$' "$test_root/systemctl.calls"; 
 
 (
   flock -n 8
-  activate --update-lock-held "$new"
+  ACTIVATION_TEST_EXPECT_LICENSE_LOCK=yes activate --update-lock-held "$new"
 ) 8<"$state/transactions"
+flock -n "$state/license" true
 marker="$state/update-backups/last-switch-db"
 backup="$(cat "$marker")"
 [[ "${backup%/*}" == "$state/update-backups" ]]
@@ -316,6 +442,12 @@ if activate --rollback --restore-db; then
 fi
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 mv "$marker.save" "$marker"
+touch "$test_root/refuse-during-rollback"
+result=0
+activate --rollback --restore-db || result=$?
+[[ $result == 11 && "$(readlink "$prefix/current")" == "$new" ]]
+[[ "$(readlink "$prefix/previous")" == "$old" && "$(db_value "$db")" == 'after update' ]]
+rm "$test_root/refuse-during-rollback" "$test_root/etc/license-status.json"
 activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(cat "$test_root/protected/last-switch-db")" == 'preserve this file' ]]

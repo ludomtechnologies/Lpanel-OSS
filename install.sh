@@ -1019,11 +1019,6 @@ EOF
   if [[ ! -s "$ETC/secrets.env" ]]; then
     printf 'LPANEL_SECRET_KEY="%s"\n' "$(head -c 48 /dev/urandom | base64 | tr -d '\n/+=' | head -c 64)" >"$ETC/secrets.env"
   fi
-  grep -v '^LPANEL_LICENSE_KEY=' "$ETC/secrets.env" >"$ETC/secrets.env.new" || true
-  printf 'LPANEL_LICENSE_KEY="%s"\n' "$LICENSE_KEY" >>"$ETC/secrets.env.new"
-  mv -f "$ETC/secrets.env.new" "$ETC/secrets.env"
-  printf '%s\n' "$LICENSE_TOKEN" >"$ETC/license.token"
-  chown root:"$SERVICE_USER" "$ETC/license.token"; chmod 0640 "$ETC/license.token"
   chown root:"$SERVICE_USER" "$ETC/secrets.env"; chmod 0640 "$ETC/secrets.env"
 
   if [[ -n "$LPANEL_PUBKEY" ]]; then
@@ -1033,6 +1028,61 @@ EOF
   umask 022
   ok "config written to $ETC/lpanel.conf"
 }
+
+install_panel_license() {
+  # shellcheck source=scripts/lpanel-update-lock
+  . "$RELEASE_DIR/scripts/lpanel-update-lock"
+  # shellcheck source=scripts/lpanel-update-license
+  . "$RELEASE_DIR/scripts/lpanel-update-license"
+  supports_update_license "$RELEASE_DIR" || die "selected release cannot authorize the release switch"
+  lock_panel_config acquire && lock_update_license || die "could not lock panel licensing"
+  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    author_license_issue
+  elif [[ -z "${LICENSE_TOKEN:-}" ]]; then
+    # On reinstall, serialize the portal call with refresh along with the
+    # writes, so an older activation cannot clear a newer refusal.
+    license_activate
+  fi
+  publish_installer_license || die "could not publish the verified installer license"
+  exec 7<&- 8<&-
+}
+
+publish_installer_license() (
+  local work state file
+  work="$(mktemp -d "$ETC/.license-install.XXXXXX")" || exit 1
+  trap 'rm -rf -- "$work"' EXIT
+  printf '%s\n' "$LICENSE_TOKEN" >"$work/license.token" || exit 1
+  state="$(LPANEL_SERVER_FINGERPRINT="$SERVER_FP" license_decision "$REL_VERSION" \
+    "$work/license.token" "$RELEASE_DIR/packaging/license-keys" '')" || exit 1
+  [[ "$state" == active ]] || exit 1
+  LPANEL_LICENSE_TOKEN_FILE="$ETC/license.token" reserve_license_storage || exit 1
+  awk '!/^LPANEL_LICENSE_KEY=/' "$ETC/secrets.env" >"$work/secrets.env" || exit 1
+  printf 'LPANEL_LICENSE_KEY="%s"\n' "$LICENSE_KEY" >>"$work/secrets.env" || exit 1
+  printf '{"state":"active"}\n' >"$work/license-status.json" || exit 1
+  for file in license.token secrets.env license-status.json; do
+    chmod 0640 "$work/$file" && chgrp --reference="$ETC" "$work/$file" &&
+      sync -- "$work/$file" || exit 1
+    if [[ -e "$ETC/$file" || -L "$ETC/$file" ]]; then
+      [[ -f "$ETC/$file" && ! -L "$ETC/$file" ]] || exit 1
+      cp -p -- "$ETC/$file" "$work/$file.old" || exit 1
+    fi
+  done
+  if mv -fT -- "$work/license.token" "$ETC/license.token" &&
+     mv -fT -- "$work/secrets.env" "$ETC/secrets.env" &&
+     mv -fT -- "$work/license-status.json" "$ETC/license-status.json" &&
+     sync -- "$ETC"; then
+    exit 0
+  fi
+  for file in license-status.json secrets.env license.token; do
+    if [[ -f "$work/$file.old" ]]; then
+      mv -fT -- "$work/$file.old" "$ETC/$file" || exit 1
+    else
+      rm -f -- "$ETC/$file" || exit 1
+    fi
+  done
+  sync -- "$ETC"
+  exit 1
+)
 
 setup_pki() {
   info "Creating the node certificate authority (used to link Node app servers)"
@@ -1165,11 +1215,15 @@ download_and_verify() {
     die "release archive contains unsafe paths — not installing"
   fi
 
-  local dest="$PREFIX/releases/$REL_VERSION"
-  rm -rf "$dest.tmp"; install -d "$dest.tmp"
-  tar -xzf "$WORK/$REL_ASSET" -C "$dest.tmp" --strip-components=1 --no-same-owner
-  [[ -f "$dest.tmp/VERSION" && "$(cat "$dest.tmp/VERSION")" == "$REL_VERSION" ]] || die "release VERSION file does not match $REL_VERSION"
-  rm -rf "$dest"; mv "$dest.tmp" "$dest"
+  local dest="$PREFIX/releases/$REL_VERSION" staging
+  staging="$(mktemp -d "$dest.install.XXXXXX")"
+  tar -xzf "$WORK/$REL_ASSET" -C "$staging" --strip-components=1 --no-same-owner
+  [[ -f "$staging/VERSION" && "$(cat "$staging/VERSION")" == "$REL_VERSION" ]] || die "release VERSION file does not match $REL_VERSION"
+  chmod 0755 "$staging"
+  # A same-version reinstall needs a separate candidate so it can still
+  # authorize an actual release switch and roll back to the installed copy.
+  mv -nT -- "$staging" "$dest"
+  if [[ -d "$staging" ]]; then dest="$staging"; fi
   RELEASE_DIR="$dest"
   rm -rf "$WORK"
 }
@@ -1270,7 +1324,7 @@ panel_main() {
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     check_account_repo_access
     check_signing_key_trusted
-  else
+  elif [[ ! -e "$PREFIX/current" ]]; then
     license_activate
   fi
 
@@ -1278,15 +1332,16 @@ panel_main() {
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     install_docker
     account_portal_install
-    author_license_issue
     ln -sfn "$PREFIX/current/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update
   fi
+  SERVER_FP="$(server_fingerprint)"
   setup_base
   setup_pki
   setup_mariadb
   setup_postfix
   setup_nginx_base
   download_and_verify
+  install_panel_license
 
   info "Activating Lpanel $REL_VERSION"
   if ! "$RELEASE_DIR/scripts/lpanel-activate" --first-install "$RELEASE_DIR" 2>&1 | tee -a "$LOG/install.log"; then

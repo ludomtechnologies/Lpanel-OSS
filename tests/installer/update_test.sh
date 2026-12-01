@@ -26,6 +26,10 @@ sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$test_root/var/lpanel-agent|" \
     -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
     -e "s|/etc/php|$test_root/etc/php|" \
     "$ROOT/scripts/lpanel-update-lock" >"$test_root/lpanel-update-lock"
+cp "$ROOT/scripts/lpanel-update-license" "$test_root/"
+# shellcheck source=scripts/lpanel-update-license
+source "$ROOT/scripts/lpanel-update-license"
+license_decision --test-vectors "$ROOT/tests/fixtures/license_decisions.json"
 
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -125,6 +129,14 @@ assert_license_blocked() {
   jq -e '.state == "blocked"' "$status" >/dev/null
 }
 assert_license_blocked
+LPANEL_LICENSE_DEV=1 assert_license_blocked
+printf 'dev\n' >"$test_root/opt/current/VERSION"
+LPANEL_LICENSE_DEV=true assert_license_blocked
+LPANEL_LICENSE_DEV=1 bash "$test_root/update" --yes
+printf 'LPANEL_LICENSE_DEV=0\n' >>"$test_root/etc/lpanel.conf"
+printf 'LPANEL_LICENSE_DEV=1\n' >"$test_root/etc/secrets.env"
+bash "$test_root/update" --yes
+printf '1.2.3\n' >"$test_root/opt/current/VERSION"
 printf 'invalid\n' >"$token"
 assert_license_blocked
 
@@ -140,13 +152,16 @@ import time
 
 root = Path(sys.argv[1])
 now = int(time.time())
-claims = {"fp": sys.argv[2], "status": "active", "iat": now - 120, "exp": now + 3600}
+claims = {"iss": "https://account.example.test", "sub": "test", "plan": "lifetime",
+          "max_servers": None, "fp": sys.argv[2], "status": "active", "iat": now - 120, "exp": now + 3600}
 
 def encode(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
-def issue(name, overrides=None, header=None, tamper=False):
+def issue(name, overrides=None, header=None, tamper=False, omit=None):
     payload = claims | (overrides or {})
+    if omit:
+        del payload[omit]
     protected = {"alg": "EdDSA", "kid": "test"} | (header or {})
     prefix = encode(json.dumps(protected).encode()) + b"."
     message = prefix + encode(json.dumps(payload).encode())
@@ -158,7 +173,11 @@ def issue(name, overrides=None, header=None, tamper=False):
     (root / f"{name}.token").write_bytes(message + b"." + encode(sig) + b"\n")
 
 issue("valid")
+for name in ("iss", "sub", "plan", "max_servers"):
+    issue("missing-" + name, omit=name)
+issue("shortened", {"plan": "yearly", "exp_sub": now + 2400})
 issue("grace", {"plan": "yearly", "exp_sub": now - 60})
+issue("invalid-subscription", {"exp_sub": None})
 issue("expired", {"exp": now - 1})
 issue("future", {"iat": now + 60})
 issue("too-long", {"exp": now + 31 * 86400})
@@ -168,8 +187,9 @@ issue("forged", {"status": "suspended"}, tamper=True)
 issue("bad-alg", header={"alg": "none"})
 issue("unknown-key", header={"kid": "unshipped"})
 issue("unsafe-key", header={"kid": "../test"})
+issue("remote-key", header={"jku": "https://example.test/key"})
 PY
-for name in expired future too-long wrong-fingerprint suspended forged bad-alg unknown-key unsafe-key; do
+for name in expired future too-long wrong-fingerprint suspended forged bad-alg unknown-key unsafe-key remote-key invalid-subscription missing-iss missing-sub missing-plan missing-max_servers; do
   cp "$test_root/$name.token" "$token"
   assert_license_blocked
 done
@@ -186,6 +206,25 @@ assert_license_blocked
 printf 'invalid\n' >"$test_root/etc/license-status.json"
 assert_license_blocked
 rm "$test_root/etc/license-status.json"
+
+# A quarantined token cannot authorize an update, even with a clear record.
+printf '{"state":"active"}\n' >"$test_root/etc/license-status.json"
+mv "$token" "$token.refused"
+assert_license_blocked
+cp "$test_root/valid.token" "$token"
+bash "$test_root/update" --yes
+
+# A verified 402 preserves grace, including when the portal shortened the
+# subscription. Only the interval visible in the signed claims is available.
+cp "$test_root/grace.token" "$token"
+jq -n --argjson now "$(date +%s)" '{state:"restricted",code:"expired",checked_at:$now}' >"$test_root/etc/license-status.json"
+bash "$test_root/update" --yes
+cp "$test_root/shortened.token" "$token"
+bash "$test_root/update" --yes
+jq -n --argjson old "$(($(date +%s) - 1200))" '{state:"restricted",code:"expired",checked_at:$old}' >"$test_root/etc/license-status.json"
+assert_license_blocked
+rm "$test_root/etc/license-status.json"
+cp "$test_root/valid.token" "$token"
 
 # A restart holds the same flock through its systemd job, and a guard keeps
 # activation blocked even after the restart process and its lock are gone.
@@ -210,6 +249,7 @@ bash "$test_root/update" --yes --notify-ready
 [[ -f "$test_root/ready" ]]
 jq -e '.state == "up_to_date"' "$status" >/dev/null
 cp "$test_root/grace.token" "$token"
+printf '{"state":"restricted"}\n' >"$test_root/var/lpanel/license-status.json"
 bash "$test_root/update" --yes
 
 # Force publication to fail after a successful release switch and rollback.
@@ -229,6 +269,13 @@ if flock -n "$UPDATE_TEST_ROOT/var/lpanel-agent/transactions" true; then exit 1;
 if [[ "$2" == --rollback ]]; then
   ln -sfn "$UPDATE_TEST_ROOT/opt/releases/1.2.3" "$UPDATE_TEST_ROOT/opt/current"
 else
+  touch "$UPDATE_TEST_ROOT/activation.called"
+  [[ ! -e /proc/self/fd/7 ]]
+  if [[ "${UPDATE_TEST_REFUSE_AT_SWITCH:-}" == yes ]]; then
+    flock -n "$UPDATE_TEST_ROOT/var/lpanel-agent/license" true
+    exit 11
+  fi
+  cp -a "$UPDATE_TEST_ROOT/opt/current/packaging" "$2/"
   ln -sfn "$2" "$UPDATE_TEST_ROOT/opt/current"
 fi
 status="$UPDATE_TEST_ROOT/var/lpanel/update-status.json"
@@ -236,6 +283,7 @@ rm -f "$status"
 mkdir "$status"
 STUB
 chmod +x "$test_root/package/lpanel/scripts/lpanel-activate"
+cp "$ROOT/scripts/lpanel-update-license" "$test_root/package/lpanel/scripts/"
 tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
 (cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
 jq -n --arg asset "$asset" '{tag_name:"v1.2.4", assets: [$asset,"SHA256SUMS"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
@@ -249,6 +297,30 @@ fi
 [[ "$output" == *'cannot restore suspended PHP-FPM pools'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 && ! -e "$test_root/opt/releases/1.2.4" ]]
 rm "$pool_dir/lp-alice.off"
+
+# A valid token cannot authorize a release whose activator lacks the final
+# check. Even starting that activator would leave expiry during migration unchecked.
+if output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"; then
+  echo "updater accepted a legacy activator without a final license check" >&2
+  exit 1
+fi
+[[ "$output" == *'target release cannot verify the license at the release switch'* ]]
+[[ ! -e "$test_root/activation.called" && ! -e "$test_root/opt/releases/1.2.4" ]]
+[[ ! -e "$test_root/opt/releases/1.2.4.tmp" ]]
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
+jq -e '.state == "failed"' "$status" >/dev/null
+
+# A compatible activator can report a refusal at the switch, including in auto mode.
+mkdir -m 0700 "$test_root/var/lpanel-agent/license"
+sed -i '2i# lpanel-license-switch-v1' "$test_root/package/lpanel/scripts/lpanel-activate"
+tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
+(cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
+if UPDATE_TEST_RELEASE=yes UPDATE_TEST_REFUSE_AT_SWITCH=yes bash "$test_root/update" --yes; then exit 1; fi
+jq -e '.state == "blocked"' "$status" >/dev/null
+UPDATE_TEST_RELEASE=yes UPDATE_TEST_REFUSE_AT_SWITCH=yes bash "$test_root/update" --auto
+jq -e '.state == "blocked"' "$status" >/dev/null
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
+
 output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"
 [[ "$output" == *'could not publish update status (updated)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]

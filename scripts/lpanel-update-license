@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Sourced by the panel updater and activator after locking panel configuration.
+# The agent takes the same lock before checking with the portal.
+
+# Read by both sourcing scripts.
+# shellcheck disable=SC2034
+LICENSE_BLOCKED=11
+
+# Panel releases with this helper enforce licensing in their activator.
+supports_update_license() {
+  local helper="$1/scripts/lpanel-update-license" activator="$1/scripts/lpanel-activate"
+  [[ -f "$helper" && ! -L "$helper" && -f "$activator" && ! -L "$activator" ]] &&
+    grep -Fxq '# lpanel-license-switch-v1' "$activator"
+}
+
+lock_update_license() {
+  local directory="$AGENT_STATE/license"
+  private_state_dir "$AGENT_STATE" && private_state_dir "$directory" || return 1
+  exec 7<"$directory" || return 1
+  flock -n 7
+}
+
+license_allows_update() {
+  local state
+  state="$(license_decision "$1" "${LPANEL_LICENSE_TOKEN_FILE:-$ETC/license.token}" \
+    "${2:-$PREFIX/current}/packaging/license-keys" "$ETC/license-status.json")" || return 1
+  [[ "$state" == active || "$state" == grace ]]
+}
+
+license_decision() {
+  LPANEL_CHECK_FINGERPRINT="${LPANEL_SERVER_FINGERPRINT:-}" /usr/bin/python3 -I - "$@" "${LPANEL_LICENSE_DEV:-0}" <<'PY'
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+DAY = 86400
+MAX_TIMESTAMP = 253402300799
+HARD_REFUSALS = ("suspended", "unknown_key", "fingerprint_mismatch", "not_activated")
+
+
+def read_trusted(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("untrusted license file")
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversized license file")
+    return data
+
+
+def decode(segment):
+    if not re.fullmatch(rb"[A-Za-z0-9_-]+", segment):
+        raise ValueError("invalid JWS encoding")
+    decoded = base64.urlsafe_b64decode(segment + b"=" * (-len(segment) % 4))
+    if base64.urlsafe_b64encode(decoded).rstrip(b"=") != segment:
+        raise ValueError("noncanonical JWS encoding")
+    return decoded
+
+
+def json_object(data):
+    def unique_object(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError("duplicate JSON field")
+            result[name] = value
+        return result
+
+    def reject_constant(_constant):
+        raise ValueError("invalid JSON constant")
+
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                       parse_constant=reject_constant)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def parse_portal_status(record):
+    if record == {"state": "active"}:
+        return None
+    if record == {"state": "grace"}:
+        return ("offline", None)
+    code, checked_at = record.get("code"), record.get("checked_at")
+    if record.get("state") == "restricted":
+        if code in HARD_REFUSALS:
+            return (code, None)
+        if code == "expired" and type(checked_at) is int and 0 <= checked_at <= MAX_TIMESTAMP:
+            return ("expired", checked_at)
+    return ("unreadable", None)
+
+
+def decide_license(claims, portal, now, dev):
+    if dev:
+        return "active"
+    if claims is None or claims["status"] != "active" or not claims["iat"] <= now < claims["exp"]:
+        return "restricted"
+
+    end = claims.get("exp_sub")
+    if portal is not None and portal[0] != "offline":
+        code, checked_at = portal
+        if code != "expired" or checked_at is None or end is None:
+            return "restricted"
+        # Only grace visible in the signed dates can be moved to the earlier end.
+        effective_end = min(end, checked_at)
+        signed_grace = claims["exp"] - end
+        if signed_grace <= 0 or now >= effective_end + signed_grace:
+            return "restricted"
+        return "grace"
+    if (end is not None and now >= end) or (portal is not None and portal[0] == "offline"):
+        return "grace"
+    return "active"
+
+
+def read_portal_status(path):
+    if not path:
+        return None
+    try:
+        return parse_portal_status(json_object(read_trusted(path, 4096)))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        return ("unreadable", None)
+
+
+def verify_token(token, keys, fingerprint):
+    # Token paths come from root-owned lpanel.conf. Reject replacement of the
+    # configured entry even when another valid token for this server exists.
+    parent = Path(token).parent.resolve(strict=True)
+    for directory in (parent, *parent.parents):
+        info = directory.stat()
+        if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise ValueError("untrusted token directory")
+    compact = read_trusted(parent / Path(token).name, 16385).strip()
+    if len(compact) > 16384:
+        raise ValueError("oversized token")
+    header, payload, sig = compact.split(b".")
+    protected = json_object(decode(header))
+    kid = protected["kid"]
+    if (protected.keys() != {"alg", "kid"} or protected["alg"] != "EdDSA"
+            or not isinstance(kid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", kid)):
+        raise ValueError("unsupported JWS header")
+
+    pem = read_trusted(Path(keys) / (kid + ".pem"), 4096).splitlines()
+    if pem[0] != b"-----BEGIN PUBLIC KEY-----" or pem[-1] != b"-----END PUBLIC KEY-----":
+        raise ValueError("invalid public key PEM")
+    key = base64.b64decode(b"".join(pem[1:-1]), validate=True)
+    signature = decode(sig)
+    if len(key) != 44 or not key.startswith(bytes.fromhex("302a300506032b6570032100")) or len(signature) != 64:
+        raise ValueError("Ed25519 key and signature required")
+
+    # OpenSSL needs seekable input for Ed25519 verification.
+    with tempfile.TemporaryDirectory() as work:
+        key_path, message_path, sig_path = (Path(work) / name for name in ("key", "message", "signature"))
+        key_path.write_bytes(key)
+        message_path.write_bytes(header + b"." + payload)
+        sig_path.write_bytes(signature)
+        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
+                        "-inkey", key_path, "-rawin", "-in", message_path, "-sigfile", sig_path],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    claims = json_object(decode(payload))
+    required = {"iss", "sub", "fp", "plan", "status", "max_servers", "iat", "exp"}
+    if not required <= claims.keys() <= required | {"exp_sub"}:
+        raise ValueError("invalid license claims")
+    if any(not isinstance(claims[name], str) or not claims[name] for name in ("iss", "sub", "plan")):
+        raise ValueError("invalid license identity")
+    for name in ("iat", "exp", "exp_sub"):
+        if name in claims and (type(claims[name]) is not int or not 0 <= claims[name] <= MAX_TIMESTAMP):
+            raise ValueError("invalid license date")
+    servers = claims["max_servers"]
+    if (not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or claims["fp"] != fingerprint
+            or claims["status"] not in ("active", "suspended")
+            or not 0 < claims["exp"] - claims["iat"] <= 30 * DAY
+            or (servers is not None and (type(servers) is not int or servers < 0))):
+        raise ValueError("invalid license claims")
+    return claims
+
+
+if sys.argv[1] == "--test-vectors":
+    vectors = json.loads(Path(sys.argv[2]).read_text())
+    for case in vectors:
+        record = case["record"]
+        portal = parse_portal_status(record) if record is not None else None
+        actual = decide_license(case["claims"], portal, case["now"], case["dev"])
+        assert actual == case["expected"], (case["name"], actual, case["expected"])
+else:
+    version, token, keys, status_path, dev_opt_in = sys.argv[1:]
+    fingerprint = os.environ.get("LPANEL_CHECK_FINGERPRINT", "")
+    dev = version == "dev" and dev_opt_in == "1"
+    claims = None
+    portal = None
+    if not dev:
+        portal = read_portal_status(status_path)
+        try:
+            claims = verify_token(token, keys, fingerprint)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError,
+                subprocess.CalledProcessError):
+            pass
+    print(decide_license(claims, portal, time.time(), dev))
+PY
+}
+
+# Call with the license lock held. The refusal stage has allocated blocks and
+# the quarantine already has a directory entry on the token's filesystem.
+reserve_license_storage() {
+  /usr/bin/python3 -I - "$ETC" "${LPANEL_LICENSE_TOKEN_FILE:-$ETC/license.token}" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+
+def reserve(path, content, mode, group):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1):
+            raise ValueError(f"untrusted license file: {path}")
+        # Activating a release preserves live refusals and quarantined tokens.
+        # A complete staging file can be used for the next refusal.
+        if path.name != "license-status.json.next" or info.st_size == len(content):
+            return
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        temporary = Path(staged.name)
+        try:
+            if content:
+                os.posix_fallocate(staged.fileno(), 0, len(content))
+                staged.write(content)
+                staged.flush()
+            os.fchown(staged.fileno(), -1, group)
+            os.fchmod(staged.fileno(), mode)
+            os.fsync(staged.fileno())
+            os.replace(temporary, path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+config, token = map(Path, sys.argv[1:])
+group = config.stat().st_gid
+status = config / "license-status.json"
+reserve(status, b'{"state":"active"}\n', 0o640, group)
+reserve(config / "license-status.json.next", b" " * 4096, 0o640, group)
+if token in (status, config / "license-status.json.next"):
+    sys.exit("license token path conflicts with the refusal record")
+reserve(token.with_name(token.name + ".refused"), b"", 0o600, group)
+PY
+}

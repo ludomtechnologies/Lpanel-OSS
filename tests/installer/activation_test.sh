@@ -118,6 +118,68 @@ ADMIN_PASS="test-password"
 summary="$(print_done)"
 [[ "$summary" == *"…${LICENSE_KEY: -5}"* && "$summary" != *"$LICENSE_KEY"* ]]
 
+# Reinstall against an existing configuration with a privileged refusal.
+ETC="$PREFIX/etc"
+RELEASE_DIR="$PREFIX/current"
+mkdir -p "$ETC" "$RELEASE_DIR/packaging/license-keys"
+printf 'LPANEL_SECRET_KEY="retained"\nLPANEL_LICENSE_KEY="old"\n' >"$ETC/secrets.env"
+printf 'old token\n' >"$ETC/license.token"
+printf '{"state":"restricted","code":"suspended"}\n' >"$ETC/license-status.json"
+# shellcheck source=scripts/lpanel-update-license
+source "$ROOT/scripts/lpanel-update-license"
+if publish_installer_license; then
+  echo 'reinstall accepted an unverified token' >&2
+  exit 1
+fi
+grep -Fxq 'old token' "$ETC/license.token"
+jq -e '.code == "suspended"' "$ETC/license-status.json" >/dev/null
+openssl genpkey -algorithm ED25519 -out "$PREFIX/signing.pem"
+openssl pkey -in "$PREFIX/signing.pem" -pubout -out "$RELEASE_DIR/packaging/license-keys/test.pem"
+jws_segment() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+issued="$(date +%s)"
+claims="$(jq -nc --arg fp "$SERVER_FP" --argjson iat "$issued" --argjson exp "$((issued + 3600))" \
+  '{iss:"https://account.example.test",sub:"test",plan:"lifetime",max_servers:null,status:"active",fp:$fp,iat:$iat,exp:$exp}')"
+printf '%s.%s' "$(printf '{"alg":"EdDSA","kid":"test"}' | jws_segment)" \
+  "$(printf '%s' "$claims" | jws_segment)" >"$PREFIX/message"
+LICENSE_TOKEN="$(cat "$PREFIX/message").$(openssl pkeyutl -sign -rawin -inkey "$PREFIX/signing.pem" -in "$PREFIX/message" | jws_segment)"
+publish_installer_license
+[[ "$(cat "$ETC/license.token")" == "$LICENSE_TOKEN" ]]
+jq -e '. == {"state":"active"}' "$ETC/license-status.json" >/dev/null
+[[ "$(stat -c %s "$ETC/license-status.json.next")" == 4096 && -f "$ETC/license.token.refused" ]]
+grep -Fxq 'LPANEL_SECRET_KEY="retained"' "$ETC/secrets.env"
+grep -Fxq "LPANEL_LICENSE_KEY=\"$LICENSE_KEY\"" "$ETC/secrets.env"
+
+# A same-version reinstall stages the archive without replacing the files
+# reached through current before the activator can authorize the switch.
+(
+  PREFIX="$PREFIX/reinstall"
+  mkdir -p "$PREFIX/releases/$REL_VERSION" "$PREFIX/assets/lpanel"
+  ln -s "$PREFIX/releases/$REL_VERSION" "$PREFIX/current"
+  printf 'old bytes\n' >"$PREFIX/current/marker"
+  printf 'new bytes\n' >"$PREFIX/assets/lpanel/marker"
+  printf '%s\n' "$REL_VERSION" >"$PREFIX/assets/lpanel/VERSION"
+  REL_ASSET=release.tar.gz
+  REL_TARBALL_URL=https://example.test/release.tar.gz
+  REL_SUMS_URL=https://example.test/SHA256SUMS
+  (
+    cd "$PREFIX/assets"
+    tar -czf "$REL_ASSET" lpanel
+    sha256sum "$REL_ASSET" >SHA256SUMS
+  )
+  mktemp() {
+    [[ "$*" != '-d /var/cache/lpanel/install.XXXXXX' ]] || set -- -d "$PREFIX/work.XXXXXX"
+    command mktemp "$@"
+  }
+  curl() {
+    while [[ "$1" != -o ]]; do shift; done
+    cp -- "$PREFIX/assets/${3##*/}" "$2"
+  }
+  download_and_verify
+  [[ "$RELEASE_DIR" != "$PREFIX/releases/$REL_VERSION" ]]
+  grep -Fxq 'old bytes' "$PREFIX/current/marker"
+  grep -Fxq 'new bytes' "$RELEASE_DIR/marker"
+)
+
 # Send both inputs through a real terminal so an echo regression is observable.
 python3 - "$ROOT" <<'PY'
 import json

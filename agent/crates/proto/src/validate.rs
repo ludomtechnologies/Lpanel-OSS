@@ -169,6 +169,50 @@ pub fn update_apply_params(params: &Map<String, Value>) -> Result<(), ResponseEr
     empty_params(params, "update.apply requires an empty params object")
 }
 
+pub fn license_store_token_params(params: &Map<String, Value>) -> Result<&Value, ResponseError> {
+    let stats = params
+        .get("stats")
+        .filter(|_| params.len() == 1)
+        .ok_or_else(|| invalid("expected only a stats object"))?;
+    let counts = stats
+        .as_object()
+        .filter(|counts| counts.len() == 4)
+        .ok_or_else(|| invalid("expected accounts, sites, apps and servers counts"))?;
+    for name in ["accounts", "sites", "apps", "servers"] {
+        if !counts
+            .get(name)
+            .and_then(Value::as_i64)
+            .is_some_and(|count| count >= 0)
+        {
+            return Err(invalid("license statistics must be nonnegative integers"));
+        }
+    }
+    Ok(stats)
+}
+
+pub fn license_token_shape(token: &str) -> Result<(), ResponseError> {
+    if token.len() <= 16384 {
+        let mut segments = token.split('.');
+        let valid_segment = |segment: &str| {
+            !segment.is_empty()
+                && segment.len() % 4 != 1
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        };
+        if segments.next().is_some_and(valid_segment)
+            && segments.next().is_some_and(valid_segment)
+            && segments
+                .next()
+                .is_some_and(|signature| signature.len() == 86 && valid_segment(signature))
+            && segments.next().is_none()
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid("expected a compact Ed25519 JWS of at most 16 KiB"))
+}
+
 pub fn ca_pin_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "pki.ca_pin requires an empty params object")
 }
