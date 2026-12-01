@@ -14,7 +14,7 @@ use super::{new_operation_lock, valid_operation_lock};
 use crate::fs_root::{FsRoot, Owner};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/databases";
-const PENDING: &str = "/var/lib/lpanel-agent/databases/pending.json";
+const LEGACY_PENDING: &str = "/var/lib/lpanel-agent/databases/pending.json";
 const MAX_BYTES: u64 = 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -35,6 +35,8 @@ pub(super) struct Pending {
     name: String,
     db_user: String,
     lock: String,
+    #[serde(skip)]
+    legacy: bool,
 }
 
 impl Pending {
@@ -44,6 +46,7 @@ impl Pending {
             name: db.name.to_owned(),
             db_user: db.db_user.to_owned(),
             lock: new_operation_lock()?,
+            legacy: false,
         })
     }
 
@@ -62,10 +65,28 @@ impl Pending {
         &self.lock
     }
 
-    pub(super) fn load(fs: &FsRoot) -> Result<Option<Self>, ResponseError> {
+    pub(super) fn load(fs: &FsRoot, account: &str) -> Result<Option<Self>, ResponseError> {
+        validate::account_name(account)?;
         fs.durable_private_directory(Path::new(DIRECTORY))
             .map_err(state_error)?;
-        let file = match fs.open_trusted_file(Path::new(PENDING), 0o7177) {
+        if let Some(pending) = Self::read(fs, &Self::account_path(account))? {
+            if pending.account() != account {
+                return Err(invalid_state());
+            }
+            return Ok(Some(pending));
+        }
+        // Releases before per-account journals can leave one entry here.
+        // Only its owner can replay, rewrite or remove it.
+        Ok(Self::read(fs, LEGACY_PENDING)?
+            .filter(|pending| pending.account() == account)
+            .map(|mut pending| {
+                pending.legacy = true;
+                pending
+            }))
+    }
+
+    fn read(fs: &FsRoot, path: &str) -> Result<Option<Self>, ResponseError> {
+        let file = match fs.open_trusted_file(Path::new(path), 0o7177) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(state_error(error)),
@@ -79,6 +100,7 @@ impl Pending {
         }
         let pending: Self = serde_json::from_slice(&bytes).map_err(|_| invalid_state())?;
         let (account, _) = pending.name.split_once('_').ok_or_else(invalid_state)?;
+        validate::account_name(account).map_err(|_| invalid_state())?;
         validate::db_identifier(account, &pending.name).map_err(|_| invalid_state())?;
         validate::db_identifier(account, &pending.db_user).map_err(|_| invalid_state())?;
         if !valid_operation_lock(&pending.lock) {
@@ -99,12 +121,24 @@ impl Pending {
             uid: geteuid().as_raw(),
             gid: getegid().as_raw(),
         };
-        fs.write_atomic(PENDING, &bytes, 0o600, owner)
+        fs.write_atomic(self.path(), &bytes, 0o600, owner)
             .map_err(state_error)
     }
 
-    pub(super) fn clear(fs: &FsRoot) -> Result<(), ResponseError> {
-        fs.remove_file(Path::new(PENDING)).map_err(state_error)
+    pub(super) fn clear(&self, fs: &FsRoot) -> Result<(), ResponseError> {
+        fs.remove_file(Path::new(&self.path())).map_err(state_error)
+    }
+
+    fn path(&self) -> String {
+        if self.legacy {
+            LEGACY_PENDING.to_owned()
+        } else {
+            Self::account_path(self.account())
+        }
+    }
+
+    fn account_path(account: &str) -> String {
+        format!("{DIRECTORY}/pending-{account}.json")
     }
 }
 

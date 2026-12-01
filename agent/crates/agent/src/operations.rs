@@ -1,10 +1,19 @@
-use std::{future::Future, io, path::Path, pin::Pin, process::Output, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    path::Path,
+    pin::Pin,
+    process::Output,
+    sync::{Arc, Mutex as StdMutex, Weak},
+    time::Duration,
+};
 
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::unistd::{getegid, geteuid};
 use serde_json::{Map, Value, json};
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, OwnedMutexGuard, RwLock},
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
@@ -34,7 +43,8 @@ pub(crate) struct Operations {
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
-    pub(crate) database_lock: Arc<Mutex<()>>,
+    pub(crate) database_service: Arc<RwLock<()>>,
+    account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
 }
@@ -167,10 +177,34 @@ impl Operations {
             runner,
             recovery,
             rebuild_sessions: Arc::default(),
-            database_lock: Arc::default(),
+            database_service: Arc::default(),
+            account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
         }
+    }
+
+    pub(crate) async fn lock_account_database(
+        &self,
+        user: &str,
+        deadline: Instant,
+    ) -> Result<OwnedMutexGuard<()>, ResponseError> {
+        let lock = {
+            let mut locks = self.account_database_locks.lock().map_err(|_| {
+                ResponseError::new(ErrorCode::Internal, "database locks unavailable")
+            })?;
+            if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
+                lock
+            } else {
+                locks.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(user.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        timeout_at(deadline, lock.lock_owned())
+            .await
+            .map_err(|_| timed_out())
     }
 
     async fn run_pki(
@@ -243,7 +277,7 @@ impl Operations {
         // Wait for MariaDB work before taking the shared configuration lock.
         let database_lock = if service == "mariadb" {
             Some(
-                timeout_at(deadline, self.database_lock.clone().lock_owned())
+                timeout_at(deadline, self.database_service.clone().write_owned())
                     .await
                     .map_err(|_| timed_out())?,
             )

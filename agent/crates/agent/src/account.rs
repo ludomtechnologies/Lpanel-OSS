@@ -9,10 +9,7 @@ use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::unistd::{getegid, geteuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::{
-    task::spawn_blocking,
-    time::{Instant, timeout_at},
-};
+use tokio::{task::spawn_blocking, time::Instant};
 
 use crate::{
     command::Command,
@@ -42,6 +39,7 @@ const STATE_DIR: &str = "/var/lib/lpanel-agent/accounts";
 const NOLOGIN: &str = "/usr/sbin/nologin";
 const ACCOUNT_COMMENT: &str = "Lpanel hosting account";
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_REVOCATION_TIME: Duration = Duration::from_secs(10);
 const HOME_CLEANUP_BATCH: usize = 4096;
 type SetQuota = fn(&File, u32, u64) -> io::Result<bool>;
 
@@ -62,6 +60,8 @@ struct Account {
     pending_owner: Option<Owner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     database_cleanup_lock: Option<String>,
+    #[serde(default, skip_serializing_if = "mariadb::CleanupProgress::is_pending")]
+    database_cleanup_progress: mariadb::CleanupProgress,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -127,10 +127,25 @@ async fn dispatch_with_quota(
     let ops = ops.clone();
     // Finish an in-flight command and any compensation even if the connection closes.
     tokio::spawn(async move {
+        let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+        // Revocation progress is written only after config deletion commits.
+        // A staged record without progress still needs config recovery.
+        if matches!(action, Action::Create)
+            && read_account(&ops.fs, &path)?
+                .is_some_and(|record| !record.database_cleanup_progress.is_pending())
+        {
+            return Err(conflict("account deletion is pending"));
+        }
+        // Take the account lock first so a database wait cannot hold the
+        // configuration guard. It also serializes login unlock with deletion.
+        let _database = if matches!(action, Action::Create | Action::Delete) {
+            Some(ops.lock_account_database(&user, deadline).await?)
+        } else {
+            None
+        };
         let mut guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
-        let path = Path::new(STATE_DIR).join(format!("{user}.json"));
         ops.fs
             .private_directory(Path::new(STATE_DIR))
             .map_err(fs_error)?;
@@ -145,8 +160,8 @@ async fn dispatch_with_quota(
             guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
                 .map_err(config_error)?;
-            // Only a ready account can add databases, and its record can only
-            // be removed after cleanup. Re-read the state under the guard.
+            // Config recovery may have updated this record while the
+            // guard was released.
             account = read_account(&ops.fs, &path)?;
         }
         let operation = AccountOperation {
@@ -169,7 +184,7 @@ async fn dispatch_with_quota(
                     .prepare_delete(require_account(account)?, force)
                     .await?;
                 drop(guard);
-                finish_database_cleanup(&ops, &user, &path, &lock, deadline).await
+                finish_deletion(&ops, &user, &path, &lock, deadline).await
             }
         }
     })
@@ -227,6 +242,7 @@ impl AccountOperation<'_> {
                 state: State::Creating,
                 pending_owner: None,
                 database_cleanup_lock: None,
+                database_cleanup_progress: mariadb::CleanupProgress::Pending,
             }
         };
 
@@ -398,14 +414,11 @@ impl AccountOperation<'_> {
     ) -> Result<String, ResponseError> {
         let fs = &self.ops.fs;
         if let State::Deleting {
-            owner,
-            provisioning_home,
             cleanup_pending: true,
             ..
         } = account.state
         {
             // The guard has resolved or refused any outstanding rollback.
-            self.finish_home_cleanup(owner, provisioning_home).await?;
             return self.prepare_database_cleanup(&mut account);
         }
         // Refuse even a bind mount on the same device before changing anything.
@@ -470,6 +483,8 @@ impl AccountOperation<'_> {
             provisioning_home,
             cleanup_pending: true,
         };
+        let lock = mariadb::new_operation_lock()?;
+        account.database_cleanup_lock = Some(lock.clone());
         self.stage_record(&mut txn, &account)?;
         txn.set_account_deletion(AccountDeletion::new(
             self.user,
@@ -478,40 +493,7 @@ impl AccountOperation<'_> {
             !provisioning_home && home_exists,
         ));
         self.apply(txn).await?;
-        self.finish_home_cleanup(owner, provisioning_home).await?;
-        self.prepare_database_cleanup(&mut account)
-    }
-
-    async fn finish_home_cleanup(
-        &self,
-        owner: Owner,
-        provisioning_home: bool,
-    ) -> Result<(), ResponseError> {
-        let fs = self.ops.fs.clone();
-        let user = self.user.to_owned();
-        let deadline = self.deadline;
-        spawn_blocking(move || {
-            check_deadline(deadline)?;
-            identity::require_local_subids(&fs)?;
-            database::check_removal(&fs, &user, Some(owner.uid))?;
-            let complete = fs
-                .remove_quarantined_home(
-                    &user,
-                    owner,
-                    provisioning_home,
-                    deadline,
-                    HOME_CLEANUP_BATCH,
-                )
-                .map_err(mount_error)?;
-            if !complete {
-                return Err(conflict(
-                    "account deleted; retry account.delete to finish home cleanup",
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|error| fs_error(io::Error::other(error)))?
+        Ok(lock)
     }
 
     fn prepare_database_cleanup(&self, account: &mut Account) -> Result<String, ResponseError> {
@@ -594,29 +576,101 @@ impl AccountOperation<'_> {
     }
 }
 
-async fn finish_database_cleanup(
+async fn finish_deletion(
     ops: &Operations,
     user: &str,
     path: &Path,
     lock: &str,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let _database = timeout_at(deadline, ops.database_lock.lock())
-        .await
-        .map_err(|_| timed_out())?;
-    let account = read_account(&ops.fs, path)?;
-    // Another worker may have finished this deletion while we were waiting.
-    // A retry may only clean the namespace reserved by its own record.
-    if account
-        .as_ref()
-        .and_then(|record| record.database_cleanup_lock.as_deref())
-        == Some(lock)
-    {
-        mariadb::cleanup_account(ops, user, lock, deadline).await?;
-        check_deadline(deadline)?;
-        ops.fs.remove_file(path).map_err(fs_error)?;
+    use mariadb::CleanupProgress;
+
+    // The caller holds the account lock through cleanup and record removal.
+    let Some(mut account) = read_account(&ops.fs, path)?
+        .filter(|record| record.database_cleanup_lock.as_deref() == Some(lock))
+    else {
+        return Ok(json!({"user": user, "deleted": true}));
+    };
+    let write_progress = |account: &mut Account, progress| {
+        account.database_cleanup_progress = progress;
+        ops.fs
+            .write_atomic(path, &encode(account)?, 0o600, agent_owner())
+            .map_err(fs_error)
+    };
+    if matches!(
+        account.database_cleanup_progress,
+        CleanupProgress::Pending | CleanupProgress::RevokedThrough(_)
+    ) {
+        let after = match &account.database_cleanup_progress {
+            CleanupProgress::RevokedThrough(name) => Some(name.clone()),
+            _ => None,
+        };
+        // A just-committed Unix deletion can use the entire RPC deadline.
+        // Give SQL revocation time to run even after the caller times out.
+        let revoke_deadline = deadline.max(Instant::now() + MIN_REVOCATION_TIME);
+        mariadb::revoke_account_logins(ops, user, lock, after, revoke_deadline, |name| {
+            write_progress(&mut account, CleanupProgress::RevokedThrough(name))
+        })
+        .await?;
+        write_progress(&mut account, CleanupProgress::Revoked)?;
     }
+    let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
+    let sql = async {
+        if !matches!(account.database_cleanup_progress, CleanupProgress::Complete) {
+            mariadb::cleanup_account(ops, user, lock, deadline).await?;
+            write_progress(&mut account, CleanupProgress::Complete)?;
+        }
+        Ok::<_, ResponseError>(())
+    };
+    let (sql, home) = tokio::join!(sql, home);
+    sql?;
+    home?;
+    ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
+}
+
+async fn finish_home_cleanup(
+    fs: FsRoot,
+    user: String,
+    state: State,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let State::Deleting {
+        owner,
+        provisioning_home,
+        ..
+    } = state
+    else {
+        return Ok(());
+    };
+    spawn_blocking(move || {
+        check_deadline(deadline)?;
+        identity::require_local_subids(&fs)?;
+        database::check_removal(&fs, &user, Some(owner.uid))?;
+        let complete = fs
+            .remove_quarantined_home(
+                &user,
+                owner,
+                provisioning_home,
+                deadline,
+                HOME_CLEANUP_BATCH,
+            )
+            .map_err(mount_error)?;
+        if !complete {
+            return Err(conflict(
+                "account deleted; retry account.delete to finish home cleanup",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| fs_error(io::Error::other(error)))?
+}
+
+impl Account {
+    fn deletion_pending(&self) -> bool {
+        self.database_cleanup_lock.is_some() || matches!(self.state, State::Deleting { .. })
+    }
 }
 
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
@@ -646,7 +700,7 @@ pub(crate) fn check_database_access(
         return Ok(());
     }
     let account = require_account(account)?;
-    if account.database_cleanup_lock.is_some() || matches!(account.state, State::Deleting { .. }) {
+    if account.deletion_pending() {
         return Err(conflict("account deletion is pending"));
     }
     if delete || matches!(account.state, State::Ready { .. }) {

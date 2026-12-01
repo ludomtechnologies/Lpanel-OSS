@@ -1490,8 +1490,13 @@ async fn account_delete_retries_mariadb_cleanup_after_the_unix_deletion_commits(
     assert!(!fixture.path(RECORD).exists());
     let session = database.lock().await;
     assert!(!session.schema && !session.login);
-    assert_eq!(session.operation_locks.len(), 2);
-    assert_eq!(session.operation_locks[0], session.operation_locks[1]);
+    assert_eq!(session.operation_locks.len(), 3);
+    assert!(
+        session
+            .operation_locks
+            .iter()
+            .all(|lock| *lock == session.operation_locks[0])
+    );
     assert_eq!(
         session
             .statements
@@ -1499,6 +1504,68 @@ async fn account_delete_retries_mariadb_cleanup_after_the_unix_deletion_commits(
             .filter(|sql| sql.starts_with("DROP USER"))
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn login_revocation_resumes_from_disk_even_when_the_home_deadline_has_expired() {
+    use crate::database::tests::FakeSession;
+
+    let fixture = Fixture::new([0]);
+    fixture.create().await;
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    let lock_extra = "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK";
+    {
+        let mut session = database.lock().await;
+        *session = FakeSession::provisioned();
+        session.inventory_rows.push(("login", "alice_extra"));
+        session.rejected = Some((lock_extra, 1205));
+    }
+    let params = json!({"user": "alice"});
+    assert_eq!(
+        fixture.call("account.delete", params.clone()).await["error"]["code"],
+        "command_failed"
+    );
+    assert!(fixture.path(QUARANTINE).exists());
+    let path = Path::new(RECORD);
+    let account = read_account(&fixture.ops.fs, path).unwrap().unwrap();
+    assert!(
+        matches!(account.database_cleanup_progress, mariadb::CleanupProgress::RevokedThrough(ref user) if user == "alice_app")
+    );
+    {
+        let mut session = database.lock().await;
+        assert!(session.locked && !session.extra_locked);
+        session.statements.clear();
+    }
+
+    let _account = fixture
+        .ops
+        .lock_account_database("alice", Instant::now() + CONFIG_TIMEOUT)
+        .await
+        .unwrap();
+    let error = finish_deletion(
+        &fixture.ops,
+        "alice",
+        path,
+        account.database_cleanup_lock.as_deref().unwrap(),
+        Instant::now(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "request timed out");
+    assert!(fixture.path(QUARANTINE).exists());
+    {
+        let session = database.lock().await;
+        assert!(session.locked && session.extra_locked && session.schema);
+        assert_eq!(
+            session.statements,
+            [lock_extra, "KILL USER `alice_extra`@'localhost'"]
+        );
+    }
+    drop(_account);
+    assert_eq!(
+        fixture.call("account.delete", params).await["result"]["deleted"],
+        true
     );
 }
 
@@ -1525,6 +1592,13 @@ async fn blocked_database_cleanup_and_queued_restart_leave_configuration_availab
         reply = &mut delete => panic!("deletion finished before the schema drop: {reply}"),
     }
     assert!(!fixture.path(HOME).exists());
+    timeout(Duration::from_secs(3), async {
+        while fixture.path(QUARANTINE).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     {
         let restart = fixture.call("service.restart", json!({"service": "mariadb"}));
@@ -1586,7 +1660,12 @@ async fn stale_cleanup_cannot_delete_a_recreated_accounts_database() {
     fixture.create().await;
     *database.lock().await = FakeSession::provisioned();
 
-    finish_database_cleanup(
+    let _account = fixture
+        .ops
+        .lock_account_database("alice", Instant::now() + CONFIG_TIMEOUT)
+        .await
+        .unwrap();
+    finish_deletion(
         &fixture.ops,
         "alice",
         path,
@@ -1739,6 +1818,8 @@ async fn database_error_with_verified_removal_still_finishes_cleanup() {
 async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
     let fixture = Fixture::new([0, 0]);
     fixture.create().await;
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    *database.lock().await = crate::database::tests::FakeSession::provisioned();
     for index in 0..HOME_CLEANUP_BATCH + 3 {
         fs::write(fixture.path(&format!("/home/alice/web/{index}")), []).unwrap();
     }
@@ -1753,6 +1834,10 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
         3
     );
     assert!(fixture.path(RECORD).exists());
+    {
+        let session = database.lock().await;
+        assert!(session.locked && !session.login && !session.schema);
+    }
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert!(passwd_entry(&fixture.ops.fs, "alice").unwrap().is_none());
     assert!(!fixture.path(HOME).exists());
@@ -1763,10 +1848,12 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
             .is_object()
     );
     let calls = fixture.calls();
+    let sql_calls = database.lock().await.statements.clone();
 
     let reply = fixture.call("account.delete", params).await;
     assert_eq!(reply["result"]["deleted"], true, "{reply}");
     assert_eq!(fixture.calls(), calls);
+    assert_eq!(database.lock().await.statements, sql_calls);
     assert!(!fixture.path(QUARANTINE).exists());
     assert!(!fixture.path(RECORD).exists());
 }
@@ -2781,6 +2868,7 @@ async fn delete_accepts_agent_owned_home_from_interrupted_provisioning() {
             state: State::Creating,
             pending_owner: Some(owner),
             database_cleanup_lock: None,
+            database_cleanup_progress: mariadb::CleanupProgress::Pending,
         };
         fixture
             .ops

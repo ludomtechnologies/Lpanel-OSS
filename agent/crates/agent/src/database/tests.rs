@@ -32,11 +32,12 @@ pub(crate) struct FakeSession {
     pub(crate) name_queries: Vec<String>,
     pub(crate) operation_locks: Vec<String>,
     list_rows: Vec<(&'static str, &'static str)>,
-    inventory_rows: Vec<(&'static str, &'static str)>,
+    pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
     pub(crate) schema: bool,
     tables: usize,
     pub(crate) login: bool,
-    locked: bool,
+    pub(crate) locked: bool,
+    pub(crate) extra_locked: bool,
     grants: HashSet<(&'static str, &'static str)>,
     pub(crate) rejected: Option<(&'static str, u16)>,
     lose_reply: Option<&'static str>,
@@ -48,6 +49,7 @@ pub(crate) struct FakeSession {
     lock_busy: bool,
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    bravo: bool,
 }
 
 impl FakeSession {
@@ -65,6 +67,13 @@ impl FakeSession {
 impl SqlSession for FakeSession {
     async fn execute(&mut self, sql: &str) -> Result<(), Error> {
         self.statements.push(sql.to_owned());
+        let bravo_sql;
+        let sql = if self.bravo {
+            bravo_sql = sql.replace("bravo", "alice");
+            bravo_sql.as_str()
+        } else {
+            sql
+        };
         if self.slow_statement == Some(sql) {
             sleep(Duration::from_secs(31)).await;
         }
@@ -109,8 +118,10 @@ impl SqlSession for FakeSession {
             }
             UNLOCK => self.locked = false,
             CHANGE_PASSWORD => assert!(self.login),
-            "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK"
-            | "KILL USER `alice_extra`@'localhost'" => {}
+            "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK" => {
+                self.extra_locked = true;
+            }
+            "KILL USER `alice_extra`@'localhost'" => assert!(self.extra_locked),
             "DROP USER IF EXISTS `alice_extra`@'localhost'" => {
                 self.inventory_rows
                     .retain(|&row| row != ("login", "alice_extra"));
@@ -128,6 +139,15 @@ impl SqlSession for FakeSession {
     }
 
     async fn predicate(&mut self, sql: &str) -> Result<bool, Error> {
+        let bravo_sql;
+        let sql = if self.bravo {
+            bravo_sql = sql
+                .replace("bravo", "alice")
+                .replace("X'627261766f5c5f73746f7265'", "X'616c6963655c5f73746f7265'");
+            bravo_sql.as_str()
+        } else {
+            sql
+        };
         Ok(match sql {
             s if s.contains("OR EXISTS(SELECT 1 FROM mysql.global_priv") => {
                 let prefix = s
@@ -139,10 +159,16 @@ impl SqlSession for FakeSession {
                     .0;
                 let account = prefix.strip_suffix('_').unwrap();
                 assert!(s.contains(&format!("CONCAT('{account}', X'5c5f')")));
+                assert!(s.contains(&format!(
+                    "LEFT(BINARY Db, {}) = BINARY '{prefix}'",
+                    prefix.len()
+                )));
                 (self.schema && DB.name.starts_with(prefix))
                     || (self.login && DB.db_user.starts_with(prefix))
                     || self.grants.iter().any(|(user, db)| {
-                        user.starts_with(prefix) || db.starts_with(&format!("{account}\\_"))
+                        user.starts_with(prefix)
+                            || db.starts_with(prefix)
+                            || db.starts_with(&format!("{account}\\_"))
                     })
                     || self
                         .inventory_rows
@@ -154,6 +180,25 @@ impl SqlSession for FakeSession {
             }
             "SELECT EXISTS(SELECT 1 FROM mysql.global_priv WHERE BINARY User = 'alice_app' AND Host = 'localhost')" => {
                 self.login
+            }
+            s if s.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE BINARY '") => {
+                let (schema, rest) = s
+                    .split_once("WHERE BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once("' LIKE BINARY ")
+                    .unwrap();
+                assert!(rest.contains("ESCAPE X'5c'"));
+                let grantee = rest
+                    .split_once("AND NOT (BINARY User = '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                self.grants.iter().any(|(user, pattern)| {
+                    *user != grantee && wildcard_match(schema.as_bytes(), pattern.as_bytes())
+                })
             }
             s if s.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE ") => {
                 assert!(sql.contains(EXACT_SCHEMA_GRANT));
@@ -196,6 +241,34 @@ impl SqlSession for FakeSession {
             s if s.starts_with("SELECT s.SCHEMA_NAME, g.User") => {
                 rows.extend_from_slice(&self.list_rows);
             }
+            s if s.starts_with("SELECT 'login', User FROM mysql.global_priv") => {
+                if self.login {
+                    rows.push(("login", DB.db_user));
+                }
+                rows.extend_from_slice(&self.inventory_rows);
+                let prefix = s
+                    .split_once("= BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                let account = prefix.strip_suffix('_').unwrap();
+                let after = s
+                    .split_once("AND User > '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                rows.retain(|(kind, name)| {
+                    *kind == "login"
+                        && validate::db_identifier(account, name).is_ok()
+                        && *name > after
+                });
+                rows.sort_unstable();
+                rows.truncate(CLEANUP_BATCH);
+            }
             s if s.starts_with("SELECT 'login' AS kind, User AS name") => {
                 if self.schema {
                     rows.push(("schema", DB.name));
@@ -234,6 +307,53 @@ impl SqlSession for FakeSession {
     }
 }
 
+fn wildcard_match(name: &[u8], pattern: &[u8]) -> bool {
+    match pattern {
+        [] => name.is_empty(),
+        [b'%', tail @ ..] => (0..=name.len()).any(|skip| wildcard_match(&name[skip..], tail)),
+        [b'_', tail @ ..] => name
+            .split_first()
+            .is_some_and(|(_, rest)| wildcard_match(rest, tail)),
+        [b'\\', literal, tail @ ..] | [literal, tail @ ..] => name
+            .strip_prefix(&[*literal])
+            .is_some_and(|rest| wildcard_match(rest, tail)),
+    }
+}
+
+fn write_account_state(fs: &FsRoot, user: &str, state: Value) {
+    fs.durable_private_directory(std::path::Path::new("/var/lib/lpanel-agent/accounts"))
+        .unwrap();
+    fs.write_atomic(
+        format!("/var/lib/lpanel-agent/accounts/{user}.json"),
+        json!({"disk_mb": null, "state": state})
+            .to_string()
+            .as_bytes(),
+        0o600,
+        crate::fs_root::Owner {
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+        },
+    )
+    .unwrap();
+}
+
+fn ready_account(fs: &FsRoot, user: &str) {
+    write_account_state(
+        fs,
+        user,
+        json!({
+            "phase": "ready",
+            "owner": {"uid": 1000, "gid": 1000},
+            "suspended": false,
+            "quota_enforced": false
+        }),
+    );
+}
+
+async fn recover(fs: &FsRoot, session: &mut FakeSession) -> Result<(), ResponseError> {
+    recover_pending(fs, session, "alice").await
+}
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
 }
@@ -241,7 +361,8 @@ fn deadline() -> Instant {
 fn state_dir() -> (tempfile::TempDir, FsRoot) {
     let root = tempfile::tempdir().unwrap();
     let fs = FsRoot::new(root.path()).unwrap();
-    assert!(Pending::load(&fs).unwrap().is_none());
+    ready_account(&fs, "alice");
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
     (root, fs)
 }
 
@@ -253,7 +374,156 @@ async fn creates_a_local_user_with_an_exact_database_grant() {
         .await
         .unwrap();
     assert_eq!(session.statements, [CREATE_DB, CREATE_USER, GRANT, UNLOCK]);
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
+    let (_root, fs) = state_dir();
+    let db = DbIdentity {
+        name: "alice_shop",
+        db_user: "alice_app",
+    };
+    for pattern in [r"alice%", r"ali_e\_%", r"alice_shop", r"alice\_shop"] {
+        let mut session = FakeSession {
+            grants: HashSet::from([("other_app", pattern)]),
+            ..FakeSession::default()
+        };
+        let error = create_database(&fs, &mut session, &db, PASSWORD, deadline())
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(
+            error
+                .message
+                .contains("grant for another principal matches this schema")
+        );
+        assert!(session.statements.is_empty());
+    }
+
+    let mut session = FakeSession {
+        grants: HashSet::from([("other_app", r"alice\%"), ("other_app", r"alice\_store")]),
+        ..FakeSession::default()
+    };
+    check_effective_grants(&mut session, &db).await.unwrap();
+}
+
+#[tokio::test]
+async fn blocked_delete_does_not_delay_another_accounts_database_requests() {
+    let (root, fs) = state_dir();
+    ready_account(&fs, "bravo");
+    std::fs::create_dir(root.path().join("etc")).unwrap();
+    std::fs::write(root.path().join("etc/passwd"), "").unwrap();
+    let mut alice = Operations::new(
+        fs,
+        std::sync::Arc::new(RealRunner),
+        RecoveryHealth::default(),
+    );
+    let (started, dropping) = oneshot::channel();
+    let (resume, waiting) = oneshot::channel();
+    alice.database_session = Some(std::sync::Arc::new(tokio::sync::Mutex::new(FakeSession {
+        before_schema_drop: Some((started, waiting)),
+        ..FakeSession::provisioned()
+    })));
+    let mut bravo = alice.clone();
+    bravo.database_session = Some(std::sync::Arc::new(tokio::sync::Mutex::new(FakeSession {
+        bravo: true,
+        ..FakeSession::default()
+    })));
+    let delete = tokio::spawn(async move {
+        let params = json!({"user": "alice", "name": DB.name, "db_user": DB.db_user});
+        dispatch(
+            &alice,
+            Action::Delete,
+            params.as_object().unwrap(),
+            deadline(),
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), dropping)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Pending::load(&bravo.fs, "alice").unwrap().is_some());
+
+    for (action, password) in [
+        (Action::Create, Some(PASSWORD)),
+        (Action::SetPassword, Some(PASSWORD)),
+        (Action::Delete, None),
+    ] {
+        let mut params = json!({"user": "bravo", "name": "bravo_store", "db_user": "bravo_app"});
+        if let Some(password) = password {
+            params["password"] = json!(password);
+        }
+        dispatch(
+            &bravo,
+            action,
+            params.as_object().unwrap(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(!delete.is_finished());
+    assert!(Pending::load(&bravo.fs, "alice").unwrap().is_some());
+    assert!(Pending::load(&bravo.fs, "bravo").unwrap().is_none());
+    resume.send(()).unwrap();
+    assert_eq!(delete.await.unwrap().unwrap(), json!({"deleted": true}));
+}
+
+#[tokio::test]
+async fn create_ready_replay_never_unlocks_a_deleting_account() {
+    for legacy in [false, true] {
+        let (root, fs) = state_dir();
+        write_account_state(
+            &fs,
+            "alice",
+            json!({
+                "phase": "deleting",
+                "owner": {"uid": 1000, "gid": 1000},
+                "quota_enforced": false,
+                "cleanup_pending": true
+            }),
+        );
+        Pending::new(&DB, Phase::CreateReady)
+            .unwrap()
+            .store(&fs)
+            .unwrap();
+        if legacy {
+            let dir = root.path().join("var/lib/lpanel-agent/databases");
+            std::fs::rename(dir.join("pending-alice.json"), dir.join("pending.json")).unwrap();
+        }
+        let mut session = FakeSession {
+            locked: true,
+            bravo: true,
+            ..FakeSession::default()
+        };
+        let db = DbIdentity {
+            name: "bravo_store",
+            db_user: "bravo_app",
+        };
+        run_request(
+            &fs,
+            &mut session,
+            "bravo",
+            Request::Create(db.into(), Zeroizing::new(PASSWORD.to_owned())),
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert!(session.statements.iter().all(|sql| !sql.contains("alice")));
+        assert_eq!(session.operation_locks.len(), 1);
+
+        let mut owner_session = FakeSession {
+            locked: true,
+            ..FakeSession::provisioned()
+        };
+        let error = recover(&fs, &mut owner_session).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(owner_session.locked);
+        assert!(owner_session.statements.is_empty());
+        assert!(Pending::load(&fs, "alice").unwrap().is_some());
+    }
 }
 
 #[tokio::test]
@@ -268,7 +538,7 @@ async fn a_completed_create_can_be_acknowledged_again_with_the_same_credentials(
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
     assert!(session.statements.is_empty());
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -293,7 +563,7 @@ async fn create_preserves_preexisting_schemas_logins_and_grants() {
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
         assert!(session.statements.is_empty());
-        assert!(Pending::load(&fs).unwrap().is_none());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
     }
 }
 
@@ -312,7 +582,7 @@ async fn a_duplicate_create_does_not_clean_up_the_conflicting_resource() {
             .await
             .unwrap_err();
         assert_eq!(session.statements, expected);
-        assert!(Pending::load(&fs).unwrap().is_none());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
     }
 }
 
@@ -331,7 +601,7 @@ async fn a_failed_grant_removes_the_new_login_and_database() {
         session.statements,
         [CREATE_DB, CREATE_USER, GRANT, DROP_USER, KILL_USER, DROP_DB]
     );
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -349,7 +619,7 @@ async fn a_grant_returning_after_the_deadline_is_rolled_back() {
         session.statements,
         [CREATE_DB, CREATE_USER, GRANT, DROP_USER, KILL_USER, DROP_DB]
     );
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -381,11 +651,11 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
                 .ends_with("database creation recovery is pending")
         );
         let reopened = FsRoot::new(root.path()).unwrap();
-        let pending = Pending::load(&reopened).unwrap().unwrap();
+        let pending = Pending::load(&reopened, "alice").unwrap().unwrap();
         assert_eq!(pending.phase, phase);
         let journal = std::fs::read_to_string(
             root.path()
-                .join("var/lib/lpanel-agent/databases/pending.json"),
+                .join("var/lib/lpanel-agent/databases/pending-alice.json"),
         )
         .unwrap();
         assert!(!journal.contains(PASSWORD));
@@ -402,7 +672,7 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
         create_database(&reopened, &mut session, &DB, PASSWORD, deadline())
             .await
             .unwrap();
-        assert!(Pending::load(&reopened).unwrap().is_none());
+        assert!(Pending::load(&reopened, "alice").unwrap().is_none());
     }
 }
 
@@ -417,7 +687,7 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
         .await
         .unwrap_err();
     assert_eq!(
-        Pending::load(&fs).unwrap().unwrap().phase,
+        Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::CreateReady
     );
     assert!(!session.locked);
@@ -429,7 +699,7 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
         .unwrap();
     assert_eq!(session.statements, [UNLOCK]);
     assert!(session.login && session.schema && session.grants.len() == 1);
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -463,13 +733,13 @@ async fn create_replay_requires_a_successful_directory_sync_before_unlocking() {
     std::fs::remove_file(&directory).unwrap();
     std::fs::rename(displaced, directory).unwrap();
     assert_eq!(
-        Pending::load(&fs).unwrap().unwrap().phase,
+        Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::CreateReady
     );
     recover(&fs, &mut session).await.unwrap();
     assert_eq!(session.statements, [UNLOCK]);
     assert!(!session.locked && session.login && session.schema);
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -479,7 +749,7 @@ async fn recovery_rejects_untrusted_journal_identifiers_before_sending_sql() {
     pending.store(&fs).unwrap();
     let path = root
         .path()
-        .join("var/lib/lpanel-agent/databases/pending.json");
+        .join("var/lib/lpanel-agent/databases/pending-alice.json");
     let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     state["db_user"] = json!("bob_app");
     std::fs::write(path, state.to_string()).unwrap();
@@ -504,7 +774,7 @@ async fn a_drop_timeout_keeps_the_login_locked_and_replays_the_delete() {
     assert_eq!(session.statements, [LOCK_USER, KILL_USER, DROP_DB]);
     assert!(session.locked && session.login && session.schema && session.grants.len() == 1);
     assert_eq!(
-        Pending::load(&fs).unwrap().unwrap().phase,
+        Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::DeleteCommitted
     );
 
@@ -512,7 +782,7 @@ async fn a_drop_timeout_keeps_the_login_locked_and_replays_the_delete() {
     recover(&fs, &mut session).await.unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
     assert!(!session.login && !session.schema && session.grants.is_empty());
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -544,7 +814,7 @@ async fn a_drain_timeout_keeps_the_login_locked_without_dropping_the_schema() {
     assert_eq!(session.statements, [LOCK_USER, KILL_USER]);
     assert!(session.locked && session.login && session.schema);
     assert_eq!(
-        Pending::load(&fs).unwrap().unwrap().phase,
+        Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::DeleteCommitted
     );
 
@@ -552,7 +822,7 @@ async fn a_drain_timeout_keeps_the_login_locked_without_dropping_the_schema() {
     session.statements.clear();
     recover(&fs, &mut session).await.unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -570,7 +840,7 @@ async fn recovery_finishes_a_drop_interrupted_after_removing_some_tables() {
 
     let reopened = FsRoot::new(root.path()).unwrap();
     assert_eq!(
-        Pending::load(&reopened).unwrap().unwrap().phase,
+        Pending::load(&reopened, "alice").unwrap().unwrap().phase,
         Phase::DeleteCommitted
     );
     session.statements.clear();
@@ -578,7 +848,7 @@ async fn recovery_finishes_a_drop_interrupted_after_removing_some_tables() {
     assert_eq!(session.statements, FINISH_DELETE);
     assert_eq!(session.tables, 0);
     assert!(!session.schema && !session.login && session.grants.is_empty());
-    assert!(Pending::load(&reopened).unwrap().is_none());
+    assert!(Pending::load(&reopened, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -593,7 +863,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
             .await
             .unwrap_err();
         assert_eq!(
-            Pending::load(&fs).unwrap().unwrap().phase,
+            Pending::load(&fs, "alice").unwrap().unwrap().phase,
             Phase::DeleteCommitted
         );
 
@@ -604,7 +874,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
             .unwrap();
         assert_eq!(session.statements, completed);
         assert!(!session.login && !session.schema && session.grants.is_empty());
-        assert!(Pending::load(&fs).unwrap().is_none());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
     }
 }
 
@@ -622,7 +892,7 @@ async fn legacy_delete_with_a_surviving_schema_keeps_its_journal() {
     assert!(error.message.contains("may have removed tables"));
     assert!(session.statements.is_empty());
     assert_eq!(
-        Pending::load(&fs).unwrap().unwrap().phase,
+        Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::DeleteSchema
     );
 }
@@ -642,7 +912,7 @@ async fn legacy_delete_removes_a_schema_recreated_before_the_login_disconnects()
     recover(&fs, &mut session).await.unwrap();
     assert_eq!(session.statements, [DROP_USER, KILL_USER, DROP_DB]);
     assert!(!session.login && !session.schema && session.grants.is_empty());
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -681,7 +951,7 @@ async fn delete_refuses_same_account_mismatches_and_unproven_pairs() {
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
         assert!(session.statements.is_empty());
-        assert!(Pending::load(&fs).unwrap().is_none());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
     }
 }
 
@@ -800,22 +1070,32 @@ async fn account_cleanup_revokes_all_logins_before_retrying_a_blocked_schema_dro
     delete_database(&fs, &mut session, &DB, deadline())
         .await
         .unwrap_err();
-    let pending = Pending::load(&fs).unwrap().unwrap();
+    let pending = Pending::load(&fs, "alice").unwrap().unwrap();
     assert_eq!(pending.phase, Phase::DeleteCommitted);
     assert!(session.login && session.locked && session.schema);
     session.inventory_rows.push(("login", "alice_extra"));
     let lock = new_operation_lock().unwrap();
 
-    let revoke_and_drop = [
-        LOCK_USER,
-        KILL_USER,
+    session.statements.clear();
+    revoke_with_session(&fs, &mut session, "alice", &lock, None, |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(session.locked && session.extra_locked);
+    assert_eq!(
+        session.statements,
+        [
+            LOCK_USER,
+            KILL_USER,
+            "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK",
+            "KILL USER `alice_extra`@'localhost'",
+        ]
+    );
+    let drops = [
         DROP_USER,
-        "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK",
-        "KILL USER `alice_extra`@'localhost'",
         "DROP USER IF EXISTS `alice_extra`@'localhost'",
         DROP_DB,
     ];
-    for expected in [revoke_and_drop.as_slice(), &[DROP_DB]] {
+    for expected in [drops.as_slice(), &[DROP_DB]] {
         session.statements.clear();
         session.rejected = Some((DROP_DB, 1205));
         let error = cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
@@ -825,12 +1105,13 @@ async fn account_cleanup_revokes_all_logins_before_retrying_a_blocked_schema_dro
         assert!(session.schema);
         assert!(!session.login && session.inventory_rows.is_empty());
         assert_eq!(session.statements, expected);
-        assert!(Pending::load(&fs).unwrap().is_none());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
     }
     let locks = &session.operation_locks;
-    assert_eq!(locks.len(), 4);
-    assert_eq!(locks[0], locks[2]);
-    assert_eq!(locks[1], locks[3]);
+    assert_eq!(locks.len(), 5);
+    assert_eq!(locks[0], locks[3]);
+    assert_eq!(locks[1], locks[2]);
+    assert_eq!(locks[1], locks[4]);
     assert_ne!(locks[0], locks[1]);
 
     cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
@@ -851,18 +1132,16 @@ async fn account_cleanup_never_unlocks_a_login_from_a_pending_create() {
         ..FakeSession::provisioned()
     };
 
-    cleanup_with_session(
-        &fs,
-        &mut session,
-        "alice",
-        &new_operation_lock().unwrap(),
-        deadline(),
-    )
-    .await
-    .unwrap();
+    let lock = new_operation_lock().unwrap();
+    revoke_with_session(&fs, &mut session, "alice", &lock, None, |_| Ok(()))
+        .await
+        .unwrap();
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
     assert_eq!(session.statements, ACCOUNT_CLEANUP);
     assert!(!session.login && !session.schema);
-    assert!(Pending::load(&fs).unwrap().is_none());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -885,22 +1164,24 @@ async fn account_cleanup_ignores_other_namespaces_and_unrelated_pending_work() {
         ("schema", "alice_store_backup"),
         ("login", "Alice_app"),
     ];
-    cleanup_with_session(
-        &fs,
-        &mut session,
-        "alice",
-        &new_operation_lock().unwrap(),
-        deadline(),
-    )
-    .await
-    .unwrap();
+    let lock = new_operation_lock().unwrap();
+    revoke_with_session(&fs, &mut session, "alice", &lock, None, |_| Ok(()))
+        .await
+        .unwrap();
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
     assert_eq!(session.statements, ACCOUNT_CLEANUP);
-    let query = &session.name_queries[0];
+    let query = session
+        .name_queries
+        .iter()
+        .find(|sql| sql.contains("UNION ALL"))
+        .unwrap();
     assert!(query.contains("LEFT(BINARY SCHEMA_NAME, 6) = BINARY 'alice_'"));
     assert!(query.contains("Host = 'localhost' AND LEFT(BINARY User, 6) = BINARY 'alice_'"));
     assert!(query.contains("SUBSTRING(BINARY User, 7) NOT REGEXP '[^a-z0-9]'"));
     assert!(query.contains(&format!("ORDER BY kind, name LIMIT {CLEANUP_BATCH}")));
-    assert!(Pending::load(&fs).unwrap().is_some());
+    assert!(Pending::load(&fs, "other").unwrap().is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -908,18 +1189,27 @@ async fn account_cleanup_keeps_login_progress_across_the_request_deadline() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::provisioned();
     session.inventory_rows.push(("login", "alice_extra"));
-    session.slow_statement = Some(LOCK_USER);
+    session.slow_statement = Some("ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK");
     let lock = new_operation_lock().unwrap();
+    let mut after = None;
 
-    let error = cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+    assert!(
+        timeout_at(
+            deadline(),
+            revoke_with_session(&fs, &mut session, "alice", &lock, None, |name| {
+                after = Some(name);
+                Ok(())
+            })
+        )
         .await
-        .unwrap_err();
-    assert_eq!(error.message, "request timed out");
-    assert_eq!(session.statements, [LOCK_USER, KILL_USER, DROP_USER]);
-    assert!(!session.login && session.schema);
+        .is_err()
+    );
+    assert_eq!(after.as_deref(), Some("alice_app"));
+    assert!(session.login && session.locked && session.schema && !session.extra_locked);
 
     session.statements.clear();
-    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+    session.slow_statement = None;
+    revoke_with_session(&fs, &mut session, "alice", &lock, after, |_| Ok(()))
         .await
         .unwrap();
     assert_eq!(
@@ -927,11 +1217,9 @@ async fn account_cleanup_keeps_login_progress_across_the_request_deadline() {
         [
             "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK",
             "KILL USER `alice_extra`@'localhost'",
-            "DROP USER IF EXISTS `alice_extra`@'localhost'",
-            DROP_DB,
         ]
     );
-    assert!(!session.schema && session.inventory_rows.is_empty());
+    assert!(session.extra_locked);
 }
 
 #[tokio::test]
@@ -969,6 +1257,10 @@ async fn namespace_check_blocks_unpaired_legacy_resources() {
         },
         FakeSession {
             grants: HashSet::from([("other_app", "alice\\_store")]),
+            ..FakeSession::default()
+        },
+        FakeSession {
+            grants: HashSet::from([("other_app", "alice_store")]),
             ..FakeSession::default()
         },
     ] {
