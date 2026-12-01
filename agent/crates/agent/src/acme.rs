@@ -14,8 +14,8 @@ use std::{
 
 use data_encoding::HEXLOWER;
 use instant_acme::{
-    Account, AccountBuilder, AuthorizationStatus, ChallengeType, Identifier, Key, LetsEncrypt,
-    NewOrder, Order, OrderStatus, RetryPolicy,
+    Account as RegisteredAccount, AccountBuilder, AuthorizationStatus, ChallengeType, Identifier,
+    Key, LetsEncrypt, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::{
@@ -42,6 +42,9 @@ use zeroize::Zeroizing;
 pub use crate::fs_root::acme::StagedCertificate;
 use crate::fs_root::{FsRoot, Owner, acme::HttpChallenges};
 
+#[cfg(test)]
+use account_client as Account;
+
 const ACCOUNT_DIR: &str = "/var/lib/lpanel-agent/acme/accounts";
 const MAX_ACCOUNT_KEY_BYTES: u64 = 1024;
 const ACCOUNT_LOCK_RETRY: Duration = Duration::from_millis(50);
@@ -67,7 +70,7 @@ pub trait AcmeIssuer: Send + Sync {
 pub struct InstantAcme {
     fs: FsRoot,
     directory_url: String,
-    account: OnceCell<Account>,
+    account: OnceCell<RegisteredAccount>,
 }
 
 #[derive(Debug, Error)]
@@ -188,12 +191,15 @@ impl InstantAcme {
         }
     }
 
-    async fn issue_with(
+    async fn issue_with<F>(
         &self,
         names: BTreeSet<String>,
         deadline: Instant,
-        builder: impl FnOnce() -> Result<AccountBuilder, instant_acme::Error>,
-    ) -> Result<StagedCertificate, AcmeError> {
+        builder: impl FnOnce() -> F,
+    ) -> Result<StagedCertificate, AcmeError>
+    where
+        F: Future<Output = Result<AccountBuilder, AcmeError>>,
+    {
         if Instant::now() >= deadline {
             return Err(AcmeError::Timeout);
         }
@@ -202,7 +208,7 @@ impl InstantAcme {
             let account = self
                 .account
                 .get_or_try_init(|| async {
-                    let builder = builder()?;
+                    let builder = builder().await?;
                     // Persist before registration so a retry uses the same account
                     // even if the registration response or the agent is lost.
                     let pkcs8 = self.account_key(deadline).await?;
@@ -265,7 +271,8 @@ impl AcmeIssuer for InstantAcme {
             let names = certificate_names(domains, validate::domain)?;
             self.check_name_count(names.len())
                 .map_err(AcmeError::Names)?;
-            self.issue_with(names, deadline, Account::builder).await
+            self.issue_with(names, deadline, account_client::builder)
+                .await
         })
     }
 }
@@ -280,6 +287,28 @@ fn check_name_count(count: usize) -> Result<(), ResponseError> {
         ));
     }
     Ok(())
+}
+
+mod account_client {
+    use super::{AccountBuilder, AcmeError, RegisteredAccount, io, spawn_blocking};
+
+    pub(super) async fn builder() -> Result<AccountBuilder, AcmeError> {
+        build(RegisteredAccount::builder).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn builder_with_root(
+        pem_path: std::path::PathBuf,
+    ) -> Result<AccountBuilder, AcmeError> {
+        build(move || RegisteredAccount::builder_with_root(pem_path)).await
+    }
+
+    async fn build(
+        builder: impl FnOnce() -> Result<AccountBuilder, instant_acme::Error> + Send + 'static,
+    ) -> Result<AccountBuilder, AcmeError> {
+        // Trust roots are loaded synchronously. The issuance deadline still bounds the wait.
+        Ok(spawn_blocking(builder).await.map_err(io::Error::other)??)
+    }
 }
 
 fn certificate_names(

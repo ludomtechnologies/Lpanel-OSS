@@ -19,5 +19,5 @@ jobs:
         run: |
           for f in tests/installer/*.sh; do bash "$f"; done
       - run: |
-          for f in install.sh scripts/* tests/installer/*.sh; do bash -n "$f"; done
-          shellcheck -S warning install.sh scripts/* tests/installer/*.sh
+          for f in install.sh uninstall.sh scripts/* tests/installer/*.sh; do bash -n "$f"; done
+          shellcheck -S warning install.sh uninstall.sh scripts/* tests/installer/*.sh

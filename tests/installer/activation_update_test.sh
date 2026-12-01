@@ -80,6 +80,7 @@ STUB
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/var/log/nginx|$test_root/nginx-log|g" \
       -e "s|/var/lib/lpanel/|$test_root/var/lpanel/|g" \
+      -e "s|^UNINSTALL_STATE=.*|UNINSTALL_STATE=$test_root/var/lpanel-uninstall|" \
       -e "s|^ACME_ROOT=.*|ACME_ROOT=$test_root/acme-fs/var/lib/lpanel-acme|" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
@@ -284,9 +285,9 @@ exec /bin/sleep "$@"
 STUB
 cat >"$test_root/bin/python3" <<'STUB'
 #!/usr/bin/env bash
-if [[ $# == 5 && "$1" == - && "$3" == "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d" ]]; then
+if [[ $# == 6 && "$1" == -I && "$2" == - && "$4" == "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d" ]]; then
   printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/unshare.calls"
-  exec "$ACTIVATION_TEST_PYTHON" -c '
+  exec "$ACTIVATION_TEST_PYTHON" -I -c '
 import ctypes
 import errno
 import sys
@@ -300,7 +301,7 @@ def deny(flags):
 ctypes.CDLL = lambda *args, **kwargs: SimpleNamespace(unshare=deny, mount=lambda *args: 0)
 sys.argv[0] = "-"
 exec(compile(sys.stdin.read(), "<nginx mount validation>", "exec"))
-' "${@:2}"
+' "${@:3}"
 fi
 exec "$ACTIVATION_TEST_PYTHON" "$@"
 STUB

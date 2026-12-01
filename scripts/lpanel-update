@@ -20,6 +20,7 @@ VAR=/var/lib/lpanel
 STATUS_FILE="$VAR/update-status.json"
 MANUAL_STATUS_FILE="$VAR/manual-update-status.json"
 LOCK=/run/lpanel-update.lock
+UNINSTALL_STATE=/var/lib/lpanel-uninstall
 
 log() { printf '[lpanel-update] %s\n' "$*"; logger -t lpanel-update -- "$*" 2>/dev/null || true; }
 fail_update() {
@@ -148,6 +149,10 @@ deny_update_license() {
 # --- single instance -------------------------------------------------------
 exec 9>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
+if [[ -d "$UNINSTALL_STATE" && ! -f "$UNINSTALL_STATE/files.done" ]]; then
+  printf 'Lpanel uninstall is in progress. Re-run sudo bash %s/uninstall.sh to resume.\n' "$UNINSTALL_STATE" >&2
+  exit 1
+fi
 WORK=""
 cleanup_update() {
   local result=$?

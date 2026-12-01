@@ -347,10 +347,10 @@ Added in M12–M17:
   Tests use the installer stubs and a locally built tarball; never install onto the dev server.
   *Done when:* installer tests cover a good local release, a bad checksum and a tarball missing from SHA256SUMS for both install.sh and lpanel-update.
 
-- [ ] **T9.3 uninstall.sh**
+- [x] **T9.3 uninstall.sh**
   Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
   Tests run uninstall.sh against a fake root with stubbed systemctl/nginx/mariadb (like the installer tests); never run it against the real system on the dev server.
-  *Done when:* an installer test covers default and `--purge` runs, the kept/removed paths, and refusal when the typed domain does not match.
+  *Done when:* installer tests cover default uninstall, `--purge`, typed confirmation for `--purge-config`, and preflight refusal for mounts or a SQLite database outside managed purge paths. A root-only journal and saved runner resume interrupted work while the API stays in maintenance. nginx verifies a fresh generation, retains boot recovery through commit, and keeps a rejecting default for retained sites. Unit-file and enablement rollback is durable, privileged Python runs in isolation, and default uninstall removes the phpMyAdmin pool and managed tmpfs.
 
 - [ ] **T9.4 E2E tests**
   `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
@@ -832,3 +832,4 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T8.5c review) P3 — Expire abandoned, unverified signup orders and release their plan references so admins can delete the affected plans.
 - (from T8.5c review) **P2 — An unauthenticated signup can lock in another person’s order details.** The first signup for an email address stores the submitted name, plan, and primary domain before mailbox verification. A later signup by the mailbox owner returns `202` and silently discards their details. The verification page asks only for a password, so completing verification leaves the original order attached to the now-verified account. Require the mailbox owner to confirm or replace the order details when redeeming the token. [Signup persistence](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/services/signup.py:88) · [Token redemption](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/services/auth.py:304) · [Verification form](/root/LPanel/lanes/landing/Lpanel-OSS/web/src/panel/views/VerifyEmailView.vue:50)
 - (from T8.5c review) **P3 — The landing page offers signup while a restricted license blocks it.** `/api/public/site` reports the admin toggle as `signups_open`, so visitors can fill in the form and only learn that signup is unavailable after the POST returns `402`. Expose effective signup availability so the landing page can show the closed state up front. [Site settings response](/root/LPanel/lanes/landing/Lpanel-OSS/api/lpanel/routers/public/__init__.py:51) · [Signup form gate](/root/LPanel/lanes/landing/Lpanel-OSS/web/src/landing/PlanView.vue:36)
+- (from T9.3) P3 — Remove Lpanel's saved deploy hook from its Certbot renewal profiles during uninstall while retaining the certificates and renewal profiles.
