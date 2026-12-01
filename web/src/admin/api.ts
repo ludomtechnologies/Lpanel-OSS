@@ -7,6 +7,21 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async license(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/license', { cache: 'no-store', signal }))
+    },
+    async checkLicense(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/license/check', { signal }))
+    },
+    async copyLicenseKey(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/license/key', { cache: 'no-store', signal }))
+    },
+    async settings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/settings', { signal }))
+    },
+    async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/settings', { body, signal }))
+    },
     async clients(offset: number, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/clients', { params: { query: { offset } }, signal }))
     },

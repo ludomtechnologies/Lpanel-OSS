@@ -1,15 +1,13 @@
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
 
 from lpanel.routers.dependencies import Db, get_settings
 from lpanel.routers.plans import PublicPlanView
-from lpanel.services import plans
+from lpanel.services import plans, site_settings
 
 router = APIRouter(prefix="/api/public", tags=["public"])
 
 
-class PublicSiteView(BaseModel):
-    brand_name: str
+class PublicSiteView(site_settings.SiteSettingsView):
     panel_url: str | None
 
 
@@ -30,10 +28,11 @@ def get_plan(slug: str, db: Db) -> PublicPlanView:
 
 
 @router.get("/site")
-def get_site(request: Request) -> PublicSiteView:
+def get_site(request: Request, db: Db) -> PublicSiteView:
     settings = get_settings(request)
+    site = site_settings.read_public_settings(db, settings)
     return PublicSiteView(
-        brand_name=settings.brand_name,
+        **site.model_dump(),
         panel_url=f"https://{settings.panel_domain}/"
         if settings.panel_domain
         else None,

@@ -11,12 +11,13 @@ const api = useLandingApi()
 const settings = useResource(api.site, 'Could not load site settings.')
 provide(landingSiteKey, settings)
 
-const { data: site, error, refresh } = settings
+const { data: site, pending, error, refresh } = settings
 const brand = computed(() => site.value?.brand_name.trim() || 'Lpanel Hosting')
 
 onMounted(() => {
   watchEffect(() => {
-    globalThis.document.title = `${route.meta.title} | ${brand.value}`
+    const title = site.value?.signups_open === false ? 'Coming soon' : route.meta.title
+    globalThis.document.title = `${title} | ${brand.value}`
   })
 })
 </script>
@@ -36,6 +37,11 @@ onMounted(() => {
       <p class="error" role="alert">{{ error }}</p>
       <button type="button" @click="refresh">Retry site settings</button>
     </div>
-    <RouterView :key="route.path" />
+    <p v-else-if="pending" role="status">Loading…</p>
+    <section v-else-if="site && !site.signups_open" class="landing-card landing-notice">
+      <h1>Coming soon</h1>
+      <p>Signups are currently closed.</p>
+    </section>
+    <RouterView v-else-if="site" :key="route.path" />
   </main>
 </template>

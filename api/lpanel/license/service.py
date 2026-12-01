@@ -6,7 +6,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy import Engine, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -46,6 +46,7 @@ class LicenseStatus(BaseModel):
     state: State
     plan: str | None = None
     expires_at: datetime | None = None
+    token_expires_at: datetime | None = Field(default=None, exclude=True)
     checked_at: datetime | None = None
     message: str
 
@@ -117,6 +118,9 @@ class LicenseService:
             state=state,
             plan=claims.plan if claims is not None else None,
             expires_at=datetime.fromtimestamp(end, UTC) if end is not None else None,
+            token_expires_at=datetime.fromtimestamp(claims.exp, UTC)
+            if claims is not None
+            else None,
             checked_at=self.checked_at,
             message=message,
         )

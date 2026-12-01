@@ -141,6 +141,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/license": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get License View */
+        get: operations["get_license_view_api_admin_license_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/license/check": {
         parameters: {
             query?: never;
@@ -152,6 +169,23 @@ export interface paths {
         put?: never;
         /** Check License */
         post: operations["check_license_api_admin_license_check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/license/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Copy License Key */
+        post: operations["copy_license_key_api_admin_license_key_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -273,6 +307,24 @@ export interface paths {
         get?: never;
         /** Reorder Plans */
         put: operations["reorder_plans_api_admin_plans_order_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Site Settings */
+        get: operations["get_site_settings_api_admin_settings_get"];
+        /** Update Site Settings */
+        put: operations["update_site_settings_api_admin_settings_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -921,6 +973,23 @@ export interface components {
             /** Sort Order */
             sort_order: number;
         };
+        /** AdminSiteSettingsView */
+        AdminSiteSettingsView: {
+            /** Brand Name */
+            brand_name: string;
+            /** Branding Configured */
+            branding_configured: boolean;
+            /** Has Public Plan */
+            has_public_plan: boolean;
+            /** Logo Url */
+            logo_url: string | null;
+            /** Revision */
+            revision: number;
+            /** Signups Open */
+            signups_open: boolean;
+            /** Smtp Sender */
+            smtp_sender: string | null;
+        };
         /** AdminSiteView */
         AdminSiteView: {
             /** Account Id */
@@ -1196,6 +1265,11 @@ export interface components {
              */
             status: "queued" | "running" | "ok" | "failed";
         };
+        /** LicenseKeyView */
+        LicenseKeyView: {
+            /** Key */
+            key: string;
+        };
         /** LicenseRestrictionResponse */
         LicenseRestrictionResponse: {
             /**
@@ -1221,6 +1295,28 @@ export interface components {
              * @enum {string}
              */
             state: "active" | "grace" | "restricted";
+        };
+        /** LicenseView */
+        LicenseView: {
+            /** Account Url */
+            account_url: string | null;
+            /** Checked At */
+            checked_at?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
+            /** Masked Key */
+            masked_key: string | null;
+            /** Message */
+            message: string;
+            /** Plan */
+            plan?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "active" | "grace" | "restricted";
+            /** Token Expires At */
+            token_expires_at: string | null;
         };
         /** LoginRequest */
         LoginRequest: {
@@ -1540,8 +1636,12 @@ export interface components {
         PublicSiteView: {
             /** Brand Name */
             brand_name: string;
+            /** Logo Url */
+            logo_url: string | null;
             /** Panel Url */
             panel_url: string | null;
+            /** Signups Open */
+            signups_open: boolean;
         };
         /** QueuedJob */
         QueuedJob: {
@@ -1615,6 +1715,17 @@ export interface components {
             aliases: string[];
             /** Php Version */
             php_version: string;
+        };
+        /** SiteSettingsInput */
+        SiteSettingsInput: {
+            /** Brand Name */
+            brand_name?: string;
+            /** Logo Url */
+            logo_url?: string | null;
+            /** Revision */
+            revision: number;
+            /** Signups Open */
+            signups_open?: boolean;
         };
         /** SiteView */
         SiteView: {
@@ -2005,6 +2116,26 @@ export interface operations {
             };
         };
     };
+    get_license_view_api_admin_license_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseView"];
+                };
+            };
+        };
+    };
     check_license_api_admin_license_check_post: {
         parameters: {
             query?: never;
@@ -2021,6 +2152,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LicenseStatus"];
+                };
+            };
+        };
+    };
+    copy_license_key_api_admin_license_key_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseKeyView"];
                 };
             };
         };
@@ -2305,6 +2456,66 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_site_settings_api_admin_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteSettingsView"];
+                };
+            };
+        };
+    };
+    update_site_settings_api_admin_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SiteSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSiteSettingsView"];
+                };
+            };
+            /** @description The settings revision is stale. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

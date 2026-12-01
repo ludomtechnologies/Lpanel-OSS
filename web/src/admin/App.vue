@@ -1,9 +1,35 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router'
+import { computed, onMounted, onScopeDispose, provide, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 
 import PanelShell from '../shared/components/PanelShell.vue'
+import { useSessionStore } from '../shared/session'
+import { useAdminApi } from './api'
+import { licenseKey, licenseStateLabel } from './license'
+import { useResource } from './resource'
 import { adminRoutes } from './routes'
 import './styles.css'
+
+const api = useAdminApi()
+const session = useSessionStore()
+const route = useRoute()
+const authenticated = computed(() => Boolean(session.user && route.name && route.name !== 'login'))
+const license = useResource(
+  (signal) => authenticated.value ? api.license(signal) : Promise.resolve(null),
+  'Could not load the license.',
+  { keepDataOnError: true },
+)
+provide(licenseKey, license)
+
+const { data, error, refresh } = license
+watch([authenticated, () => route.path], refresh)
+let poll: ReturnType<typeof globalThis.setInterval> | undefined
+onMounted(() => {
+  poll = globalThis.setInterval(() => {
+    if (authenticated.value && !license.pending.value) void refresh()
+  }, 60_000)
+})
+onScopeDispose(() => globalThis.clearInterval(poll))
 </script>
 
 <template>
@@ -13,6 +39,20 @@ import './styles.css'
         <RouterLink v-for="{ name, meta } in adminRoutes" :key="name" :to="{ name }">
           {{ meta.label }}
         </RouterLink>
+      </template>
+      <template #banner>
+        <aside
+          v-if="authenticated && data && data.state !== 'active'"
+          :class="['admin-banner', 'license-banner', data.state]"
+          role="status"
+        >
+          <span><strong>License {{ licenseStateLabel[data.state].toLowerCase() }}.</strong> {{ data.message }}</span>
+          <div class="actions">
+            <RouterLink :to="{ name: 'license' }">View license</RouterLink>
+            <a v-if="data.account_url" :href="data.account_url" rel="noreferrer">Manage at the account portal</a>
+          </div>
+        </aside>
+        <p v-if="authenticated && data && error" class="error" role="status">License status refresh failed.</p>
       </template>
     </PanelShell>
   </div>

@@ -1,11 +1,19 @@
 from datetime import datetime
 
+from pydantic import JsonValue
 from sqlalchemy import JSON, CheckConstraint, Enum, ForeignKey, Index, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
     pass
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    value: Mapped[JsonValue] = mapped_column(JSON, nullable=False)
 
 
 class User(Base):
