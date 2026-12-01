@@ -8,6 +8,7 @@ export type PanelUser = Schemas['UserView']
 export type PanelRole = PanelUser['role']
 export type LoginData = Schemas['LoginRequest']
 export type Job = Schemas['JobView']
+export type Updates = Schemas['Updates']
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
 
 export class ApiError extends Error {
@@ -65,6 +66,15 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     async job(id: JobId, signal: AbortSignal) {
       const path = role === 'admin' ? '/api/admin/jobs/{id}' : '/api/client/jobs/{id}'
       return responseData(await api.GET(path, { params: { path: { id } }, signal }))
+    },
+    async updates(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/updates', { cache: 'no-store', signal }))
+    },
+    async checkUpdate(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/updates/check', { signal }))
+    },
+    async applyUpdate(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/updates/apply', { signal }))
     },
   }
 }

@@ -447,6 +447,11 @@ for vhost in admin panel; do
   grep -Fxq '        client_max_body_size 16k;' <<<"$auth_location"
   grep -Fxq '    client_max_body_size 256m;' "$NGINX_DIR/lpanel-$vhost.conf"
 done
+for path in /api/admin/system/rebuild /api/admin/system/rebuild/; do
+  rebuild_location="$(sed -n "\\|^    location = $path {|,\\|^    }|p" "$NGINX_DIR/lpanel-admin.conf")"
+  grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$rebuild_location"
+  grep -Fxq '        client_max_body_size 1k;' <<<"$rebuild_location"
+done
 grep -Fxq 'Environment=LPANEL_API_PROXY_SOCKET=/run/lpanel-api/proxy.sock' \
   "$ROOT/packaging/systemd/panel/lpanel-api.service"
 grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' "$NGINX_DIR/lpanel-landing.conf"

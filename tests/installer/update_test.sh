@@ -10,6 +10,8 @@ fingerprint="$(printf '%064d' 0)"
 printf 'LPANEL_ROLE=panel\nLPANEL_SERVER_FINGERPRINT=%s\n' "$fingerprint" >"$test_root/etc/lpanel.conf"
 printf '1.2.3\n' >"$test_root/opt/current/VERSION"
 status="$test_root/var/lpanel/update-status.json"
+manual_status="$test_root/var/lpanel/manual-update-status.json"
+attempt_id=0123456789abcdef0123456789abcdef
 export UPDATE_TEST_ROOT="$test_root"
 export PATH="$test_root/bin:$PATH"
 
@@ -34,6 +36,7 @@ if [[ "${UPDATE_TEST_RELEASE:-}" == yes ]]; then
   if [[ "${!#}" == https://api.github.com/* ]]; then
     cat "$UPDATE_TEST_ROOT/release.json"
   else
+    [[ "${UPDATE_TEST_FAIL_DOWNLOAD:-}" != yes ]] || exit 23
     url="${!#}"
     while [[ "$1" != -o ]]; do shift; done
     cp -- "$UPDATE_TEST_ROOT/assets/${url##*/}" "$2"
@@ -206,9 +209,17 @@ for extension in restart commit json; do
   [[ ! -e "$test_root/ready" ]]
   rm "$journal/nginx.service.$extension"
 done
-bash "$test_root/update" --yes --notify-ready
+if bash "$test_root/update" --yes --notify-ready --attempt-id=invalid; then
+  echo "updater accepted an invalid attempt ID" >&2
+  exit 1
+fi
+[[ ! -e "$test_root/ready" && ! -e "$manual_status" ]]
+bash "$test_root/update" --yes --notify-ready "--attempt-id=$attempt_id"
 [[ -f "$test_root/ready" ]]
 jq -e '.state == "up_to_date"' "$status" >/dev/null
+jq -e --arg id "$attempt_id" '.state == "up_to_date" and .attempt_id == $id' "$manual_status" >/dev/null
+bash "$test_root/update" --check
+jq -e --arg id "$attempt_id" '.state == "up_to_date" and .attempt_id == $id' "$manual_status" >/dev/null
 cp "$test_root/grace.token" "$token"
 bash "$test_root/update" --yes
 
@@ -229,7 +240,20 @@ if flock -n "$UPDATE_TEST_ROOT/var/lpanel-agent/transactions" true; then exit 1;
 if [[ "$2" == --rollback ]]; then
   ln -sfn "$UPDATE_TEST_ROOT/opt/releases/1.2.3" "$UPDATE_TEST_ROOT/opt/current"
 else
+  [[ "${UPDATE_TEST_ROLLBACK:-}" != preflight ]] || exit 1
   ln -sfn "$2" "$UPDATE_TEST_ROOT/opt/current"
+fi
+if [[ -n "${UPDATE_TEST_ROLLBACK:-}" ]]; then
+  [[ "$(cat "$UPDATE_TEST_ROOT/opt/current/VERSION")" == 1.2.4 ]]
+  jq -e '.state == "updating"' "$UPDATE_TEST_ROOT/var/lpanel/update-status.json" >/dev/null
+  jq -e '.state != "updated"' "$UPDATE_TEST_ROOT/var/lpanel/manual-update-status.json" >/dev/null
+  [[ "$UPDATE_TEST_ROLLBACK" != interrupted ]] || exit 1
+  ln -sfn "$UPDATE_TEST_ROOT/opt/releases/1.2.3" "$UPDATE_TEST_ROOT/opt/current"
+  case "$UPDATE_TEST_ROLLBACK" in
+    verified) printf 'rolled_back 1.2.3\n' >"$LPANEL_ACTIVATION_RESULT" ;;
+    mismatched) printf 'rolled_back 1.2.4\n' >"$LPANEL_ACTIVATION_RESULT" ;;
+  esac
+  exit 1
 fi
 status="$UPDATE_TEST_ROOT/var/lpanel/update-status.json"
 rm -f "$status"
@@ -249,9 +273,34 @@ fi
 [[ "$output" == *'cannot restore suspended PHP-FPM pools'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 && ! -e "$test_root/opt/releases/1.2.4" ]]
 rm "$pool_dir/lp-alice.off"
-output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"
+download_attempt=1123456789abcdef0123456789abcdef
+if UPDATE_TEST_RELEASE=yes UPDATE_TEST_FAIL_DOWNLOAD=yes bash "$test_root/update" --yes --notify-ready "--attempt-id=$download_attempt"; then
+  echo "updater succeeded after a failed download" >&2
+  exit 1
+fi
+jq -e --arg id "$download_attempt" '.state == "failed" and .attempt_id == $id' "$manual_status" >/dev/null
+assert_failed_activation() {
+  local scenario="$1" id="$2" current="$3" state="$4" message="$5"
+  if UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK="$scenario" bash "$test_root/update" --yes --notify-ready "--attempt-id=$id"; then
+    echo "updater succeeded after activation failed ($scenario)" >&2
+    exit 1
+  fi
+  jq -e --arg id "$id" --arg current "$current" --arg state "$state" --arg message "$message" \
+    '.state == $state and .attempt_id == $id and .current == $current and .message == $message' "$manual_status" >/dev/null
+  jq -e --arg state "$state" --arg message "$message" '.state == $state and .message == $message' "$status" >/dev/null
+}
+unverified='update to 1.2.4 failed during activation. Rollback could not be verified and needs attention.'
+assert_failed_activation verified 2123456789abcdef0123456789abcdef 1.2.3 rolled_back 'update to 1.2.4 failed and was rolled back (now on 1.2.3)'
+assert_failed_activation preflight 4123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
+assert_failed_activation unreported 5123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
+assert_failed_activation mismatched 7123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
+assert_failed_activation interrupted 6123456789abcdef0123456789abcdef 1.2.4 rollback_failed "$unverified"
+ln -sfn "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
+success_attempt=3123456789abcdef0123456789abcdef
+output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --notify-ready "--attempt-id=$success_attempt" 2>&1)"
 [[ "$output" == *'could not publish update status (updated)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]
+jq -e --arg id "$success_attempt" '.state == "updated" and .attempt_id == $id and .current == "1.2.4"' "$manual_status" >/dev/null
 rmdir "$status"
 output="$(bash "$test_root/update" --rollback 2>&1)"
 [[ "$output" == *'could not publish update status (rolled_back)'* ]]

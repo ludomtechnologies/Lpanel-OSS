@@ -385,10 +385,10 @@ async fn update_operations_return_check_codes_and_start_a_detached_unit() {
         assert_eq!(reply["result"], json!({"exit_code": code}));
     }
     let reply = request(&ops, "update.apply", json!({})).await;
-    assert_eq!(
-        reply["result"],
-        json!({"started": true, "unit": "lpanel-update-manual.service"})
-    );
+    assert_eq!(reply["result"]["started"], true);
+    assert_eq!(reply["result"]["unit"], "lpanel-update-manual.service");
+    let attempt_id = reply["result"]["attempt_id"].as_str().unwrap();
+    assert_eq!(HEXLOWER.decode(attempt_id.as_bytes()).unwrap().len(), 16);
     let reply = request(&ops, "update.apply", json!({})).await;
     assert_eq!(reply["error"]["code"], "command_failed");
 
@@ -404,8 +404,9 @@ async fn update_operations_return_check_codes_and_start_a_detached_unit() {
     }
     for call in &calls[3..] {
         assert_eq!(call.program, "/usr/bin/systemd-run");
+        assert_eq!(call.args.len(), 9);
         assert_eq!(
-            call.args,
+            call.args[..8],
             [
                 "--unit=lpanel-update-manual",
                 "--collect",
@@ -418,4 +419,9 @@ async fn update_operations_return_check_codes_and_start_a_detached_unit() {
             ]
         );
     }
+    assert_eq!(
+        calls[3].args[8],
+        format!("--attempt-id={attempt_id}").as_str()
+    );
+    assert_ne!(calls[3].args[8], calls[4].args[8]);
 }

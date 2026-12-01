@@ -14,7 +14,7 @@ old="$prefix/releases/1.2.3"
 new="$prefix/releases/1.2.4"
 state="$test_root/var/lpanel-agent"
 db="$test_root/var/lpanel/panel.db"
-mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,usr/local/bin,usr/local/sbin,var/lpanel,protected}
+mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,active,enabled,enabled-runtime,usr/local/bin,usr/local/sbin,var/lpanel,protected}
 install -d -m 0755 "$test_root/acme-fs" "$test_root/acme-fs/var" "$test_root/acme-fs/var/lib"
 cat >"$test_root/etc/lpanel.conf" <<EOF
 LPANEL_ROLE=panel
@@ -31,7 +31,7 @@ for release in "$old" "$new"; do
   touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
-  cp "$ROOT/packaging/systemd/panel/lpanel-api.service" "$release/packaging/systemd/panel/"
+  cp "$ROOT/packaging/systemd/panel/"lpanel-{api,agent}.service "$release/packaging/systemd/panel/"
   sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
       "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
@@ -72,12 +72,15 @@ STUB
 done
 cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
 ln -s "$old" "$prefix/current"
+cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
+touch "$test_root/active/"lpanel-{agent,api}.service "$test_root/enabled/lpanel-agent.service"
 
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$1 $2 $3" == '-u lpanel --' ]]
 [[ ! -e /proc/self/fd/8 && ! -e /proc/self/fd/9 ]]
+[[ ! -v LPANEL_ACTIVATION_RESULT ]]
 shift 3
 exec "$@"
 STUB
@@ -114,6 +117,7 @@ set -euo pipefail
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
 case "$*" in
   'show --property=ActiveState --value nginx') printf 'active\n' ;;
+  'is-active --quiet nginx'|'stop nginx') ;;
   daemon-reload)
     if [[ -f "$ACTIVATION_TEST_ROOT/fail-daemon-reload" ]]; then
       rm "$ACTIVATION_TEST_ROOT/fail-daemon-reload"
@@ -124,10 +128,76 @@ case "$*" in
     ;&
   'reload nginx')
     cp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe" ;;
-  'restart lpanel-api')
-    grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$ACTIVATION_TEST_ROOT/systemd/lpanel-api.service" &&
-    [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]] ;;
+  *)
+    action="$1"
+    shift
+    now=0
+    enablement=enabled
+    while [[ "${1:-}" == -* ]]; do
+      case "$1" in
+        --now) now=1 ;;
+        --runtime) enablement=enabled-runtime ;;
+        --) shift; break ;;
+      esac
+      shift
+    done
+    for unit in "$@"; do
+      [[ "$unit" == *.* ]] || unit="$unit.service"
+      file="$ACTIVATION_TEST_ROOT/systemd/$unit"
+      active="$ACTIVATION_TEST_ROOT/active/$unit"
+      case "$action" in
+        list-unit-files)
+          if [[ -f "$ACTIVATION_TEST_ROOT/enabled/$unit" ]]; then
+            printf '%s enabled enabled\n' "$unit"
+          elif [[ -f "$ACTIVATION_TEST_ROOT/enabled-runtime/$unit" ]]; then
+            printf '%s enabled-runtime enabled\n' "$unit"
+          elif [[ -f "$file" ]]; then
+            printf '%s disabled enabled\n' "$unit"
+          else
+            exit 1
+          fi ;;
+        list-units)
+          if [[ -f "$active" ]]; then printf '%s loaded active running\n' "$unit"; fi ;;
+        is-active)
+          [[ -f "$active" ]] || exit 3 ;;
+        enable)
+          [[ -f "$file" ]]
+          touch "$ACTIVATION_TEST_ROOT/$enablement/$unit"
+          if [[ $now -eq 1 ]]; then touch "$active"; fi ;;
+        disable)
+          rm -f -- "$ACTIVATION_TEST_ROOT/$enablement/$unit" ;;
+        start|restart)
+          [[ -f "$file" ]]
+          if [[ "$unit" == lpanel-api.service ]]; then
+            grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$file"
+            [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]
+          fi
+          touch "$active" ;;
+        stop)
+          [[ -f "$file" || -f "$active" ]] || exit 5
+          if [[ "$unit" == lpanel-api.service && -f "$ACTIVATION_TEST_ROOT/fail-recovery-stop" &&
+                "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]; then
+            exit 1
+          fi
+          if [[ "$unit" != lpanel-added.timer || ! -f "$ACTIVATION_TEST_ROOT/stuck-timer" ]]; then
+            rm -f -- "$active"
+          fi ;;
+        *) exit 1 ;;
+      esac
+    done ;;
 esac
+STUB
+cat >"$test_root/bin/sync" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${!#}" == "$ACTIVATION_TEST_ROOT/var/lpanel-agent/update-backups/.last-switch-db."* &&
+      -f "$ACTIVATION_TEST_ROOT/fail-backup-marker" ]]; then
+  rm "$ACTIVATION_TEST_ROOT/fail-backup-marker"
+  # Model the timer becoming enabled and active before the failed check.
+  touch "$ACTIVATION_TEST_ROOT/active/lpanel-added.timer" "$ACTIVATION_TEST_ROOT/enabled-runtime/lpanel-added.timer"
+  exit 1
+fi
+exec /usr/bin/sync "$@"
 STUB
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -138,6 +208,7 @@ case "${!#}" in
     [[ "$*" == *"--unix-socket $ACTIVATION_TEST_ROOT/run/lpanel-nginx/probe.sock"* ]]
     sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$ACTIVATION_TEST_ROOT/served-probe" ;;
   http://127.0.0.1:8090/api/health)
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-loopback" && "$version" == 1.2.4 ]]; then exit 1; fi
     printf '{"status":"ok","version":"%s"}\n' "$version" ;;
   https://panel.example.test/api/health)
     [[ "$*" == *'--resolve panel.example.test:443:127.0.0.1'* ]]
@@ -145,7 +216,8 @@ case "${!#}" in
     cmp "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/nginx-probe.conf" "$ACTIVATION_TEST_ROOT/served-probe"
     grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' \
       "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf"
-    if [[ -f "$ACTIVATION_TEST_ROOT/fail-proxy" ]]; then
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-proxy" ]] &&
+        grep -Fxq "$version" "$ACTIVATION_TEST_ROOT/fail-proxy"; then
       printf '<html>Bad Gateway</html>\n502'
     else
       printf '{"status":"ok","version":"%s"}\n200' "$version"
@@ -155,7 +227,7 @@ esac
 STUB
 cat >"$test_root/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$*" == 1 && -f "$ACTIVATION_TEST_ROOT/fail-proxy" ]]; then exit 0; fi
+if [[ "$*" == 1 ]]; then exit 0; fi
 exec /bin/sleep "$@"
 STUB
 cat >"$test_root/bin/python3" <<'STUB'
@@ -231,14 +303,16 @@ PY
 }
 
 activate() { bash "$new/scripts/lpanel-activate" "$@"; }
+activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
 printf 'preserve this file\n' >"$test_root/protected/last-switch-db"
 ln -s "$test_root/protected" "$test_root/var/lpanel/backups"
 ln -s "$test_root/protected" "$state/update-backups"
-if activate "$new"; then
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new"; then
   echo "activation accepted a symlink at its database backup directory" >&2
   exit 1
 fi
+[[ ! -e "$activation_result" ]]
 rm "$state/update-backups"
 if activate --update-lock-held "$new"; then
   echo "activation accepted a missing inherited configuration lock" >&2
@@ -325,6 +399,47 @@ activate --rollback --restore-db
 [[ "$(find "$test_root/protected" -mindepth 1 -printf '%f\n')" == last-switch-db ]]
 [[ "$(cat "$sites/example.com.off")" == 'saved vhost' ]]
 
+# A late backup failure must restore the installed unit files, enablement and
+# activity even if an introduced timer was activated before the check failed.
+new_units="$new/packaging/systemd/panel"
+cp "$ROOT/packaging/systemd/panel/lpanel-renew.timer" "$new_units/lpanel-added.timer"
+cp "$ROOT/packaging/systemd/panel/lpanel-renew.service" "$new_units/lpanel-added.service"
+printf '# previously installed unit\n' >>"$test_root/systemd/lpanel-api.service"
+cp "$test_root/systemd/lpanel-api.service" "$test_root/prior-api-unit"
+rm "$test_root/enabled/lpanel-api.service"
+touch "$test_root/enabled-runtime/lpanel-api.service"
+for scenario in restored stuck; do
+  : >"$test_root/systemctl.calls"
+  touch "$test_root/fail-backup-marker"
+  if [[ "$scenario" == stuck ]]; then touch "$test_root/stuck-timer"; fi
+  if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new" >"$test_root/backup-output" 2>&1; then
+    echo 'activation accepted a failed final backup check' >&2
+    exit 1
+  fi
+  [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
+  [[ "$(cat "$marker")" == "$backup" && "$(db_value "$db")" == 'before update' ]]
+  cmp "$test_root/prior-api-unit" "$test_root/systemd/lpanel-api.service"
+  [[ -f "$test_root/enabled-runtime/lpanel-api.service" && ! -e "$test_root/enabled/lpanel-api.service" ]]
+  [[ -f "$test_root/active/lpanel-api.service" ]]
+  grep -Fxq 'stop -- lpanel-added.timer' "$test_root/systemctl.calls"
+  grep -Fxq 'disable --runtime --no-reload -- lpanel-added.timer' "$test_root/systemctl.calls"
+  if grep -Fxq 'enable --now lpanel-added.timer' "$test_root/systemctl.calls"; then
+    echo 'activation enabled a new timer before the final backup check' >&2
+    exit 1
+  fi
+  [[ ! -e "$test_root/systemd/lpanel-added.timer" && ! -e "$test_root/systemd/lpanel-added.service" ]]
+  [[ ! -e "$test_root/enabled/lpanel-added.timer" && ! -e "$test_root/enabled-runtime/lpanel-added.timer" ]]
+  if [[ "$scenario" == restored ]]; then
+    [[ ! -e "$test_root/active/lpanel-added.timer" ]]
+    [[ "$(cat "$activation_result")" == 'rolled_back 1.2.3' ]]
+    rm "$activation_result"
+  else
+    grep -Fq 'could not verify restored systemd unit lpanel-added.timer' "$test_root/backup-output"
+    [[ -f "$test_root/active/lpanel-added.timer" && ! -e "$activation_result" ]]
+  fi
+done
+rm "$test_root/stuck-timer" "$test_root/active/lpanel-added.timer" "$new_units/"lpanel-added.{timer,service}
+
 # Both releases can switch back when the target advertises format support.
 printf 'suspension page\n' >"$sites/example.com.conf"
 printf 'saved pool\n' >"$pools/lp-alice.off"
@@ -353,15 +468,47 @@ panel_vhost="$test_root/etc/nginx/conf.d/lpanel-panel.conf"
 printf '# prior vhost\n' >>"$panel_vhost"
 cp "$panel_vhost" "$test_root/prior-panel-vhost"
 cp "$test_root/served-probe" "$test_root/prior-served-probe"
-touch "$test_root/fail-proxy"
-if activate "$old" >"$test_root/proxy-output" 2>&1; then
+printf '1.2.3\n' >"$test_root/fail-proxy"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then
   echo 'activation accepted an unreachable nginx upstream' >&2
   exit 1
 fi
 grep -Fq 'nginx panel API health check failed (last HTTP status 502)' "$test_root/proxy-output"
-grep -Fq 'rolled back to 1.2.4' "$test_root/proxy-output"
+if ! grep -Fq 'rolled back to 1.2.4' "$test_root/proxy-output"; then
+  cat "$test_root/proxy-output" >&2
+  exit 1
+fi
+[[ "$(cat "$activation_result")" == 'rolled_back 1.2.4' ]]
 [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'before update' ]]
 [[ ! -e "$state/transactions/system-nginx.restart" ]]
 cmp "$test_root/prior-panel-vhost" "$panel_vhost"
 cmp "$test_root/prior-served-probe" "$test_root/served-probe"
-printf 'Activation fallback, nginx upstream rollback, backup and suspension compatibility tests passed\n'
+
+# A restored symlink alone cannot confirm that the previous API is healthy.
+rm "$activation_result"
+touch "$test_root/fail-loopback"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
+grep -Fq 'could not verify the health of 1.2.4' "$test_root/proxy-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$activation_result" ]]
+rm "$test_root/fail-loopback"
+
+# The loopback API may be healthy while nginx still returns 502.
+printf '1.2.4\n' >>"$test_root/fail-proxy"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
+grep -Fq 'could not verify the restored panel through nginx' "$test_root/proxy-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$activation_result" ]]
+
+# Recovery can also stop before restoring the previous release link.
+touch "$test_root/fail-recovery-stop"
+if LPANEL_ACTIVATION_RESULT="$activation_result" activate "$old" >"$test_root/proxy-output" 2>&1; then exit 1; fi
+grep -Fq 'could not stop the API before recovery' "$test_root/proxy-output"
+[[ "$(readlink "$prefix/current")" == "$old" && ! -e "$activation_result" ]]
+
+# First install has no API unit for systemctl to stop before migration.
+rm -f "$test_root/fail-recovery-stop" "$test_root/fail-proxy" "$prefix/current" "$prefix/previous" "$marker"
+rm -f "$test_root/"{systemd,active,enabled,enabled-runtime}/lpanel-{api,agent}.service
+: >"$test_root/systemctl.calls"
+activate --first-install "$new"
+[[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/active/lpanel-api.service" ]]
+if grep -Fxq 'stop lpanel-api' "$test_root/systemctl.calls"; then exit 1; fi
+printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'

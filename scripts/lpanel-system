@@ -7,6 +7,7 @@
 #   lpanel-system status   show domains, DNS and certificate expiry
 #   lpanel-system cloudflare-ips   refresh trusted Cloudflare ranges and safely reload nginx
 #   lpanel-system recover-nginx [--boot]   restore an interrupted nginx render
+#   lpanel-system check-panel-api VERSION   verify the panel API through local nginx
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
 set -Eeuo pipefail
@@ -350,6 +351,8 @@ $(security_headers)
     # Optional: restrict the admin panel to your IPs in /etc/nginx/lpanel/admin-allow.conf
     include /etc/nginx/lpanel/admin-allow*.conf;
 $(auth_proxy)
+$(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
+$(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)
     location / { try_files \$uri \$uri/ /index.html; }
 }
@@ -1280,7 +1283,11 @@ case "${1:-}" in
     esac
     ;;
   render) cmd_render "${2:-}" ;;
+  check-panel-api)
+    [[ -n "${2:-}" ]] || die "expected panel API version is required"
+    verify_panel_api "$2"
+    ;;
   ssl)    cmd_ssl ;;
   status) cmd_status ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

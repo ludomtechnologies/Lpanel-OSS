@@ -11,11 +11,12 @@ export function createPanelRouter(
   login: Component,
   api: PanelApi,
   session: ReturnType<typeof useSessionStore>,
+  home: Component = PanelHome,
 ) {
   const router = createRouter({
     history,
     routes: [
-      { path: '/', name: 'home', component: PanelHome },
+      { path: '/', name: 'home', component: home },
       { path: '/login', name: 'login', component: login },
       {
         path: '/jobs/:id(\\d+)',
