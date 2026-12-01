@@ -309,6 +309,10 @@ Added in M12–M17:
   Home with a plan cards grid from `/api/public/plans`, a plan detail page, signup form (plan preselected), "check your email" page, and a login link to `https://<panel>/`. Responsive, fast (no heavy UI framework), basic SEO meta, and brand name and logo from `/api/public/site`.
   *Done when:* component tests run with a mocked API client for each app.
 
+- [ ] **T8.5 Wire web apps to the live API**
+  After M6 is merged: regenerate the API client from the live OpenAPI schema (`npm run gen:api`), remove the generation-only declarations in `web/scripts/admin_contract.py` and the other temporary contracts, and wire the admin, client and landing views to the real T6.1–T6.8 routes (plan order saving, update reconnect against the updater's terminal status, upgrade orders via T6.7, client SSL/DB/site actions via T6.8, signup CSRF from `/api/public/site`). Resolve the "(from T8.2)", "(from T8.3)" and "(from T8.4)" follow-ups in PLAN.md.
+  *Done when:* every web API call is typed from the generated client, no generation-only declarations remain, and component tests pass against the generated types; an API contract test fails if a route the web uses disappears.
+
 ## M9 — Release and install hardening
 
 - [ ] **T9.1 First green release**
