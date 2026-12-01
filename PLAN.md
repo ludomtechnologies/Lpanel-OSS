@@ -339,9 +339,13 @@ Added in M12–M17:
 
 - [ ] **T9.2 Local release install for testing**
   Add `--local-release PATH` (a tarball plus its SHA256SUMS) to `install.sh` and `--local PATH` to `lpanel-update`, so E2E tests and air-gapped servers don't need GitHub. Same verification rules.
+  Tests use the installer stubs and a locally built tarball; never install onto the dev server.
+  *Done when:* installer tests cover a good local release, a bad checksum and a tarball missing from SHA256SUMS for both install.sh and lpanel-update.
 
 - [ ] **T9.3 uninstall.sh**
   Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
+  Tests run uninstall.sh against a fake root with stubbed systemctl/nginx/mariadb (like the installer tests); never run it against the real system on the dev server.
+  *Done when:* an installer test covers default and `--purge` runs, the kept/removed paths, and refusal when the typed domain does not match.
 
 - [ ] **T9.4 E2E tests**
   `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
