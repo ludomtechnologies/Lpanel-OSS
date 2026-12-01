@@ -23,7 +23,7 @@ use crate::{
     operations::{Operations, timed_out},
     site::{
         agent_owner, hosted_names_overlap, nginx_command, php_binary_exists, php_command, php_test,
-        server_names, test_nginx,
+        test_nginx,
     },
     system_info::PHP_ROOT,
     templates::{
@@ -425,7 +425,7 @@ impl Plan {
                 && let Some((version, user)) = live_pool(&path)
                 && (creating || live_removals.contains(user))
             {
-                txn.require_rebuild_php_destination(version);
+                txn.require_php_destination(version);
             }
             match file {
                 Some(file) => txn.stage_rendered(
@@ -569,21 +569,14 @@ impl Plan {
             if matches!(kind, ConfigKind::Vhost) && extension == Some("conf") {
                 self.retained_vhosts.push(path.clone());
             }
-            if matches!(kind, ConfigKind::Vhost)
-                && !desired.names.is_empty()
-                && let Some(mut file) = file
-            {
-                let mut contents = Vec::new();
-                file.read_to_end(&mut contents).map_err(fs_error)?;
-                for name in server_names(&String::from_utf8_lossy(&contents)) {
-                    check_deadline(deadline)?;
-                    if desired
-                        .names
-                        .iter()
-                        .any(|requested| hosted_names_overlap(&name, requested))
-                    {
-                        return Err(unmanaged_conflict(&path));
-                    }
+            if matches!(kind, ConfigKind::Vhost) && !desired.names.is_empty() {
+                if file.is_some() {
+                    nginx::check_server_names(fs, &path, &path, &desired.names, deadline)?;
+                } else if extension == Some("conf") {
+                    let target = fs
+                        .resolved_config_path(&path)
+                        .map_err(|error| nginx::include_error(&path, error))?;
+                    nginx::check_server_names(fs, &path, &target, &desired.names, deadline)?;
                 }
             }
             self.unmanaged.push(path.display().to_string());

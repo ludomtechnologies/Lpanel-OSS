@@ -1861,6 +1861,15 @@ async fn large_committed_home_cleanup_resumes_without_replaying_deletion() {
     let calls = fixture.calls();
     let sql_calls = database.lock().await.statements.clone();
 
+    // Simulate a deletion whose database phase was marked complete by an older agent.
+    let legacy_grant = ("reporting", "alice\\_store");
+    database.lock().await.grants.insert(legacy_grant);
+    let reply = fixture.call("account.delete", params.clone()).await;
+    assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+    assert!(fixture.path(RECORD).exists());
+    assert_eq!(database.lock().await.statements, sql_calls);
+    database.lock().await.grants.remove(&legacy_grant);
+
     let reply = fixture.call("account.delete", params).await;
     assert_eq!(reply["result"]["deleted"], true, "{reply}");
     assert_eq!(fixture.calls(), calls);

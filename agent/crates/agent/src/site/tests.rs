@@ -1775,6 +1775,41 @@ async fn php_switch_rejects_uninstalled_php_and_rolls_back_a_failed_destination_
 }
 
 #[tokio::test]
+async fn php_switch_checks_the_uninstalled_source_socket_before_starting_the_destination() {
+    let fixture = Fixture::with_outputs(successful_change().chain([
+        output(0), // The old service finishes stopping after package removal.
+        output(3),
+        unit_enablement("enabled", 0),
+        output(0),
+        service_state("inactive", ""),
+        output(0),
+        active(),
+    ]));
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.install_php_84();
+    fs::remove_file(fixture.path("usr/sbin/php-fpm8.3")).unwrap();
+    let error = fixture.set_php("8.4").await.unwrap_err();
+    assert_eq!(error.message, "PHP 8.3 is uninstalled but still running");
+    assert!(!fixture.path(NEW_POOL).exists());
+    assert!(fixture.path(POOL).exists());
+
+    fixture
+        .runner
+        .run(&php_command("stop", "8.3"))
+        .await
+        .unwrap();
+    assert_eq!(fixture.set_php("8.4").await.unwrap(), json!({"php": "8.4"}));
+    assert!(!fixture.path(POOL).exists());
+    assert!(fixture.path(NEW_POOL).is_file());
+    let calls = fixture.runner.calls();
+    assert_eq!(
+        calls[SUCCESSFUL_CHANGE_CALLS + 5].args,
+        ["start", "--", "php8.4-fpm.service"]
+    );
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn php_switch_requires_persistent_destination_enablement_before_writing_files() {
     for (enablement, code) in [("disabled", 1), ("enabled-runtime", 0), ("static", 0)] {
         let fixture = Fixture::with_outputs(successful_change().chain([

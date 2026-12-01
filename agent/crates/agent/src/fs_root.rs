@@ -22,6 +22,7 @@ use nix::{
     },
     sys::{
         stat::{Mode, SFlag, fstatat, mkdirat},
+        statfs::{BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, fstatfs},
         statvfs::fstatvfs,
     },
     unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
@@ -36,8 +37,9 @@ mod site;
 
 pub(crate) use site::{SiteDocroot, SitePublication};
 
-const BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
-const CONFIG_BACKUPS: &str = "/var/lib/lpanel/backups/config";
+pub(crate) const CONFIG_BACKUPS: &str = "/var/lib/lpanel-agent/config-backups";
+pub(crate) const LEGACY_BACKUP_PARENT: &str = "/var/lib/lpanel/backups";
+const LEGACY_CONFIG_BACKUPS: &str = "/var/lib/lpanel/backups/config";
 const DELETING_HOMES: &str = "/home/.lpanel-deleting";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
@@ -62,10 +64,40 @@ pub struct Owner {
 #[derive(Clone)]
 pub struct FsRoot {
     root: Arc<File>,
+    root_identity: (u64, u64),
+    root_filesystem: Option<FilesystemId>,
+    #[cfg(test)]
+    test_backup_filesystem: Option<FilesystemId>,
+    #[cfg(test)]
+    protected_directory_sync_failure: Arc<std::sync::Mutex<Option<&'static str>>>,
     #[cfg(test)]
     account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
     #[cfg(test)]
     site_publication: Arc<std::sync::Mutex<Option<site::SitePublicationHook>>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FilesystemId {
+    kind: u64,
+    id: [i32; 2],
+}
+
+fn stable_filesystem_id(directory: &File) -> io::Result<Option<FilesystemId>> {
+    let stats = fstatfs(directory)?;
+    let kind = stats.filesystem_type();
+    // These filesystems derive f_fsid from an on-disk UUID. Btrfs also
+    // incorporates the subvolume ID, which matters when inode numbers repeat.
+    // Other filesystem drivers can derive f_fsid from the device number.
+    if !matches!(kind, BTRFS_SUPER_MAGIC | EXT4_SUPER_MAGIC) {
+        return Ok(None);
+    }
+    // SAFETY: Linux's fsid_t is a repr(C) wrapper around two c_ints.
+    let id = unsafe { std::mem::transmute::<nix::libc::fsid_t, [i32; 2]>(stats.filesystem_id()) };
+    Ok((id != [0, 0]).then_some(FilesystemId {
+        kind: kind.0 as u64,
+        id,
+    }))
 }
 
 #[cfg(test)]
@@ -78,6 +110,13 @@ pub struct Backup {
     previous: Option<PathBuf>,
     directory_dev: u64,
     directory_ino: u64,
+    // Earlier on-disk journals bind the target directory only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_identity: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_filesystem: Option<FilesystemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory_filesystem: Option<FilesystemId>,
 }
 
 impl Backup {
@@ -109,13 +148,41 @@ impl FsRoot {
                 "filesystem root must be absolute",
             ));
         }
+        let root = File::from(open(root, DIRECTORY, Mode::empty())?);
+        let metadata = root.metadata()?;
+        let root_filesystem = stable_filesystem_id(&root)?;
         Ok(Self {
-            root: Arc::new(open(root, DIRECTORY, Mode::empty())?.into()),
+            root: Arc::new(root),
+            root_identity: (metadata.dev(), metadata.ino()),
+            root_filesystem,
+            #[cfg(test)]
+            test_backup_filesystem: None,
+            #[cfg(test)]
+            protected_directory_sync_failure: Arc::default(),
             #[cfg(test)]
             account_database_write: Arc::default(),
             #[cfg(test)]
             site_publication: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backup_filesystem_ids(mut self, root: [i32; 2], target: [i32; 2]) -> Self {
+        let filesystem = |id| FilesystemId {
+            kind: BTRFS_SUPER_MAGIC.0 as u64,
+            id,
+        };
+        self.root_filesystem = Some(filesystem(root));
+        self.test_backup_filesystem = Some(filesystem(target));
+        self
+    }
+
+    fn backup_filesystem_id(&self, directory: &File) -> io::Result<Option<FilesystemId>> {
+        #[cfg(test)]
+        if let Some(id) = self.test_backup_filesystem {
+            return Ok(Some(id));
+        }
+        stable_filesystem_id(directory)
     }
 
     #[cfg(test)]
@@ -237,6 +304,9 @@ impl FsRoot {
             previous,
             directory_dev: directory.dev(),
             directory_ino: directory.ino(),
+            root_identity: Some(self.root_identity),
+            root_filesystem: self.root_filesystem,
+            directory_filesystem: self.backup_filesystem_id(&target.directory)?,
         })
     }
 
@@ -337,19 +407,37 @@ impl FsRoot {
         self.validate_backup(backup)?;
         let target = self.target(&backup.path)?;
         let current_dir = target.directory.metadata()?;
-        if (backup.directory_dev, backup.directory_ino) != (current_dir.dev(), current_dir.ino()) {
+        let same_filesystem = match backup.directory_filesystem {
+            Some(id) => self.backup_filesystem_id(&target.directory)? == Some(id),
+            None => backup.directory_dev == current_dir.dev(),
+        };
+        if !same_filesystem || backup.directory_ino != current_dir.ino() {
             return Err(io::Error::other("config directory changed since backup"));
         }
         Ok(target)
     }
 
     pub(crate) fn validate_backup(&self, backup: &Backup) -> io::Result<()> {
+        let same_root = match (backup.root_identity, backup.root_filesystem) {
+            (Some((_, inode)), Some(id)) => {
+                self.root_filesystem == Some(id) && self.root_identity.1 == inode
+            }
+            (Some(identity), None) => self.root_identity == identity,
+            (None, None) => true,
+            (None, Some(_)) => false,
+        };
+        if !same_root {
+            return Err(io::Error::other(
+                "backup belongs to a different filesystem root",
+            ));
+        }
         if file_path(&backup.path)? != backup.path {
             return Err(io::Error::other("noncanonical backup target"));
         }
         if let Some(path) = &backup.previous {
             let relative = path
                 .strip_prefix(CONFIG_BACKUPS)
+                .or_else(|_| path.strip_prefix(LEGACY_CONFIG_BACKUPS))
                 .map_err(io::Error::other)?;
             if file_path(path)? != *path || relative.components().count() != 2 {
                 return Err(io::Error::other("invalid snapshot path"));
@@ -385,16 +473,7 @@ impl FsRoot {
     }
 
     fn backup_directory(&self) -> io::Result<File> {
-        let parent = self.directory(Path::new(BACKUP_PARENT))?;
-        check_directory(&parent, 0o077)?;
-        match mkdirat(&parent, "config", Mode::S_IRWXU) {
-            Ok(()) => parent.sync_all()?,
-            Err(Errno::EEXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let config = File::from(openat(&parent, "config", DIRECTORY, Mode::empty())?);
-        check_directory(&config, 0o077)?;
-        Ok(config)
+        self.durable_private_directory(Path::new(CONFIG_BACKUPS))
     }
 
     fn backup_path(&self, name: &OsStr) -> io::Result<PathBuf> {
@@ -515,6 +594,19 @@ impl FsRoot {
         owner: Owner,
         web_gid: u32,
     ) -> io::Result<File> {
+        self.create_account_home_with_sync(user, owner, web_gid, |home, parent| {
+            home.sync_all()?;
+            parent.sync_all()
+        })
+    }
+
+    fn create_account_home_with_sync(
+        &self,
+        user: &str,
+        owner: Owner,
+        web_gid: u32,
+        sync: impl FnOnce(&File, &File) -> io::Result<()>,
+    ) -> io::Result<File> {
         let parent = self.trusted_directory(Path::new("/home"))?;
         let home = account_directory(&parent, user)?;
         let metadata = home.metadata()?;
@@ -529,13 +621,13 @@ impl FsRoot {
             web.sync_all()?;
             home.set_permissions(Permissions::from_mode(0o711))?;
             set_attributes(&home, 0o711, owner)?;
-            home.sync_all()?;
-            parent.sync_all()?;
         } else if owner_of(&metadata) != owner || metadata.mode() & 0o7777 != 0o711 {
             return Err(io::Error::other(
                 "account home has unexpected ownership or permissions",
             ));
         }
+        // A retry can reach this point after chown succeeded but a sync failed.
+        sync(&home, &parent)?;
         Ok(home)
     }
 
@@ -727,6 +819,11 @@ impl FsRoot {
         self.ensure_protected_directory(path, 0o022, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_protected_directory_parent_sync(&self, child: &'static str) {
+        *self.protected_directory_sync_failure.lock().unwrap() = Some(child);
+    }
+
     fn ensure_protected_directory(
         &self,
         path: &Path,
@@ -737,12 +834,24 @@ impl FsRoot {
         for component in path.components() {
             if let Component::Normal(name) = component {
                 check_directory(&directory, 0o022)?;
-                match mkdirat(&directory, name, Mode::S_IRWXU) {
-                    Ok(()) => directory.sync_all()?,
-                    // A previous mkdir may have succeeded before its parent sync failed.
-                    Err(Errno::EEXIST) if sync_parents => directory.sync_all()?,
-                    Err(Errno::EEXIST) => {}
+                let created = match mkdirat(&directory, name, Mode::S_IRWXU) {
+                    Ok(()) => true,
+                    Err(Errno::EEXIST) => false,
                     Err(error) => return Err(error.into()),
+                };
+                // A previous mkdir may have succeeded before its parent sync failed.
+                if created || sync_parents {
+                    #[cfg(test)]
+                    {
+                        let mut failure = self.protected_directory_sync_failure.lock().unwrap();
+                        if failure.is_some_and(|child| name == child) {
+                            *failure = None;
+                            return Err(io::Error::other(
+                                "injected protected directory sync failure",
+                            ));
+                        }
+                    }
+                    directory.sync_all()?;
                 }
                 directory = openat(&directory, name, DIRECTORY, Mode::empty())?.into();
             }
@@ -758,6 +867,40 @@ impl FsRoot {
     pub(crate) fn journals(&self) -> io::Result<Vec<PathBuf>> {
         let directory = self.journal_directory()?;
         Self::journal_entries(&directory)
+    }
+
+    // The caller holds the cross-process configuration lock. Only unpublished
+    // scratch entries in this private directory belong to this cleanup.
+    pub(crate) fn remove_orphan_journal_staging(&self) -> io::Result<()> {
+        let directory = self.journal_directory()?;
+        for entry in fs::read_dir(directory_path(&directory))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let temporary_name = |prefix: &[u8]| {
+                name.as_bytes().strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
+                })
+            };
+            if (temporary_name(b".pending-") || temporary_name(b".pending-rebuild-"))
+                && entry.file_type()?.is_file()
+            {
+                unlinkat(&directory, name.as_os_str(), UnlinkatFlags::NoRemoveDir)?;
+            } else if temporary_name(b".lpanel-") && entry.file_type()?.is_dir() {
+                let staging = File::from(openat(
+                    &directory,
+                    name.as_os_str(),
+                    DIRECTORY,
+                    Mode::empty(),
+                )?);
+                check_directory(&staging, 0o077)?;
+                match unlinkat(&staging, "content", UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                unlinkat(&directory, name.as_os_str(), UnlinkatFlags::RemoveDir)?;
+            }
+        }
+        directory.sync_all()
     }
 
     fn journal_entries(directory: &File) -> io::Result<Vec<PathBuf>> {
@@ -856,11 +999,11 @@ impl FsRoot {
         self.target(path)?.remove()
     }
 
-    /// Hold for the agent lifetime so a second process cannot recover live work.
-    /// Panel activation also takes an exclusive flock on this directory inode.
+    /// Lock the same directory inode as panel activation. Make its path durable
+    /// before a writer can publish a transaction journal or restart guard.
     pub(crate) fn lock_configuration(&self) -> io::Result<Flock<File>> {
-        Flock::lock(self.journal_directory()?, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, error)| error.into())
+        let directory = self.durable_private_directory(Path::new(JOURNAL_DIR))?;
+        Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error.into())
     }
 
     /// A planner can hold the configuration lock without creating or replaying journals.
@@ -1314,5 +1457,34 @@ mod account_removal_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         assert!(remove_account_tree_batch(&directory, device, deadline, 10).unwrap());
         assert!(!leaf.exists());
+    }
+
+    #[test]
+    fn provisioning_retry_syncs_after_home_ownership_was_already_transferred() {
+        if !geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = FsRoot::new(temp.path()).unwrap();
+        fs::create_dir(temp.path().join("home")).unwrap();
+        let owner = Owner {
+            uid: 23001,
+            gid: 23001,
+        };
+        let error = root
+            .create_account_home_with_sync("alice", owner, 33, |home, _| {
+                assert_eq!(owner_of(&home.metadata()?), owner);
+                Err(io::Error::other("interrupted directory sync"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted directory sync");
+        let mut retried = false;
+        root.create_account_home_with_sync("alice", owner, 33, |home, parent| {
+            retried = true;
+            home.sync_all()?;
+            parent.sync_all()
+        })
+        .unwrap();
+        assert!(retried);
     }
 }

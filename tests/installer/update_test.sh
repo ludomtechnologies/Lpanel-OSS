@@ -36,6 +36,11 @@ license_decision --test-vectors "$ROOT/tests/fixtures/license_decisions.json"
 cat >"$test_root/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${UPDATE_TEST_CHECK_AUTH:-}" == yes ]]; then
+  [[ " $* " == *' --retry-max-time 12 --max-time 8 '* ]]
+  [[ " $* " == *' -H @- '* && "$*" != *'sample-updater-token'* ]]
+  [[ "$(cat)" == 'Authorization: Bearer sample-updater-token' ]]
+fi
 if [[ "${UPDATE_TEST_RELEASE:-}" == yes ]]; then
   if [[ "${!#}" == https://api.github.com/* ]]; then
     cat "$UPDATE_TEST_ROOT/release.json"
@@ -77,7 +82,7 @@ chmod +x "$test_root/bin/"*
 # Replace a hostile status entry without changing the file it points to.
 printf 'preserve this file\n' >"$test_root/protected"
 ln -s "$test_root/protected" "$status"
-bash "$test_root/update" --check
+UPDATE_TEST_CHECK_AUTH=yes GITHUB_TOKEN=sample-updater-token bash "$test_root/update" --check
 [[ ! -L "$status" && "$(stat -c '%a' "$status")" == 644 ]]
 [[ "$(cat "$test_root/protected")" == 'preserve this file' ]]
 jq -e '.state == "up_to_date" and .current == "1.2.3"' "$status" >/dev/null

@@ -24,7 +24,7 @@ use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, RecoveryHealth},
+    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     license, pki, rebuild, site,
@@ -278,16 +278,30 @@ impl Operations {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
         let unit = format!("{service}.service");
         let output = self
-            .run(SYSTEMCTL, ["is-active", "--", &unit], deadline)
+            .run(
+                SYSTEMCTL,
+                [
+                    "show",
+                    "--property=LoadState",
+                    "--property=ActiveState",
+                    "--",
+                    &unit,
+                ],
+                deadline,
+            )
             .await?;
-        match output.status.code() {
-            Some(0 | 3) => {
-                let status = String::from_utf8_lossy(&output.stdout);
-                Ok(json!({"service": service, "status": status.trim()}))
-            }
-            Some(4) => Err(ResponseError::new(ErrorCode::NotFound, "service not found")),
-            _ => Err(command_failed("systemctl is-active", &output)),
+        let properties = String::from_utf8_lossy(&output.stdout);
+        let property = |key| properties.lines().find_map(|line| line.strip_prefix(key));
+        if property("LoadState=") == Some("not-found") {
+            return Err(ResponseError::new(ErrorCode::NotFound, "service not found"));
         }
+        if output.status.success()
+            && property("LoadState=").is_some_and(|state| !state.is_empty())
+            && let Some(status) = property("ActiveState=").filter(|state| !state.is_empty())
+        {
+            return Ok(json!({"service": service, "status": status}));
+        }
+        Err(command_failed("systemctl show", &output))
     }
 
     async fn service_restart(
@@ -323,7 +337,7 @@ impl Operations {
                 .finish_startup_recovery(&fs, runner.as_ref())
                 .await
                 .map_err(|error| ResponseError::new(ErrorCode::Conflict, error.to_string()))?;
-            restart_with_guard(fs, runner.as_ref(), &unit, deadline).await
+            restart_with_guard(fs, runner.as_ref(), &recovery, &unit, deadline).await
         });
         timeout_at(deadline, worker)
             .await
@@ -407,6 +421,7 @@ impl Operations {
 async fn restart_with_guard(
     fs: FsRoot,
     runner: &dyn CommandRunner,
+    recovery: &RecoveryHealth,
     unit: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
@@ -468,6 +483,12 @@ async fn restart_with_guard(
             }
             _ => {
                 tracing::error!(%unit, guard = %guard.display(), "service restart outcome is uncertain; configuration writes are blocked");
+                recovery
+                    .record_issue(
+                        "configuration recovery",
+                        ConfigError::RestartPending(guard).to_string(),
+                    )
+                    .await;
                 return Err(ResponseError::new(
                     ErrorCode::CommandFailed,
                     "service restart outcome is uncertain; configuration writes are blocked",
@@ -475,11 +496,20 @@ async fn restart_with_guard(
             }
         }
     };
-    spawn_blocking(move || fs.remove_file(&guard))
+    let remove_guard = guard.clone();
+    if let Err(error) = spawn_blocking(move || fs.remove_file(&remove_guard))
         .await
         .map_err(io::Error::other)
-        .map_err(restart_guard_error)?
-        .map_err(restart_guard_error)?;
+        .and_then(|result| result)
+    {
+        recovery
+            .record_issue(
+                "configuration recovery",
+                ConfigError::RestartPending(guard).to_string(),
+            )
+            .await;
+        return Err(restart_guard_error(error));
+    }
     result
 }
 

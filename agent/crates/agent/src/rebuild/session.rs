@@ -9,13 +9,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex, MutexGuard},
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 
 use crate::operations::timed_out;
 
 pub(super) const SESSION_TTL: Duration = Duration::from_secs(300);
 pub(super) const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
+const EMPTY_CHUNK_BYTES: usize = br#"{"accounts":[],"sites":[]}"#.len();
 
 // One session in the root agent's memory, shared by all authenticated connections.
 // Restarting the agent discards it.
@@ -29,27 +30,58 @@ pub(super) struct Session {
     next_index: u32,
     bytes: usize,
     state: Arc<RebuildState>,
+    expiry_task: tokio::task::AbortHandle,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.expiry_task.abort();
+    }
 }
 
 impl Sessions {
     pub(crate) async fn begin(
-        &self,
+        self: &Arc<Self>,
         params: &Map<String, Value>,
         deadline: Instant,
     ) -> Result<Value, ResponseError> {
         let chunks = validate::rebuild_begin_params(params)?;
+        if chunks as usize > MAX_SESSION_BYTES / EMPTY_CHUNK_BYTES {
+            return Err(ResponseError::new(
+                ErrorCode::Validation,
+                "declared rebuild chunks cannot fit within 16 MiB",
+            ));
+        }
         let mut random = [0; 16];
         SystemRandom::new().fill(&mut random).map_err(|_| {
             ResponseError::new(ErrorCode::Internal, "cannot generate rebuild session ID")
         })?;
         let id = HEXLOWER.encode(&random);
-        *self.lock(deadline).await? = Some(Session {
+        let mut active = self.lock(deadline).await?;
+        let expires = Instant::now() + SESSION_TTL;
+        // Cancel the replaced session's timer when its state is dropped.
+        let sessions = Arc::downgrade(self);
+        let session_id = id.clone();
+        let expiry_task = tokio::spawn(async move {
+            sleep_until(expires).await;
+            if let Some(sessions) = sessions.upgrade() {
+                let mut active = sessions.0.lock().await;
+                if active
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    *active = None;
+                }
+            }
+        });
+        *active = Some(Session {
             id: id.clone(),
-            expires: Instant::now() + SESSION_TTL,
+            expires,
             chunks,
             next_index: 0,
             bytes: 0,
             state: Arc::default(),
+            expiry_task: expiry_task.abort_handle(),
         });
         Ok(json!({"session_id": id}))
     }
@@ -152,4 +184,50 @@ fn find<'a>(active: &'a mut Option<Session>, id: &str) -> Result<&'a mut Session
         .ok_or_else(|| {
             ResponseError::new(ErrorCode::NotFound, "rebuild session is missing or expired")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{task::yield_now, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_payload_expires_and_impossible_chunks_leave_the_session_intact() {
+        let sessions = Arc::new(Sessions::default());
+        let begin = |chunks: usize| json!({"chunks": chunks});
+        let deadline = Instant::now() + SESSION_TTL * 2;
+        let first = sessions
+            .begin(begin(1).as_object().unwrap(), deadline)
+            .await
+            .unwrap();
+        assert!(
+            sessions
+                .begin(
+                    begin(MAX_SESSION_BYTES / EMPTY_CHUNK_BYTES + 1)
+                        .as_object()
+                        .unwrap(),
+                    deadline,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sessions.0.lock().await.as_ref().unwrap().id,
+            first["session_id"]
+        );
+
+        advance(SESSION_TTL / 2).await;
+        let second = sessions
+            .begin(begin(1).as_object().unwrap(), deadline)
+            .await
+            .unwrap();
+        advance(SESSION_TTL / 2).await;
+        assert_eq!(
+            sessions.0.lock().await.as_ref().unwrap().id,
+            second["session_id"]
+        );
+        advance(SESSION_TTL / 2).await;
+        yield_now().await;
+        assert!(sessions.0.lock().await.is_none());
+    }
 }

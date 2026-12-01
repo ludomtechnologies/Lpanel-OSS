@@ -623,8 +623,9 @@ async fn finish_deletion(
         write_progress(&mut account, CleanupProgress::Revoked)?;
     }
     let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
+    let sql_was_complete = matches!(account.database_cleanup_progress, CleanupProgress::Complete);
     let sql = async {
-        if !matches!(account.database_cleanup_progress, CleanupProgress::Complete) {
+        if !sql_was_complete {
             mariadb::cleanup_account(ops, user, lock, deadline).await?;
             write_progress(&mut account, CleanupProgress::Complete)?;
         }
@@ -633,6 +634,11 @@ async fn finish_deletion(
     let (sql, home) = tokio::join!(sql, home);
     sql?;
     home?;
+    if sql_was_complete {
+        // Older releases could record completion despite residual grants.
+        // Recheck before discarding the deletion record without replaying DDL.
+        mariadb::check_namespace_available(ops, user, deadline).await?;
+    }
     ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
 }

@@ -251,7 +251,7 @@ async fn startup_finishes_tls_snapshot_cleanup_without_replaying_terminal_journa
         journal.phase = phase;
         journal.reloads_started = Some(1);
         journal.store(&fixture.fs, &path).unwrap();
-        let snapshot = fs::read_dir(fixture.path("/var/lib/lpanel/backups/config"))
+        let snapshot = fs::read_dir(fixture.path("/var/lib/lpanel-agent/config-backups"))
             .unwrap()
             .next()
             .unwrap()
@@ -395,7 +395,11 @@ async fn startup_reconciles_written_nginx_config_without_an_apply_command() {
         )
         .unwrap();
         let generation = txn.stage_nginx_probe().unwrap();
-        let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+        let (path, mut journal) =
+            prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+        if startup {
+            journal.services.as_mut().unwrap()[0].was_active = Some(false);
+        }
         let journal = install(
             &fixture.fs,
             &path,
@@ -621,7 +625,11 @@ async fn rejects_missing_validation_or_reload_before_making_changes() {
             Err(ConfigError::MissingCommand(phase)) if phase == missing
         ));
         assert!(runner.calls().is_empty());
-        assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+        assert!(
+            !fixture
+                .path("/var/lib/lpanel-agent/config-backups")
+                .exists()
+        );
         fixture.assert_restored();
     }
 }
@@ -722,7 +730,11 @@ fn full_rewrite_of_40000_site_and_pool_pairs_has_a_replayable_journal() {
         Instant::now() + Duration::from_secs(60),
     )
     .unwrap();
-    assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+    assert!(
+        !fixture
+            .path("/var/lib/lpanel-agent/config-backups")
+            .exists()
+    );
 
     let bytes = journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap();
     assert!(bytes.len() > MAX_JOURNAL_BYTES);
@@ -737,6 +749,123 @@ fn full_rewrite_of_40000_site_and_pool_pairs_has_a_replayable_journal() {
     let recovered = Journal::load(&fixture.fs, &path).unwrap();
     assert_eq!(recovered.written_backups().len(), 80_001);
     assert_eq!(recovered.started(), 2);
+}
+
+#[test]
+fn rebuild_recovery_skips_file_restore_if_bulk_writes_never_started() {
+    let fixture = Fixture::new();
+    let mut txn = ConfigTxn::for_rebuild(fixture.fs.clone());
+    txn.stage_rendered(
+        Path::new(NGINX),
+        |_| Err(io::Error::other("interrupted before the first live write")),
+        0o644,
+        fixture.owner,
+    )
+    .unwrap();
+    let journal = plan_journal(
+        &fixture.fs,
+        &txn.files,
+        &[],
+        &[],
+        JournalEffects {
+            rebuild: true,
+            ..JournalEffects::default()
+        },
+        deadline(),
+    )
+    .unwrap();
+    let bytes = journal.encode(&fixture.fs, Path::new(JOURNAL_DIR)).unwrap();
+    let path = fixture.fs.create_journal(&bytes, true).unwrap();
+    assert!(
+        install(
+            &fixture.fs,
+            &path,
+            journal,
+            txn.files,
+            deadline(),
+            FsRoot::copy_backup,
+            StagedFile::write,
+        )
+        .is_err()
+    );
+    let mut journal = Journal::load(&fixture.fs, &path).unwrap();
+    assert!(journal.backups_ready);
+    assert!(journal.written_backups().is_empty());
+    let live = fixture.path(NGINX);
+    let inode = fs::metadata(&live).unwrap().ino();
+    assert!(
+        restore(&fixture.fs, &path, &mut journal)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::metadata(live).unwrap().ino(), inode);
+}
+
+#[tokio::test]
+async fn retries_parent_sync_for_config_backup_directory() {
+    assert_directory_sync_retried(false, NGINX, CONFIG_BACKUPS).await;
+}
+
+#[tokio::test]
+async fn retries_parent_sync_for_rebuild_backup_directory() {
+    assert_directory_sync_retried(true, NGINX, CONFIG_BACKUPS).await;
+}
+
+#[tokio::test]
+async fn retries_parent_sync_for_config_journal_directory() {
+    assert_directory_sync_retried(false, NEW_SITE, JOURNAL_DIR).await;
+}
+
+async fn assert_directory_sync_retried(rebuild: bool, target: &str, directory: &'static str) {
+    let fixture = Fixture::new();
+    let child = directory.rsplit('/').next().unwrap();
+    let transaction = || {
+        let mut txn = if rebuild {
+            ConfigTxn::for_rebuild(fixture.fs.clone())
+        } else {
+            ConfigTxn::new(fixture.fs.clone())
+        };
+        txn.stage(target, b"new config", 0o644, fixture.owner)
+            .unwrap();
+        if !rebuild {
+            txn.test(command("nginx", &["-t"]));
+            txn.reload(command("systemctl", &["reload", "nginx"]));
+        }
+        txn
+    };
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    assert!(!fixture.path(directory).exists());
+
+    for attempt in 1..=2 {
+        fixture.fs.fail_next_protected_directory_parent_sync(child);
+        let result = transaction()
+            .apply(runner.clone(), deadline(), RecoveryHealth::default())
+            .await;
+        let Err(error) = result else {
+            panic!("attempt {attempt} succeeded despite a sync failure for {directory}");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("injected protected directory sync failure")
+        );
+        assert!(fixture.path(directory).is_dir());
+        assert!(
+            fs::read_dir(fixture.path(directory))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(runner.calls().is_empty());
+        fixture.assert_restored();
+    }
+
+    transaction()
+        .apply(runner, deadline(), RecoveryHealth::default())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(fixture.path(target)).unwrap(), b"new config");
+    assert!(fixture.fs.journals().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1279,7 +1408,11 @@ async fn expired_queued_transaction_never_takes_effect() {
     // A detached waiter would acquire the lock ahead of this one.
     let _lock = CONFIG_LOCK.lock().await;
     assert!(runner.calls().is_empty());
-    assert!(!fixture.path("/var/lib/lpanel/backups/config").exists());
+    assert!(
+        !fixture
+            .path("/var/lib/lpanel-agent/config-backups")
+            .exists()
+    );
     fixture.assert_restored();
 }
 
@@ -1337,7 +1470,7 @@ async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
 fn backup_is_private_and_persistent_after_restore() {
     let fixture = Fixture::new();
     let backup = fixture.fs.backup(NGINX).unwrap();
-    let snapshots = fixture.path("/var/lib/lpanel/backups/config");
+    let snapshots = fixture.path("/var/lib/lpanel-agent/config-backups");
     let stored = fs::read_dir(&snapshots)
         .unwrap()
         .next()
@@ -1361,7 +1494,8 @@ fn backup_is_private_and_persistent_after_restore() {
 
 #[test]
 fn refuses_to_restore_into_a_replacement_directory() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.fs = fixture.fs.with_backup_filesystem_ids([1, 2], [3, 4]);
     let backup = fixture.fs.backup(NGINX).unwrap();
     let path = fixture.path(NGINX);
     let parent = path.parent().unwrap();
@@ -1371,6 +1505,97 @@ fn refuses_to_restore_into_a_replacement_directory() {
 
     assert!(fixture.fs.restore(backup).is_err());
     assert_eq!(fs::read(path).unwrap(), b"replacement");
+}
+
+#[test]
+fn refuses_to_restore_a_serialized_backup_under_another_filesystem_root() {
+    let mut fixture = Fixture::new();
+    fixture.fs = fixture.fs.with_backup_filesystem_ids([1, 2], [3, 4]);
+    let backup = fixture.fs.backup(NEW_SITE).unwrap();
+    let backup = serde_json::from_slice(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let sites = Path::new(NEW_SITE).parent().unwrap();
+    let other_sites = other.path().join(sites.strip_prefix("/").unwrap());
+    fs::create_dir_all(other_sites.parent().unwrap()).unwrap();
+    fs::rename(fixture.path(sites.to_str().unwrap()), &other_sites).unwrap();
+    let new_site = other_sites.join(Path::new(NEW_SITE).file_name().unwrap());
+    fs::write(&new_site, b"other root").unwrap();
+
+    let error = FsRoot::new(other.path())
+        .unwrap()
+        .with_backup_filesystem_ids([1, 2], [3, 4])
+        .restore(backup)
+        .unwrap_err();
+    assert!(error.to_string().contains("different filesystem root"));
+    assert_eq!(fs::read(new_site).unwrap(), b"other root");
+}
+
+#[test]
+fn refuses_to_restore_if_the_target_filesystem_id_changed() {
+    let mut fixture = Fixture::new();
+    fixture.fs = fixture.fs.with_backup_filesystem_ids([1, 2], [3, 4]);
+    let backup = fixture.fs.backup(NGINX).unwrap();
+    let mut record = serde_json::to_value(backup).unwrap();
+    record["directory_filesystem"]["id"] = serde_json::json!([5, 6]);
+    fs::write(fixture.path(NGINX), b"changed config").unwrap();
+
+    let error = fixture
+        .fs
+        .restore(serde_json::from_value(record).unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("config directory changed"));
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"changed config");
+}
+
+#[test]
+fn recovers_legacy_backup_paths_and_keeps_new_snapshots_in_agent_state() {
+    let fixture = Fixture::new();
+    let backup = fixture.fs.backup(NGINX).unwrap();
+    let mut record = serde_json::to_value(backup).unwrap();
+    let new_path = record["previous"].as_str().unwrap();
+    assert!(new_path.starts_with(CONFIG_BACKUPS));
+    let legacy_path = new_path.replacen(CONFIG_BACKUPS, "/var/lib/lpanel/backups/config", 1);
+    let legacy = fixture.path(&legacy_path);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::rename(fixture.path(new_path), legacy).unwrap();
+    record["previous"] = serde_json::json!(legacy_path);
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("root_identity");
+    fields.remove("root_filesystem");
+    fields.remove("directory_filesystem");
+    fs::write(fixture.path(NGINX), b"interrupted").unwrap();
+    fixture
+        .fs
+        .restore(serde_json::from_value(record).unwrap())
+        .unwrap();
+    fixture.assert_restored();
+}
+
+#[test]
+fn orphan_cleanup_discards_only_unpublished_journal_staging() {
+    let fixture = Fixture::new();
+    let _lock = fixture.fs.lock_configuration().unwrap();
+    let journals = fixture.path(JOURNAL_DIR);
+    let scratch = journals.join(".lpanel-a1B2c3");
+    fs::create_dir(&scratch).unwrap();
+    fs::set_permissions(&scratch, PermissionsExt::from_mode(0o700)).unwrap();
+    fs::write(scratch.join("content"), b"partial replacement").unwrap();
+    for name in [
+        ".pending-a1B2c3",
+        ".pending-rebuild-a1B2c3",
+        ".pending-a1B2c3.json",
+        "nginx.service.restart",
+    ] {
+        fs::write(journals.join(name), b"state").unwrap();
+    }
+
+    fixture.fs.remove_orphan_journal_staging().unwrap();
+    let mut names = fs::read_dir(journals)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, [".pending-a1B2c3.json", "nginx.service.restart"]);
 }
 
 #[test]
@@ -1668,6 +1893,66 @@ async fn startup_recovers_crashes_in_every_transaction_phase() {
                 .is_empty()
         );
     }
+}
+
+#[tokio::test]
+async fn startup_recovers_when_filesystem_device_numbers_change() {
+    let mut fixture = Fixture::new();
+    fixture.fs = fixture.fs.with_backup_filesystem_ids([1, 2], [3, 4]);
+    let (txn, path, journal) = pending(&fixture);
+    install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    let journal_path = fixture.path(path.to_str().unwrap());
+
+    let wrong_root = FsRoot::new(fixture.dir.path())
+        .unwrap()
+        .with_backup_filesystem_ids([5, 6], [3, 4]);
+    let runner = Arc::new(FakeRunner::new([]));
+    let report = recover(wrong_root, runner.clone()).await;
+    assert!(
+        report
+            .service_errors
+            .iter()
+            .any(|error| error.message.contains("different filesystem root"))
+    );
+    assert!(runner.calls().is_empty());
+    assert_eq!(fs::read(fixture.path(NGINX)).unwrap(), b"new nginx");
+
+    // Simulate new kernel device numbers with the filesystem IDs and
+    // directory inodes still matching the published journal.
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    for backup in record["backups"].as_array_mut().unwrap() {
+        let root_device = &mut backup["root_identity"][0];
+        *root_device = serde_json::json!(root_device.as_u64().unwrap() ^ 1);
+        let directory_device = &mut backup["directory_dev"];
+        *directory_device = serde_json::json!(directory_device.as_u64().unwrap() ^ 1);
+    }
+    fs::write(&journal_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let restarted = FsRoot::new(fixture.dir.path())
+        .unwrap()
+        .with_backup_filesystem_ids([1, 2], [3, 4]);
+    let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
+    let report = recover(restarted, runner.clone()).await;
+    assert!(report.service_errors.is_empty(), "{report:?}");
+    fixture.assert_restored();
+    assert_eq!(
+        runner.calls(),
+        [
+            command("nginx", &["-t"]),
+            command("systemctl", &["reload", "nginx"]),
+        ]
+    );
+    assert!(!journal_path.exists());
 }
 
 #[tokio::test]

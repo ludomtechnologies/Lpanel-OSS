@@ -11,6 +11,7 @@ use super::*;
 use crate::{
     REQUEST_TIMEOUT,
     acme::{AcmeError, AcmeIssuer, StagedCertificate},
+    fs_root::CONFIG_BACKUPS,
     site::ssl::{ACME_ISSUANCE_TIMEOUT, MAX_CONCURRENT_ORDERS, renew_due_with_env},
     templates::{TLS_CERT_FILE, TLS_KEY_FILE},
 };
@@ -21,7 +22,7 @@ const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ATTEMPT: &str = "fedcba9876543210fedcba9876543210";
 
 fn assert_no_key_snapshots(fixture: &Fixture) {
-    let snapshots = fixture.path("var/lib/lpanel/backups/config");
+    let snapshots = fixture.path(CONFIG_BACKUPS);
     for snapshot in fs::read_dir(snapshots).unwrap() {
         assert!(!snapshot.unwrap().path().join(TLS_KEY_FILE).exists());
     }
@@ -1020,6 +1021,40 @@ async fn changed_aliases_discard_the_pending_certificate_and_allow_retry() {
             ["example.com", "new.example.com"]
         ]
     );
+}
+
+#[tokio::test]
+async fn unchanged_aliases_leave_the_pending_order_and_live_vhost_in_place() {
+    let mut fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()));
+    fixture
+        .create("example.com", &["old.example.com"])
+        .await
+        .unwrap();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
+    let inode = fs::metadata(fixture.path(VHOST)).unwrap().ino();
+    let calls = fixture.runner.calls().len();
+    fixture.set_aliases(&["old.example.com"]).await.unwrap();
+    assert_eq!(fs::metadata(fixture.path(VHOST)).unwrap().ino(), inode);
+    assert_eq!(fixture.runner.calls().len(), calls);
+    issuer.pause.as_ref().unwrap().resume.notify_one();
+    pending.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rejects_an_oversized_order_before_preparing_nginx_or_calling_the_issuer() {
+    let mut fixture = Fixture::with_outputs(successful_change());
+    let issuer = use_faked_issuer(&mut fixture);
+    let aliases: Vec<_> = (0..100)
+        .map(|id| format!("alias{id}.example.com"))
+        .collect();
+    let aliases: Vec<_> = aliases.iter().map(String::as_str).collect();
+    fixture.create("example.com", &aliases).await.unwrap();
+    let calls = fixture.runner.calls().len();
+    let error = issue(&fixture).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation), "{error:?}");
+    assert!(error.message.contains("at most 100 names"));
+    assert_eq!(fixture.runner.calls().len(), calls);
+    assert!(issuer.orders.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

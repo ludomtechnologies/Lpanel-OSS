@@ -38,7 +38,7 @@ pub(crate) struct FakeSession {
     pub(crate) login: bool,
     pub(crate) locked: bool,
     pub(crate) extra_locked: bool,
-    grants: HashSet<(&'static str, &'static str)>,
+    pub(crate) grants: HashSet<(&'static str, &'static str)>,
     pub(crate) rejected: Option<(&'static str, u16)>,
     lose_reply: Option<&'static str>,
     slow_statement: Option<&'static str>,
@@ -198,6 +198,21 @@ impl SqlSession for FakeSession {
                     .0;
                 self.grants.iter().any(|(user, pattern)| {
                     *user != grantee && wildcard_match(schema.as_bytes(), pattern.as_bytes())
+                })
+            }
+            s if s.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE LEFT(BINARY Db") => {
+                let prefix = s
+                    .split_once("= BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                let account = prefix.strip_suffix('_').unwrap();
+                self.grants.iter().any(|(user, db)| {
+                    user.starts_with(prefix)
+                        || db.starts_with(prefix)
+                        || db.starts_with(&format!("{account}\\_"))
                 })
             }
             s if s.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE ") => {
@@ -1182,6 +1197,28 @@ async fn account_cleanup_ignores_other_namespaces_and_unrelated_pending_work() {
     assert!(query.contains("SUBSTRING(BINARY User, 7) NOT REGEXP '[^a-z0-9]'"));
     assert!(query.contains(&format!("ORDER BY kind, name LIMIT {CLEANUP_BATCH}")));
     assert!(Pending::load(&fs, "other").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn account_cleanup_requires_administrator_review_of_residual_grants() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.grants.insert(("reporting", "alice\\_store"));
+    session.grants.insert(("reporting", "other\\_store"));
+    let lock = new_operation_lock().unwrap();
+    revoke_with_session(&fs, &mut session, "alice", &lock, None, |_| Ok(()))
+        .await
+        .unwrap();
+    let error = cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(!session.schema && !session.login);
+    assert!(session.grants.remove(&("reporting", "alice\\_store")));
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
+    assert!(session.grants.contains(&("reporting", "other\\_store")));
 }
 
 #[tokio::test(start_paused = true)]

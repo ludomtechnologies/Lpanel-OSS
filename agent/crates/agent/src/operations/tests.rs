@@ -355,10 +355,10 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("etc/php/8.4/fpm")).unwrap();
     let runner = Arc::new(FakeRunner::new([
-        output(0, "active\n"),
-        output(3, "inactive\n"),
-        output(3, "failed\n"),
-        output(4, "inactive\n"),
+        output(0, "LoadState=loaded\nActiveState=active\n"),
+        output(0, "LoadState=loaded\nActiveState=inactive\n"),
+        output(0, "ActiveState=failed\nLoadState=loaded\n"),
+        output(0, "LoadState=not-found\nActiveState=inactive\n"),
         output(0, ""),
         output(1, ""),
         output(0, "ActiveState=inactive\nJob=\n"),
@@ -403,18 +403,28 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
     let calls = runner.calls();
     assert_eq!(calls.len(), 7);
     for (call, (verb, unit)) in calls[..6].iter().zip([
-        ("is-active", "nginx.service"),
-        ("is-active", "mariadb.service"),
-        ("is-active", "php8.4-fpm.service"),
-        ("is-active", "postfix.service"),
+        ("show", "nginx.service"),
+        ("show", "mariadb.service"),
+        ("show", "php8.4-fpm.service"),
+        ("show", "postfix.service"),
         ("restart", "php8.4-fpm.service"),
         ("restart", "mariadb.service"),
     ]) {
         assert_eq!(call.program, "/usr/bin/systemctl");
-        assert_eq!(call.args, [verb, "--", unit]);
         if verb == "restart" {
+            assert_eq!(call.args, [verb, "--", unit]);
             assert_eq!(call.timeout, RESTART_TIMEOUT);
         } else {
+            assert_eq!(
+                call.args,
+                [
+                    verb,
+                    "--property=LoadState",
+                    "--property=ActiveState",
+                    "--",
+                    unit
+                ]
+            );
             assert!(call.timeout <= Duration::from_secs(5));
         }
     }
@@ -537,7 +547,17 @@ async fn uncertain_restarts_leave_a_guard_that_blocks_recovery() {
         let mut ops = operations(&root, Arc::new(FakeRunner::new(results)));
         let reply = request(&ops, "service.restart", json!({"service": "nginx"})).await;
         assert_eq!(reply["error"]["code"], "command_failed");
-        let runner = Arc::new(FakeRunner::new([output(0, "active\n")]));
+        let live = request(&ops, "system.info", json!({})).await;
+        assert_eq!(live["result"]["health"]["status"], "degraded");
+        assert!(
+            live["result"]["health"]["recovery_errors"]
+                .to_string()
+                .contains("nginx.service.restart")
+        );
+        let runner = Arc::new(FakeRunner::new([output(
+            0,
+            "LoadState=loaded\nActiveState=active\n",
+        )]));
         let report = recover(ops.fs.clone(), runner.clone()).await;
         assert!(runner.calls().is_empty());
         ops.recovery = RecoveryHealth::new(report);

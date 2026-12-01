@@ -194,10 +194,20 @@ fi
 
 # --- GitHub -----------------------------------------------------------------
 gh_api() {
-  local auth=()
-  [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  curl -fsSL --retry 3 --max-time 30 -H "Accept: application/vnd.github+json" "${auth[@]}" \
-       "https://api.github.com/repos/$REPO/$1"
+  local url="https://api.github.com/repos/$REPO/$1" token="${GITHUB_TOKEN:-}"
+  local options=(-fsSL --retry 3 --max-time 30)
+  if [[ "$MODE" == check && "$ROLE" == panel ]]; then
+    # A retry started within 12 seconds gets at most 8 more, leaving time
+    # for local work within the agent's 30-second update.check deadline.
+    options=(-fsSL --retry 3 --retry-max-time 12 --max-time 8)
+  fi
+  options+=(-H 'Accept: application/vnd.github+json')
+  if [[ -n "$token" ]]; then
+    [[ "$token" != *$'\r'* && "$token" != *$'\n'* ]] || return 1
+    printf 'Authorization: Bearer %s\n' "$token" | curl -q "${options[@]}" -H @- "$url"
+  else
+    curl -q "${options[@]}" "$url"
+  fi
 }
 
 semver_valid() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }

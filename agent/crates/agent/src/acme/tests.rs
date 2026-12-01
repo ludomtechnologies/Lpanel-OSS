@@ -32,6 +32,31 @@ const WEBROOT: &str = "var/lib/lpanel-acme/.well-known/acme-challenge";
 const DOMAINS: [&str; 2] = ["example.test", "www.example.test"];
 const TOKENS: [&str; 2] = ["Abc0123456789_token-one", "Abc0123456789_token-two"];
 
+#[test]
+fn validates_chain_framing_and_rejects_expired_leaf_certificates() {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(DOMAINS.map(str::to_owned)).unwrap();
+    let names = DOMAINS.into_iter().map(str::to_owned).collect();
+    let valid = params.self_signed(&key).unwrap().pem();
+    assert!(verify_leaf(&format!("{valid}{valid}"), &key, &names).is_ok());
+    for suffix in [
+        "trailing junk",
+        "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\n",
+    ] {
+        assert!(matches!(
+            verify_leaf(&format!("{valid}{suffix}"), &key, &names),
+            Err(AcmeError::Certificate)
+        ));
+    }
+    params.not_after = OffsetDateTime::now_utc() - time::Duration::days(1);
+    let expired = params.self_signed(&key).unwrap().pem();
+    assert!(matches!(
+        verify_leaf(&expired, &key, &names),
+        Err(AcmeError::Certificate)
+    ));
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Behavior {
     Issue,
