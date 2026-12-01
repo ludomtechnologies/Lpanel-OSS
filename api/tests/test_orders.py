@@ -1,4 +1,6 @@
 import asyncio
+import json
+import os
 import re
 from collections.abc import Mapping
 from datetime import timedelta
@@ -15,7 +17,9 @@ from httpx2 import Response
 from pydantic import JsonValue
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from typer.testing import CliRunner
 
+from lpanel import cli
 from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
 from lpanel.db import migrate, migration_config, write_transaction
@@ -619,6 +623,105 @@ def test_order_decision_requires_reviewed_revision(
     assert admin.post(path, json={"revision": reviewed["revision"]}).status_code == (
         202 if decision == "approve" else 204
     )
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_cli_lists_and_decides_reviewed_orders(
+    panel: TYPE_PANEL,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    decision: str,
+) -> None:
+    app, _, admin = panel
+    settings = app.state.settings
+    engine = app.state.db
+    order_id = seed_legacy_order(app, verified=True)
+    with Session(engine) as db, db.begin():
+        db.get(Order, order_id).confirmed_at = auth.utcnow()
+
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    original_umask = os.umask(0o022)
+    monkeypatch.setattr(
+        cli, "_PANEL_CONFIG_DIR", settings.license_token_file.parent / "no-config"
+    )
+    monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
+    monkeypatch.setenv("LPANEL_LICENSE_DEV", "0")
+    monkeypatch.setenv("LPANEL_LICENSE_TOKEN_FILE", str(settings.license_token_file))
+    runner = CliRunner()
+    try:
+        listed = runner.invoke(cli.app, ["order", "list"])
+        assert listed.exit_code == 0, listed.output
+        (reviewed,) = map(json.loads, listed.stdout.splitlines())
+        assert (reviewed["id"], reviewed["primary_domain"], reviewed["status"]) == (
+            order_id,
+            DOMAIN,
+            "pending",
+        )
+        assert (
+            reviewed["confirmed_at"] and reviewed["plan_snapshot"]["slug"] == "starter"
+        )
+        args = ["order", decision, str(order_id)]
+        revision = reviewed["revision"]
+        assert runner.invoke(cli.app, args).exit_code == 2
+        if decision == "approve":
+            denied = runner.invoke(cli.app, [*args, "--revision", str(revision)])
+            assert denied.exit_code == 1 and "license_restricted" in denied.stderr
+            with Session(engine) as db:
+                assert db.get(Order, order_id).status == "pending"
+                assert db.scalars(select(Job)).all() == []
+            monkeypatch.setenv("LPANEL_LICENSE_DEV", "1")
+        stale = runner.invoke(cli.app, [*args, "--revision", str(revision - 1)])
+        assert stale.exit_code == 1 and "review it again" in stale.stderr
+        decided = runner.invoke(
+            cli.app, [*args, "--revision", str(revision), "--admin-note", "Reviewed"]
+        )
+        assert decided.exit_code == 0, decided.output
+    finally:
+        os.umask(original_umask)
+
+    with Session(engine) as db:
+        order = db.get(Order, order_id)
+        assert order.admin_note == "Reviewed"
+        entry = db.scalars(
+            select(AuditLog).where(AuditLog.action == f"order.{decision}")
+        ).one()
+        assert (entry.target, entry.user_id, entry.ip) == (
+            f"order:{order_id}",
+            None,
+            None,
+        )
+        job = db.scalars(select(Job)).one_or_none()
+        if decision == "reject":
+            assert job is None and order.status == "rejected"
+            assert db.scalars(select(OutboxEmail.template)).all() == ["order_rejected"]
+            return
+        assert order.status == "approved" and job is not None
+        assert job.params["approver_id"] is None and job.params["ip"] is None
+        job_id, username = job.id, job.params["username"]
+        assert f"job {job_id} queued" in decided.stdout
+
+    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({"user": username})
+    fake_agent.queue_result({"docroot": f"/home/{username}/web/{DOMAIN}/public_html"})
+
+    async def provision() -> dict:
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, job_id)
+
+    assert asyncio.run(provision())["status"] == "ok"
+    assert [call["op"] for call in fake_agent.calls] == [
+        "system.info",
+        "account.create",
+        "site.create",
+    ]
+    with Session(engine) as db:
+        assert db.get(Order, order_id).status == "provisioned"
+        assert (
+            db.scalars(
+                select(AuditLog.user_id).where(AuditLog.action == "order.provisioned")
+            ).one()
+            is None
+        )
 
 
 def test_generic_mailbox_verification_cannot_confirm_signup(panel: TYPE_PANEL) -> None:

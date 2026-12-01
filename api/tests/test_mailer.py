@@ -577,11 +577,12 @@ def test_mail_test_cli_reports_relay_result(
     panel_config = tmp_path / "lpanel.conf"
     panel_config.write_text(
         f'LPANEL_SMTP_PORT="{smtp.server_address[1]}"\n'
+        'LPANEL_SMTP_HOST="127.0.0.1"\n'
         'LPANEL_SMTP_FROM="no-reply@example.test"\n'
     )
-    monkeypatch.setitem(cli.MailCommandSettings.model_config, "env_file", panel_config)
+    (tmp_path / "secrets.env").touch()
+    monkeypatch.setattr(cli, "_PANEL_CONFIG_DIR", tmp_path)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
-    monkeypatch.setenv("LPANEL_SMTP_HOST", "127.0.0.1")
     runner = CliRunner()
     args = ["mail", "test", "--to", "admin@example.test"]
     result = runner.invoke(cli.app, args)

@@ -53,8 +53,8 @@ class ProvisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     order_id: int
-    approver_id: int
-    ip: str
+    approver_id: int | None
+    ip: str | None
     username: str
     account_id: int | None = None
 
@@ -288,7 +288,12 @@ def _reviewed_order(db: Session, order_id: int, revision: int) -> Order:
 
 
 def _record_decision(
-    db: Session, order: Order, action: str, note: str | None, user_id: int, ip: str
+    db: Session,
+    order: Order,
+    action: str,
+    note: str | None,
+    user_id: int | None,
+    ip: str | None,
 ) -> None:
     order.admin_note = note
     order.decided_at = auth.utcnow()
@@ -329,7 +334,12 @@ def _confirmed_client(db: Session, order: Order) -> User:
 
 
 def approve(
-    db: Session, order_id: int, revision: int, note: str | None, user_id: int, ip: str
+    db: Session,
+    order_id: int,
+    revision: int,
+    note: str | None,
+    user_id: int | None,
+    ip: str | None,
 ) -> Job:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)
@@ -359,7 +369,7 @@ def approve(
 
 
 def _retry_request(
-    db: Session, order: Order, user_id: int, ip: str
+    db: Session, order: Order, user_id: int | None, ip: str | None
 ) -> ProvisionRequest:
     previous = db.scalar(
         select(Job)
@@ -402,7 +412,12 @@ def _retry_request(
 
 
 def reject(
-    db: Session, order_id: int, revision: int, note: str | None, user_id: int, ip: str
+    db: Session,
+    order_id: int,
+    revision: int,
+    note: str | None,
+    user_id: int | None,
+    ip: str | None,
 ) -> None:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)

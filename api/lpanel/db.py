@@ -11,12 +11,17 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy import URL, create_engine, event, inspect, make_url
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 
 def db_path(db_url: str, *, require_absolute: bool = False) -> Path:
-    url = make_url(db_url)
+    error = "LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)"
+    try:
+        url = make_url(db_url)
+    except (ArgumentError, ValueError):
+        raise ValueError(error) from None
     if (
         url.drivername != "sqlite"
         or url.host is not None
@@ -24,7 +29,7 @@ def db_path(db_url: str, *, require_absolute: bool = False) -> Path:
         or url.database == ":memory:"
         or url.query
     ):
-        raise ValueError("LPANEL_DB_URL must be a SQLite file URL (sqlite:///path)")
+        raise ValueError(error)
     path = Path(url.database)
     if require_absolute and not path.is_absolute():
         raise ValueError("Installed LPANEL_DB_URL must use an absolute SQLite path")

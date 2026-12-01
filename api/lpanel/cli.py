@@ -30,7 +30,18 @@ from lpanel.config import Settings
 from lpanel.environment import read_environment_file
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.main import create_app
-from lpanel.services import accounts, databases, mailer, plans, sites, ssl, system
+from lpanel.services import (
+    accounts,
+    admin,
+    databases,
+    mailer,
+    orders,
+    plans,
+    sites,
+    ssl,
+    system,
+)
+from lpanel.services import doctor as diagnostics
 from lpanel.services.admin import create_admin, reset_password
 from lpanel.services.hosted_config import HostedConfigConflict
 
@@ -42,6 +53,8 @@ account_app = typer.Typer(help="Manage hosting accounts.")
 site_app = typer.Typer(help="Manage hosted sites.")
 ssl_app = typer.Typer(help="Manage hosted-site certificates.")
 mail_app = typer.Typer(help="Check the panel mail relay.")
+user_app = typer.Typer(help="Manage panel users.")
+order_app = typer.Typer(help="Review and decide hosting orders.")
 app.add_typer(db_app, name="db")
 app.add_typer(admin_app, name="admin")
 app.add_typer(plan_app, name="plan")
@@ -49,6 +62,8 @@ app.add_typer(account_app, name="account")
 app.add_typer(site_app, name="site")
 app.add_typer(ssl_app, name="ssl")
 app.add_typer(mail_app, name="mail")
+app.add_typer(user_app, name="user")
+app.add_typer(order_app, name="order")
 
 ResourceId = Annotated[int, typer.Argument(min=1, max=2**63 - 1)]
 ReferenceId = Annotated[int, typer.Option(min=1, max=2**63 - 1)]
@@ -97,13 +112,6 @@ class _Panel:
     database_path: Path
 
 
-class MailCommandSettings(Settings):
-    # Interactive CLI invocations do not get systemd's EnvironmentFile.
-    model_config = SettingsConfigDict(
-        env_file="/etc/lpanel/lpanel.conf", extra="ignore"
-    )
-
-
 def _prepare_db_access() -> None:
     if os.geteuid() == 0:
         try:
@@ -123,8 +131,7 @@ def _fail(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
-def _provisioning_settings() -> Settings:
-    _prepare_db_access()
+def _read_command_settings() -> Settings:
     try:
         return ProvisioningSettings()
     except (OSError, SQLAlchemyError, ValueError):
@@ -132,10 +139,13 @@ def _provisioning_settings() -> Settings:
 
 
 @contextmanager
-def _panel_session(*, creating: bool = False) -> Iterator[_Panel]:
+def _panel_session(
+    *, creating: bool = False, read_only: bool = False
+) -> Iterator[_Panel]:
     try:
-        settings = _provisioning_settings()
-        engine = db.create_db_engine(settings.db_url)
+        _prepare_db_access()
+        settings = _read_command_settings()
+        engine = db.create_db_engine(settings.db_url, mode="ro" if read_only else "rw")
         agent = AgentClient(settings.agent_socket)
         if creating:
             LicenseService(settings, engine, agent).require_active()
@@ -169,6 +179,8 @@ def _panel_session(*, creating: bool = False) -> Iterator[_Panel]:
         databases.DatabaseNotFound,
         databases.DatabaseConflict,
         databases.DatabaseValidationError,
+        orders.OrderConflict,
+        orders.OrderNotFound,
         plans.PlanConflict,
     ) as exc:
         raise _fail(str(exc)) from None
@@ -178,6 +190,21 @@ def _read_admin_password(password_stdin: bool) -> str:
     if not password_stdin:
         raise typer.BadParameter("Use --password-stdin to provide the password.")
     return sys.stdin.readline(1026).removesuffix("\n").removesuffix("\r")
+
+
+RecordId = Annotated[int, typer.Argument(min=1, max=2**53 - 1)]
+OrderRevision = Annotated[
+    int, typer.Option(min=1, max=2**53 - 1, help="Revision shown by order list.")
+]
+
+
+def _check_admin_note(note: str | None) -> str | None:
+    if note is not None and len(note) > 4096:
+        raise typer.BadParameter("An admin note can contain up to 4096 characters.")
+    return note
+
+
+AdminNote = Annotated[str | None, typer.Option(callback=_check_admin_note)]
 
 
 @app.callback()
@@ -259,7 +286,8 @@ def admin_create(
 ) -> None:
     """Create an administrator account."""
     try:
-        settings = _provisioning_settings()
+        _prepare_db_access()
+        settings = _read_command_settings()
         LicenseService(
             settings,
             db.create_db_engine(settings.db_url),
@@ -532,6 +560,79 @@ def rebuild(dry_run: Annotated[bool, typer.Option("--dry-run")] = False) -> None
     typer.echo(result.model_dump_json())
 
 
+@user_app.command("list")
+def user_list() -> None:
+    """List panel users and their IDs and status as JSON lines."""
+    with _panel_session(read_only=True) as panel:
+        for user in admin.list_users(panel.session):
+            typer.echo(
+                json.dumps(
+                    {
+                        "id": user.id,
+                        "username": user.username,
+                        "email": user.email,
+                        "name": user.name,
+                        "role": user.role,
+                        "status": user.status,
+                    }
+                )
+            )
+
+
+@user_app.command("disable")
+def user_disable(user_id: RecordId) -> None:
+    """Disable a panel user and revoke their login sessions."""
+    with _panel_session() as panel:
+        admin.disable_user(panel.session, user_id)
+    typer.echo(f"User {user_id} disabled.")
+
+
+@order_app.command("list")
+def order_list() -> None:
+    """List orders and the revisions to use for decisions as JSON lines."""
+    with _panel_session(read_only=True) as panel:
+        for order in orders.list_orders(panel.session):
+            typer.echo(
+                json.dumps(
+                    {
+                        "id": order.id,
+                        "user_id": order.user_id,
+                        "primary_domain": order.primary_domain,
+                        "plan_snapshot": order.plan_snapshot,
+                        "revision": order.revision,
+                        "status": order.status,
+                        "confirmed_at": (
+                            order.confirmed_at.isoformat()
+                            if order.confirmed_at
+                            else None
+                        ),
+                        "admin_note": order.admin_note,
+                        "provision_error": order.provision_error,
+                    }
+                )
+            )
+
+
+@order_app.command("approve")
+def order_approve(
+    order_id: RecordId, revision: OrderRevision, admin_note: AdminNote = None
+) -> None:
+    """Approve a reviewed order and queue its provisioning job."""
+    with _panel_session(creating=True) as panel:
+        job = orders.approve(panel.session, order_id, revision, admin_note, None, None)
+    typer.echo(f"Order {order_id} approved. Provisioning job {job.id} queued.")
+
+
+@order_app.command("reject")
+def order_reject(
+    order_id: RecordId, revision: OrderRevision, admin_note: AdminNote = None
+) -> None:
+    """Reject a reviewed order and queue a notification for the client."""
+    with _panel_session() as panel:
+        orders.reject(panel.session, order_id, revision, admin_note, None, None)
+    typer.echo(f"Order {order_id} rejected.")
+
+
 @mail_app.command("test")
 def mail_test(to: str = typer.Option(..., "--to")) -> None:
     """Send a diagnostic message through the configured SMTP relay."""
@@ -544,9 +645,9 @@ def mail_test(to: str = typer.Option(..., "--to")) -> None:
         if username != "lpanel":
             raise _fail("Run this command as root or the lpanel service user.")
     try:
-        settings = MailCommandSettings()
-    except (OSError, ValueError):
-        raise _fail("Could not load the panel configuration.") from None
+        settings = _read_command_settings()
+    except ValueError as exc:
+        raise _fail(str(exc)) from None
     try:
         mailer.send_test(settings, to)
     except mailer.MailError as exc:
@@ -556,11 +657,31 @@ def mail_test(to: str = typer.Option(..., "--to")) -> None:
 
 @app.command()
 def doctor() -> None:
-    """Check the panel database revision and local agent socket."""
-    settings = Settings()
+    """Report panel health and exit with an error if any check fails."""
+    try:
+        settings = _read_command_settings()
+    except ValueError as exc:
+        raise _fail(str(exc)) from None
+
     healthy = True
+    for name, passed, detail in diagnostics.checks(settings):
+        outcome = "OK" if passed else "check failed"
+        typer.echo(f"{name} {outcome}. {detail}")
+        healthy &= passed
+
+    # nginx -t can require root to read TLS keys. Check SQLite and the agent
+    # socket with the same privileges as the API.
     try:
         _prepare_db_access()
+    except (OSError, RuntimeError) as exc:
+        raise _fail(f"Could not switch to the panel service user. {exc}") from None
+
+    name, passed, detail = diagnostics.agent_socket_check(settings)
+    outcome = "OK" if passed else "check failed"
+    typer.echo(f"{name} {outcome}. {detail}")
+    healthy &= passed
+
+    try:
         current = db.current_revision(settings.db_url)
         head = db.head_revision()
         if current != head:
@@ -574,14 +695,6 @@ def doctor() -> None:
         healthy = False
         typer.echo(f"Database check failed. {exc}")
 
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as agent:
-            agent.settimeout(1)
-            agent.connect(os.fspath(settings.agent_socket))
-        typer.echo("Agent socket OK.")
-    except OSError as exc:
-        healthy = False
-        typer.echo(f"Agent socket check failed. {exc}")
     if not healthy:
         raise typer.Exit(1)
 

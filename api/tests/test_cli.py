@@ -1,21 +1,34 @@
+import asyncio
+import json
 import os
 import socket
 import sqlite3
 import stat
+import subprocess
 from collections.abc import Iterator
-from contextlib import closing
-from datetime import datetime, timedelta
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from alembic import command
 from argon2 import PasswordHasher
+from conftest import FakeAgent
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding
 from fastapi import FastAPI
-from typer.testing import CliRunner
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from typer.testing import CliRunner, Result
 
 from lpanel import cli, db
 from lpanel.environment import read_environment_file
+from lpanel.models import AuditLog, User
+from lpanel.models import Session as LoginSession
+from lpanel.services import auth, doctor, system
 
 runner = CliRunner()
 
@@ -530,26 +543,422 @@ def test_admin_create_rejects_unsupported_recovery_addresses(
 
 
 def test_doctor_reports_broken_and_healthy_services(
-    db_path: Path, monkeypatch: pytest.MonkeyPatch
+    db_path: Path, monkeypatch: pytest.MonkeyPatch, fake_agent: FakeAgent
 ) -> None:
-    socket_path = db_path.parent / "agent.sock"
-    monkeypatch.setenv("LPANEL_AGENT_SOCKET", str(socket_path))
+    monkeypatch.setenv("LPANEL_AGENT_SOCKET", str(fake_agent.socket_path))
+    config_dir = db_path.with_name("etc-lpanel")
+    config_dir.mkdir()
+    config = config_dir / "lpanel.conf"
+    config.write_text(
+        f'LPANEL_DB_URL="sqlite:///{db_path}"\n'
+        f'LPANEL_AGENT_SOCKET="{fake_agent.socket_path}"\n'
+        'LPANEL_ADMIN_DOMAIN="admin.example.test"\n'
+        'LPANEL_PANEL_DOMAIN="panel.example.test"\n'
+        'LPANEL_LANDING_DOMAIN="example.test"\n'
+        'LPANEL_MAIL_HOST="mail.example.test"\n'
+        'LPANEL_ACCOUNT_PORTAL_DOMAIN="account.example.test"\n'
+        'LPANEL_PUBLIC_IP="192.0.2.2"\n'
+    )
+    (config_dir / "secrets.env").touch()
 
-    failed = runner.invoke(cli.app, ["doctor"])
-    assert failed.exit_code != 0
-    assert "Database check failed" in failed.stdout
-    assert "Agent socket check failed" in failed.stdout
+    php_root = db_path.parent / "php"
+    (php_root / "8.4" / "fpm").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_PHP_ROOT", php_root)
+    broken = True
+    ran: list[tuple[str, ...]] = []
+    privileges_dropped = False
+    prepare_db_access = cli._prepare_db_access
+    agent_socket = doctor._agent_socket
+
+    def drop_privileges() -> None:
+        nonlocal privileges_dropped
+        prepare_db_access()
+        privileges_dropped = True
+
+    def probe_agent(path: Path) -> str:
+        assert privileges_dropped
+        return agent_socket(path)
+
+    def run_doctor() -> Result:
+        nonlocal privileges_dropped
+        privileges_dropped = False
+        return runner.invoke(cli.app, ["doctor"])
+
+    def run(
+        argv: tuple[str, ...], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert not kwargs.get("shell")
+        ran.append(argv)
+        if argv[-1] == "-t":
+            assert not privileges_dropped
+        if argv[1] == "show":
+            if argv[-1] == "postfix.service":
+                state = "exited" if broken else "running"
+            else:
+                assert argv[-1] == "postfix@-.service"
+                state = "dead"
+            return subprocess.CompletedProcess(argv, 0, stdout=state, stderr="")
+        if broken and argv[-1] == "mariadb.service":
+            return subprocess.CompletedProcess(argv, 3, stdout="inactive", stderr="")
+        if broken and argv[-1] == "-t":
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="syntax error"
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="active", stderr="")
+
+    def resolve(domain: str, port: int, *, type: int) -> list[tuple[object, ...]]:
+        assert (port, type) == (443, socket.SOCK_STREAM)
+        if broken and domain == "panel.example.test":
+            raise socket.gaierror("No DNS address")
+        ip = "192.0.2.99" if broken and domain == "admin.example.test" else "192.0.2.2"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, port))]
+
+    def certificate(domain: str) -> str:
+        if broken and domain == "mail.example.test":
+            raise ValueError("Certificate expired at 2020-01-01.")
+        return "Expires at 2030-01-01."
+
+    def portal(domain: str, path: str) -> str:
+        assert domain == "account.example.test"
+        assert path in {"/", "/api/health"}
+        if broken and path == "/api/health":
+            raise ValueError("Portal returned HTTP 502.")
+        return "Portal returned HTTP 200."
+
+    def disk_space(path: Path) -> str:
+        if broken and path == Path("/"):
+            raise ValueError("No free blocks or inodes available.")
+        return "1024 bytes available."
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)
+    monkeypatch.setattr(cli, "_prepare_db_access", drop_privileges)
+    monkeypatch.setattr(doctor, "_agent_socket", probe_agent)
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(doctor, "_certificate", certificate)
+    monkeypatch.setattr(doctor, "_account_portal", portal)
+    monkeypatch.setattr(doctor, "_disk_space", disk_space)
+    monkeypatch.setattr(doctor, "_CLOUDFLARE_CACHE", db_path.parent / "missing-cf-ips")
+    status_file = db_path.parent / "update-status.json"
+    monkeypatch.setattr(system, "UPDATE_STATUS_FILE", status_file)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.stat(db_path.parent).st_uid)
+    status = {
+        "state": "failed",
+        "message": "Activation failed.",
+        "current": "1.0.0",
+        "latest": "1.1.0",
+        "channel": "stable",
+        "auto_update": True,
+        "checked_at": "2026-12-01T00:00:00Z",
+    }
+    status_file.write_text(json.dumps(status))
+
+    failed = run_doctor()
+    assert failed.exit_code == 1, failed.output
+    for check in (
+        "Database",
+        "Agent socket",
+        "Service mariadb",
+        "Service postfix",
+        "nginx configuration",
+        "DNS admin (admin.example.test)",
+        "DNS panel (panel.example.test)",
+        "Certificate mail (mail.example.test)",
+        "Account portal API",
+        "Disk space /",
+        "Update status",
+    ):
+        assert f"{check} check failed" in failed.stdout
+    assert "Certificate admin (admin.example.test) OK" in failed.stdout
+    assert "DNS account portal (account.example.test) OK" in failed.stdout
+    assert "Account portal web OK" in failed.stdout
+    assert "postfix@-.service is dead" in failed.stdout
     assert not db_path.exists()
+    assert ("/usr/sbin/nginx", "-t") in ran
+    assert ("/usr/bin/systemctl", "is-active", "--", "php8.4-fpm.service") in ran
 
+    broken = False
+    status_file.write_text(json.dumps({**status, "state": "available"}))
     migrated = runner.invoke(cli.app, ["db", "migrate"])
     assert migrated.exit_code == 0, migrated.output
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as agent:
-        agent.bind(str(socket_path))
-        agent.listen()
-        healthy = runner.invoke(cli.app, ["doctor"])
+
+    async def check_running_agent() -> tuple[Result, Result, Result]:
+        for _ in range(3):
+            fake_agent.queue_result({"pong": True})
+        async with fake_agent.serve():
+            healthy = await asyncio.to_thread(run_doctor)
+            with monkeypatch.context() as malformed_config:
+                malformed_config.setenv("LPANEL_DB_URL", str(db_path))
+                malformed_config.setattr(
+                    cli, "_PANEL_CONFIG_DIR", db_path.with_name("absent")
+                )
+                malformed_url = await asyncio.to_thread(run_doctor)
+            status_file.unlink()
+            config.write_text(
+                config.read_text().replace('"account.example.test"', '""')
+            )
+            missing_status = await asyncio.to_thread(run_doctor)
+            return healthy, malformed_url, missing_status
+
+    healthy, malformed_url, missing_status = asyncio.run(check_running_agent())
     assert healthy.exit_code == 0, healthy.output
     assert "Database OK" in healthy.stdout
     assert "Agent socket OK" in healthy.stdout
+    assert "Service postfix OK. postfix.service is running." in healthy.stdout
+    assert "Service php8.4-fpm OK" in healthy.stdout
+    assert "Account portal web OK" in healthy.stdout
+    assert "Account portal API OK" in healthy.stdout
+    assert "Update status OK" in healthy.stdout
+    assert malformed_url.exit_code == 1
+    for check in ("Disk space for panel database", "Database"):
+        assert f"{check} check failed. LPANEL_DB_URL must be a SQLite file URL" in (
+            malformed_url.stdout
+        )
+    assert "Update status OK" in malformed_url.stdout
+    assert missing_status.exit_code == 1
+    assert "Update status check failed" in missing_status.stdout
+    assert "account portal" not in missing_status.stdout.lower()
+    for role, domain in (
+        ("admin", "admin.example.test"),
+        ("panel", "panel.example.test"),
+        ("landing", "example.test"),
+        ("mail", "mail.example.test"),
+        ("account portal", "account.example.test"),
+    ):
+        assert f"DNS {role} ({domain}) OK" in healthy.stdout
+        assert f"Certificate {role} ({domain}) OK" in healthy.stdout
+
+
+@pytest.mark.parametrize(
+    ("panel_ip", "answers", "allow_cloudflare", "cache_state", "failure"),
+    [
+        ("192.0.2.2", ["::ffff:192.0.2.2"], True, "missing", None),
+        ("2001:db8::2", ["2001:db8::2"], True, "missing", None),
+        ("192.0.2.2", ["192.0.2.2", "2001:db8::99"], True, "valid", "2001:db8::99"),
+        ("192.0.2.2", ["192.0.2.99"], True, "valid", "192.0.2.99"),
+        ("(unknown)", ["192.0.2.99"], True, "valid", "valid LPANEL_PUBLIC_IP"),
+        ("192.0.2.2", ["104.16.0.1", "2606:4700::1"], True, "valid", None),
+        ("192.0.2.2", ["104.16.0.1"], False, "valid", "Unexpected DNS addresses"),
+        ("192.0.2.2", ["104.16.0.1"], True, "missing", "cache is unavailable"),
+        ("192.0.2.2", ["104.16.0.1"], True, "writable", "cache is unavailable"),
+        ("192.0.2.2", ["104.16.0.1"], True, "malformed", "cache is unavailable"),
+        ("192.0.2.2", ["104.16.0.1"], True, "symlink", "cache is unavailable"),
+    ],
+)
+def test_doctor_validates_dns_destinations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    panel_ip: str,
+    answers: list[str],
+    allow_cloudflare: bool,
+    cache_state: str,
+    failure: str | None,
+) -> None:
+    cache = tmp_path / "cloudflare-ips.txt"
+    if cache_state != "missing":
+        cache.write_text("104.16.0.0/13\n2606:4700::/32\n")
+    if cache_state == "writable":
+        cache.chmod(0o666)
+    elif cache_state == "malformed":
+        cache.write_text("104.16.0.0/13\ninvalid\n2606:4700::/32\n")
+    elif cache_state == "symlink":
+        target = cache.rename(tmp_path / "valid-ips.txt")
+        cache.symlink_to(target)
+    monkeypatch.setattr(doctor, "_CLOUDFLARE_CACHE", cache)
+    monkeypatch.setattr(doctor, "_CLOUDFLARE_CACHE_UID", tmp_path.stat().st_uid)
+
+    def resolve(domain: str, port: int, *, type: int) -> list[tuple[object, ...]]:
+        assert (domain, port, type) == ("example.test", 443, socket.SOCK_STREAM)
+        return [
+            (
+                socket.AF_INET6 if ":" in ip else socket.AF_INET,
+                socket.SOCK_STREAM,
+                0,
+                "",
+                (ip, port, 0, 0) if ":" in ip else (ip, port),
+            )
+            for ip in answers
+        ]
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", resolve)
+    if failure is None:
+        detail = doctor._dns(
+            "example.test", panel_ip, allow_cloudflare=allow_cloudflare
+        )
+        if cache_state == "valid":
+            assert "Cloudflare proxy addresses" in detail
+        else:
+            assert detail == panel_ip
+    else:
+        with pytest.raises(ValueError, match=failure):
+            doctor._dns("example.test", panel_ip, allow_cloudflare=allow_cloudflare)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "failure"),
+    [
+        ("200 OK", b'{"status":"ok"}', None),
+        ("502 Bad Gateway", b"", "HTTP 502"),
+        ("503 Service Unavailable", b'{"status":"unavailable"}', "HTTP 503"),
+        ("302 Found", b"", "HTTP 302"),
+        ("200 OK", b"<html>Account portal</html>", "invalid health response"),
+        ("200 OK", b'{"status":"unavailable"}', "did not report a healthy status"),
+    ],
+)
+def test_doctor_checks_portal_api_through_nginx(
+    monkeypatch: pytest.MonkeyPatch, status: str, body: bytes, failure: str | None
+) -> None:
+    def sendall(request: bytes) -> None:
+        assert request == (
+            b"GET /api/health HTTP/1.1\r\n"
+            b"Host: account.example.test\r\nConnection: close\r\n\r\n"
+        )
+
+    @contextmanager
+    def tls(domain: str) -> Iterator[SimpleNamespace]:
+        assert domain == "account.example.test"
+        response = f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n"
+        yield SimpleNamespace(
+            sendall=sendall,
+            makefile=lambda mode: BytesIO(response.encode("ascii") + body),
+        )
+
+    monkeypatch.setattr(doctor, "_origin_tls", tls)
+    if failure is None:
+        assert doctor._account_portal("account.example.test", "/api/health") == (
+            "Portal returned HTTP 200."
+        )
+    else:
+        with pytest.raises(ValueError, match=failure):
+            doctor._account_portal("account.example.test", "/api/health")
+
+
+@pytest.mark.parametrize(
+    ("name", "expires_in_days", "failure"),
+    [
+        ("*.example.test", 7, None),
+        ("panel.example.test", -1, "expired"),
+        ("mail.example.test", 7, "does not cover"),
+    ],
+)
+def test_doctor_checks_served_certificate(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    expires_in_days: int,
+    failure: str | None,
+) -> None:
+    now = datetime.now(UTC)
+    key = Ed25519PrivateKey.generate()
+    subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+    expiry = (now + timedelta(days=expires_in_days)).replace(microsecond=0)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=2))
+        .not_valid_after(expiry)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False
+        )
+        .sign(key, algorithm=None)
+    )
+
+    @contextmanager
+    def tls(domain: str) -> Iterator[SimpleNamespace]:
+        assert domain == "panel.example.test"
+        yield SimpleNamespace(
+            getpeercert=lambda *, binary_form: cert.public_bytes(Encoding.DER)
+        )
+
+    monkeypatch.setattr(doctor, "_origin_tls", tls)
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            doctor._certificate("panel.example.test")
+    else:
+        assert expiry.isoformat() in doctor._certificate("panel.example.test")
+
+
+def test_cli_lists_and_disables_users(
+    db_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = f"sqlite:///{db_path}"
+    db.migrate(db_url)
+    engine = db.create_db_engine(db_url)
+    with Session(engine) as session, session.begin():
+        admin = User(
+            username="admin", name="Admin", password_hash="private", role="admin"
+        )
+        client = User(
+            email="client@example.test",
+            name="Client",
+            password_hash="private",
+            role="client",
+        )
+        session.add_all([admin, client])
+        session.flush()
+        admin_id, client_id = admin.id, client.id
+        for user in (admin, client):
+            session.add(
+                LoginSession(
+                    user_id=user.id,
+                    token_hash=str(user.id),
+                    csrf_token="token",
+                    ip="192.0.2.1",
+                    user_agent="",
+                    expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+                )
+            )
+
+    stale_db = db_path.with_name("stale.sqlite3")
+    with (
+        closing(sqlite3.connect(db_path)) as live,
+        closing(sqlite3.connect(stale_db)) as stale,
+    ):
+        live.backup(stale)
+    stale_url = f"sqlite:///{stale_db}"
+    config_dir = db_path.with_name("etc-lpanel")
+    config_dir.mkdir()
+    config = config_dir / "lpanel.conf"
+    secrets = config_dir / "secrets.env"
+    config.write_text(f'LPANEL_DB_URL="{stale_url}"\n')
+    secrets.write_text(f'LPANEL_DB_URL="{db_url}"\n')
+    monkeypatch.setenv("LPANEL_DB_URL", stale_url)
+
+    listed = runner.invoke(cli.app, ["user", "list"])
+    assert listed.exit_code == 0, listed.output
+    assert "private" not in listed.stdout and "password_hash" not in listed.stdout
+    users = [json.loads(line) for line in listed.stdout.splitlines()]
+    assert [(user["id"], user["role"], user["status"]) for user in users] == [
+        (admin_id, "admin", "active"),
+        (client_id, "client", "active"),
+    ]
+
+    for _ in range(2):
+        disabled = runner.invoke(cli.app, ["user", "disable", str(client_id)])
+        assert disabled.exit_code == 0, disabled.output
+    missing = runner.invoke(cli.app, ["user", "disable", "1000"])
+    assert missing.exit_code == 1
+    assert "User not found" in missing.stderr
+
+    with Session(engine) as session:
+        assert session.get(User, admin_id).status == "active"
+        assert session.get(User, client_id).status == "disabled"
+        assert session.scalars(select(LoginSession.user_id)).all() == [admin_id]
+        audit = session.scalars(select(AuditLog)).one()
+        assert (audit.action, audit.target, audit.user_id, audit.ip) == (
+            "user.disable",
+            f"user:{client_id}",
+            None,
+            None,
+        )
+    with Session(db.create_db_engine(stale_url)) as session:
+        assert session.get(User, client_id).status == "active"
+        assert session.scalars(select(LoginSession.user_id)).all() == [
+            admin_id,
+            client_id,
+        ]
+        assert session.scalars(select(AuditLog)).all() == []
 
 
 @pytest.mark.parametrize("command", [("db", "migrate"), ("serve",)])
