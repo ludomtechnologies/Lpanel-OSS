@@ -5,11 +5,13 @@ from pydantic import BaseModel
 
 from lpanel.models import User
 from lpanel.routers.auth import UserView
+from lpanel.routers.client import databases
 from lpanel.routers.dependencies import Authenticated, Db, require_client
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
+router.include_router(databases.router)
 
 
 class ClientProfileView(BaseModel):

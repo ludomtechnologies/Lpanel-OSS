@@ -28,6 +28,7 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.services import accounts, databases
+from lpanel.services.phpmyadmin import installed
 
 router = APIRouter(prefix="/databases")
 DatabaseId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -70,6 +71,10 @@ class DatabaseCredentials(DatabaseView):
     password: str | None = Field(
         default=None, description="Present only when generated."
     )
+
+
+class DatabaseListItem(DatabaseView):
+    phpmyadmin_available: bool
 
 
 def _credentials(database: Database, password: str | None) -> DatabaseCredentials:
@@ -117,9 +122,13 @@ def database_errors() -> Iterator[None]:
 
 
 @router.get("", dependencies=[Depends(require_admin)])
-def list_databases(db: Db) -> list[DatabaseView]:
+def list_databases(db: Db) -> list[DatabaseListItem]:
+    available = installed()
     return [
-        DatabaseView.model_validate(database)
+        DatabaseListItem(
+            **DatabaseView.model_validate(database).model_dump(),
+            phpmyadmin_available=available and database.pending_operation is None,
+        )
         for database in databases.list_databases(db)
     ]
 

@@ -291,6 +291,19 @@ class Database(Base):
         return (self.pending_operation or {}).get("action")
 
 
+class PhpMyAdminToken(Base):
+    __tablename__ = "phpmyadmin_tokens"
+
+    token_hash: Mapped[str] = mapped_column(primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"), index=True
+    )
+    database_id: Mapped[int] = mapped_column(
+        ForeignKey("databases.id", ondelete="CASCADE"), index=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class Certificate(Base):
     __tablename__ = "certificates"
 

@@ -840,6 +840,30 @@ pub fn db_list_params<'a>(
     account_state_params(params, passwd_path)
 }
 
+pub fn db_temp_user_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(DbIdentity<'a>, &'a str, bool), ResponseError> {
+    if params.len() != 5 {
+        return Err(invalid("expected user, name, db_user, browser and admin"));
+    }
+    let browser = params
+        .get("browser")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| invalid("invalid phpMyAdmin browser binding"))?;
+    let admin = params
+        .get("admin")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid("expected a boolean admin parameter"))?;
+    Ok((db_identity(params, passwd_path)?, browser, admin))
+}
+
 fn db_identity<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

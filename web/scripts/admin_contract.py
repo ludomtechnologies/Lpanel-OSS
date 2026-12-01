@@ -117,13 +117,6 @@ class SiteView(SiteEdit):
     certificate_expires_at: datetime | None
 
 
-class ClientDatabaseView(BaseModel):
-    id: int
-    account_id: int
-    name: str
-    db_user: str
-
-
 class ClientDatabaseCreate(BaseModel):
     account_id: int
     name: str
@@ -190,7 +183,6 @@ class ClientUpgradeOptions(BaseModel):
 
 @client.get("/accounts", response_model=list[ClientAccountView])
 @client.get("/sites", response_model=list[SiteView])
-@client.get("/databases", response_model=list[ClientDatabaseView])
 def client_collection() -> None:
     raise NotImplementedError
 

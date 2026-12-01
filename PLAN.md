@@ -471,8 +471,9 @@ Added in M12–M17:
   The agent journals the session directory and mount transition, parent directory ACL, pool configuration, and release publication together. It switches `current` only after the versioned `index.php` returns the expected signon redirect through the dedicated FastCGI socket.
   nginx checks the client-panel session before applying shared PHP request and connection limits. Denied requests have a separate, stricter per-IP rate limit. The pool uses a private tmpfs capped at 64 MiB and 4,096 inodes for sessions and temporary files. The sealed backing directory denies the worker access if the mount is unavailable after activation.
 
-- [ ] **T13.2 Single sign-on**
-  An "Open phpMyAdmin" button per database (client) or for all databases (admin) calls `POST /api/client/databases/{id}/phpmyadmin`. Agent op `db.temp_user_create` makes a MariaDB user `pma_<random>`@`localhost` with the same grants as the database's user and a 60-minute lifetime, and a cleanup timer drops expired users. The API returns a one-time 30-second token. `/phpmyadmin/lpanel-signon.php?t=…` exchanges it server-side (`127.0.0.1:8090`) for the temporary credentials, sets the phpMyAdmin signon session and redirects. The direct login form is disabled.
+- [x] **T13.2 Single sign-on**
+  An "Open phpMyAdmin" button is enabled for available databases when phpMyAdmin is installed. The launch API rate-limits by user and database and returns a one-time 30-second token bound to the issuing browser session. `/phpmyadmin/lpanel-signon.php?t=…` checks that binding, sends only the token to the API over the root-owned `/run/lpanel-pma/exchange.sock` socket, sets the phpMyAdmin sessions and redirects. The direct login form is disabled.
+  Agent op `db.temp_user_create` provisions a database-scoped MariaDB login with a 60-minute lifetime and retires the browser session's previous login. Temporary client and administrator logins have separate per-schema caps. The expiry timer processes bounded batches, saves its cursor and retries failures. Use a permanent login to create or alter views, routines, events, and triggers. The panel session binds both phpMyAdmin sessions and writes require a matching HTTPS Origin. Account deletion revokes temporary logins alongside permanent logins. Activation revokes them before switching to a release without expiry support, and automatic recovery retains a revocation retry if it has to restore services after a failed attempt.
   *Done when:* tests show a client token can't open another client's database, and a token works once only.
 
 - [ ] **T13.3 Keep phpMyAdmin updated**
@@ -772,5 +773,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.1 review, for T13.2) P3 — Keep the one-time sign-on token out of nginx logs. Use query-free logging for the token exchange. Keep PHP admission fail-closed when adding access for admins whose session cookies belong to the admin domain.
 - (from T13.1 review) P3 — With request buffering off, chunked POST requests can reach PHP-FPM without `CONTENT_LENGTH` and arrive with an empty body (lpanel-system ~378).
 - (from T13.1 review) P3 — Interrupted phpMyAdmin staging leaves `.stage-*` archives and trees that later installs never reclaim (phpmyadmin.rs ~90).
+- (from T13.2 review) P3 — Record the launch IP on the phpMyAdmin exchange audit when it differs from the session login IP.
+- (from T13.2 review) P3 — Remove the phpMyAdmin router’s import-order dependency so it can be imported before the admin router.
+- (from T13.2 review, resolved in T13.2) P3 — Treat a PHP session storage warning as a failed sign-on instead of sending a success redirect.
 - (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs).
 - (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds.

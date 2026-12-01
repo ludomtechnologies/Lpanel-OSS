@@ -183,6 +183,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.temp_user_create", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::TempUserCreate,
+            params,
+            deadline,
+        ))
+    }),
     ("db.list", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,

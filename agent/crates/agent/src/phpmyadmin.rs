@@ -431,23 +431,31 @@ async fn worker_identity(ops: &Operations, deadline: Instant) -> Result<Owner, R
     let passwd = ["-s", "files", "passwd", PMA_USER];
     let user = ops.run("/usr/bin/getent", passwd, deadline).await?;
     let user = if user.status.code() == Some(2) {
-        checked(
-            ops,
-            "/usr/sbin/useradd",
-            [
-                "--system",
-                "--user-group",
-                "--no-create-home",
-                "--home-dir",
-                "/nonexistent",
-                "--shell",
-                "/usr/sbin/nologin",
-                "--",
-                PMA_USER,
-            ],
-            deadline,
-        )
-        .await?;
+        let group = ops
+            .run(
+                "/usr/bin/getent",
+                ["-s", "files", "group", PMA_USER],
+                deadline,
+            )
+            .await?;
+        let mut args = vec![
+            "--system",
+            "--no-create-home",
+            "--home-dir",
+            "/nonexistent",
+            "--shell",
+            "/usr/sbin/nologin",
+        ];
+        if group.status.success() {
+            // The API exchange socket may already have reserved the group.
+            args.extend(["--gid", PMA_USER]);
+        } else if group.status.code() == Some(2) {
+            args.push("--user-group");
+        } else {
+            return Err(command_failed("getent group", &group));
+        }
+        args.extend(["--", PMA_USER]);
+        checked(ops, "/usr/sbin/useradd", args, deadline).await?;
         checked(ops, "/usr/bin/getent", passwd, deadline).await?
     } else if user.status.success() {
         user

@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use mysql_async::{DriverError, ServerError};
 use tokio::sync::oneshot;
@@ -11,6 +14,7 @@ const DB: DbIdentity<'_> = DbIdentity {
     db_user: "alice_app",
 };
 const PASSWORD: &str = "a test value ; # !";
+const BROWSER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 const CREATE_DB: &str = "CREATE DATABASE `alice_store`";
 const CREATE_USER: &str =
@@ -34,6 +38,13 @@ pub(crate) struct FakeSession {
     pub(crate) operation_locks: Vec<String>,
     list_rows: Vec<(&'static str, &'static str)>,
     pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
+    pma_logins: Vec<String>,
+    pma_locked: HashSet<String>,
+    pma_sessions: HashSet<String>,
+    pma_grants: HashMap<String, String>,
+    pma_locks: Vec<String>,
+    pma_privileges: Vec<(&'static str, &'static str)>,
+    fail_pma_grant: bool,
     pub(crate) schema: bool,
     tables: usize,
     pub(crate) login: bool,
@@ -126,6 +137,38 @@ impl SqlSession for FakeSession {
             "DROP USER IF EXISTS `alice_extra`@'localhost'" => {
                 self.inventory_rows
                     .retain(|&row| row != ("login", "alice_extra"));
+            }
+            s if s.starts_with("CREATE USER `pma_") => {
+                assert!(s.ends_with("ACCOUNT LOCK"));
+                let name = s.split('`').nth(1).unwrap().to_owned();
+                self.pma_locked.insert(name.clone());
+                self.pma_logins.push(name);
+            }
+            s if s.starts_with("GRANT ") && s.contains(" TO `pma_") => {
+                if self.fail_pma_grant {
+                    return Err(Error::Driver(DriverError::ConnectionClosed));
+                }
+                let mut identifiers = s.split('`');
+                let grant = identifiers.nth(1).unwrap();
+                let login = identifiers.nth(1).unwrap();
+                self.pma_grants.insert(login.to_owned(), grant.to_owned());
+            }
+            s if s.starts_with("ALTER USER `pma_") => {
+                assert!(self.pma_locked.remove(s.split('`').nth(1).unwrap()));
+            }
+            s if s.starts_with("ALTER USER IF EXISTS `pma_") => {
+                self.pma_locked
+                    .insert(s.split('`').nth(1).unwrap().to_owned());
+            }
+            s if s.starts_with("KILL USER `pma_") => {
+                assert!(self.pma_locked.contains(s.split('`').nth(1).unwrap()));
+            }
+            s if s.starts_with("DROP USER IF EXISTS `pma_") => {
+                let name = s.split('`').nth(1).unwrap();
+                assert!(self.pma_locked.remove(name));
+                assert!(!self.pma_sessions.contains(name));
+                self.pma_logins.retain(|login| login != name);
+                self.pma_grants.remove(name);
             }
             _ => panic!("unexpected statement {sql}"),
         }
@@ -222,6 +265,10 @@ impl SqlSession for FakeSession {
                 }
                 !self.lock_busy
             }
+            s if s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.pma.") => {
+                self.pma_locks.push(sql.to_owned());
+                !self.lock_busy
+            }
             "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = 'alice_app' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')" =>
             {
                 let active = self.active_sessions > 0;
@@ -231,6 +278,9 @@ impl SqlSession for FakeSession {
                 active
             }
             s if s.contains("PROCESSLIST WHERE BINARY USER = 'alice_extra'") => false,
+            s if s.contains("PROCESSLIST WHERE BINARY USER = 'pma_") => {
+                self.pma_sessions.contains(s.split('\'').nth(1).unwrap())
+            }
             _ => panic!("unexpected query {sql}"),
         })
     }
@@ -239,6 +289,94 @@ impl SqlSession for FakeSession {
         self.name_queries.push(sql.to_owned());
         let mut rows = Vec::new();
         match sql {
+            s if s.starts_with("SELECT IF(JSON_EXTRACT(Priv, '$.account_locked')") => {
+                let after = s
+                    .split_once("AND User > '")
+                    .unwrap()
+                    .1
+                    .split('\'')
+                    .next()
+                    .unwrap();
+                rows.extend(
+                    self.pma_logins
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| {
+                            if *name <= after {
+                                return false;
+                            }
+                            if let Some((_, tag)) =
+                                s.split_once("SUBSTRING(BINARY User, 16, 32) = '")
+                                && name.get(15..47) != tag.split("'").next()
+                            {
+                                return false;
+                            }
+                            if s.contains("SUBSTRING(BINARY User, 49, 1) = 'y'")
+                                && name.as_bytes()[48] != b'y'
+                            {
+                                return false;
+                            }
+                            if s.contains("SUBSTRING(BINARY User, 49, 1) <> 'y'")
+                                && name.as_bytes()[48] == b'y'
+                            {
+                                return false;
+                            }
+                            if let Some((_, tag)) =
+                                s.split_once("SUBSTRING(BINARY User, 50, 24) <> '")
+                                && name.get(49..73) == tag.split("'").next()
+                            {
+                                return false;
+                            }
+                            if let Some((_, tag)) =
+                                s.split_once("SUBSTRING(BINARY User, 50, 24) = '")
+                            {
+                                return matches!(name.as_bytes()[48], b'x' | b'y')
+                                    && name.get(49..73) == tag.split("'").next();
+                            }
+                            if let Some((_, cutoff)) =
+                                s.split_once("SUBSTRING(BINARY User, 5, 10) <= '")
+                            {
+                                return name.get(4..14) <= cutoff.split("'").next();
+                            }
+                            if let Some((_, account_prefix)) = s.split_once("= BINARY '") {
+                                let account = account_prefix.split_once("_'").unwrap().0;
+                                return self.pma_grants.get(*name).is_some_and(|grant| {
+                                    grant.starts_with(&format!("{account}\\_"))
+                                        && validate::db_identifier(
+                                            account,
+                                            &grant.replace("\\_", "_"),
+                                        )
+                                        .is_ok()
+                                });
+                            }
+                            assert!(!s.contains("EXISTS"));
+                            true
+                        })
+                        .map(|name| {
+                            (
+                                if self.pma_locked.contains(name) {
+                                    "locked"
+                                } else {
+                                    "pma"
+                                },
+                                name,
+                            )
+                        }),
+                );
+                rows.sort_unstable_by_key(|(_, name)| *name);
+                let limit = s.rsplit_once("LIMIT ").unwrap().1.parse().unwrap();
+                rows.truncate(limit);
+            }
+            s if s.starts_with("SELECT PRIVILEGE_TYPE, IS_GRANTABLE") => {
+                assert!(
+                    s.contains(
+                        EXACT_SCHEMA_GRANT
+                            .replace("Db =", "TABLE_SCHEMA =")
+                            .as_str()
+                    )
+                );
+                rows.extend_from_slice(&self.pma_privileges);
+            }
             s if s.starts_with("SELECT s.SCHEMA_NAME, g.User") => {
                 rows.extend_from_slice(&self.list_rows);
             }
@@ -319,6 +457,315 @@ fn wildcard_match(name: &[u8], pattern: &[u8]) -> bool {
             .strip_prefix(&[*literal])
             .is_some_and(|rest| wildcard_match(rest, tail)),
     }
+}
+
+async fn sweep(fs: &FsRoot, session: &mut FakeSession, cutoff: u64) -> Result<(), ResponseError> {
+    fs.durable_private_directory(std::path::Path::new("/var/lib/lpanel-agent/databases"))
+        .unwrap();
+    temporary::cleanup_expired_at(fs, session, cutoff, temporary::retire_expired).await
+}
+
+#[tokio::test]
+async fn phpmyadmin_copies_only_the_selected_schemas_grants_and_revokes_before_delete() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![("SELECT", "NO"), ("UPDATE", "NO")];
+    let result = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    let login = result["username"].as_str().unwrap();
+    let expiry = result["expires_at"].as_u64().unwrap();
+    assert!(login.starts_with(&format!("pma_{expiry:010}_")));
+    assert_eq!(result["database"], DB.name);
+    assert_eq!(session.pma_logins, [login.to_owned()]);
+    assert_eq!(
+        session.statements[1],
+        format!(
+            "GRANT SELECT, UPDATE ON `alice\\_store`.* TO {}",
+            local_user(login)
+        )
+    );
+    assert_eq!(
+        session.statements[2],
+        format!("ALTER USER {} ACCOUNT UNLOCK", local_user(login))
+    );
+
+    sweep(&fs, &mut session, expiry - 1).await.unwrap();
+    assert_eq!(session.pma_logins, [login.to_owned()]);
+    let sql_user = local_user(login);
+    finish_delete(&fs, &mut session, &DB).await.unwrap();
+    assert_eq!(
+        &session.statements[3..],
+        [
+            LOCK_USER.to_owned(),
+            KILL_USER.to_owned(),
+            format!("ALTER USER IF EXISTS {sql_user} ACCOUNT LOCK"),
+            format!("KILL USER {sql_user}"),
+            format!("DROP USER IF EXISTS {sql_user}"),
+            DROP_DB.to_owned(),
+            DROP_USER.to_owned(),
+        ],
+    );
+    assert!(session.pma_logins.is_empty());
+}
+
+#[tokio::test]
+async fn phpmyadmin_expiry_and_failed_grant_retire_the_login() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![("SELECT", "NO")];
+    session.fail_pma_grant = true;
+    assert!(
+        temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+            .await
+            .is_err()
+    );
+    assert!(session.pma_logins.is_empty());
+    assert!(
+        !session
+            .statements
+            .iter()
+            .any(|sql| sql.ends_with("ACCOUNT UNLOCK"))
+    );
+
+    session.fail_pma_grant = false;
+    let result = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    sweep(&fs, &mut session, result["expires_at"].as_u64().unwrap())
+        .await
+        .unwrap();
+    assert!(session.pma_logins.is_empty());
+    assert!(session.schema && session.login && !session.locked);
+}
+
+#[tokio::test]
+async fn phpmyadmin_expiry_retries_slow_logins_without_locking_them_again() {
+    let (_root, fs) = state_dir();
+    let cutoff = 2_000_000_000;
+    let expired = |i: usize| format!("pma_{cutoff}_{i:032x}_{REQUEST_ID}");
+    let slow = expired(0);
+    let future = format!("pma_{}_{REQUEST_ID}_{REQUEST_ID}", cutoff + 1);
+    let mut session = FakeSession {
+        pma_logins: (0..=CLEANUP_BATCH)
+            .rev()
+            .map(expired)
+            .chain(std::iter::once(future.clone()))
+            .collect(),
+        pma_sessions: HashSet::from([slow.clone()]),
+        ..FakeSession::default()
+    };
+
+    let error = sweep(&fs, &mut session, cutoff).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "temporary database user sessions did not disconnect"
+    );
+    assert_eq!(session.pma_logins, [slow.clone(), future.clone()]);
+    assert_eq!(session.pma_locked, HashSet::from([slow]));
+    session.statements.clear();
+    session.pma_sessions.clear();
+    sweep(&fs, &mut session, cutoff).await.unwrap();
+    assert_eq!(session.pma_logins, [future]);
+    assert!(session.pma_locked.is_empty());
+    assert!(
+        !session
+            .statements
+            .iter()
+            .any(|sql| sql.ends_with("ACCOUNT LOCK"))
+    );
+}
+
+#[tokio::test]
+async fn phpmyadmin_expiry_continues_after_a_disconnect_command_fails() {
+    let (_root, fs) = state_dir();
+    let failed = format!("pma_2000000000_{REQUEST_ID}_{REQUEST_ID}");
+    let later = format!("pma_2000000001_{REQUEST_ID}_{REQUEST_ID}");
+    let mut session = FakeSession {
+        pma_logins: vec![failed.clone(), later],
+        rejected: Some((
+            concat!(
+                "KILL USER `pma_2000000000_0123456789abcdef0123456789abcdef_",
+                "0123456789abcdef0123456789abcdef`@'localhost'",
+            ),
+            1205,
+        )),
+        ..FakeSession::default()
+    };
+
+    let error = sweep(&fs, &mut session, 2_000_000_001).await.unwrap_err();
+    assert_eq!(error.message, "could not disconnect database user");
+    assert_eq!(session.pma_logins.as_slice(), std::slice::from_ref(&failed));
+    assert_eq!(session.pma_locked, HashSet::from([failed]));
+}
+
+#[tokio::test]
+async fn phpmyadmin_expiry_resumes_an_interrupted_sweep() {
+    let (_root, fs) = state_dir();
+    let first = format!("pma_2000000000_{REQUEST_ID}_{REQUEST_ID}");
+    let second = format!("pma_2000000001_{REQUEST_ID}_{REQUEST_ID}");
+    let mut session = FakeSession {
+        pma_logins: vec![first.clone(), second.clone()],
+        pma_sessions: HashSet::from([first.clone()]),
+        ..FakeSession::default()
+    };
+    fs.durable_private_directory(std::path::Path::new("/var/lib/lpanel-agent/databases"))
+        .unwrap();
+    let cutoff = 2_000_000_001;
+    let interrupted =
+        temporary::cleanup_expired_at(&fs, &mut session, cutoff, async |session, name, locked| {
+            if name == second {
+                std::future::pending::<()>().await;
+            }
+            temporary::retire_expired(session, name, locked).await
+        });
+    assert!(
+        timeout(Duration::from_millis(25), interrupted)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        journal::phpmyadmin_sweep_cursor(&fs).unwrap(),
+        Some(first.clone())
+    );
+    session.statements.clear();
+    sweep(&fs, &mut session, cutoff).await.unwrap();
+    assert_eq!(session.pma_logins.as_slice(), std::slice::from_ref(&first));
+    assert!(session.statements.iter().all(|sql| !sql.contains(&first)));
+    session.pma_sessions.clear();
+    sweep(&fs, &mut session, cutoff).await.unwrap();
+    assert!(session.pma_logins.is_empty());
+}
+
+#[tokio::test]
+async fn phpmyadmin_replaces_browser_logins_and_reserves_admin_capacity() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![("SELECT", "NO")];
+    let first = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    let first = first["username"].as_str().unwrap();
+    let tag = &first[15..47];
+    session
+        .pma_logins
+        .extend((0..31).map(|i| format!("pma_9999999999_{tag}_x{i:031x}")));
+    let other_browser = "b".repeat(64);
+    let error = temporary::create(&fs, &mut session, &DB, &other_browser, false, deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    temporary::create(&fs, &mut session, &DB, &other_browser, true, deadline())
+        .await
+        .unwrap();
+    let replacement = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    assert_ne!(replacement["username"], first);
+    assert!(!session.pma_logins.iter().any(|login| login == first));
+    assert_eq!(session.pma_logins.len(), 33);
+    assert!(session.schema && session.login && !session.locked);
+}
+
+#[tokio::test]
+async fn phpmyadmin_grants_exclude_privileges_for_persistent_definers() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![
+        ("CREATE", "NO"),
+        ("SHOW VIEW", "NO"),
+        ("CREATE VIEW", "NO"),
+        ("CREATE ROUTINE", "NO"),
+        ("ALTER ROUTINE", "NO"),
+        ("EVENT", "NO"),
+        ("TRIGGER", "NO"),
+    ];
+    let result = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    let login = result["username"].as_str().unwrap();
+    assert_eq!(
+        session.statements[1],
+        format!(
+            "GRANT CREATE, SHOW VIEW ON `alice\\_store`.* TO {}",
+            local_user(login)
+        ),
+    );
+
+    session.pma_privileges.drain(..2);
+    session.statements.clear();
+    assert!(
+        temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+            .await
+            .is_err()
+    );
+    assert!(session.statements.is_empty());
+}
+
+#[tokio::test]
+async fn account_revocation_retires_phpmyadmin_users_even_if_the_schema_is_absent() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![("SELECT", "NO")];
+    let result = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    let login = result["username"].as_str().unwrap();
+    let other = format!("pma_9999999999_{REQUEST_ID}_{REQUEST_ID}");
+    session.pma_logins.push(other.clone());
+    session
+        .pma_grants
+        .insert(other.clone(), "alice2\\_store".into());
+    session.schema = false;
+    session.statements.clear();
+    let lock = new_operation_lock().unwrap();
+
+    revoke_with_session(&fs, &mut session, "alice", &lock, None, |_| Ok(()))
+        .await
+        .unwrap();
+    let sql_user = local_user(login);
+    assert_eq!(
+        session.statements,
+        [
+            LOCK_USER.to_owned(),
+            KILL_USER.to_owned(),
+            format!("ALTER USER IF EXISTS {sql_user} ACCOUNT LOCK"),
+            format!("KILL USER {sql_user}"),
+            format!("DROP USER IF EXISTS {sql_user}"),
+        ],
+    );
+    assert_eq!(session.pma_locks[0], session.pma_locks[4]);
+    assert_eq!(session.pma_logins.as_slice(), std::slice::from_ref(&other));
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
+    assert_eq!(session.pma_logins, [other]);
+}
+
+#[tokio::test]
+async fn phpmyadmin_release_revocation_fences_creation_and_retires_unexpired_logins() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.pma_privileges = vec![("SELECT", "NO")];
+    temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    session.lock_busy = true;
+    assert!(
+        temporary::revoke_all_with_session(&fs, &mut session)
+            .await
+            .is_err()
+    );
+    assert_eq!(session.pma_logins.len(), 1);
+
+    session.lock_busy = false;
+    temporary::revoke_all_with_session(&fs, &mut session)
+        .await
+        .unwrap();
+    assert_eq!(session.pma_locks[3], session.pma_locks[4]);
+    assert_eq!(session.pma_locks[3], session.pma_locks[5]);
+    assert!(session.pma_logins.is_empty());
+    assert!(session.login && session.schema);
 }
 
 fn write_account_state(fs: &FsRoot, user: &str, state: Value) {

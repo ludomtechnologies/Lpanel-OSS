@@ -145,6 +145,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/databases/{id}/phpmyadmin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Launch */
+        post: operations["launch_api_admin_databases__id__phpmyadmin_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/databases/{id}/reconcile": {
         parameters: {
             query?: never;
@@ -718,8 +735,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Client Collection */
-        get: operations["client_collection_api_client_databases_get"];
+        /** List Databases */
+        get: operations["list_databases_api_client_databases_get"];
         put?: never;
         /** Create Client Database */
         post: operations["create_client_database_api_client_databases_post"];
@@ -741,6 +758,23 @@ export interface paths {
         post?: never;
         /** Client Site Or Database */
         delete: operations["client_site_or_database_api_client_databases__id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/databases/{id}/phpmyadmin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Launch */
+        post: operations["launch_api_client_databases__id__phpmyadmin_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1159,12 +1193,16 @@ export interface components {
         ClientDatabaseView: {
             /** Account Id */
             account_id: number;
+            /** Account Username */
+            account_username: string;
             /** Db User */
             db_user: string;
             /** Id */
             id: number;
             /** Name */
             name: string;
+            /** Phpmyadmin Available */
+            phpmyadmin_available: boolean;
         };
         /** ClientPasswordChange */
         ClientPasswordChange: {
@@ -1334,6 +1372,28 @@ export interface components {
             password_reset_required: boolean;
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password") | null;
+        };
+        /** DatabaseListItem */
+        DatabaseListItem: {
+            /** Account Id */
+            account_id: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Db User */
+            db_user: string;
+            /** Id */
+            id: number;
+            /** Name */
+            name: string;
+            /** Password Reset Required */
+            password_reset_required: boolean;
+            /** Pending Action */
+            pending_action: ("create" | "delete" | "set_password") | null;
+            /** Phpmyadmin Available */
+            phpmyadmin_available: boolean;
         };
         /** DatabasePassword */
         DatabasePassword: {
@@ -1538,6 +1598,11 @@ export interface components {
              * Token
              * Format: password
              */
+            token: string;
+        };
+        /** PhpMyAdminLaunch */
+        PhpMyAdminLaunch: {
+            /** Token */
             token: string;
         };
         /** PlanCreate */
@@ -2282,7 +2347,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DatabaseView"][];
+                    "application/json": components["schemas"]["DatabaseListItem"][];
                 };
             };
         };
@@ -2377,6 +2442,37 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    launch_api_admin_databases__id__phpmyadmin_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpMyAdminLaunch"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -3490,7 +3586,7 @@ export interface operations {
             };
         };
     };
-    client_collection_api_client_databases_get: {
+    list_databases_api_client_databases_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3560,6 +3656,37 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    launch_api_client_databases__id__phpmyadmin_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpMyAdminLaunch"];
+                };
             };
             /** @description Validation Error */
             422: {

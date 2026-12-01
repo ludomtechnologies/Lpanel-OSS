@@ -1,0 +1,13 @@
+[Unit]
+Description=Remove expired phpMyAdmin database logins
+After=mariadb.service
+ConditionPathExists=/opt/lpanel/current/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent cleanup-phpmyadmin-logins
+TimeoutStartSec=50s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX

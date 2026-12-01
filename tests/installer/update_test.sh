@@ -388,4 +388,28 @@ rmdir "$status"
 output="$(bash "$test_root/update" --rollback 2>&1)"
 [[ "$output" == *'could not publish update status (rolled_back)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
+
+# A version-pinned downgrade runs the outgoing phpMyAdmin-aware activator.
+rmdir "$status"
+rm "$test_root/activation.called"
+ln -sfn "$test_root/opt/releases/1.2.4" "$test_root/opt/current"
+mkdir -p "$test_root/opt/current/packaging/systemd/panel"
+touch "$test_root/opt/current/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer"
+cat >"$test_root/opt/current/scripts/lpanel-activate" <<'STUB'
+#!/usr/bin/env bash
+# lpanel-phpmyadmin-revoke-v1
+set -euo pipefail
+[[ "$1" == --update-lock-held && "$2" == "$UPDATE_TEST_ROOT/opt/releases/1.2.2" ]]
+[[ /proc/self/fd/8 -ef "$UPDATE_TEST_ROOT/var/lpanel-agent/transactions" ]]
+touch "$UPDATE_TEST_ROOT/revocation-activator.called"
+ln -sfn "$2" "$UPDATE_TEST_ROOT/opt/current"
+STUB
+printf '1.2.2\n' >"$test_root/package/lpanel/VERSION"
+asset="${asset/1.2.4/1.2.2}"
+tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
+(cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
+jq -n --arg asset "$asset" '{tag_name:"v1.2.2", assets: [$asset,"SHA256SUMS"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
+UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --version 1.2.2
+[[ -f "$test_root/revocation-activator.called" && ! -e "$test_root/activation.called" ]]
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.2 ]]
 printf 'Updater status, license and lock tests passed\n'

@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
@@ -9,23 +10,34 @@ from alembic import command
 from conftest import FakeAgent
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Connection, Engine, event, select, text
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from lpanel.agent import BOOT_ID_PATH
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
 from lpanel.main import create_app
-from lpanel.middleware import DATABASE_BODY_LIMIT
-from lpanel.models import Account, AuditLog, Database
+from lpanel.middleware import (
+    DATABASE_BODY_LIMIT,
+    PMA_EXCHANGE_PATH,
+    PMA_EXCHANGE_SOCKET,
+)
+from lpanel.models import Account, AuditLog, Database, PhpMyAdminToken, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import accounts, auth, databases
+from lpanel.services import accounts, auth, databases, phpmyadmin
 
 DATABASES = "/api/admin/databases"
 PAIR = {"name": "tenant_store", "db_user": "tenant_app"}
 CREATE = {"account_id": 1, **PAIR}
 PASSWORD = "a supplied password! $"
+PMA_LOGIN = {
+    "username": f"pma_2000003600_{'a' * 32}_x{'b' * 31}",
+    "password": "c" * 32,
+    "database": PAIR["name"],
+    "expires_at": 2_000_003_600,
+}
 
 
 def headers(role: str) -> dict[str, str]:
@@ -115,6 +127,319 @@ async def browser(
         yield client
 
 
+@pytest.fixture
+def installed_phpmyadmin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    index = tmp_path / "index.php"
+    index.touch()
+    monkeypatch.setattr(phpmyadmin, "PMA_INDEX", index)
+    return index
+
+
+def exchange_transport(app: ASGIApp) -> ASGITransport:
+    async def unix(scope: Scope, receive: Receive, send: Send) -> None:
+        await app(
+            {**scope, "server": (PMA_EXCHANGE_SOCKET, None), "client": None},
+            receive,
+            send,
+        )
+
+    return ASGITransport(app=unix)
+
+
+def browser_proof(token: str, role: str) -> bool:
+    nonce, proof = token.split(".")
+    binding = auth.token_hash(f"phpmyadmin:{auth.token_hash(f'{role}-token')}")
+    return hmac.compare_digest(
+        proof, hmac.digest(binding.encode(), nonce.encode(), "sha256").hex()
+    )
+
+
+def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    installed_phpmyadmin: Path,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Database(id=13, account_id=1, **PAIR))
+        db.add(
+            LoginSession(
+                user_id=3,
+                token_hash=auth.token_hash("other-token"),
+                csrf_token="other-csrf",
+                ip="192.0.2.1",
+                user_agent="",
+                expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+            )
+        )
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        panel_url = f"https://{settings.panel_domain}"
+        client_db = "/api/client/databases"
+        fake_agent.queue_result(PMA_LOGIN)
+        external = ASGITransport(app=app, client=("192.0.2.1", 50000))
+        local = exchange_transport(app)
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=external, base_url=panel_url) as client,
+            AsyncClient(transport=local, base_url="http://localhost") as php,
+        ):
+            listing = await client.get(client_db, headers=headers("client"))
+            assert [row["id"] for row in listing.json()] == [13]
+            forbidden = await client.post(
+                f"{client_db}/12/phpmyadmin", headers=headers("client")
+            )
+            assert forbidden.status_code == 404
+            wrong_host = await client.post(
+                f"{DATABASES}/13/phpmyadmin", headers=headers("admin")
+            )
+            assert wrong_host.status_code == 403
+            no_csrf = await client.post(
+                f"{client_db}/13/phpmyadmin",
+                headers={"Cookie": headers("client")["Cookie"]},
+            )
+            assert no_csrf.status_code == 403
+            issued = await client.post(
+                f"{client_db}/13/phpmyadmin", headers=headers("client")
+            )
+            assert issued.status_code == 200
+            assert issued.headers["Cache-Control"] == "no-store"
+            token = issued.json()["token"]
+            with Session(engine) as db:
+                stored = db.get(PhpMyAdminToken, auth.token_hash(token))
+                assert stored is not None
+                assert stored.database_id == 13
+            body = {"token": token}
+            assert browser_proof(token, "client")
+            assert not browser_proof(token, "other")
+            other = await client.post(
+                f"{client_db}/12/phpmyadmin", headers=headers("other")
+            )
+            assert other.status_code == 200
+            # The launch token is authenticated against the browser locally by
+            # PHP, and a bearer exchange can select only its issued database.
+            assert not browser_proof(other.json()["token"], "client")
+            assert (await php.get("/api/health")).status_code == 403
+            assert (
+                await client.post(
+                    PMA_EXCHANGE_PATH,
+                    headers={**headers("client"), "X-Real-IP": "127.0.0.1"},
+                    json=body,
+                )
+            ).status_code == 403
+            assert (
+                await php.post(PMA_EXCHANGE_PATH, json={**body, "database_id": 12})
+            ).status_code == 422
+            assert not fake_agent.calls
+
+            results = await asyncio.gather(
+                php.post(PMA_EXCHANGE_PATH, json=body),
+                php.post(PMA_EXCHANGE_PATH, json=body),
+            )
+            assert sorted(result.status_code for result in results) == [200, 404]
+            assert (
+                next(result for result in results if result.status_code == 200).json()
+                == PMA_LOGIN
+            )
+            assert len(fake_agent.calls) == 1
+            assert fake_agent.calls[0]["op"] == "db.temp_user_create"
+            params = dict(fake_agent.calls[0]["params"])
+            assert isinstance(params.pop("dispatch_deadline_ns"), int)
+            assert params == {
+                "user": "tenant",
+                "browser": auth.token_hash(
+                    f"phpmyadmin:{auth.token_hash('client-token')}"
+                ),
+                "admin": False,
+                **PAIR,
+            }
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        assert [row.database_id for row in db.scalars(select(PhpMyAdminToken))] == [12]
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [(row.action, row.target, row.user_id) for row in rows] == [
+            ("db.phpmyadmin.issue", "database:13", 2),
+            ("db.phpmyadmin.issue", "database:12", 3),
+            ("db.phpmyadmin.exchange", "database:13", 2),
+        ]
+
+
+def test_phpmyadmin_limits_launches_before_taking_the_write_lock(
+    settings: Settings,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    installed_phpmyadmin: Path,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                Database(id=13, account_id=1, **PAIR),
+                Database(
+                    id=14, account_id=1, name="tenant_second", db_user="tenant_second"
+                ),
+            ]
+        )
+        for user_id, name in [(2, "other-session"), (3, "other-user")]:
+            db.add(
+                LoginSession(
+                    user_id=user_id,
+                    token_hash=auth.token_hash(f"{name}-token"),
+                    csrf_token=f"{name}-csrf",
+                    ip="192.0.2.1",
+                    user_agent="",
+                    expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+                )
+            )
+
+    now = 100.0
+    monkeypatch.setattr(phpmyadmin, "monotonic", lambda: now)
+
+    async def exercise() -> None:
+        nonlocal now
+        app = create_app(settings)
+        writes: list[str] = []
+
+        @event.listens_for(app.state.db, "before_cursor_execute")
+        def record_write(
+            _conn: Connection, _cursor: object, statement: str, *_args: object
+        ) -> None:
+            if statement == "BEGIN IMMEDIATE":
+                writes.append(statement)
+
+        base_url = f"https://{settings.panel_domain}/api/client/databases/"
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("192.0.2.1", 50000)),
+                base_url=base_url,
+            ) as client,
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("192.0.2.2", 50000)),
+                base_url=base_url,
+            ) as alternate_ip,
+        ):
+            responses = await asyncio.gather(
+                *(
+                    client.post("13/phpmyadmin", headers=headers("client"))
+                    for _ in range(7)
+                )
+            )
+            assert sorted(response.status_code for response in responses) == [
+                200
+            ] * 6 + [429]
+            assert len(writes) == 6
+
+            now += 20
+            blocked = await alternate_ip.post(
+                "14/phpmyadmin", headers=headers("other-session")
+            )
+            assert blocked.status_code == 429
+            assert blocked.headers["Retry-After"] == "40"
+            assert blocked.headers["Cache-Control"] == "no-store"
+            assert len(writes) == 6
+            with Session(engine) as db:
+                assert [
+                    token.database_id for token in db.scalars(select(PhpMyAdminToken))
+                ] == [13]
+                assert len(db.scalars(select(AuditLog)).all()) == 6
+
+            other = await client.post("12/phpmyadmin", headers=headers("other-user"))
+            assert other.status_code == 200
+            now += 40
+            renewed = await alternate_ip.post(
+                "14/phpmyadmin", headers=headers("other-session")
+            )
+            assert renewed.status_code == 200
+            assert len(writes) == 8
+
+    asyncio.run(exercise())
+
+
+def test_phpmyadmin_admin_token_expires(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    installed_phpmyadmin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = auth.utcnow()
+    monkeypatch.setattr(phpmyadmin, "utcnow", lambda: now)
+
+    async def exercise() -> None:
+        nonlocal now
+        async with browser(settings) as admin:
+            response = await admin.post(f"{DATABASES}/12/phpmyadmin")
+            assert response.status_code == 200
+            token = response.json()["token"]
+        with Session(engine) as db:
+            stored = db.get(PhpMyAdminToken, auth.token_hash(token))
+            assert stored is not None
+            assert stored.expires_at == now + phpmyadmin.TOKEN_LIFETIME
+        now += phpmyadmin.TOKEN_LIFETIME
+        async with AsyncClient(
+            transport=exchange_transport(create_app(settings)),
+            base_url="http://localhost",
+        ) as php:
+            assert (
+                await php.post(PMA_EXCHANGE_PATH, json={"token": token})
+            ).status_code == 404
+        assert not fake_agent.calls
+
+    asyncio.run(exercise())
+
+
+def test_phpmyadmin_limits_database_launches_across_users(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(phpmyadmin, "monotonic", lambda: 150.0)
+    limiter = phpmyadmin.LaunchLimiter()
+    for i in range(phpmyadmin.DATABASE_LAUNCH_LIMIT):
+        assert limiter.retry_after(User(id=i, role="client"), 12) is None
+    assert limiter.retry_after(User(id=42, role="client"), 12) == 60
+    assert limiter.retry_after(User(id=42, role="client"), 13) is None
+    assert limiter.retry_after(User(id=43, role="admin"), 12) is None
+
+
+def test_phpmyadmin_availability_requires_installation(
+    settings: Settings,
+    engine: Engine,
+    installed_phpmyadmin: Path,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Database(id=13, account_id=1, **PAIR))
+
+    async def exercise() -> None:
+        async with (
+            browser(settings) as admin,
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.panel_domain}",
+                headers=headers("client"),
+            ) as client,
+        ):
+            client_databases = "/api/client/databases"
+            for request, path in [(admin, DATABASES), (client, client_databases)]:
+                assert (await request.get(path)).json()[0][
+                    "phpmyadmin_available"
+                ] is True
+            installed_phpmyadmin.unlink()
+            for request, path, database_id in [
+                (admin, DATABASES, 12),
+                (client, client_databases, 13),
+            ]:
+                assert (await request.get(path)).json()[0][
+                    "phpmyadmin_available"
+                ] is False
+                assert (
+                    await request.post(f"{path}/{database_id}/phpmyadmin")
+                ).status_code == 503
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        assert db.scalars(select(PhpMyAdminToken)).all() == []
+
+
 def test_restricted_license_blocks_databases_creation(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
@@ -131,7 +456,10 @@ def test_restricted_license_blocks_databases_creation(
 
 
 def test_database_lifecycle(
-    settings: Settings, engine: Engine, fake_agent: FakeAgent
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    installed_phpmyadmin: Path,
 ) -> None:
     for result in (PAIR, PAIR, PAIR, {"deleted": True}, PAIR):
         fake_agent.queue_result(result)
@@ -159,7 +487,10 @@ def test_database_lifecycle(
                 "created_at": database["created_at"],
             }
             assert (await client.get(path)).json() == database
-            assert (await client.get(DATABASES)).json() == [existing.json(), database]
+            assert (await client.get(DATABASES)).json() == [
+                {**existing.json(), "phpmyadmin_available": True},
+                {**database, "phpmyadmin_available": True},
+            ]
             assert (await client.post(DATABASES, json=CREATE)).status_code == 409
 
             reset = f"{path}/reset-password"

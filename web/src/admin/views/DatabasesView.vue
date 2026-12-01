@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
+import { usePhpMyAdmin } from '../../shared/phpmyadmin'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -16,14 +17,15 @@ const { data, pending, error, refresh } = useResource(api.databases, 'Could not 
 const accounts = useResource(api.accounts, 'Could not load accounts.')
 const { busy: generatingPassword, run: runWithPassword } = useAction()
 const { busy: deleting, run: runDelete } = useAction()
+const { busy: opening, open: openPhpMyAdmin } = usePhpMyAdmin(api.openPhpMyAdmin)
 const creating = ref(false)
 const accountId = ref<number | null>(null)
 const databaseSuffix = ref('')
 const userSuffix = ref('')
 const account = computed(() => accounts.data.value?.find(({ id }) => id === accountId.value))
 const { credential, passwordProtected, copyPassword } = useDatabaseCredential('databases', generatingPassword)
-const busy = computed(() => generatingPassword.value || deleting.value)
-const locked = computed(() => passwordProtected.value || deleting.value || session.signingOut)
+const busy = computed(() => generatingPassword.value || deleting.value || opening.value)
+const locked = computed(() => passwordProtected.value || deleting.value || opening.value || session.signingOut)
 
 function create() {
   const owner = account.value
@@ -112,6 +114,8 @@ function remove(database: AdminSchema['DatabaseView']) {
               <th scope="row">{{ database.name }}</th><td>{{ database.db_user }}</td><td>{{ database.account_id }}</td>
               <td>
                 <div class="actions">
+                  <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"
+                    :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                   <button type="button" :disabled="locked || creating" @click="reset(database)">Reset password</button>
                   <button type="button" :disabled="locked || creating" @click="remove(database)">Delete</button>
                 </div>

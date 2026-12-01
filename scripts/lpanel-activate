@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # lpanel-license-switch-v1
+# lpanel-phpmyadmin-revoke-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -72,6 +73,75 @@ fi
 
 current_dir()  { readlink -e "$PREFIX/current" 2>/dev/null || true; }
 previous_dir() { readlink -f "$PREFIX/previous" 2>/dev/null || true; }
+
+stop_panel_api() {
+  # Close the activation listener before stopping its service so an incoming
+  # FastCGI request cannot start the API again while SQLite is being restored.
+  if systemctl is-active --quiet lpanel-phpmyadmin-exchange.socket; then
+    systemctl stop lpanel-phpmyadmin-exchange.socket || return 1
+  fi
+  systemctl stop lpanel-api
+}
+
+phpmyadmin_revocation_required() {
+  local source="$1" target="$2"
+  [[ -n "$source" && -f "$source/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]] &&
+    [[ -z "$target" || ! -f "$target/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]]
+}
+
+revoke_phpmyadmin_logins() {
+  local source="$1"
+  # The API is already stopped. Stop all agent workers before taking the
+  # MariaDB lock that fences any statement still running on their connections.
+  grep -Fxq '# lpanel-phpmyadmin-revoke-v1' "$source/scripts/lpanel-activate" || return 1
+  systemctl stop lpanel-agent || return 1
+  local unit
+  for unit in lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-cleanup.service; do
+    if [[ -f "$SYSTEMD_DIR/$unit" ]]; then systemctl stop "$unit" || return 1; fi
+  done
+  "$source/bin/lpanel-agent" revoke-phpmyadmin-logins
+}
+
+# Keep a revoker available after recovery restores a release without one.
+# A private copy survives release pruning and is removed after successful retry.
+defer_phpmyadmin_revocation() (
+  local source="$1" recovery="$AGENT_STATE/phpmyadmin-recovery" work
+  private_state_dir "$recovery" || return 1
+  work="$(mktemp -d "$SYSTEMD_DIR/.lpanel-pma-recovery.XXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  install -m 0700 -- "$source/bin/lpanel-agent" "$recovery/agent.new" &&
+    sync -- "$recovery/agent.new" &&
+    mv -fT -- "$recovery/agent.new" "$recovery/agent" &&
+    sync -- "$recovery" "$AGENT_STATE" || return 1
+  cat >"$work/lpanel-phpmyadmin-recovery.service" <<EOF
+[Unit]
+Description=Retry revoking temporary database logins after Lpanel recovery
+After=mariadb.service
+ConditionPathExists=$recovery/agent
+
+[Service]
+Type=oneshot
+ExecStart=$recovery/agent recover-phpmyadmin-logins
+TimeoutStartSec=55
+EOF
+  cat >"$work/lpanel-phpmyadmin-recovery.timer" <<'EOF'
+[Unit]
+Description=Retry temporary database login revocation
+
+[Timer]
+OnCalendar=minutely
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 0644 "$work/"*.{service,timer} &&
+    sync -- "$work/"*.{service,timer} &&
+    mv -fT -- "$work/lpanel-phpmyadmin-recovery.service" "$SYSTEMD_DIR/lpanel-phpmyadmin-recovery.service" &&
+    mv -fT -- "$work/lpanel-phpmyadmin-recovery.timer" "$SYSTEMD_DIR/lpanel-phpmyadmin-recovery.timer" &&
+    sync -- "$SYSTEMD_DIR" && systemctl daemon-reload &&
+    systemctl enable --now lpanel-phpmyadmin-recovery.timer
+)
 
 atomic_link() {  # atomic_link TARGET LINKNAME
   ln -sfn "$1" "$2.new" || return 1
@@ -311,7 +381,7 @@ unit_activity() {
 snapshot_units() {
   local release suffix file name
   # Keep timers first so rollback can stop them before removing their services.
-  for suffix in timer service; do
+  for suffix in timer socket service; do
     for release in "$@"; do
       [[ -n "$release" ]] || continue
       for file in "$release/packaging/systemd/$ROLE"/*."$suffix"; do
@@ -431,9 +501,13 @@ install_units() (
       "$r/packaging/systemd/panel/lpanel-api.service" 2>/dev/null; then
     setup_api_proxy_group || return 1
   fi
+  if [[ "$ROLE" == panel && -f "$r/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" ]] &&
+    ! getent -s files group lpanel-pma >/dev/null; then
+    groupadd --system lpanel-pma || return 1
+  fi
   work="$(mktemp -d "$SYSTEMD_DIR/.lpanel-install-units.XXXXXX")" || return 1
   trap 'rm -rf -- "$work"' EXIT
-  for f in "$r/packaging/systemd/$ROLE"/*.service "$r/packaging/systemd/$ROLE"/*.timer; do
+  for f in "$r/packaging/systemd/$ROLE"/*.{service,timer,socket}; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
     if ! cmp -s -- "$f" "$SYSTEMD_DIR/$name"; then
@@ -523,7 +597,7 @@ prune_releases() {
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
   local render_committed=0 marker_attempted=0 old_marker="" had_marker=0 preserve_units=0
-  local switched=0 switch_status=0 license_version="" license_release=""
+  local switched=0 services_attempted=0 switch_status=0 license_version="" license_release=""
   local -a unit_names=()
   local -A previous_enablement=() previous_activity=()
   new="$(readlink -f "$new")"
@@ -566,12 +640,15 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       old_marker="$(cat "$BACKUP_DIR/last-switch-db")" || die "could not read the previous backup marker"
       had_marker=1
     fi
-    if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
-      systemctl stop lpanel-api || return 1
+    if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ||
+          "${previous_activity[lpanel-phpmyadmin-exchange.socket]:-stopped}" != stopped ]]; then
+      stop_panel_api || return 1
     fi
     if ! dbbak="$(backup_db)"; then
       if [[ "${previous_activity[lpanel-api.service]:-stopped}" != stopped ]]; then
         systemctl start lpanel-api || die "could not restart the API after the database backup failed"
+      elif [[ "${previous_activity[lpanel-phpmyadmin-exchange.socket]:-stopped}" != stopped ]]; then
+        systemctl start lpanel-phpmyadmin-exchange.socket || die "could not restart the phpMyAdmin exchange socket"
       fi
       die "could not back up the panel database"
     fi
@@ -594,6 +671,19 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       else
         restore_nginx_probe_unit || die "could not restore the nginx unit drop-in"
       fi
+      if [[ $switched -eq 1 ]]; then
+        if [[ -n "$old" ]] ||
+          { [[ $services_attempted -eq 1 ]] && phpmyadmin_revocation_required "$new" "$old"; }; then
+          stop_panel_api || die "could not stop the API before recovery"
+        fi
+        if [[ $services_attempted -eq 1 ]] && phpmyadmin_revocation_required "$new" "$old"; then
+          if ! revoke_phpmyadmin_logins "$new"; then
+            log "could not revoke phpMyAdmin logins before recovery"
+            defer_phpmyadmin_revocation "$new" ||
+              log "ERROR: could not schedule phpMyAdmin login revocation retry"
+          fi
+        fi
+      fi
     fi
     if [[ -z "$old" ]]; then
       if [[ "$ROLE" == panel && $switched -eq 0 ]]; then
@@ -608,9 +698,6 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 0
     fi
     if [[ "$ROLE" == panel ]]; then
-      if [[ $switched -eq 1 ]]; then
-        systemctl stop lpanel-api || die "could not stop the API before recovery"
-      fi
       restore_activation_db "$dbbak" || die "could not restore the panel database"
     fi
     if [[ $switched -eq 1 ]]; then
@@ -646,6 +733,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   }
 
   if [[ "$ROLE" == panel ]]; then
+    if phpmyadmin_revocation_required "$old" "$new" && ! revoke_phpmyadmin_logins "$old"; then
+      log "could not revoke phpMyAdmin logins before activation"
+      rollback_now
+      return 1
+    fi
     if [[ ! -d "$(dirname "$DB_FILE")" ]]; then
       as_service_user install -d -m 0750 "$(dirname "$DB_FILE")" || { rollback_now; return 1; }
     fi
@@ -668,6 +760,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
   fi
   if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
+  services_attempted=1
   if ! start_services "$new_ver"; then rollback_now; return 1; fi
   render_committed=1
   if ! health_check "$new_ver"; then rollback_now; return 1; fi
@@ -686,6 +779,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
 
 do_rollback() {
   local prev cur prev_ver cur_ver db_cur db_prev_head dbbak original_db="" nginx_unit_backup="" unit_changed=0 status=0
+  local revoke_logins=0 cleanup_timer_active=0
   prev="$(previous_dir)"; cur="$(current_dir)"
   [[ -n "$prev" && -d "$prev" ]] || die "no previous release recorded"
   prev_ver="$(cat "$prev/VERSION")"; cur_ver="$(cat "$cur/VERSION")"
@@ -709,7 +803,7 @@ do_rollback() {
     if [[ $RESTORE_DB -eq 1 ]]; then
       dbbak="$(cat "$BACKUP_DIR/last-switch-db")" || die "no trusted pre-update database backup is recorded"
     fi
-    systemctl stop lpanel-api || die "could not stop the API before rollback"
+    stop_panel_api || die "could not stop the API before rollback"
     if [[ $RESTORE_DB -eq 1 ]]; then
       if ! original_db="$(backup_db)"; then
         systemctl start lpanel-api
@@ -721,12 +815,28 @@ do_rollback() {
         die "could not restore the panel database"
       fi
     fi
+    if phpmyadmin_revocation_required "$cur" "$prev"; then
+      revoke_logins=1
+      if systemctl is-active --quiet lpanel-phpmyadmin-cleanup.timer; then cleanup_timer_active=1; fi
+      if ! revoke_phpmyadmin_logins "$cur"; then
+        log "could not revoke phpMyAdmin logins before rollback"
+        status=1
+      fi
+    fi
   fi
-  authorize_release_switch "$cur_ver" "$cur" "$prev" || status=$?
+  if [[ $status -eq 0 ]]; then
+    authorize_release_switch "$cur_ver" "$cur" "$prev" || status=$?
+  fi
   if [[ $status -ne 0 ]]; then
     if [[ "$ROLE" == panel ]]; then
       if [[ $RESTORE_DB -eq 1 ]]; then
         restore_activation_db "$original_db" || die "could not undo the database restore"
+      fi
+      if [[ $revoke_logins -eq 1 ]]; then
+        systemctl start lpanel-agent || die "could not restart the existing agent"
+      fi
+      if [[ $cleanup_timer_active -eq 1 ]]; then
+        systemctl start lpanel-phpmyadmin-cleanup.timer || die "could not restart phpMyAdmin login cleanup"
       fi
       systemctl start lpanel-api || die "could not restart the existing API"
     fi

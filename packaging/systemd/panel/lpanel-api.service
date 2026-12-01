@@ -3,9 +3,11 @@ Description=Lpanel API (admin panel, client panel, landing page API)
 Documentation=https://github.com/ludomtechnologies/Lpanel-OSS
 After=network.target lpanel-agent.service
 Wants=lpanel-agent.service
+Requires=lpanel-phpmyadmin-exchange.socket
 
 [Service]
 Type=simple
+Sockets=lpanel-phpmyadmin-exchange.socket
 User=lpanel
 Group=lpanel
 SupplementaryGroups=lpanel-proxy

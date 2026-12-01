@@ -14,6 +14,8 @@ PLAN_BODY_LIMIT = 16 * 1024
 REBUILD_BODY_LIMIT = 1024
 PLANS_PATH = "/api/admin/plans"
 REBUILD_PATH = "/api/admin/system/rebuild"
+PMA_EXCHANGE_PATH = "/api/internal/phpmyadmin/exchange"
+PMA_EXCHANGE_SOCKET = "/run/lpanel-pma/exchange.sock"
 
 
 class PanelIngress:
@@ -28,7 +30,17 @@ class PanelIngress:
 
         path = scope["path"]
         headers = Headers(scope=scope)
-        if self.proxy_socket is not None:
+        exchange_socket = (
+            scope.get("server") == (PMA_EXCHANGE_SOCKET, None)
+            and scope.get("client") is None
+        )
+        if exchange_socket or path.rstrip("/") == PMA_EXCHANGE_PATH:
+            if not exchange_socket or path != PMA_EXCHANGE_PATH:
+                await self.reject(
+                    scope, receive, send, 403, "Exchange socket required."
+                )
+                return
+        elif self.proxy_socket is not None:
             # Uvicorn reports the Unix listener as (path, None), with no IP peer.
             if (
                 scope.get("server") == (str(self.proxy_socket), None)
@@ -53,7 +65,9 @@ class PanelIngress:
 
         method = scope["method"]
         route_path = path.removesuffix("/")
-        if path == "/api/auth" or path.startswith("/api/auth/"):
+        if path == PMA_EXCHANGE_PATH:
+            limit, too_large = 1024, "phpMyAdmin exchange request too large."
+        elif path == "/api/auth" or path.startswith("/api/auth/"):
             limit, too_large = AUTH_BODY_LIMIT, "Auth request too large."
         elif path == "/api/admin/accounts" or path.startswith("/api/admin/accounts/"):
             limit, too_large = ACCOUNT_BODY_LIMIT, "Account request too large."

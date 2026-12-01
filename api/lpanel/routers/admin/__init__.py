@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from lpanel.license.service import LicenseStatus
 from lpanel.models import AuditLog, Job, User
+from lpanel.routers import phpmyadmin
 from lpanel.routers.admin import accounts, databases, plans, sites, system
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, client_ip, get_license, require_admin
@@ -24,6 +25,7 @@ router.include_router(databases.router)
 router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)
+router.add_api_route("/databases/{id}/phpmyadmin", phpmyadmin.launch, methods=["POST"])
 
 Offset = Annotated[int, Query(ge=0, le=2**53 - 1)]
 PAGE_SIZE = 50

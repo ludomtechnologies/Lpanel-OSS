@@ -1,0 +1,13 @@
+[Unit]
+Description=Lpanel phpMyAdmin sign-on exchange
+
+[Socket]
+ListenStream=/run/lpanel-pma/exchange.sock
+Backlog=8
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=lpanel-pma
+SocketMode=0660
+FileDescriptorName=pma-exchange
+Service=lpanel-api.service
+RemoveOnStop=yes
