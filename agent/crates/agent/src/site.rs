@@ -205,7 +205,7 @@ async fn dispatch_with_env(
     let mut params = params.clone();
     let dispatch_deadline = match action {
         Action::Inspect => None,
-        _ => validate::take_site_dispatch_deadline(&mut params)?,
+        _ => validate::take_dispatch_deadline(&mut params)?,
     };
     let fs = ops.fs.clone();
     let runner = ops.runner.clone();

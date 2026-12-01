@@ -11,6 +11,7 @@ const DB: DbIdentity<'_> = DbIdentity {
     db_user: "alice_app",
 };
 const PASSWORD: &str = "a test value ; # !";
+const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
 const CREATE_DB: &str = "CREATE DATABASE `alice_store`";
 const CREATE_USER: &str =
     "CREATE USER `alice_app`@'localhost' IDENTIFIED BY 'a test value ; # !' ACCOUNT LOCK";
@@ -370,7 +371,7 @@ fn state_dir() -> (tempfile::TempDir, FsRoot) {
 async fn creates_a_local_user_with_an_exact_database_grant() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::default();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
     assert_eq!(session.statements, [CREATE_DB, CREATE_USER, GRANT, UNLOCK]);
@@ -389,7 +390,7 @@ async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
             grants: HashSet::from([("other_app", pattern)]),
             ..FakeSession::default()
         };
-        let error = create_database(&fs, &mut session, &db, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &db, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -406,6 +407,50 @@ async fn create_refuses_matching_legacy_wildcards_for_another_principal() {
         ..FakeSession::default()
     };
     check_effective_grants(&mut session, &db).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_database_mutation_cannot_start_after_its_dispatch_cutoff() {
+    let (root, fs) = state_dir();
+    std::fs::create_dir(root.path().join("etc")).unwrap();
+    std::fs::write(root.path().join("etc/passwd"), "").unwrap();
+    let mut ops = Operations::new(
+        fs,
+        std::sync::Arc::new(RealRunner),
+        RecoveryHealth::default(),
+    );
+    let session = std::sync::Arc::new(tokio::sync::Mutex::new(FakeSession::provisioned()));
+    ops.database_session = Some(session.clone());
+    let now = clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap();
+    let now_ns = now.tv_sec() as u64 * 1_000_000_000 + now.tv_nsec() as u64;
+    let mut params = json!({
+        "user": "alice",
+        "name": DB.name,
+        "db_user": DB.db_user,
+        "password": PASSWORD,
+        "dispatch_deadline_ns": now_ns - 1,
+    });
+    let error = dispatch(
+        &ops,
+        Action::SetPassword,
+        params.as_object().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "request timed out");
+    assert!(session.lock().await.statements.is_empty());
+
+    params["dispatch_deadline_ns"] = json!(now_ns + 30_000_000_000);
+    dispatch(
+        &ops,
+        Action::SetPassword,
+        params.as_object().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.lock().await.statements, [CHANGE_PASSWORD]);
 }
 
 #[tokio::test]
@@ -506,7 +551,7 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
             &fs,
             &mut session,
             "bravo",
-            Request::Create(db.into(), Zeroizing::new(PASSWORD.to_owned())),
+            Request::Create(db.into(), Zeroizing::new(PASSWORD.to_owned()), None),
             deadline(),
         )
         .await
@@ -530,12 +575,19 @@ async fn create_ready_replay_never_unlocks_a_deleting_account() {
 async fn a_completed_create_can_be_acknowledged_again_with_the_same_credentials() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::provisioned();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap();
-    let error = create_database(&fs, &mut session, &DB, "a different password", deadline())
-        .await
-        .unwrap_err();
+    let error = create_database(
+        &fs,
+        &mut session,
+        &DB,
+        "a different password",
+        None,
+        deadline(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
     assert!(session.statements.is_empty());
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
@@ -558,7 +610,7 @@ async fn create_preserves_preexisting_schemas_logins_and_grants() {
             ..FakeSession::default()
         },
     ] {
-        let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -578,7 +630,7 @@ async fn a_duplicate_create_does_not_clean_up_the_conflicting_resource() {
             rejected: Some((sql, code)),
             ..FakeSession::default()
         };
-        create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert_eq!(session.statements, expected);
@@ -593,7 +645,7 @@ async fn a_failed_grant_removes_the_new_login_and_database() {
         rejected: Some((GRANT, 1144)),
         ..FakeSession::default()
     };
-    let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "could not grant database privileges");
@@ -611,7 +663,7 @@ async fn a_grant_returning_after_the_deadline_is_rolled_back() {
         slow_statement: Some(GRANT),
         ..FakeSession::default()
     };
-    let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+    let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "request timed out");
@@ -642,7 +694,7 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
             lose_reply: Some(sql),
             ..FakeSession::default()
         };
-        let error = create_database(&fs, &mut session, &DB, PASSWORD, deadline())
+        let error = create_database(&fs, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap_err();
         assert!(
@@ -669,7 +721,7 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
         recover(&reopened, &mut session).await.unwrap();
         assert_eq!(session.statements, rollback);
         assert!(!session.login && !session.schema && session.grants.is_empty());
-        create_database(&reopened, &mut session, &DB, PASSWORD, deadline())
+        create_database(&reopened, &mut session, &DB, PASSWORD, None, deadline())
             .await
             .unwrap();
         assert!(Pending::load(&reopened, "alice").unwrap().is_none());
@@ -678,14 +730,21 @@ async fn a_retry_recovers_ambiguous_creates_after_reopening_agent_state() {
 
 #[tokio::test]
 async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
-    let (_root, fs) = state_dir();
+    let (root, fs) = state_dir();
     let mut session = FakeSession {
         lose_reply: Some(UNLOCK),
         ..FakeSession::default()
     };
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
-        .await
-        .unwrap_err();
+    create_database(
+        &fs,
+        &mut session,
+        &DB,
+        PASSWORD,
+        Some(REQUEST_ID),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         Pending::load(&fs, "alice").unwrap().unwrap().phase,
         Phase::CreateReady
@@ -693,22 +752,145 @@ async fn recovery_of_a_lost_unlock_reply_preserves_the_committed_database() {
     assert!(!session.locked);
 
     session.statements.clear();
-    recover(&fs, &mut session).await.unwrap();
-    create_database(&fs, &mut session, &DB, PASSWORD, deadline())
-        .await
-        .unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let result = run_request(
+        &fs,
+        &mut session,
+        "alice",
+        Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({"name": DB.name, "db_user": DB.db_user, "created": true})
+    );
     assert_eq!(session.statements, [UNLOCK]);
     assert!(session.login && session.schema && session.grants.len() == 1);
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 
 #[tokio::test]
+async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
+    let (_root, fs) = state_dir();
+    let mut unmanaged = FakeSession::provisioned();
+    for id in [None, Some(REQUEST_ID)] {
+        let error = reconcile(&fs, &mut unmanaged, &DB, id).await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+    }
+    let error = create_database(
+        &fs,
+        &mut unmanaged,
+        &DB,
+        PASSWORD,
+        Some(REQUEST_ID),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(unmanaged.statements.is_empty());
+
+    let mut managed = FakeSession::default();
+    create_database(
+        &fs,
+        &mut managed,
+        &DB,
+        PASSWORD,
+        Some(REQUEST_ID),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+            .await
+            .unwrap()
+    );
+    let wrong_id = "00000000000000000000000000000000";
+    let error = reconcile(&fs, &mut managed, &DB, Some(wrong_id))
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    let error = create_database(
+        &fs,
+        &mut managed,
+        &DB,
+        "a different password",
+        Some(REQUEST_ID),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+
+    managed.login = false;
+    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    managed.login = true;
+    managed.grants.insert(("alice_app", "alice\\_other"));
+    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    managed.grants.remove(&("alice_app", "alice\\_other"));
+
+    delete_database(&fs, &mut managed, &DB, None, deadline())
+        .await
+        .unwrap();
+    assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
+    assert!(
+        !reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn reconcile_clears_rolled_back_creation_as_absent() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        lose_reply: Some(GRANT),
+        ..FakeSession::default()
+    };
+    create_database(
+        &fs,
+        &mut session,
+        &DB,
+        PASSWORD,
+        Some(REQUEST_ID),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+
+    let result = run_request(
+        &fs,
+        &mut session,
+        "alice",
+        Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        json!({"name": DB.name, "db_user": DB.db_user, "created": false})
+    );
+    assert!(!session.login && !session.schema && session.grants.is_empty());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
 async fn create_replay_requires_a_successful_directory_sync_before_unlocking() {
     let (root, fs) = state_dir();
-    Pending::new(&DB, Phase::CreateReady)
-        .unwrap()
-        .store(&fs)
-        .unwrap();
+    let mut pending = Pending::create(&DB, Some(REQUEST_ID)).unwrap();
+    pending.phase = Phase::CreateReady;
+    pending.store(&fs).unwrap();
+    assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
     let directory = root.path().join("var/lib/lpanel-agent/databases");
     let displaced = directory.with_extension("displaced");
     let obstruct_directory = {
@@ -740,6 +922,7 @@ async fn create_replay_requires_a_successful_directory_sync_before_unlocking() {
     assert_eq!(session.statements, [UNLOCK]);
     assert!(!session.locked && session.login && session.schema);
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
+    assert!(journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
 }
 
 #[tokio::test]
@@ -767,7 +950,7 @@ async fn a_drop_timeout_keeps_the_login_locked_and_replays_the_delete() {
         rejected: Some((DROP_DB, 1205)),
         ..FakeSession::provisioned()
     };
-    let error = delete_database(&fs, &mut session, &DB, deadline())
+    let error = delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "could not delete database");
@@ -792,7 +975,7 @@ async fn delete_waits_for_active_sessions_before_dropping_the_schema() {
         active_sessions: 2,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
@@ -807,7 +990,7 @@ async fn a_drain_timeout_keeps_the_login_locked_without_dropping_the_schema() {
         active_sessions: 200,
         ..FakeSession::provisioned()
     };
-    let error = delete_database(&fs, &mut session, &DB, deadline())
+    let error = delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap_err();
     assert_eq!(error.message, "database user sessions did not disconnect");
@@ -832,7 +1015,7 @@ async fn recovery_finishes_a_drop_interrupted_after_removing_some_tables() {
         interrupt_drop: true,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap_err();
     assert!(session.schema && session.login && session.locked);
@@ -859,7 +1042,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
             lose_reply: Some(sql),
             ..FakeSession::provisioned()
         };
-        delete_database(&fs, &mut session, &DB, deadline())
+        delete_database(&fs, &mut session, &DB, None, deadline())
             .await
             .unwrap_err();
         assert_eq!(
@@ -869,7 +1052,7 @@ async fn a_delete_retry_finishes_after_a_lost_lock_or_drop_reply() {
 
         recover(&fs, &mut session).await.unwrap();
         let completed = session.statements.clone();
-        delete_database(&fs, &mut session, &DB, deadline())
+        delete_database(&fs, &mut session, &DB, None, deadline())
             .await
             .unwrap();
         assert_eq!(session.statements, completed);
@@ -946,7 +1129,7 @@ async fn delete_refuses_same_account_mismatches_and_unproven_pairs() {
             grants: grants.into_iter().collect(),
             ..FakeSession::default()
         };
-        let error = delete_database(&fs, &mut session, &DB, deadline())
+        let error = delete_database(&fs, &mut session, &DB, None, deadline())
             .await
             .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
@@ -962,11 +1145,92 @@ async fn delete_handles_a_missing_schema_with_its_original_grant() {
         schema: false,
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap();
     assert_eq!(session.statements, FINISH_DELETE);
     assert!(!session.login && session.grants.is_empty());
+}
+
+#[tokio::test]
+async fn deletes_pending_creation_after_the_schema_is_gone() {
+    for lose_unlock_reply in [false, true] {
+        let (root, fs) = state_dir();
+        let mut session = FakeSession {
+            lose_reply: lose_unlock_reply.then_some(UNLOCK),
+            ..FakeSession::default()
+        };
+        let created = create_database(
+            &fs,
+            &mut session,
+            &DB,
+            PASSWORD,
+            Some(REQUEST_ID),
+            deadline(),
+        )
+        .await;
+        assert_eq!(created.is_err(), lose_unlock_reply);
+        assert!(!session.locked);
+        assert!(journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
+
+        session.schema = false;
+        session.tables = 0;
+        session.active_sessions = 1;
+        session.statements.clear();
+        session.lose_reply = Some(DROP_USER);
+        let delete = || Request::Delete(Names::from(DB), Some(REQUEST_ID.to_owned()));
+        let fs = FsRoot::new(root.path()).unwrap();
+        run_request(&fs, &mut session, "alice", delete(), deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(session.statements, FINISH_DELETE);
+        assert_eq!(session.active_sessions, 0);
+        assert!(!session.schema && !session.login && session.grants.is_empty());
+        assert_eq!(
+            Pending::load(&fs, "alice").unwrap().unwrap().phase,
+            Phase::DeleteCommitted
+        );
+
+        let fs = FsRoot::new(root.path()).unwrap();
+        for _ in 0..2 {
+            let result = run_request(&fs, &mut session, "alice", delete(), deadline())
+                .await
+                .unwrap();
+            assert_eq!(result, json!({"deleted": true}));
+        }
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
+        assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn pending_create_delete_requires_a_matching_receipt_and_exclusive_grant() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        schema: false,
+        ..FakeSession::provisioned()
+    };
+    let wrong_id = "00000000000000000000000000000000";
+    let pending = Pending::create(&DB, Some(REQUEST_ID)).unwrap();
+
+    for (id, extra_grant) in [
+        (REQUEST_ID, None),
+        (wrong_id, None),
+        (REQUEST_ID, Some(("alice_app", r"alice\_other"))),
+        (REQUEST_ID, Some(("other_app", "alice%"))),
+    ] {
+        session.grants.extend(extra_grant);
+        let error = delete_database(&fs, &mut session, &DB, Some(id), deadline())
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        assert!(session.login && !session.locked && session.statements.is_empty());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
+        if let Some(grant) = extra_grant {
+            session.grants.remove(&grant);
+        }
+        pending.store_receipt(&fs).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -980,11 +1244,14 @@ async fn database_rpcs_reject_cross_account_names_and_users_before_connecting() 
         RecoveryHealth::default(),
     );
 
-    for op in ["db.create", "db.delete", "db.set_password"] {
+    for op in ["db.create", "db.delete", "db.set_password", "db.reconcile"] {
         for (name, db_user) in [("bob_store", DB.db_user), (DB.name, "bob_app")] {
             let mut params = json!({"user": "alice", "name": name, "db_user": db_user});
-            if op != "db.delete" {
+            if matches!(op, "db.create" | "db.set_password") {
                 params["password"] = json!(PASSWORD);
+            }
+            if matches!(op, "db.delete" | "db.reconcile") {
+                params["request_id"] = json!(REQUEST_ID);
             }
             let request = json!({"id": "db", "op": op, "params": params});
             let reply =
@@ -992,6 +1259,16 @@ async fn database_rpcs_reject_cross_account_names_and_users_before_connecting() 
                     .await;
             assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
         }
+    }
+    for op in ["db.create", "db.delete", "db.reconcile"] {
+        let mut params = json!({"user": "alice", "name": DB.name, "db_user": DB.db_user, "request_id": "../invalid"});
+        if op == "db.create" {
+            params["password"] = json!(PASSWORD);
+        }
+        let request = json!({"id": "db", "op": op, "params": params});
+        let reply =
+            crate::dispatch_with_context(request.to_string().as_bytes(), deadline(), &ops).await;
+        assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
     }
     for params in [
         json!({"user": "alice", "name": "bob_store"}),
@@ -1067,7 +1344,7 @@ async fn account_cleanup_revokes_all_logins_before_retrying_a_blocked_schema_dro
         rejected: Some((DROP_DB, 1205)),
         ..FakeSession::provisioned()
     };
-    delete_database(&fs, &mut session, &DB, deadline())
+    delete_database(&fs, &mut session, &DB, None, deadline())
         .await
         .unwrap_err();
     let pending = Pending::load(&fs, "alice").unwrap().unwrap();

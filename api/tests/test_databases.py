@@ -1,0 +1,561 @@
+import asyncio
+import re
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from alembic import command
+from conftest import FakeAgent
+from httpx2 import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
+
+from lpanel.config import Settings
+from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
+from lpanel.main import create_app
+from lpanel.middleware import DATABASE_BODY_LIMIT
+from lpanel.models import AuditLog, Database
+from lpanel.models import Session as LoginSession
+from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
+from lpanel.services import auth, databases
+
+DATABASES = "/api/admin/databases"
+PAIR = {"name": "tenant_store", "db_user": "tenant_app"}
+CREATE = {"account_id": 1, **PAIR}
+PASSWORD = "a supplied password! $"
+
+
+def headers(role: str) -> dict[str, str]:
+    return {
+        "Cookie": f"{SESSION_COOKIE}={role}-token; {CSRF_COOKIE}={role}-csrf",
+        CSRF_HEADER: f"{role}-csrf",
+    }
+
+
+@pytest.fixture
+def settings(tmp_path: Path, fake_agent: FakeAgent) -> Settings:
+    return Settings(
+        db_url=f"sqlite:///{tmp_path / 'panel.db'}",
+        agent_socket=fake_agent.socket_path,
+        admin_domain="admin.example.test",
+        panel_domain="panel.example.test",
+        secret_key="test-secret",
+    )
+
+
+@pytest.fixture
+def engine(settings: Settings) -> Iterator[Engine]:
+    engine = create_db_engine(settings.db_url, mode="rwc")
+    with engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0007")
+        connection.execute(
+            text(
+                "INSERT INTO users (id, name, role, password_hash, username, email) VALUES "
+                "(1, 'Admin', 'admin', 'unused', 'admin', NULL), "
+                "(2, 'Client', 'client', 'unused', NULL, 'client@example.test'), "
+                "(3, 'Other', 'client', 'unused', NULL, 'other@example.test')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO plans (id, slug, name, description, price_cents, currency, "
+                "period, disk_mb, bandwidth_gb, max_sites, max_databases, features) "
+                "VALUES (1, 'starter', 'Starter', '', 0, 'USD', 'monthly', 512, 1, 1, 1, '[]')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO accounts (id, owner_user_id, plan_id, username) "
+                "VALUES (1, 2, 1, 'tenant'), (2, 3, 1, 'other')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO databases (id, account_id, name, db_user) "
+                "VALUES (12, 2, 'other_existing', 'other_existing')"
+            )
+        )
+    engine.dispose()
+    migrate(settings.db_url)
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        for user_id, role in [(1, "admin"), (2, "client")]:
+            db.add(
+                LoginSession(
+                    user_id=user_id,
+                    token_hash=auth.token_hash(f"{role}-token"),
+                    csrf_token=f"{role}-csrf",
+                    ip="192.0.2.1",
+                    user_agent="",
+                    expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+                )
+            )
+    yield engine
+    engine.dispose()
+
+
+@asynccontextmanager
+async def browser(
+    settings: Settings, *, agent_timeout: float = 35.0
+) -> AsyncIterator[AsyncClient]:
+    app = create_app(settings)
+    app.state.agent.timeout = agent_timeout
+    async with AsyncClient(
+        transport=ASGITransport(app=app, client=("192.0.2.1", 50000)),
+        base_url=f"https://{settings.admin_domain}",
+        headers=headers("admin"),
+    ) as client:
+        yield client
+
+
+def test_database_lifecycle(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    for result in (PAIR, PAIR, PAIR, {"deleted": True}, PAIR):
+        fake_agent.queue_result(result)
+
+    async def exercise() -> tuple[int, str, str]:
+        async with fake_agent.serve(), browser(settings) as client:
+            existing = await client.get(f"{DATABASES}/12")
+            assert existing.status_code == 200
+            assert existing.json()["name"] == "other_existing"
+            assert existing.json()["pending_action"] is None
+
+            response = await client.post(DATABASES, json=CREATE)
+            assert response.status_code == 201, response.text
+            assert response.headers["Cache-Control"] == "no-store"
+            database = response.json()
+            password = database.pop("password")
+            assert re.fullmatch(r"[A-Za-z0-9_-]{16,128}", password)
+            database_id = database["id"]
+            path = f"{DATABASES}/{database_id}"
+            assert database == {
+                **CREATE,
+                "id": database_id,
+                "pending_action": None,
+                "created_at": database["created_at"],
+            }
+            assert (await client.get(path)).json() == database
+            assert (await client.get(DATABASES)).json() == [existing.json(), database]
+            assert (await client.post(DATABASES, json=CREATE)).status_code == 409
+
+            reset = f"{path}/reset-password"
+            response = await client.post(reset, json={"password": PASSWORD})
+            assert response.status_code == 200, response.text
+            assert response.json() == database
+            response = await client.post(reset)
+            assert response.status_code == 200, response.text
+            reset_password = response.json()["password"]
+            assert reset_password != password
+            assert (await client.get(path)).json() == database
+            assert (await client.delete(path)).status_code == 204
+
+            response = await client.post(
+                DATABASES, json={**CREATE, "password": PASSWORD}
+            )
+            assert response.status_code == 201, response.text
+            assert "password" not in response.json()
+            assert response.json()["id"] > database_id > 12
+            assert (await client.delete(path)).status_code == 404
+            return database_id, password, reset_password
+
+    database_id, password, reset_password = asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "db.create",
+        "db.set_password",
+        "db.set_password",
+        "db.delete",
+        "db.create",
+    ]
+    for call, credential in zip(
+        fake_agent.calls,
+        (password, PASSWORD, reset_password, None, PASSWORD),
+        strict=True,
+    ):
+        params = call["params"].copy()
+        assert isinstance(params.pop("dispatch_deadline_ns"), int)
+        expected = {"user": "tenant", **PAIR}
+        if credential is not None:
+            expected["password"] = credential
+        if call["op"] == "db.create":
+            request_id = params.pop("request_id")
+            assert isinstance(request_id, str) and re.fullmatch(
+                r"[0-9a-f]{32}", request_id
+            )
+        assert params == expected
+
+    with Session(engine) as db:
+        records = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [record.action for record in records[:8]] == [
+            "db.create_requested",
+            "db.create",
+            "db.set_password_requested",
+            "db.set_password",
+            "db.set_password_requested",
+            "db.set_password",
+            "db.delete_requested",
+            "db.delete",
+        ]
+        for record in records[:8]:
+            assert record.target == f"database:{database_id}"
+            assert record.user_id == 1
+            assert record.ip == "192.0.2.1"
+            assert record.details == CREATE
+        assert all(
+            row.pending_operation is None for row in db.scalars(select(Database))
+        )
+
+
+def test_database_routes_require_admin_host_session_and_csrf(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    async def exercise() -> None:
+        async with browser(settings) as client:
+            for method, path in (
+                ("GET", DATABASES),
+                ("GET", f"{DATABASES}/12"),
+                ("POST", DATABASES),
+                ("POST", f"{DATABASES}/12/reset-password"),
+                ("POST", f"{DATABASES}/12/reconcile"),
+                ("DELETE", f"{DATABASES}/12"),
+            ):
+                response = await client.request(method, path, headers=headers("client"))
+                assert response.status_code == 401
+                response = await client.request(
+                    method, path, headers={"Host": settings.panel_domain}
+                )
+                assert response.status_code == 403
+            denied = await client.post(
+                DATABASES, json=CREATE, headers={CSRF_HEADER: "invalid"}
+            )
+            assert denied.status_code == 403
+            denied = await client.post(
+                f"{DATABASES}/12/reconcile", headers={CSRF_HEADER: "invalid"}
+            )
+            assert denied.status_code == 403
+
+    asyncio.run(exercise())
+    assert not fake_agent.calls
+    with Session(engine) as db:
+        assert not db.scalars(select(AuditLog)).all()
+
+
+def test_validation_and_definitive_conflict_release_reservation(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    fake_agent.queue_error("conflict", PASSWORD)
+    fake_agent.queue_result(PAIR)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            for key, value in (
+                ("name", "other_store"),
+                ("db_user", "other_app"),
+                ("db_user", "tenant_" + "a" * 17),
+                ("name", "tenant_store\n"),
+                ("password", "password with a quote'"),
+                ("password", ""),
+                ("password", "tab\tinside a password"),
+            ):
+                response = await client.post(DATABASES, json={**CREATE, key: value})
+                assert response.status_code == 422
+                if key == "password" and value:
+                    assert value not in response.text
+            assert (
+                await client.post(DATABASES, json={**CREATE, "account_id": 99})
+            ).status_code == 404
+            response = await client.post(
+                DATABASES, content=b" " * (DATABASE_BODY_LIMIT + 1)
+            )
+            assert response.status_code == 413
+            assert not fake_agent.calls
+
+            response = await client.post(
+                DATABASES, json={**CREATE, "password": PASSWORD}
+            )
+            assert response.status_code == 409
+            assert PASSWORD not in response.text
+            assert [row["id"] for row in (await client.get(DATABASES)).json()] == [12]
+
+            response = await client.post(DATABASES, json=CREATE)
+            assert response.status_code == 201, response.text
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        records = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [record.action for record in records] == [
+            "db.create_requested",
+            "db.create_requested",
+            "db.create",
+        ]
+        assert all(record.details == CREATE for record in records)
+
+
+def test_interrupted_mutations_can_retry_without_plaintext_state(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1
+    monkeypatch.setattr(databases, "monotonic_ns", lambda: now)
+    fake_agent.queue_response(None)
+    fake_agent.queue_result(PAIR)
+    fake_agent.queue_result({"deleted": False})
+    fake_agent.queue_result({"deleted": True})
+
+    async def exercise() -> None:
+        nonlocal now
+        async with fake_agent.serve(), browser(settings, agent_timeout=0.25) as client:
+            request = asyncio.create_task(client.post(DATABASES, json=CREATE))
+            async with asyncio.timeout(1):
+                while not fake_agent.calls:
+                    await asyncio.sleep(0.005)
+            # The agent is waiting and can be observed after SQLite commits the intent.
+            with Session(engine) as db, write_transaction(db):
+                pending = db.scalar(
+                    select(Database).where(Database.name == PAIR["name"])
+                )
+                assert pending is not None
+                database_id = pending.id
+                assert pending.pending_action == "create"
+                assert fake_agent.calls[0]["params"]["password"] not in str(
+                    pending.pending_operation
+                )
+                assert db.scalar(select(AuditLog.action)) == "db.create_requested"
+            path = f"{DATABASES}/{database_id}"
+            assert (await client.delete("/api/admin/accounts/1")).status_code == 409
+            assert (await request).status_code == 504
+            assert (await client.post(DATABASES, json=CREATE)).status_code == 409
+
+            now += 1_000_000_000
+            response = await client.post(DATABASES, json=CREATE)
+            assert response.status_code == 201, response.text
+            assert response.json()["id"] == database_id
+            assert (
+                response.json()["password"] == fake_agent.calls[0]["params"]["password"]
+            )
+            assert (
+                fake_agent.calls[0]["params"]["password"]
+                == fake_agent.calls[1]["params"]["password"]
+            )
+            assert (
+                fake_agent.calls[0]["params"]["request_id"]
+                == fake_agent.calls[1]["params"]["request_id"]
+            )
+            assert response.json()["pending_action"] is None
+
+            assert (await client.delete(path)).status_code == 502
+            assert (await client.get(path)).json()["pending_action"] == "delete"
+            assert (await client.post(f"{path}/reset-password")).status_code == 409
+            now += 1_000_000_000
+            assert (await client.delete(path)).status_code == 204
+            assert (await client.get(path)).status_code == 404
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "supplied", [True, False], ids=["lost-password", "rotated-key"]
+)
+def test_reconcile_interrupted_create_without_the_original_password(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    supplied: bool,
+) -> None:
+    now = 1
+    monkeypatch.setattr(databases, "monotonic_ns", lambda: now)
+    fake_agent.queue_response(None)
+    fake_agent.queue_error("conflict", "existing credentials do not match")
+    fake_agent.queue_result({**PAIR, "created": True})
+    fake_agent.queue_result(PAIR)
+    fake_agent.queue_result({"deleted": True})
+
+    async def exercise() -> None:
+        nonlocal now
+        body = {**CREATE, "password": PASSWORD} if supplied else CREATE
+        async with fake_agent.serve():
+            async with browser(settings, agent_timeout=0.25) as client:
+                assert (await client.post(DATABASES, json=body)).status_code == 504
+                rows = (await client.get(DATABASES)).json()
+                path = f"{DATABASES}/{rows[-1]['id']}"
+                assert rows[-1]["pending_action"] == "create"
+                assert (await client.post(f"{path}/reconcile")).status_code == 409
+                assert len(fake_agent.calls) == 1
+
+            now += 1_000_000_000
+            rotated = settings.model_copy(update={"secret_key": SecretStr("rotated")})
+            async with browser(rotated) as client:
+                if supplied:
+                    body = {**CREATE, "password": "a replacement password"}
+                assert (await client.post(DATABASES, json=body)).status_code == 409
+                assert (await client.post(f"{path}/reset-password")).status_code == 409
+
+                response = await client.post(f"{path}/reconcile")
+                assert response.status_code == 200, response.text
+                assert response.json()["pending_action"] is None
+                assert "password" not in response.json()
+
+                response = await client.post(f"{path}/reset-password")
+                assert response.status_code == 200, response.text
+                assert (
+                    response.json()["password"]
+                    != fake_agent.calls[0]["params"]["password"]
+                )
+                assert (await client.delete(path)).status_code == 204
+
+    asyncio.run(exercise())
+    first, retry, recover, reset, delete = fake_agent.calls
+    assert [call["op"] for call in (first, retry, recover, reset, delete)] == [
+        "db.create",
+        "db.create",
+        "db.reconcile",
+        "db.set_password",
+        "db.delete",
+    ]
+    assert first["params"]["password"] != retry["params"]["password"]
+    assert first["params"]["request_id"] == retry["params"]["request_id"]
+    params = recover["params"].copy()
+    assert isinstance(params.pop("dispatch_deadline_ns"), int)
+    assert params == {
+        "user": "tenant",
+        **PAIR,
+        "request_id": first["params"]["request_id"],
+    }
+    with Session(engine) as db:
+        entries = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [entry.action for entry in entries] == [
+            "db.create_requested",
+            "db.create_requested",
+            "db.reconcile_requested",
+            "db.reconcile_created",
+            "db.set_password_requested",
+            "db.set_password",
+            "db.delete_requested",
+            "db.delete",
+        ]
+        assert all(entry.details == CREATE for entry in entries)
+
+
+def test_delete_pending_creation_unblocks_account_deletion(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1
+    monkeypatch.setattr(databases, "monotonic_ns", lambda: now)
+    fake_agent.queue_response(None)
+    fake_agent.queue_error("conflict", "unproven provisioning")
+    fake_agent.queue_response(None)
+    fake_agent.queue_result({"deleted": True})
+    fake_agent.queue_result({"user": "tenant", "deleted": True})
+
+    async def exercise() -> None:
+        nonlocal now
+        account = "/api/admin/accounts/1"
+        async with fake_agent.serve(), browser(settings, agent_timeout=0.25) as client:
+            body = {**CREATE, "password": PASSWORD}
+            assert (await client.post(DATABASES, json=body)).status_code == 504
+            rows = (await client.get(DATABASES)).json()
+            path = f"{DATABASES}/{rows[-1]['id']}"
+
+            assert (await client.delete(account)).status_code == 409
+            assert (await client.delete(path)).status_code == 409
+            assert len(fake_agent.calls) == 1
+
+            now += 1_000_000_000
+            assert (await client.delete(path)).status_code == 409
+            assert (await client.get(path)).json()["pending_action"] == "create"
+
+            assert (await client.delete(path)).status_code == 504
+            assert (await client.get(path)).json()["pending_action"] == "delete"
+            assert (await client.post(DATABASES, json=body)).status_code == 409
+            assert (await client.delete(path)).status_code == 409
+            assert (await client.delete(account)).status_code == 409
+            assert len(fake_agent.calls) == 3
+
+            now += 1_000_000_000
+            assert (await client.delete(path)).status_code == 204
+            assert (await client.get(path)).status_code == 404
+            assert (await client.delete(account)).status_code == 204
+
+    asyncio.run(exercise())
+    create, *deletes, account_delete = fake_agent.calls
+    assert create["op"] == "db.create"
+    assert account_delete["op"] == "account.delete"
+    for delete in deletes:
+        assert delete["op"] == "db.delete"
+        params = delete["params"].copy()
+        assert isinstance(params.pop("dispatch_deadline_ns"), int)
+        assert params == {
+            "user": "tenant",
+            **PAIR,
+            "request_id": create["params"]["request_id"],
+        }
+    with Session(engine) as db:
+        entries = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [entry.action for entry in entries] == [
+            "db.create_requested",
+            "db.delete_requested",
+            "db.delete_requested",
+            "db.delete_requested",
+            "db.delete",
+            "account.delete_requested",
+            "account.delete",
+        ]
+
+
+def test_reconcile_preserves_pending_state_until_agent_confirms_absence(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, write_transaction(db):
+        row = Database(account_id=1, **PAIR, pending_operation={"action": "create"})
+        db.add(row)
+        db.flush()
+        path = f"{DATABASES}/{row.id}"
+    fake_agent.queue_error("conflict", "unproven provisioning")
+    fake_agent.queue_result({**PAIR, "created": True})
+    fake_agent.queue_result({**PAIR, "db_user": "tenant_mismatch", "created": False})
+    fake_agent.queue_result({**PAIR, "created": False})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            for expected in (409, 502, 502):
+                assert (await client.post(f"{path}/reconcile")).status_code == expected
+                assert (await client.get(path)).json()["pending_action"] == "create"
+                assert (await client.delete(path)).status_code == 409
+            response = await client.post(f"{path}/reconcile")
+            assert response.status_code == 200 and response.json() is None
+            assert (await client.get(path)).status_code == 404
+
+    asyncio.run(exercise())
+    assert all("request_id" not in call["params"] for call in fake_agent.calls)
+    with Session(engine) as db:
+        assert db.scalars(select(AuditLog.action).order_by(AuditLog.id)).all() == [
+            "db.reconcile_requested",
+            "db.reconcile_requested",
+            "db.reconcile_requested",
+            "db.reconcile_requested",
+            "db.reconcile_absent",
+        ]
+
+
+def test_pre_dispatch_timeout_drops_new_reservation(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    async def exercise() -> None:
+        async with browser(settings, agent_timeout=0.01) as client:
+            assert (await client.post(DATABASES, json=CREATE)).status_code == 504
+            assert [row["id"] for row in (await client.get(DATABASES)).json()] == [12]
+
+    asyncio.run(exercise())
+    assert not fake_agent.calls
+    with Session(engine) as db:
+        assert db.scalar(select(AuditLog.action)) == "db.create_requested"

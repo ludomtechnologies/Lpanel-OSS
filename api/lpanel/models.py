@@ -186,14 +186,22 @@ class SiteIdSequence(Base):
 
 class Database(Base):
     __tablename__ = "databases"
+    __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
 
     id: Mapped[int] = mapped_column(primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
     name: Mapped[str] = mapped_column(unique=True)
     db_user: Mapped[str] = mapped_column(unique=True)
+    pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+    @property
+    def pending_action(self) -> JsonValue:
+        return (self.pending_operation or {}).get("action")
 
 
 class Certificate(Base):

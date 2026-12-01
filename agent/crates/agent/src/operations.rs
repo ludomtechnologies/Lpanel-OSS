@@ -167,6 +167,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.reconcile", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::Reconcile,
+            params,
+            deadline,
+        ))
+    }),
 ];
 
 impl Operations {

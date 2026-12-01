@@ -8,6 +8,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 AUTH_BODY_LIMIT = 16 * 1024
 ACCOUNT_BODY_LIMIT = 16 * 1024
 SITE_BODY_LIMIT = 1024 * 1024
+DATABASE_BODY_LIMIT = 16 * 1024
 
 
 class PanelIngress:
@@ -67,6 +68,15 @@ class PanelIngress:
                 headers,
                 SITE_BODY_LIMIT,
                 "Site request too large.",
+            )
+        elif path == "/api/admin/databases" or path.startswith("/api/admin/databases/"):
+            await self.with_body_limit(
+                scope,
+                receive,
+                send,
+                headers,
+                DATABASE_BODY_LIMIT,
+                "Database request too large.",
             )
         else:
             await self.app(scope, receive, send)

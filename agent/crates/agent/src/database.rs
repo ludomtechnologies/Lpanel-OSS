@@ -5,6 +5,7 @@ use lpanel_proto::{
     validate::{self, DbIdentity},
 };
 use mysql_async::{Conn, Error, OptsBuilder, Value as SqlValue, prelude::Queryable};
+use nix::time::{ClockId, clock_gettime};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -87,6 +88,7 @@ pub(crate) enum Action {
     Delete,
     SetPassword,
     List,
+    Reconcile,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -106,10 +108,11 @@ impl CleanupProgress {
 }
 
 enum Request {
-    Create(Names, Zeroizing<String>),
-    Delete(Names),
+    Create(Names, Zeroizing<String>, Option<String>),
+    Delete(Names, Option<String>),
     SetPassword(Names, Zeroizing<String>),
     List,
+    Reconcile(Names, Option<String>),
 }
 
 #[derive(serde::Serialize)]
@@ -142,18 +145,49 @@ pub(crate) async fn dispatch(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
+    let mut params = params.clone();
+    let deadline = if matches!(action, Action::List) {
+        deadline
+    } else {
+        match validate::take_dispatch_deadline(&mut params)? {
+            Some(cutoff) => {
+                let start = Instant::now();
+                let now = clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|_| {
+                    ResponseError::new(ErrorCode::Internal, "cannot read monotonic clock")
+                })?;
+                let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
+                let remaining = Duration::from_nanos(cutoff)
+                    .checked_sub(now)
+                    .ok_or_else(timed_out)?;
+                deadline.min(start + remaining)
+            }
+            None => deadline,
+        }
+    };
+    let params = &params;
     let passwd = ops.fs.system_path("/etc/passwd");
     let request = match action {
         Action::Create => {
-            let (db, password) = validate::db_create_params(params, &passwd)?;
-            Request::Create(db.into(), Zeroizing::new(password.to_owned()))
+            let (db, password, id) = validate::db_create_params(params, &passwd)?;
+            Request::Create(
+                db.into(),
+                Zeroizing::new(password.to_owned()),
+                id.map(str::to_owned),
+            )
         }
-        Action::Delete => Request::Delete(validate::db_delete_params(params, &passwd)?.into()),
+        Action::Delete => {
+            let (db, id) = validate::db_receipt_params(params, &passwd)?;
+            Request::Delete(db.into(), id.map(str::to_owned))
+        }
         Action::SetPassword => {
             let (db, password) = validate::db_set_password_params(params, &passwd)?;
             Request::SetPassword(db.into(), Zeroizing::new(password.to_owned()))
         }
         Action::List => Request::List,
+        Action::Reconcile => {
+            let (db, id) = validate::db_receipt_params(params, &passwd)?;
+            Request::Reconcile(db.into(), id.map(str::to_owned))
+        }
     };
     let user = if matches!(request, Request::List) {
         validate::db_list_params(params, &passwd)?
@@ -170,7 +204,8 @@ pub(crate) async fn dispatch(
     let worker = tokio::spawn(async move {
         let _lock = lock;
         let _service = service;
-        account::check_database_access(&ops.fs, &user, matches!(request, Request::Delete(_)))?;
+        check_deadline(deadline)?;
+        account::check_database_access(&ops.fs, &user, matches!(request, Request::Delete(..)))?;
         #[cfg(test)]
         if let Some(session) = &ops.database_session {
             return run_request(
@@ -200,12 +235,20 @@ async fn run_request(
 ) -> Result<Value, ResponseError> {
     recover_pending(fs, session, user).await?;
     match request {
-        Request::Create(db, password) => {
-            create_database(fs, session, &db.identity(), &password, deadline).await?;
+        Request::Create(db, password, id) => {
+            create_database(
+                fs,
+                session,
+                &db.identity(),
+                &password,
+                id.as_deref(),
+                deadline,
+            )
+            .await?;
             Ok(json!(db))
         }
-        Request::Delete(db) => {
-            delete_database(fs, session, &db.identity(), deadline).await?;
+        Request::Delete(db, id) => {
+            delete_database(fs, session, &db.identity(), id.as_deref(), deadline).await?;
             Ok(json!({"deleted": true}))
         }
         Request::SetPassword(db, password) => {
@@ -215,6 +258,11 @@ async fn run_request(
         Request::List => {
             check_deadline(deadline)?;
             Ok(json!({"databases": list_databases(session, user).await?}))
+        }
+        Request::Reconcile(db, id) => {
+            check_deadline(deadline)?;
+            let created = reconcile(fs, session, &db.identity(), id.as_deref()).await?;
+            Ok(json!({"name": db.name, "db_user": db.db_user, "created": created}))
         }
     }
 }
@@ -299,13 +347,20 @@ async fn recover_pending(
         Phase::CreateLogin | Phase::DeleteLogin => remove_login_and_schema(session, &db).await?,
         Phase::CreateReady => {
             check_effective_grants(session, &db).await?;
-            if !schema_exists(session, &db).await? || !is_paired(session, &db).await? {
-                return Err(ResponseError::new(
-                    ErrorCode::Conflict,
-                    "cannot recover database creation without its schema and grant",
-                ));
+            if is_paired(session, &db).await? && login_exists(session, &db).await? {
+                if schema_exists(session, &db).await? {
+                    return finish_create(fs, session, &pending).await;
+                }
+                // The receipt precedes unlock. If the schema vanished after
+                // unlock, keep the receipt so an explicit delete can clean up.
+                if journal::matches_receipt(fs, &db, pending.lock())? {
+                    return pending.clear(fs);
+                }
             }
-            unlock_login(session, &db).await?;
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "cannot recover database creation without its schema and grant",
+            ));
         }
         Phase::DeleteCommitted => finish_delete(session, &db).await?,
         Phase::DeleteSchema => {
@@ -322,7 +377,36 @@ async fn recover_pending(
             remove_login_and_schema(session, &pending.identity()).await?;
         }
     }
+    if matches!(pending.phase, Phase::DeleteLogin | Phase::DeleteCommitted) {
+        journal::clear_receipt(fs, pending.identity().name)?;
+    }
     pending.clear(fs)
+}
+
+async fn reconcile(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    request_id: Option<&str>,
+) -> Result<bool, ResponseError> {
+    check_effective_grants(session, db).await?;
+    let schema = schema_exists(session, db).await?;
+    let login = login_exists(session, db).await?;
+    if !schema && !login && !has_grant(session, &grants_for_pair(db)).await? {
+        return Ok(false);
+    }
+    if let Some(id) = request_id
+        && schema
+        && login
+        && journal::matches_receipt(fs, db, id)?
+        && is_paired(session, db).await?
+    {
+        return Ok(true);
+    }
+    Err(ResponseError::new(
+        ErrorCode::Conflict,
+        "database and login do not match the original provisioning request",
+    ))
 }
 
 async fn create_database(
@@ -330,6 +414,7 @@ async fn create_database(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
     password: &str,
+    request_id: Option<&str>,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
@@ -337,10 +422,13 @@ async fn create_database(
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
     if schema || login || has_grant(session, &grants_for_pair(db)).await? {
-        // A response can be lost after a completed create. Only the exact
-        // existing pair and working credentials can acknowledge such a retry.
+        // A create retry can return its password only if it still works.
         if schema
             && login
+            && match request_id {
+                Some(id) => journal::matches_receipt(fs, db, id)?,
+                None => true,
+            }
             && is_paired(session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
@@ -352,8 +440,9 @@ async fn create_database(
         ));
     }
 
-    let mut pending = Pending::new(db, Phase::CreateSchema)?;
+    let mut pending = Pending::create(db, request_id)?;
     lock_operation(session, pending.lock()).await?;
+    journal::clear_receipt(fs, db.name)?;
     pending.store(fs)?;
     if let Err(error) = check_deadline(deadline) {
         pending.clear(fs)?;
@@ -436,7 +525,16 @@ async fn create_database(
     // create rollback.
     pending.phase = Phase::CreateReady;
     pending.store(fs)?;
-    unlock_login(session, db).await?;
+    finish_create(fs, session, &pending).await
+}
+
+async fn finish_create(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    pending: &Pending,
+) -> Result<(), ResponseError> {
+    pending.store_receipt(fs)?;
+    unlock_login(session, &pending.identity()).await?;
     pending.clear(fs)
 }
 
@@ -482,13 +580,30 @@ async fn delete_database(
     fs: &FsRoot,
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
+    request_id: Option<&str>,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
     check_deadline(deadline)?;
+    let receipt_matches = if let Some(id) = request_id {
+        check_effective_grants(session, db).await?;
+        journal::matches_receipt(fs, db, id)?
+    } else {
+        true
+    };
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
     if !schema && !login && !has_grant(session, &grants_for_pair(db)).await? {
-        return Ok(());
+        return if receipt_matches {
+            journal::clear_receipt(fs, db.name)
+        } else {
+            Ok(())
+        };
+    }
+    if !receipt_matches {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "database and login do not match the original provisioning request",
+        ));
     }
     if !login || !is_paired(session, db).await? {
         return Err(ResponseError::new(
@@ -504,6 +619,7 @@ async fn delete_database(
     // delete before restricting access or attempting any destructive SQL.
     pending.store(fs)?;
     finish_delete(session, db).await?;
+    journal::clear_receipt(fs, db.name)?;
     pending.clear(fs)
 }
 
@@ -784,7 +900,10 @@ async fn cleanup_with_session(
                     wait_for_sessions(session, &name).await?;
                     drop_login(session, &name).await?;
                 }
-                "schema" => drop_schema(session, &name).await?,
+                "schema" => {
+                    journal::clear_receipt(fs, &name)?;
+                    drop_schema(session, &name).await?;
+                }
                 _ => return Err(invalid_inventory()),
             }
         }

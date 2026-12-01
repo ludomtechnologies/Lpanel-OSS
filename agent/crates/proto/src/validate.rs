@@ -438,8 +438,8 @@ pub fn site_delete_params<'a>(
     site_identity(params, passwd_path)
 }
 
-/// Extract the optional Linux CLOCK_MONOTONIC dispatch cutoff for a site mutation.
-pub fn take_site_dispatch_deadline(
+/// Extract the optional Linux CLOCK_MONOTONIC dispatch cutoff for a mutation.
+pub fn take_dispatch_deadline(
     params: &mut Map<String, Value>,
 ) -> Result<Option<u64>, ResponseError> {
     params
@@ -658,24 +658,67 @@ pub struct DbIdentity<'a> {
 pub fn db_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
-) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
-    db_set_password_params(params, passwd_path)
+) -> Result<(DbIdentity<'a>, &'a str, Option<&'a str>), ResponseError> {
+    let request_id = db_request_id(params)?;
+    if params.len() != 4 + usize::from(request_id.is_some()) {
+        return Err(invalid(
+            "expected only user, name, db_user, password and optional request_id parameters",
+        ));
+    }
+    Ok((
+        db_identity(params, passwd_path)?,
+        db_password_param(params)?,
+        request_id,
+    ))
+}
+
+pub fn db_receipt_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(DbIdentity<'a>, Option<&'a str>), ResponseError> {
+    let request_id = db_request_id(params)?;
+    if params.len() != 3 + usize::from(request_id.is_some()) {
+        return Err(invalid(
+            "expected only user, name, db_user and optional request_id parameters",
+        ));
+    }
+    Ok((db_identity(params, passwd_path)?, request_id))
+}
+
+fn db_request_id(params: &Map<String, Value>) -> Result<Option<&str>, ResponseError> {
+    params
+        .get("request_id")
+        .map(|value| {
+            hex_id(
+                Some(value),
+                "request_id: expected a 32-character lowercase hex string",
+            )
+        })
+        .transpose()
 }
 
 pub fn db_set_password_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
 ) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
+    if params.len() != 4 {
+        return Err(invalid(
+            "expected only user, name, db_user and password parameters",
+        ));
+    }
+    Ok((
+        db_identity(params, passwd_path)?,
+        db_password_param(params)?,
+    ))
+}
+
+fn db_password_param(params: &Map<String, Value>) -> Result<&str, ResponseError> {
     let password = params
         .get("password")
-        .filter(|_| params.len() == 4)
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            invalid("expected only user, name, db_user and a string password parameter")
-        })?;
-    let identity = db_identity(params, passwd_path)?;
+        .ok_or_else(|| invalid("expected a string password parameter"))?;
     db_password(password)?;
-    Ok((identity, password))
+    Ok(password)
 }
 
 pub fn db_list_params<'a>(
@@ -683,16 +726,6 @@ pub fn db_list_params<'a>(
     passwd_path: &Path,
 ) -> Result<&'a str, ResponseError> {
     account_state_params(params, passwd_path)
-}
-
-pub fn db_delete_params<'a>(
-    params: &'a Map<String, Value>,
-    passwd_path: &Path,
-) -> Result<DbIdentity<'a>, ResponseError> {
-    if params.len() != 3 {
-        return Err(invalid("expected only user, name and db_user parameters"));
-    }
-    db_identity(params, passwd_path)
 }
 
 fn db_identity<'a>(
