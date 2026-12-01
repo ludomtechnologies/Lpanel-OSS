@@ -258,11 +258,25 @@ def replacement_options(db: Session, user: User) -> tuple[Order, list[Plan]] | N
         return None
     if latest.status in ("pending", "approved") and latest.confirmed_at is not None:
         return latest, []
-    if latest.status != "rejected" or not site_settings.signups_open(db):
+    if not site_settings.signups_open(db) or not _can_replace_order(db, latest):
         return None
     return latest, [
         plan for plan in plans.list_plans(db, public_only=True) if plan.max_sites >= 1
     ]
+
+
+def _can_replace_order(db: Session, order: Order) -> bool:
+    return order.status == "rejected" or failed_retry_mode(db, order) == "edit"
+
+
+def _available_primary_domain(
+    db: Session, owner_id: int, domain: str, settings: Settings
+) -> str:
+    try:
+        normalized = sites.primary_domain(domain, settings)
+        return sites.check_primary_domain_available(db, owner_id, normalized, settings)
+    except sites.SiteNameReserved as exc:
+        raise OrderConflict(str(exc)) from None
 
 
 def _reviewed_plan(
@@ -378,19 +392,17 @@ def request_replacement(
         if (
             latest is None
             or latest.id != rejected_order_id
-            or latest.status != "rejected"
+            or not _can_replace_order(db, latest)
             or db.scalar(
                 select(Account.id).where(Account.owner_user_id == user.id).limit(1)
             )
             is not None
         ):
-            raise OrderConflict(
-                "You do not have a rejected order eligible for replacement."
-            )
+            raise OrderConflict("You do not have an order eligible for replacement.")
         plan, snapshot = _reviewed_plan(db, slug, revision, settings)
         if plan.max_sites < 1:
             raise OrderConflict("The plan must allow at least one site.")
-        domain = sites.primary_domain(domain, settings)
+        domain = _available_primary_domain(db, user.id, domain, settings)
         return _new_client_order(db, user, snapshot, domain, ip)
 
 
@@ -538,11 +550,18 @@ def _reviewed_order(db: Session, order_id: int, revision: int) -> Order:
 
 
 def _record_decision(
-    db: Session, order: Order, action: str, note: str | None, user_id: int, ip: str
+    db: Session,
+    order: Order,
+    action: str,
+    note: str | None,
+    user_id: int,
+    ip: str,
+    *,
+    details: dict[str, object] | None = None,
 ) -> None:
     order.admin_note = note
     order.decided_at = auth.utcnow()
-    audit(db, action, f"order:{order.id}", user_id=user_id, ip=ip)
+    audit(db, action, f"order:{order.id}", user_id=user_id, ip=ip, details=details)
 
 
 def _account_name(db: Session, email: str) -> str:
@@ -652,12 +671,18 @@ def approve(
     user_id: int,
     ip: str,
     *,
+    settings: Settings,
+    primary_domain: str | None = None,
     authorize_provisioning: Callable[[], None],
 ) -> Job:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)
         if order.status not in ("pending", "failed"):
             raise OrderConflict("This order has already been decided.")
+        if primary_domain is not None and (
+            order.status != "failed" or order.upgrade_account_id is not None
+        ):
+            raise OrderConflict("Only a failed hosting order's domain can be edited.")
         user = _confirmed_client(db, order)
         if order.plan_id is None:
             raise OrderConflict("The order's plan no longer exists.")
@@ -665,8 +690,24 @@ def approve(
             return _approve_upgrade(db, order, note, user_id, ip)
         authorize_provisioning()
         assert user.email is not None
+        details: dict[str, object] | None = None
         if order.status == "failed":
-            request = _retry_request(db, order, user_id, ip)
+            request = _failed_request(db, order).model_copy(
+                update={"approver_id": user_id, "ip": ip}
+            )
+            if primary_domain is not None:
+                if not _can_abandon_provisioning(db, request):
+                    raise OrderConflict(
+                        "Resume provisioning with the original domain to reconcile the account."
+                    )
+                domain = _available_primary_domain(
+                    db, order.user_id, primary_domain, settings
+                )
+                details = {
+                    "previous_domain": order.primary_domain,
+                    "primary_domain": domain,
+                }
+                order.primary_domain = domain
             action = "order.retry"
             if note is None:
                 note = order.admin_note
@@ -680,13 +721,18 @@ def approve(
             action = "order.approve"
         order.status = "approved"
         order.provision_error = None
-        _record_decision(db, order, action, note, user_id, ip)
+        _record_decision(db, order, action, note, user_id, ip, details=details)
         return jobs.enqueue(db, PROVISION, request.model_dump(), user_id=user_id, ip=ip)
 
 
-def _retry_request(
-    db: Session, order: Order, user_id: int, ip: str
-) -> ProvisionRequest:
+def _failed_request(db: Session, order: Order) -> ProvisionRequest:
+    newer_order = select(Order.id).where(
+        Order.user_id == order.user_id,
+        Order.upgrade_account_id.is_(None),
+        Order.id > order.id,
+    )
+    if db.scalar(newer_order.limit(1)) is not None:
+        raise OrderConflict("A newer hosting order has replaced this order.")
     previous = db.scalar(
         select(Job)
         .where(Job.kind == PROVISION, Job.params["order_id"].as_integer() == order.id)
@@ -718,13 +764,26 @@ def _retry_request(
                         "The recorded account reservation no longer matches the order."
                     )
                 account_id = pending.account_id
-    return ProvisionRequest(
-        order_id=order.id,
-        approver_id=user_id,
-        ip=ip,
-        username=request.username,
-        account_id=account_id,
+    return request.model_copy(update={"account_id": account_id})
+
+
+def _can_abandon_provisioning(db: Session, request: ProvisionRequest) -> bool:
+    return (
+        request.account_id is None
+        and db.get(PendingAccountCreate, request.username) is None
+        and db.scalar(select(Account.id).where(Account.username == request.username))
+        is None
     )
+
+
+def failed_retry_mode(db: Session, order: Order) -> Literal["edit", "resume"] | None:
+    if order.status != "failed" or order.upgrade_account_id is not None:
+        return None
+    try:
+        request = _failed_request(db, order)
+    except OrderConflict:
+        return None
+    return "edit" if _can_abandon_provisioning(db, request) else "resume"
 
 
 def reject(
@@ -732,7 +791,12 @@ def reject(
 ) -> None:
     with write_transaction(db):
         order = _reviewed_order(db, order_id, revision)
-        if order.status != "pending":
+        if order.status == "failed" and order.upgrade_account_id is None:
+            if not _can_abandon_provisioning(db, _failed_request(db, order)):
+                raise OrderConflict(
+                    "Resume provisioning to reconcile the account before rejecting this order."
+                )
+        elif order.status != "pending":
             raise OrderConflict("This order has already been decided.")
         order.status = "rejected"
         _record_decision(db, order, "order.reject", note, user_id, ip)

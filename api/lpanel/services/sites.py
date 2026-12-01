@@ -57,6 +57,10 @@ class SiteValidationError(Exception):
     pass
 
 
+class SiteNameReserved(SiteValidationError):
+    pass
+
+
 class SiteDomainUnassigned(Exception):
     pass
 
@@ -108,7 +112,7 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
     if settings.landing_domain:
         reserved.add("www." + stored_name(settings.landing_domain))
     if names & reserved:
-        raise SiteValidationError("Domain or alias is reserved for the panel.")
+        raise SiteNameReserved("Domain or alias is reserved for the panel.")
 
 
 def set_domain_assignment(

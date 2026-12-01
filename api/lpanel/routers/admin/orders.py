@@ -7,10 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lpanel.models import User
+from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
     Db,
     LicenseRestrictionResponse,
     client_ip,
+    get_settings,
     require_admin,
     require_license_active,
 )
@@ -35,6 +37,7 @@ class OrderView(BaseModel):
     status: Literal["pending", "approved", "rejected", "provisioned", "failed"]
     admin_note: str | None
     provision_error: str | None = None
+    retry_mode: Literal["edit", "resume"] | None = None
     created_at: datetime
 
 
@@ -43,6 +46,10 @@ class OrderDecision(BaseModel):
 
     revision: int = Field(strict=True, ge=1, le=2**53 - 1)
     admin_note: str | None = Field(default=None, max_length=4096)
+
+
+class OrderApproval(OrderDecision):
+    primary_domain: str | None = Field(default=None, min_length=1, max_length=253)
 
 
 class OrderProvisionJob(BaseModel):
@@ -63,7 +70,12 @@ def order_errors() -> Iterator[None]:
 
 @router.get("")
 def list_orders(db: Db) -> list[OrderView]:
-    return [OrderView.model_validate(order) for order in orders.list_orders(db)]
+    result = []
+    for order in orders.list_orders(db):
+        view = OrderView.model_validate(order)
+        view.retry_mode = orders.failed_retry_mode(db, order)
+        result.append(view)
+    return result
 
 
 @router.post(
@@ -75,9 +87,9 @@ def list_orders(db: Db) -> list[OrderView]:
     },
 )
 def approve_order(
-    id: OrderId, data: OrderDecision, request: Request, user: Admin, db: Db
+    id: OrderId, data: OrderApproval, request: Request, user: Admin, db: Db
 ) -> OrderProvisionJob:
-    with order_errors():
+    with order_errors(), site_errors():
         job = orders.approve(
             db,
             id,
@@ -85,6 +97,8 @@ def approve_order(
             data.admin_note,
             user.id,
             client_ip(request),
+            settings=get_settings(request),
+            primary_domain=data.primary_domain,
             authorize_provisioning=lambda: require_license_active(request),
         )
         return OrderProvisionJob(job_id=str(job.id))

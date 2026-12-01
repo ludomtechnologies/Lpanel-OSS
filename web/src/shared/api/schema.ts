@@ -1406,7 +1406,10 @@ export interface components {
             plan_slug: string;
             /** Primary Domain */
             primary_domain: string;
-            /** Rejected Order Id */
+            /**
+             * Rejected Order Id
+             * @description ID of the rejected or failed order being replaced.
+             */
             rejected_order_id: number;
         };
         /** ClientSiteCreate */
@@ -1723,6 +1726,15 @@ export interface components {
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed";
         };
+        /** OrderApproval */
+        OrderApproval: {
+            /** Admin Note */
+            admin_note?: string | null;
+            /** Primary Domain */
+            primary_domain?: string | null;
+            /** Revision */
+            revision: number;
+        };
         /** OrderDecision */
         OrderDecision: {
             /** Admin Note */
@@ -1755,6 +1767,8 @@ export interface components {
             primary_domain: string;
             /** Provision Error */
             provision_error?: string | null;
+            /** Retry Mode */
+            retry_mode?: ("edit" | "resume") | null;
             /** Revision */
             revision: number;
             /**
@@ -3000,7 +3014,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["OrderDecision"];
+                "application/json": components["schemas"]["OrderApproval"];
             };
         };
         responses: {
@@ -4266,6 +4280,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
+            };
+            /** @description Primary domain is unavailable or the order changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

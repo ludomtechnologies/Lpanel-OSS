@@ -36,7 +36,9 @@ class ClientUpgradeOrderCreate(ClientPlanOrder):
 
 
 class ClientReplacementOrderCreate(ClientPlanOrder):
-    rejected_order_id: ReferenceId
+    rejected_order_id: ReferenceId = Field(
+        description="ID of the rejected or failed order being replaced."
+    )
     primary_domain: str = Field(min_length=1, max_length=253)
 
 
@@ -91,13 +93,14 @@ def upgrade_options(request: Request, user: Client, db: Db) -> ClientUpgradeOpti
     if replacement is None:
         return ClientUpgradeOptions(accounts=accounts, replacement=None)
     latest, available = replacement
+    awaiting_provisioning = latest.status in ("pending", "approved")
     return ClientUpgradeOptions(
         accounts=accounts,
         replacement=ClientReplacementOptions(
             primary_domain=latest.primary_domain,
             plans=[_plan_view(plan, secret) for plan in available],
-            pending_order_id=latest.id if latest.status != "rejected" else None,
-            rejected_order_id=latest.id if latest.status == "rejected" else None,
+            pending_order_id=latest.id if awaiting_provisioning else None,
+            rejected_order_id=None if awaiting_provisioning else latest.id,
         ),
     )
 
@@ -125,6 +128,7 @@ def request_upgrade(
     status_code=201,
     responses={
         402: LICENSE_RESTRICTED,
+        409: {"description": "Primary domain is unavailable or the order changed."},
         429: {"description": "Too many replacement attempts. See Retry-After."},
     },
 )

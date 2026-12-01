@@ -346,8 +346,10 @@ def verification_tokens(app: FastAPI) -> list[str]:
         ]
 
 
-def test_verified_client_can_replace_a_rejected_order_from_the_panel(
+@pytest.mark.parametrize("status", ["rejected", "failed"])
+def test_verified_client_can_replace_an_order_from_the_panel(
     panel: TYPE_PANEL,
+    status: str,
 ) -> None:
     app, landing, admin = panel
     assert (
@@ -375,12 +377,25 @@ def test_verified_client_can_replace_a_rejected_order_from_the_panel(
         client.get(options_path).json()["replacement"]["pending_order_id"]
         == initial["id"]
     )
-    assert (
-        admin.post(
-            f"{ORDERS}/{initial['id']}/reject", json={"revision": initial["revision"]}
-        ).status_code
-        == 204
-    )
+    order_url = f"{ORDERS}/{initial['id']}"
+    if status == "failed":
+        occupy_domain(app)
+        response = admin.post(
+            f"{order_url}/approve", json={"revision": initial["revision"]}
+        )
+        assert response.status_code == 202, response.text
+        assert (
+            run_order_job(app, admin, int(response.json()["job_id"]))["status"]
+            == "failed"
+        )
+    else:
+        assert (
+            admin.post(
+                f"{order_url}/reject", json={"revision": initial["revision"]}
+            ).status_code
+            == 204
+        )
+    (previous,) = admin.get(ORDERS).json()
     options = client.get(options_path).json()
     assert options["accounts"] == []
     replacement = options["replacement"]
@@ -393,20 +408,42 @@ def test_verified_client_can_replace_a_rejected_order_from_the_panel(
         "plan_revision": plan["plan_revision"],
     }
     assert client.post(order_path, json=body).status_code == 403
-    assert (
-        client.post(
+    if status == "failed":
+        assert replacement["pending_order_id"] is None
+        for domain, reason in [
+            ("BÜCHER.test", "Domain or alias is already in use."),
+            ("HOSTED.example.org", "Domain or alias is already in use."),
+            ("RESERVED.example.org", "Domain or alias is already in use."),
+        ]:
+            conflict = client.post(
+                order_path, json=body | {"primary_domain": domain}, headers=csrf
+            )
+            assert conflict.status_code == 409 and conflict.json()["detail"] == reason
+        assert admin.get(ORDERS).json() == [previous]
+    else:
+        assert (
+            client.post(
+                order_path,
+                json=body | {"rejected_order_id": initial["id"] + 1},
+                headers=csrf,
+            ).status_code
+            == 409
+        )
+        conflict = client.post(
             order_path,
-            json=body | {"rejected_order_id": initial["id"] + 1},
+            json=body | {"primary_domain": "PANEL.example.test"},
             headers=csrf,
-        ).status_code
-        == 409
-    )
-    with Session(app.state.db) as db, db.begin():
-        db.get_one(Setting, "signups_open").value = False
-    assert client.get(options_path).json()["replacement"] is None
-    assert client.post(order_path, json=body, headers=csrf).status_code == 403
-    with Session(app.state.db) as db, db.begin():
-        db.get_one(Setting, "signups_open").value = True
+        )
+        assert (
+            conflict.status_code == 409
+            and "reserved for the panel" in conflict.json()["detail"]
+        )
+        with Session(app.state.db) as db, db.begin():
+            db.get_one(Setting, "signups_open").value = False
+        assert client.get(options_path).json()["replacement"] is None
+        assert client.post(order_path, json=body, headers=csrf).status_code == 403
+        with Session(app.state.db) as db, db.begin():
+            db.get_one(Setting, "signups_open").value = True
     new_order = client.post(order_path, json=body, headers=csrf)
     assert new_order.status_code == 201, new_order.text
     assert client.post(order_path, json=body, headers=csrf).status_code == 409
@@ -415,7 +452,15 @@ def test_verified_client_can_replace_a_rejected_order_from_the_panel(
         == new_order.json()["id"]
     )
     resubmitted, original = admin.get(ORDERS).json()
-    assert original["status"] == "rejected"
+    assert original["status"] == status
+    if status == "failed":
+        assert original["retry_mode"] is None
+        retry = admin.post(
+            f"{order_url}/approve", json={"revision": previous["revision"]}
+        )
+        assert (
+            retry.status_code == 409 and "newer hosting order" in retry.json()["detail"]
+        )
     assert resubmitted["status"] == "pending" and resubmitted["confirmed_at"]
     assert resubmitted["primary_domain"] == "replacement.example.net"
     assert resubmitted["upgrade_account_id"] is None
@@ -982,6 +1027,113 @@ def wait_for_job(admin: TestClient, job_id: int) -> dict:
     pytest.fail("Provisioning job did not finish.")
 
 
+def occupy_domain(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        other = User(
+            email="other@example.net", name="Other", password_hash="!", role="client"
+        )
+        plan_id = db.scalars(select(Plan.id)).one()
+        db.add(other)
+        db.flush()
+        account = Account(owner_user_id=other.id, plan_id=plan_id, username="other")
+        db.add(account)
+        db.flush()
+        db.add(
+            Site(
+                account_id=account.id,
+                domain="hosted.example.org",
+                aliases=[DOMAIN],
+                php_version="8.10",
+                pending_operation={
+                    "action": "update",
+                    "aliases": [DOMAIN, "reserved.example.org"],
+                },
+            )
+        )
+
+
+def run_order_job(app: FastAPI, admin: TestClient, job_id: int) -> dict:
+    async def exercise() -> dict:
+        async with app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, job_id)
+
+    return asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("action", ["edit", "reject"])
+def test_admin_can_resolve_a_failed_preflight(
+    panel: TYPE_PANEL, fake_agent: FakeAgent, action: str
+) -> None:
+    app, _, admin = panel
+    order_id, job_id, username = approve(panel)
+    occupy_domain(app)
+    failed = run_order_job(app, admin, job_id)
+    assert failed["status"] == "failed"
+    assert failed["error"] == "Domain or alias is already in use."
+    assert fake_agent.calls == []
+    (order,) = admin.get(ORDERS).json()
+    assert order["retry_mode"] == "edit"
+    path = f"{ORDERS}/{order_id}"
+    decision = {"revision": order["revision"], "admin_note": "Reviewed after failure"}
+    if action == "reject":
+        app.state.license.dev = False
+        assert admin.post(f"{path}/reject", json=decision).status_code == 204
+        assert admin.post(f"{path}/approve", json=decision).status_code == 409
+        with Session(app.state.db) as db:
+            assert db.get_one(Order, order_id).status == "rejected"
+            assert db.scalars(select(Job.id)).all() == [job_id]
+            assert (
+                db.scalars(
+                    select(OutboxEmail.template).where(
+                        OutboxEmail.template == "order_rejected"
+                    )
+                ).one()
+                == "order_rejected"
+            )
+            assert (
+                db.scalars(select(AuditLog).where(AuditLog.action == "order.reject"))
+                .one()
+                .target
+                == f"order:{order_id}"
+            )
+        return
+
+    blocked = admin.post(
+        f"{path}/approve", json=decision | {"primary_domain": "reserved.example.org"}
+    )
+    assert blocked.status_code == 409 and blocked.json()["detail"] == failed["error"]
+    assert admin.get(ORDERS).json() == [order]
+    corrected = "corrected.example.net"
+    response = admin.post(
+        f"{path}/approve", json=decision | {"primary_domain": corrected.upper()}
+    )
+    assert response.status_code == 202, response.text
+    retry_id = int(response.json()["job_id"])
+    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({"user": username})
+    fake_agent.queue_result(
+        {"docroot": f"/home/{username}/web/{corrected}/public_html"}
+    )
+
+    async def exercise_retry() -> dict:
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, retry_id)
+
+    assert asyncio.run(exercise_retry())["status"] == "ok"
+    assert fake_agent.calls[-1]["params"]["domain"] == corrected
+    with Session(app.state.db) as db:
+        stored = db.get_one(Order, order_id)
+        assert (stored.status, stored.primary_domain, stored.admin_note) == (
+            "provisioned",
+            corrected,
+            decision["admin_note"],
+        )
+        entry = db.scalars(
+            select(AuditLog).where(AuditLog.action == "order.retry")
+        ).one()
+        assert entry.details == {"previous_domain": DOMAIN, "primary_domain": corrected}
+
+
 @pytest.mark.parametrize(
     "change", ["disk", "sites_before_account", "sites_before_site"]
 )
@@ -1319,7 +1471,23 @@ def test_retry_provisioning(
                 fake_agent.queue_result(docroot)
 
             path = f"{ORDERS}/{order_id}/approve"
-            decision = {"revision": admin.get(ORDERS).json()[0]["revision"]}
+            (order_view,) = admin.get(ORDERS).json()
+            decision = {"revision": order_view["revision"]}
+            if failure == "account_connect":
+                assert order_view["retry_mode"] == "edit"
+            else:
+                assert order_view["retry_mode"] == "resume"
+                assert (
+                    admin.post(
+                        path,
+                        json=decision | {"primary_domain": "different.example.net"},
+                    ).status_code
+                    == 409
+                )
+                assert (
+                    admin.post(f"{ORDERS}/{order_id}/reject", json=decision).status_code
+                    == 409
+                )
             assert (
                 landing.post(path, json=decision, headers=ADMIN_HEADERS).status_code
                 == 403
