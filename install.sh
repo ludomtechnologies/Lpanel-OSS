@@ -634,9 +634,10 @@ sys.exit(1)
 ' "$cidrs"
 }
 
-atomic_install() {  # SOURCE TARGET MODE; fsync and rename in the target directory
-  python3 -I - "$1" "$2" "$3" <<'CFPY'
+atomic_install() {  # SOURCE TARGET MODE [METADATA_REFERENCE]; fsync and rename in the target directory
+  python3 -I - "$@" <<'CFPY'
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -648,6 +649,9 @@ try:
         os.fchmod(output.fileno(), int(sys.argv[3], 8))
         output.write(source.read_bytes())
         output.flush()
+        if len(sys.argv) == 5:
+            subprocess.run(["cp", "--attributes-only", "--preserve=mode,ownership,xattr",
+                            "--", sys.argv[4], temporary], check=True)
         os.fsync(output.fileno())
     os.replace(temporary, target)
     directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -791,7 +795,7 @@ install_packages() {
   apt-get update -qq
   local pkgs=(
     ca-certificates curl jq tar gzip coreutils acl sqlite3 ssl-cert python3
-    nginx certbot
+    nginx libnginx-mod-http-lua certbot
     mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix

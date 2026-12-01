@@ -74,7 +74,8 @@ if [[ -f "$ACTIVATION_TEST_ROOT/refuse-during-migration" ]]; then
   ) 5<"$ACTIVATION_TEST_ROOT/var/lpanel-agent/license"
 fi
 STUB
-  sed -e "s|^ETC=.*|ETC=$test_root/etc|" \
+  sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
+      -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/nginx/|$test_root/etc/nginx/|g" \
       -e "s|/run/lpanel-nginx|$test_root/run/lpanel-nginx|g" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
@@ -308,7 +309,7 @@ STUB
 cat >"$test_root/bin/nginx" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '-t -q' ]]
+[[ "$*" == '-t -q' || "$*" == '-T -q' ]]
 if flock -n "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions" true; then
   echo "nginx renderer ran without the configuration lock" >&2
   exit 1
@@ -325,7 +326,11 @@ if [[ -f "$journal/files" && ! -s "$journal/service" ]]; then
     cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION" >"$ACTIVATION_TEST_ROOT/recovered-with"
   fi
 fi
-if [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
+if [[ "$*" == '-T -q' ]]; then
+  if [[ -f "$ACTIVATION_TEST_ROOT/nginx-lua-enabled" ]]; then
+    printf 'load_module modules/ngx_http_lua_module.so;\n'
+  fi
+elif [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
   grep -Fxq 'worker_shutdown_timeout 30s;' "$ACTIVATION_TEST_ROOT/etc/nginx/nginx.conf"
 fi
 printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/nginx.calls"
@@ -442,6 +447,32 @@ for retired in lpanel-phpmyadmin-update.{timer,service}; do
   touch "$old/packaging/systemd/panel/$retired" "$test_root/systemd/$retired" "$test_root/active/$retired"
 done
 touch "$test_root/enabled/lpanel-phpmyadmin-update.timer"
+
+# An automatic update must leave a legacy phpMyAdmin installation and its
+# running services alone until nginx has the upload protection dependency.
+pma="$prefix/tools/phpmyadmin"
+mkdir -p "$pma/5.2.3"
+touch "$pma/5.2.3/index.php"
+ln -s 5.2.3 "$pma/current"
+panel_vhost="$test_root/etc/nginx/conf.d/lpanel-panel.conf"
+printf 'fastcgi_pass unix:/run/php/lpanel-pma.sock;\n' >"$test_root/legacy-panel.conf"
+cp "$test_root/legacy-panel.conf" "$panel_vhost"
+(
+  flock -n 8
+  if LPANEL_MANAGE_PENDING_UPDATE=1 LPANEL_ACTIVATION_RESULT="$activation_result" \
+      activate --update-lock-held "$new"; then
+    echo 'activation accepted an installed phpMyAdmin without nginx Lua' >&2
+    exit 1
+  fi
+) 8<"$state/transactions"
+grep -Fq 'blocked release switch deferred to preserve phpMyAdmin' "$activation_result"
+[[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
+[[ ! -e "$prefix/releases/.pending-update" && ! -e "$prefix/previous" ]]
+[[ ! -s "$test_root/systemctl.calls" && "$(cat "$test_root/nginx.calls")" == '-T -q' ]]
+cmp "$test_root/legacy-panel.conf" "$panel_vhost"
+rm "$activation_result" "$test_root/nginx.calls"
+
+touch "$test_root/nginx-lua-enabled"
 (
   flock -n 8
   ACTIVATION_TEST_EXPECT_LICENSE_LOCK=yes activate --update-lock-held "$new"
@@ -464,7 +495,11 @@ backup="$(cat "$marker")"
 [[ "$(db_value "$backup")" == 'before update' && "$(db_value "$db")" == 'after update' ]]
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 [[ -d "$test_root/acme-fs/var/lib/lpanel-acme/.well-known/acme-challenge" ]]
-[[ "$(wc -l <"$test_root/unshare.calls")" == 1 && "$(wc -l <"$test_root/nginx.calls")" == 2 ]]
+[[ "$(wc -l <"$test_root/unshare.calls")" == 1 ]]
+[[ "$(cat "$test_root/nginx.calls")" == $'-T -q\n-T -q\n-t -q' ]]
+grep -Fq 'access_by_lua_block' "$panel_vhost"
+grep -Fq 'fastcgi_pass unix:/run/php/lpanel-pma.sock;' "$panel_vhost"
+if grep -Fq 'location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_vhost"; then exit 1; fi
 cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage.service"
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage-rollback.service"
@@ -486,10 +521,10 @@ mkdir -p "$sites" "$pools"
 printf 'saved vhost\n' >"$sites/example.com.off"
 printf 'suspension page\n' >"$sites/example.com.conf"
 cp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
-assert_incompatible() {
+assert_rollback_blocked() {
   local output
   if output="$(activate --rollback --restore-db 2>&1)"; then
-    echo "rollback accepted incompatible suspension state" >&2
+    echo "rollback should have been blocked: $1" >&2
     exit 1
   fi
   [[ "$output" == *"$1"* ]]
@@ -497,13 +532,16 @@ assert_incompatible() {
   [[ "$(db_value "$db")" == 'after update' ]]
   cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
 }
-assert_incompatible 'cannot restore suspended vhosts'
+assert_rollback_blocked 'cannot restore suspended vhosts'
 [[ "$(cat "$sites/example.com.conf")" == 'suspension page' ]]
 rm "$sites/example.com.conf"
 printf 'saved pool\n' >"$pools/lp-alice.off"
-assert_incompatible 'cannot restore suspended PHP-FPM pools'
+assert_rollback_blocked 'cannot restore suspended PHP-FPM pools'
 [[ "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
 rm "$pools/lp-alice.off"
+rm "$test_root/nginx-lua-enabled"
+assert_rollback_blocked 'release switch deferred to preserve phpMyAdmin'
+touch "$test_root/nginx-lua-enabled"
 
 mv "$marker" "$marker.save"
 if activate --rollback --restore-db; then
@@ -688,4 +726,15 @@ rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
 activate --first-install "$new"
 [[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/active/lpanel-api.service" ]]
 if grep -Fxq 'stop lpanel-api' "$test_root/systemctl.calls"; then exit 1; fi
+
+# A legacy target has no probe drop-in. Remove the ExecStartPre override so
+# systemd uses the distribution's nginx check again, while keeping the probe runtime.
+rm "$old/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+cmp "$unit" "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+activate "$old"
+[[ "$(readlink "$prefix/current")" == "$old" ]]
+grep -Fxq 'RuntimeDirectory=lpanel-nginx' "$unit"
+grep -Fxq 'RuntimeDirectoryMode=0700' "$unit"
+if grep -Eq '^(ExecStartPre|RequiresMountsFor)=' "$unit"; then exit 1; fi
+
 printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'
