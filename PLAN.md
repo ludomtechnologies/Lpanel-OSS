@@ -293,8 +293,13 @@ Added in M12–M17:
 
 ## M7 — CLI
 
-- [ ] **T7.1 Full `lpanel` CLI (Typer)**
-  Runs as root on the server and uses the same service layer as the API. Commands: `admin create|reset-password`, `user list|disable`, `plan list|add`, `order list|approve|reject`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `mail test`, `rebuild`, `doctor` (checks the agent socket, services, nginx config, DNS of the four system domains and the account portal when configured, certificate expiry, disk space, update status).
+- [ ] **T7.1a CLI: provisioning commands**
+  Typer CLI, runs as root, same service layer as the API: `admin create|reset-password`, `plan list|add`, `account add|list|suspend|delete`, `site add|list|delete`, `db add|list|delete`, `ssl issue|renew`, `rebuild`. Keep existing commands working.
+  *Done when:* each command has a test against FakeAgent and the service layer, including license-restricted (402-equivalent) refusals for create commands.
+
+- [ ] **T7.1b CLI: users, orders and doctor**
+  `user list|disable`, `order list|approve|reject` (after T6.7), `mail test`, and `doctor` (agent socket, services, nginx config, DNS of the four system domains, the account portal when configured, certificate expiry, disk space, update status).
+  *Done when:* each command has a test; `doctor` reports each check separately and exits non-zero on any failure.
 
 ## M8 — Web UI *(parallel OK after T5.3)*
 
@@ -311,9 +316,17 @@ Added in M12–M17:
   Home with a plan cards grid from `/api/public/plans`, a plan detail page, signup form (plan preselected), "check your email" page, and a login link to `https://<panel>/`. Responsive, fast (no heavy UI framework), basic SEO meta, and brand name and logo from `/api/public/site`.
   *Done when:* component tests run with a mocked API client for each app.
 
-- [ ] **T8.5 Wire web apps to the live API**
-  After M6 is merged: regenerate the API client from the live OpenAPI schema (`npm run gen:api`), remove the generation-only declarations in `web/scripts/admin_contract.py` and the other temporary contracts, and wire the admin, client and landing views to the real T6.1–T6.8 routes (plan order saving, update reconnect against the updater's terminal status, upgrade orders via T6.7, client SSL/DB/site actions via T6.8, signup CSRF from `/api/public/site`). Resolve the "(from T8.2)", "(from T8.3)" and "(from T8.4)" follow-ups in PLAN.md.
-  *Done when:* every web API call is typed from the generated client, no generation-only declarations remain, and component tests pass against the generated types; an API contract test fails if a route the web uses disappears.
+- [ ] **T8.5a Wire the admin app to the live API**
+  After M6 is merged: regenerate the API client (`npm run gen:api`), remove the admin generation-only declarations (`web/scripts/admin_contract.py`), wire all admin views to T6.1–T6.7 routes (plan order saving, update reconnect against the updater's terminal status for the attempt id, orders approve/reject). Resolve the "(from T8.2)" follow-ups.
+  *Done when:* every admin API call is typed from the generated client, no admin generation-only declarations remain, component tests pass.
+
+- [ ] **T8.5b Wire the client panel to the live API**
+  Wire the client panel to T6.8 (`/api/client/*`: profile, password, accounts, sites, databases, SSL, jobs, plan limits) and upgrade orders via T6.7. Resolve the "(from T8.3)" follow-ups.
+  *Done when:* every client API call is typed from the generated client, no client generation-only declarations remain, component tests pass.
+
+- [ ] **T8.5c Wire the landing page to the live API**
+  Wire the landing page to T6.6/T6.7 public routes (plans, plan detail, signup with CSRF from `/api/public/site`, signups closed state from T12.2). Resolve the "(from T8.4)" follow-ups.
+  *Done when:* landing API calls are typed from the generated client, no landing generation-only declarations remain, and an API contract test fails if a route the web uses disappears.
 
 ## M9 — Release and install hardening
 
@@ -477,8 +490,31 @@ Added in M12–M17:
 - [ ] **T14.5 Joomla recipe**
   Download the official release package and verify its published SHA-256. Install with the Joomla CLI installer (`php installation/joomla.php install` with site name, admin user, email, password and database parameters), then remove `installation/`. Updates use `php cli/joomla.php core:update`.
 
-- [ ] **T14.6 UI**
-  Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, password (generated, shown once). It shows live progress from the job, then lists installed apps with version, "Update" and "Log in as admin" (WordPress: a one-time login link via a small mu-plugin; Joomla and Laravel: a link to the login page). The admin can enable or disable each app and set the default versions.
+- [ ] **T14.6a Install app wizard**
+  Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, password (generated, shown once), with live progress from the job.
+  *Done when:* component tests with a mocked API client cover the wizard and progress, including failure and rollback display.
+
+- [ ] **T14.6b Installed apps and admin app settings**
+  Client list of installed apps with version, "Update" and "Log in as admin" (WordPress: one-time login link via a small mu-plugin; Joomla and Laravel: a link to the login page). Admin can enable or disable each app and set the default versions.
+  *Done when:* component and API tests cover update, login-as-admin link (one-time, own sites only) and the admin settings.
+
+## MH — Hardening before release (follow-ups)
+
+- [ ] **H1 Agent follow-up hardening**
+  Resolve the open P2/P3 items under "## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
+  *Done when:* every agent follow-up is resolved with a test or explicitly deferred with a reason; full checks pass.
+
+- [ ] **H2 API follow-up hardening**
+  Same for items in `api/` (after M6, M7 and M12 are merged).
+  *Done when:* every API follow-up is resolved with a test or deferred with a reason.
+
+- [ ] **H3 Web follow-up hardening**
+  Same for items in `web/` (after T8.5a–c and T14.6a–b).
+  *Done when:* every web follow-up is resolved with a test or deferred with a reason.
+
+- [ ] **H4 Installer and scripts follow-up hardening**
+  Same for items in `install.sh`, `scripts/` and `packaging/` (after all lanes are merged).
+  *Done when:* every installer/scripts follow-up is resolved with an installer test or deferred with a reason.
 
 ## M15 — OpenLiteSpeed (v1.1)
 
