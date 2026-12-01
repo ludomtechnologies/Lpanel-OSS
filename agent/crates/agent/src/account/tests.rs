@@ -243,15 +243,13 @@ impl Fixture {
                 })
             })),
         });
-        Self {
-            ops: Operations::new(
-                FsRoot::new(root.path()).unwrap(),
-                runner.clone(),
-                RecoveryHealth::default(),
-            ),
-            root,
-            runner,
-        }
+        let mut ops = Operations::new(
+            FsRoot::new(root.path()).unwrap(),
+            runner.clone(),
+            RecoveryHealth::default(),
+        );
+        ops.database_session = Some(Arc::default());
+        Self { ops, root, runner }
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -1377,6 +1375,229 @@ async fn unsuspend_never_publishes_shadow_before_its_receipt_is_durable() {
     assert_eq!(fixture.expiry(), shadow_line("1"));
     transition.restore(&fixture.ops.fs, receipt).unwrap();
     assert_eq!(fixture.expiry(), shadow_line("1"));
+}
+
+#[tokio::test]
+async fn account_create_refuses_to_reuse_a_legacy_database_namespace() {
+    use crate::database::tests::FakeSession;
+
+    let fixture = Fixture::new([0; 1]);
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    *database.lock().await = FakeSession::provisioned();
+
+    let user = json!({"user": "alice"});
+    let reply = fixture.call("account.create", user.clone()).await;
+    assert_eq!(reply["error"]["code"], "conflict", "{reply}");
+    assert!(!fixture.path(RECORD).exists());
+    assert!(!fixture.path(HOME).exists());
+    assert!(fixture.calls().is_empty());
+    assert_eq!(
+        fixture.call("db.list", user.clone()).await["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture
+            .call(
+                "db.set_password",
+                json!({
+                    "user": "alice",
+                    "name": "alice_store",
+                    "db_user": "alice_app",
+                    "password": "another safe password"
+                })
+            )
+            .await["error"]["code"],
+        "not_found"
+    );
+    let mut session = database.lock().await;
+    assert!(session.schema && session.login && session.statements.is_empty());
+    *session = FakeSession::default();
+    drop(session);
+
+    assert_eq!(fixture.call("account.create", user).await["ok"], true);
+}
+
+#[tokio::test]
+async fn account_create_requires_a_successful_database_namespace_check() {
+    let mut fixture = Fixture::new([0; 1]);
+    fixture.ops.database_session = None;
+
+    let reply = fixture
+        .call("account.create", json!({"user": "alice"}))
+        .await;
+    assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+    assert!(!fixture.path(RECORD).exists());
+    assert!(!fixture.path(HOME).exists());
+    assert!(fixture.calls().is_empty());
+}
+
+#[tokio::test]
+async fn account_delete_retries_mariadb_cleanup_after_the_unix_deletion_commits() {
+    use crate::database::tests::FakeSession;
+
+    let fixture = Fixture::new([0; 29]);
+    fixture.create().await;
+    fixture.site();
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    {
+        let mut session = database.lock().await;
+        *session = FakeSession::provisioned();
+        session.rejected = Some(("DROP DATABASE IF EXISTS `alice_store`", 1205));
+    }
+    let user = json!({"user": "alice"});
+    assert_eq!(
+        fixture.call("account.delete", user.clone()).await["error"]["code"],
+        "conflict"
+    );
+    assert!(database.lock().await.name_queries.is_empty());
+
+    let forced = json!({"user": "alice", "force": true});
+    let reply = fixture.call("account.delete", forced.clone()).await;
+    assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
+    assert!(!fixture.path(HOME).exists());
+    assert!(!fixture.path(SITE).exists());
+    assert!(fixture.path(OTHER).exists());
+    let state: Value = serde_json::from_slice(&fs::read(fixture.path(RECORD)).unwrap()).unwrap();
+    assert_eq!(state["state"]["phase"], "deleting");
+    assert!(state["database_cleanup_lock"].is_string());
+    {
+        let session = database.lock().await;
+        assert!(session.schema);
+        assert!(!session.login);
+    }
+    assert_eq!(
+        fixture.call("account.create", user).await["error"]["code"],
+        "conflict"
+    );
+    assert_eq!(
+        fixture
+            .call(
+                "db.create",
+                json!({
+                    "user": "alice",
+                    "name": "alice_store",
+                    "db_user": "alice_app",
+                    "password": "another safe password"
+                }),
+            )
+            .await["error"]["code"],
+        "conflict"
+    );
+    assert_eq!(
+        fixture.call("account.delete", forced).await["result"]["deleted"],
+        true
+    );
+    assert!(!fixture.path(RECORD).exists());
+    let session = database.lock().await;
+    assert!(!session.schema && !session.login);
+    assert_eq!(session.operation_locks.len(), 2);
+    assert_eq!(session.operation_locks[0], session.operation_locks[1]);
+    assert_eq!(
+        session
+            .statements
+            .iter()
+            .filter(|sql| sql.starts_with("DROP USER"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn blocked_database_cleanup_and_queued_restart_leave_configuration_available() {
+    use crate::database::tests::FakeSession;
+    use tokio::{sync::oneshot, time::timeout};
+
+    let fixture = Fixture::new([0; 10]);
+    fixture.create().await;
+    let alice = json!({"user": "alice"});
+    let (started, dropping_schema) = oneshot::channel();
+    let (resume, finish_drop) = oneshot::channel();
+    {
+        let mut session = fixture.ops.database_session.as_ref().unwrap().lock().await;
+        *session = FakeSession::provisioned();
+        session.before_schema_drop = Some((started, finish_drop));
+    }
+
+    let delete = fixture.call("account.delete", alice.clone());
+    tokio::pin!(delete);
+    tokio::select! {
+        started = dropping_schema => started.unwrap(),
+        reply = &mut delete => panic!("deletion finished before the schema drop: {reply}"),
+    }
+    assert!(!fixture.path(HOME).exists());
+
+    {
+        let restart = fixture.call("service.restart", json!({"service": "mariadb"}));
+        tokio::pin!(restart);
+        assert!(
+            timeout(Duration::from_millis(20), &mut restart)
+                .await
+                .is_err()
+        );
+        let reserved = timeout(
+            Duration::from_secs(3),
+            fixture.call("account.create", alice),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reserved["error"]["code"], "conflict", "{reserved}");
+
+        // The separate fake session represents the independent MariaDB
+        // connection that account.create uses for its read-only check.
+        let mut other_ops = fixture.ops.clone();
+        other_ops.database_session = Some(Arc::default());
+        let request = json!({"id": "test", "op": "account.create", "params": {"user": "bravo"}});
+        let reply = dispatch_with_context(
+            request.to_string().as_bytes(),
+            Instant::now() + Duration::from_secs(3),
+            &other_ops,
+        )
+        .await;
+        assert!(reply.ok, "{reply:?}");
+    }
+    resume.send(()).unwrap();
+    assert_eq!(delete.await["result"]["deleted"], true);
+}
+
+#[tokio::test]
+async fn stale_cleanup_cannot_delete_a_recreated_accounts_database() {
+    use crate::database::tests::FakeSession;
+
+    let fixture = Fixture::new([0; 10]);
+    fixture.create().await;
+    let alice = json!({"user": "alice"});
+    let database = fixture.ops.database_session.as_ref().unwrap();
+    {
+        let mut session = database.lock().await;
+        *session = FakeSession::provisioned();
+        session.rejected = Some(("DROP DATABASE IF EXISTS `alice_store`", 1205));
+    }
+    assert_eq!(
+        fixture.call("account.delete", alice.clone()).await["error"]["code"],
+        "command_failed"
+    );
+    let path = Path::new(RECORD);
+    let lock = read_account(&fixture.ops.fs, path)
+        .unwrap()
+        .unwrap()
+        .database_cleanup_lock
+        .unwrap();
+    assert_eq!(fixture.call("account.delete", alice).await["ok"], true);
+    fixture.create().await;
+    *database.lock().await = FakeSession::provisioned();
+
+    finish_database_cleanup(
+        &fixture.ops,
+        "alice",
+        path,
+        &lock,
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(fixture.path(RECORD).exists());
+    let session = database.lock().await;
+    assert!(session.login && session.schema && session.statements.is_empty());
 }
 
 #[tokio::test]
@@ -2559,6 +2780,7 @@ async fn delete_accepts_agent_owned_home_from_interrupted_provisioning() {
             disk_mb: None,
             state: State::Creating,
             pending_owner: Some(owner),
+            database_cleanup_lock: None,
         };
         fixture
             .ops

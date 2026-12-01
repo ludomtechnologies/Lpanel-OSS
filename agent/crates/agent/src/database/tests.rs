@@ -1,6 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use mysql_async::{DriverError, ServerError};
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::{command::RealRunner, config_txn::RecoveryHealth};
@@ -20,17 +21,24 @@ const DROP_USER: &str = "DROP USER IF EXISTS `alice_app`@'localhost'";
 const KILL_USER: &str = "KILL USER `alice_app`@'localhost'";
 const DROP_DB: &str = "DROP DATABASE IF EXISTS `alice_store`";
 const FINISH_DELETE: &[&str] = &[LOCK_USER, KILL_USER, DROP_DB, DROP_USER];
+const ACCOUNT_CLEANUP: &[&str] = &[LOCK_USER, KILL_USER, DROP_USER, DROP_DB];
 const EXACT_SCHEMA_GRANT: &str = "BINARY Db = X'616c6963655c5f73746f7265'";
+const CHANGE_PASSWORD: &str =
+    "SET PASSWORD FOR `alice_app`@'localhost' = PASSWORD('a test value ; # !')";
 
 #[derive(Default)]
-struct FakeSession {
-    statements: Vec<String>,
-    schema: bool,
+pub(crate) struct FakeSession {
+    pub(crate) statements: Vec<String>,
+    pub(crate) name_queries: Vec<String>,
+    pub(crate) operation_locks: Vec<String>,
+    list_rows: Vec<(&'static str, &'static str)>,
+    inventory_rows: Vec<(&'static str, &'static str)>,
+    pub(crate) schema: bool,
     tables: usize,
-    login: bool,
+    pub(crate) login: bool,
     locked: bool,
     grants: HashSet<(&'static str, &'static str)>,
-    rejected: Option<(&'static str, u16)>,
+    pub(crate) rejected: Option<(&'static str, u16)>,
     lose_reply: Option<&'static str>,
     slow_statement: Option<&'static str>,
     interrupt_drop: bool,
@@ -39,10 +47,11 @@ struct FakeSession {
     kill_requested: bool,
     lock_busy: bool,
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
+    pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 impl FakeSession {
-    fn provisioned() -> Self {
+    pub(crate) fn provisioned() -> Self {
         Self {
             schema: true,
             tables: 2,
@@ -87,6 +96,10 @@ impl SqlSession for FakeSession {
             }
             DROP_DB => {
                 assert_eq!(self.active_sessions, 0, "database sessions still running");
+                if let Some((started, resume)) = self.before_schema_drop.take() {
+                    started.send(()).unwrap();
+                    resume.await.unwrap();
+                }
                 if std::mem::take(&mut self.interrupt_drop) {
                     self.tables -= 1;
                     return Err(Error::Driver(DriverError::ConnectionClosed));
@@ -95,6 +108,13 @@ impl SqlSession for FakeSession {
                 self.tables = 0;
             }
             UNLOCK => self.locked = false,
+            CHANGE_PASSWORD => assert!(self.login),
+            "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK"
+            | "KILL USER `alice_extra`@'localhost'" => {}
+            "DROP USER IF EXISTS `alice_extra`@'localhost'" => {
+                self.inventory_rows
+                    .retain(|&row| row != ("login", "alice_extra"));
+            }
             _ => panic!("unexpected statement {sql}"),
         }
         if self
@@ -109,6 +129,26 @@ impl SqlSession for FakeSession {
 
     async fn predicate(&mut self, sql: &str) -> Result<bool, Error> {
         Ok(match sql {
+            s if s.contains("OR EXISTS(SELECT 1 FROM mysql.global_priv") => {
+                let prefix = s
+                    .split_once("= BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                let account = prefix.strip_suffix('_').unwrap();
+                assert!(s.contains(&format!("CONCAT('{account}', X'5c5f')")));
+                (self.schema && DB.name.starts_with(prefix))
+                    || (self.login && DB.db_user.starts_with(prefix))
+                    || self.grants.iter().any(|(user, db)| {
+                        user.starts_with(prefix) || db.starts_with(&format!("{account}\\_"))
+                    })
+                    || self
+                        .inventory_rows
+                        .iter()
+                        .any(|(_, name)| name.starts_with(prefix))
+            }
             "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = 'alice_store')" => {
                 self.schema
             }
@@ -130,6 +170,7 @@ impl SqlSession for FakeSession {
                 })
             }
             s if s.starts_with("SELECT COALESCE(GET_LOCK('lpanel.db.") => {
+                self.operation_locks.push(sql.to_owned());
                 if let Some(on_lock) = self.on_operation_lock.take() {
                     on_lock();
                 }
@@ -143,8 +184,44 @@ impl SqlSession for FakeSession {
                 }
                 active
             }
+            s if s.contains("PROCESSLIST WHERE BINARY USER = 'alice_extra'") => false,
             _ => panic!("unexpected query {sql}"),
         })
+    }
+
+    async fn names(&mut self, sql: &str) -> Result<Vec<(String, String)>, Error> {
+        self.name_queries.push(sql.to_owned());
+        let mut rows = Vec::new();
+        match sql {
+            s if s.starts_with("SELECT s.SCHEMA_NAME, g.User") => {
+                rows.extend_from_slice(&self.list_rows);
+            }
+            s if s.starts_with("SELECT 'login' AS kind, User AS name") => {
+                if self.schema {
+                    rows.push(("schema", DB.name));
+                }
+                if self.login {
+                    rows.push(("login", DB.db_user));
+                }
+                rows.extend_from_slice(&self.inventory_rows);
+                let prefix = s
+                    .split_once("= BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                let account = prefix.strip_suffix('_').unwrap();
+                rows.retain(|(_, name)| validate::db_identifier(account, name).is_ok());
+                rows.sort_unstable();
+                rows.truncate(CLEANUP_BATCH);
+            }
+            _ => panic!("unexpected query {sql}"),
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect())
     }
 
     async fn authenticates(
@@ -623,7 +700,7 @@ async fn delete_handles_a_missing_schema_with_its_original_grant() {
 }
 
 #[tokio::test]
-async fn both_rpcs_reject_cross_account_names_and_users_before_connecting() {
+async fn database_rpcs_reject_cross_account_names_and_users_before_connecting() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("etc")).unwrap();
     std::fs::write(root.path().join("etc/passwd"), "").unwrap();
@@ -633,10 +710,10 @@ async fn both_rpcs_reject_cross_account_names_and_users_before_connecting() {
         RecoveryHealth::default(),
     );
 
-    for op in ["db.create", "db.delete"] {
+    for op in ["db.create", "db.delete", "db.set_password"] {
         for (name, db_user) in [("bob_store", DB.db_user), (DB.name, "bob_app")] {
             let mut params = json!({"user": "alice", "name": name, "db_user": db_user});
-            if op == "db.create" {
+            if op != "db.delete" {
                 params["password"] = json!(PASSWORD);
             }
             let request = json!({"id": "db", "op": op, "params": params});
@@ -645,5 +722,262 @@ async fn both_rpcs_reject_cross_account_names_and_users_before_connecting() {
                     .await;
             assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
         }
+    }
+    for params in [
+        json!({"user": "alice", "name": "bob_store"}),
+        json!({"user": "alice", "db_user": "bob_app"}),
+        json!({"user": "alice_", "prefix": "bob"}),
+    ] {
+        let request = json!({"id": "db", "op": "db.list", "params": params});
+        let reply =
+            crate::dispatch_with_context(request.to_string().as_bytes(), deadline(), &ops).await;
+        assert!(matches!(reply.error.unwrap().code, ErrorCode::Validation));
+    }
+}
+
+#[tokio::test]
+async fn changes_only_the_password_of_an_exclusive_local_pair() {
+    let mut session = FakeSession::provisioned();
+    session.grants.insert(("alice_app", "alice\\_other"));
+    let error = set_password(&mut session, &DB, PASSWORD, deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(session.statements.is_empty());
+
+    session.grants.remove(&("alice_app", "alice\\_other"));
+    session.locked = true;
+    set_password(&mut session, &DB, PASSWORD, deadline())
+        .await
+        .unwrap();
+    assert_eq!(session.statements, [CHANGE_PASSWORD]);
+    assert!(session.locked);
+
+    session.rejected = Some((CHANGE_PASSWORD, 1819));
+    let error = set_password(&mut session, &DB, PASSWORD, deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert!(!error.message.contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn lists_only_valid_pairs_in_the_requested_namespace() {
+    let mut session = FakeSession {
+        list_rows: vec![
+            (DB.name, DB.db_user),
+            ("alice_store", "bob_app"),
+            ("bob_store", "alice_app"),
+            ("alice2_store", "alice2_app"),
+            ("alice_dc_backup", "alice_app"),
+            ("alice_store", "Alice_app"),
+        ],
+        ..FakeSession::default()
+    };
+    let (_root, fs) = state_dir();
+    let reply = run_request(&fs, &mut session, "alice", Request::List, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"databases": [{"name": DB.name, "db_user": DB.db_user}]})
+    );
+    let query = &session.name_queries[0];
+    assert!(query.contains("LEFT(BINARY s.SCHEMA_NAME, 6) = BINARY 'alice_'"));
+    assert!(query.contains("LEFT(BINARY g.User, 6) = BINARY 'alice_'"));
+    assert!(query.contains("g.Host = 'localhost'"));
+    assert!(query.contains("BINARY REPLACE(s.SCHEMA_NAME, '_', X'5c5f')"));
+    assert!(session.statements.is_empty());
+}
+
+#[tokio::test]
+async fn account_cleanup_revokes_all_logins_before_retrying_a_blocked_schema_drop() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        rejected: Some((DROP_DB, 1205)),
+        ..FakeSession::provisioned()
+    };
+    delete_database(&fs, &mut session, &DB, deadline())
+        .await
+        .unwrap_err();
+    let pending = Pending::load(&fs).unwrap().unwrap();
+    assert_eq!(pending.phase, Phase::DeleteCommitted);
+    assert!(session.login && session.locked && session.schema);
+    session.inventory_rows.push(("login", "alice_extra"));
+    let lock = new_operation_lock().unwrap();
+
+    let revoke_and_drop = [
+        LOCK_USER,
+        KILL_USER,
+        DROP_USER,
+        "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK",
+        "KILL USER `alice_extra`@'localhost'",
+        "DROP USER IF EXISTS `alice_extra`@'localhost'",
+        DROP_DB,
+    ];
+    for expected in [revoke_and_drop.as_slice(), &[DROP_DB]] {
+        session.statements.clear();
+        session.rejected = Some((DROP_DB, 1205));
+        let error = cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "could not delete database");
+        assert!(session.schema);
+        assert!(!session.login && session.inventory_rows.is_empty());
+        assert_eq!(session.statements, expected);
+        assert!(Pending::load(&fs).unwrap().is_none());
+    }
+    let locks = &session.operation_locks;
+    assert_eq!(locks.len(), 4);
+    assert_eq!(locks[0], locks[2]);
+    assert_eq!(locks[1], locks[3]);
+    assert_ne!(locks[0], locks[1]);
+
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
+    assert!(!session.schema);
+}
+
+#[tokio::test]
+async fn account_cleanup_never_unlocks_a_login_from_a_pending_create() {
+    let (_root, fs) = state_dir();
+    Pending::new(&DB, Phase::CreateReady)
+        .unwrap()
+        .store(&fs)
+        .unwrap();
+    let mut session = FakeSession {
+        locked: true,
+        ..FakeSession::provisioned()
+    };
+
+    cleanup_with_session(
+        &fs,
+        &mut session,
+        "alice",
+        &new_operation_lock().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.statements, ACCOUNT_CLEANUP);
+    assert!(!session.login && !session.schema);
+    assert!(Pending::load(&fs).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn account_cleanup_ignores_other_namespaces_and_unrelated_pending_work() {
+    let (_root, fs) = state_dir();
+    let other = DbIdentity {
+        name: "other_store",
+        db_user: "other_app",
+    };
+    Pending::new(&other, Phase::DeleteSchema)
+        .unwrap()
+        .store(&fs)
+        .unwrap();
+    let mut session = FakeSession::provisioned();
+    session.inventory_rows = vec![
+        ("schema", "other_store"),
+        ("login", "other_app"),
+        ("schema", "alice2_store"),
+        ("login", "alice2_app"),
+        ("schema", "alice_store_backup"),
+        ("login", "Alice_app"),
+    ];
+    cleanup_with_session(
+        &fs,
+        &mut session,
+        "alice",
+        &new_operation_lock().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.statements, ACCOUNT_CLEANUP);
+    let query = &session.name_queries[0];
+    assert!(query.contains("LEFT(BINARY SCHEMA_NAME, 6) = BINARY 'alice_'"));
+    assert!(query.contains("Host = 'localhost' AND LEFT(BINARY User, 6) = BINARY 'alice_'"));
+    assert!(query.contains("SUBSTRING(BINARY User, 7) NOT REGEXP '[^a-z0-9]'"));
+    assert!(query.contains(&format!("ORDER BY kind, name LIMIT {CLEANUP_BATCH}")));
+    assert!(Pending::load(&fs).unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_cleanup_keeps_login_progress_across_the_request_deadline() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession::provisioned();
+    session.inventory_rows.push(("login", "alice_extra"));
+    session.slow_statement = Some(LOCK_USER);
+    let lock = new_operation_lock().unwrap();
+
+    let error = cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "request timed out");
+    assert_eq!(session.statements, [LOCK_USER, KILL_USER, DROP_USER]);
+    assert!(!session.login && session.schema);
+
+    session.statements.clear();
+    cleanup_with_session(&fs, &mut session, "alice", &lock, deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.statements,
+        [
+            "ALTER USER IF EXISTS `alice_extra`@'localhost' ACCOUNT LOCK",
+            "KILL USER `alice_extra`@'localhost'",
+            "DROP USER IF EXISTS `alice_extra`@'localhost'",
+            DROP_DB,
+        ]
+    );
+    assert!(!session.schema && session.inventory_rows.is_empty());
+}
+
+#[tokio::test]
+async fn namespace_check_blocks_pending_work_for_that_account() {
+    let (_root, fs) = state_dir();
+    Pending::new(&DB, Phase::CreateSchema)
+        .unwrap()
+        .store(&fs)
+        .unwrap();
+    let mut ops = Operations::new(
+        fs,
+        std::sync::Arc::new(RealRunner),
+        RecoveryHealth::default(),
+    );
+    ops.database_session = Some(std::sync::Arc::default());
+    let error = check_namespace_available(&ops, "alice", deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    check_namespace_available(&ops, "bravo", deadline())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn namespace_check_blocks_unpaired_legacy_resources() {
+    for mut session in [
+        FakeSession {
+            schema: true,
+            ..FakeSession::default()
+        },
+        FakeSession {
+            login: true,
+            ..FakeSession::default()
+        },
+        FakeSession {
+            grants: HashSet::from([("other_app", "alice\\_store")]),
+            ..FakeSession::default()
+        },
+    ] {
+        let error = check_namespace_with_session(&mut session, "alice")
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Conflict));
+        check_namespace_with_session(&mut session, "bravo")
+            .await
+            .unwrap();
     }
 }

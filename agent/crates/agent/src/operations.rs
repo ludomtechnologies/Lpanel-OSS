@@ -35,6 +35,8 @@ pub(crate) struct Operations {
     pub(crate) recovery: RecoveryHealth,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
 }
 
 type Op = for<'a> fn(
@@ -136,6 +138,22 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.set_password", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::SetPassword,
+            params,
+            deadline,
+        ))
+    }),
+    ("db.list", |ops, params, deadline| {
+        Box::pin(database::dispatch(
+            ops,
+            database::Action::List,
+            params,
+            deadline,
+        ))
+    }),
 ];
 
 impl Operations {
@@ -150,6 +168,8 @@ impl Operations {
             recovery,
             rebuild_sessions: Arc::default(),
             database_lock: Arc::default(),
+            #[cfg(test)]
+            database_session: None,
         }
     }
 
@@ -220,6 +240,16 @@ impl Operations {
         deadline: Instant,
     ) -> Result<Value, ResponseError> {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
+        // Wait for MariaDB work before taking the shared configuration lock.
+        let database_lock = if service == "mariadb" {
+            Some(
+                timeout_at(deadline, self.database_lock.clone().lock_owned())
+                    .await
+                    .map_err(|_| timed_out())?,
+            )
+        } else {
+            None
+        };
         // A manual restart must never load a config being staged or rolled back.
         let lock = timeout_at(deadline, CONFIG_LOCK.lock())
             .await
@@ -228,21 +258,11 @@ impl Operations {
         let fs = self.fs.clone();
         let runner = self.runner.clone();
         let recovery = self.recovery.clone();
-        let database_lock = self.database_lock.clone();
         // Dropping the RPC waiter leaves the worker and its config lock alive.
         // The durable guard also covers interruption of the agent process.
         let worker = tokio::spawn(async move {
             let _lock = lock;
-            // A panel-initiated MariaDB restart must wait for database DDL and cleanup.
-            let _database_lock = if unit == "mariadb.service" {
-                Some(
-                    timeout_at(deadline, database_lock.lock())
-                        .await
-                        .map_err(|_| timed_out())?,
-                )
-            } else {
-                None
-            };
+            let _database_lock = database_lock;
             recovery
                 .finish_startup_recovery(&fs, runner.as_ref())
                 .await

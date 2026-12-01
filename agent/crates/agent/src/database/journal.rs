@@ -3,15 +3,14 @@ use std::{
     path::Path,
 };
 
-use data_encoding::HEXLOWER;
 use lpanel_proto::{
     ErrorCode, ResponseError,
     validate::{self, DbIdentity},
 };
 use nix::unistd::{getegid, geteuid};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+use super::{new_operation_lock, valid_operation_lock};
 use crate::fs_root::{FsRoot, Owner};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/databases";
@@ -40,15 +39,11 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn new(db: &DbIdentity<'_>, phase: Phase) -> Result<Self, ResponseError> {
-        let mut random = [0; 16];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| state_error(io::Error::other("random generation unavailable")))?;
         Ok(Self {
             phase,
             name: db.name.to_owned(),
             db_user: db.db_user.to_owned(),
-            lock: HEXLOWER.encode(&random),
+            lock: new_operation_lock()?,
         })
     }
 
@@ -59,8 +54,12 @@ impl Pending {
         }
     }
 
-    pub(super) fn lock_name(&self) -> String {
-        format!("lpanel.db.{}", self.lock)
+    pub(super) fn account(&self) -> &str {
+        self.name.split_once('_').map_or("", |(account, _)| account)
+    }
+
+    pub(super) fn lock(&self) -> &str {
+        &self.lock
     }
 
     pub(super) fn load(fs: &FsRoot) -> Result<Option<Self>, ResponseError> {
@@ -82,7 +81,7 @@ impl Pending {
         let (account, _) = pending.name.split_once('_').ok_or_else(invalid_state)?;
         validate::db_identifier(account, &pending.name).map_err(|_| invalid_state())?;
         validate::db_identifier(account, &pending.db_user).map_err(|_| invalid_state())?;
-        if pending.lock.len() != 32 || HEXLOWER.decode(pending.lock.as_bytes()).is_err() {
+        if !valid_operation_lock(&pending.lock) {
             return Err(invalid_state());
         }
         Ok(Some(pending))

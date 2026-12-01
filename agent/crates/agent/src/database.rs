@@ -5,11 +5,13 @@ use lpanel_proto::{
     validate::{self, DbIdentity},
 };
 use mysql_async::{Conn, Error, OptsBuilder, Value as SqlValue, prelude::Queryable};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::{
+    account,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
 };
@@ -17,14 +19,19 @@ use journal::{Pending, Phase};
 
 mod journal;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 const SOCKET: &str = "/run/mysqld/mysqld.sock";
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_BATCH: usize = 64;
 
 trait SqlSession {
     fn execute(&mut self, sql: &str) -> impl Future<Output = Result<(), Error>> + Send;
     fn predicate(&mut self, sql: &str) -> impl Future<Output = Result<bool, Error>> + Send;
+    fn names(
+        &mut self,
+        sql: &str,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, Error>> + Send;
     fn authenticates(
         &self,
         db: &DbIdentity<'_>,
@@ -40,6 +47,10 @@ impl SqlSession for Conn {
 
     async fn predicate(&mut self, sql: &str) -> Result<bool, Error> {
         Ok(self.query_first::<u8, _>(sql).await? == Some(1))
+    }
+
+    async fn names(&mut self, sql: &str) -> Result<Vec<(String, String)>, Error> {
+        self.query(sql).await
     }
 
     async fn authenticates(
@@ -74,6 +85,39 @@ impl SqlSession for Conn {
 pub(crate) enum Action {
     Create,
     Delete,
+    SetPassword,
+    List,
+}
+
+enum Request {
+    Create(Names, Zeroizing<String>),
+    Delete(Names),
+    SetPassword(Names, Zeroizing<String>),
+    List,
+}
+
+#[derive(serde::Serialize)]
+struct Names {
+    name: String,
+    db_user: String,
+}
+
+impl From<DbIdentity<'_>> for Names {
+    fn from(db: DbIdentity<'_>) -> Self {
+        Self {
+            name: db.name.to_owned(),
+            db_user: db.db_user.to_owned(),
+        }
+    }
+}
+
+impl Names {
+    fn identity(&self) -> DbIdentity<'_> {
+        DbIdentity {
+            name: &self.name,
+            db_user: &self.db_user,
+        }
+    }
 }
 
 pub(crate) async fn dispatch(
@@ -83,44 +127,87 @@ pub(crate) async fn dispatch(
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
     let passwd = ops.fs.system_path("/etc/passwd");
-    let (db, password) = match action {
+    let request = match action {
         Action::Create => {
             let (db, password) = validate::db_create_params(params, &passwd)?;
-            (db, Some(Zeroizing::new(password.to_owned())))
+            Request::Create(db.into(), Zeroizing::new(password.to_owned()))
         }
-        Action::Delete => (validate::db_delete_params(params, &passwd)?, None),
+        Action::Delete => Request::Delete(validate::db_delete_params(params, &passwd)?.into()),
+        Action::SetPassword => {
+            let (db, password) = validate::db_set_password_params(params, &passwd)?;
+            Request::SetPassword(db.into(), Zeroizing::new(password.to_owned()))
+        }
+        Action::List => Request::List,
     };
-    let (lock, mut session) = timeout_at(deadline, async {
-        let lock = ops.database_lock.clone().lock_owned().await;
-        Ok::<_, ResponseError>((lock, connect(&ops.fs).await?))
-    })
-    .await
-    .map_err(|_| timed_out())??;
-    let (name, db_user) = (db.name.to_owned(), db.db_user.to_owned());
-    let fs = ops.fs.clone();
+    let user = if matches!(request, Request::List) {
+        validate::db_list_params(params, &passwd)?
+    } else {
+        validate::account_user_param(params, &passwd)?
+    }
+    .to_owned();
+    let lock = timeout_at(deadline, ops.database_lock.clone().lock_owned())
+        .await
+        .map_err(|_| timed_out())?;
+    let ops = ops.clone();
     // Keep the session and the local lock while resolving a timed-out request.
     let worker = tokio::spawn(async move {
         let _lock = lock;
-        let db = DbIdentity {
-            name: &name,
-            db_user: &db_user,
-        };
-        recover(&fs, &mut session).await?;
-        match password {
-            Some(password) => {
-                create_database(&fs, &mut session, &db, &password, deadline).await?;
-                Ok(json!({"name": name, "db_user": db_user}))
-            }
-            None => {
-                delete_database(&fs, &mut session, &db, deadline).await?;
-                Ok(json!({"deleted": true}))
-            }
+        account::check_database_access(&ops.fs, &user, matches!(request, Request::Delete(_)))?;
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return run_request(
+                &ops.fs,
+                &mut *session.lock().await,
+                &user,
+                request,
+                deadline,
+            )
+            .await;
         }
+        let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+        run_request(&ops.fs, &mut session, &user, request, deadline).await
     });
     timeout_at(deadline, worker)
         .await
         .map_err(|_| timed_out())?
         .map_err(|_| ResponseError::new(ErrorCode::Internal, "database operation interrupted"))?
+}
+
+async fn run_request(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    user: &str,
+    request: Request,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    match request {
+        Request::Create(db, password) => {
+            recover(fs, session).await?;
+            create_database(fs, session, &db.identity(), &password, deadline).await?;
+            Ok(json!(db))
+        }
+        Request::Delete(db) => {
+            recover(fs, session).await?;
+            delete_database(fs, session, &db.identity(), deadline).await?;
+            Ok(json!({"deleted": true}))
+        }
+        Request::SetPassword(db, password) => {
+            recover_pending(fs, session, Some(user)).await?;
+            set_password(session, &db.identity(), &password, deadline).await?;
+            Ok(json!(db))
+        }
+        Request::List => {
+            recover_pending(fs, session, Some(user)).await?;
+            check_deadline(deadline)?;
+            Ok(json!({"databases": list_databases(session, user).await?}))
+        }
+    }
+}
+
+async fn connect_before_deadline(fs: &FsRoot, deadline: Instant) -> Result<Conn, ResponseError> {
+    timeout_at(deadline, connect(fs))
+        .await
+        .map_err(|_| timed_out())?
 }
 
 async fn connect(fs: &FsRoot) -> Result<Conn, ResponseError> {
@@ -139,16 +226,24 @@ async fn connect(fs: &FsRoot) -> Result<Conn, ResponseError> {
         .map_err(|error| sql_error("connect to MariaDB", &error))
 }
 
-async fn lock_operation(
-    session: &mut impl SqlSession,
-    pending: &Pending,
-) -> Result<(), ResponseError> {
+pub(crate) fn new_operation_lock() -> Result<String, ResponseError> {
+    let mut random = [0; 16];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| ResponseError::new(ErrorCode::Internal, "random generation unavailable"))?;
+    Ok(data_encoding::HEXLOWER.encode(&random))
+}
+
+pub(crate) fn valid_operation_lock(lock: &str) -> bool {
+    lock.len() == 32 && data_encoding::HEXLOWER.decode(lock.as_bytes()).is_ok()
+}
+
+async fn lock_operation(session: &mut impl SqlSession, lock: &str) -> Result<(), ResponseError> {
     // MariaDB holds this random lock until the connection finishes, including
     // any in-flight DDL after the agent exits or loses its connection.
     if session
         .predicate(&format!(
-            "SELECT COALESCE(GET_LOCK('{}', 5), 0)",
-            pending.lock_name()
+            "SELECT COALESCE(GET_LOCK('lpanel.db.{lock}', 5), 0)",
         ))
         .await
         .map_err(|error| sql_error("lock database operation", &error))?
@@ -163,16 +258,27 @@ async fn lock_operation(
 }
 
 async fn recover(fs: &FsRoot, session: &mut impl SqlSession) -> Result<(), ResponseError> {
+    recover_pending(fs, session, None).await
+}
+
+async fn recover_pending(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    account: Option<&str>,
+) -> Result<(), ResponseError> {
     let Some(pending) = Pending::load(fs)? else {
         return Pending::sync_directory(fs);
     };
-    lock_operation(session, &pending).await?;
+    if account.is_some_and(|user| pending.account() != user) {
+        return Ok(());
+    }
+    lock_operation(session, pending.lock()).await?;
     // A failed journal write can leave its rename visible without making it
     // durable. Persist the observed decision before taking action on it.
     Pending::sync_directory(fs)?;
     let db = pending.identity();
     match pending.phase {
-        Phase::CreateSchema => drop_schema(session, &db).await?,
+        Phase::CreateSchema => drop_schema(session, db.name).await?,
         Phase::CreateLogin | Phase::DeleteLogin => remove_login_and_schema(session, &db).await?,
         Phase::CreateReady => {
             if !schema_exists(session, &db).await? || !is_paired(session, &db).await? {
@@ -229,7 +335,7 @@ async fn create_database(
     }
 
     let mut pending = Pending::new(db, Phase::CreateSchema)?;
-    lock_operation(session, &pending).await?;
+    lock_operation(session, pending.lock()).await?;
     pending.store(fs)?;
     if let Err(error) = check_deadline(deadline) {
         Pending::clear(fs)?;
@@ -264,7 +370,7 @@ async fn create_database(
     }
     pending.phase = Phase::CreateLogin;
     pending.store(fs)?;
-    let user = local_user(db);
+    let user = local_user(db.db_user);
     let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
     let create_login = Zeroizing::new(format!(
         "CREATE USER {user} IDENTIFIED BY {} ACCOUNT LOCK",
@@ -323,7 +429,10 @@ async fn unlock_login(
     db: &DbIdentity<'_>,
 ) -> Result<(), ResponseError> {
     session
-        .execute(&format!("ALTER USER {} ACCOUNT UNLOCK", local_user(db)))
+        .execute(&format!(
+            "ALTER USER {} ACCOUNT UNLOCK",
+            local_user(db.db_user)
+        ))
         .await
         .map_err(|error| sql_error("unlock database user", &error))
 }
@@ -340,7 +449,7 @@ async fn finish_failed_create(
         let cleanup = if phase == Phase::CreateLogin {
             remove_login_and_schema(session, db).await
         } else {
-            drop_schema(session, db).await
+            drop_schema(session, db.name).await
         };
         if cleanup.is_ok() {
             Pending::clear(fs)?;
@@ -373,7 +482,7 @@ async fn delete_database(
     }
 
     let pending = Pending::new(db, Phase::DeleteCommitted)?;
-    lock_operation(session, &pending).await?;
+    lock_operation(session, pending.lock()).await?;
     check_deadline(deadline)?;
     // The drop can remove some tables before failing. Commit to finishing the
     // delete before restricting access or attempting any destructive SQL.
@@ -386,16 +495,242 @@ async fn finish_delete(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<(), ResponseError> {
+    lock_login(session, db.db_user).await?;
+    drain_sessions(session, db.db_user).await?;
+    drop_schema(session, db.name).await?;
+    drop_login(session, db.db_user).await
+}
+
+async fn set_password(
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    password: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    check_deadline(deadline)?;
+    if !schema_exists(session, db).await? || !login_exists(session, db).await? {
+        return Err(ResponseError::new(
+            ErrorCode::NotFound,
+            "database or local login not found",
+        ));
+    }
+    if !is_paired(session, db).await? {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "database and login are not an exclusive pair",
+        ));
+    }
+    check_deadline(deadline)?;
+    let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
+    let sql = Zeroizing::new(format!(
+        "SET PASSWORD FOR {} = PASSWORD({})",
+        local_user(db.db_user),
+        password.as_str(),
+    ));
+    session
+        .execute(&sql)
+        .await
+        .map_err(|error| sql_error("change database password", &error))
+}
+
+fn namespace(column: &str, user: &str) -> String {
+    // The underscore is a literal separator, and hosting usernames cannot contain it.
+    format!(
+        "LEFT(BINARY {column}, {}) = BINARY '{user}_'",
+        user.len() + 1
+    )
+}
+
+pub(crate) async fn check_namespace_available(
+    ops: &Operations,
+    user: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    validate::account_name(user)?;
+    timeout_at(deadline, async {
+        #[cfg(test)]
+        if let Some(session) = &ops.database_session {
+            return check_namespace_with_session(&mut *session.lock().await, user).await;
+        }
+        check_namespace_with_session(&mut connect(&ops.fs).await?, user).await
+    })
+    .await
+    .map_err(|_| timed_out())??;
+
+    // A legacy db.delete can remove the last SQL objects while the namespace
+    // is being checked. Inspect the journal after the SQL read.
+    if Pending::load(&ops.fs)?.is_some_and(|pending| pending.account() == user) {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "username has pending database recovery",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_namespace_with_session(
+    session: &mut impl SqlSession,
+    user: &str,
+) -> Result<(), ResponseError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE {})
+         OR EXISTS(SELECT 1 FROM mysql.global_priv WHERE Host = 'localhost' AND {})
+         OR EXISTS(SELECT 1 FROM mysql.db WHERE (Host = 'localhost' AND {})
+                    OR LEFT(BINARY Db, {}) = CONCAT('{user}', X'5c5f'))",
+        namespace("SCHEMA_NAME", user),
+        namespace("User", user),
+        namespace("User", user),
+        user.len() + 2,
+    );
+    if session
+        .predicate(&sql)
+        .await
+        .map_err(|error| sql_error("verify database namespace availability", &error))?
+    {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "username has unresolved databases, logins or grants",
+        ));
+    }
+    Ok(())
+}
+
+async fn list_databases(
+    session: &mut impl SqlSession,
+    user: &str,
+) -> Result<Vec<Names>, ResponseError> {
+    let sql = format!(
+        "SELECT s.SCHEMA_NAME, g.User
+         FROM information_schema.SCHEMATA AS s
+         JOIN mysql.db AS g ON BINARY g.Db = BINARY REPLACE(s.SCHEMA_NAME, '_', X'5c5f')
+         JOIN mysql.global_priv AS p ON BINARY p.User = BINARY g.User AND p.Host = g.Host
+         WHERE g.Host = 'localhost' AND {} AND {}
+         AND NOT EXISTS (
+             SELECT 1 FROM mysql.db AS other
+             WHERE (BINARY other.User = BINARY g.User AND other.Host = g.Host
+                    AND BINARY other.Db <> BINARY g.Db)
+                OR (BINARY other.Db = BINARY g.Db
+                    AND (BINARY other.User <> BINARY g.User OR other.Host <> g.Host))
+         )
+         ORDER BY BINARY s.SCHEMA_NAME, BINARY g.User",
+        namespace("s.SCHEMA_NAME", user),
+        namespace("g.User", user),
+    );
+    let rows = session
+        .names(&sql)
+        .await
+        .map_err(|error| sql_error("list databases", &error))?;
+    Ok(rows
+        .into_iter()
+        .filter(|(name, db_user)| {
+            validate::db_identifier(user, name).is_ok()
+                && validate::db_identifier(user, db_user).is_ok()
+        })
+        .map(|(name, db_user)| Names { name, db_user })
+        .collect())
+}
+
+pub(crate) async fn cleanup_account(
+    ops: &Operations,
+    user: &str,
+    lock: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    validate::account_name(user)?;
+    if !valid_operation_lock(lock) {
+        return Err(ResponseError::new(
+            ErrorCode::Internal,
+            "invalid database cleanup lock",
+        ));
+    }
+    #[cfg(test)]
+    if let Some(session) = &ops.database_session {
+        return cleanup_with_session(&ops.fs, &mut *session.lock().await, user, lock, deadline)
+            .await;
+    }
+    let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+    cleanup_with_session(&ops.fs, &mut session, user, lock, deadline).await
+}
+
+async fn cleanup_with_session(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    user: &str,
+    lock: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    check_deadline(deadline)?;
+    lock_operation(session, lock).await?;
+    check_deadline(deadline)?;
+    match Pending::load(fs)? {
+        Some(pending) if pending.account() == user => {
+            // Wait for any SQL left running on the old connection. The durable
+            // account deletion record takes over cleanup for the entire namespace.
+            // Replaying the journal could drop a schema or unlock a login first.
+            lock_operation(session, pending.lock()).await?;
+            check_deadline(deadline)?;
+            Pending::clear(fs)?;
+        }
+        Some(_) => {}
+        None => Pending::sync_directory(fs)?,
+    }
+
+    let managed_name = |column| {
+        let suffix_start = user.len() + 2;
+        let max_length = user.len() + 17;
+        format!(
+            "{} AND OCTET_LENGTH({column}) BETWEEN {suffix_start} AND {max_length}
+             AND SUBSTRING(BINARY {column}, {suffix_start}) NOT REGEXP '[^a-z0-9]'",
+            namespace(column, user),
+        )
+    };
+    let sql = format!(
+        "SELECT 'login' AS kind, User AS name FROM mysql.global_priv WHERE Host = 'localhost' AND {}
+         UNION ALL
+         SELECT 'schema', SCHEMA_NAME FROM information_schema.SCHEMATA WHERE {}
+         ORDER BY kind, name LIMIT {CLEANUP_BATCH}",
+        managed_name("User"),
+        managed_name("SCHEMA_NAME"),
+    );
+    loop {
+        check_deadline(deadline)?;
+        let rows = session
+            .names(&sql)
+            .await
+            .map_err(|error| sql_error("inspect account databases and users", &error))?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // Each login removal is durable progress. Order the inventory so all
+        // local logins are locked, drained and removed before dropping schemas.
+        for (kind, name) in rows {
+            check_deadline(deadline)?;
+            validate::db_identifier(user, &name).map_err(|_| invalid_inventory())?;
+            match kind.as_str() {
+                "login" => {
+                    lock_login(session, &name).await?;
+                    drain_sessions(session, &name).await?;
+                    drop_login(session, &name).await?;
+                }
+                "schema" => drop_schema(session, &name).await?,
+                _ => return Err(invalid_inventory()),
+            }
+        }
+    }
+}
+
+fn invalid_inventory() -> ResponseError {
+    ResponseError::new(ErrorCode::Internal, "invalid database cleanup inventory")
+}
+
+async fn lock_login(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
     session
         .execute(&format!(
             "ALTER USER IF EXISTS {} ACCOUNT LOCK",
-            local_user(db)
+            local_user(user)
         ))
         .await
-        .map_err(|error| sql_error("lock database user", &error))?;
-    drain_sessions(session, db).await?;
-    drop_schema(session, db).await?;
-    drop_login(session, db).await
+        .map_err(|error| sql_error("lock database user", &error))
 }
 
 async fn schema_exists(
@@ -459,26 +794,20 @@ async fn is_paired(
         && !has_grant(session, &format!("{related} AND NOT {matching}")).await?)
 }
 
-fn local_user(db: &DbIdentity<'_>) -> String {
-    format!("`{}`@'localhost'", db.db_user)
+fn local_user(user: &str) -> String {
+    format!("`{user}`@'localhost'")
 }
 
-async fn drop_schema(
-    session: &mut impl SqlSession,
-    db: &DbIdentity<'_>,
-) -> Result<(), ResponseError> {
+async fn drop_schema(session: &mut impl SqlSession, name: &str) -> Result<(), ResponseError> {
     session
-        .execute(&format!("DROP DATABASE IF EXISTS `{}`", db.name))
+        .execute(&format!("DROP DATABASE IF EXISTS `{name}`"))
         .await
         .map_err(|error| sql_error("delete database", &error))
 }
 
-async fn drop_login(
-    session: &mut impl SqlSession,
-    db: &DbIdentity<'_>,
-) -> Result<(), ResponseError> {
+async fn drop_login(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
     session
-        .execute(&format!("DROP USER IF EXISTS {}", local_user(db)))
+        .execute(&format!("DROP USER IF EXISTS {}", local_user(user)))
         .await
         .map_err(|error| sql_error("delete database user", &error))
 }
@@ -487,24 +816,20 @@ async fn remove_login_and_schema(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<(), ResponseError> {
-    drop_login(session, db).await?;
-    drain_sessions(session, db).await?;
-    drop_schema(session, db).await
+    drop_login(session, db.db_user).await?;
+    drain_sessions(session, db.db_user).await?;
+    drop_schema(session, db.name).await
 }
 
-async fn drain_sessions(
-    session: &mut impl SqlSession,
-    db: &DbIdentity<'_>,
-) -> Result<(), ResponseError> {
+async fn drain_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
     session
-        .execute(&format!("KILL USER {}", local_user(db)))
+        .execute(&format!("KILL USER {}", local_user(user)))
         .await
         .map_err(|error| sql_error("disconnect database user", &error))?;
     // KILL USER signals existing connections. Wait for their cleanup without
     // counting new authentication attempts that the account lock will reject.
     let sessions = format!(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = '{}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')",
-        db.db_user,
+        "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = '{user}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')",
     );
     timeout(DISCONNECT_TIMEOUT, async {
         while session

@@ -9,11 +9,15 @@ use lpanel_proto::{ErrorCode, ResponseError, validate};
 use nix::unistd::{getegid, geteuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::{task::spawn_blocking, time::Instant};
+use tokio::{
+    task::spawn_blocking,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     command::Command,
     config_txn::{ConfigError, ConfigGuard, ConfigTxn},
+    database as mariadb,
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
     site::stage_suspension,
@@ -56,6 +60,8 @@ struct Account {
     state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_owner: Option<Owner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_cleanup_lock: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -121,14 +127,28 @@ async fn dispatch_with_quota(
     let ops = ops.clone();
     // Finish an in-flight command and any compensation even if the connection closes.
     tokio::spawn(async move {
-        let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+        let mut guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
         let path = Path::new(STATE_DIR).join(format!("{user}.json"));
         ops.fs
             .private_directory(Path::new(STATE_DIR))
             .map_err(fs_error)?;
-        let account = read_account(&ops.fs, &path)?;
+        let mut account = read_account(&ops.fs, &path)?;
+        if matches!(action, Action::Create)
+            && account.as_ref().is_none_or(|record| {
+                matches!(record.state, State::Creating) && record.database_cleanup_lock.is_none()
+            })
+        {
+            drop(guard);
+            mariadb::check_namespace_available(&ops, &user, deadline).await?;
+            guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
+                .await
+                .map_err(config_error)?;
+            // Only a ready account can add databases, and its record can only
+            // be removed after cleanup. Re-read the state under the guard.
+            account = read_account(&ops.fs, &path)?;
+        }
         let operation = AccountOperation {
             ops: &ops,
             user: &user,
@@ -144,7 +164,13 @@ async fn dispatch_with_quota(
                     .set_suspended(require_account(account)?, matches!(action, Action::Suspend))
                     .await
             }
-            Action::Delete => operation.delete(require_account(account)?, force).await,
+            Action::Delete => {
+                let lock = operation
+                    .prepare_delete(require_account(account)?, force)
+                    .await?;
+                drop(guard);
+                finish_database_cleanup(&ops, &user, &path, &lock, deadline).await
+            }
         }
     })
     .await
@@ -171,6 +197,9 @@ impl AccountOperation<'_> {
         let home = format!("/home/{user}");
         let mut entry = passwd_entry(fs, user)?;
         let mut account = if let Some(account) = account {
+            if account.database_cleanup_lock.is_some() {
+                return Err(conflict("account deletion is pending"));
+            }
             if account.disk_mb != disk_mb {
                 return Err(conflict("account already has a different disk_mb"));
             }
@@ -197,6 +226,7 @@ impl AccountOperation<'_> {
                 disk_mb,
                 state: State::Creating,
                 pending_owner: None,
+                database_cleanup_lock: None,
             }
         };
 
@@ -361,7 +391,11 @@ impl AccountOperation<'_> {
         Ok(json!({"user": self.user, "suspended": suspended}))
     }
 
-    async fn delete(&self, mut account: Account, force: bool) -> Result<Value, ResponseError> {
+    async fn prepare_delete(
+        &self,
+        mut account: Account,
+        force: bool,
+    ) -> Result<String, ResponseError> {
         let fs = &self.ops.fs;
         if let State::Deleting {
             owner,
@@ -371,7 +405,8 @@ impl AccountOperation<'_> {
         } = account.state
         {
             // The guard has resolved or refused any outstanding rollback.
-            return self.finish_delete(owner, provisioning_home).await;
+            self.finish_home_cleanup(owner, provisioning_home).await?;
+            return self.prepare_database_cleanup(&mut account);
         }
         // Refuse even a bind mount on the same device before changing anything.
         fs.check_account_mounts(self.user).map_err(mount_error)?;
@@ -403,8 +438,7 @@ impl AccountOperation<'_> {
                             "partial account has no reserved identity; operator repair required",
                         ));
                     }
-                    fs.remove_file(self.path).map_err(fs_error)?;
-                    return Ok(json!({"user": self.user, "deleted": true}));
+                    return self.prepare_database_cleanup(&mut account);
                 };
                 (owner, false, true)
             }
@@ -444,17 +478,17 @@ impl AccountOperation<'_> {
             !provisioning_home && home_exists,
         ));
         self.apply(txn).await?;
-        self.finish_delete(owner, provisioning_home).await
+        self.finish_home_cleanup(owner, provisioning_home).await?;
+        self.prepare_database_cleanup(&mut account)
     }
 
-    async fn finish_delete(
+    async fn finish_home_cleanup(
         &self,
         owner: Owner,
         provisioning_home: bool,
-    ) -> Result<Value, ResponseError> {
+    ) -> Result<(), ResponseError> {
         let fs = self.ops.fs.clone();
         let user = self.user.to_owned();
-        let path = self.path.to_owned();
         let deadline = self.deadline;
         spawn_blocking(move || {
             check_deadline(deadline)?;
@@ -474,12 +508,31 @@ impl AccountOperation<'_> {
                     "account deleted; retry account.delete to finish home cleanup",
                 ));
             }
-            check_deadline(deadline)?;
-            fs.remove_file(&path).map_err(fs_error)
+            Ok(())
         })
         .await
-        .map_err(|error| fs_error(io::Error::other(error)))??;
-        Ok(json!({"user": self.user, "deleted": true}))
+        .map_err(|error| fs_error(io::Error::other(error)))?
+    }
+
+    fn prepare_database_cleanup(&self, account: &mut Account) -> Result<String, ResponseError> {
+        // The Unix account deletion has committed. Keep its record until the
+        // MariaDB cleanup succeeds, so a retry can finish and the name cannot
+        // be provisioned again while any drops are in flight.
+        let lock = match &account.database_cleanup_lock {
+            Some(lock) => lock.clone(),
+            None => {
+                let lock = mariadb::new_operation_lock()?;
+                account.database_cleanup_lock = Some(lock.clone());
+                self.write_record(account)?;
+                lock
+            }
+        };
+        self.ops
+            .fs
+            .private_directory(Path::new(STATE_DIR))
+            .and_then(|directory| directory.sync_all())
+            .map_err(fs_error)?;
+        Ok(lock)
     }
 
     fn local_owner(&self) -> Result<Option<Owner>, ResponseError> {
@@ -541,6 +594,31 @@ impl AccountOperation<'_> {
     }
 }
 
+async fn finish_database_cleanup(
+    ops: &Operations,
+    user: &str,
+    path: &Path,
+    lock: &str,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let _database = timeout_at(deadline, ops.database_lock.lock())
+        .await
+        .map_err(|_| timed_out())?;
+    let account = read_account(&ops.fs, path)?;
+    // Another worker may have finished this deletion while we were waiting.
+    // A retry may only clean the namespace reserved by its own record.
+    if account
+        .as_ref()
+        .and_then(|record| record.database_cleanup_lock.as_deref())
+        == Some(lock)
+    {
+        mariadb::cleanup_account(ops, user, lock, deadline).await?;
+        check_deadline(deadline)?;
+        ops.fs.remove_file(path).map_err(fs_error)?;
+    }
+    Ok(json!({"user": user, "deleted": true}))
+}
+
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
     match fs.open_trusted_file(path, 0o7077) {
         Ok(file) => serde_json::from_reader(BufReader::new(file))
@@ -554,6 +632,27 @@ fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseErr
 fn require_account(account: Option<Account>) -> Result<Account, ResponseError> {
     account
         .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed hosting account not found"))
+}
+
+pub(crate) fn check_database_access(
+    fs: &FsRoot,
+    user: &str,
+    delete: bool,
+) -> Result<(), ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = read_account(fs, &path)?;
+    if delete && account.is_none() {
+        // Preserve idempotent db.delete for accounts without a local record.
+        return Ok(());
+    }
+    let account = require_account(account)?;
+    if account.database_cleanup_lock.is_some() || matches!(account.state, State::Deleting { .. }) {
+        return Err(conflict("account deletion is pending"));
+    }
+    if delete || matches!(account.state, State::Ready { .. }) {
+        return Ok(());
+    }
+    Err(conflict("hosting account is not ready"))
 }
 
 pub(crate) fn site_owner(fs: &FsRoot, user: &str) -> Result<(Owner, u32), ResponseError> {

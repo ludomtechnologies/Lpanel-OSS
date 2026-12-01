@@ -314,7 +314,7 @@ pub fn account_delete_params<'a>(
     Ok((user, force))
 }
 
-fn account_user_param<'a>(
+pub fn account_user_param<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
 ) -> Result<&'a str, ResponseError> {
@@ -625,6 +625,13 @@ pub fn db_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
 ) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
+    db_set_password_params(params, passwd_path)
+}
+
+pub fn db_set_password_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(DbIdentity<'a>, &'a str), ResponseError> {
     let password = params
         .get("password")
         .filter(|_| params.len() == 4)
@@ -635,6 +642,13 @@ pub fn db_create_params<'a>(
     let identity = db_identity(params, passwd_path)?;
     db_password(password)?;
     Ok((identity, password))
+}
+
+pub fn db_list_params<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<&'a str, ResponseError> {
+    account_state_params(params, passwd_path)
 }
 
 pub fn db_delete_params<'a>(
