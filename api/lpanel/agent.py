@@ -12,6 +12,7 @@ from pydantic import JsonValue
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _CONNECT_RETRY_INTERVAL = 0.05
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
 class AgentError(Exception):

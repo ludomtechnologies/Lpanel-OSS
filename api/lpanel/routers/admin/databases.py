@@ -10,6 +10,7 @@ from lpanel.agent import (
     AgentConflictError,
     AgentConnectionError,
     AgentError,
+    AgentInternalError,
     AgentNotFoundError,
     AgentTimeoutError,
     AgentValidationError,
@@ -59,6 +60,7 @@ class DatabaseView(BaseModel):
     name: str
     db_user: str
     pending_action: databases.Action | None
+    password_reset_required: bool
     created_at: datetime
 
 
@@ -97,6 +99,15 @@ def database_errors() -> Iterator[None]:
         raise HTTPException(503, "The agent is unavailable.") from None
     except AgentTimeoutError:
         raise HTTPException(504, "The agent call timed out.") from None
+    except AgentInternalError as error:
+        if error.message in {
+            "request timed out",
+            "request timed out; database creation recovery is pending",
+        }:
+            raise HTTPException(504, "The agent call timed out.") from None
+        raise HTTPException(
+            502, "The agent could not complete the database operation."
+        ) from None
     except AgentError:
         raise HTTPException(
             502, "The agent could not complete the database operation."

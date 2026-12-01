@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -6,10 +7,10 @@ from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
 
-from idna import IDNAError, uts46_remap
+from idna import IDNAError
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
 
@@ -25,11 +26,11 @@ from lpanel.agent import (
 )
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import Account, Certificate, Site, SiteIdSequence
+from lpanel.models import Account, Certificate, Site, SiteIdSequence, SiteName
 from lpanel.services import accounts
 from lpanel.services.audit import audit
+from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
 
-_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _PHP_VERSION = re.compile(r"[0-9]+\.[0-9]+")
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
@@ -71,67 +72,16 @@ def get(db: Session, site_id: int) -> Site:
     return site
 
 
-def _domain_key(value: str) -> str:
-    # Use the same non-transitional mapping as the agent for namespace lookups.
-    # The agent also validates IDNA context rules before applying any changes.
-    mapped = uts46_remap(value, std3_rules=True, transitional=False)
-    labels = [
-        label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii")
-        for label in mapped.split(".")
-    ]
-    name = ".".join(labels)
-    if (
-        len(name) > 253
-        or len(labels) < 2
-        or any(not _DNS_LABEL.fullmatch(label) for label in labels)
-        or _is_ipv4(labels)
-    ):
-        raise ValueError("Invalid DNS name.")
-    return name
-
-
-def _is_ipv4(labels: list[str]) -> bool:
-    if len(labels) > 4:
-        return False
-    for index, label in enumerate(labels):
-        if label.startswith("0x"):
-            digits, base, pattern = label[2:] or "0", 16, r"[0-9a-f]+"
-        elif label.startswith("0"):
-            digits, base, pattern = label, 8, r"[0-7]+"
-        else:
-            digits, base, pattern = label, 10, r"[0-9]+"
-        limit = (
-            (2**32 - 1) >> (8 * (len(labels) - 1)) if index == len(labels) - 1 else 255
-        )
-        if not re.fullmatch(pattern, digits) or int(digits, base) > limit:
-            return False
-    return True
-
-
 def _domain(value: str) -> str:
     try:
-        return _domain_key(value)
+        return domain_key(value)
     except (IDNAError, ValueError):
         raise SiteValidationError("Invalid hosted domain or alias.") from None
 
 
-def _stored_name(value: str) -> str:
-    # Include existing names even if they were stored by older code without
-    # normalization or use nginx's wildcard notation.
-    wildcard = "*." if value.startswith("*.") else "." if value.startswith(".") else ""
-    trailing = ".*" if value.endswith(".*") else ""
-    value = value[len(wildcard) :].rstrip(".")
-    if trailing:
-        value = value.removesuffix(trailing)
-    try:
-        return wildcard + _domain_key(value) + trailing
-    except (IDNAError, ValueError):
-        return wildcard + value.lower() + trailing
-
-
 def _check_system_names(names: set[str], settings: Settings) -> None:
     reserved = {
-        _stored_name(domain)
+        stored_name(domain)
         for domain in (
             settings.admin_domain,
             settings.panel_domain,
@@ -142,7 +92,7 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         if domain
     }
     if settings.landing_domain:
-        reserved.add("www." + _stored_name(settings.landing_domain))
+        reserved.add("www." + stored_name(settings.landing_domain))
     if names & reserved:
         raise SiteValidationError("Domain or alias is reserved for the panel.")
 
@@ -160,42 +110,40 @@ def _check_names(
     if len(names) != 1 + len(aliases):
         raise SiteValidationError("The domain and aliases must be distinct.")
     _check_system_names(names, settings)
-    query = select(Site, Account.owner_user_id).join(
-        Account, Site.account_id == Account.id
-    )
+    query = select(SiteName.name).limit(1)
     if site_id is not None:
-        query = query.where(Site.id != site_id)
-    for existing, owner_id in db.execute(query):
-        existing_names = [existing.domain, *existing.aliases]
-        pending = (existing.pending_operation or {}).get("aliases")
-        if isinstance(pending, list):
-            existing_names.extend(alias for alias in pending if isinstance(alias, str))
-        for value in existing_names:
-            other = _stored_name(value)
-            if other in names:
-                raise SiteConflict("Domain or alias is already in use.")
-            if other.startswith(("*.", ".")):
-                suffix = other.removeprefix("*").removeprefix(".")
-                if any(
-                    name.endswith("." + suffix)
-                    or (other.startswith(".") and name == suffix)
-                    for name in names
-                ):
-                    raise SiteConflict(
-                        "Domain or alias is already covered by a hosted wildcard."
-                    )
-            elif other.endswith(".*"):
-                if any(name.startswith(other[:-1]) for name in names):
-                    raise SiteConflict(
-                        "Domain or alias is already covered by a hosted wildcard."
-                    )
-            elif owner_id != account.owner_user_id and any(
-                name.endswith("." + other) or other.endswith("." + name)
-                for name in names
-            ):
-                raise SiteConflict(
-                    "Domain or alias overlaps a different client's hosted name."
-                )
+        query = query.where(SiteName.site_id != site_id)
+
+    if db.scalar(query.where(_indexed_names("name", names))) is not None:
+        raise SiteConflict("Domain or alias is already in use.")
+
+    suffixes: set[str] = set()
+    wildcards: set[str] = set()
+    for name in names:
+        parts = list(proper_suffixes(name))
+        suffixes.update(parts)
+        wildcards.update(wildcard_keys(name, parts))
+    if db.scalar(query.where(_indexed_names("wildcard", wildcards))) is not None:
+        raise SiteConflict("Domain or alias is already covered by a hosted wildcard.")
+
+    # Two indexed ranges skip matches owned by this client, even when many
+    # of their sites share the same suffix.
+    owner_id = account.owner_user_id
+    for kind, keys in (("name", suffixes), ("descendant", names)):
+        overlap = query.where(_indexed_names(kind, keys))
+        if (
+            db.scalar(overlap.where(SiteName.owner_user_id < owner_id)) is not None
+            or db.scalar(overlap.where(SiteName.owner_user_id > owner_id)) is not None
+        ):
+            raise SiteConflict(
+                "Domain or alias overlaps a different client's hosted name."
+            )
+
+
+def _indexed_names(kind: str, names: set[str]) -> ColumnElement[bool]:
+    # A single bound JSON array avoids SQLite's parameter limit on large lists.
+    requested = func.json_each(json.dumps(list(names))).table_valued("value")
+    return (SiteName.kind == kind) & SiteName.name.in_(select(requested.c.value))
 
 
 def _next_id(db: Session) -> int:
@@ -682,7 +630,7 @@ def _matches_configuration(
         # Legacy nginx names such as wildcards can also match literally.
         return all(
             isinstance(expected, str)
-            and (expected == reported or _domain_key(expected) == _domain_key(reported))
+            and (expected == reported or domain_key(expected) == domain_key(reported))
             for expected, reported in zip(aliases, observed.aliases, strict=True)
         )
     except (IDNAError, ValueError):

@@ -776,7 +776,9 @@ async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
     let (_root, fs) = state_dir();
     let mut unmanaged = FakeSession::provisioned();
     for id in [None, Some(REQUEST_ID)] {
-        let error = reconcile(&fs, &mut unmanaged, &DB, id).await.unwrap_err();
+        let error = reconcile(&fs, &mut unmanaged, &DB, id, deadline())
+            .await
+            .unwrap_err();
         assert!(matches!(error.code, ErrorCode::Conflict));
     }
     let error = create_database(
@@ -804,12 +806,12 @@ async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
     .await
     .unwrap();
     assert!(
-        reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+        reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID), deadline())
             .await
             .unwrap()
     );
     let wrong_id = "00000000000000000000000000000000";
-    let error = reconcile(&fs, &mut managed, &DB, Some(wrong_id))
+    let error = reconcile(&fs, &mut managed, &DB, Some(wrong_id), deadline())
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
@@ -826,13 +828,13 @@ async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
     assert!(matches!(error.code, ErrorCode::Conflict));
 
     managed.login = false;
-    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID), deadline())
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
     managed.login = true;
     managed.grants.insert(("alice_app", "alice\\_other"));
-    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+    let error = reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID), deadline())
         .await
         .unwrap_err();
     assert!(matches!(error.code, ErrorCode::Conflict));
@@ -843,7 +845,7 @@ async fn reconcile_requires_a_receipt_and_a_complete_exclusive_pair() {
         .unwrap();
     assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
     assert!(
-        !reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID))
+        !reconcile(&fs, &mut managed, &DB, Some(REQUEST_ID), deadline())
             .await
             .unwrap()
     );
@@ -881,6 +883,69 @@ async fn reconcile_clears_rolled_back_creation_as_absent() {
         json!({"name": DB.name, "db_user": DB.db_user, "created": false})
     );
     assert!(!session.login && !session.schema && session.grants.is_empty());
+    assert!(Pending::load(&fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reconcile_removes_a_proven_login_whose_schema_was_dropped() {
+    for interrupted_before_receipt in [false, true] {
+        let (_root, fs) = state_dir();
+        let mut session = FakeSession {
+            schema: false,
+            active_sessions: 1,
+            ..FakeSession::provisioned()
+        };
+        let mut pending = Pending::create(&DB, Some(REQUEST_ID)).unwrap();
+        pending.phase = Phase::CreateReady;
+        if interrupted_before_receipt {
+            pending.store(&fs).unwrap();
+        } else {
+            pending.store_receipt(&fs).unwrap();
+        }
+
+        for _ in 0..2 {
+            let result = run_request(
+                &fs,
+                &mut session,
+                "alice",
+                Request::Reconcile(Names::from(DB), Some(REQUEST_ID.to_owned())),
+                deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                json!({"name": DB.name, "db_user": DB.db_user, "created": false})
+            );
+        }
+        assert_eq!(session.statements, [LOCK_USER, KILL_USER, DROP_USER]);
+        assert!(!session.login && !session.schema && session.grants.is_empty());
+        assert!(Pending::load(&fs, "alice").unwrap().is_none());
+        assert!(!journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn reconcile_adopts_a_schema_restored_before_the_login_was_drained() {
+    let (_root, fs) = state_dir();
+    Pending::create(&DB, Some(REQUEST_ID))
+        .unwrap()
+        .store_receipt(&fs)
+        .unwrap();
+    let mut session = FakeSession {
+        schema: false,
+        recreate_on_kill: true,
+        active_sessions: 1,
+        ..FakeSession::provisioned()
+    };
+    assert!(
+        reconcile(&fs, &mut session, &DB, Some(REQUEST_ID), deadline())
+            .await
+            .unwrap()
+    );
+    assert_eq!(session.statements, [LOCK_USER, KILL_USER, UNLOCK]);
+    assert!(session.login && session.schema && !session.locked);
+    assert!(journal::matches_receipt(&fs, &DB, REQUEST_ID).unwrap());
     assert!(Pending::load(&fs, "alice").unwrap().is_none());
 }
 

@@ -13,6 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import (
+    BOOT_ID_PATH,
     AgentClient,
     AgentConflictError,
     AgentError,
@@ -26,7 +27,6 @@ from lpanel.services import accounts
 from lpanel.services.audit import audit
 
 _SUFFIX = re.compile(r"[a-z0-9]{1,16}")
-_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 Action = Literal["create", "delete", "set_password"]
 
 
@@ -97,7 +97,7 @@ def _record_operation(
     request_id: str | None = None,
 ) -> None:
     previous = database.pending_operation
-    boot_id = _BOOT_ID.read_text().strip()
+    boot_id = BOOT_ID_PATH.read_text().strip()
     now = monotonic_ns()
     if previous is not None:
         previous_action = previous.get("action")
@@ -313,7 +313,7 @@ def reconcile(
             account = accounts.get(db, account_id)
             accounts.require_available(account)
             now = monotonic_ns()
-            _require_settled(pending, _BOOT_ID.read_text().strip(), now)
+            _require_settled(pending, BOOT_ID_PATH.read_text().strip(), now)
             pair = {"name": database.name, "db_user": database.db_user}
             params: dict[str, JsonValue] = {
                 "user": account.username,
@@ -345,6 +345,9 @@ def reconcile(
             )
             if created:
                 database.pending_operation = None
+                # Reconciliation proves provisioning; it never verifies or returns
+                # the credential. A successful rotation clears this requirement.
+                database.password_reset_required = True
                 return database
             db.delete(database)
             return None
@@ -396,10 +399,6 @@ def set_password(
             database = get(db, database_id)
             account = accounts.get(db, account_id)
             accounts.require_available(account)
-            if account.status == "suspended":
-                raise DatabaseConflict(
-                    "Reactivate the account to reset the database password."
-                )
             username = account.username
             previous = database.pending_operation
             _record_operation(database, "set_password", agent)
@@ -417,5 +416,6 @@ def set_password(
 
         with write_transaction(db):
             database.pending_operation = None
+            database.password_reset_required = False
             _audit(db, database, "set_password", user_id, ip)
         return database, password if generated else None

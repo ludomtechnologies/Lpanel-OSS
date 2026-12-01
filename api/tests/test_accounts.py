@@ -16,7 +16,16 @@ from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config
 from lpanel.main import create_app
 from lpanel.middleware import ACCOUNT_BODY_LIMIT
-from lpanel.models import Account, AuditLog, Database, Job, Plan, Site, User
+from lpanel.models import (
+    Account,
+    AuditLog,
+    Database,
+    Job,
+    PendingAccountCreate,
+    Plan,
+    Site,
+    User,
+)
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth
@@ -684,3 +693,74 @@ def test_account_validation_and_concurrent_create(
             "account.create_requested",
             "account.create",
         ]
+
+
+@pytest.mark.parametrize("legacy_intent", [False, True])
+def test_account_create_retry_preserves_owner_and_quota(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, legacy_intent: bool
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(
+            User(
+                id=3,
+                email="other@example.test",
+                name="Other",
+                role="client",
+                password_hash="unused",
+            )
+        )
+
+    if legacy_intent:
+        with engine.begin() as connection:
+            config = migration_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0008")
+            connection.exec_driver_sql(
+                """
+                INSERT INTO audit_log (action, target, details)
+                VALUES ('account.create_requested', 'account:1',
+                        '{"username":"tenant","owner_user_id":2,"plan_id":1}')
+                """
+            )
+            connection.exec_driver_sql("UPDATE account_id_sequence SET last_id = 1")
+        migrate(settings.db_url)
+    else:
+        # The fake consumes the request and disconnects before sending a reply.
+        fake_agent.queue_response(b"")
+    fake_agent.queue_result({"user": "tenant", "disk_mb": 512, "quota_enforced": False})
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            if not legacy_intent:
+                async with browser(settings) as client:
+                    assert (
+                        await client.post(ACCOUNTS, json=ACCOUNT)
+                    ).status_code == 503
+            with Session(engine) as db, db.begin():
+                intent = db.get(PendingAccountCreate, "tenant")
+                assert intent is not None
+                assert (
+                    intent.account_id,
+                    intent.owner_user_id,
+                    intent.plan_id,
+                    intent.disk_mb,
+                ) == (1, 2, 1, 512)
+                plan = db.get(Plan, 1)
+                assert plan is not None
+                plan.disk_mb = 2048
+            async with browser(settings) as client:
+                for change in ({"owner_user_id": 3}, {"plan_id": 2}):
+                    response = await client.post(ACCOUNTS, json=ACCOUNT | change)
+                    assert response.status_code == 409
+                assert (await client.get(ACCOUNTS)).json() == []
+                response = await client.post(ACCOUNTS, json=ACCOUNT)
+                assert response.status_code == 201
+                assert response.json()["owner_user_id"] == 2
+                assert response.json()["id"] == 1
+
+    asyncio.run(exercise())
+    assert [call["params"] for call in fake_agent.calls] == [
+        {"user": "tenant", "disk_mb": 512}
+    ] * (1 if legacy_intent else 2)
+    with Session(engine) as db:
+        assert db.get(PendingAccountCreate, "tenant") is None

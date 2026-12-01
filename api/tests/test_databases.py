@@ -12,14 +12,15 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
+from lpanel.agent import BOOT_ID_PATH
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
 from lpanel.main import create_app
 from lpanel.middleware import DATABASE_BODY_LIMIT
-from lpanel.models import AuditLog, Database
+from lpanel.models import Account, AuditLog, Database
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, databases
+from lpanel.services import accounts, auth, databases
 
 DATABASES = "/api/admin/databases"
 PAIR = {"name": "tenant_store", "db_user": "tenant_app"}
@@ -137,6 +138,7 @@ def test_database_lifecycle(
                 **CREATE,
                 "id": database_id,
                 "pending_action": None,
+                "password_reset_required": False,
                 "created_at": database["created_at"],
             }
             assert (await client.get(path)).json() == database
@@ -400,10 +402,15 @@ def test_reconcile_interrupted_create_without_the_original_password(
                 response = await client.post(f"{path}/reconcile")
                 assert response.status_code == 200, response.text
                 assert response.json()["pending_action"] is None
+                assert response.json()["password_reset_required"] is True
                 assert "password" not in response.json()
+                assert (await client.get(path)).json()[
+                    "password_reset_required"
+                ] is True
 
                 response = await client.post(f"{path}/reset-password")
                 assert response.status_code == 200, response.text
+                assert response.json()["password_reset_required"] is False
                 assert (
                     response.json()["password"]
                     != fake_agent.calls[0]["params"]["password"]
@@ -466,7 +473,6 @@ def test_delete_pending_creation_unblocks_account_deletion(
             rows = (await client.get(DATABASES)).json()
             path = f"{DATABASES}/{rows[-1]['id']}"
 
-            assert (await client.delete(account)).status_code == 409
             assert (await client.delete(path)).status_code == 409
             assert len(fake_agent.calls) == 1
 
@@ -478,7 +484,6 @@ def test_delete_pending_creation_unblocks_account_deletion(
             assert (await client.get(path)).json()["pending_action"] == "delete"
             assert (await client.post(DATABASES, json=body)).status_code == 409
             assert (await client.delete(path)).status_code == 409
-            assert (await client.delete(account)).status_code == 409
             assert len(fake_agent.calls) == 3
 
             now += 1_000_000_000
@@ -559,3 +564,159 @@ def test_pre_dispatch_timeout_drops_new_reservation(
     assert not fake_agent.calls
     with Session(engine) as db:
         assert db.scalar(select(AuditLog.action)) == "db.create_requested"
+
+
+def test_admin_can_rotate_database_password_while_suspended(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, write_transaction(db):
+        account = db.get(Account, 1)
+        assert account is not None
+        account.status = "suspended"
+        row = Database(account_id=1, **PAIR, password_reset_required=True)
+        db.add(row)
+        db.flush()
+        path = f"{DATABASES}/{row.id}/reset-password"
+    fake_agent.queue_result(PAIR)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(path, json={"password": PASSWORD})
+            assert response.status_code == 200, response.text
+            assert response.json()["password_reset_required"] is False
+
+            with Session(engine) as db, write_transaction(db):
+                account = db.get(Account, 1)
+                assert account is not None and account.status == "suspended"
+                account.deletion_pending = True
+            assert (
+                await client.post(path, json={"password": PASSWORD})
+            ).status_code == 409
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["db.set_password"]
+
+
+@pytest.mark.parametrize("action", ["create", "delete"])
+def test_account_deletion_cleans_up_uncertain_database_creation(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, action: str
+) -> None:
+    with Session(engine) as db, write_transaction(db):
+        row = Database(
+            account_id=1,
+            **PAIR,
+            pending_operation={"action": action, "request_id": "b" * 32},
+        )
+        db.add(row)
+        db.flush()
+        path = f"{DATABASES}/{row.id}"
+    fake_agent.queue_response(b"")
+    fake_agent.queue_result({"user": "tenant", "deleted": True})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            account = "/api/admin/accounts/1"
+            assert (await client.delete(account)).status_code == 503
+            assert (await client.get(account)).json()["status"] == "deleting"
+            assert (await client.get(path)).json()["pending_action"] == action
+
+            assert (await client.delete(account)).status_code == 204
+            assert (await client.get(account)).status_code == 404
+            assert (await client.get(path)).status_code == 404
+            assert (await client.get(DATABASES + "/12")).status_code == 200
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["account.delete"] * 2
+
+
+def test_account_deletion_fences_late_database_creates_before_username_reuse(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100
+    cutoff = 200
+    monkeypatch.setattr(accounts, "monotonic_ns", lambda: now)
+    with Session(engine) as db, write_transaction(db):
+        db.add(
+            Database(
+                account_id=1,
+                **PAIR,
+                pending_operation={
+                    "action": "create",
+                    "boot_id": BOOT_ID_PATH.read_text().strip(),
+                    "deadline_ns": cutoff,
+                    "request_id": "b" * 32,
+                },
+            )
+        )
+    fake_agent.queue_result({"user": "tenant", "deleted": True})
+    fake_agent.queue_result({"user": "tenant", "disk_mb": 512})
+
+    async def exercise() -> None:
+        nonlocal now
+        create = {"owner_user_id": 3, "plan_id": 1, "username": "tenant"}
+        async with fake_agent.serve(), browser(settings) as client:
+            assert (await client.delete("/api/admin/accounts/1")).status_code == 204
+            assert (
+                await client.post("/api/admin/accounts", json=create)
+            ).status_code == 409
+            now = cutoff
+            assert (
+                await client.post("/api/admin/accounts", json=create)
+            ).status_code == 201
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "account.delete",
+        "account.create",
+    ]
+
+
+def test_reconcile_orphaned_login_clears_pending_database_after_agent_cleanup(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, write_transaction(db):
+        row = Database(
+            account_id=1,
+            **PAIR,
+            pending_operation={"action": "create", "request_id": "b" * 32},
+        )
+        db.add(row)
+        db.flush()
+        path = f"{DATABASES}/{row.id}"
+    fake_agent.queue_result({**PAIR, "created": False})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(f"{path}/reconcile")
+            assert response.status_code == 200 and response.json() is None
+            assert (await client.get(path)).status_code == 404
+
+    asyncio.run(exercise())
+    assert fake_agent.calls[0]["op"] == "db.reconcile"
+    assert fake_agent.calls[0]["params"]["request_id"] == "b" * 32
+
+
+@pytest.mark.parametrize(
+    ("message", "status"),
+    [
+        ("request timed out", 504),
+        ("request timed out; database creation recovery is pending", 504),
+        ("database recovery state unavailable", 502),
+    ],
+)
+def test_agent_side_deadline_maps_to_gateway_timeout(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, message: str, status: int
+) -> None:
+    fake_agent.queue_error("internal", message)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(DATABASES, json=CREATE)
+            assert response.status_code == status
+            rows = (await client.get(DATABASES)).json()
+            assert rows[-1]["pending_action"] == "create"
+
+    asyncio.run(exercise())

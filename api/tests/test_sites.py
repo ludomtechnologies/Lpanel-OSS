@@ -3,8 +3,10 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 
 import pytest
+from alembic import command
 from conftest import AgentCall, FakeAgent
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import JsonValue
@@ -12,7 +14,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate
+from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
 from lpanel.main import create_app
 from lpanel.models import Account, AuditLog, Certificate, Plan, Site, User
 from lpanel.models import Session as LoginSession
@@ -604,6 +606,68 @@ def test_reconcile_keeps_pending_php_change_when_aliases_do_not_match(
             db.scalar(select(AuditLog).where(AuditLog.action == "site.reconcile"))
             is None
         )
+
+
+def test_namespace_check_scales_to_thousands_of_aliases(
+    settings: Settings, engine: Engine
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(
+            Site(
+                account_id=2,
+                domain="old.example",
+                aliases=[f"alias-{i}.old.example" for i in range(5_000)],
+                php_version="8.3",
+            )
+        )
+    names = [f"alias-{i}.new.example" for i in range(5_000)]
+    with Session(engine) as db, write_transaction(db):
+        account = db.get(Account, 1)
+        assert account is not None
+        start = perf_counter()
+        sites._check_names(db, account, "new.example", names, settings)
+        elapsed = perf_counter() - start
+        assert elapsed < 0.5, f"Namespace check under write lock took {elapsed:.3f}s"
+
+
+def test_site_namespace_migration_indexes_live_and_pending_names(
+    settings: Settings, engine: Engine
+) -> None:
+    with engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0009")
+        connection.exec_driver_sql(
+            """
+            INSERT INTO sites (id, account_id, domain, aliases, php_version, pending_operation)
+            VALUES (
+                1, 2, 'Bücher.example', '[".legacy.example", "deep.child.example"]', '8.3',
+                '{"action":"set_aliases","aliases":["Pending.example"]}'
+            )
+            """
+        )
+    migrate(settings.db_url)
+
+    with Session(engine) as db, write_transaction(db):
+        account = db.get(Account, 1)
+        assert account is not None
+        for domain in (
+            "xn--bcher-kva.example",
+            "legacy.example",
+            "deep.legacy.example",
+            "child.example",
+            "pending.example",
+        ):
+            with pytest.raises(sites.SiteConflict):
+                sites._check_names(db, account, domain, [], settings)
+        site = db.get(Site, 1)
+        assert site is not None
+        site.pending_operation = None
+        db.flush()
+        sites._check_names(db, account, "pending.example", [], settings)
+        db.delete(site)
+        db.flush()
+        sites._check_names(db, account, "legacy.example", [], settings)
 
 
 def test_site_routes_require_admin_host_role_and_csrf(

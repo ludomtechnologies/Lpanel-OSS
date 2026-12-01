@@ -261,7 +261,7 @@ async fn run_request(
         }
         Request::Reconcile(db, id) => {
             check_deadline(deadline)?;
-            let created = reconcile(fs, session, &db.identity(), id.as_deref()).await?;
+            let created = reconcile(fs, session, &db.identity(), id.as_deref(), deadline).await?;
             Ok(json!({"name": db.name, "db_user": db.db_user, "created": created}))
         }
     }
@@ -347,15 +347,23 @@ async fn recover_pending(
         Phase::CreateLogin | Phase::DeleteLogin => remove_login_and_schema(session, &db).await?,
         Phase::CreateReady => {
             check_effective_grants(session, &db).await?;
-            if is_paired(session, &db).await? && login_exists(session, &db).await? {
-                if schema_exists(session, &db).await? {
+            let schema = schema_exists(session, &db).await?;
+            let login = login_exists(session, &db).await?;
+            if login && is_paired(session, &db).await? {
+                if schema {
                     return finish_create(fs, session, &pending).await;
                 }
-                // The receipt precedes unlock. If the schema vanished after
-                // unlock, keep the receipt so an explicit delete can clean up.
+                // A missing schema must never trigger unlock. The durable
+                // create journal proves the orphan's origin even when its
+                // original receipt write was interrupted.
+                pending.store_receipt(fs)?;
+                return pending.clear(fs);
+            }
+            if !schema && !login && !has_grant(session, &grants_for_pair(&db)).await? {
                 if journal::matches_receipt(fs, &db, pending.lock())? {
-                    return pending.clear(fs);
+                    journal::clear_receipt(fs, db.name)?;
                 }
+                return pending.clear(fs);
             }
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
@@ -388,25 +396,63 @@ async fn reconcile(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
     request_id: Option<&str>,
+    deadline: Instant,
 ) -> Result<bool, ResponseError> {
     check_effective_grants(session, db).await?;
     let schema = schema_exists(session, db).await?;
     let login = login_exists(session, db).await?;
+    let receipt_matches = match request_id {
+        Some(id) => journal::matches_receipt(fs, db, id)?,
+        None => false,
+    };
     if !schema && !login && !has_grant(session, &grants_for_pair(db)).await? {
+        if receipt_matches {
+            journal::clear_receipt(fs, db.name)?;
+        }
         return Ok(false);
     }
     if let Some(id) = request_id
-        && schema
         && login
-        && journal::matches_receipt(fs, db, id)?
+        && receipt_matches
         && is_paired(session, db).await?
     {
-        return Ok(true);
+        if schema {
+            return Ok(true);
+        }
+        return reconcile_orphaned_login(fs, session, db, id, deadline).await;
     }
     Err(ResponseError::new(
         ErrorCode::Conflict,
         "database and login do not match the original provisioning request",
     ))
+}
+
+async fn reconcile_orphaned_login(
+    fs: &FsRoot,
+    session: &mut impl SqlSession,
+    db: &DbIdentity<'_>,
+    request_id: &str,
+    deadline: Instant,
+) -> Result<bool, ResponseError> {
+    let mut pending = Pending::create(db, Some(request_id))?;
+    lock_operation(session, pending.lock()).await?;
+    check_deadline(deadline)?;
+    // Preserve the original provisioning proof and fence in-flight SQL if a
+    // connection drops after locking or removing the login.
+    pending.phase = Phase::CreateReady;
+    pending.store(fs)?;
+    lock_login(session, db.db_user).await?;
+    drain_sessions(session, db.db_user).await?;
+    if schema_exists(session, db).await? {
+        // An existing tenant session may have restored the schema before it
+        // was drained. Adopt that pair and restore login access.
+        finish_create(fs, session, &pending).await?;
+        return Ok(true);
+    }
+    drop_login(session, db.db_user).await?;
+    journal::clear_receipt(fs, db.name)?;
+    pending.clear(fs)?;
+    Ok(false)
 }
 
 async fn create_database(

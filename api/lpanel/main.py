@@ -35,7 +35,7 @@ def create_app(
         stop = asyncio.Event()
         worker = asyncio.create_task(run_worker(engine, database_path, handlers, stop))
         mail_worker = asyncio.create_task(
-            mailer.run_worker(engine, database_path, settings, stop)
+            mailer.supervise_worker(engine, database_path, settings, stop)
         )
         try:
             yield

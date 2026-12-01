@@ -5,19 +5,32 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic_ns
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
 
 from lpanel.agent import (
+    BOOT_ID_PATH,
     AgentAccountDeleteRefusedError,
     AgentClient,
+    AgentError,
     AgentNotFoundError,
     AgentProtocolError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Account, AccountIdSequence, Database, Plan, Site, User
+from lpanel.models import (
+    Account,
+    AccountCreateFence,
+    AccountIdSequence,
+    Database,
+    PendingAccountCreate,
+    Plan,
+    Site,
+    User,
+)
 from lpanel.services.audit import audit
 
 
@@ -116,6 +129,26 @@ def create(
 ) -> Account:
     with _account_lock(database_path, username):
         with write_transaction(db):
+            fence = db.get(AccountCreateFence, username)
+            if fence is not None:
+                if (
+                    fence.boot_id == BOOT_ID_PATH.read_text().strip()
+                    and monotonic_ns() < fence.deadline_ns
+                ):
+                    raise AccountConflict(
+                        "A database request for this username may still be in flight. "
+                        "Retry account creation shortly."
+                    )
+                db.delete(fence)
+            pending = db.get(PendingAccountCreate, username)
+            new_intent = pending is None
+            if pending is not None and (owner_user_id, plan_id) != (
+                pending.owner_user_id,
+                pending.plan_id,
+            ):
+                raise AccountConflict(
+                    "Retry account creation with the original owner and plan."
+                )
             if (
                 db.scalar(
                     select(User.id).where(
@@ -127,22 +160,33 @@ def create(
                 raise AccountValidationError(
                     "Account owner must be an existing client."
                 )
-            disk_mb = _get_plan(db, plan_id).disk_mb
-            if not 1 <= disk_mb <= 2**32 - 1:
-                raise AccountValidationError(
-                    "Plan disk quota must be 1–4,294,967,295 MiB."
-                )
             if (
                 db.scalar(select(Account.id).where(Account.username == username))
                 is not None
             ):
                 raise AccountConflict("Account username already exists.")
 
-            account_id = _next_account_id(db)
+            if pending is None:
+                disk_mb = _get_plan(db, plan_id).disk_mb
+                if not 1 <= disk_mb <= 2**32 - 1:
+                    raise AccountValidationError(
+                        "Plan disk quota must be 1–4,294,967,295 MiB."
+                    )
+                pending = PendingAccountCreate(
+                    username=username,
+                    account_id=_next_account_id(db),
+                    owner_user_id=owner_user_id,
+                    plan_id=plan_id,
+                    disk_mb=disk_mb,
+                )
+                db.add(pending)
+            account_id = pending.account_id
+            disk_mb = pending.disk_mb
             details = {
                 "username": username,
                 "owner_user_id": owner_user_id,
                 "plan_id": plan_id,
+                "disk_mb": disk_mb,
             }
             audit(
                 db,
@@ -153,18 +197,27 @@ def create(
                 details=details,
             )
 
-        asyncio.run(
-            agent.call("account.create", {"user": username, "disk_mb": disk_mb})
-        )
+        try:
+            result = asyncio.run(
+                agent.call("account.create", {"user": username, "disk_mb": disk_mb})
+            )
+        except AgentError as error:
+            if new_intent and error.before_dispatch:
+                with write_transaction(db):
+                    db.delete(pending)
+            raise
+        if not isinstance(result, dict) or result.get("user") != username:
+            raise AgentProtocolError("Agent did not confirm account creation.")
 
         with write_transaction(db):
             account = Account(
                 id=account_id,
-                owner_user_id=owner_user_id,
-                plan_id=plan_id,
-                username=username,
+                owner_user_id=pending.owner_user_id,
+                plan_id=pending.plan_id,
+                username=pending.username,
             )
             db.add(account)
+            db.delete(pending)
             audit(
                 db,
                 "account.create",
@@ -212,6 +265,14 @@ def delete(
     user_id: int,
     ip: str,
 ) -> None:
+    pending_action = Database.pending_operation["action"].as_string()
+    unconfirmed_create = or_(
+        pending_action == "create",
+        and_(
+            pending_action == "delete",
+            Database.pending_operation["request_id"].as_string().is_not(None),
+        ),
+    )
     with lock_existing(db, database_path, account_id):
         with write_transaction(db):
             account = get(db, account_id)
@@ -220,7 +281,10 @@ def delete(
                 is not None
                 or db.scalar(
                     select(Database.id)
-                    .where(Database.account_id == account_id)
+                    .where(
+                        Database.account_id == account_id,
+                        ~func.coalesce(unconfirmed_create, False),
+                    )
                     .limit(1)
                 )
                 is not None
@@ -259,6 +323,31 @@ def delete(
                 raise AgentProtocolError("Agent did not confirm account deletion.")
 
         with write_transaction(db):
+            # account.delete owns the whole agent database namespace. Keep
+            # uncertain reservations until the agent confirms that cleanup.
+            boot_id = BOOT_ID_PATH.read_text().strip()
+            last_dispatch = db.scalar(
+                select(
+                    func.max(Database.pending_operation["deadline_ns"].as_integer())
+                ).where(
+                    Database.account_id == account_id,
+                    pending_action == "create",
+                    Database.pending_operation["boot_id"].as_string() == boot_id,
+                )
+            )
+            if last_dispatch is not None and monotonic_ns() < last_dispatch:
+                # Delayed db.create requests identify the account by username.
+                # Keep them from reaching a replacement account after deletion.
+                db.add(
+                    AccountCreateFence(
+                        username=username, boot_id=boot_id, deadline_ns=last_dispatch
+                    )
+                )
+            db.execute(
+                sql_delete(Database).where(
+                    Database.account_id == account_id, unconfirmed_create
+                )
+            )
             db.delete(get(db, account_id))
             audit(
                 db,
