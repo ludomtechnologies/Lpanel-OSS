@@ -938,6 +938,17 @@ impl FsRoot {
 
     /// A planner can hold the configuration lock without creating or replaying journals.
     pub(crate) fn lock_configuration_for_read(&self) -> io::Result<Option<Flock<File>>> {
+        self.lock_configuration_for_inspection(|_| false)
+    }
+
+    pub(crate) fn lock_configuration_for_schedule(&self) -> io::Result<Option<Flock<File>>> {
+        self.lock_configuration_for_inspection(|path| crate::config_txn::is_queue_drain(self, path))
+    }
+
+    fn lock_configuration_for_inspection(
+        &self,
+        readable_journal: impl FnOnce(&Path) -> bool,
+    ) -> io::Result<Option<Flock<File>>> {
         let directory = match self.trusted_directory(Path::new(JOURNAL_DIR)) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -946,7 +957,9 @@ impl FsRoot {
         check_directory(&directory, 0o077)?;
         let lock = Flock::lock(directory, FlockArg::LockSharedNonblock)
             .map_err(|(_, error)| io::Error::from(error))?;
-        if !Self::journal_entries(&lock)?.is_empty() {
+        let journals = Self::journal_entries(&lock)?;
+        if !(journals.is_empty() || matches!(journals.as_slice(), [path] if readable_journal(path)))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "configuration recovery is pending",

@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     env, fs,
     io::{self, BufRead, BufReader},
     path::Path,
@@ -14,11 +15,14 @@ const RESERVED_USERS: &[&str] = &[
     "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",
 ];
 const LANDING_DOMAIN: &str = "LPANEL_LANDING_DOMAIN";
-const REQUIRED_SYSTEM_DOMAIN_VARS: &[&str] =
-    &["LPANEL_PANEL_DOMAIN", "LPANEL_MAIL_HOST", LANDING_DOMAIN];
 // Older installs serve admin on the panel domain. Only author installs have an account portal.
-const OPTIONAL_SYSTEM_DOMAIN_VARS: &[&str] =
-    &["LPANEL_ADMIN_DOMAIN", "LPANEL_ACCOUNT_PORTAL_DOMAIN"];
+const SYSTEM_DOMAIN_VARS: [(&str, bool); 5] = [
+    ("LPANEL_PANEL_DOMAIN", true),
+    ("LPANEL_MAIL_HOST", true),
+    (LANDING_DOMAIN, true),
+    ("LPANEL_ADMIN_DOMAIN", false),
+    ("LPANEL_ACCOUNT_PORTAL_DOMAIN", false),
+];
 
 pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
     empty_params(params, "system.ping requires an empty params object")
@@ -223,6 +227,26 @@ pub struct AppInstallParams {
     pub admin_user: String,
     pub admin_email: String,
     pub locale: String,
+    #[serde(default)]
+    pub queue_worker: bool,
+    pub queue_limits: Option<AppQueueLimits>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppQueueLimits {
+    pub memory_mb: u32,
+    pub cpu_percent: u32,
+    pub tasks_max: u32,
+}
+
+impl AppQueueLimits {
+    pub fn validate(self) -> Result<(), ResponseError> {
+        if self.memory_mb == 0 || self.cpu_percent == 0 || self.tasks_max == 0 {
+            return Err(invalid("queue_limits: all plan limits must be positive"));
+        }
+        Ok(())
+    }
 }
 
 pub fn appinstall_params(
@@ -242,7 +266,22 @@ pub fn appinstall_params(
     if !matches!(input.app.as_str(), "wordpress" | "laravel" | "joomla") {
         return Err(invalid("app: unknown quick app"));
     }
-    stable_release_version(&input.version)?;
+    if input.app == "laravel" {
+        composer_constraint(&input.version)?;
+    } else {
+        stable_release_version(&input.version)?;
+        if input.queue_worker {
+            return Err(invalid("queue_worker: only supported for Laravel"));
+        }
+    }
+    if input.app == "laravel" {
+        input
+            .queue_limits
+            .ok_or_else(|| invalid("queue_limits: Laravel requires hosting plan limits"))?
+            .validate()?;
+    } else if input.queue_limits.is_some() {
+        return Err(invalid("queue_limits: only supported for Laravel"));
+    }
     appinstall_path(&input.path)?;
     db_identifier(&input.site_id.user, &input.db_name)?;
     if !short_token(&input.admin_user, 60, b"_.-")
@@ -262,6 +301,45 @@ pub fn appinstall_params(
         return Err(invalid("locale: invalid locale"));
     }
     Ok(input)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppQueueWorkerParams {
+    pub site_id: AppInstallSite,
+    pub enabled: bool,
+}
+
+pub fn app_queue_worker_params(
+    params: &Map<String, Value>,
+    passwd_path: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppQueueWorkerParams, ResponseError> {
+    if !params.get("site_id").is_some_and(Value::is_object) {
+        return Err(invalid(
+            "site_id: expected an object containing user and domain",
+        ));
+    }
+    let mut input: AppQueueWorkerParams = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid appinstall.set_queue_worker parameters"))?;
+    username_at(&input.site_id.user, passwd_path)?;
+    input.site_id.domain = domain_with_env(&input.site_id.domain, read_env)?;
+    Ok(input)
+}
+
+fn composer_constraint(value: &str) -> Result<(), ResponseError> {
+    // Composer checks the constraint grammar. Keep the wire value limited
+    // to numeric versions, wildcards and operators.
+    if value.len() <= 128
+        && (value == "*" || value.bytes().any(|byte| byte.is_ascii_digit()))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b".*xX^~<>=!| ,-".contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(invalid("version: expected a Composer version constraint"))
+    }
 }
 
 pub fn appinstall_path(path: &str) -> Result<(), ResponseError> {
@@ -607,34 +685,61 @@ pub fn domain_with_env(
     value: &str,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<String, ResponseError> {
-    let name = normalize_domain(value)?;
-    for &key in REQUIRED_SYSTEM_DOMAIN_VARS
-        .iter()
-        .chain(OPTIONAL_SYSTEM_DOMAIN_VARS)
-    {
-        let config_error = || {
-            ResponseError::new(
-                ErrorCode::Internal,
-                format!("missing or invalid system domain in {key}"),
-            )
-        };
-        let configured = match read_env(key) {
-            Ok(value) if !value.is_empty() => value,
-            Ok(_) | Err(env::VarError::NotPresent)
-                if OPTIONAL_SYSTEM_DOMAIN_VARS.contains(&key) =>
-            {
-                continue;
-            }
-            _ => return Err(config_error()),
-        };
-        let reserved = normalize_system_domain(&configured).map_err(|_| config_error())?;
-        if name == reserved
-            || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(&reserved))
-        {
-            return Err(invalid("domain: reserved system domain"));
+    DomainValidator::new(read_env).validate(value)
+}
+
+/// Reuse the normalized system domain settings within one validation batch.
+pub struct DomainValidator<F> {
+    read_env: F,
+    system_domains: [OnceCell<Result<Option<String>, ()>>; SYSTEM_DOMAIN_VARS.len()],
+}
+
+impl<F: Fn(&str) -> Result<String, env::VarError>> DomainValidator<F> {
+    pub fn new(read_env: F) -> Self {
+        Self {
+            read_env,
+            system_domains: Default::default(),
         }
     }
-    Ok(name)
+
+    pub fn site_names(
+        &self,
+        domain: &str,
+        aliases: &[String],
+    ) -> Result<(String, Vec<String>), ResponseError> {
+        let domain = self.validate(domain)?;
+        let aliases = aliases
+            .iter()
+            .map(|alias| self.validate(alias))
+            .collect::<Result<_, _>>()?;
+        Ok((domain, aliases))
+    }
+
+    fn validate(&self, value: &str) -> Result<String, ResponseError> {
+        let name = normalize_domain(value)?;
+        for ((key, required), cached) in SYSTEM_DOMAIN_VARS.into_iter().zip(&self.system_domains) {
+            let reserved = cached.get_or_init(|| match (self.read_env)(key) {
+                Ok(value) if !value.is_empty() => {
+                    normalize_system_domain(&value).map(Some).map_err(|_| ())
+                }
+                Ok(_) | Err(env::VarError::NotPresent) if !required => Ok(None),
+                _ => Err(()),
+            });
+            let reserved = reserved.as_ref().map_err(|_| {
+                ResponseError::new(
+                    ErrorCode::Internal,
+                    format!("missing or invalid system domain in {key}"),
+                )
+            })?;
+            if let Some(reserved) = reserved.as_deref()
+                && (name == reserved
+                    || (key == LANDING_DOMAIN && name.strip_prefix("www.") == Some(reserved)))
+            {
+                return Err(invalid("domain: reserved system domain"));
+            }
+        }
+        Ok(name)
+    }
 }
 
 fn normalize_system_domain(value: &str) -> Result<String, ResponseError> {

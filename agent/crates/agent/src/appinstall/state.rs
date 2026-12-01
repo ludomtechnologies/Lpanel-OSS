@@ -42,6 +42,10 @@ pub(super) struct Installed {
     pub cron: Vec<Cron>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_limits: Option<validate::AppQueueLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_worker: Option<bool>,
 }
 
 pub(super) fn site_key(user: &str, domain: &str) -> String {
@@ -54,6 +58,14 @@ pub(super) fn site_dir(user: &str, domain: &str) -> PathBuf {
 }
 
 impl Installed {
+    pub fn worker_enabled(&self) -> bool {
+        self.queue_worker.unwrap_or_else(|| {
+            self.cron
+                .iter()
+                .any(|cron| super::laravel::legacy_queue(&cron.argv))
+        })
+    }
+
     pub fn file(&self) -> PathBuf {
         install_file(&self.user, &self.domain, &self.path)
     }
@@ -117,6 +129,9 @@ pub(super) fn read(fs: &FsRoot, path: &Path) -> Result<Option<Installed>, Respon
                 }
         })
         || state.cron.len() > 4
+        || state
+            .queue_limits
+            .is_some_and(|limits| limits.validate().is_err())
         || state.cron.iter().any(|cron| {
             !(1..=60).contains(&cron.every_minutes) || validate_argv(&cron.argv).is_err()
         })
@@ -198,6 +213,7 @@ pub(crate) fn stage_site_removal(
             "quick app publication recovery is pending for this site",
         ));
     }
+    super::queue::stage_removal(fs, txn, user, domain)?;
     let dir = site_dir(user, domain);
     for path in records(fs, &dir)? {
         if let Some(mut state) = read(fs, &path)?
@@ -207,6 +223,7 @@ pub(crate) fn stage_site_removal(
             // recreated site with the same tree does not serve private files
             // from above the application's public document root.
             state.cron.clear();
+            state.queue_worker = None;
             state.stage(fs, txn)?;
         } else {
             txn.stage_removal(&path).map_err(fs_error)?;
@@ -221,6 +238,7 @@ pub(crate) fn stage_account_removal(
     txn: &mut ConfigTxn,
     user: &str,
 ) -> Result<(), ResponseError> {
+    super::queue::stage_account_workers(fs, txn, user, true, None)?;
     for directory in manifest_directories(fs)? {
         for path in records(fs, &directory)? {
             if read(fs, &path)?.is_some_and(|app| app.user == user) {

@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::{
-    command::{CommandRunner, test_support::HostedServices},
+    command::{CommandRunner, RealRunner, test_support::HostedServices},
     database::tests::FakeSession,
     fs_root::FsRoot,
 };
@@ -32,6 +32,12 @@ const DOCROOT: &str = "home/alice/web/example.com/public_html";
 const SITE: &str = "home/alice/web/example.com";
 const VHOST: &str = "etc/nginx/lpanel/sites/example.com.conf";
 const RECIPE: &str = include_str!("../../recipes/fixtures/engine.toml");
+const PLAN_LIMITS: lpanel_proto::validate::AppQueueLimits =
+    lpanel_proto::validate::AppQueueLimits {
+        memory_mb: 192,
+        cpu_percent: 40,
+        tasks_max: 19,
+    };
 
 #[derive(Clone, Copy, Default)]
 enum Failure {
@@ -40,6 +46,8 @@ enum Failure {
     Checksum,
     Nginx,
     WriterSymlink,
+    LaravelMigration,
+    LaravelPlatform,
 }
 
 struct Runner {
@@ -49,7 +57,19 @@ struct Runner {
     cron_gate: Mutex<Option<CronGate>>,
     reload_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     cron_scope_active: AtomicBool,
+    queue: Mutex<FakeArtisan>,
+    scheduler: Mutex<FakeArtisan>,
+    queue_stop_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     failure: Failure,
+}
+
+#[derive(Default)]
+struct FakeArtisan {
+    hold_workers: bool,
+    start_times_out: bool,
+    stop_fails: bool,
+    active: HashMap<String, PathBuf>,
+    launches: usize,
 }
 
 struct CronGate {
@@ -59,6 +79,37 @@ struct CronGate {
 }
 
 impl Runner {
+    fn artisan_jobs(&self, unit: &str) -> Option<&Mutex<FakeArtisan>> {
+        if unit.starts_with("lpanel-queue-") || unit.starts_with("lpanel-laravel-queue-") {
+            Some(&self.queue)
+        } else if unit.starts_with("lpanel-laravel-schedule-") {
+            Some(&self.scheduler)
+        } else {
+            None
+        }
+    }
+
+    fn check_php_config(&self, argv: &[&str]) {
+        let php = argv
+            .iter()
+            .position(|arg| *arg == "/usr/bin/php8.3")
+            .unwrap();
+        assert_eq!(argv[php + 1], "-c");
+        assert_eq!(
+            Path::new(argv[php + 2]),
+            self.root.join("etc/php/8.3/fpm/php.ini")
+        );
+        let scan = format!(
+            "PHP_INI_SCAN_DIR={}",
+            self.root.join("etc/php/8.3/fpm/conf.d").display()
+        );
+        assert!(
+            argv.iter()
+                .any(|arg| arg.strip_prefix("--setenv=").unwrap_or(arg) == scan)
+        );
+        assert!(!argv.contains(&"/usr/bin/php"));
+    }
+
     fn checking_new_project(&self, published: bool) -> bool {
         let path = self
             .root
@@ -104,6 +155,46 @@ impl CommandRunner for Runner {
                 stderr: Vec::new(),
             };
             match command.program.to_str().unwrap() {
+                "/usr/bin/systemd-run"
+                    if !argv.contains(&"--scope") && argv.contains(&"schedule:run") =>
+                {
+                    let workdir = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--working-directory="))
+                        .unwrap();
+                    let owner = fs::metadata(workdir)?;
+                    assert!(argv.contains(&format!("--uid={}", owner.uid()).as_str()));
+                    assert!(argv.contains(&format!("--gid={}", owner.gid()).as_str()));
+                    assert!(argv.contains(&"--property=NoNewPrivileges=yes"));
+                    assert!(argv.contains(&"--property=MemoryMax=192M"));
+                    assert!(argv.contains(&"--property=CPUQuota=40%"));
+                    assert!(argv.contains(&"--property=TasksMax=19"));
+                    assert!(argv.contains(&"--property=Type=exec"));
+                    assert!(argv.contains(&"--property=ExitType=cgroup"));
+                    self.check_php_config(&argv);
+                    let unit = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--unit="))
+                        .unwrap();
+                    let gate = argv
+                        .iter()
+                        .find_map(|arg| arg.strip_prefix("--property=ConditionPathExists="))
+                        .map(PathBuf::from)
+                        .unwrap();
+                    assert!(gate.is_file());
+                    assert!(Path::new(workdir).join(".env").is_file());
+                    let mut jobs = self.artisan_jobs(unit).unwrap().lock().unwrap();
+                    jobs.launches += 1;
+                    if jobs.hold_workers || jobs.start_times_out {
+                        jobs.active.insert(unit.to_owned(), gate);
+                    }
+                    if jobs.start_times_out {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "start outcome unknown",
+                        ));
+                    }
+                }
                 "/usr/bin/systemd-run" => {
                     let cwd = argv
                         .iter()
@@ -164,10 +255,57 @@ impl CommandRunner for Runner {
                         if matches!(self.failure, Failure::WriterSymlink) {
                             symlink(self.root.join("outside"), cwd.join(".env"))?;
                         }
+                    } else if argv
+                        .iter()
+                        .any(|arg| arg.ends_with("/laravel-composer.php"))
+                    {
+                        let project_args = &argv[argv.len() - 3..];
+                        assert_eq!(project_args[1], "^12.0");
+                        assert_eq!(project_args[2], "8.3");
+                        self.check_php_config(&argv);
+                        let launcher = Path::new(project_args[0]);
+                        assert_eq!(launcher.parent(), cwd.parent());
+                        assert_eq!(fs::metadata(launcher)?.mode() & 0o777, 0o440);
+                        assert_eq!(
+                            fs::read(launcher)?,
+                            include_bytes!("../../recipes/laravel-composer.php")
+                        );
+                        if matches!(self.failure, Failure::LaravelPlatform) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                            output.stderr = b"PHP platform requirement failed".to_vec();
+                            return Ok(output);
+                        }
+                        fs::create_dir(cwd.join("public"))?;
+                        if geteuid().is_root() {
+                            let owner = fs::metadata(cwd)?;
+                            chown(cwd.join("public"), Some(owner.uid()), Some(owner.gid()))?;
+                        }
+                        fs::write(cwd.join("public/index.php"), b"laravel")?;
+                        output.stdout = b"LPANEL_LARAVEL_VERSION=v12.0.1\n".to_vec();
                     } else if argv.contains(&"/usr/bin/rm") {
                         fs::remove_dir(cwd.join(argv.last().unwrap()))?;
                     } else {
-                        assert!(argv.contains(&"/usr/bin/php"));
+                        if argv.contains(&"/usr/bin/php8.3") {
+                            self.check_php_config(&argv);
+                        } else {
+                            assert!(argv.contains(&"/usr/bin/php"));
+                        }
+                        if argv.contains(&"key:generate") {
+                            let path = cwd.join(".env");
+                            let env = fs::read_to_string(&path)?;
+                            assert!(env.lines().any(|line| line == "APP_KEY="));
+                            fs::write(path, env.replace("APP_KEY=\n", "APP_KEY=base64:test\n"))?;
+                        }
+                        if argv.contains(&"migrate") {
+                            assert!(argv.contains(&"--force"));
+                            assert!(
+                                fs::read_to_string(cwd.join(".env"))?
+                                    .contains("APP_KEY=base64:test")
+                            );
+                            if matches!(self.failure, Failure::LaravelMigration) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                        }
                         if argv.contains(&"schedule:run") {
                             let gate = {
                                 let mut pending = self.cron_gate.lock().unwrap();
@@ -189,8 +327,51 @@ impl CommandRunner for Runner {
                         output.status = ExitStatus::from_raw(1 << 8);
                     }
                 }
+                program if program.starts_with("/usr/sbin/php-fpm") => (),
+                "/usr/bin/systemd-analyze" => {
+                    assert_eq!(&argv[..2], ["verify", "--"]);
+                    for path in &argv[2..] {
+                        let contents =
+                            fs::read_to_string(self.root.join(path.trim_start_matches('/')))?;
+                        assert!(contents.contains("ExecStart=/usr/bin/php8."));
+                    }
+                }
+                "/usr/bin/systemctl"
+                    if argv[0] == "start" && argv.last().unwrap().starts_with("lpanel-queue-") =>
+                {
+                    let unit = argv.last().unwrap();
+                    let contents =
+                        fs::read_to_string(self.root.join("etc/systemd/system").join(unit))?;
+                    let project = contents
+                        .lines()
+                        .find_map(|line| line.strip_prefix("WorkingDirectory=/"))
+                        .unwrap();
+                    assert!(self.root.join(project).join(".env").is_file());
+                    let mut queue = self.queue.lock().unwrap();
+                    queue.launches += 1;
+                    queue
+                        .active
+                        .insert((*unit).to_owned(), self.root.join(project));
+                    if queue.start_times_out {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "start outcome unknown",
+                        ));
+                    }
+                }
                 "/usr/bin/systemctl" if argv[0] == "show" => {
-                    let response = if argv.last().unwrap().ends_with(".scope") {
+                    let response = if let Some(jobs) = self.artisan_jobs(argv.last().unwrap()) {
+                        let jobs = jobs.lock().unwrap();
+                        if jobs.active.contains_key(*argv.last().unwrap()) {
+                            if jobs.start_times_out {
+                                "Job=42\nActiveState=activating\nLoadState=loaded\n".to_owned()
+                            } else {
+                                "Job=\nActiveState=active\nLoadState=loaded\n".to_owned()
+                            }
+                        } else {
+                            "Job=\nActiveState=inactive\nLoadState=not-found\n".to_owned()
+                        }
+                    } else if argv.last().unwrap().ends_with(".scope") {
                         if self.cron_scope_active.load(Ordering::Relaxed) {
                             "Job=\nActiveState=active\nLoadState=loaded\n".to_owned()
                         } else {
@@ -213,6 +394,28 @@ impl CommandRunner for Runner {
                     if let Some((started, resume)) = gate {
                         started.send(()).unwrap();
                         resume.await.unwrap();
+                    }
+                }
+                "/usr/bin/systemctl"
+                    if argv[0] == "stop" && self.artisan_jobs(argv.last().unwrap()).is_some() =>
+                {
+                    let gate = self.queue_stop_gate.lock().unwrap().take();
+                    if let Some((started, resume)) = gate {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    for &unit in &argv[2..] {
+                        let mut jobs = self.artisan_jobs(unit).unwrap().lock().unwrap();
+                        if unit.starts_with("lpanel-laravel-")
+                            && let Some(gate) = jobs.active.get(unit)
+                        {
+                            assert!(!gate.exists());
+                        }
+                        if jobs.stop_fails {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        } else {
+                            jobs.active.remove(unit);
+                        }
                     }
                 }
                 "/usr/bin/systemctl"
@@ -249,6 +452,10 @@ impl Fixture {
         )
         .unwrap();
         add_hosted_site(&fs, "alice", "example.com", 23001);
+        std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
+        fs.write_atomic("/usr/bin/git", b"fake git", 0o755, site::agent_owner())
+            .unwrap();
+        std::fs::create_dir_all(root.path().join("etc/systemd/system")).unwrap();
         let runner = Arc::new(Runner {
             services: HostedServices::new(root.path()),
             root: root.path().to_owned(),
@@ -256,6 +463,9 @@ impl Fixture {
             cron_gate: Mutex::default(),
             reload_gate: Mutex::default(),
             cron_scope_active: AtomicBool::default(),
+            queue: Mutex::default(),
+            scheduler: Mutex::default(),
+            queue_stop_gate: Mutex::default(),
             failure,
         });
         let mut ops = Operations::new(fs, runner.clone(), Default::default());
@@ -298,7 +508,10 @@ impl Fixture {
                 command.args.iter().any(|arg| arg == "schedule:run")
                     && command.args.iter().any(|arg| {
                         arg.to_str()
-                            .and_then(|arg| arg.strip_prefix("--chdir="))
+                            .and_then(|arg| {
+                                arg.strip_prefix("--chdir=")
+                                    .or_else(|| arg.strip_prefix("--working-directory="))
+                            })
                             .is_some_and(|cwd| Path::new(cwd).starts_with(&home))
                     })
             })
@@ -324,6 +537,45 @@ impl Fixture {
         let db = self.ops.database_session.as_ref().unwrap().lock().await;
         (db.schema, db.login)
     }
+
+    async fn install_laravel(&self, queue_worker: bool) -> Result<Value, ResponseError> {
+        add_php_pool(&self.ops.fs, "alice", "8.3");
+        let input = install_params("laravel", "^12.0", queue_worker).unwrap();
+        run(
+            self.ops.clone(),
+            input,
+            Zeroizing::new(PASSWORD.to_owned()),
+            |_, _| {},
+        )
+        .await
+    }
+}
+
+fn add_php_pool(fs: &FsRoot, user: &str, version: &str) {
+    let agent = site::agent_owner();
+    let config = fs.system_path("/etc/php").join(version).join("fpm");
+    std::fs::create_dir_all(config.join("conf.d")).unwrap();
+    std::fs::create_dir_all(config.join("pool.d")).unwrap();
+    for directory in ["/usr/bin", "/usr/sbin"] {
+        std::fs::create_dir_all(fs.system_path(directory)).unwrap();
+    }
+    fs.write_atomic(
+        format!("/etc/php/{version}/fpm/php.ini"),
+        b"; FPM runtime",
+        0o644,
+        agent,
+    )
+    .unwrap();
+    for program in [
+        format!("/usr/bin/php{version}"),
+        format!("/usr/sbin/php-fpm{version}"),
+    ] {
+        fs.write_atomic(program, b"fake executable", 0o755, agent)
+            .unwrap();
+    }
+    let pool = templates::render_php_pool(user, version).unwrap();
+    fs.write_atomic(pool.path, pool.contents.as_bytes(), 0o644, agent)
+        .unwrap();
 }
 
 fn add_hosted_site(fs: &FsRoot, user: &str, domain: &str, uid: u32) {
@@ -422,10 +674,73 @@ fn scheduled_root(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installe
             ],
         }],
         scheduled_from: Some(first),
+        queue_limits: None,
+        queue_worker: None,
     }
 }
 
+fn scheduled_queue(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
+    add_php_pool(fs, user, "8.3");
+    std::fs::write(
+        fs.system_path("/home")
+            .join(user)
+            .join("web")
+            .join(domain)
+            .join("public_html/.env"),
+        b"QUEUE_CONNECTION=database",
+    )
+    .unwrap();
+    let mut app = scheduled_root(fs, user, domain, first);
+    app.cron[0].argv = [
+        "/usr/bin/php",
+        "artisan",
+        "queue:work",
+        "--stop-when-empty",
+        "--max-time=50",
+        "--timeout=45",
+        "--no-interaction",
+    ]
+    .map(str::to_owned)
+    .into();
+    app.queue_limits = Some(PLAN_LIMITS);
+    app
+}
+
+fn scheduled_laravel(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
+    let mut app = scheduled_queue(fs, user, domain, first);
+    app.cron.insert(
+        0,
+        Cron {
+            every_minutes: 1,
+            argv: laravel::SCHEDULE_ARGV.map(str::to_owned).into(),
+        },
+    );
+    app
+}
+
 fn params() -> AppInstallParams {
+    install_params("joomla", "1.2.3", false).unwrap()
+}
+
+fn install_params(
+    app: &str,
+    version: &str,
+    queue_worker: bool,
+) -> Result<AppInstallParams, ResponseError> {
+    install_params_with_limits(
+        app,
+        version,
+        queue_worker,
+        (app == "laravel").then_some(json!(PLAN_LIMITS)),
+    )
+}
+
+fn install_params_with_limits(
+    app: &str,
+    version: &str,
+    queue_worker: bool,
+    limits: Option<Value>,
+) -> Result<AppInstallParams, ResponseError> {
     let vars = HashMap::from([
         ("LPANEL_ADMIN_DOMAIN", "admin.example.net"),
         ("LPANEL_PANEL_DOMAIN", "panel.example.net"),
@@ -436,8 +751,9 @@ fn params() -> AppInstallParams {
     lpanel_proto::validate::appinstall_params(
         json!({
             "site_id": {"user": "alice", "domain": "example.com"},
-            "app": "joomla", "version": "1.2.3", "path": "/", "db_name": "alice_store",
-            "admin_user": "owner", "admin_email": "owner@example.net", "locale": "en_US"
+            "app": app, "version": version, "path": "/", "db_name": "alice_store",
+            "admin_user": "owner", "admin_email": "owner@example.net", "locale": "en_US",
+            "queue_worker": queue_worker, "queue_limits": limits
         })
         .as_object()
         .unwrap()
@@ -449,7 +765,6 @@ fn params() -> AppInstallParams {
                 .ok_or(std::env::VarError::NotPresent)
         },
     )
-    .unwrap()
 }
 
 #[tokio::test]
@@ -537,6 +852,499 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
     .unwrap();
     assert_eq!(retained.docroot.as_deref(), Some("public"));
     assert!(retained.cron.is_empty());
+}
+
+#[tokio::test]
+async fn laravel_publishes_only_public_and_schedules_the_opt_in_worker() {
+    for queue_worker in [false, true] {
+        let fixture = Fixture::new(Failure::None);
+        assert!(
+            fs::read_to_string(fixture.at(VHOST))
+                .unwrap()
+                .contains("try_files $uri $uri/ =404;")
+        );
+        let result = fixture.install_laravel(queue_worker).await.unwrap();
+        assert_eq!(result["version"], "12.0.1");
+        assert_eq!(fixture.manifest().queue_limits, Some(PLAN_LIMITS));
+        assert_eq!(fixture.manifest().worker_enabled(), queue_worker);
+        let project = fixture.project();
+        assert_eq!(
+            fs::read(project.join("public/index.php")).unwrap(),
+            b"laravel"
+        );
+        let root = format!("/{SITE}/.lpanel-app-{}/public;", fixture.manifest().id);
+        let config = fs::read_to_string(fixture.at(VHOST)).unwrap();
+        let rendered = templates::render_vhost_with_tls(
+            &fixture.ops.fs,
+            "alice",
+            "example.com",
+            &["alias.example.com".into()],
+            false,
+            true,
+        )
+        .unwrap();
+        for contents in [&config, &rendered.contents] {
+            assert!(contents.contains(&root));
+            assert!(contents.contains("try_files $uri $uri/ /index.php?$query_string;"));
+        }
+        let env_path = project.join(".env");
+        let env = fs::read_to_string(&env_path).unwrap();
+        assert_eq!(fs::metadata(env_path).unwrap().mode() & 0o777, 0o600);
+        for setting in [
+            "APP_ENV=production",
+            "APP_DEBUG=false",
+            "APP_URL=\"http://example.com/\"",
+            "APP_KEY=base64:test",
+            "DB_CONNECTION=mysql",
+            "DB_HOST=localhost",
+            "DB_DATABASE=alice_store",
+            "DB_USERNAME=alice_store",
+            if queue_worker {
+                "QUEUE_CONNECTION=database"
+            } else {
+                "QUEUE_CONNECTION=sync"
+            },
+        ] {
+            assert!(env.lines().any(|line| line == setting), "{setting}");
+        }
+        assert!(!env.contains(PASSWORD));
+        assert!(!project.join("public/.env").exists());
+        assert_eq!(fixture.database_present().await, (true, true));
+
+        let minute = fixture.manifest().scheduled_from.unwrap();
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+        assert_eq!(fixture.cron_runs(), 1);
+        assert_eq!(
+            fixture.runner.queue.lock().unwrap().launches,
+            usize::from(queue_worker)
+        );
+    }
+}
+
+#[tokio::test]
+async fn laravel_migration_failure_removes_database_and_staging() {
+    let fixture = Fixture::new(Failure::LaravelMigration);
+    let vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = fixture.install_laravel(true).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert!(
+        state::root_install(&fixture.ops.fs, "alice", "example.com")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), vhost);
+}
+
+#[test]
+fn composer_constraints_and_queue_workers_are_laravel_specific() {
+    assert!(install_params("laravel", ">=11.0 <13.0", true).is_ok());
+    assert!(install_params("laravel", "*", false).is_ok());
+    assert!(install_params("laravel", "--ignore-platform-reqs", false).is_err());
+    assert!(install_params("joomla", "1.2.*", false).is_err());
+    assert!(install_params("joomla", "1.2.3", true).is_err());
+}
+
+#[test]
+fn laravel_queue_requires_all_positive_plan_limits() {
+    for limits in [
+        None,
+        Some(json!({"memory_mb": 192, "cpu_percent": 40})),
+        Some(json!({"memory_mb": 0, "cpu_percent": 40, "tasks_max": 19})),
+        Some(json!({"memory_mb": 192, "cpu_percent": 0, "tasks_max": 19})),
+        Some(json!({"memory_mb": 192, "cpu_percent": 40, "tasks_max": 0})),
+    ] {
+        assert!(install_params_with_limits("laravel", "^12.0", true, limits).is_err());
+    }
+    assert!(
+        install_params_with_limits("laravel", "^12.0", false, Some(json!(PLAN_LIMITS))).is_ok()
+    );
+}
+
+#[tokio::test]
+async fn laravel_launcher_is_readable_after_dropping_privileges() {
+    let fixture = Fixture::new(Failure::None);
+    let (site, _) = site::active_app_site(&fixture.ops.fs, "alice", "example.com").unwrap();
+    let workspace = Workspace::create(
+        &fixture.ops.fs,
+        &database::new_operation_lock().unwrap(),
+        site.owner,
+    )
+    .unwrap();
+    let source = include_bytes!("../../recipes/laravel-composer.php");
+    let launcher = workspace.write_launcher(source, site.owner.gid).unwrap();
+    let metadata = fs::metadata(&launcher).unwrap();
+    assert_eq!(metadata.uid(), geteuid().as_raw());
+    assert_eq!(metadata.gid(), site.owner.gid);
+    assert_eq!(metadata.mode() & 0o777, 0o440);
+    assert!(
+        !workspace
+            .path("payload")
+            .unwrap()
+            .join("laravel-composer.php")
+            .exists()
+    );
+
+    if geteuid().is_root() {
+        fs::set_permissions(fixture.root.path(), fs::Permissions::from_mode(0o711)).unwrap();
+        for (uid, gid, readable) in [
+            (site.owner.uid, site.owner.gid, true),
+            (23002, 23002, false),
+        ] {
+            let output = RealRunner
+                .run(
+                    &Command::new("/usr/bin/setpriv", Duration::from_secs(2)).args([
+                        format!("--reuid={uid}").into(),
+                        format!("--regid={gid}").into(),
+                        "--clear-groups".into(),
+                        "--".into(),
+                        "/usr/bin/cat".into(),
+                        launcher.clone().into_os_string(),
+                    ]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.status.success(), readable);
+            if readable {
+                assert_eq!(output.stdout, source);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn laravel_missing_matching_php_cli_fails_before_running_composer() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    add_php_pool(fs, "alice", "8.3");
+    fs.remove_file(Path::new("/usr/bin/php8.3")).unwrap();
+    fs.write_atomic(
+        "/usr/bin/php",
+        b"distro default",
+        0o755,
+        site::agent_owner(),
+    )
+    .unwrap();
+    let result = run(
+        fixture.ops.clone(),
+        install_params("laravel", "^12.0", false).unwrap(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("requires PHP 8.3 CLI"));
+    assert!(
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|cmd| cmd.program != "/usr/bin/systemd-run")
+    );
+    assert_eq!(fixture.database_present().await, (false, false));
+}
+
+#[tokio::test]
+async fn laravel_platform_mismatch_fails_before_database_creation_or_publication() {
+    let fixture = Fixture::new(Failure::LaravelPlatform);
+    let vhost = fs::read(fixture.at(VHOST)).unwrap();
+    let error = fixture.install_laravel(false).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert_eq!(fs::read(fixture.at(VHOST)).unwrap(), vhost);
+    assert!(
+        state::root_install(&fixture.ops.fs, "alice", "example.com")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn laravel_refuses_publication_after_a_php_pool_switch() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = fixture.ops.fs.clone();
+    add_php_pool(&fs, "alice", "8.3");
+    let vhost = std::fs::read(fixture.at(VHOST)).unwrap();
+    let result = run(
+        fixture.ops.clone(),
+        install_params("laravel", "^12.0", false).unwrap(),
+        Zeroizing::new(PASSWORD.to_owned()),
+        move |_, step| {
+            if step == "write_file" {
+                fs.remove_file(&templates::pool_path("alice", "8.3"))
+                    .unwrap();
+                add_php_pool(&fs, "alice", "8.2");
+            }
+        },
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("version changed"));
+    assert_eq!(fixture.database_present().await, (false, false));
+    assert_eq!(std::fs::read(fixture.at(VHOST)).unwrap(), vhost);
+}
+
+#[tokio::test]
+async fn legacy_queue_without_plan_limits_stays_disabled() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let mut app = scheduled_queue(fs, "alice", "example.com", 1000);
+    app.queue_limits = None;
+    write_manifest(fs, &app);
+    schedule::tick_at(&fixture.ops, 1000).await.unwrap();
+    assert_eq!(fixture.runner.queue.lock().unwrap().launches, 0);
+}
+
+#[tokio::test]
+async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let unit = queue::unit("alice", "example.com");
+    let contents = fs::read_to_string(fixture.at("etc/systemd/system").join(unit)).unwrap();
+    for directive in [
+        "Slice=lpanel-alice.slice",
+        "MemoryMax=192M",
+        "CPUQuota=40%",
+        "TasksMax=19",
+        "Restart=always",
+        "RestartSec=5s",
+        "KillMode=mixed",
+        "TimeoutStopSec=65s",
+    ] {
+        assert!(
+            contents.lines().any(|line| line == directive),
+            "{directive}"
+        );
+    }
+    assert!(contents.contains("queue:work database --max-time=30 --timeout=45"));
+}
+
+#[tokio::test]
+async fn a_busy_queue_is_independent_of_the_shared_scheduler() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let now = fixture.manifest().scheduled_from.unwrap();
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    write_manifest(fs, &scheduled_laravel(fs, "bobby", "bobby.example", now));
+    fixture.runner.calls.lock().unwrap().clear();
+    for minute in [now, now + 1] {
+        schedule::tick_at(&fixture.ops, minute).await.unwrap();
+    }
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+    assert_eq!(fixture.cron_runs_in("home/bobby"), 2);
+    let calls = fixture.runner.calls.lock().unwrap();
+    assert!(
+        !calls
+            .iter()
+            .flat_map(|cmd| &cmd.args)
+            .any(|arg| { arg.to_string_lossy().contains("lpanel-queue-") || arg == "queue:work" })
+    );
+    let queue = fixture.runner.queue.lock().unwrap();
+    assert_eq!(queue.launches, 1);
+    assert_eq!(queue.active.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sub_minute_schedule_has_a_full_minute_and_does_not_hold_the_tick() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1000;
+    let mut app = scheduled_laravel(fs, "alice", "example.com", now);
+    app.cron.truncate(1);
+    write_manifest(fs, &app);
+    fixture.runner.scheduler.lock().unwrap().hold_workers = true;
+
+    tokio::time::timeout(Duration::from_secs(2), schedule::tick_at(&fixture.ops, now))
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let calls = fixture.runner.calls.lock().unwrap();
+        let command = calls
+            .iter()
+            .find(|command| command.args.iter().any(|arg| arg == "schedule:run"))
+            .unwrap();
+        let runtime = command
+            .args
+            .iter()
+            .find_map(|arg| {
+                arg.to_str()?
+                    .strip_prefix("--property=RuntimeMaxSec=")?
+                    .strip_suffix('s')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap();
+        assert!(runtime > 60);
+        assert!(command.timeout <= Duration::from_secs(5));
+    }
+
+    tokio::time::advance(Duration::from_secs(50)).await;
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 1);
+    fixture.runner.scheduler.lock().unwrap().active.clear();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    schedule::tick_at(&fixture.ops, now + 1).await.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 1);
+
+    tokio::time::resume();
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(fixture.runner.scheduler.lock().unwrap().active.is_empty());
+    schedule::tick_at(&fixture.ops, now + 2).await.unwrap();
+    assert_eq!(fixture.cron_runs_in(SITE), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_laravel_schedules_do_not_use_other_sites_launch_slots() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let now = 1000;
+    for index in 0..10 {
+        let user = format!("tenant{index}");
+        let domain = format!("tenant{index}.example");
+        add_hosted_site(fs, &user, &domain, 24000 + index);
+        write_manifest(fs, &scheduled_laravel(fs, &user, &domain, now));
+    }
+    fixture.runner.scheduler.lock().unwrap().hold_workers = true;
+    tokio::time::timeout(Duration::from_secs(2), schedule::tick_at(&fixture.ops, now))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.cron_runs(), 10);
+    assert_eq!(fixture.runner.scheduler.lock().unwrap().active.len(), 10);
+}
+
+#[tokio::test]
+async fn queue_must_stop_before_suspending_and_restarts_on_unsuspend() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let unit = queue::unit("alice", "example.com");
+    let unit_path = fixture.at("etc/systemd/system").join(&unit);
+    let ops = &fixture.ops;
+    let change = |action| async move {
+        crate::account::dispatch(
+            ops,
+            action,
+            json!({"user": "alice"}).as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+    };
+    fixture.runner.queue.lock().unwrap().stop_fails = true;
+    assert!(change(crate::account::Action::Suspend).await.is_err());
+    assert!(site::active_app_site(fs, "alice", "example.com").is_ok());
+    assert!(unit_path.exists());
+
+    fixture.runner.queue.lock().unwrap().stop_fails = false;
+    let now = fixture.manifest().scheduled_from.unwrap();
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    write_manifest(fs, &scheduled_laravel(fs, "bobby", "bobby.example", now));
+    let (stopping, wait_for_stop) = oneshot::channel();
+    let (resume, wait_for_resume) = oneshot::channel();
+    *fixture.runner.queue_stop_gate.lock().unwrap() = Some((stopping, wait_for_resume));
+    let while_draining = async {
+        wait_for_stop.await.unwrap();
+        assert!(site::active_app_site(fs, "alice", "example.com").is_ok());
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            schedule::tick_with_budget(&fixture.ops, now, Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fixture.cron_runs_in("home/bobby"), 1);
+        assert_eq!(fixture.cron_runs_in(SITE), 0);
+        resume.send(()).unwrap();
+    };
+    let (suspended, ()) = tokio::join!(change(crate::account::Action::Suspend), while_draining);
+    suspended.unwrap();
+    assert!(!unit_path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+
+    change(crate::account::Action::Unsuspend).await.unwrap();
+    assert!(unit_path.exists());
+    assert!(
+        fixture
+            .runner
+            .queue
+            .lock()
+            .unwrap()
+            .active
+            .contains_key(&unit)
+    );
+}
+
+#[tokio::test]
+async fn toggling_queue_rolls_back_a_failed_start_and_site_deletion_stops_it() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(false).await.unwrap();
+    let ops = &fixture.ops;
+    let toggle = |enabled| async move {
+        queue::set_worker_with_env(
+            ops,
+            json!({"site_id": {"user": "alice", "domain": "example.com"}, "enabled": enabled})
+                .as_object()
+                .unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            |_| Ok("system.example.test".into()),
+        )
+        .await
+    };
+    let unit = queue::unit("alice", "example.com");
+    let path = fixture.at("etc/systemd/system").join(&unit);
+    fixture.runner.queue.lock().unwrap().start_times_out = true;
+    assert!(toggle(true).await.is_err());
+    assert!(!fixture.manifest().worker_enabled());
+    assert!(!path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+
+    fixture.runner.queue.lock().unwrap().start_times_out = false;
+    toggle(true).await.unwrap();
+    assert!(path.exists());
+    assert!(fixture.manifest().worker_enabled());
+    toggle(false).await.unwrap();
+    assert!(!path.exists());
+    assert!(!fixture.manifest().worker_enabled());
+
+    toggle(true).await.unwrap();
+    site::dispatch(
+        ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com"})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(!path.exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+}
+
+#[tokio::test]
+async fn laravel_without_git_fails_before_recipe_side_effects() {
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .ops
+        .fs
+        .remove_file(Path::new("/usr/bin/git"))
+        .unwrap();
+    let error = fixture.install_laravel(true).await.unwrap_err();
+    assert!(error.message.contains("requires /usr/bin/git"));
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert_eq!(fixture.database_present().await, (false, false));
 }
 
 #[tokio::test]
@@ -679,8 +1487,9 @@ async fn forced_account_deletion_removes_only_its_app_manifests() {
     )
     .unwrap();
     std::fs::create_dir_all(fixture.at("etc/php")).unwrap();
-    fixture.install(|_, _| {}).await.unwrap();
+    fixture.install_laravel(true).await.unwrap();
     let alice = fixture.manifest();
+    let unit = queue::unit("alice", "example.com");
     add_hosted_site(fs, "bobby", "other.example", 23002);
     let bobby = scheduled_root(fs, "bobby", "other.example", 0);
     write_manifest(fs, &bobby);
@@ -694,6 +1503,8 @@ async fn forced_account_deletion_removes_only_its_app_manifests() {
     .await;
     assert!(result.is_ok(), "{result:?}");
     assert!(state::read(fs, &alice.file()).unwrap().is_none());
+    assert!(!fixture.at("etc/systemd/system").join(unit).exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
     assert!(state::read(fs, &bobby.file()).unwrap().is_some());
 }
 
@@ -1318,7 +2129,11 @@ async fn check_queued_lifecycle(suspend: bool) {
 
     assert_eq!(std::fs::metadata(fixture.at(SITE)).unwrap().ino(), identity);
     queued
-        .run_next(&fixture.ops, Instant::now() + Duration::from_secs(1))
+        .run_next(
+            &fixture.ops,
+            Instant::now() + Duration::from_secs(1),
+            &mut false,
+        )
         .await
         .unwrap();
     assert_eq!(fixture.cron_runs(), 1);
@@ -1345,14 +2160,22 @@ async fn queued_schedule_uses_the_current_manifest() {
     write_manifest(fs, &current);
 
     let refreshed = queued
-        .run_next(&fixture.ops, Instant::now() + Duration::from_secs(1))
+        .run_next(
+            &fixture.ops,
+            Instant::now() + Duration::from_secs(1),
+            &mut false,
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(fixture.cron_runs(), 0);
     assert!(
         refreshed
-            .run_next(&fixture.ops, Instant::now() + Duration::from_secs(1))
+            .run_next(
+                &fixture.ops,
+                Instant::now() + Duration::from_secs(1),
+                &mut false
+            )
             .await
             .unwrap()
             .is_none()

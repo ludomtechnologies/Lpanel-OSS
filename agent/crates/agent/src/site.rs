@@ -107,7 +107,8 @@ pub(crate) fn stage_suspension(
     if suspended {
         pool_changed = stage_pool_suspension(fs, txn, user, true, false)?;
     }
-    Ok(!changes.is_empty() || pool_changed)
+    let workers_changed = crate::appinstall::stage_account_workers(fs, txn, user, suspended, None)?;
+    Ok(!changes.is_empty() || pool_changed || workers_changed)
 }
 
 fn stage_copy(
@@ -209,8 +210,19 @@ async fn dispatch_with_env(
     // activation. Losing the RPC waiter must leave rollback running.
     tokio::spawn(async move {
         let _schedules = if matches!(action, Action::Delete) {
-            let (user, _) = validate::site_delete_params(&params, &fs.system_path("/etc/passwd"))?;
-            Some(crate::appinstall::lock_schedule_account(&fs, user, deadline).await?)
+            let (user, domain) =
+                validate::site_delete_params(&params, &fs.system_path("/etc/passwd"))?;
+            let domain = validate::normalize_domain(domain)?;
+            Some(
+                crate::appinstall::lock_schedule_account(
+                    &fs,
+                    runner.as_ref(),
+                    user,
+                    Some(&domain),
+                    deadline,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -398,6 +410,7 @@ fn prepare_php_switch(
             "the source PHP-FPM pool has no installed validator",
         ));
     }
+    crate::appinstall::stage_account_workers(fs, &mut txn, user, false, Some(php.to_owned()))?;
     let old_probe = txn.stage_php_probe(&old.version).map_err(fs_error)?;
     let new_probe = txn.stage_php_probe(php).map_err(fs_error)?;
     txn.stage(&new.path, new.contents, 0o644, agent_owner())
@@ -835,4 +848,22 @@ pub(crate) fn active_app_site(
         },
         vhost.names,
     ))
+}
+
+pub(crate) fn active_app_php_version(fs: &FsRoot, user: &str) -> Result<String, ResponseError> {
+    app_php_version(fs, user, false)
+}
+
+pub(crate) fn app_php_version(
+    fs: &FsRoot,
+    user: &str,
+    include_disabled: bool,
+) -> Result<String, ResponseError> {
+    let pool = account_pool(fs, user)?
+        .filter(|pool| include_disabled || !pool.disabled())
+        .ok_or_else(|| conflict("the site has no active managed PHP-FPM pool"))?;
+    if !php_binary_exists(fs, &pool.version)? {
+        return Err(conflict("the site PHP-FPM version is not installed"));
+    }
+    Ok(pool.version)
 }

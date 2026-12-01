@@ -468,8 +468,8 @@ Added in M12–M17:
 - [ ] **T14.3 WordPress recipe**
   `wp core download --version=<v> --locale=<l>`, `wp core verify-checksums`, `wp config create` (database, salts, `DB_HOST` = `localhost`, or the main server's private IP for load-balanced sites), `wp core install`, `FS_METHOD=direct`, a secure `wp-config.php` mode. On OpenLiteSpeed servers, also install and activate the LiteSpeed Cache plugin. Updates use `wp core update` and `wp plugin update --all` on demand or on a schedule set by the client.
 
-- [ ] **T14.4 Laravel recipe**
-  `composer create-project laravel/laravel <dir> "<version constraint>"`. The site docroot changes to `<dir>/public`. Write `.env` (`APP_KEY` via `php artisan key:generate`, database settings, `APP_URL`), run `php artisan migrate --force`, and add the scheduler cron (`php artisan schedule:run` every minute as the site user). An optional queue worker runs as a systemd unit owned by the site user.
+- [x] **T14.4 Laravel recipe**
+  `composer create-project laravel/laravel <dir> "<version constraint>"`. The site docroot changes to `<dir>/public`. Write `.env` (`APP_KEY` via `php artisan key:generate`, database settings, `APP_URL`), run `php artisan migrate --force`, and add the scheduler cron (`php artisan schedule:run` every minute as the site user). Laravel schedules and optional queue workers run as the site UID/GID with hosting plan limits. The timer launches standalone schedule services with a 65-second run window. The queue worker has a persistent systemd service in the account slice. ConfigTxn verifies worker shutdown before suspension, deletion, or disabling the worker, and restores the worker on account reactivation. Panel activation installs Git when missing.
 
 - [ ] **T14.5 Joomla recipe**
   Download the official release package and verify its published SHA-256. Install with the Joomla CLI installer (`php installation/joomla.php install` with site name, admin user, email, password and database parameters), then remove `installation/`. Updates use `php cli/joomla.php core:update`.
@@ -592,6 +592,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+- (from T14.4 fix) P3: the manual hosted-config rebuild can prune a stale vhost while its Laravel queue worker stays active; stop the worker in that path.
 
 - (from T0.1 review) Release builds stay blocked by the activation check until T5.1 adds `lpanel db migrate` — expected; verify the release workflow end to end in T9.1.
 - (from T0.1 review) P3: build-release.sh can leave an older tarball at the output path after a failed rebuild — remove the old archive at start.

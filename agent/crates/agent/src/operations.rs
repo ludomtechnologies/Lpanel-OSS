@@ -91,6 +91,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("update.apply", |ops, params, deadline| {
         Box::pin(ops.update_apply(params, deadline))
     }),
+    ("appinstall.set_queue_worker", |ops, params, deadline| {
+        Box::pin(crate::appinstall::set_worker(ops, params, deadline))
+    }),
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
     }),

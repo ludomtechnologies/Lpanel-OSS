@@ -63,6 +63,8 @@ pub async fn serve_with_recovery(
     });
     let installs = ops.clone();
     let installs = tokio::spawn(async move { appinstall::retry_pending(&installs).await });
+    let workers = ops.clone();
+    let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -71,6 +73,7 @@ pub async fn serve_with_recovery(
     .await;
     retry.abort();
     installs.abort();
+    workers.abort();
     result
 }
 
@@ -183,10 +186,20 @@ async fn dispatch_with_context(line: &[u8], deadline: Instant, ops: &Operations)
 }
 
 async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations) -> Response {
-    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
-        Some(_) if Instant::now() >= deadline => {
-            Err(ResponseError::new(ErrorCode::Internal, "request timed out"))
+    let expired = Instant::now() >= deadline;
+    let deadline = match request.op.as_str() {
+        "account.suspend"
+        | "account.unsuspend"
+        | "account.delete"
+        | "site.delete"
+        | "site.set_php"
+        | "appinstall.set_queue_worker" => {
+            deadline + config_txn::queue::LIFECYCLE_TIMEOUT - REQUEST_TIMEOUT
         }
+        _ => deadline,
+    };
+    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
+        Some(_) if expired => Err(ResponseError::new(ErrorCode::Internal, "request timed out")),
         // Operations enforce their deadline and finish any required rollback
         // before returning. Dropping the operation here could race that rollback.
         Some((_, op)) => op(ops, &request.params, deadline).await,

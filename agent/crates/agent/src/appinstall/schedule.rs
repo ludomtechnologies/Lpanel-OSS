@@ -1,3 +1,5 @@
+pub(super) mod laravel_units;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
@@ -12,11 +14,11 @@ use nix::fcntl::Flock;
 use tokio::{task::JoinSet, time::Instant};
 
 use super::{
-    Pending, ScopedCommand, fs_error,
+    Pending, ScopedCommand, fs_error, laravel,
     state::{self, Installed},
 };
 use crate::{
-    command::RealRunner,
+    command::{CommandRunner, RealRunner},
     fs_root::{FsRoot, appinstall::app_root},
     operations::{Operations, ServiceState, timed_out, transient_service_state},
     site,
@@ -26,6 +28,7 @@ const DIRECTORY: &str = "/var/lib/lpanel-agent/app-cron";
 const LEGACY_CURSOR: &str = "/var/lib/lpanel-agent/app-cron/next-minute";
 const CONCURRENCY: usize = 8;
 const RETRY_DELAY: Duration = Duration::from_millis(50);
+const LARAVEL_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 type Checkpoint = HashMap<String, [Option<u64>; 4]>;
 
@@ -45,12 +48,23 @@ pub(crate) async fn tick(fs: FsRoot) -> Result<(), ResponseError> {
     let until_next_minute = Duration::from_secs(60)
         - (Duration::from_secs(now.as_secs() % 60)
             + Duration::from_nanos(now.subsec_nanos().into()));
-    tick_before(&ops, now.as_secs() / 60, Instant::now() + until_next_minute).await
+    // Leave time for the oneshot to exit before the next calendar event.
+    let launch_window = until_next_minute.saturating_sub(Duration::from_secs(1));
+    tick_before(&ops, now.as_secs() / 60, Instant::now() + launch_window).await
 }
 
 #[cfg(test)]
 pub(super) async fn tick_at(ops: &Operations, now: u64) -> Result<(), ResponseError> {
-    tick_before(ops, now, Instant::now() + Duration::from_secs(10)).await
+    tick_with_budget(ops, now, Duration::from_secs(10)).await
+}
+
+#[cfg(test)]
+pub(super) async fn tick_with_budget(
+    ops: &Operations,
+    now: u64,
+    budget: Duration,
+) -> Result<(), ResponseError> {
+    tick_before(ops, now, Instant::now() + budget).await
 }
 
 async fn tick_before(ops: &Operations, now: u64, launch_by: Instant) -> Result<(), ResponseError> {
@@ -60,8 +74,13 @@ async fn tick_before(ops: &Operations, now: u64, launch_by: Instant) -> Result<(
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(fs_error(error)),
     };
+    dispatch_due(ops, now, launch_by).await
+}
+
+async fn dispatch_due(ops: &Operations, now: u64, launch_by: Instant) -> Result<(), ResponseError> {
+    let fs = &ops.fs;
     let schedules = loop {
-        match fs.lock_configuration_for_read() {
+        match fs.lock_configuration_for_schedule() {
             Ok(_lock) => break schedules_by_site(fs)?,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= launch_by {
@@ -85,24 +104,37 @@ async fn tick_before(ops: &Operations, now: u64, launch_by: Instant) -> Result<(
     ready.sort_by_key(SiteJobs::last_run);
     let mut ready = VecDeque::from(ready);
     let mut running = JoinSet::new();
+    let mut unsettled_slots = 0;
 
     // Each site has one slot. Give waiting sites a turn before returning
     // to a site with additional jobs, and start with the longest waiting.
     loop {
-        while running.len() < CONCURRENCY && Instant::now() < launch_by {
+        while running.len() + unsettled_slots < CONCURRENCY && Instant::now() < launch_by {
             let Some(site) = ready.pop_front() else {
                 break;
             };
             let ops = ops.clone();
-            running.spawn(async move { site.run_next(&ops, launch_by).await });
+            running.spawn(async move {
+                let mut unsettled = false;
+                let next = site.run_next(&ops, launch_by, &mut unsettled).await;
+                (next, unsettled)
+            });
         }
         match running.join_next().await {
-            Some(Ok(Ok(Some(site)))) => ready.push_back(site),
-            Some(Ok(Ok(None))) => (),
-            Some(Ok(Err(error))) => {
-                tracing::warn!(error = %error.message, "app schedule worker failed");
+            Some(Ok((result, unsettled))) => {
+                unsettled_slots += usize::from(unsettled);
+                match result {
+                    Ok(Some(site)) => ready.push_back(site),
+                    Ok(None) => (),
+                    Err(error) => {
+                        tracing::warn!(error = %error.message, "app schedule worker failed")
+                    }
+                }
             }
-            Some(Err(error)) => tracing::warn!(%error, "app schedule worker failed"),
+            Some(Err(error)) => {
+                unsettled_slots += 1;
+                tracing::warn!(%error, "app schedule worker failed");
+            }
             None => break,
         }
     }
@@ -186,6 +218,9 @@ impl SiteJobs {
             };
             let attempts = checkpoint.entry(app.id.clone()).or_default();
             for (index, cron) in app.cron.iter().enumerate() {
+                if laravel::legacy_queue(&cron.argv) {
+                    continue;
+                }
                 let interval = u64::from(cron.every_minutes);
                 let minute = now - now % interval;
                 if minute >= first && attempts[index].is_none_or(|last| minute > last) {
@@ -222,13 +257,20 @@ impl SiteJobs {
         mut self,
         ops: &Operations,
         launch_by: Instant,
+        unsettled: &mut bool,
     ) -> Result<Option<Self>, ResponseError> {
         let Some(job) = self.due.pop_front() else {
             return Ok(None);
         };
-        let launch = run_job(ops, &job, launch_by).await.inspect_err(|error| {
+        let laravel = laravel::is_schedule(&job.app.cron[job.index].argv);
+        let launch = run_job(ops, &job, laravel, launch_by, unsettled).await.inspect_err(|error| {
             tracing::warn!(user = %self.user, domain = %self.domain, error = %error.message, "cannot launch app schedule");
-        })?;
+        });
+        let launch = match launch {
+            Ok(launch) => launch,
+            Err(_) if laravel => Launch::Stale,
+            Err(error) => return Err(error),
+        };
         match launch {
             Launch::Attempted => {
                 self.checkpoint.entry(job.app.id.clone()).or_default()[job.index] =
@@ -256,8 +298,15 @@ impl SiteJobs {
                 )?;
             }
             Launch::Deferred => {
-                self.due.push_front(job);
-                wait_for_launch(launch_by).await;
+                if laravel {
+                    // Give other due jobs a turn while this Laravel schedule is active.
+                    self.due.push_back(job);
+                    tokio::time::sleep_until(launch_by.min(Instant::now() + LARAVEL_RETRY_DELAY))
+                        .await;
+                } else {
+                    self.due.push_front(job);
+                    wait_for_launch(launch_by).await;
+                }
             }
         }
         Ok((!self.due.is_empty()).then_some(self))
@@ -312,6 +361,18 @@ fn read_checkpoint(fs: &FsRoot, user: &str, domain: &str) -> Result<Checkpoint, 
 // serialize against cron scope creation.
 pub(crate) async fn lock_schedule_account(
     fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    user: &str,
+    domain: Option<&str>,
+    deadline: Instant,
+) -> Result<Flock<File>, ResponseError> {
+    let lock = lock_account_launches(fs, user, deadline).await?;
+    laravel_units::cancel_account(fs, runner, user, domain, deadline).await?;
+    Ok(lock)
+}
+
+pub(super) async fn lock_account_launches(
+    fs: &FsRoot,
     user: &str,
     deadline: Instant,
 ) -> Result<Flock<File>, ResponseError> {
@@ -331,15 +392,27 @@ pub(crate) async fn lock_schedule_account(
     }
 }
 
-async fn run_job(ops: &Operations, job: &Due, launch_by: Instant) -> Result<Launch, ResponseError> {
+async fn run_job(
+    ops: &Operations,
+    job: &Due,
+    laravel_schedule: bool,
+    launch_by: Instant,
+    unsettled: &mut bool,
+) -> Result<Launch, ResponseError> {
     let app = &job.app;
     let fs = &ops.fs;
+    let argv = &app.cron[job.index].argv;
     let unit = Pending::unit(&state::site_key(&app.user, &app.domain));
     // A previous invocation may have exited before verifying scope shutdown.
-    if !matches!(
-        transient_service_state(ops.runner.as_ref(), &unit).await,
-        Some(ServiceState::Inactive | ServiceState::Failed)
-    ) {
+    if !laravel_schedule
+        && !matches!(
+            transient_service_state(ops.runner.as_ref(), &unit).await,
+            Some(ServiceState::Inactive | ServiceState::Failed)
+        )
+    {
+        return Ok(Launch::Deferred);
+    }
+    if laravel_schedule && !laravel_units::ready(ops, &app.user, &app.domain, launch_by).await? {
         return Ok(Launch::Deferred);
     }
     let account = match fs.lock_app_schedule_for_launch(&account_dir(&app.user)) {
@@ -347,7 +420,7 @@ async fn run_job(ops: &Operations, job: &Due, launch_by: Instant) -> Result<Laun
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
         Err(error) => return Err(fs_error(error)),
     };
-    let config = match fs.lock_configuration_for_read() {
+    let config = match fs.lock_configuration_for_schedule() {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
         Err(error) => return Err(fs_error(error)),
@@ -372,25 +445,39 @@ async fn run_job(ops: &Operations, job: &Due, launch_by: Instant) -> Result<Laun
             return Ok(Launch::Stale);
         }
     };
+    if Instant::now() >= launch_by {
+        return Ok(Launch::Deferred);
+    }
+    if laravel_schedule {
+        let Some(limits) = app.queue_limits else {
+            tracing::warn!(user = %app.user, domain = %app.domain, "Laravel schedule requires hosting plan limits");
+            return Ok(Launch::Stale);
+        };
+        let php = laravel::Php::for_site(fs, &app.user)?;
+        let job = laravel_units::Job {
+            site: &site,
+            workdir: &workdir,
+            php: &php,
+            limits,
+        };
+        return job.run(ops, launch_by).await;
+    }
+    drop(config);
     let home = site.app_home(fs).map_err(fs_error)?;
+    let argv = argv.iter().map(Into::into).collect();
     let command = ScopedCommand {
         workdir: &workdir,
         home: &home,
         owner: site.owner,
-        argv: app.cron[job.index].argv.iter().map(Into::into).collect(),
+        argv,
         input: None,
         output: None,
         seconds: 30,
         memory: 256,
         cleanup_timeout: Duration::from_secs(10),
     };
-    drop(config);
-    if Instant::now() >= launch_by {
-        return Ok(Launch::Deferred);
-    }
     let deadline = Instant::now() + Duration::from_secs(35);
-    let mut unsettled = false;
-    let run = command.run(ops, deadline, &unit, &mut unsettled);
+    let run = command.run(ops, deadline, &unit, unsettled);
     tokio::pin!(run);
     let started = async {
         loop {

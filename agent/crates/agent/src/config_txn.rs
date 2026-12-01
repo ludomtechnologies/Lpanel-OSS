@@ -46,6 +46,7 @@ use crate::{
 };
 
 mod php_switch;
+pub(crate) mod queue;
 mod rebuild_php;
 mod unix_listener;
 
@@ -617,6 +618,10 @@ struct Journal {
     rebuild: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rebuild_progress: Option<rebuild_php::Progress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    queue_workers: Vec<queue::Worker>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queue_workers_touched: bool,
 }
 
 impl Journal {
@@ -831,6 +836,7 @@ impl Journal {
                 && !has_expiry
                 && !has_deletion
                 && self.phpmyadmin.is_none()
+                && self.queue_workers.is_empty()
                 && !self.is_tool_publication()
                 && !self.is_offline_config_write())
             || started > self.reloads.len()
@@ -917,6 +923,11 @@ impl Journal {
                 return Err(io::Error::other("invalid journal validator"));
             }
         }
+        if self.queue_workers_touched && self.queue_workers.is_empty()
+            || !queue::valid_workers(&self.queue_workers, &self.backups)
+        {
+            return Err(io::Error::other("invalid Laravel queue transaction"));
+        }
         let expected = services_for(&self.reloads)?;
         if let Some(app) = &self.app_publication {
             app.validate()?;
@@ -985,6 +996,7 @@ impl Journal {
                                         paths.iter().any(|path| path == probe.path())
                                     })
                                 })
+                                || queue::is_worker_backup(&self.queue_workers, probe.path())
                         })
                         && php_pool_user(source.path(), &old.unit).is_some_and(|user| {
                             php_pool_user(destination.path(), &new.unit) == Some(user)
@@ -1061,11 +1073,12 @@ pub struct ConfigTxn {
     php_pool_switch: bool,
     nginx_alias_update: bool,
     rebuild: bool,
+    queue_workers: Vec<queue::Worker>,
 }
 
 pub(crate) struct ConfigGuard {
     _lock: tokio::sync::MutexGuard<'static, ()>,
-    _activation_lock: nix::fcntl::Flock<std::fs::File>,
+    activation_lock: Arc<nix::fcntl::Flock<std::fs::File>>,
 }
 
 impl ConfigGuard {
@@ -1083,7 +1096,7 @@ impl ConfigGuard {
         check_deadline(deadline)?;
         Ok(Self {
             _lock: lock,
-            _activation_lock: activation_lock,
+            activation_lock,
         })
     }
 }
@@ -1110,6 +1123,7 @@ impl ConfigTxn {
             php_pool_switch: false,
             nginx_alias_update: false,
             rebuild: false,
+            queue_workers: Vec::new(),
         }
     }
 
@@ -1405,6 +1419,9 @@ impl ConfigTxn {
         {
             return Ok(());
         }
+        if !self.queue_workers.is_empty() && self.tests.is_empty() && self.reloads.is_empty() {
+            return Ok(());
+        }
         if self.tests.is_empty() {
             return Err(ConfigError::MissingCommand("config test"));
         }
@@ -1451,14 +1468,20 @@ impl ConfigTxn {
     // worker that stays alive if the RPC waiter is cancelled.
     pub(crate) async fn apply_locked(
         self,
-        _guard: &ConfigGuard,
+        guard: &ConfigGuard,
         runner: &dyn CommandRunner,
         deadline: Instant,
         health: &RecoveryHealth,
     ) -> Result<(), ConfigError> {
         self.check_commands()?;
-        self.apply_prepared(runner, deadline, health, remove_journal)
-            .await
+        self.apply_prepared(
+            &guard.activation_lock,
+            runner,
+            deadline,
+            health,
+            remove_journal,
+        )
+        .await
     }
 
     pub(crate) fn stage_app(&mut self, app: StagedApp) {
@@ -1472,13 +1495,14 @@ impl ConfigTxn {
         health: &RecoveryHealth,
         finish_commit: impl FnOnce(&FsRoot, &Path) -> Result<(), ConfigError> + Send + 'static,
     ) -> Result<(), ConfigError> {
-        let _activation_lock = prepare_configuration(&self.fs, runner, health).await?;
-        self.apply_prepared(runner, deadline, health, finish_commit)
+        let activation_lock = prepare_configuration(&self.fs, runner, health).await?;
+        self.apply_prepared(&activation_lock, runner, deadline, health, finish_commit)
             .await
     }
 
     async fn apply_prepared(
         mut self,
+        activation_lock: &Arc<nix::fcntl::Flock<std::fs::File>>,
         runner: &dyn CommandRunner,
         deadline: Instant,
         health: &RecoveryHealth,
@@ -1572,6 +1596,7 @@ impl ConfigTxn {
             php_pool_switch,
             nginx_alias_update,
             rebuild,
+            mut queue_workers,
         } = self;
         for (user, version) in uninstalled_php_pools {
             match php_socket_listening(&fs, &user, deadline).await? {
@@ -1589,6 +1614,7 @@ impl ConfigTxn {
         let prepare_tests = tests.clone();
         let staged_app = staged_app.map(Arc::new);
         let app_record = staged_app.as_ref().map(|app| app.record.clone());
+        queue::snapshot(runner, &mut queue_workers, deadline).await?;
         let (mut journal, files) = spawn_blocking(move || {
             let mut journal = plan_journal(
                 &prepare_fs,
@@ -1600,6 +1626,7 @@ impl ConfigTxn {
                     account_deletion,
                     phpmyadmin,
                     rebuild,
+                    queue_workers,
                 },
                 deadline,
             )?;
@@ -1680,6 +1707,15 @@ impl ConfigTxn {
         let install_path = path.clone();
         let attempted = SyncMutex::new(Vec::new());
         let result = async {
+            let journal = if journal.queue_workers.is_empty() {
+                journal
+            } else {
+                let mut journal = journal;
+                journal.queue_workers_touched = true;
+                let journal = persist(&fs, &path, journal).await?;
+                queue::drain(activation_lock, runner, &journal.queue_workers, deadline).await?;
+                journal
+            };
             let mut files = files;
             let deferred_removal = if php_pool_switch { files.pop() } else { None };
             let mut journal = spawn_blocking(move || {
@@ -1795,6 +1831,7 @@ impl ConfigTxn {
                 })
                 .await??;
             }
+            queue::validate(&fs, runner, &journal.queue_workers, false, deadline).await?;
             let mut first_reload = 0;
             if rebuild {
                 first_reload = rebuild_php::service_count(&journal);
@@ -1881,6 +1918,7 @@ impl ConfigTxn {
                     }
                 }
             }
+            queue::apply(runner, &journal.queue_workers, false, deadline).await?;
             if let Some(app) = &staged_app {
                 let app = app.clone();
                 let fs = fs.clone();
@@ -2160,6 +2198,7 @@ struct JournalEffects {
     account_deletion: Option<AccountDeletion>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     rebuild: bool,
+    queue_workers: Vec<queue::Worker>,
 }
 
 fn plan_journal(
@@ -2175,6 +2214,7 @@ fn plan_journal(
         account_deletion,
         phpmyadmin,
         rebuild,
+        queue_workers,
     } = effects;
     let directory = Path::new(JOURNAL_DIR);
     let snapshot_group = if rebuild {
@@ -2256,6 +2296,8 @@ fn plan_journal(
         nginx_alias_update: false,
         rebuild,
         rebuild_progress,
+        queue_workers,
+        queue_workers_touched: false,
     };
     // Check the full command and backup record before copying snapshots or
     // writing live files. Operation-specific records are checked on publish.
@@ -2295,6 +2337,7 @@ fn install(
     if !journal.rebuild
         && (journal.has_nginx_probe()
             || journal.is_tool_publication()
+            || !journal.queue_workers.is_empty()
             || journal
                 .reloads
                 .iter()
@@ -2524,7 +2567,10 @@ async fn validate_restored_config(
         return Vec::new();
     }
     let validators = recovery_validators(journal);
-    if validators.is_empty() && journal.login_expiry.is_none() && journal.account_deletion.is_none()
+    if validators.is_empty()
+        && journal.login_expiry.is_none()
+        && journal.account_deletion.is_none()
+        && journal.queue_workers.is_empty()
     {
         return vec![journal_error(
             path,
@@ -2636,6 +2682,37 @@ fn site_file_error(site: &SiteDocroot, action: &'static str, source: io::Error) 
     }
 }
 
+async fn stop_rollback_workers(
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+) -> Result<(), ConfigError> {
+    if !journal.queue_workers_touched || !journal.backups_ready {
+        return Ok(());
+    }
+    queue::stop(
+        runner,
+        &journal.queue_workers,
+        Instant::now() + queue::LIFECYCLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn restore_workers(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    journal: &Journal,
+) -> Result<(), ConfigError> {
+    if !journal.queue_workers_touched {
+        return Ok(());
+    }
+    let deadline = Instant::now() + queue::LIFECYCLE_TIMEOUT;
+    if !journal.backups_ready {
+        return queue::restore_before_write(runner, &journal.queue_workers, deadline).await;
+    }
+    queue::validate(fs, runner, &journal.queue_workers, true, deadline).await?;
+    queue::apply(runner, &journal.queue_workers, true, deadline).await
+}
+
 async fn rollback_loaded(
     fs: &FsRoot,
     path: &Path,
@@ -2645,6 +2722,12 @@ async fn rollback_loaded(
     attempted: &[JournalCommand],
     live_app: Option<Arc<StagedApp>>,
 ) -> Vec<ConfigError> {
+    if let Err(error) = stop_rollback_workers(runner, &journal).await {
+        health
+            .record_issue("Laravel queue rollback", error.to_string())
+            .await;
+        return vec![error];
+    }
     let restore_fs = fs.clone();
     let restore_path = path.to_owned();
     let (journal, mut failures) = match spawn_blocking(move || {
@@ -2774,6 +2857,13 @@ async fn rollback_loaded(
         }
     }
     failures.extend(reload_failures);
+    if failures.is_empty()
+        && let Err(error) = restore_workers(fs, runner, &journal).await
+    {
+        restoration_errors.push(error.to_string());
+        failures.push(error);
+        health.0.retry.notify_one();
+    }
     let stop_errors = stop_started_services(runner, &journal, attempted).await;
     restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
     failures.extend(stop_errors);
@@ -2888,12 +2978,12 @@ async fn prepare_configuration(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
-) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
+) -> Result<Arc<nix::fcntl::Flock<std::fs::File>>, ConfigError> {
     // Repair any earlier rollback before discovering or staging live files.
-    let lock = lock_configuration(fs).await?;
+    let lock = Arc::new(lock_configuration(fs).await?);
     recover_locked_configuration(fs, runner, health).await?;
     if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
-        recover_suspensions(fs, runner, health).await?;
+        recover_suspensions(fs, &lock, runner, health).await?;
         health
             .0
             .startup_suspensions_pending
@@ -2924,6 +3014,7 @@ async fn recover_locked_configuration(
 
 async fn recover_suspensions(
     fs: &FsRoot,
+    activation_lock: &Arc<nix::fcntl::Flock<std::fs::File>>,
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
 ) -> Result<(), ConfigError> {
@@ -2943,7 +3034,7 @@ async fn recover_suspensions(
                 .map_err(|error| error.message)?
             {
                 txn.check_commands().map_err(|error| error.to_string())?;
-                txn.apply_prepared(runner, deadline, health, remove_journal)
+                txn.apply_prepared(activation_lock, runner, deadline, health, remove_journal)
                     .await
                     .map_err(|error| error.to_string())?;
             }
@@ -3013,6 +3104,10 @@ async fn recover_inner(
             continue;
         }
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
+        if let Err(error) = stop_rollback_workers(runner, &journal).await {
+            record_service_error(report, "Laravel queue rollback", error.to_string());
+            return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+        }
         let restore_fs = fs.clone();
         let restore_path = path.clone();
         let (journal, mut failures) = spawn_blocking(move || {
@@ -3044,22 +3139,21 @@ async fn recover_inner(
         }
         let restored = failures.is_empty();
         let rebuild = journal.rebuild;
+        let mut journal = Arc::new(journal);
         if journal.backups_ready {
             let service_failures = if rebuild {
-                reapply_rebuild_services(
-                    fs,
-                    path,
-                    runner,
-                    &mut Arc::new(journal),
-                    &failures,
-                    None,
-                    report,
-                )
-                .await
+                reapply_rebuild_services(fs, path, runner, &mut journal, &failures, None, report)
+                    .await
             } else {
                 reconcile_services(fs, runner, &journal, report, &failures).await
             };
             failures.extend(service_failures);
+        }
+        if failures.is_empty()
+            && let Err(error) = restore_workers(fs, runner, &journal).await
+        {
+            record_service_error(report, "Laravel queue rollback", error.to_string());
+            failures.push(error);
         }
         if !failures.is_empty() {
             if !restored {
@@ -3101,6 +3195,15 @@ async fn cleanup_recovered_journal(fs: &FsRoot, path: &Path) -> Result<(), Confi
     let cleanup_fs = fs.clone();
     let cleanup_path = path.to_owned();
     spawn_blocking(move || remove_journal(&cleanup_fs, &cleanup_path)).await?
+}
+
+pub(crate) fn is_queue_drain(fs: &FsRoot, path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+        && Journal::load(fs, path).is_ok_and(|journal| {
+            journal.phase == Phase::Staged
+                && journal.queue_workers_touched
+                && !journal.backups_ready
+        })
 }
 
 fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {

@@ -11,6 +11,7 @@ pub(super) struct Recipe {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Step {
+    ComposerProject,
     Download {
         url: String,
         checksum_url: String,
@@ -41,6 +42,7 @@ pub(super) enum Step {
         every_minutes: u32,
         argv: Vec<String>,
     },
+    QueueWorker,
     Cleanup {
         path: String,
     },
@@ -56,6 +58,7 @@ pub(super) struct Cron {
 impl Step {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::ComposerProject => "composer_project",
             Self::Download { .. } => "download",
             Self::Extract { .. } => "extract",
             Self::CreateDatabase => "create_database",
@@ -63,6 +66,7 @@ impl Step {
             Self::WriteFile { .. } => "write_file",
             Self::SetDocroot { .. } => "set_docroot",
             Self::Cron { .. } => "cron",
+            Self::QueueWorker => "queue_worker",
             Self::Cleanup { .. } => "cleanup",
         }
     }
@@ -88,8 +92,11 @@ impl Recipe {
         let mut db = false;
         let mut docroot = false;
         let mut crons = 0;
+        let mut composer = false;
+        let mut queue = false;
         for step in &recipe.steps {
             match step {
+                Step::ComposerProject if !composer => composer = true,
                 Step::Download { .. } if !archive => archive = true,
                 Step::Extract { strip_components } if archive && *strip_components <= 8 => {
                     archive = false;
@@ -108,6 +115,10 @@ impl Recipe {
                     every_minutes,
                     argv,
                 } if (1..=60).contains(every_minutes) && command_template(argv) && crons < 4 => {
+                    crons += 1;
+                }
+                Step::QueueWorker if composer && !queue && crons < 4 => {
+                    queue = true;
                     crons += 1;
                 }
                 Step::WriteFile { path, .. } | Step::Cleanup { path } if relative_path(path) => (),

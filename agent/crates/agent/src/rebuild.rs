@@ -27,8 +27,8 @@ use crate::{
     },
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SiteTemplates, pool_directory, pool_path,
-        render_php_pool, render_vhost, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_directory, pool_path, render_php_pool,
+        render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -36,6 +36,8 @@ mod nginx;
 mod session;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use crate::templates::SiteTemplates;
 
 pub(crate) use session::Sessions;
 
@@ -221,6 +223,9 @@ fn index_desired<'a>(
         .collect();
 
     let mut desired = Desired::default();
+    let domains = validate::DomainValidator::new(read_env);
+    let php_root = fs.system_path(PHP_ROOT);
+    let mut checked_php = HashSet::new();
     for site in &state.sites {
         check_deadline(deadline)?;
         let (suspended, account_php) = accounts.get_mut(site.user.as_str()).ok_or_else(|| {
@@ -229,16 +234,12 @@ fn index_desired<'a>(
                 "site refers to an account missing from desired state",
             )
         })?;
-        let templates = SiteTemplates::with_validated_user(
-            fs,
-            &site.user,
-            &site.domain,
-            &site.aliases,
-            &site.php,
-            &read_env,
-        )?;
-        for name in templates.names() {
-            if !desired.names.insert(name.to_owned()) {
+        let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
+        if checked_php.insert(site.php.as_str()) {
+            validate::php_version_at(&site.php, &php_root)?;
+        }
+        for name in std::iter::once(&domain).chain(&aliases) {
+            if !desired.names.insert(name.clone()) {
                 return Err(ResponseError::new(
                     ErrorCode::Validation,
                     format!("duplicate site name or alias: {name}"),
@@ -269,7 +270,6 @@ fn index_desired<'a>(
                 ));
             }
         }
-        let (domain, aliases) = templates.into_names();
         let mut normal = vhost_path(&domain);
         let hosted = Arc::new(HostedSite {
             user: site.user.clone(),

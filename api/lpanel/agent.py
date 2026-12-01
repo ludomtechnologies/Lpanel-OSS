@@ -12,7 +12,17 @@ from pydantic import JsonValue
 _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _CONNECT_RETRY_INTERVAL = 0.05
-_OPERATION_TIMEOUTS = {"tools.ensure": 180.0, "appinstall.run": 245.0}
+_OPERATION_TIMEOUTS = {
+    "tools.ensure": 180.0,
+    "appinstall.run": 245.0,
+    "appinstall.set_queue_worker": 180.0,
+    "account.suspend": 180.0,
+    "account.unsuspend": 180.0,
+    "account.delete": 180.0,
+    "site.delete": 180.0,
+    "site.set_php": 180.0,
+}
+_LARAVEL_INSTALL_TIMEOUT = 515.0
 _MAX_APP_PROGRESS = 34
 
 
@@ -98,7 +108,10 @@ class AgentClient:
             raise AgentValidationError("This agent operation accepts only JSON.")
         rpc_timeout = self._rpc_timeout_override
         if rpc_timeout is None:
-            rpc_timeout = _OPERATION_TIMEOUTS.get(op, self.timeout)
+            if streaming and params is not None and params.get("app") == "laravel":
+                rpc_timeout = _LARAVEL_INSTALL_TIMEOUT
+            else:
+                rpc_timeout = _OPERATION_TIMEOUTS.get(op, self.timeout)
 
         request_id = uuid4().hex
         try:

@@ -374,6 +374,21 @@ impl Workspace {
         .into())
     }
 
+    pub(crate) fn write_launcher(&self, bytes: &[u8], group: u32) -> io::Result<PathBuf> {
+        let name = "laravel-composer.php";
+        let mut file = self.staging_file(name)?;
+        file.write_all(bytes)?;
+        set_attributes(
+            &file,
+            0o440,
+            Owner {
+                uid: self.directory.metadata()?.uid(),
+                gid: group,
+            },
+        )?;
+        self.path(name)
+    }
+
     pub(crate) fn write_file(
         &self,
         path: &str,

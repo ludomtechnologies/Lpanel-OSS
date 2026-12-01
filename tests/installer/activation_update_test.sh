@@ -40,6 +40,7 @@ for release in "$old" "$new"; do
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
+      -e "s|/usr/bin/git|$test_root/bin/git|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-activate" >"$release/scripts/lpanel-activate"
   sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
@@ -70,8 +71,18 @@ STUB
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/lpanel-system"
 done
-cp "$ROOT/packaging/hosted-suspension-format-v1" "$new/packaging/"
+cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1} "$new/packaging/"
 ln -s "$old" "$prefix/current"
+
+cat >"$test_root/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/apt.calls"
+if [[ "$*" == 'install -y --no-install-recommends git' ]]; then
+  install -m 0755 /dev/null "$ACTIVATION_TEST_ROOT/bin/git"
+fi
+STUB
+chmod +x "$test_root/bin/apt-get"
 
 cat >"$test_root/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
@@ -339,6 +350,14 @@ if activate --rollback --restore-db; then
 fi
 [[ "$(readlink "$prefix/current")" == "$new" ]]
 mv "$marker.save" "$marker"
+queue_unit="$test_root/systemd/lpanel-queue-test.service"
+touch "$queue_unit"
+if output="$(activate --rollback --restore-db 2>&1)"; then
+  echo "activation rolled back to a release that cannot manage persistent queue workers" >&2
+  exit 1
+fi
+[[ "$output" == *"target release is incompatible with Laravel queue workers"* ]]
+rm "$queue_unit"
 activate --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(cat "$test_root/protected/last-switch-db")" == 'preserve this file' ]]
@@ -385,3 +404,5 @@ grep -Fq 'rolled back to 1.2.4' "$test_root/proxy-output"
 cmp "$test_root/prior-panel-vhost" "$panel_vhost"
 cmp "$test_root/prior-served-probe" "$test_root/served-probe"
 printf 'Activation fallback, nginx upstream rollback, backup and suspension compatibility tests passed\n'
+
+[[ "$(cat "$test_root/apt.calls")" == $'update\ninstall -y --no-install-recommends git' ]]

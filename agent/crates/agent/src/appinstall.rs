@@ -1,4 +1,6 @@
+mod laravel;
 mod pending;
+mod queue;
 mod recipe;
 mod schedule;
 mod state;
@@ -11,6 +13,7 @@ use std::{
     io::{self, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
+    process::Output,
     sync::Arc,
     time::Duration,
 };
@@ -18,7 +21,7 @@ use std::{
 use data_encoding::HEXLOWER;
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{AppInstallParams, DbIdentity},
+    validate::{AppInstallParams, DbIdentity, stable_release_version},
 };
 use minijinja::{Value as TemplateValue, context};
 use ring::digest::{Context, SHA256};
@@ -43,6 +46,7 @@ use crate::{
     templates::{self, certificate_dir, render_vhost_with_root},
 };
 use pending::{Pending, PendingDatabase};
+pub(crate) use queue::{restore_workers, set_worker, stage_account_workers};
 pub(crate) use recipe::relative_path;
 use recipe::{Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
@@ -51,6 +55,7 @@ use state::Installed;
 pub(crate) use state::{docroot, stage_account_removal, stage_site_removal};
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(150);
+const LARAVEL_INSTALL_TIMEOUT: Duration = Duration::from_secs(420);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -61,13 +66,18 @@ pub(crate) async fn run(
     progress: impl Fn(usize, &'static str) + Send + Sync + 'static,
 ) -> Result<Value, ResponseError> {
     let recipe = Recipe::load(&input.app)?;
+    let timeout = if input.app == "laravel" {
+        LARAVEL_INSTALL_TIMEOUT
+    } else {
+        INSTALL_TIMEOUT
+    };
     install(
         &ops,
         input,
         password,
         recipe,
         progress,
-        Instant::now() + INSTALL_TIMEOUT,
+        Instant::now() + timeout,
     )
     .await
 }
@@ -103,6 +113,9 @@ async fn install(
 ) -> Result<Value, ResponseError> {
     let user = &input.site_id.user;
     let domain = &input.site_id.domain;
+    if input.app == "laravel" {
+        laravel::require_git(&ops.fs)?;
+    }
     let _account = ops.lock_account_database(user, deadline).await?;
     let _database = timeout_at(deadline, ops.database_service.read())
         .await
@@ -114,6 +127,9 @@ async fn install(
         .await
         .map_err(config_error)?;
     let (site, _) = site::active_app_site(&ops.fs, user, domain)?;
+    let php = (input.app == "laravel")
+        .then(|| laravel::Php::for_site(&ops.fs, user))
+        .transpose()?;
     let identity = site.app_site_identity(&ops.fs).map_err(fs_error)?;
     let narrow_root = recipe
         .steps
@@ -154,9 +170,14 @@ async fn install(
     // Downloads and recipe commands work on a private tree. Release the
     // global configuration lock until the site is ready to publish.
     drop(guard);
+    let queue_connection = if input.queue_worker {
+        "database"
+    } else {
+        "sync"
+    };
     let public = context! {
         app => input.app,
-        version => input.version,
+        version => input.version.as_str(),
         path => input.path,
         domain => domain,
         site_user => user,
@@ -167,6 +188,7 @@ async fn install(
         admin_email => input.admin_email,
         locale => input.locale,
         url => format!("{scheme}://{domain}{}", input.path),
+        queue_connection => queue_connection,
     };
     let mut manifest = Installed {
         id: id.clone(),
@@ -179,6 +201,8 @@ async fn install(
         docroot: None,
         cron: Vec::new(),
         scheduled_from: None,
+        queue_limits: input.queue_limits,
+        queue_worker: None,
     };
     for step in &recipe.steps {
         match step {
@@ -190,6 +214,7 @@ async fn install(
                 every_minutes: *every_minutes,
                 argv: render_argv(argv, &public)?,
             }),
+            Step::QueueWorker => manifest.queue_worker = Some(input.queue_worker),
             _ => (),
         }
     }
@@ -229,6 +254,8 @@ async fn install(
         admin_password: password,
         db_name: &input.db_name,
         db_password,
+        php,
+        resolved_version: None,
         pending,
         archive: None,
         deadline,
@@ -236,6 +263,9 @@ async fn install(
     };
     let ready = async {
         for (index, step) in recipe.steps.into_iter().enumerate() {
+            if matches!(step, Step::QueueWorker) && !input.queue_worker {
+                continue;
+            }
             check_deadline(deadline)?;
             progress(index + 1, step.kind());
             install.step(step, &public).await?;
@@ -289,7 +319,7 @@ async fn install(
     }
     Ok(json!({
         "app": input.app,
-        "version": input.version,
+        "version": install.resolved_version.unwrap_or(input.version),
         "path": input.path,
         "database": database_created.then_some(&input.db_name),
     }))
@@ -303,6 +333,8 @@ struct Install<'a> {
     admin_password: Zeroizing<String>,
     db_name: &'a str,
     db_password: Zeroizing<String>,
+    php: Option<laravel::Php>,
+    resolved_version: Option<String>,
     pending: Pending,
     archive: Option<&'static str>,
     deadline: Instant,
@@ -330,6 +362,38 @@ impl Install<'_> {
 
     async fn step(&mut self, step: Step, public: &TemplateValue) -> Result<(), ResponseError> {
         match step {
+            Step::ComposerProject => {
+                let php = self.php.as_ref().ok_or_else(invalid_recipe)?;
+                let launcher = self
+                    .workspace
+                    .write_launcher(
+                        include_bytes!("../recipes/laravel-composer.php"),
+                        self.site.owner.gid,
+                    )
+                    .map_err(fs_error)?;
+                let argv = php
+                    .scope_command()
+                    .chain([
+                        launcher.into_os_string(),
+                        render("{{ version }}", public)?.into(),
+                        php.version.as_str().into(),
+                    ])
+                    .collect();
+                let output = self.run_step(argv, None, 300, 512).await?;
+                let text = String::from_utf8_lossy(&output.stdout);
+                let version = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("LPANEL_LARAVEL_VERSION="))
+                    .map(|version| version.strip_prefix('v').unwrap_or(version))
+                    .filter(|version| stable_release_version(version).is_ok())
+                    .ok_or_else(|| {
+                        ResponseError::new(
+                            ErrorCode::CommandFailed,
+                            "Composer did not report the Laravel project version",
+                        )
+                    })?;
+                self.resolved_version = Some(version.to_owned());
+            }
             Step::Download { url, checksum_url } => {
                 self.download(&render(&url, public)?, &render(&checksum_url, public)?)
                     .await?;
@@ -374,10 +438,14 @@ impl Install<'_> {
                 timeout_seconds,
                 memory_mb,
             } => {
-                let argv = render_argv(&argv, public)?
-                    .into_iter()
-                    .map(OsString::from)
-                    .collect();
+                let argv = render_argv(&argv, public)?;
+                let argv = match &self.php {
+                    Some(php) if argv[0] == "/usr/bin/php" => php
+                        .scope_command()
+                        .chain(argv.into_iter().skip(1).map(Into::into))
+                        .collect(),
+                    _ => argv.into_iter().map(Into::into).collect(),
+                };
                 let input = stdin
                     .map(|input| self.secret(public, &input))
                     .transpose()?
@@ -400,7 +468,7 @@ impl Install<'_> {
                     .write_file(&path, contents.as_bytes(), mode, self.site.owner)
                     .map_err(fs_error)?;
             }
-            Step::SetDocroot { .. } | Step::Cron { .. } => (),
+            Step::SetDocroot { .. } | Step::Cron { .. } | Step::QueueWorker => (),
             Step::Cleanup { path } => {
                 self.run_step(
                     ["/usr/bin/rm", "-rf", "--one-file-system", "--", &path]
@@ -547,7 +615,7 @@ impl Install<'_> {
         input: Option<Zeroizing<Vec<u8>>>,
         seconds: u64,
         memory: u32,
-    ) -> Result<(), ResponseError> {
+    ) -> Result<Output, ResponseError> {
         let workdir = self.workspace.path("payload").map_err(fs_error)?;
         let home = self.workspace.path("home").map_err(fs_error)?;
         let command = ScopedCommand {
@@ -564,7 +632,7 @@ impl Install<'_> {
         self.run_scoped(command).await
     }
 
-    async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<(), ResponseError> {
+    async fn run_scoped(&mut self, command: ScopedCommand<'_>) -> Result<Output, ResponseError> {
         let id = database::new_operation_lock()?;
         self.pending.scope = Some(id.clone());
         self.pending.store(&self.ops.fs)?;
@@ -582,6 +650,14 @@ impl Install<'_> {
     async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
         let fs = &self.ops.fs;
         let (site, names) = site::active_app_site(fs, &self.site.user, &self.site.domain)?;
+        if let Some(php) = &self.php
+            && laravel::Php::for_site(fs, &site.user)? != *php
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "site PHP-FPM version changed during Laravel installation",
+            ));
+        }
         if site.owner != self.site.owner
             || site.app_site_identity(fs).map_err(fs_error)? != self.state.site
             || (self.pending.path != "/"
@@ -629,6 +705,15 @@ impl Install<'_> {
             self.state.scheduled_from = Some(current_minute()?.saturating_add(1));
         }
         self.state.stage(fs, &mut txn)?;
+        if self.state.worker_enabled() {
+            queue::stage_worker(
+                fs,
+                &mut txn,
+                &site,
+                &self.state,
+                self.php.as_ref().ok_or_else(invalid_recipe)?,
+            )?;
+        }
         txn.stage(&vhost.path, vhost.contents, 0o644, site::agent_owner())
             .map_err(fs_error)?;
         txn.require_active_services();
@@ -684,7 +769,7 @@ impl ScopedCommand<'_> {
         deadline: Instant,
         unit: &str,
         unsettled: &mut bool,
-    ) -> Result<(), ResponseError> {
+    ) -> Result<Output, ResponseError> {
         check_deadline(deadline)?;
         let user = format!("--reuid={}", self.owner.uid);
         let group = format!("--regid={}", self.owner.gid);
@@ -762,7 +847,7 @@ impl ScopedCommand<'_> {
         if !output.status.success() {
             return Err(command_failed("application command", &output));
         }
-        Ok(())
+        Ok(output)
     }
 }
 

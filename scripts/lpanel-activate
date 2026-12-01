@@ -84,6 +84,17 @@ check_layout() {
   done
 }
 
+check_queue_worker_compatibility() {
+  local target="$1" unit
+  [[ ! -f "$target/packaging/laravel-queue-unit-v1" ]] || return 0
+  for unit in /etc/systemd/system/lpanel-queue-*.service; do
+    if [[ -e "$unit" || -L "$unit" ]]; then
+      echo "target release cannot manage Laravel queue worker $unit" >&2
+      return 1
+    fi
+  done
+}
+
 build_venv() {
   local r="$1" py="3.12"
   [[ -f "$r/api/PYTHON_VERSION" ]] && py="$(tr -d '[:space:]' <"$r/api/PYTHON_VERSION")"
@@ -338,6 +349,12 @@ switch_to() {  # switch_to NEW_DIR — returns non-zero after rolling back on fa
   check_layout "$new"
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
+    if [[ ! -x /usr/bin/git ]]; then
+      log "installing Git for Laravel recipes"
+      apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
+        || die "could not install Git"
+    fi
   fi
   chmod -R go-w "$new"
   [[ "$ROLE" == panel ]] && build_venv "$new"
@@ -424,6 +441,7 @@ do_rollback() {
   db_cur=""; db_prev_head=""
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$prev" || die "target release is incompatible with suspended sites"
+    check_queue_worker_compatibility "$prev" || die "target release is incompatible with Laravel queue workers"
     db_cur="$(as_service_user "$cur/venv/bin/lpanel" db current 2>/dev/null || true)"
     db_prev_head="$(as_service_user "$prev/venv/bin/lpanel" db heads 2>/dev/null || true)"
   fi
