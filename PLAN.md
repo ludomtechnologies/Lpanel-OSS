@@ -296,7 +296,7 @@ Added in M12–M17:
 
 ## M8 — Web UI *(parallel OK after T5.3)*
 
-- [ ] **T8.1 Shared scaffold**
+- [x] **T8.1 Shared scaffold**
   Three Vite entries (`src/admin`, `src/panel` for clients, `src/landing`) sharing `src/shared` (API client generated from OpenAPI via `npm run gen:api`, UI components, form validation), producing `dist/admin/`, `dist/panel/` and `dist/landing/`. Admin and client apps each use Vue Router (history mode), Pinia, their own login page and role guard on their respective domains, toast notifications, and a job-progress component.
 
 - [ ] **T8.2 Admin app (Admin Panel Domain)**

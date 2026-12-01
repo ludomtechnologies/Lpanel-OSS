@@ -1,5 +1,7 @@
+<script setup lang="ts">
+import PageLayout from '../shared/components/PageLayout.vue'
+</script>
+
 <template>
-  <main>
-    <h1>Lpanel Hosting</h1>
-  </main>
+  <PageLayout title="Lpanel Hosting" />
 </template>

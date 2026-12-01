@@ -1,5 +1,7 @@
+<script setup lang="ts">
+import PanelShell from '../shared/components/PanelShell.vue'
+</script>
+
 <template>
-  <main>
-    <h1>Lpanel Client Panel</h1>
-  </main>
+  <PanelShell title="Lpanel Client Panel" />
 </template>
