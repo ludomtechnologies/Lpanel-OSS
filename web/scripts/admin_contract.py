@@ -5,11 +5,10 @@ takes precedence and the corresponding declaration can be removed here.
 """
 
 import json
-from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, FastAPI, Header, Path
-from pydantic import BaseModel, Field, SecretStr
+from fastapi import APIRouter, FastAPI, Path
+from pydantic import BaseModel
 
 from lpanel.main import create_app
 from lpanel.routers.client.resources import ClientPlanLimits
@@ -18,20 +17,6 @@ router = APIRouter(prefix="/api/admin")
 client = APIRouter(prefix="/api/client")
 public = APIRouter(prefix="/api/public")
 Id = Annotated[int, Path(ge=1, le=2**53 - 1)]
-
-
-class OrderView(BaseModel):
-    id: int
-    user_id: int
-    plan_id: int
-    primary_domain: str
-    status: Literal["pending", "approved", "rejected", "provisioned", "failed"]
-    admin_note: str | None
-    created_at: datetime
-
-
-class OrderDecision(BaseModel):
-    admin_note: str | None = None
 
 
 class QueuedJob(BaseModel):
@@ -73,15 +58,6 @@ class PublicSite(BaseModel):
     csrf_token: str | None = None
 
 
-class SignupRequest(BaseModel):
-    name: str = Field(min_length=1)
-    email: str = Field(min_length=1, max_length=254)
-    password: SecretStr = Field(min_length=1, max_length=1024)
-    plan_slug: str
-    primary_domain: str = Field(min_length=1)
-    honeypot: str = ""
-
-
 @public.get("/site", response_model=PublicSite)
 def public_site() -> None:
     raise NotImplementedError
@@ -94,13 +70,6 @@ def public_plans() -> None:
 
 @public.get("/plans/{slug}", response_model=PublicPlan)
 def public_plan(slug: str) -> None:
-    raise NotImplementedError
-
-
-@public.post("/signup", status_code=202)
-def signup(
-    body: SignupRequest, csrf_token: Annotated[str, Header(alias="X-CSRF-Token")]
-) -> None:
     raise NotImplementedError
 
 
@@ -134,15 +103,8 @@ def create_client_upgrade_order(body: ClientUpgradeOrderCreate) -> None:
     raise NotImplementedError
 
 
-@router.get("/orders", response_model=list[OrderView])
 @router.get("/plans", response_model=list[PlanView])
 def collection() -> None:
-    raise NotImplementedError
-
-
-@router.post("/orders/{id}/approve", response_model=QueuedJob, status_code=202)
-@router.post("/orders/{id}/reject", status_code=204)
-def decide(id: Id, body: OrderDecision) -> None:
     raise NotImplementedError
 
 

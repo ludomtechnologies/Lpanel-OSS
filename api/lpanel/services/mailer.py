@@ -73,7 +73,7 @@ def mailbox_address(value: str, label: str) -> Address:
     return address
 
 
-def _validate_relay(settings: Settings) -> tuple[str, Address]:
+def validate_relay(settings: Settings) -> tuple[str, Address]:
     host = settings.smtp_host
     if any(char.isspace() or not char.isprintable() for char in host):
         raise RelayConfigError("Configure a valid LPANEL_SMTP_HOST.")
@@ -131,7 +131,8 @@ def _auth_url(settings: Settings, context: dict[str, object], path: str) -> str:
     if expires_at <= datetime.now(UTC):
         raise MailError("Email token expired before delivery.")
     token = email_token_for_delivery(secret, nonce)
-    return f"{origin}/{path}#token={token}"
+    fragment_key = "signup" if context.get("signup") is True else "token"
+    return f"{origin}/{path}#{fragment_key}={token}"
 
 
 def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMessage:
@@ -143,6 +144,8 @@ def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMes
         raise MailError("Email template context is invalid.")
     context = {"name": "", **email.context}
     path = AUTH_PATHS.get(email.template)
+    if email.template == "verify_email" and context.get("confirm_order") is True:
+        path = "confirm-order"
     if path is not None:
         context["action_url"] = _auth_url(settings, context, path)
     if email.template == "order_approved":
@@ -178,7 +181,7 @@ def _send(host: str, port: int, message: EmailMessage) -> None:
 
 def send_test(settings: Settings, to: str) -> None:
     """Send a diagnostic message and report whether the relay accepted it."""
-    host, sender = _validate_relay(settings)
+    host, sender = validate_relay(settings)
     message = _message(
         sender, to, "Lpanel test email", "This is a test of the Lpanel SMTP relay."
     )
@@ -249,7 +252,7 @@ def _process_due(
 
 
 def process_next(engine: Engine, settings: Settings, lock_path: Path) -> bool:
-    host, sender = _validate_relay(settings)
+    host, sender = validate_relay(settings)
     # Separate API processes share the same lock, including during SMTP and
     # outcome writes. A released lock makes an interrupted claim recoverable.
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)

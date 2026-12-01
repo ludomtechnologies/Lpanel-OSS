@@ -14,8 +14,9 @@ from lpanel.routers.dependencies import (
     get_settings,
     require_auth_host,
     require_csrf,
+    require_license_active,
 )
-from lpanel.services import auth
+from lpanel.services import auth, orders
 from lpanel.services.auth import EmailPurpose, Role
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -57,6 +58,11 @@ class TokenRequest(BaseModel):
 
 class PasswordResetRequest(TokenRequest):
     password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class VerifyEmailRequest(TokenRequest):
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
+    signup: bool = False
 
 
 def set_auth_cookie(response: Response, key: str, value: str) -> None:
@@ -165,12 +171,74 @@ def forgot_password(
 
 @router.post("/verify-email", status_code=204, dependencies=[CsrfCheck])
 def verify_email(
+    data: VerifyEmailRequest, request: Request, role: AuthHost, db: Db
+) -> Response:
+    if role == "client" and data.password is None:
+        raise HTTPException(422, "Set a password to verify your email.")
+    token = data.token.get_secret_value()
+    password = data.password.get_secret_value() if data.password else None
+    if role == "client" and (data.signup or orders.has_pending_signup(db, token)):
+        if redeem_signup(db, request, token, password):
+            return Response(status_code=204)
+        raise HTTPException(400, "Invalid or expired signup link. Sign up again.")
+    try:
+        redeemed = auth.redeem_email_token(
+            db,
+            role,
+            token,
+            client_ip(request),
+            purpose="verify",
+            password=password,
+        )
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if not redeemed:
+        raise HTTPException(400, "Invalid or expired email token.")
+    return Response(status_code=204)
+
+
+def redeem_signup(db: Db, request: Request, token: str, password: str | None) -> bool:
+    try:
+        result = orders.confirm_signup(
+            db,
+            token,
+            client_ip(request),
+            password=password,
+            authorize=lambda: require_license_active(request),
+        )
+    except auth.RateLimited:
+        raise too_many_attempts() from None
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    if result == "changed":
+        raise HTTPException(
+            409, "This plan is unavailable or its terms changed. Sign up again."
+        )
+    if result == "invalid":
+        raise HTTPException(400, "Invalid or expired signup link. Sign up again.")
+    return result == "confirmed"
+
+
+@router.post("/signup-details", dependencies=[CsrfCheck])
+def signup_details(data: TokenRequest, role: AuthHost, db: Db) -> orders.SignupReview:
+    review = (
+        orders.signup_review(db, data.token.get_secret_value())
+        if role == "client"
+        else None
+    )
+    if review is None:
+        raise HTTPException(400, "Invalid or expired signup link. Sign up again.")
+    return review
+
+
+@router.post("/confirm-order", status_code=204, dependencies=[CsrfCheck])
+def confirm_order(
     data: TokenRequest, request: Request, role: AuthHost, db: Db
 ) -> Response:
-    if not auth.redeem_email_token(
-        db, role, data.token.get_secret_value(), client_ip(request)
+    if role != "client" or not redeem_signup(
+        db, request, data.token.get_secret_value(), None
     ):
-        raise HTTPException(400, "Invalid or expired email token.")
+        raise HTTPException(400, "Invalid or expired signup link. Sign up again.")
     return Response(status_code=204)
 
 
@@ -184,6 +252,7 @@ def reset_password(
             role,
             data.token.get_secret_value(),
             client_ip(request),
+            purpose="reset",
             password=data.password.get_secret_value(),
         )
     except auth.PasswordHashBusy:

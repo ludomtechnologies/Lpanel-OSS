@@ -1,0 +1,1265 @@
+import asyncio
+import re
+from collections.abc import Mapping
+from datetime import timedelta
+from pathlib import Path
+from threading import Event
+from time import monotonic, monotonic_ns, sleep
+
+import pytest
+from alembic import command
+from conftest import FakeAgent
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx2 import Response
+from pydantic import JsonValue
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from lpanel.agent import AgentClient, AgentConnectionError
+from lpanel.config import Settings
+from lpanel.db import migrate, migration_config, write_transaction
+from lpanel.license import service as license_service
+from lpanel.main import create_app
+from lpanel.models import (
+    Account,
+    AuditLog,
+    EmailToken,
+    Job,
+    Order,
+    OutboxEmail,
+    PendingAccountCreate,
+    PendingSignup,
+    Plan,
+    Setting,
+    Site,
+    User,
+)
+from lpanel.models import Session as LoginSession
+from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
+from lpanel.services import auth, jobs, mailer, orders, plans, sites
+
+LANDING = "https://example.test"
+PANEL = "https://panel.example.test"
+ADMIN = "https://admin.example.test"
+ORDERS = "/api/admin/orders"
+SIGNUP = "/api/public/signup"
+ADMIN_HEADERS = {
+    "Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf",
+    CSRF_HEADER: "csrf",
+}
+SIGNUP_DATA = {
+    "name": " Alice ",
+    "email": "Alice+Test@EXAMPLE.net",
+    "password": "example test password",
+    "plan_slug": "starter",
+    "primary_domain": "BÜCHER.test",
+}
+DOMAIN = "xn--bcher-kva.test"
+TYPE_PANEL = tuple[FastAPI, TestClient, TestClient]
+SYSTEM_INFO = {
+    "distro": None,
+    "kernel": None,
+    "uptime_seconds": None,
+    "load": None,
+    "memory": None,
+    "disk": None,
+    "php_versions": ["8.9", "8.10"],
+    "version": "dev",
+    "health": {"status": "ok", "recovery_errors": []},
+}
+
+
+@pytest.fixture
+def panel(
+    tmp_path: Path, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> TYPE_PANEL:
+    settings = Settings.model_validate(
+        {
+            "db_url": f"sqlite:///{tmp_path / 'panel.db'}",
+            "admin_domain": "admin.example.test",
+            "panel_domain": "panel.example.test",
+            "landing_domain": "example.test",
+            "secret_key": "test email token secret",
+            "smtp_from": "signup@example.test",
+            "agent_socket": fake_agent.socket_path,
+            "license_dev": "1",
+            "license_token_file": tmp_path / "license.token",
+        }
+    )
+    migrate(settings.db_url)
+    monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(mailer, "_send", lambda *_: None)
+    monkeypatch.setattr(
+        license_service, "STATUS_FILE", tmp_path / "license-status.json"
+    )
+    monkeypatch.setattr(
+        license_service, "REFUSAL_FILE", tmp_path / "license-refusal.json"
+    )
+    app = create_app(settings)
+    with Session(app.state.db) as db, db.begin():
+        admin = User(
+            username="admin", name="Admin", password_hash="unused", role="admin"
+        )
+        db.add(admin)
+        db.add(Setting(key="signups_open", value=True))
+        db.add(
+            Plan(
+                slug="starter",
+                name="Starter",
+                description="",
+                price_cents=0,
+                currency="USD",
+                period="monthly",
+                disk_mb=500,
+                bandwidth_gb=4,
+                max_sites=1,
+                max_databases=0,
+                is_public=True,
+            )
+        )
+        db.flush()
+        db.add(
+            LoginSession(
+                user_id=admin.id,
+                token_hash=auth.token_hash("admin"),
+                csrf_token="csrf",
+                ip="192.0.2.1",
+                user_agent="",
+                expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+            )
+        )
+    return (
+        app,
+        TestClient(app, base_url=LANDING),
+        TestClient(app, base_url=ADMIN, headers=ADMIN_HEADERS),
+    )
+
+
+def signup_headers(browser: TestClient) -> dict[str, str]:
+    response = browser.get("/api/public/site")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["signups_open"]
+    cookie = response.headers["set-cookie"]
+    assert all(
+        flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=lax", "Path=/")
+    )
+    assert "Domain=" not in cookie
+    return {CSRF_HEADER: response.json()["csrf_token"]}
+
+
+def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
+    app, landing, admin = panel
+    headers = signup_headers(landing)
+    assert landing.post(SIGNUP, json=SIGNUP_DATA).status_code == 403
+    parameters = app.openapi()["paths"][SIGNUP]["post"]["parameters"]
+    (csrf_header,) = [item for item in parameters if item["name"] == CSRF_HEADER]
+    assert csrf_header["in"] == "header" and csrf_header["required"]
+    for content_type in ("text/plain", "application/x-www-form-urlencoded", ""):
+        response = landing.post(
+            SIGNUP, content=b"{}", headers={**headers, "content-type": content_type}
+        )
+        assert response.status_code == 415
+    assert (
+        landing.post(f"{ADMIN}{SIGNUP}", json=SIGNUP_DATA, headers=headers).status_code
+        == 403
+    )
+    closed = admin.put(
+        "/api/admin/settings", json={"revision": 0, "signups_open": False}
+    )
+    assert closed.status_code == 200
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 403
+    assert landing.get("/api/public/site").json()["csrf_token"] is None
+    reopened = admin.put(
+        "/api/admin/settings",
+        json={"revision": closed.json()["revision"], "signups_open": True},
+    )
+    assert reopened.status_code == 200
+    sender = app.state.settings.smtp_from
+    app.state.settings.smtp_from = " "
+    unavailable = landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers)
+    assert (
+        unavailable.status_code == 503 and "no sender is configured" in unavailable.text
+    )
+    app.state.settings.smtp_from = sender
+    smtp_host = app.state.settings.smtp_host
+    app.state.settings.smtp_host = "invalid relay"
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 503
+    app.state.settings.smtp_host = smtp_host
+
+    for attempt in range(auth.ATTEMPT_LIMIT):
+        response = landing.post(
+            SIGNUP,
+            json={
+                **SIGNUP_DATA,
+                "email": f"bot{attempt}@example.net",
+                "honeypot": "bot",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 202 and response.content == b""
+    response = landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers)
+    assert response.status_code == 429
+    assert "retry-after" in response.headers
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Order)).all() == []
+        assert db.scalars(select(OutboxEmail)).all() == []
+        assert db.scalars(select(PendingSignup)).all() == []
+
+
+def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
+    app, landing, _ = panel
+    headers = signup_headers(landing)
+    app.state.license.dev = False
+
+    restricted = landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers)
+
+    assert restricted.status_code == 402
+    assert restricted.json()["code"] == "license_restricted"
+    assert restricted.headers["cache-control"] == "no-store"
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Order)).all() == []
+        assert db.scalars(select(OutboxEmail)).all() == []
+        assert db.scalars(select(PendingSignup)).all() == []
+
+    app.state.license.dev = True
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
+
+
+def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> None:
+    app, landing, admin = panel
+    headers = signup_headers(landing)
+    with Session(app.state.db) as db, db.begin():
+        plan = db.scalars(select(Plan)).one()
+        plan.is_public = False
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 404
+    with Session(app.state.db) as db, db.begin():
+        db.scalars(select(Plan)).one().is_public = True
+    for invalid in [
+        {"primary_domain": "www.example.test"},
+        {"primary_domain": "../other.test"},
+        {"email": "Alice <al@example.net>"},
+        {"name": " "},
+    ]:
+        response = landing.post(
+            SIGNUP, json={**SIGNUP_DATA, **invalid}, headers=headers
+        )
+        assert response.status_code == 422
+        assert SIGNUP_DATA["password"] not in response.text
+    for data in [SIGNUP_DATA, {**SIGNUP_DATA, "email": SIGNUP_DATA["email"].lower()}]:
+        response = landing.post(SIGNUP, json=data, headers=headers)
+        assert response.status_code == 202 and response.content == b""
+
+    assert admin.get(ORDERS).json() == []
+    with Session(app.state.db) as db:
+        assert db.scalars(select(User).where(User.role == "client")).all() == []
+        pending = db.scalars(select(PendingSignup)).one()
+        assert (pending.name, pending.email, pending.primary_domain) == (
+            "Alice",
+            SIGNUP_DATA["email"].lower(),
+            DOMAIN,
+        )
+    original, replacement = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, original).status_code == 400
+    assert (
+        client.post(SIGNUP_DETAILS, json={"token": original}, headers=csrf).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/auth/verify-email", json={"token": replacement}, headers=csrf
+        ).status_code
+        == 422
+    )
+    app.state.license.dev = False
+    assert redeem(client, csrf, replacement).status_code == 402
+    app.state.license.dev = True
+    assert redeem(client, csrf, replacement).status_code == 204
+    assert redeem(client, csrf, replacement).status_code == 400
+    (order,) = admin.get(ORDERS).json()
+    path = f"{ORDERS}/{order['id']}"
+    decision = {"revision": order["revision"]}
+    assert order["status"] == "pending" and order["primary_domain"] == DOMAIN
+    assert landing.get(ORDERS, headers=ADMIN_HEADERS).status_code == 403
+    assert TestClient(app, base_url=ADMIN).get(ORDERS).status_code == 401
+    assert (
+        admin.post(
+            f"{path}/reject", json=decision, headers={CSRF_HEADER: ""}
+        ).status_code
+        == 403
+    )
+    for password, expected in ((SIGNUP_DATA["password"], 401), (OWNER_PASSWORD, 200)):
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"identifier": SIGNUP_DATA["email"], "password": password},
+                headers=csrf,
+            ).status_code
+            == expected
+        )
+    session = client.cookies.get(SESSION_COOKIE)
+    client_headers = {
+        "Cookie": f"{SESSION_COOKIE}={session}; {CSRF_COOKIE}=csrf",
+        CSRF_HEADER: "csrf",
+    }
+    assert (
+        admin.post(f"{path}/reject", json=decision, headers=client_headers).status_code
+        == 401
+    )
+    # Review remains available during a license restriction.
+    app.state.license.dev = False
+    assert (
+        admin.post(
+            f"{path}/reject", json=decision | {"admin_note": "Rejected"}
+        ).status_code
+        == 204
+    )
+    assert admin.post(f"{path}/reject", json=decision).status_code == 409
+    with Session(app.state.db) as db:
+        stored = db.scalars(select(Order)).one()
+        assert stored.status == "rejected" and stored.admin_note == "Rejected"
+        assert stored.decided_at is not None and stored.confirmed_at is not None
+        assert db.scalars(
+            select(OutboxEmail.template).order_by(OutboxEmail.id)
+        ).all() == ["verify_email", "verify_email", "order_rejected"]
+        assert db.scalars(select(Job)).all() == []
+        assert db.scalars(select(PendingSignup)).all() == []
+        actions = db.scalars(select(AuditLog.action)).all()
+        assert actions.count("order.signup_requested") == 2
+        assert actions.count("order.confirm") == actions.count("order.reject") == 1
+
+
+def verification_tokens(app: FastAPI) -> list[str]:
+    with Session(app.state.db) as db:
+        emails = db.scalars(
+            select(OutboxEmail)
+            .where(OutboxEmail.template == "verify_email")
+            .order_by(OutboxEmail.id)
+        )
+        return [
+            auth.email_token_for_delivery(
+                app.state.settings.secret_key.get_secret_value(),
+                email.context["token_nonce"],
+            )
+            for email in emails
+        ]
+
+
+OWNER_PASSWORD = "mailbox-owner-password"
+SIGNUP_DETAILS = "/api/auth/signup-details"
+
+
+def confirmation_client(
+    app: FastAPI, ip: str = "192.0.2.5"
+) -> tuple[TestClient, dict[str, str]]:
+    client = TestClient(app, base_url=PANEL, client=(ip, 12345))
+    return client, {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
+
+
+def redeem(
+    client: TestClient, csrf: dict[str, str], token: str, *, signup: bool = True
+) -> Response:
+    return client.post(
+        "/api/auth/verify-email",
+        json={"token": token, "password": OWNER_PASSWORD, "signup": signup},
+        headers=csrf,
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("slug", "agency"),
+        ("name", "Agency"),
+        ("price_cents", 100),
+        ("currency", "EUR"),
+        ("period", "yearly"),
+        ("disk_mb", 750),
+        ("bandwidth_gb", 8),
+        ("max_sites", 2),
+        ("max_databases", 1),
+        ("is_public", False),
+        ("id", None),
+    ],
+)
+def test_confirmation_requires_saved_plan_terms(
+    panel: TYPE_PANEL, field: str, changed: object
+) -> None:
+    app, landing, admin = panel
+    plan = landing.get("/api/public/plans/starter").json()
+    revision = plan.pop("signup_revision")
+    data = SIGNUP_DATA | {"plan_revision": revision}
+    assert (
+        landing.post(SIGNUP, json=data, headers=signup_headers(landing)).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    expected = {"primary_domain": DOMAIN, "confirm_only": False} | {
+        key: value
+        for key, value in plan.items()
+        if key not in {"description", "features"}
+    }
+    details = client.post(SIGNUP_DETAILS, json={"token": token}, headers=csrf)
+    assert details.json() == expected and details.headers["cache-control"] == "no-store"
+    with Session(app.state.db) as db:
+        pending = db.scalars(select(PendingSignup)).one()
+        plan_id = db.scalars(select(Plan.id)).one()
+        assert pending.plan_snapshot == {
+            "id": plan_id,
+            **{
+                key: value
+                for key, value in plan.items()
+                if key not in {"description", "features"}
+            },
+        }
+    if field == "id":
+        path = f"/api/admin/plans/{plan_id}"
+        assert admin.delete(path).status_code == 204
+        new_plan = admin.post("/api/admin/plans", json=plan | {"is_public": True})
+        assert new_plan.status_code == 201 and new_plan.json()["id"] != plan_id
+    else:
+        with Session(app.state.db) as db, db.begin():
+            setattr(db.get_one(Plan, plan_id), field, changed)
+    assert (
+        client.post(SIGNUP_DETAILS, json={"token": token}, headers=csrf).json()
+        == expected
+    )
+    failure = redeem(client, csrf, token)
+    assert failure.status_code == 409 and "Sign up again" in failure.text
+    assert admin.get(ORDERS).json() == []
+    with Session(app.state.db) as db:
+        assert db.scalars(select(User).where(User.role == "client")).all() == []
+
+
+def test_signup_rejects_a_plan_edit_after_the_landing_page_loaded(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, _ = panel
+    revision = landing.get("/api/public/plans/starter").json()["signup_revision"]
+    with Session(app.state.db) as db, db.begin():
+        db.scalars(select(Plan)).one().disk_mb = 750
+    response = landing.post(
+        SIGNUP,
+        json=SIGNUP_DATA | {"plan_revision": revision},
+        headers=signup_headers(landing),
+    )
+    assert response.status_code == 409 and "review it" in response.text
+    assert verification_tokens(app) == []
+
+
+@pytest.mark.parametrize("bucket", ["ip", "email"])
+def test_signup_confirmation_is_rate_limited(panel: TYPE_PANEL, bucket: str) -> None:
+    app, landing, _ = panel
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    with Session(app.state.db) as db, db.begin():
+        db.scalars(select(Plan)).one().is_public = False
+    for attempt in range(auth.ATTEMPT_LIMIT + 1):
+        offset = 0 if bucket == "ip" else attempt
+        client, csrf = confirmation_client(app, f"192.0.2.{10 + offset}")
+        response = redeem(client, csrf, "unknown" if bucket == "ip" else token)
+        if attempt == auth.ATTEMPT_LIMIT:
+            assert response.status_code == 429 and "retry-after" in response.headers
+        else:
+            assert response.status_code == (400 if bucket == "ip" else 409)
+
+
+def test_signup_serializes_token_consumption_before_hashing(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, landing, admin = panel
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    first, first_csrf = confirmation_client(app)
+    second, second_csrf = confirmation_client(app, "192.0.2.6")
+    hashing = Event()
+    release = Event()
+    passwords: list[str] = []
+    hasher = auth.password_hasher
+
+    class RecordingHasher:
+        def hash(self, password: str) -> str:
+            passwords.append(password)
+            hashing.set()
+            assert release.wait(5)
+            return hasher.hash(password)
+
+    monkeypatch.setattr(auth, "password_hasher", RecordingHasher())
+
+    async def race() -> list[int]:
+        winner = asyncio.create_task(
+            asyncio.to_thread(redeem, first, first_csrf, token)
+        )
+        assert await asyncio.to_thread(hashing.wait, 5)
+        loser = asyncio.create_task(
+            asyncio.to_thread(redeem, second, second_csrf, token)
+        )
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            release.set()
+        return [
+            response.status_code for response in await asyncio.gather(winner, loser)
+        ]
+
+    assert asyncio.run(race()) == [204, 400]
+    assert passwords == [OWNER_PASSWORD]
+    (order,) = admin.get(ORDERS).json()
+    assert order["confirmed_at"]
+
+
+def test_pending_signup_expires_on_a_timer(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, landing, _ = panel
+    headers = signup_headers(landing)
+    for email in (SIGNUP_DATA["email"], "same-domain@example.net"):
+        assert (
+            landing.post(
+                SIGNUP, json=SIGNUP_DATA | {"email": email}, headers=headers
+            ).status_code
+            == 202
+        )
+    expired, active = verification_tokens(app)
+    monkeypatch.setattr(orders, "SIGNUP_PURGE_INTERVAL", 0.01)
+    client, csrf = confirmation_client(app)
+    app.state.settings.smtp_from = ""
+    with landing:
+        with Session(app.state.db) as db, write_transaction(db):
+            stored = db.get_one(PendingSignup, SIGNUP_DATA["email"].lower())
+            stored.expires_at = auth.utcnow() - timedelta(seconds=1)
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            with Session(app.state.db) as db:
+                if db.get(PendingSignup, SIGNUP_DATA["email"].lower()) is None:
+                    break
+            sleep(0.01)
+        else:
+            pytest.fail("The signup cleanup timer did not delete the expired row.")
+    assert redeem(client, csrf, expired).status_code == 400
+    assert redeem(client, csrf, active).status_code == 204
+
+
+def seed_legacy_order(app: FastAPI, *, verified: bool) -> int:
+    with Session(app.state.db) as db, db.begin():
+        user = User(
+            name="Old Name",
+            email=SIGNUP_DATA["email"].lower(),
+            role="client",
+            password_hash="!",
+            email_verified_at=auth.utcnow() if verified else None,
+        )
+        db.add(user)
+        db.flush()
+        plan = db.scalars(select(Plan)).one()
+        order = Order(
+            user_id=user.id,
+            plan_id=plan.id,
+            plan_snapshot=plans.PlanSnapshot.model_validate(plan).model_dump(),
+            primary_domain=DOMAIN,
+        )
+        db.add(order)
+        db.flush()
+        return order.id
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_order_decision_requires_reviewed_revision(
+    panel: TYPE_PANEL, decision: str
+) -> None:
+    app, landing, admin = panel
+    order_id = seed_legacy_order(app, verified=True)
+    (before,) = admin.get(ORDERS).json()
+    assert before["confirmed_at"] is None
+    replacement = SIGNUP_DATA | {"primary_domain": "replacement.example.net"}
+    assert (
+        landing.post(
+            SIGNUP, json=replacement, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert (
+        client.post(
+            "/api/auth/confirm-order", json={"token": token}, headers=csrf
+        ).status_code
+        == 204
+    )
+    path = f"{ORDERS}/{order_id}/{decision}"
+    assert admin.post(path, json={}).status_code == 422
+    stale = admin.post(path, json={"revision": before["revision"]})
+    assert stale.status_code == 409 and "review it again" in stale.text
+    (reviewed,) = admin.get(ORDERS).json()
+    assert reviewed["status"] == "pending" and reviewed["confirmed_at"]
+    assert reviewed["revision"] != before["revision"]
+    assert reviewed["primary_domain"] == replacement["primary_domain"]
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Job)).all() == []
+    assert admin.post(path, json={"revision": reviewed["revision"]}).status_code == (
+        202 if decision == "approve" else 204
+    )
+
+
+def test_generic_mailbox_verification_cannot_confirm_signup(panel: TYPE_PANEL) -> None:
+    app, landing, admin = panel
+    order_id = seed_legacy_order(app, verified=False)
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    client, csrf = confirmation_client(app)
+    assert (
+        client.post(
+            "/api/auth/request-verification",
+            json={"email": SIGNUP_DATA["email"]},
+            headers=csrf,
+        ).status_code
+        == 202
+    )
+    signup, generic = verification_tokens(app)
+    assert (
+        client.post(
+            "/api/auth/confirm-order", json={"token": generic}, headers=csrf
+        ).status_code
+        == 400
+    )
+    assert redeem(client, csrf, generic, signup=False).status_code == 204
+    assert redeem(client, csrf, signup).status_code == 400
+    (pending,) = admin.get(ORDERS).json()
+    assert pending["confirmed_at"] is None
+    assert (
+        admin.post(
+            f"{ORDERS}/{order_id}/approve", json={"revision": pending["revision"]}
+        ).status_code
+        == 409
+    )
+
+
+@pytest.mark.parametrize("state", ["unverified", "verified", "generic_verification"])
+def test_migration_discards_unverified_reservations_and_preserves_verified_history(
+    panel: TYPE_PANEL, state: str
+) -> None:
+    app, landing, admin = panel
+    verified = state == "verified"
+    order_id = seed_legacy_order(app, verified=verified)
+    with Session(app.state.db) as db, db.begin():
+        order = db.get_one(Order, order_id)
+        db.add(
+            AuditLog(
+                action="order.signup", target=f"order:{order.id}", user_id=order.user_id
+            )
+        )
+        db.add(
+            EmailToken(
+                user_id=order.user_id,
+                kind="verify",
+                token_hash=auth.token_hash("old-signup"),
+                expires_at=auth.utcnow() + auth.EMAIL_TOKEN_LIFETIME,
+                signup_details={"order_id": order_id},
+            )
+        )
+    with app.state.db.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0015")
+    migrate(app.state.settings.db_url)
+    assert (
+        admin.put(
+            "/api/admin/settings", json={"revision": 0, "signups_open": True}
+        ).status_code
+        == 200
+    )
+    with Session(app.state.db) as db:
+        old_order = db.get(Order, order_id)
+        assert (old_order is not None) == verified
+        if old_order is not None:
+            assert old_order.confirmed_at is None
+        assert db.scalars(select(EmailToken)).all() == []
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, "old-signup").status_code == 400
+    if state == "generic_verification":
+        assert (
+            client.post(
+                "/api/auth/request-verification",
+                json={"email": SIGNUP_DATA["email"]},
+                headers=csrf,
+            ).status_code
+            == 202
+        )
+        (generic,) = verification_tokens(app)
+        assert redeem(client, csrf, generic, signup=False).status_code == 204
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    token = verification_tokens(app)[-1]
+    if state != "unverified":
+        assert (
+            client.post(
+                "/api/auth/confirm-order", json={"token": token}, headers=csrf
+            ).status_code
+            == 204
+        )
+    else:
+        assert redeem(client, csrf, token).status_code == 204
+    (confirmed,) = admin.get(ORDERS).json()
+    assert confirmed["confirmed_at"] is not None
+
+
+def test_plan_deletion_preserves_rejected_order_terms(panel: TYPE_PANEL) -> None:
+    app, landing, admin = panel
+    terms = landing.get("/api/public/plans/starter").json()
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, token).status_code == 204
+    (pending,) = admin.get(ORDERS).json()
+    path = f"/api/admin/plans/{pending['plan_id']}"
+    assert (
+        admin.patch(path, json={"name": "New name", "disk_mb": 250}).status_code == 200
+    )
+    assert (
+        admin.post(
+            f"{ORDERS}/{pending['id']}/reject",
+            json={"revision": pending["revision"], "admin_note": "Rejected"},
+        ).status_code
+        == 204
+    )
+    (rejected,) = admin.get(ORDERS).json()
+    assert admin.delete(path).status_code == 204
+    assert landing.get("/api/public/plans/starter").status_code == 404
+    (detached,) = admin.get(ORDERS).json()
+    assert detached["plan_id"] is None
+    assert detached["plan_snapshot"] == rejected["plan_snapshot"]
+    assert detached["plan_snapshot"]["id"] == pending["plan_id"]
+    assert detached["plan_snapshot"]["name"] == terms["name"]
+    assert detached["plan_snapshot"]["disk_mb"] == terms["disk_mb"]
+    assert detached["revision"] > rejected["revision"]
+    assert detached["status"] == "rejected" and detached["admin_note"] == "Rejected"
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected"])
+def test_migration_preserves_legacy_order_when_plan_is_deleted(
+    panel: TYPE_PANEL, status: str
+) -> None:
+    app, _, admin = panel
+    order_id = seed_legacy_order(app, verified=True)
+    with app.state.db.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0016")
+        connection.exec_driver_sql(
+            "UPDATE orders SET status = ?, revision = 7 WHERE id = ?",
+            (status, order_id),
+        )
+    migrate(app.state.settings.db_url)
+    (order,) = admin.get(ORDERS).json()
+    assert order["id"] == order_id and order["status"] == status
+    assert order["revision"] == 7 and order["confirmed_at"] is None
+    assert order["plan_snapshot"]["slug"] == "starter"
+    plan_id = order["plan_id"]
+    assert order["plan_snapshot"]["id"] == plan_id
+    assert admin.delete(f"/api/admin/plans/{plan_id}").status_code == 204
+    assert admin.get(ORDERS).json() == [order | {"plan_id": None, "revision": 8}]
+    stale = admin.post(f"{ORDERS}/{order_id}/reject", json={"revision": 7})
+    assert stale.status_code == 409 and "review it again" in stale.text
+
+    with app.state.db.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        with pytest.raises(RuntimeError, match="orders reference deleted plans"):
+            command.downgrade(config, "0016")
+
+
+def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, admin = panel
+    headers = signup_headers(landing)
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
+    (initial_token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, initial_token).status_code == 204
+    (first,) = admin.get(ORDERS).json()
+    assert (
+        admin.post(
+            f"{ORDERS}/{first['id']}/reject",
+            json={"revision": first["revision"], "admin_note": "Rejected"},
+        ).status_code
+        == 204
+    )
+    (rejected,) = admin.get(ORDERS).json()
+    with Session(app.state.db) as db:
+        user = db.get_one(User, rejected["user_id"])
+        original_credentials = (user.password_hash, user.email_verified_at)
+    replacement = SIGNUP_DATA | {
+        "name": "Other Name",
+        "primary_domain": "new.example.net",
+    }
+    assert landing.post(SIGNUP, json=replacement, headers=headers).status_code == 202
+    _, token = verification_tokens(app)
+    assert admin.get(ORDERS).json() == [rejected]
+    assert redeem(client, csrf, token).status_code == 400
+    preview = client.post(SIGNUP_DETAILS, json={"token": token}, headers=csrf)
+    assert preview.json()["confirm_only"] is True
+    assert (
+        client.post("/api/auth/confirm-order", json={"token": token}).status_code == 403
+    )
+    assert (
+        client.post(
+            "/api/auth/confirm-order", json={"token": token}, headers=csrf
+        ).status_code
+        == 204
+    )
+    assert (
+        client.post(
+            "/api/auth/confirm-order", json={"token": token}, headers=csrf
+        ).status_code
+        == 400
+    )
+    confirmed, history = admin.get(ORDERS).json()
+    assert history == rejected
+    assert confirmed["user_id"] == history["user_id"] and confirmed["confirmed_at"]
+    assert confirmed["primary_domain"] == replacement["primary_domain"]
+    with Session(app.state.db) as db:
+        user = db.get_one(User, confirmed["user_id"])
+        assert (user.password_hash, user.email_verified_at) == original_credentials
+        assert user.name == "Alice"
+
+
+def approve(panel: TYPE_PANEL) -> tuple[int, int, str]:
+    app, landing, admin = panel
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    assert redeem(client, csrf, token).status_code == 204
+    with Session(app.state.db) as db:
+        order_id = db.scalars(select(Order.id)).one()
+    path = f"{ORDERS}/{order_id}/approve"
+    decision = {
+        "revision": admin.get(ORDERS).json()[0]["revision"],
+        "admin_note": "Approved",
+    }
+    app.state.license.dev = False
+    assert admin.post(path, json=decision).status_code == 402
+    app.state.license.dev = True
+
+    async def approve_twice() -> list:
+        return await asyncio.gather(
+            asyncio.to_thread(admin.post, path, json=decision),
+            asyncio.to_thread(admin.post, path, json=decision),
+        )
+
+    replies = sorted(asyncio.run(approve_twice()), key=lambda reply: reply.status_code)
+    assert [reply.status_code for reply in replies] == [202, 409]
+    job_id = int(replies[0].json()["job_id"])
+    with Session(app.state.db) as db:
+        job = db.scalars(select(Job)).one()
+        assert job.id == job_id and job.status == "queued"
+        username = job.params["username"]
+        assert isinstance(username, str) and re.fullmatch(
+            r"alicetest[a-f0-9]{12}", username
+        )
+    return order_id, job_id, username
+
+
+def wait_for_job(admin: TestClient, job_id: int) -> dict:
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        response = admin.get(f"/api/admin/jobs/{job_id}")
+        assert response.status_code == 200
+        if response.json()["status"] in {"ok", "failed"}:
+            return response.json()
+        sleep(0.01)
+    pytest.fail("Provisioning job did not finish.")
+
+
+@pytest.mark.parametrize(
+    "change", ["disk", "sites_before_account", "sites_before_site"]
+)
+def test_provisioning_enforces_plan_limits_after_preflight(
+    panel: TYPE_PANEL,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    app, _, admin = panel
+    _, job_id, username = approve(panel)
+    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({"user": username})
+    fake_agent.queue_result({"docroot": f"/home/{username}/web/{DOMAIN}/public_html"})
+    call = AgentClient.call
+
+    async def change_plan(
+        agent: AgentClient,
+        op: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        response_timeout: float | None = None,
+    ) -> JsonValue:
+        result = await call(agent, op, params, response_timeout=response_timeout)
+        change_after = (
+            "account.create" if change == "sites_before_site" else "system.info"
+        )
+        if op == change_after:
+            with Session(app.state.db) as db, db.begin():
+                plan = db.scalars(select(Plan)).one()
+                if change == "disk":
+                    plan.disk_mb = 100
+                else:
+                    plan.max_sites = 0
+        return result
+
+    monkeypatch.setattr(AgentClient, "call", change_plan)
+
+    async def exercise() -> dict:
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, job_id)
+
+    outcome = asyncio.run(exercise())
+    operations = [request["op"] for request in fake_agent.calls]
+    if change == "disk":
+        assert outcome["status"] == "ok"
+        assert operations == ["system.info", "account.create", "site.create"]
+        assert fake_agent.calls[1]["params"]["disk_mb"] == 100
+    else:
+        if change == "sites_before_account":
+            assert operations == ["system.info"]
+        else:
+            assert operations == ["system.info", "account.create"]
+        assert outcome["status"] == "failed"
+        assert "site" in outcome["error"].lower()
+        with Session(app.state.db) as db:
+            assert db.scalars(select(Site)).all() == []
+
+
+@pytest.mark.parametrize("failure", [None, "site", "limit"])
+def test_approval_worker(
+    panel: TYPE_PANEL, fake_agent: FakeAgent, failure: str | None
+) -> None:
+    app, _, admin = panel
+    order_id, job_id, username = approve(panel)
+    if failure == "limit":
+        with Session(app.state.db) as db, db.begin():
+            db.scalars(select(Plan)).one().max_sites = 0
+    else:
+        fake_agent.queue_result(SYSTEM_INFO)
+        fake_agent.queue_result({"user": username})
+        if failure == "site":
+            fake_agent.queue_error("config_test_failed", "private agent diagnostic")
+        else:
+            fake_agent.queue_result(
+                {"docroot": f"/home/{username}/web/{DOMAIN}/public_html"}
+            )
+
+    async def exercise() -> dict:
+        async with fake_agent.serve(), app.router.lifespan_context(app):
+            return await asyncio.to_thread(wait_for_job, admin, job_id)
+
+    job = asyncio.run(exercise())
+    if failure == "limit":
+        assert fake_agent.calls == []
+    else:
+        discovery, account, site = fake_agent.calls
+        assert discovery["op"] == "system.info"
+        assert account["op"] == "account.create" and account["params"] == {
+            "user": username,
+            "disk_mb": 500,
+        }
+        assert site["op"] == "site.create"
+        assert site["params"]["php"] == "8.10"
+        assert site["params"]["user"] == username and site["params"]["domain"] == DOMAIN
+
+    with Session(app.state.db) as db:
+        order = db.get(Order, order_id)
+        assert order is not None and order.admin_note == "Approved"
+        account_row = db.scalars(select(Account)).one_or_none()
+        if failure == "limit":
+            assert account_row is None
+        else:
+            assert account_row is not None
+            assert (account_row.owner_user_id, account_row.plan_id) == (
+                order.user_id,
+                order.plan_id,
+            )
+        notices = db.scalars(
+            select(OutboxEmail.template).order_by(OutboxEmail.id)
+        ).all()
+        if failure:
+            assert job["status"] == order.status == "failed"
+            assert job["error"] == order.provision_error
+            assert "private agent diagnostic" not in order.provision_error
+            assert notices == ["verify_email"]
+            assert db.scalars(select(Site)).all() == []
+        else:
+            assert job["status"] == "ok" and order.status == "provisioned"
+            site_row = db.scalars(select(Site)).one()
+            assert (
+                site_row.pending_operation is None
+                and site_row.id == job["result"]["site_id"]
+            )
+            assert notices == ["verify_email", "order_approved"]
+        assert admin.get(ORDERS).json()[0]["provision_error"] == order.provision_error
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "site",
+        "site_reply",
+        "account_reply",
+        "quota_changed",
+        "account_connect",
+        "repaired",
+        "replaced",
+    ],
+)
+def test_retry_provisioning(
+    panel: TYPE_PANEL,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    app, landing, admin = panel
+    order_id, job_id, username = approve(panel)
+    docroot = {"docroot": f"/home/{username}/web/{DOMAIN}/public_html"}
+    fake_agent.queue_result(SYSTEM_INFO)
+    released_id: int | None = None
+    if failure in ("account_reply", "quota_changed"):
+        fake_agent.queue_response(b"")
+    elif failure == "account_connect":
+        call = AgentClient.call
+
+        async def fail_before_dispatch(
+            agent: AgentClient,
+            op: str,
+            params: Mapping[str, JsonValue] | None = None,
+            *,
+            response_timeout: float | None = None,
+        ) -> JsonValue:
+            nonlocal released_id
+            if op == "account.create" and released_id is None:
+                with Session(app.state.db) as db:
+                    released_id = db.get_one(PendingAccountCreate, username).account_id
+                raise AgentConnectionError("Socket unavailable.", before_dispatch=True)
+            return await call(agent, op, params, response_timeout=response_timeout)
+
+        monkeypatch.setattr(AgentClient, "call", fail_before_dispatch)
+    else:
+        fake_agent.queue_result({"user": username})
+        if failure == "site_reply":
+            fake_agent.queue_response(b"")
+        else:
+            fake_agent.queue_error("config_test_failed", "unavailable")
+
+    async def exercise() -> tuple[int | None, dict]:
+        async with fake_agent.serve():
+            async with app.router.lifespan_context(app):
+                failed = await asyncio.to_thread(wait_for_job, admin, job_id)
+            assert failed["status"] == "failed"
+            with Session(app.state.db) as db, db.begin():
+                old_job = db.get_one(Job, job_id)
+                account_id = old_job.params["account_id"]
+                if failure == "account_connect":
+                    assert released_id is not None and account_id is None
+                    assert db.get(PendingAccountCreate, username) is None
+                    db.scalars(select(Plan)).one().disk_mb = 100
+                else:
+                    assert isinstance(account_id, int)
+                if failure == "site":
+                    # Older jobs linked the committed account through the job FK only.
+                    old_job.params = {
+                        key: value
+                        for key, value in old_job.params.items()
+                        if key != "account_id"
+                    }
+                if failure == "repaired":
+                    db.add(
+                        Site(account_id=account_id, domain=DOMAIN, php_version="8.10")
+                    )
+                if failure == "quota_changed":
+                    pending = db.get_one(PendingAccountCreate, username)
+                    assert pending.account_id == account_id and pending.disk_mb == 500
+                    db.scalars(select(Plan)).one().disk_mb = 100
+                if failure == "replaced":
+                    original = db.get_one(Account, account_id)
+                    plan_id = original.plan_id
+                    db.delete(original)
+                    db.flush()
+                    other = User(
+                        email="other@example.net",
+                        name="Other",
+                        password_hash="!",
+                        role="client",
+                    )
+                    db.add(other)
+                    db.flush()
+                    db.add(
+                        Account(
+                            id=account_id + 1,
+                            owner_user_id=other.id,
+                            plan_id=plan_id,
+                            username=username,
+                        )
+                    )
+            if failure == "site_reply":
+                # Let the persisted dispatch window expire before redispatching.
+                monkeypatch.setattr(
+                    sites, "monotonic_ns", lambda: monotonic_ns() + 36_000_000_000
+                )
+            elif failure != "repaired":
+                fake_agent.queue_result(SYSTEM_INFO)
+            if failure in ("account_reply", "account_connect"):
+                fake_agent.queue_result({"user": username})
+            if failure not in ("quota_changed", "repaired", "replaced"):
+                fake_agent.queue_result(docroot)
+
+            path = f"{ORDERS}/{order_id}/approve"
+            decision = {"revision": admin.get(ORDERS).json()[0]["revision"]}
+            assert (
+                landing.post(path, json=decision, headers=ADMIN_HEADERS).status_code
+                == 403
+            )
+            assert (
+                admin.post(path, json=decision, headers={CSRF_HEADER: ""}).status_code
+                == 403
+            )
+            app.state.license.dev = False
+            assert admin.post(path, json=decision).status_code == 402
+            app.state.license.dev = True
+            replies = await asyncio.gather(
+                asyncio.to_thread(admin.post, path, json=decision),
+                asyncio.to_thread(admin.post, path, json=decision),
+            )
+            assert sorted(response.status_code for response in replies) == [202, 409]
+            retry = next(
+                response for response in replies if response.status_code == 202
+            )
+            retry_id = int(retry.json()["job_id"])
+            assert retry_id != job_id
+            async with app.router.lifespan_context(app):
+                outcome = await asyncio.to_thread(wait_for_job, admin, retry_id)
+            return account_id, outcome
+
+    account_id, outcome = asyncio.run(exercise())
+    operations = [call["op"] for call in fake_agent.calls]
+    site_requests = [
+        call["params"] for call in fake_agent.calls if call["op"] == "site.create"
+    ]
+    assert operations.count("account.create") == (
+        2 if failure == "account_reply" else 1
+    )
+    if failure == "site_reply":
+        assert len(site_requests) == 2
+        assert site_requests[0]["request_id"] == site_requests[1]["request_id"]
+        assert site_requests[0]["php"] == site_requests[1]["php"] == "8.10"
+        assert operations.count("system.info") == 1
+    if failure in ("repaired", "replaced"):
+        assert len(site_requests) == 1
+    with Session(app.state.db) as db:
+        order = db.get_one(Order, order_id)
+        assert order.admin_note == "Approved"
+        notices = db.scalars(
+            select(OutboxEmail.template).order_by(OutboxEmail.id)
+        ).all()
+        retry_audit = db.scalars(
+            select(AuditLog).where(AuditLog.action == "order.retry")
+        ).one()
+        assert retry_audit.target == f"order:{order_id}"
+        if failure in ("quota_changed", "replaced"):
+            assert outcome["status"] == order.status == "failed"
+            assert db.scalars(select(Site)).all() == []
+            assert notices == ["verify_email"]
+            if failure == "quota_changed":
+                assert "disk quota changed" in outcome["error"]
+                assert not site_requests
+                pending = db.get_one(PendingAccountCreate, username)
+                assert pending.account_id == account_id and pending.disk_mb == 500
+        else:
+            assert outcome["status"] == "ok" and order.status == "provisioned"
+            assert order.provision_error is None
+            account = db.scalars(select(Account)).one()
+            site = db.scalars(select(Site)).one()
+            assert account.id == site.account_id
+            if failure == "account_connect":
+                (dispatch,) = [
+                    item for item in fake_agent.calls if item["op"] == "account.create"
+                ]
+                assert dispatch["params"]["disk_mb"] == 100
+                assert account.id != released_id
+            else:
+                assert account.id == account_id
+            assert (
+                site.id == outcome["result"]["site_id"]
+                and site.pending_operation is None
+            )
+            assert notices == ["verify_email", "order_approved"]
+
+
+@pytest.mark.parametrize("finished_site", [True, False])
+def test_interrupted_approval(panel: TYPE_PANEL, finished_site: bool) -> None:
+    app, _, admin = panel
+    order_id, job_id, username = approve(panel)
+    with Session(app.state.db) as db, db.begin():
+        order = db.get(Order, order_id)
+        job = db.get(Job, job_id)
+        assert order is not None and job is not None
+        account = Account(
+            owner_user_id=order.user_id, plan_id=order.plan_id, username=username
+        )
+        db.add(account)
+        db.flush()
+        job.account_id = account.id
+        job.status = "running"
+        db.add(
+            Site(
+                account_id=account.id,
+                domain=DOMAIN,
+                php_version="8.3",
+                pending_operation=None
+                if finished_site
+                else {"action": "create", "request_id": "pending"},
+            )
+        )
+
+    with admin:
+        job_view = wait_for_job(admin, job_id)
+    expected_job, expected_order = (
+        ("ok", "provisioned") if finished_site else ("failed", "failed")
+    )
+    assert job_view["status"] == expected_job
+    assert admin.get(ORDERS).json()[0]["status"] == expected_order
+    with Session(app.state.db) as db:
+        templates = db.scalars(
+            select(OutboxEmail.template).order_by(OutboxEmail.id)
+        ).all()
+        assert templates == (
+            ["verify_email", "order_approved"] if finished_site else ["verify_email"]
+        )

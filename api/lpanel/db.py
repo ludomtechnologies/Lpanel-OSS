@@ -79,19 +79,31 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
 
     # Parallel lanes used revision IDs that were already assigned on merge.
     revision = heads[0]
+    schema = inspect(connection)
+    replacement = f"{revision}a"
     if revision in {"0005", "0006"}:
-        lane_table = "account_id_sequence"
+        legacy = schema.has_table("account_id_sequence")
     elif revision == "0007":
-        lane_table = "settings"
+        legacy = schema.has_table("settings")
     elif revision == "0013":
-        lane_table = "site_domain_assignments"
+        legacy = schema.has_table("site_domain_assignments")
+        if any(
+            col["name"] == "provision_error" for col in schema.get_columns("orders")
+        ):
+            replacement = "0013b"
+            legacy = True
+    elif revision == "0014":
+        legacy = any(
+            col["name"] == "signup_details"
+            for col in schema.get_columns("email_tokens")
+        )
     else:
         return
 
-    if inspect(connection).has_table(lane_table):
+    if legacy:
         connection.exec_driver_sql(
             "UPDATE alembic_version SET version_num = ? WHERE version_num = ?",
-            (f"{revision}a", revision),
+            (replacement, revision),
         )
 
 

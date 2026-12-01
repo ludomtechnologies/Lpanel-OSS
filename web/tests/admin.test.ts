@@ -10,6 +10,7 @@ import LoginView from '../src/admin/LoginView.vue'
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
+import OrdersView from '../src/admin/views/OrdersView.vue'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import { createPanelRouter } from '../src/shared/router'
@@ -186,6 +187,49 @@ test('database password reset uses only the one-time response and skips the cach
   expect(reset.url).toBe(`${origin}/api/admin/databases/42/reset-password`)
   expect(reset.cache).toBe('no-store')
   expect(await reset.text()).toBe('')
+})
+
+test('a stale order decision refreshes the details and requires a new review', async () => {
+  const order: AdminSchema['OrderView'] = {
+    id: 4, user_id: 2, plan_id: 1, revision: 1, primary_domain: 'first.example.test',
+    status: 'pending', confirmed_at: null, admin_note: null, created_at: '2026-12-01T10:00:00Z',
+    plan_snapshot: {
+      id: 1, slug: 'starter', name: 'Starter', price_cents: 0, currency: 'USD', period: 'monthly',
+      disk_mb: 500, bandwidth_gb: 4, max_sites: 1, max_databases: 0,
+    },
+  }
+  const latest = {
+    ...order, revision: 2, plan_id: 3, primary_domain: 'owner.example.test', confirmed_at: order.created_at,
+    plan_snapshot: { ...order.plan_snapshot, id: 3, slug: 'pro', name: 'Pro' },
+  }
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([order]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ detail: 'This order changed. Refresh and review it again.' }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json([latest]))
+
+  const app = renderer.createApp(OrdersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('first.example.test'))
+
+  expect(root.button('Approve').props.disabled).toBe(true)
+  root.button('Reject').click()
+  await vi.waitFor(() => expect(root.content).toContain('Plan ID 1'))
+  const [form] = root.findAll('form')
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+
+  await vi.waitFor(() => expect(root.content).toContain('owner.example.test'))
+  expect(root.content).toContain('Pro')
+  expect(root.findAll('form')).toHaveLength(0)
+  expect(root.button('Approve').props.disabled).toBe(false)
+  expect(fetchMock).toHaveBeenCalledTimes(4)
+  const decision = fetchMock.mock.calls[2][0] as Request
+  expect(decision.url).toBe(`${origin}/api/admin/orders/4/reject`)
+  expect(await decision.json()).toEqual({ revision: 1, admin_note: null })
 })
 
 test('update polling shows activation progress and waits through a restart for the manual result', async () => {

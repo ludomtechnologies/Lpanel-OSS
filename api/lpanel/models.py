@@ -86,6 +86,21 @@ class EmailToken(Base):
     token_hash: Mapped[str] = mapped_column(unique=True)
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None]
+    signup_details: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+
+
+class PendingSignup(Base):
+    __tablename__ = "pending_signups"
+
+    email: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    primary_domain: Mapped[str]
+    plan_snapshot: Mapped[dict[str, object]] = mapped_column(JSON)
+    confirm_only: Mapped[bool]
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
 
 
 class AuthAttempt(Base):
@@ -128,7 +143,11 @@ class Order(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"), index=True)
+    plan_id: Mapped[int | None] = mapped_column(
+        ForeignKey("plans.id", name="fk_orders_plan_id_plans", ondelete="SET NULL"),
+        index=True,
+    )
+    plan_snapshot: Mapped[dict[str, object]] = mapped_column(JSON)
     primary_domain: Mapped[str]
     status: Mapped[str] = mapped_column(
         Enum(
@@ -143,10 +162,15 @@ class Order(Base):
         server_default="pending",
     )
     admin_note: Mapped[str | None]
+    provision_error: Mapped[str | None]
+    confirmed_at: Mapped[datetime | None]
+    revision: Mapped[int] = mapped_column(server_default="1")
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
     decided_at: Mapped[datetime | None]
+
+    __mapper_args__ = {"version_id_col": revision}  # noqa: RUF012 - SQLAlchemy mapper config
 
 
 class Account(Base):

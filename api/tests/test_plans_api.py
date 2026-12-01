@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Account, AuditLog, Order, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth
+from lpanel.services import auth, plans
 
 ADMIN = {"Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf", CSRF_HEADER: "csrf"}
 ADMIN_PLANS = "/api/admin/plans"
@@ -172,7 +173,9 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         response = browser.patch(path, headers=ADMIN, json=changes)
         assert response.status_code == 200
         assert response.json() == {**plan, **changes}
-        assert landing.get(f"{PUBLIC_PLANS}/starter").json() == {
+        detail = landing.get(f"{PUBLIC_PLANS}/starter").json()
+        assert re.fullmatch(r"[a-f0-9]{64}", detail.pop("signup_revision"))
+        assert detail == {
             **PLAN_FIELDS,
             "name": changes["name"],
         }
@@ -223,7 +226,9 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
     assert response.json() == expected
-    assert landing.get(f"{PUBLIC_PLANS}/pro").json() == expected[0]
+    detail = landing.get(f"{PUBLIC_PLANS}/pro").json()
+    assert re.fullmatch(r"[a-f0-9]{64}", detail.pop("signup_revision"))
+    assert detail == expected[0]
     hidden = landing.get(f"{PUBLIC_PLANS}/hidden")
     missing = landing.get(f"{PUBLIC_PLANS}/unknown")
     assert hidden.status_code == missing.status_code == 404
@@ -235,6 +240,7 @@ def test_public_catalog_orders_and_projects_existing_plans(
         "panel_url": "https://panel.example.test/",
         "logo_url": None,
         "signups_open": False,
+        "csrf_token": None,
     }
 
 
@@ -292,7 +298,12 @@ def test_admin_settings_persist_for_the_landing_page(
         create_app(app.state.settings), base_url="https://example.test"
     )
     response = landing.get("/api/public/site")
-    assert response.json() == {**values, "panel_url": "https://panel.example.test/"}
+    token = response.cookies[CSRF_COOKIE]
+    assert response.json() == {
+        **values,
+        "panel_url": "https://panel.example.test/",
+        "csrf_token": token,
+    }
     assert response.headers["Cache-Control"] == "no-store"
     with Session(app.state.db) as db:
         entry = db.scalars(
@@ -308,25 +319,65 @@ def test_signup_gate_rejects_malformed_json_before_the_route(
     endpoint = "/api/public/signup"
     landing = TestClient(app, base_url="https://example.test")
 
-    @app.post(endpoint)
-    def signup_stub(data: dict[str, str]) -> dict[str, str]:
-        return data
+    async def receive() -> Message:
+        pytest.fail("Closed signups must not read the request body.")
 
-    def post_malformed(path: str) -> int:
-        return landing.post(
-            path, content=b"{malformed", headers={"Content-Type": "application/json"}
-        ).status_code
+    messages: list[Message] = []
 
-    assert post_malformed(endpoint) == 403
-    assert post_malformed(f"{endpoint}/") == 403
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    for path in (endpoint, f"{endpoint}/"):
+        scope: Scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [
+                (b"host", b"example.test"),
+                (b"content-type", b"application/json"),
+            ],
+        }
+        messages.clear()
+        asyncio.run(app(scope, receive, send))
+        assert messages[0]["status"] == 403
+        assert json.loads(messages[1]["body"]) == {
+            "detail": "Signups are currently closed."
+        }
+        assert (
+            landing.post(
+                path,
+                content=b"{malformed",
+                headers={"Content-Type": "application/json"},
+            ).status_code
+            == 403
+        )
 
     saved = browser.put(
         "/api/admin/settings", json={"revision": 0, "signups_open": True}, headers=ADMIN
     )
     assert saved.status_code == 200
-    assert post_malformed(endpoint) == 422
-    data = {"name": "Alice"}
-    assert landing.post(endpoint, json=data).json() == data
+    assert (
+        landing.post(
+            endpoint,
+            content=b"{malformed",
+            headers={"Content-Type": "application/json"},
+        ).status_code
+        == 422
+    )
+    token = landing.get("/api/public/site").json()["csrf_token"]
+    assert (
+        landing.post(
+            endpoint,
+            headers={CSRF_HEADER: token},
+            json={
+                "name": "Alice",
+                "email": "alice@example.test",
+                "primary_domain": "alice.test",
+                "plan_slug": "missing",
+            },
+        ).status_code
+        == 404
+    )
 
 
 def test_stale_branding_save_cannot_reopen_signups(
@@ -453,9 +504,14 @@ def test_plan_conflicts_roll_back_changes_and_audit(
                 Account(owner_user_id=owner_id, plan_id=first["id"], username="client")
             )
         else:
+            plan = db.get_one(Plan, first["id"])
             db.add(
                 Order(
-                    user_id=owner_id, plan_id=first["id"], primary_domain="client.test"
+                    user_id=owner_id,
+                    plan_id=first["id"],
+                    plan_snapshot=plans.PlanSnapshot.model_validate(plan).model_dump(),
+                    primary_domain="client.test",
+                    confirmed_at=auth.utcnow(),
                 )
             )
 
@@ -558,7 +614,9 @@ def test_plan_writes_reject_unpaired_surrogates(
     assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == [plan]
     landing = TestClient(app, base_url="https://example.test")
     assert landing.get(PUBLIC_PLANS).json() == [public_plan]
-    assert landing.get(f"{PUBLIC_PLANS}/starter").json() == public_plan
+    detail = landing.get(f"{PUBLIC_PLANS}/starter").json()
+    assert re.fullmatch(r"[a-f0-9]{64}", detail.pop("signup_revision"))
+    assert detail == public_plan
     with Session(app.state.db) as db:
         assert db.scalars(select(AuditLog.action)).all() == ["plan.create"]
 
@@ -594,7 +652,11 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
             )
         )
-        db.add(Order(user_id=1, plan_id=1, primary_domain="client.test"))
+        db.execute(
+            text(
+                "INSERT INTO orders (user_id, plan_id, primary_domain) VALUES (1, 1, 'client.test')"
+            )
+        )
 
     migrate(settings.db_url)
 

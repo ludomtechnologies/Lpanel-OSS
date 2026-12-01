@@ -288,8 +288,8 @@ Added in M12–M17:
 - [x] **T6.6 Plans API**
   Admin CRUD under `/api/admin/plans`. `GET /api/public/plans` and `GET /api/public/plans/{slug}` return only `is_public` plans, ordered by `sort_order`, without internal fields. `GET /api/public/site` returns the brand name and the panel URL for the landing page.
 
-- [ ] **T6.7 Signup and orders**
-  `POST /api/public/signup` (name, email, password, plan slug, primary domain) creates a client user (unverified), a `pending` order, and sends the verify email. Rate-limited, with a honeypot field and JSON content type only. Admin: list, approve and reject orders. Approve runs a provisioning job: create the account (username derived from the email, made unique), create the primary site with the plan's limits, then email the client. A failed provision marks the order `failed` with the error.
+- [x] **T6.7 Signup and orders**
+  `POST /api/public/signup` (name, email, plan slug, primary domain) stores an expiring signup with the plan terms and sends a confirmation link. Confirmation creates the pending order and lets the mailbox owner set the initial password. Resubmission replaces the unconfirmed signup, and changed or unpublished plans require a fresh signup. After rejection, a verified client can submit and confirm a replacement order using the same email address. Rate-limited, with a honeypot field and JSON content type only. Admins can list, approve and reject orders. Decisions require the order revision the admin reviewed. Rejected orders retain their plan snapshot after plan deletion. Approval runs a provisioning job that creates the account and primary site with current plan limits, then emails the client. A failed provision records the error. A retry retains any intent that may have reached the agent and re-reserves an account after a confirmed pre-dispatch failure.
 
 - [x] **T6.8 Client API**
   `/api/client/*`: profile and password change, list own accounts, sites and databases, and create or delete sites and databases **within plan limits** (`max_sites`, `max_databases`). Also issue SSL for own sites, and view own jobs.
@@ -799,3 +799,15 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T6.8 review) P3 — Client resource lists hide pending provisioning state. Expose the pending operation for sites and databases while continuing to reserve quota.
 - (from T6.8 review) P3 — Revoking a domain can block a client's retry when the original site creation succeeded but its reply was lost. Allow a receipt-only retry after revocation.
 - (from T6.8 review) P3 — Add owner-scoped database password reset so clients can recover credentials after a lost create response.
+- (from T6.7 review) P3 — Paginate the admin orders list so each request reads and serializes a bounded number of rows.
+- (from T6.7 second follow-up, for T8.5b) Let verified clients with a rejected first order submit a replacement from the authenticated client panel without an existing hosting account.
+- (from T6.7 review) Pending signups no longer hold plan references, and the cleanup timer removes expired submissions (resolved in T6.7 follow-up).
+- (from T6.7 review) Confirmation compares the saved plan identity and terms with the current published plan (resolved in T6.7 follow-up).
+- (from T6.7 review) Confirmed pre-dispatch failures release account reservations, and uncertain requests retain their original intent (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) The mailbox owner sets the initial password during confirmation (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) Unconfirmed signups reserve no email, plan or domain. A fresh submission replaces the previous link (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) Confirmation is rate-limited by IP and email, and token redemption is serialized before hashing (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) Signup returns 503 while the sender is blank (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) A timer purges expired pending signups (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) The generated signup contract requires `X-CSRF-Token`, addressing the T6.7 review finding (resolved in T6.7 follow-up).
+- (from T12.2 review, for T6.7) Signup checks the license and the local signups setting. The route marks where to wire `require_signups_open` at merge (resolved in T6.7 follow-up).

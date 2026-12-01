@@ -25,8 +25,9 @@ const starter: PublicPlan = {
 const plus: PublicPlan = {
   ...starter, slug: 'plus', name: 'Plus', price_cents: 12500, period: 'yearly', max_sites: 5,
 }
+const planRevision = 'a'.repeat(64)
 const signup = {
-  name: 'Alice Example', email: 'alice@example.test', password: 'test-signup-password',
+  name: 'Alice Example', email: 'alice@example.test',
   primary_domain: 'my-site.example.test', honeypot: '',
 }
 
@@ -107,13 +108,14 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   const { root, router, requests } = await mountLanding('/signup/plus', (request) => {
     if (request.method === 'POST') return new Response(null, { status: 202 })
     expect(new URL(request.url).pathname).toBe('/api/public/plans/plus')
-    return Response.json(plus)
+    return Response.json({ ...plus, signup_revision: planRevision })
   })
 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
   expect(root.findAll('h2').some(({ content }) => content === 'Plus')).toBe(true)
   const [form] = root.findAll('form')
   expect(form.props.method).toBe('post')
+  expect(form.findAll('input').every(({ props }) => props.type !== 'password')).toBe(true)
   expect(form.findAll('input').every(({ props }) => props.name === undefined)).toBe(true)
   enterDetails(form)
   await nextTick()
@@ -132,13 +134,14 @@ test('signup submits the preselected plan as a single same-origin JSON request a
   expect(post.mode).toBe('same-origin')
   expect(post.headers.get('Content-Type')).toBe('application/json')
   expect(post.headers.get('X-CSRF-Token')).toBe(site.csrf_token)
-  expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus' })
+  expect(await post.json()).toEqual({ ...signup, plan_slug: 'plus', plan_revision: planRevision })
 })
 
-test('signup shows a rate-limit error without rendering sensitive fields from the response', async () => {
+test('signup shows a rate-limit error without rendering the raw response', async () => {
+  const rawError = 'Internal rate-limit details'
   const { root, router } = await mountLanding('/signup/starter', (request) => request.method === 'POST'
-    ? Response.json({ detail: signup.password }, { status: 429 })
-    : Response.json(starter))
+    ? Response.json({ detail: rawError }, { status: 429 })
+    : Response.json({ ...starter, signup_revision: planRevision }))
 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
   const [form] = root.findAll('form')
@@ -146,7 +149,7 @@ test('signup shows a rate-limit error without rendering sensitive fields from th
   await nextTick()
   submit(form)
   await vi.waitFor(() => expect(root.content).toContain('Too many signup attempts.'))
-  expect(root.content).not.toContain(signup.password)
+  expect(root.content).not.toContain(rawError)
   expect(router.currentRoute.value.name).toBe('signup')
   expect(root.button('Sign up').props.disabled).toBe(false)
 })

@@ -35,7 +35,12 @@ const { data: plan, pending, error, refresh } = useResource((signal) => api.plan
       </section>
       <template v-if="signup">
         <p v-if="loadingSite" role="status">Loading signup settings…</p>
-        <SignupForm v-else-if="site?.signups_open && site.csrf_token" :slug="plan.slug" :csrf-token="site.csrf_token" />
+        <SignupForm
+          v-else-if="site?.signups_open && site.csrf_token && plan.signup_revision"
+          :slug="plan.slug"
+          :plan-revision="plan.signup_revision"
+          :csrf-token="site.csrf_token"
+        />
         <p v-else-if="site && !site.signups_open">Signups are currently closed.</p>
         <p v-else role="status">Signup is currently unavailable.</p>
       </template>

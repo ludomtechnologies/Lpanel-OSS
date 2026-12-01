@@ -25,9 +25,9 @@ from typer.testing import CliRunner
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.main import create_app
-from lpanel.models import EmailToken, OutboxEmail, User
+from lpanel.models import EmailToken, Order, OutboxEmail, Plan, User
 from lpanel.routers.dependencies import CSRF_HEADER
-from lpanel.services import auth, mailer
+from lpanel.services import auth, mailer, orders, plans
 from lpanel.services.admin import create_admin
 
 
@@ -181,6 +181,8 @@ def test_app_delivers_redeemable_auth_email(
         link = next(line for line in text.splitlines() if line.startswith("https://"))
         assert f'href="{link}"' in html
         assert ("administrator" if role == "admin" else "&lt;User&gt;") in html
+        if role == "client":
+            assert "set your password" in text and "set your password" in html
         url = urlsplit(link)
         assert (url.scheme, url.netloc, url.path, url.query) == (
             "https",
@@ -189,9 +191,7 @@ def test_app_delivers_redeemable_auth_email(
             "",
         )
         [token] = parse_qs(url.fragment)["token"]
-        payload = {"token": token}
-        if action_path == "reset-password":
-            payload["password"] = "new-password"
+        payload = {"token": token, "password": "new-password"}
         assert (
             client.post(
                 f"/api/auth/{action_path}", json=payload, headers=csrf
@@ -206,6 +206,74 @@ def test_app_delivers_redeemable_auth_email(
     with Session(db.create_db_engine(settings.db_url)) as session:
         stored = session.scalars(select(EmailToken)).one()
         assert stored.token_hash == auth.token_hash(token)
+
+
+@pytest.mark.parametrize("confirm_only", [False, True])
+def test_signup_mail_identifies_order_and_confirmation_action(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path, confirm_only: bool
+) -> None:
+    email = "client@example.test"
+    domain = "hosted.example.test"
+    with Session(db.create_db_engine(settings.db_url)) as session:
+        with session.begin():
+            plan = Plan(
+                slug="starter",
+                name="Starter",
+                description="",
+                price_cents=0,
+                currency="USD",
+                period="monthly",
+                disk_mb=500,
+                bandwidth_gb=4,
+                max_sites=1,
+                max_databases=0,
+                is_public=True,
+            )
+            session.add(plan)
+            if confirm_only:
+                user = User(
+                    email=email,
+                    name="Client",
+                    password_hash="unused",
+                    role="client",
+                    email_verified_at=auth.utcnow(),
+                )
+                session.add(user)
+                session.flush()
+                session.add(
+                    Order(
+                        user_id=user.id,
+                        plan_id=plan.id,
+                        plan_snapshot=plans.PlanSnapshot.model_validate(
+                            plan
+                        ).model_dump(),
+                        primary_domain=domain,
+                        status="rejected",
+                    )
+                )
+        orders.signup(
+            session,
+            settings,
+            name="Client",
+            email=email,
+            plan_slug="starter",
+            plan_revision=None,
+            domain=domain,
+            honeypot="",
+            ip="192.0.2.1",
+        )
+    assert process(settings, tmp_path / "mail.lock")
+    _, _, message = smtp.attempts.get_nowait()
+    text = message.get_body(preferencelist=("plain",)).get_content()
+    html = message.get_body(preferencelist=("html",)).get_content()
+    for body in (text, html):
+        assert f"Domain: {domain}" in body
+        assert "Plan: Starter (starter)" in body
+        assert ("set your password" in body) is not confirm_only
+    action = "confirm-order" if confirm_only else "verify-email"
+    link = next(line for line in text.splitlines() if line.startswith("https://"))
+    assert link.startswith(f"https://{settings.panel_domain}/{action}#signup=")
+    assert f'href="{link}"' in html
 
 
 @pytest.mark.parametrize(
