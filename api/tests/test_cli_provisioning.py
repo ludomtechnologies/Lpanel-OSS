@@ -143,7 +143,14 @@ def test_plan_commands(plan: None, engine: Engine, fake_agent: FakeAgent) -> Non
 def test_account_commands(
     plan: None, engine: Engine, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_agent.queue_result({"user": "tenant", "quota_enforced": False})
+    fake_agent.queue_result(
+        {
+            "user": "tenant",
+            "home": "/home/tenant",
+            "disk_mb": 512,
+            "quota_enforced": False,
+        }
+    )
     fake_agent.queue_result({"user": "tenant", "suspended": True})
     fake_agent.queue_result({"user": "tenant", "deleted": True})
 
@@ -326,7 +333,10 @@ def test_rebuild_uses_panel_state(
             encoding="utf-8",
         )
     changes = {
-        "create": ["example.test.conf"],
+        "create": [
+            "/etc/nginx/lpanel/sites/example.test.conf",
+            "/etc/php/8.3/fpm/pool.d/lp-tenant.conf",
+        ],
         "change": [],
         "delete": [],
         "unmanaged": [],
