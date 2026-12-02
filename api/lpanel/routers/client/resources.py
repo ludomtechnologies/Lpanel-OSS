@@ -129,7 +129,7 @@ class SiteView(BaseModel):
 
 
 class ClientDatabaseView(BaseModel):
-    id: int
+    id: str
     account_id: int
     name: str
     db_user: str
@@ -260,7 +260,7 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
     )
     return [
         ClientDatabaseView(
-            id=database.id,
+            id=str(database.id),
             account_id=account.id,
             name=database.name,
             db_user=database.db_user,

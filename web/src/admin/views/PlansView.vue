@@ -8,6 +8,7 @@ import { splitLines, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/ResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
+type PlanId = Plan['id']
 type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
 
 const api = useAdminApi()
@@ -15,8 +16,8 @@ const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
 const { busy, run } = useAction()
 const plans = ref<Plan[]>([])
-const savedOrder = ref<number[]>([])
-const dragging = ref<number | null>(null)
+const savedOrder = ref<PlanId[]>([])
+const dragging = ref<PlanId | null>(null)
 const editing = ref<{ original: Plan | null; form: PlanForm } | null>(null)
 const dirty = computed(() => plans.value.some((plan, index) => plan.id !== savedOrder.value[index]))
 const locked = computed(() => busy.value || Boolean(editing.value))
@@ -106,7 +107,7 @@ function move(from: number, to: number) {
   plans.value.splice(to, 0, plan)
 }
 
-function startDrag(event: InstanceType<typeof globalThis.DragEvent>, id: number) {
+function startDrag(event: InstanceType<typeof globalThis.DragEvent>, id: PlanId) {
   if (!event.dataTransfer || locked.value) return
   dragging.value = id
   event.dataTransfer.effectAllowed = 'move'
@@ -128,7 +129,7 @@ function cancelOrder() {
 function saveOrder() {
   const revision = data.value?.revision
   const ids = plans.value.map(({ id }) => id)
-  if (ids.some((id) => !Number.isSafeInteger(id))) {
+  if (ids.some((id) => typeof id === 'number' && !Number.isSafeInteger(id))) {
     toast.show('The catalog contains a plan ID outside the supported range.', 'error')
     return
   }

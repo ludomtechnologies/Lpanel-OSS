@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from conftest import FakeAgent
+from conftest import AgentReply, FakeAgent
 from httpx2 import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import Connection, Engine, event, select, text
@@ -186,7 +186,8 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             AsyncClient(transport=local, base_url="http://localhost") as php,
         ):
             listing = await client.get(client_db, headers=headers("client"))
-            assert [row["id"] for row in listing.json()] == [13]
+            assert [row["id"] for row in listing.json()] == ["13"]
+            database_id = listing.json()[0]["id"]
             forbidden = await client.post(
                 f"{client_db}/12/phpmyadmin", headers=headers("client")
             )
@@ -201,7 +202,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             )
             assert no_csrf.status_code == 403
             issued = await client.post(
-                f"{client_db}/13/phpmyadmin", headers=headers("client")
+                f"{client_db}/{database_id}/phpmyadmin", headers=headers("client")
             )
             assert issued.status_code == 200
             assert issued.headers["Cache-Control"] == "no-store"
@@ -229,6 +230,9 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
                 stored = db.get(PhpMyAdminToken, auth.token_hash(token))
                 assert stored is not None
                 assert stored.database_id == 13
+                assert stored.launch_ip == "192.0.2.42"
+                login = db.scalar(select(LoginSession).where(LoginSession.user_id == 2))
+                assert login is not None and login.ip != stored.launch_ip
             body = {"token": token}
             assert browser_proof(token, "client")
             assert not browser_proof(token, "other")
@@ -823,16 +827,19 @@ def test_interrupted_mutations_can_retry_without_plaintext_state(
 ) -> None:
     now = 1
     monkeypatch.setattr(databases, "monotonic_ns", lambda: now)
-    fake_agent.queue_response(None)
-    fake_agent.queue_result(PAIR)
-    fake_agent.queue_result({"deleted": False})
-    fake_agent.queue_result({"deleted": True})
 
     async def exercise() -> None:
         nonlocal now
-        async with fake_agent.serve(), browser(settings, agent_timeout=0.25) as client:
+        first_reply: asyncio.Future[AgentReply] = (
+            asyncio.get_running_loop().create_future()
+        )
+        fake_agent.queue_response(first_reply)
+        fake_agent.queue_result(PAIR)
+        fake_agent.queue_result({"deleted": False})
+        fake_agent.queue_result({"deleted": True})
+        async with fake_agent.serve(), browser(settings) as client:
             request = asyncio.create_task(client.post(DATABASES, json=CREATE))
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(5):
                 while not fake_agent.calls:
                     await asyncio.sleep(0.005)
             # The agent is waiting and can be observed after SQLite commits the intent.
@@ -849,10 +856,18 @@ def test_interrupted_mutations_can_retry_without_plaintext_state(
                 assert db.scalar(select(AuditLog.action)) == "db.create_requested"
             path = f"{DATABASES}/{database_id}"
             assert (await client.delete("/api/admin/accounts/1")).status_code == 409
+            first_reply.set_result(
+                {
+                    "ok": False,
+                    "error": {"code": "internal", "message": "request timed out"},
+                }
+            )
             assert (await request).status_code == 504
             assert (await client.post(DATABASES, json=CREATE)).status_code == 409
 
-            now += 1_000_000_000
+            deadline = fake_agent.calls[-1]["params"]["dispatch_deadline_ns"]
+            assert isinstance(deadline, int)
+            now = deadline
             response = await client.post(DATABASES, json=CREATE)
             assert response.status_code == 201, response.text
             assert response.json()["id"] == database_id
@@ -872,7 +887,9 @@ def test_interrupted_mutations_can_retry_without_plaintext_state(
             assert (await client.delete(path)).status_code == 502
             assert (await client.get(path)).json()["pending_action"] == "delete"
             assert (await client.post(f"{path}/reset-password")).status_code == 409
-            now += 1_000_000_000
+            deadline = fake_agent.calls[-1]["params"]["dispatch_deadline_ns"]
+            assert isinstance(deadline, int)
+            now = deadline
             assert (await client.delete(path)).status_code == 204
             assert (await client.get(path)).status_code == 404
 

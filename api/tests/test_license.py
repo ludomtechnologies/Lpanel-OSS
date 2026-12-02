@@ -547,6 +547,56 @@ def test_first_scheduled_check_survives_api_restart(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("wall_clock_shift", [-DAY, DAY])
+def test_scheduled_check_ignores_wall_clock_jumps(
+    config: Settings, monkeypatch: pytest.MonkeyPatch, wall_clock_shift: int
+) -> None:
+    wall_now = NOW
+    elapsed = 0.0
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is UTC
+            return wall_now
+
+    monkeypatch.setattr(service, "datetime", Clock)
+    monkeypatch.setattr(service, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(service.random, "uniform", lambda _lower, _upper: 60)
+
+    async def exercise() -> None:
+        nonlocal wall_now, elapsed
+        licensing = create_app(config).state.license
+        stop = asyncio.Event()
+        publish = licensing.publish
+
+        def change_clocks() -> service.LicenseStatus:
+            nonlocal wall_now
+            wall_now = NOW + timedelta(seconds=wall_clock_shift)
+            return publish()
+
+        async def wait_for_deadline() -> bool:
+            nonlocal elapsed
+            if stop.is_set():
+                return True
+            assert elapsed == 0
+            elapsed = 60
+            return False
+
+        async def refresh(*, automatic: bool) -> service.LicenseStatus:
+            assert automatic and elapsed == 60
+            stop.set()
+            return licensing.status()
+
+        monkeypatch.setattr(licensing, "publish", change_clocks)
+        monkeypatch.setattr(licensing, "refresh", refresh)
+        monkeypatch.setattr(stop, "wait", wait_for_deadline)
+        await asyncio.wait_for(licensing.run(stop), timeout=1)
+        assert licensing.next_check_at == NOW + timedelta(seconds=60)
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("failure", ["agent_error", "unavailable", "unknown"])
 def test_failed_manual_check_preserves_automatic_deadline(
     config: Settings, monkeypatch: pytest.MonkeyPatch, failure: str

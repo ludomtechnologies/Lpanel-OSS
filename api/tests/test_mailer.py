@@ -441,6 +441,44 @@ def test_accepted_mail_stays_claimed_while_retrying_its_outcome_write(
     assert smtp.attempts.qsize() == 1
 
 
+def test_mail_outcome_uses_a_short_busy_timeout_under_write_contention(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_order(settings)
+    engine = db.create_db_engine(settings.db_url)
+    lock_path = tmp_path / "mail.lock"
+    monkeypatch.setattr(mailer, "OUTCOME_WRITE_BUDGET", 0.2)
+    send = mailer._send
+    busy_timeouts = []
+
+    @event.listens_for(engine, "connect")
+    def shorten_default_timeout(connection, _record) -> None:
+        connection.execute("PRAGMA busy_timeout = 250").close()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record_timeout(_connection, _cursor, statement, *_args) -> None:
+        if statement.startswith("PRAGMA busy_timeout ="):
+            busy_timeouts.append(int(statement.rsplit(" ", 1)[-1]))
+
+    with Session(engine) as competing_writer:
+        transaction = competing_writer.begin()
+
+        def deliver_then_lock(host: str, port: int, message: EmailMessage) -> None:
+            send(host, port, message)
+            competing_writer.connection(
+                execution_options={"sqlite_begin_immediate": True}
+            )
+
+        monkeypatch.setattr(mailer, "_send", deliver_then_lock)
+        with pytest.raises(OperationalError, match="database is locked"):
+            mailer.process_next(engine, settings, lock_path)
+        transaction.rollback()
+
+    assert outbox(settings).status == "sending"
+    assert smtp.attempts.qsize() == 1
+    assert busy_timeouts and all(0 <= timeout <= 100 for timeout in busy_timeouts)
+
+
 def test_worker_reschedules_unexpected_delivery_error(
     settings: Settings, smtp: FakeSMTP, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -530,6 +568,7 @@ def test_worker_cancellation_propagates(
         ({"smtp_from": "invalid-sender"}, "LPANEL_SMTP_FROM"),
         ({"smtp_from": ""}, "LPANEL_SMTP_FROM"),
         ({"smtp_from": "sender@"}, "LPANEL_SMTP_FROM"),
+        ({"smtp_from": "séndér@example.test"}, "LPANEL_SMTP_FROM"),
     ],
 )
 def test_invalid_relay_settings_preserve_queued_mail(

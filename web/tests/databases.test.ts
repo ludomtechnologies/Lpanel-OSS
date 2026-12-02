@@ -26,7 +26,7 @@ test.each(['admin', 'client'] as const)('the %s database list disables controls 
     if (path === `/api/${role}/me`) return Response.json({ role })
     if (path === `/api/${role}/accounts`) return Response.json([])
     if (path === `/api/${role}/databases`) {
-      return Response.json([{ id: 42, account_id: 1, account_username: 'alice',
+      return Response.json([{ id: role === 'client' ? '42' : 42, account_id: 1, account_username: 'alice',
         db_user: 'alice_app', name: 'alice_app', pending_action: 'appinstall', phpmyadmin_available: false }])
     }
     throw new Error(`Unexpected request: ${request.method} ${path}`)

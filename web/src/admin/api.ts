@@ -101,10 +101,10 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async createPlan(body: AdminSchema['PlanCreate']) {
       return responseData(await api.POST('/api/admin/plans', { body }))
     },
-    async updatePlan(id: number, body: AdminSchema['PlanUpdate'], signal: AbortSignal) {
+    async updatePlan(id: AdminSchema['AdminPlanView']['id'], body: AdminSchema['PlanUpdate'], signal: AbortSignal) {
       return responseData(await api.PATCH('/api/admin/plans/{id}', { params: { path: { id } }, body, signal }))
     },
-    async deletePlan(id: number) {
+    async deletePlan(id: AdminSchema['AdminPlanView']['id']) {
       checkResponse(await api.DELETE('/api/admin/plans/{id}', { params: { path: { id } } }))
     },
     async accounts(signal: AbortSignal) {

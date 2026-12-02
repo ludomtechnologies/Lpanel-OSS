@@ -3,12 +3,14 @@ from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from hmac import digest
 from pathlib import Path
+from re import fullmatch
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated, Literal
 
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StringConstraints,
@@ -35,7 +37,23 @@ MAX_SAFE_INTEGER = 2**53 - 1
 Amount = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
 DatabaseUserConnections = Annotated[int, Field(ge=1, le=100)]
 SortOrder = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER)]
-PlanId = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]
+_PlanIdInteger = Annotated[int, Field(ge=1, le=2**63 - 1)]
+_PLAN_ID_PATTERN = r"^[1-9][0-9]{0,18}$"
+_PlanIdDecimal = Annotated[str, StringConstraints(pattern=_PLAN_ID_PATTERN)]
+
+
+def _parse_plan_id(value: object) -> object:
+    if isinstance(value, str) and fullmatch(_PLAN_ID_PATTERN, value):
+        return int(value)
+    return value
+
+
+PlanOrderId = Annotated[
+    _PlanIdInteger,
+    BeforeValidator(
+        _parse_plan_id, json_schema_input_type=_PlanIdInteger | _PlanIdDecimal
+    ),
+]
 
 
 def _validate_text(value: str) -> str:
@@ -135,15 +153,15 @@ class PlanConflict(Exception):
 class PlanOrder(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    ids: list[Annotated[int, Field(ge=1, le=2**63 - 1)]]
+    ids: list[PlanOrderId]
     revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 
 
 class PlanReorder(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    expected_ids: list[PlanId]
-    ids: list[PlanId]
+    expected_ids: list[PlanOrderId]
+    ids: list[PlanOrderId]
 
 
 def list_plans(db: Session, *, public_only: bool = False) -> Sequence[Plan]:

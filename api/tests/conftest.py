@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypedDict
@@ -16,13 +16,16 @@ class AgentCall(TypedDict):
     params: dict[str, JsonValue]
 
 
+AgentReply = dict[str, JsonValue] | bytes | None
+
+
 class FakeAgent:
     """Script replies in order and record requests on a temporary Unix socket."""
 
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
         self.calls: list[AgentCall] = []
-        self._responses: deque[dict[str, JsonValue] | bytes | None] = deque()
+        self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
     def queue_result(self, result: JsonValue) -> None:
         self.queue_response({"ok": True, "result": result})
@@ -30,8 +33,8 @@ class FakeAgent:
     def queue_error(self, code: str, message: str) -> None:
         self.queue_response({"ok": False, "error": {"code": code, "message": message}})
 
-    def queue_response(self, response: dict[str, JsonValue] | bytes | None) -> None:
-        """Queue an envelope, raw wire bytes, or silence until the client closes."""
+    def queue_response(self, response: AgentReply | Awaitable[AgentReply]) -> None:
+        """Queue an immediate or awaitable reply. None waits for the client to close."""
         self._responses.append(response)
 
     @asynccontextmanager
@@ -74,6 +77,8 @@ class FakeAgent:
             call: AgentCall = json.loads(line)
             self.calls.append(call)
             reply = self._responses.popleft() if self._responses else b""
+            if isinstance(reply, Awaitable):
+                reply = await reply
             if reply is None:
                 await reader.read()
                 return

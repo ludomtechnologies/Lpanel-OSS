@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from pydantic import field_serializer
 
 from lpanel.agent import AgentError
 from lpanel.middleware import (
@@ -39,6 +40,10 @@ class AdminPlanView(PublicPlanView):
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
     revision: int
+
+    @field_serializer("id", when_used="json")
+    def serialize_id(self, value: int) -> int | str:
+        return value if value <= plans.MAX_SAFE_INTEGER else str(value)
 
 
 @router.get(

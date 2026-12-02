@@ -1033,6 +1033,7 @@ def test_doctor_distinguishes_manual_rollback_from_interrupted_updates(
     monkeypatch.setattr(system, "UPDATE_STATUS_FILE", path)
     monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
     monkeypatch.setattr(system, "updater_running", lambda: False)
+    assert "has not checked for updates yet" in doctor._update_status()
     status = {
         "state": "rolled_back",
         "message": "rolled back to 1.0.0",

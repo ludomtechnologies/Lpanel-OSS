@@ -31,7 +31,7 @@ afterEach(() => {
 async function mountPanel(
   path: string,
   respond: (request: Request) => Response | Promise<Response>,
-  readSession: (request: Request) => typeof clientSession = () => clientSession,
+  readSession: (request: Request) => typeof clientSession | null = () => clientSession,
 ) {
   vi.stubGlobal('Document', class {})
   vi.stubGlobal('ShadowRoot', class {})
@@ -40,10 +40,16 @@ async function mountPanel(
     const request = input as Request
     requests.push(request)
     switch (new URL(request.url).pathname) {
-      case '/api/client/me': return Response.json(readSession(request).user)
-      case '/api/auth/csrf': return Response.json({ csrf_token: readSession(request).csrf_token })
+      case '/api/client/me': {
+        const session = readSession(request)
+        return session ? Response.json(session.user) : new Response(null, { status: 401 })
+      }
+      case '/api/auth/csrf': return Response.json({ csrf_token: readSession(request)?.csrf_token })
       case '/api/client/profile':
-        if (request.method === 'GET') return Response.json(readSession(request))
+        if (request.method === 'GET') {
+          const session = readSession(request)
+          return session ? Response.json(session) : new Response(null, { status: 401 })
+        }
         break
     }
     return respond(request)
@@ -59,7 +65,7 @@ async function mountPanel(
   const root = new TestNode('root')
   app.mount(root)
   onTestFinished(() => app.unmount())
-  return { root, requests, router }
+  return { root, requests, router, session: useSessionStore(pinia) }
 }
 
 function selectOption(select: TestNode, label: string) {
@@ -138,6 +144,29 @@ test('an expired reset link prompts the client to request a fresh email', async 
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(0))
   expect(root.content).toContain('This password reset link has expired or already been used.')
   expect(root.findAll('a').find(({ content }) => content === 'Request a password reset email')?.props.href).toBe('/forgot-password')
+})
+
+test.each([true, false])('password reset revalidates a cached session when revoked is %s', async (revoked) => {
+  let reset = false
+  const { root, requests, router, session } = await mountPanel(
+    `/reset-password#token=${'e'.repeat(64)}`,
+    () => {
+      reset = true
+      return new Response(null, { status: 204 })
+    },
+    () => reset && revoked ? null : clientSession,
+  )
+  session.user = user as NonNullable<typeof session.user>
+  await nextTick()
+  expect(root.content).toContain('Sign out')
+  const [form] = root.findAll('form')
+  for (const input of form.findAll('input')) fillInput(input, 'a new password')
+  submit(form)
+  await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('login'))
+  expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+    '/api/auth/csrf', '/api/auth/reset-password', '/api/client/me',
+  ])
+  expect(root.content.includes('Sign out')).toBe(!revoked)
 })
 
 test('a guest can set a password using the email verification link', async () => {
@@ -455,6 +484,69 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
   expect(patch?.url).toBe(`${origin}/api/client/sites/3/php`)
   expect(patch?.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await patch?.json()).toEqual({ php_version: '8.4' })
+})
+
+test('sites display pending operations from the API', async () => {
+  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], php_version: '8.3' }
+  const { root } = await mountPanel('/sites', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([{ ...site, pending_action: 'create' }])
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Creation pending'))
+})
+
+test('client database password reset preserves adjacent wide IDs and protects the credential', async () => {
+  vi.stubGlobal('confirm', () => true)
+  const first = { id: '9007199254740992', account_id: account.id, account_username: account.username,
+    db_user: 'alice_first', name: 'alice_first', pending_action: null }
+  const second = { ...first, id: '9007199254740993', db_user: 'alice_second', name: 'alice_second' }
+  let reset = false
+  const { root, requests, router } = await mountPanel('/databases', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/databases': return Response.json([first, { ...second, pending_action: reset ? null : 'set_password' }])
+      case `/api/client/databases/${second.id}/reset-password`:
+        reset = true
+        return Response.json({ password: 'new-database-password' })
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+  const secondReset = () => root.findAll('button').find(({ props }) => props['aria-label'] === `Reset password for ${second.name}`)
+  await vi.waitFor(() => expect(secondReset()?.props.disabled).toBe(false))
+  expect(root.content).toContain('Password reset pending')
+  secondReset()!.click()
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('new-database-password'))
+  expect(root.content).toContain(`Copy the password for ${second.db_user}`)
+  const post = requests.find(({ method }) => method === 'POST')
+  expect(post?.url).toBe(`${origin}/api/client/databases/${second.id}/reset-password`)
+  expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(post?.cache).toBe('no-store')
+  expect(root.button('Sign out').props.disabled).toBe(true)
+  await router.push('/')
+  expect(router.currentRoute.value.name).toBe('databases')
+  root.button('Done').click()
+  await nextTick()
+  expect(root.findAll('input').some(({ value }) => value === 'new-database-password')).toBe(false)
+  expect(root.content).not.toContain('Password reset pending')
+})
+
+test('client database actions are unavailable when the list contains a numeric ID', async () => {
+  const { root, requests } = await mountPanel('/databases', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/databases': return Response.json([{
+        id: 2 ** 53, account_id: account.id, account_username: account.username,
+        db_user: 'alice_app', name: 'alice_app', pending_action: null,
+      }])
+      default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('Could not load your databases.'))
+  expect(root.findAll('button').some(({ content }) => content === 'Reset password')).toBe(false)
+  expect(requests.every(({ method }) => method === 'GET')).toBe(true)
 })
 
 test('saving the profile uses its session token and updates the displayed name', async () => {
