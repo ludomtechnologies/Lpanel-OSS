@@ -342,7 +342,7 @@ Added in M12–M17:
 
 ## M9 — Release and install hardening
 
-- [ ] **T9.1 First green release**
+- [x] **T9.1 First green release**
   Make `.github/workflows/release.yml` pass end to end with the real components. Push tag `v0.1.0-beta.1` and confirm the release has both tarballs, `SHA256SUMS` (signed if `MINISIGN_KEY` is set) and `install.sh`. Fix anything in `build-release.sh` the real build needs.
 
 - [x] **T9.2 Local release install for testing**
