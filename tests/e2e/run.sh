@@ -14,7 +14,26 @@ SHA256SUMS and, by default, SHA256SUMS.minisig beside it.
 Browser setup downloads Playwright from PyPI and Chromium from its browser CDN.
 USAGE
 }
-die() { echo "e2e: $*" >&2; exit 1; }
+
+log_step_failure() {
+  local status="$1" line="$2" command="$3"
+  (( status != 0 )) || return 0
+  if [[ "$command" == '"$@"' ]]; then
+    line="$step_call_line"
+    command="${step_command% }"
+  fi
+  printf 'e2e: line %s: %s (exit %s)\n' "$line" "${command//$'\n'/\\n}" "$status" >&3
+}
+
+die() {
+  if [[ -n "${step_log:-}" ]]; then
+    log_step_failure 1 "${BASH_LINENO[0]}" "die: $*"
+    trap - EXIT
+  else
+    printf 'e2e: %s\n' "$*" >&2
+  fi
+  exit 1
+}
 
 parse_args() {
   media=()
@@ -91,6 +110,7 @@ remaining_lpanel_paths() (
     "$root/"{etc,run}/systemd/system/*.{wants,requires}/lpanel*; do
     if exists "$path"; then printf '%s\n' "$path"; fi
   done
+  return 0
 )
 
 prepare_inputs() {
@@ -404,6 +424,16 @@ security_checks() {
   /usr/bin/python3 "$here/scenarios.py" phpmyadmin
 }
 
+assert_no_lpanel_units() {
+  local leftovers
+  leftovers="$(systemctl list-units --all --plain --full --no-legend --no-pager 'lpanel*')"
+  [[ -z "$leftovers" ]] || die "Lpanel units are still loaded: $leftovers"
+  # A filtered list-unit-files query exits 1 when no units match.
+  leftovers="$(systemctl list-unit-files --full --no-legend --no-pager)"
+  leftovers="$(awk '$1 ~ /^lpanel/' <<<"$leftovers")"
+  [[ -z "$leftovers" ]] || die "Lpanel unit files remain: $leftovers"
+}
+
 purge_uninstall() {
   local leftovers database name status asset="${staged[0]##*/}"
   # Copy the script out of the verified media before it removes the installed release.
@@ -411,10 +441,7 @@ purge_uninstall() {
   bash "$work/uninstall.sh" --purge --purge-config <<<"$panel"
   leftovers="$(remaining_lpanel_paths "")"
   [[ -z "$leftovers" ]] || die "Lpanel paths remain after purge: $leftovers"
-  leftovers="$(systemctl list-units --all --plain --full --no-legend --no-pager 'lpanel*')"
-  [[ -z "$leftovers" ]] || die "Lpanel units are still loaded: $leftovers"
-  leftovers="$(systemctl list-unit-files --full --no-legend --no-pager 'lpanel*')"
-  [[ -z "$leftovers" ]] || die "Lpanel unit files remain: $leftovers"
+  assert_no_lpanel_units
   for database in passwd group; do
     for name in lpanel lpanel-pma lpanel-proxy; do
       status=0
@@ -440,16 +467,24 @@ run_step() {
     fi
   done
   printf 'RUN  %s\n' "$title"
+  local step_log="$log_dir/$id.log" step_call_line="${BASH_LINENO[0]}" step_command
+  printf -v step_command '%q ' "$@"
   # Run outside the wait condition so errexit applies within each step.
-  ( "$@" ) >"$log_dir/$id.log" 2>&1 &
+  (
+    # Keep diagnostics in the step log even if a command redirects stderr.
+    trap 'log_step_failure "$?" "$LINENO" "$BASH_COMMAND"; trap - EXIT' ERR
+    # Keep the call site for shell exits that bypass ERR.
+    trap 'log_step_failure "$?" "$step_call_line" "$BASH_COMMAND"' EXIT
+    "$@"
+  ) >"$step_log" 2>&1 3>&2 &
   pid=$!
   if wait "$pid"; then
     printf 'PASS %s\n' "$title"
     passed[$id]=yes
     (( successes += 1 ))
   else
-    printf 'FAIL %s (see %s/%s.log)\n' "$title" "$log_dir" "$id"
-    tail -n 25 "$log_dir/$id.log"
+    printf 'FAIL %s (exit %s, see %s)\n' "$title" "$?" "$step_log"
+    if [[ -f "$step_log" ]]; then tail -n 25 "$step_log"; fi
     (( failures += 1 ))
   fi
 }
