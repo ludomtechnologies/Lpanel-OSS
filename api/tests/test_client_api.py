@@ -152,24 +152,30 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
     return app
 
 
-@pytest.mark.parametrize("internal", [False, True])
+@pytest.mark.parametrize(
+    ("endpoint", "user_header"),
+    [
+        (BASE + "/phpmyadmin/auth", "X-Lpanel-Pma-User"),
+        (BASE + "/phpmyadmin-auth", "X-Lpanel-Client"),
+        ("/api/internal/phpmyadmin/session", "X-Lpanel-Pma-User"),
+    ],
+)
 def test_phpmyadmin_auth_uses_the_authenticated_user_across_sessions(
     app: FastAPI,
-    internal: bool,
+    endpoint: str,
+    user_header: str,
 ) -> None:
-    endpoint = (
-        "/api/internal/phpmyadmin/session" if internal else BASE + "/phpmyadmin/auth"
-    )
+    internal = endpoint.startswith("/api/internal/")
     with TestClient(app, base_url=ORIGIN) as browser:
-        denied = browser.get(endpoint, headers={"X-Lpanel-Pma-User": "2"})
+        denied = browser.get(endpoint, headers={user_header: "2"})
         assert denied.status_code == 401
-        assert "X-Lpanel-Pma-User" not in denied.headers
+        assert user_header not in denied.headers
         for session, user in [("alice", "1"), ("other", "1"), ("bob", "2")]:
             response = browser.get(
-                endpoint, headers={**headers(session), "X-Lpanel-Pma-User": "99"}
+                endpoint, headers={**headers(session), user_header: "99"}
             )
             assert response.status_code == 204
-            assert response.headers["X-Lpanel-Pma-User"] == user
+            assert response.headers[user_header] == user
             if internal:
                 token_hash = auth.token_hash(session)
                 assert response.headers["X-Lpanel-Pma-Session"] == auth.token_hash(

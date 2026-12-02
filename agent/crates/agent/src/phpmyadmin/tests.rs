@@ -64,13 +64,19 @@ fn output(status: i32, stdout: impl Into<Vec<u8>>) -> Output {
 
 struct Vendor {
     checksum: String,
+    fingerprint: &'static str,
     commands: StdMutex<Vec<Command>>,
 }
 
 impl Vendor {
     fn new(sha256: &[u8]) -> Arc<Self> {
+        Self::with_fingerprint(sha256, RELEASE_FINGERPRINT)
+    }
+
+    fn with_fingerprint(sha256: &[u8], fingerprint: &'static str) -> Arc<Self> {
         Arc::new(Self {
             checksum: format!("{}  {FILENAME}\n", HEXLOWER.encode(sha256)),
+            fingerprint,
             commands: StdMutex::default(),
         })
     }
@@ -102,11 +108,22 @@ impl CommandRunner for Vendor {
                     if args.last().unwrap() == format!("{url}.sha256").as_str() {
                         assert_eq!(args[output], "-");
                         self.checksum.clone().into_bytes()
+                    } else if args.last().unwrap() == format!("{url}.asc").as_str() {
+                        fs::write(&args[output], b"fixture signature")?;
+                        Vec::new()
                     } else {
                         assert_eq!(args.last().unwrap(), url.as_str());
                         fs::write(&args[output], ARCHIVE)?;
                         Vec::new()
                     }
+                }
+                "/usr/bin/gpgv" => {
+                    assert_eq!(fs::read(&args[3])?, RELEASE_KEY);
+                    format!(
+                        "[GNUPG:] VALIDSIG {0} 2025-10-08 1 0 4 0 1 10 00 {0}\n",
+                        self.fingerprint
+                    )
+                    .into_bytes()
                 }
                 "/usr/bin/tar" => {
                     assert!(args.iter().any(|arg| arg == "--no-same-owner"));
@@ -155,6 +172,30 @@ async fn bad_checksum_leaves_the_active_release_and_skips_extraction() {
 }
 
 #[tokio::test]
+async fn mismatched_pgp_fingerprint_prevents_extraction() {
+    let vendor = Vendor::with_fingerprint(
+        digest(&SHA256, ARCHIVE).as_ref(),
+        "0000000000000000000000000000000000000000",
+    );
+    let (_root, ops) = root(vendor.clone());
+    let store = ops.fs.phpmyadmin_store().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let err = stage_release(&ops, &store, VERSION, owner(), deadline)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "phpMyAdmin release signing fingerprint mismatch"
+    );
+    assert!(
+        !vendor
+            .programs()
+            .iter()
+            .any(|program| program == "/usr/bin/tar")
+    );
+}
+
+#[tokio::test]
 async fn verified_release_is_staged_with_a_private_config_then_activated() {
     let vendor = Vendor::new(digest(&SHA256, ARCHIVE).as_ref());
     let (root, ops) = root(vendor.clone());
@@ -172,6 +213,8 @@ async fn verified_release_is_staged_with_a_private_config_then_activated() {
         [
             "/usr/bin/curl",
             "/usr/bin/curl",
+            "/usr/bin/curl",
+            "/usr/bin/gpgv",
             "/usr/bin/tar",
             "/usr/bin/php"
         ]
@@ -426,7 +469,7 @@ async fn agent_dispatch_rejects_untrusted_install_parameters() {
 
 #[tokio::test]
 async fn status_only_reports_the_committed_version_after_installation_settles() {
-    let runner = Arc::new(FakeRunner::new([]));
+    let runner = Arc::new(FakeRunner::new([Ok(output(0, ""))]));
     let (_root, ops) = root(runner.clone());
     let deadline = || Instant::now() + Duration::from_secs(5);
     let request = br#"{"id":"pma","op":"tools.phpmyadmin.status","params":{}}"#;
@@ -472,7 +515,8 @@ async fn status_only_reports_the_committed_version_after_installation_settles() 
         install(&ops, expired.as_object().unwrap(), deadline()).await,
         Err(error) if error.message.contains("timed out")
     ));
-    assert!(runner.calls().is_empty());
+    assert_eq!(runner.calls().len(), 1);
+    assert_eq!(runner.calls()[0].args, ["check-phpmyadmin"]);
 }
 
 #[tokio::test]

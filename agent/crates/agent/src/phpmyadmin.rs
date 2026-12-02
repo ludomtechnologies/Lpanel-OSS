@@ -40,6 +40,9 @@ const UNMOUNT_UNIT: &str = "lpanel-phpmyadmin-storage-rollback.service";
 const POOL_MARKER: &[u8] = b"; Managed by Lpanel (phpMyAdmin)\n";
 pub(crate) const POOL: &str = include_str!("../templates/phpmyadmin-pool.conf");
 const CONFIG: &str = include_str!("../templates/phpmyadmin-config.php");
+// phpMyAdmin's published release-manager key, separate from the download host.
+const RELEASE_KEY: &[u8] = include_bytes!("../templates/phpmyadmin-release.gpg");
+const RELEASE_FINGERPRINT: &str = "3D06A59ECE730EB71B511C17CE752F178259BD92";
 const MAX_ARCHIVE_SIZE: u64 = 32 * 1024 * 1024;
 // The wire request is small, but its vendor download has a separate I/O budget.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -96,12 +99,12 @@ pub(crate) async fn status(
     validate::phpmyadmin_status_params(params)?;
     let lock = lock_install()?;
     let fs = ops.fs.clone();
-    timeout_at(
+    let (_config_lock, version) = timeout_at(
         deadline,
         spawn_blocking(move || {
             let _install_lock = lock;
             // The current link can be visible before the configuration journal commits.
-            let _config_lock = fs.lock_configuration_for_read().map_err(|error| {
+            let config_lock = fs.lock_configuration_for_read().map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     ResponseError::new(ErrorCode::Conflict, error.to_string())
                 } else {
@@ -109,12 +112,34 @@ pub(crate) async fn status(
                 }
             })?;
             let version = fs.current_phpmyadmin_version().map_err(fs_error)?;
-            Ok(json!({"version": version}))
+            Ok((config_lock, version))
         }),
     )
     .await
     .map_err(|_| timed_out())?
-    .map_err(|error| fs_error(error.into()))?
+    .map_err(|error| fs_error(error.into()))??;
+    if version.is_some() {
+        verify_ingress(ops, deadline).await?;
+    }
+    Ok(json!({"version": version}))
+}
+
+async fn verify_ingress(ops: &Operations, deadline: Instant) -> Result<(), ResponseError> {
+    checked(
+        ops,
+        "/usr/local/sbin/lpanel-system",
+        ["check-phpmyadmin"],
+        deadline,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(message = %error.message, "nginx phpMyAdmin readiness check failed");
+        ResponseError::new(
+            ErrorCode::ConfigTestFailed,
+            "nginx phpMyAdmin handler is unavailable",
+        )
+    })?;
+    Ok(())
 }
 
 async fn install_release(
@@ -140,6 +165,7 @@ async fn install_release(
     let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
         .map_err(config_error)?;
+    verify_ingress(ops, deadline).await?;
     let fs = ops.fs.clone();
     let candidate = version.to_owned();
     let package = staged.as_ref().map(|(_, path)| path.clone());
@@ -566,6 +592,52 @@ async fn stage_release(
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
             "phpMyAdmin archive SHA-256 mismatch",
+        ));
+    }
+    let signature = work.path().join("archive.asc");
+    let keyring = work.path().join("release.gpg");
+    curl(
+        ops,
+        &format!("{url}.asc"),
+        16 * 1024,
+        signature.as_os_str(),
+        deadline,
+    )
+    .await?;
+    let staged_keyring = keyring.clone();
+    blocking(move || std::fs::write(staged_keyring, RELEASE_KEY)).await?;
+    let verification = checked(
+        ops,
+        "/usr/bin/gpgv",
+        [
+            "--homedir".as_ref(),
+            work.path().as_os_str(),
+            "--keyring".as_ref(),
+            keyring.as_os_str(),
+            "--status-fd".as_ref(),
+            "1".as_ref(),
+            "--".as_ref(),
+            signature.as_os_str(),
+            archive.as_os_str(),
+        ],
+        deadline,
+    )
+    .await?;
+    if !String::from_utf8_lossy(&verification.stdout)
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("[GNUPG:]") || fields.next() != Some("VALIDSIG") {
+                return false;
+            }
+            let signer = fields.next().unwrap_or_default();
+            // GnuPG appends the primary fingerprint for signatures by a subkey.
+            fields.nth(7).is_some() && fields.next().unwrap_or(signer) == RELEASE_FINGERPRINT
+        })
+    {
+        return Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "phpMyAdmin release signing fingerprint mismatch",
         ));
     }
     checked(

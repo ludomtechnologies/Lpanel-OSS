@@ -113,13 +113,23 @@ PY
 }
 
 unit_paths() {
-  local directory child path target unit
+  local directory child path target unit dropin_dir guard
   unit_files=()
   for unit in "${units[@]}"; do
     path="$SYSTEMD_DIR/$unit"
     if exists "$path"; then unit_files+=("$path"); fi
   done
   for directory in "$SYSTEMD_DIR" "$ROOT/run/systemd/system"; do
+    for unit in "${units[@]}" nginx.service; do
+      dropin_dir="$directory/$unit.d"
+      [[ -d "$dropin_dir" && ! -L "$dropin_dir" ]] || continue
+      guard="$(guard_path "$unit")" || return 1
+      for path in "$dropin_dir/"[0-9][0-9]-lpanel-*.conf; do
+        # Keep the uninstall guard until the final data phase succeeds.
+        [[ "$path" != "$guard" ]] || continue
+        if exists "$path"; then unit_files+=("$path"); fi
+      done
+    done
     local candidates=("$directory"/*)
     for child in "$directory"/*; do
       if [[ -d "$child" && ! -L "$child" ]]; then candidates+=("$child"/*); fi
@@ -134,12 +144,15 @@ unit_paths() {
       done
     done
   done
-  if [[ "$role" == panel ]] && exists "$NGINX_DROPIN"; then unit_files+=("$NGINX_DROPIN"); fi
 }
 
 managed_link() {
-  [[ -L "$1" ]] &&
-    [[ "$(readlink -- "$1")" == /opt/lpanel/current/* || "$1" -ef "$PREFIX/current/scripts/${1##*/}" ]]
+  local target
+  [[ -L "$1" ]] || return 1
+  target="$(readlink -- "$1")" || return 1
+  [[ "$target" == /opt/lpanel/current/* ||
+     "$target" == "$PREFIX/releases/"*/scripts/"${1##*/}" ||
+     "$1" -ef "$PREFIX/current/scripts/${1##*/}" ]]
 }
 
 account_records() {
@@ -587,6 +600,14 @@ revoke_pma_logins() {
     die "could not revoke temporary phpMyAdmin logins"
 }
 
+remove_certbot_deploy_hook() {
+  local hook="$ROOT/etc/letsencrypt/renewal-hooks/deploy/50-lpanel-render"
+  if exists "$hook"; then
+    check_mounts strict "$hook"
+    remove_files "$hook"
+  fi
+}
+
 remove_data() {
   local path unit
   load_paths
@@ -793,6 +814,10 @@ main() {
   if [[ ! -f "$STATE/units.done" ]]; then
     remove_units
     mark_phase units
+  fi
+  if [[ "$role" == panel && ! -f "$STATE/certbot.done" ]]; then
+    remove_certbot_deploy_hook
+    mark_phase certbot
   fi
   remove_data
   mark_phase files

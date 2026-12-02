@@ -98,7 +98,13 @@ class UpdateStatus(BaseModel):
 class ManualUpdateStatus(UpdateStatus):
     attempt_id: str = Field(pattern=_ATTEMPT_ID_PATTERN)
     state: Literal[
-        "updated", "up_to_date", "blocked", "failed", "rolled_back", "rollback_failed"
+        "updated",
+        "up_to_date",
+        "blocked",
+        "failed",
+        "rolled_back",
+        "rollback_failed",
+        "needs_attention",
     ]
 
 

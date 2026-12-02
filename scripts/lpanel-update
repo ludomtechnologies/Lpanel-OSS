@@ -7,6 +7,7 @@
 #   lpanel-update --local PATH    use a local release tarball with SHA256SUMS beside it
 #   lpanel-update --rollback [--restore-db]   go back to the previous release
 #   lpanel-update --auto          used by lpanel-update.timer; obeys LPANEL_AUTO_UPDATE
+#   lpanel-update --allow-unsigned   explicitly permit a release without a signature
 #   lpanel-update --yes           don't ask for confirmation
 #
 # Exit codes: 0 ok / up to date, 1 error, 10 (--check) update available.
@@ -39,7 +40,7 @@ die() {
 
 [[ $EUID -eq 0 ]] || { echo "lpanel-update must run as root" >&2; exit 1; }
 
-MODE=update; WANT=""; LOCAL_RELEASE=""; YES=0; RESTORE_DB=0; NOTIFY_READY=0; ATTEMPT_ID=""
+MODE=update; WANT=""; LOCAL_RELEASE=""; ALLOW_UNSIGNED=0; YES=0; RESTORE_DB=0; NOTIFY_READY=0; ATTEMPT_ID=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)      MODE=check; shift ;;
@@ -52,6 +53,7 @@ while [[ $# -gt 0 ]]; do
       [[ "$ATTEMPT_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid update attempt ID" >&2; exit 1; }
       shift ;;
     --version)    WANT="${2#v}"; shift 2 ;;
+    --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     --local)
       [[ -n "${2:-}" && "$2" != --* ]] || { echo "--local requires a tarball path" >&2; exit 1; }
       LOCAL_RELEASE="$2"; shift 2 ;;
@@ -131,7 +133,7 @@ write_status() {  # write_status STATE MESSAGE [LATEST]
   # Retain the last manual outcome even if a later check overwrites general status.
   if [[ -n "$ATTEMPT_ID" ]]; then
     case "$1" in
-      updated|up_to_date|blocked|failed|rolled_back|rollback_failed)
+      updated|up_to_date|blocked|failed|rolled_back|rollback_failed|needs_attention)
         MANUAL_STATUS_ATTEMPTED=1
         manual_status="$(jq --arg id "$ATTEMPT_ID" '. + {attempt_id: $id}' <<<"$status")" &&
           write_status_file "$MANUAL_STATUS_FILE" "$manual_status" || result=1
@@ -191,7 +193,9 @@ discard_candidate() {
     target="$(realpath -m -- "$PREFIX/$link")" || return 1
     [[ "$target" != "$DEST" ]] || return 1
   done
-  rm -rf -- "$DEST" && sync -- "$PREFIX/releases" && clear_pending_update || return 1
+  # The candidate is unreferenced and activation has confirmed it is safe to
+  # discard. Retire the marker first so interruption cannot leave it dangling.
+  clear_pending_update && rm -rf -- "$DEST" && sync -- "$PREFIX/releases" || return 1
   PUBLISHED=""
 }
 
@@ -206,20 +210,49 @@ if [[ "$ROLE" == panel && "$MODE" != check ]]; then
   . "$script_dir/lpanel-update-license"
   license_allows_update "$CURRENT_VERSION" || deny_update_license
 fi
+if [[ "$MODE" != check && ( -e "$PENDING" || -L "$PENDING" ) ]]; then
+  fail_update rollback_failed "an earlier update needs recovery before another can start (see $PENDING)"
+fi
+
 # The start job completes only after the updater can proceed.
 if [[ $NOTIFY_READY -eq 1 && -z "$LOCAL_RELEASE" ]]; then
   /usr/bin/systemd-notify --ready
 fi
+
+committed_needs_attention() {
+  PUBLISHED=""
+  CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
+  clear_pending_update || log "could not clear the pending update record"
+  fail_update needs_attention "release switch committed to $CURRENT_VERSION; post-commit checks need attention"
+}
 
 if [[ "$MODE" == rollback ]]; then
   args=(--rollback); [[ $RESTORE_DB -eq 1 ]] && args+=(--restore-db)
   if [[ "$ROLE" == panel ]] && ! supports_update_license "$PREFIX/current"; then
     die "installed activator cannot verify the license at the release switch"
   fi
-  if "$PREFIX/current/scripts/lpanel-activate" "${activation_args[@]}" "${args[@]}"; then
-    :
+  WORK="$(mktemp -d /tmp/lpanel-update.XXXXXX)"
+  rollback_result="$WORK/activation-result"
+  rollback_activator="$PREFIX/current/scripts/lpanel-activate"
+  if grep -Fxq '# lpanel-maintenance-switch-v1' "$script_dir/lpanel-activate" 2>/dev/null; then
+    rollback_activator="$script_dir/lpanel-activate"
+  fi
+  if LPANEL_ACTIVATION_RESULT="$rollback_result" LPANEL_MANAGE_PENDING_UPDATE=1 \
+     "$rollback_activator" "${activation_args[@]}" "${args[@]}"; then
+    CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
+    clear_pending_update || fail_update needs_attention "rollback committed to $CURRENT_VERSION; could not clear $PENDING"
   else
     activation_status=$?
+    if [[ -f "$rollback_result" && "$(cat "$rollback_result")" == 'needs_attention '* ]]; then
+      committed_needs_attention
+    fi
+    if [[ -f "$rollback_result" && "$(cat "$rollback_result")" == "rolled_back $CURRENT_VERSION" ]]; then
+      clear_pending_update || log "could not clear the pending update record"
+    fi
+    CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
+    if [[ -e "$PENDING" || -L "$PENDING" ]]; then
+      fail_update rollback_failed "rollback needs recovery before another switch can start (see $PENDING)"
+    fi
     if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" ]]; then
       deny_update_license
     fi
@@ -228,10 +261,6 @@ if [[ "$MODE" == rollback ]]; then
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
   publish_status rolled_back "rolled back to $CURRENT_VERSION"
   exit 0
-fi
-
-if [[ "$MODE" != check && ( -e "$PENDING" || -L "$PENDING" ) ]]; then
-  fail_update rollback_failed "an earlier update needs recovery before another can start (see $PENDING)"
 fi
 
 # --- Release selection ------------------------------------------------------
@@ -282,7 +311,7 @@ if [[ "$ROLE" == node && -z "$WANT" && -z "$LOCAL_RELEASE" ]]; then
   [[ -n "${LPANEL_PANEL_IP:-}" ]] && resolve=(--resolve "$panel_host:443:$LPANEL_PANEL_IP")
   if ! panel_health="$(curl -fsS --max-time 15 "${resolve[@]}" "$LPANEL_PANEL_URL/api/health" 2>/dev/null)"; then
     log "cannot reach the panel at $LPANEL_PANEL_URL; not updating"
-    write_status failed "panel unreachable"
+    publish_status failed "panel unreachable"
     [[ "$MODE" == auto ]] && exit 0
     exit 1
   fi
@@ -291,11 +320,43 @@ if [[ "$ROLE" == node && -z "$WANT" && -z "$LOCAL_RELEASE" ]]; then
   if [[ "$WANT" == "$CURRENT_VERSION" ]]; then
     LATEST_VERSION="$WANT"
     log "up to date (node runs $CURRENT_VERSION, same as the panel)"
-    write_status up_to_date "same version as the panel" "$WANT"
+    publish_status up_to_date "same version as the panel" "$WANT"
     exit 0
   fi
   FOLLOW_PANEL=1
 fi
+
+# A sticky root-owned ancestor (for example /tmp) cannot replace a root-owned
+# child. The media directory itself must be root-owned and unwritable by others.
+trusted_local_release() {
+  python3 -I - "$1" <<'PY'
+from pathlib import Path
+import os
+import stat
+import sys
+
+tarball = Path(sys.argv[1]).absolute()
+directory = tarball.parent
+try:
+    for path in (directory, *directory.parents):
+        mode = path.lstat()
+        owners = {os.geteuid()} if path == directory else {0, os.geteuid()}
+        if (not stat.S_ISDIR(mode.st_mode) or mode.st_uid not in owners or
+                (mode.st_mode & 0o022 and (path == directory or not mode.st_mode & stat.S_ISVTX))):
+            sys.exit(f"Untrusted local release directory: {path}")
+    for path in (tarball, directory / "SHA256SUMS", directory / "SHA256SUMS.minisig"):
+        try:
+            mode = path.lstat()
+        except FileNotFoundError:
+            if path.name == "SHA256SUMS.minisig":
+                continue
+            raise
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o022:
+            sys.exit(f"Untrusted local release file: {path}")
+except OSError as error:
+    sys.exit(str(error))
+PY
+}
 
 if [[ -n "$LOCAL_RELEASE" ]]; then
   ASSET="${LOCAL_RELEASE##*/}"
@@ -307,8 +368,8 @@ if [[ -n "$LOCAL_RELEASE" ]]; then
   WANT="$LATEST_VERSION"
   LATEST_TAG="v$LATEST_VERSION"
   LOCAL_RELEASE_DIR="$(dirname -- "$LOCAL_RELEASE")"
-  [[ -f "$LOCAL_RELEASE" ]] || die "local release tarball is missing: $LOCAL_RELEASE"
   [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS" ]] || die "local release requires SHA256SUMS beside the tarball"
+  trusted_local_release "$LOCAL_RELEASE" || die "local media must be root-owned and protected from other users"
 else
   if [[ -n "$WANT" ]]; then
     REL_JSON="$(gh_api "releases/tags/v$WANT")" || die "release v$WANT not found"
@@ -327,13 +388,13 @@ fi
 
 if [[ -z "$WANT" ]] && ! version_gt "$LATEST_VERSION" "$CURRENT_VERSION"; then
   log "up to date ($CURRENT_VERSION, channel $CHANNEL)"
-  write_status up_to_date "running the latest $CHANNEL release" "$LATEST_VERSION"
+  publish_status up_to_date "running the latest $CHANNEL release" "$LATEST_VERSION"
   exit 0
 fi
 
 if [[ "$MODE" == check ]]; then
   log "update available: $CURRENT_VERSION -> $LATEST_VERSION"
-  write_status available "update available" "$LATEST_VERSION"
+  publish_status available "update available" "$LATEST_VERSION"
   exit 10
 fi
 
@@ -341,23 +402,23 @@ if [[ "$MODE" == auto && $FOLLOW_PANEL -eq 1 ]]; then
   # Nodes follow the panel (the panel already passed its own update rules).
   if [[ "$AUTO" != yes ]]; then
     log "panel runs $LATEST_VERSION but automatic updates are off on this node"
-    write_status available "panel runs $LATEST_VERSION; automatic updates are off" "$LATEST_VERSION"
+    publish_status available "panel runs $LATEST_VERSION; automatic updates are off" "$LATEST_VERSION"
     exit 0
   fi
 elif [[ "$MODE" == auto ]]; then
   if [[ "$AUTO" != yes ]]; then
     log "update available ($LATEST_VERSION) but automatic updates are off"
-    write_status available "automatic updates are off" "$LATEST_VERSION"
+    publish_status available "automatic updates are off" "$LATEST_VERSION"
     exit 0
   fi
   if [[ "$(compat_line "$LATEST_VERSION")" != "$(compat_line "$CURRENT_VERSION")" ]]; then
     log "major update $CURRENT_VERSION -> $LATEST_VERSION needs to be applied manually (run lpanel-update)"
-    write_status available "major version update — apply manually with lpanel-update" "$LATEST_VERSION"
+    publish_status available "major version update — apply manually with lpanel-update" "$LATEST_VERSION"
     exit 0
   fi
   if jq -e '.body // "" | test("\\[manual-update\\]")' <<<"$REL_JSON" >/dev/null; then
     log "release $LATEST_VERSION is marked [manual-update]; not applying automatically"
-    write_status available "this release must be applied manually" "$LATEST_VERSION"
+    publish_status available "this release must be applied manually" "$LATEST_VERSION"
     exit 0
   fi
 elif [[ $YES -eq 0 && -t 0 ]]; then
@@ -378,24 +439,31 @@ else
   WORK="$(mktemp -d /var/cache/lpanel/update.XXXXXX)"
   TAR_URL="$(asset_url "$ASSET")";    [[ -n "$TAR_URL" ]]  || die "release has no $ASSET"
   SUMS_URL="$(asset_url SHA256SUMS)"; [[ -n "$SUMS_URL" ]] || die "release has no SHA256SUMS"
-  write_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
+  publish_status updating "downloading $LATEST_VERSION" "$LATEST_VERSION"
   log "downloading $ASSET"
   curl -fsSL --retry 3 -o "$WORK/$ASSET" "$TAR_URL" || die "could not download $ASSET"
   curl -fsSL --retry 3 -o "$WORK/SHA256SUMS" "$SUMS_URL" || die "could not download SHA256SUMS"
 fi
 
-if [[ -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
-  [[ -f "$ETC/release.pub" && -s "$ETC/release.pub" ]] || die "invalid release signing key at $ETC/release.pub"
-  if [[ -n "$LOCAL_RELEASE" ]]; then
-    [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]] || die "local release requires SHA256SUMS.minisig beside the tarball"
+if [[ -n "$LOCAL_RELEASE" ]]; then
+  if [[ -f "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" ]]; then
     cp -- "$LOCAL_RELEASE_DIR/SHA256SUMS.minisig" "$WORK/SHA256SUMS.minisig" || die "could not copy local signature"
-  else
-    SIG_URL="$(asset_url SHA256SUMS.minisig)"
-    [[ -n "$SIG_URL" ]] || die "release $LATEST_TAG is not signed, but this server requires signed releases"
-    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$SIG_URL"
   fi
+else
+  SIG_URL="$(asset_url SHA256SUMS.minisig)"
+  if [[ -n "$SIG_URL" ]]; then
+    curl -fsSL --retry 3 -o "$WORK/SHA256SUMS.minisig" "$SIG_URL" || die "could not download the release signature"
+  fi
+fi
+if [[ -f "$WORK/SHA256SUMS.minisig" ]]; then
+  [[ -f "$ETC/release.pub" && ! -L "$ETC/release.pub" && -s "$ETC/release.pub" ]] ||
+    die "install the trusted release signing key at $ETC/release.pub"
   minisign -Vqm "$WORK/SHA256SUMS" -p "$ETC/release.pub" || die "signature check FAILED for $LATEST_TAG"
   log "signature ok"
+elif [[ $ALLOW_UNSIGNED -eq 1 ]]; then
+  log "applying unsigned release $LATEST_TAG by explicit --allow-unsigned"
+else
+  die "release $LATEST_TAG is unsigned; signed releases are required"
 fi
 
 SUMLINE="$(awk -v n="$ASSET" 'substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67) == n' "$WORK/SHA256SUMS")"
@@ -426,7 +494,7 @@ chmod -R go-w,u-s,g-s,o-t,go+rX -- "$unpacked"
 old_release="$(readlink -e -- "$PREFIX/current" || true)"
 if [[ -z "$LOCAL_RELEASE" && -n "$old_release" && "$LATEST_VERSION" == "$CURRENT_VERSION" ]]; then
   log "$LATEST_VERSION is already active"
-  write_status up_to_date "$LATEST_VERSION is already active" "$LATEST_VERSION"
+  publish_status up_to_date "$LATEST_VERSION is already active" "$LATEST_VERSION"
   exit 0
 fi
 activator="$unpacked/scripts/lpanel-activate"
@@ -467,6 +535,13 @@ if [[ -n "$LOCAL_RELEASE" ]]; then
   if [[ $NOTIFY_READY -eq 1 ]]; then /usr/bin/systemd-notify --ready; fi
 fi
 
+if ! grep -Fxq '# lpanel-maintenance-switch-v1' "$activator" &&
+   grep -Fxq '# lpanel-maintenance-switch-v1' "$script_dir/lpanel-activate" 2>/dev/null; then
+  activator="$script_dir/lpanel-activate"
+  candidate_activator=0
+  managed_pending=1
+fi
+
 if [[ "$ROLE" == panel ]]; then
   check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
   supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"
@@ -474,11 +549,16 @@ if [[ "$ROLE" == panel ]]; then
   if [[ -n "$old_release" &&
         -f "$old_release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" &&
         ! -f "$unpacked/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" ]]; then
-    # Use the outgoing activator to revoke logins before an older release takes over.
-    activator="$old_release/scripts/lpanel-activate"
+    # Prefer the pinned maintenance driver if it can also revoke logins.
+    if grep -Fxq '# lpanel-maintenance-switch-v1' "$script_dir/lpanel-activate" 2>/dev/null &&
+       grep -Fxq '# lpanel-phpmyadmin-revoke-v1' "$script_dir/lpanel-activate"; then
+      activator="$script_dir/lpanel-activate"
+    else
+      activator="$old_release/scripts/lpanel-activate"
+    fi
     [[ -x "$activator" ]] && grep -Fxq '# lpanel-phpmyadmin-revoke-v1' "$activator" ||
       die "installed activator cannot revoke phpMyAdmin logins before the downgrade"
-    supports_update_license "$old_release" ||
+    supports_update_license "${activator%/scripts/lpanel-activate}" ||
       die "installed activator cannot verify the license at the release switch"
     candidate_activator=0
     if grep -Fxq '# lpanel-pending-update-v1' "$activator"; then
@@ -513,7 +593,7 @@ rmdir -- "$STAGING"
 STAGING=""
 sync -- "$PREFIX/releases" || die "could not persist the published candidate"
 if [[ $candidate_activator -eq 1 ]]; then activator="$DEST/scripts/lpanel-activate"; fi
-write_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
+publish_status updating "activating $LATEST_VERSION" "$LATEST_VERSION"
 if [[ $managed_pending -eq 0 ]]; then
   # Older GitHub releases cannot record the live transition themselves.
   ln -sT -- "$DEST" "$PENDING" || die "could not record the pending update"
@@ -528,14 +608,15 @@ old_version="$CURRENT_VERSION"
 if LPANEL_ACTIVATION_RESULT="$rollback_result" LPANEL_MANAGE_PENDING_UPDATE="$managed_pending" \
    "$activator" "${activation_args[@]}" "$DEST" 7<&-; then
   PUBLISHED=""
-  clear_pending_update || log "could not clear the pending update record"
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION")"
+  clear_pending_update || fail_update needs_attention "update committed to $CURRENT_VERSION; could not clear $PENDING"
   log "updated $old_version -> $CURRENT_VERSION"
   publish_status updated "updated from $old_version" "$LATEST_VERSION"
 else
   activation_status=$?
   result=""
   if [[ -f "$rollback_result" ]]; then result="$(cat "$rollback_result")"; fi
+  if [[ "$result" == 'needs_attention '* ]]; then committed_needs_attention; fi
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
   if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$result" == license_blocked ]]; then
     discard_candidate || log "could not remove unused candidate $DEST" >&2

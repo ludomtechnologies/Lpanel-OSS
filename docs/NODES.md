@@ -27,10 +27,10 @@ Status: **the installer, linking, firewall and update parts exist.** The node ag
    - **How website visitors reach the apps:** through the panel server, or directly to this server's public IP.
 3. The installer checks it can reach the panel and installs the **same Lpanel version as the panel**. It then links to the panel, locks down the firewall, and waits until the panel's heartbeat reaches it.
 
-Non-interactive:
+For non-interactive installation, put the token in a mode-0600 file and redirect it to the installer’s stdin.
 ```bash
-sudo bash install.sh --role node --panel-url https://panel.domain.com --join-token LPN1.… \
-     --node-name node1 --node-network private --node-ingress via-panel --yes
+sudo bash install.sh --role node --panel-url https://panel.domain.com --join-token-stdin \
+     --node-name node1 --node-network private --node-ingress via-panel --yes < /root/lpanel-join.token
 ```
 
 ## The two network setups
@@ -131,7 +131,7 @@ Base URL `https://<address>:7443`, mutual TLS only. It uses the same JSON envelo
 | `POST /v1/ops` | `node.info`, `node.update`, `runtime.list/install/remove`, `account.ensure/delete`, `app.create/deploy/start/stop/restart/delete/env_set/status`, `proxy.render`, `ssl.issue` (direct ingress) |
 | `PUT /v1/artifacts/{id}` | Streaming upload of an app's source archive (zip/tar.gz, max size from plan) |
 | `GET /v1/apps/{id}/logs?follow=1` | Streamed build and runtime logs (server-sent events) |
-| `GET http://127.0.0.1:7444/health` | Local-only `{"status":"ok","version":"X.Y.Z"}` for the updater's health check |
+| `GET http://127.0.0.1:743/health` | Local-only `{"status":"ok","version":"X.Y.Z"}` for the updater's health check |
 
 ## How client apps will work (M11)
 

@@ -223,23 +223,22 @@ def serve() -> None:
     except (OSError, RuntimeError) as exc:
         raise _fail(f"Could not start the API. {exc}") from None
     settings = Settings()
-    host, _, port = settings.api_listen.rpartition(":")
-    if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
-        raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
-    host = host.removeprefix("[").removesuffix("]")
     application = create_app(settings)
     proxy_path = settings.api_proxy_socket
     if proxy_path is None:
+        host, _, port = settings.api_listen.rpartition(":")
+        if not host or not port.isascii() or not port.isdecimal() or int(port) > 65535:
+            raise typer.BadParameter("LPANEL_API_LISTEN must be a host and port")
+        host = host.removeprefix("[").removesuffix("]")
         uvicorn.run(application, host=host, port=int(port), proxy_headers=False)
         return
     if not proxy_path.is_absolute():
         raise typer.BadParameter("LPANEL_API_PROXY_SOCKET must be an absolute path")
 
-    config = uvicorn.Config(application, host=host, port=int(port), proxy_headers=False)
+    config = uvicorn.Config(application, proxy_headers=False)
     with ExitStack() as stack:
-        tcp = stack.enter_context(config.bind_socket())
         proxy = stack.enter_context(socket.socket(socket.AF_UNIX))
-        listeners = [proxy, tcp]
+        listeners = [proxy]
         if os.environ.get("LISTEN_PID") == str(os.getpid()):
             if (os.environ.get("LISTEN_FDS"), os.environ.get("LISTEN_FDNAMES")) != (
                 "1",
@@ -247,12 +246,12 @@ def serve() -> None:
             ):
                 raise _fail("Unexpected systemd socket descriptors.")
             exchange = stack.enter_context(socket.socket(fileno=3))
-            os.set_inheritable(3, False)
+            exchange.set_inheritable(False)
             if exchange.getsockname() != PMA_EXCHANGE_SOCKET:
                 raise _fail("Unexpected phpMyAdmin exchange socket.")
             listeners.append(exchange)
         # The service owns the runtime directory. Start with an owner-only
-        # socket and grant nginx workers access before starting either listener.
+        # socket and grant nginx workers access before starting the listener.
         old_umask = os.umask(0o177)
         try:
             proxy.bind(os.fspath(proxy_path))

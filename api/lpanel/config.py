@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     agent_socket: Path = Path("/run/lpanel/agent.sock")
     api_listen: str = "127.0.0.1:8090"
     api_proxy_socket: Path | None = None
+    maintenance: bool = False
     smtp_host: str = "127.0.0.1"
     smtp_port: int = 25
     smtp_from: str = ""
@@ -33,7 +34,7 @@ class Settings(BaseSettings):
     auto_update: bool = True
     account_portal_domain: str = ""
     account_portal_upstream_api: str = "unix:/run/lpanel-account/api.sock"
-    account_portal_upstream_web: str = "127.0.0.1:8201"
+    account_portal_upstream_web: str = "unix:/run/lpanel-account/web.sock"
     account_url: str = ""
     server_fingerprint: str = ""
     license_key: SecretStr = SecretStr("")

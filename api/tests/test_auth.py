@@ -316,14 +316,15 @@ def test_login_rate_limit_per_ip(
         assert len(db.scalars(select(AuthAttempt)).all()) == 10
 
 
-def test_installed_proxy_and_health_listeners(
+def test_installed_api_only_listens_on_unix_sockets(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proxy_socket = tmp_path / "api.sock"
     exchange_socket = tmp_path / "pma.sock"
     monkeypatch.setattr(middleware, "PMA_EXCHANGE_SOCKET", str(exchange_socket))
+    monkeypatch.setattr(cli, "PMA_EXCHANGE_SOCKET", str(exchange_socket))
     monkeypatch.setenv("LPANEL_API_PROXY_SOCKET", str(proxy_socket))
-    monkeypatch.setenv("LPANEL_API_LISTEN", "127.0.0.1:0")
+    monkeypatch.setenv("LPANEL_API_LISTEN", "ignored-for-installed-panels")
     monkeypatch.setenv("LPANEL_DB_URL", settings.db_url)
     monkeypatch.setenv("LPANEL_ADMIN_DOMAIN", settings.admin_domain)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
@@ -343,28 +344,11 @@ def test_installed_proxy_and_health_listeners(
                         await task
                         pytest.fail("server exited before startup")
                     await asyncio.sleep(0.01)
-                port = sockets[1].getsockname()[1]
                 forwarded = {
                     "Host": settings.admin_domain,
                     "X-Real-IP": "192.0.2.10",
                     "X-Forwarded-For": "192.0.2.99",
                 }
-                async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as direct:
-                    assert (await direct.get("/api/health")).status_code == 200
-                    response = await direct.post(
-                        "/api/auth/login", headers=forwarded, json={}
-                    )
-                    assert response.status_code == 403
-                    assert (
-                        await direct.post(
-                            PMA_EXCHANGE_PATH,
-                            headers=forwarded,
-                            json={"token": "a" * 43},
-                        )
-                    ).status_code == 403
-                    assert (
-                        await direct.post(f"{PMA_EXCHANGE_PATH}/", headers=forwarded)
-                    ).status_code == 403
                 reader, writer = await asyncio.open_unix_connection(exchange_socket)
                 try:
                     body = b'{"token":"' + b"a" * 43 + b"." + b"b" * 64 + b'"}'
@@ -406,6 +390,9 @@ def test_installed_proxy_and_health_listeners(
                             json={"token": "a" * 43},
                         )
                     ).status_code == 403
+                    assert (
+                        await proxy.get("/api/health", headers=forwarded)
+                    ).status_code == 200
                     assert (await proxy.get("/api/auth/csrf")).status_code == 400
                     response = await proxy.get("/api/auth/csrf", headers=forwarded)
                     assert response.status_code == 200
@@ -437,16 +424,45 @@ def test_installed_proxy_and_health_listeners(
 
     def run(server: uvicorn.Server, sockets: list[socket.socket]) -> None:
         assert not server.config.proxy_headers
+        assert [listener.family for listener in sockets] == [
+            socket.AF_UNIX,
+            socket.AF_UNIX,
+        ]
+        assert [listener.getsockname() for listener in sockets] == [
+            str(proxy_socket),
+            str(exchange_socket),
+        ]
+        assert not sockets[1].get_inheritable()
         assert stat.S_IMODE(proxy_socket.stat().st_mode) == 0o660
         assert proxy_socket.stat().st_gid == os.getgid()
-        with socket.socket(socket.AF_UNIX) as exchange:
-            exchange.bind(str(exchange_socket))
-            asyncio.run(check(server, [*sockets, exchange]))
+        asyncio.run(check(server, sockets))
 
     monkeypatch.setattr(uvicorn.Server, "run", run)
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+    monkeypatch.setenv("LISTEN_FDS", "1")
+    monkeypatch.setenv("LISTEN_FDNAMES", "pma-exchange")
     original_umask = os.umask(0o077)
     try:
-        cli.serve()
+        with socket.socket(socket.AF_UNIX) as exchange:
+            exchange.bind(str(exchange_socket))
+            exchange.listen()
+
+            def open_socket(
+                family: int = socket.AF_UNIX, *, fileno: int | None = None
+            ) -> socket.socket:
+                if fileno is None:
+                    return socket.socket(family)
+                assert fileno == 3
+                inherited = socket.socket(fileno=os.dup(exchange.fileno()))
+                inherited.set_inheritable(True)
+                return inherited
+
+            monkeypatch.setattr(
+                cli,
+                "socket",
+                SimpleNamespace(socket=open_socket, AF_UNIX=socket.AF_UNIX),
+            )
+            cli.serve()
     finally:
         os.umask(original_umask)
     assert not proxy_socket.exists()

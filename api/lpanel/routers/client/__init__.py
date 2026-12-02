@@ -41,9 +41,13 @@ def me(user: Client) -> UserView:
     return UserView.model_validate(user)
 
 
+@router.get("/phpmyadmin-auth", status_code=204, include_in_schema=False)
 @router.get("/phpmyadmin/auth", status_code=204, include_in_schema=False)
 def phpmyadmin_auth(user: Client) -> Response:
-    return Response(status_code=204, headers={"X-Lpanel-Pma-User": str(user.id)})
+    return Response(
+        status_code=204,
+        headers={"X-Lpanel-Pma-User": str(user.id), "X-Lpanel-Client": str(user.id)},
+    )
 
 
 @router.get("/profile")

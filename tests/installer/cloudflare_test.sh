@@ -197,7 +197,7 @@ NGINX_PROBE_CONFIG="$test_tmp/nginx-probe.conf"
 NGINX_PROBE_DIR="$test_tmp/run/lpanel-nginx"
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
 nginx_journal="$NGINX_RENDER_JOURNAL"
-ACME_ROOT="$test_tmp/acme-fs/var/lib/lpanel-acme"; LE="$test_tmp/certs"
+ACME_ROOT="$test_tmp/acme-fs/var/lib/lpanel-acme"; LE="$test_tmp/letsencrypt/live"
 panel_state="${ACME_ROOT%/*}/lpanel"
 SYSTEM_SSL="$test_tmp/system-ssl"
 mkdir -p "$NGINX_DIR" "$LE" "$test_tmp/run"
@@ -211,7 +211,7 @@ chmod 0640 "$NGINX_MAIN_CONFIG"
 cp -p "$NGINX_MAIN_CONFIG" "$test_tmp/original-nginx.conf"
 PANEL="$PANEL_DOMAIN"; ADMIN="$ADMIN_DOMAIN"; MAIL="$MAIL_HOST"; LANDING="$LANDING_DOMAIN"
 ACCOUNT="$ACCOUNT_DOMAIN"; ACCOUNT_API=unix:/run/lpanel-account/api.sock
-ACCOUNT_WEB=127.0.0.1:8201; API=unix:/run/lpanel-api/proxy.sock
+ACCOUNT_WEB=unix:/run/lpanel-account/web.sock; API=unix:/run/lpanel-api/proxy.sock
 PREFIX="$test_tmp/prefix"; SNAKE_CERT="$test_tmp/snake.crt"; SNAKE_KEY="$test_tmp/snake.key"
 LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 NGINX_FAIL=0; NGINX_LIVE_FAIL=0; RELOAD_FAIL=0; RELOAD_IGNORED=0
@@ -234,6 +234,16 @@ assert_config_locked() {
 nginx() {
   local config_dir="${NGINX_TEST_DIR:-$NGINX_DIR}"
   assert_config_locked || return 1
+  if [[ "${*}" == -T ]]; then
+    if [[ "${LUA_MODULE:-loaded}" == loaded ]]; then
+      printf '# configuration file /etc/nginx/modules-enabled/50-mod-http-lua.conf:\nload_module\n "modules/ngx_http_lua_module.so";\n'
+    fi
+    if [[ -f "$config_dir/lpanel-panel.conf" ]]; then
+      printf '# configuration file %s:\n' "$config_dir/lpanel-panel.conf"
+      cat "$config_dir/lpanel-panel.conf"
+    fi
+    return
+  fi
   printf '%snginx %s\n' "${NGINX_TEST_DIR:+candidate }" "$*" >>"$test_tmp/services"
   [[ "$(stat -c '%u:%a' "$NGINX_LOG_DIR/domains")" == "$EUID:700" ]] || return 1
   [[ "$NGINX_FAIL" == 0 ]] || return 1
@@ -594,6 +604,7 @@ grep -Fxq 'systemctl restart nginx' "$test_tmp/services"
 grep -Fxq "    listen unix:$NGINX_PROBE_DIR/probe.sock;" "$NGINX_PROBE_CONFIG"
 cmp "$test_tmp/good-conf" "$NGINX_DIR/lpanel-00-realip.conf"
 grep -q 'X-Forwarded-For \$remote_addr;' "$NGINX_DIR/lpanel-account.conf"
+grep -Fxq '        proxy_pass http://unix:/run/lpanel-account/web.sock:;' "$NGINX_DIR/lpanel-account.conf"
 for vhost in admin panel; do
   auth_location="$(sed -n '\|^    location /api/auth/ {|,\|^    }|p' "$NGINX_DIR/lpanel-$vhost.conf")"
   grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$auth_location"
@@ -1132,7 +1143,9 @@ cmd_ssl
 [[ "$(grep -c -- --dns-cloudflare "$test_tmp/certbot")" == 4 ]]
 grep -Fq -- "--webroot -w $ACME_ROOT --cert-name mail.example.test" "$test_tmp/certbot"
 grep -q -- '--cert-name example.test -d example.test -d www.example.test' "$test_tmp/certbot"
-[[ "$(grep -c -- '--deploy-hook /usr/local/sbin/lpanel-system render' "$test_tmp/certbot")" == 5 ]]
+! grep -q -- '--deploy-hook' "$test_tmp/certbot"
+[[ -x "${LE%/*}/renewal-hooks/deploy/50-lpanel-render" ]]
+grep -Fxq 'exec /usr/local/sbin/lpanel-system render' "${LE%/*}/renewal-hooks/deploy/50-lpanel-render"
 if grep -q "$CLOUDFLARE_TOKEN" "$test_tmp/certbot"; then exit 1; fi
 
 rm "$ETC/cloudflare.ini"
@@ -1142,6 +1155,43 @@ if cmd_ssl >"$test_tmp/no-token"; then exit 1; fi
 if grep -q -- --dns-cloudflare "$test_tmp/certbot"; then exit 1; fi
 grep -q 'Cloudflare Origin Certificate' "$test_tmp/no-token"
 grep -q 'Full (strict)' "$test_tmp/no-token"
+
+# Installation readiness reads the active include graph from nginx -T.
+(
+  lock_panel_config acquire
+  check_phpmyadmin
+  if LUA_MODULE=absent check_phpmyadmin; then exit 1; fi
+)
+rm -- "$PREFIX/tools/phpmyadmin/current"
+NGINX_LUA=0 cmd_render
+grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
+(
+  lock_panel_config acquire
+  if check_phpmyadmin; then exit 1; fi
+)
+
+# Migration removes only the exact standalone setting. The parser is optional.
+mkdir -p "${LE%/*}/renewal"
+renewals="${LE%/*}/renewal"
+printf '[renewalparams]\n# keep this comment\nrenew_hook = /usr/local/sbin/lpanel-system render\nauthenticator = webroot\n' \
+  >"$renewals/exact.conf"
+printf '[renewalparams]\nrenew_hook = "/usr/local/sbin/lpanel-system render" # local settings\n' \
+  >"$renewals/custom.conf"
+printf '[renewalparams]\ninvalid\nand unrelated\n' >"$renewals/broken.conf"
+cp "$renewals/exact.conf" "$test_tmp/original-exact"
+cp "$renewals/custom.conf" "$test_tmp/original-custom"
+cp "$renewals/broken.conf" "$test_tmp/original-broken"
+if command python3 -I -c 'import configobj' >/dev/null 2>&1; then
+  install_certbot_hook >"$test_tmp/renewal-output" 2>&1
+  grep -Fq 'left untouched' "$test_tmp/renewal-output"
+  sed '/^renew_hook = /d' "$test_tmp/original-exact" | cmp - "$renewals/exact.conf"
+else
+  install_certbot_hook >"$test_tmp/renewal-output" 2>&1
+  grep -Fq 'ConfigObj unavailable' "$test_tmp/renewal-output"
+  cmp "$test_tmp/original-exact" "$renewals/exact.conf"
+fi
+cmp "$test_tmp/original-custom" "$renewals/custom.conf"
+cmp "$test_tmp/original-broken" "$renewals/broken.conf"
 
 # Parse environment/CLI input and reject credentials that could inject INI settings.
 LPANEL_CLOUDFLARE_TOKEN=test_CF-token-123 bash "$0" --cf-input

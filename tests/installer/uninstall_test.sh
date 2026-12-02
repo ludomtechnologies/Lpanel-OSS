@@ -291,6 +291,11 @@ assert_removed() {
 }
 
 fixture default
+api_dropins="$uninstall_root/etc/systemd/system/lpanel-api.service.d"
+rollback_guard="$api_dropins/50-lpanel-db-rollback.conf"
+mkdir -p "$api_dropins"
+printf '[Unit]\nConditionPathExists=!%s\n' "$rollback_guard" >"$rollback_guard"
+printf '[Service]\nEnvironment=ADMIN_OVERRIDE=1\n' >"$api_dropins/99-local.conf"
 if printf 'admin.example.test\n' | bash "$release/uninstall.sh" --purge >"$test_tmp/refused" 2>&1; then
   echo 'Uninstall accepted the wrong domain' >&2
   exit 1
@@ -306,6 +311,15 @@ for module in tempfile json; do
 done
 touch "$uninstall_root/pma-mounted" "$uninstall_root/pma-active"
 cp "$repo/agent/crates/agent/templates/phpmyadmin-pool.conf" "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf"
+renewal="$uninstall_root/etc/letsencrypt/renewal"
+mkdir -p "$renewal" "$uninstall_root/etc/letsencrypt/live/panel.example.test"
+touch "$uninstall_root/etc/letsencrypt/live/panel.example.test/fullchain.pem"
+printf '[renewalparams]\nrenew_hook = /usr/local/sbin/lpanel-system render\ninvalid line\n' >"$renewal/malformed.conf"
+cp "$renewal/malformed.conf" "$test_tmp/original-renewal"
+deploy="$uninstall_root/etc/letsencrypt/renewal-hooks/deploy"
+mkdir -p "$deploy"
+touch "$deploy/50-lpanel-render" "$deploy/admin-hook"
+touch "$api_dropins/40-lpanel-legacy-api.conf"
 mkdir -p "$release/bin" "$release/packaging/systemd/panel"
 touch "$release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" "$uninstall_root/temporary-logins"
 cat >"$release/bin/lpanel-agent" <<'STUB'
@@ -322,6 +336,11 @@ chmod +x "$release/bin/lpanel-agent"
 assert_removed
 [[ "$(grep -E '^stop -- lpanel-(phpmyadmin-exchange\.socket|api\.service)$' "$uninstall_root/systemctl.calls")" == \
    $'stop -- lpanel-phpmyadmin-exchange.socket\nstop -- lpanel-api.service' ]]
+[[ ! -e "$rollback_guard" && ! -e "$api_dropins/40-lpanel-legacy-api.conf" ]]
+grep -Fxq 'Environment=ADMIN_OVERRIDE=1' "$api_dropins/99-local.conf"
+cmp "$test_tmp/original-renewal" "$renewal/malformed.conf"
+[[ ! -e "$deploy/50-lpanel-render" && -e "$deploy/admin-hook" ]]
+[[ -f "$uninstall_root/etc/letsencrypt/live/panel.example.test/fullchain.pem" ]]
 [[ ! -e "$uninstall_root/pma-mounted" && ! -e "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf" ]]
 [[ ! -e "$uninstall_root/temporary-logins" ]]
 grep -Fxq -- '-t' "$uninstall_root/php.calls"

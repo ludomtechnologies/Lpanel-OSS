@@ -78,6 +78,17 @@ if flock -n "$UPDATE_TEST_ROOT/var/lpanel-agent/transactions" true; then
 fi
 touch "$UPDATE_TEST_ROOT/ready"
 STUB
+cat >"$test_root/bin/rm" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${UPDATE_TEST_ROLLBACK:-}" == verified && "$1" == -rf &&
+      -f "$UPDATE_TEST_ROOT/activation.candidate" &&
+      "${!#}" == "$(cat "$UPDATE_TEST_ROOT/activation.candidate")" ]]; then
+  [[ ! -L "$UPDATE_TEST_ROOT/opt/releases/.pending-update" ]]
+  touch "$UPDATE_TEST_ROOT/marker-cleared-before-delete"
+fi
+exec /usr/bin/rm "$@"
+STUB
 chmod +x "$test_root/bin/"*
 
 # Replace a hostile status entry without changing the file it points to.
@@ -93,13 +104,14 @@ if bash "$test_root/update" --check >"$test_root/uninstall-block" 2>&1; then exi
 grep -Fq 'Lpanel uninstall is in progress' "$test_root/uninstall-block"
 touch "$test_root/var/lpanel-uninstall/files.done"
 
-# Refuse an unsafe publication and remove only the trusted staging directory.
+# A failed publication does not change either result of a release check.
 rm -- "$status"
 mkdir -- "$status"
-if bash "$test_root/update" --check; then
-  echo "updater reported success after failing to publish status" >&2
-  exit 1
-fi
+bash "$test_root/update" --check
+printf '{"tag_name":"v1.2.4"}\n' >"$test_root/release.json"
+check_result=0
+UPDATE_TEST_RELEASE=yes bash "$test_root/update" --check || check_result=$?
+[[ $check_result -eq 10 ]]
 [[ -z "$(ls -A "$status")" ]]
 [[ -z "$(find "$test_root/var/lpanel" -maxdepth 1 -name '.lpanel-update-status.*' -print -quit)" ]]
 rmdir -- "$status"
@@ -108,17 +120,11 @@ rmdir -- "$status"
 staging="$test_root/var/lpanel/.lpanel-update-status.test"
 mkdir -m 0700 "$test_root/elsewhere"
 ln -s "$test_root/elsewhere" "$staging"
-if UPDATE_TEST_BAD_STAGING=yes bash "$test_root/update" --check; then
-  echo "updater accepted a symlink as a staging directory" >&2
-  exit 1
-fi
+UPDATE_TEST_BAD_STAGING=yes bash "$test_root/update" --check
 [[ ! -e "$status" && -z "$(ls -A "$test_root/elsewhere")" ]]
 rm -- "$staging"
 mkdir -m 0777 "$staging"
-if UPDATE_TEST_BAD_STAGING=yes bash "$test_root/update" --check; then
-  echo "updater accepted a public staging directory" >&2
-  exit 1
-fi
+UPDATE_TEST_BAD_STAGING=yes bash "$test_root/update" --check
 [[ ! -e "$status" ]]
 
 # Contention must prevent readiness and must leave the status path alone.
@@ -274,8 +280,7 @@ cp "$test_root/grace.token" "$token"
 printf '{"state":"restricted"}\n' >"$test_root/var/lpanel/license-status.json"
 bash "$test_root/update" --yes
 
-# Force publication to fail after a successful release switch and rollback.
-# Verify both operations preserve their result and report the status error.
+# Verify unavailable status publication cannot prevent a release switch or rollback.
 mkdir -p "$test_root/assets" "$test_root/package/lpanel/scripts" "$test_root/opt/releases"
 mv "$test_root/opt/current" "$test_root/opt/releases/1.2.3"
 ln -s "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
@@ -321,6 +326,10 @@ if [[ -n "${UPDATE_TEST_ROLLBACK:-}" ]]; then
   jq -e '.state == "updating"' "$UPDATE_TEST_ROOT/var/lpanel/update-status.json" >/dev/null
   jq -e '.state != "updated"' "$UPDATE_TEST_ROOT/var/lpanel/manual-update-status.json" >/dev/null
   [[ "$UPDATE_TEST_ROLLBACK" != interrupted ]] || exit 1
+  if [[ "$UPDATE_TEST_ROLLBACK" == needs_attention ]]; then
+    printf 'needs_attention 1.2.4\n' >"$LPANEL_ACTIVATION_RESULT"
+    exit 1
+  fi
   ln -sfn "$UPDATE_TEST_ROOT/opt/releases/1.2.3" "$UPDATE_TEST_ROOT/opt/current"
   case "$UPDATE_TEST_ROLLBACK" in
     verified) printf 'rolled_back 1.2.3\n' >"$LPANEL_ACTIVATION_RESULT" ;;
@@ -333,14 +342,24 @@ if [[ -n "${UPDATE_TEST_ROLLBACK:-}" ]]; then
   exit 1
 fi
 status="$UPDATE_TEST_ROOT/var/lpanel/update-status.json"
-rm -f "$status"
-mkdir "$status"
+if [[ ! -d "$status" ]]; then
+  rm -f "$status"
+  mkdir "$status"
+fi
 STUB
 chmod +x "$test_root/package/lpanel/scripts/lpanel-activate"
 cp "$ROOT/scripts/lpanel-update-license" "$test_root/package/lpanel/scripts/"
 tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
 (cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
-jq -n --arg asset "$asset" '{tag_name:"v1.2.4", assets: [$asset,"SHA256SUMS"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
+printf 'test verification key\n' >"$test_root/etc/release.pub"
+printf 'test signature\n' >"$test_root/assets/SHA256SUMS.minisig"
+cat >"$test_root/bin/minisign" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == -Vqm && "$3" == -p && "$4" == "$UPDATE_TEST_ROOT/etc/release.pub" ]] &&
+  grep -Fxq 'test signature' "$2.minisig"
+STUB
+chmod +x "$test_root/bin/minisign"
+jq -n --arg asset "$asset" '{tag_name:"v1.2.4", assets: [$asset,"SHA256SUMS","SHA256SUMS.minisig"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
 pool_dir="$test_root/etc/php/8.3/fpm/pool.d"
 mkdir -p "$pool_dir"
 touch "$pool_dir/lp-alice.off"
@@ -406,6 +425,7 @@ assert_failed_activation() {
 unverified='update to 1.2.4 failed during activation. Rollback could not be verified and needs attention.'
 verified='update to 1.2.4 failed and was rolled back (now on 1.2.3)'
 assert_failed_activation verified 2123456789abcdef0123456789abcdef 1.2.3 rolled_back "$verified"
+[[ -f "$test_root/marker-cleared-before-delete" ]]
 assert_failed_activation preflight 4123456789abcdef0123456789abcdef 1.2.3 blocked 'could not build production venv'
 assert_failed_activation unreported 5123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
 assert_failed_activation mismatched 7123456789abcdef0123456789abcdef 1.2.3 rollback_failed "$unverified"
@@ -430,12 +450,25 @@ UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK=license-verified bash "$test_root/u
 jq -e '.state == "rolled_back"' "$status" >/dev/null
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
 
+attention_attempt=c123456789abcdef0123456789abcdef
+if UPDATE_TEST_RELEASE=yes UPDATE_TEST_ROLLBACK=needs_attention     bash "$test_root/update" --yes --notify-ready "--attempt-id=$attention_attempt"; then
+  exit 1
+fi
+candidate="$(cat "$test_root/activation.candidate")"
+[[ -d "$candidate" && "$(readlink -e -- "$test_root/opt/current")" == "$candidate" ]]
+[[ ! -e "$test_root/opt/releases/.pending-update" ]]
+jq -e --arg id "$attention_attempt"   '.state == "needs_attention" and .attempt_id == $id and .current == "1.2.4"' "$manual_status" >/dev/null
+ln -sfn "$test_root/opt/releases/1.2.3" "$test_root/opt/current"
+rm -r -- "$candidate"
+
 success_attempt=3123456789abcdef0123456789abcdef
+rm -f -- "$status"
+mkdir -- "$status"
 output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --notify-ready "--attempt-id=$success_attempt" 2>&1)"
+[[ "$output" == *'could not publish update status (updating)'* ]]
 [[ "$output" == *'could not publish update status (updated)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]
 jq -e --arg id "$success_attempt" '.state == "updated" and .attempt_id == $id and .current == "1.2.4"' "$manual_status" >/dev/null
-rmdir "$status"
 output="$(bash "$test_root/update" --rollback 2>&1)"
 [[ "$output" == *'could not publish update status (rolled_back)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
@@ -463,7 +496,7 @@ printf '1.2.2\n' >"$test_root/package/lpanel/VERSION"
 asset="${asset/1.2.4/1.2.2}"
 tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
 (cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
-jq -n --arg asset "$asset" '{tag_name:"v1.2.2", assets: [$asset,"SHA256SUMS"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
+jq -n --arg asset "$asset" '{tag_name:"v1.2.2", assets: [$asset,"SHA256SUMS","SHA256SUMS.minisig"] | map({name:.,browser_download_url:("https://example.test/" + .)})}' >"$test_root/release.json"
 if output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --version 1.2.2 2>&1)"; then
   echo "updater accepted a revocation activator without the final license check" >&2
   exit 1

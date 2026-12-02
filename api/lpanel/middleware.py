@@ -38,7 +38,14 @@ def require_signups_open(engine: Engine) -> JSONResponse | None:
 
 
 class PanelIngress:
-    def __init__(self, app: ASGIApp, proxy_socket: Path | None, engine: Engine) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        proxy_socket: Path | None,
+        engine: Engine,
+        maintenance: bool = False,
+    ) -> None:
+        self.maintenance = maintenance
         self.app = app
         self.proxy_socket = proxy_socket
         self.engine = engine
@@ -46,6 +53,12 @@ class PanelIngress:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+
+        if self.maintenance and scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
+            await self.reject(
+                scope, receive, send, 503, "Panel maintenance in progress."
+            )
             return
 
         path = scope["path"]

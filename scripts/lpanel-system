@@ -49,7 +49,12 @@ if [[ "${1:-}" != recover-nginx && "${1:-}" != remove-vhosts ]]; then
   if [[ "$ACCOUNT_API" == 127.0.0.1:8200 ]]; then
     ACCOUNT_API=unix:/run/lpanel-account/api.sock
   fi
-  ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-127.0.0.1:8201}"
+  [[ "$ACCOUNT_API" =~ ^unix:/run/lpanel-account/[a-zA-Z0-9._-]+\.sock$ ]] ||
+    die "invalid account portal API socket"
+  ACCOUNT_WEB="${LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB:-unix:/run/lpanel-account/web.sock}"
+  if [[ "$ACCOUNT_WEB" == 127.0.0.1:8201 ]]; then ACCOUNT_WEB=unix:/run/lpanel-account/web.sock; fi
+  [[ "$ACCOUNT_WEB" =~ ^unix:/run/lpanel-account/[a-zA-Z0-9._-]+\.sock$ ]] ||
+    die "invalid account portal web socket"
   API="unix:${LPANEL_API_PROXY_SOCKET:-/run/lpanel-api/proxy.sock}"
 fi
 
@@ -319,13 +324,39 @@ server {
 EOF
 }
 
+nginx_lua_loaded() {
+  # nginx -T dumps only files reached through the active include graph.
+  awk '
+    { sub(/#.*/, ""); config = config " " $0 }
+    END {
+      pattern = "(^|[;{}])[[:space:]]*load_module[[:space:]]+[^;[:space:]]*ngx_http_lua_module[.]so[\042\047]?[[:space:]]*;"
+      exit config !~ pattern
+    }
+  '
+}
+
+check_phpmyadmin() {
+  local config panel_config
+  config="$(nginx -T 2>/dev/null)" && nginx_lua_loaded <<<"$config" &&
+    systemctl is-active --quiet nginx || return 1
+  panel_config="$(awk -v file="$NGINX_DIR/lpanel-panel.conf:" '
+    /^# configuration file / { panel = ($4 == file); next }
+    panel { print }
+  ' <<<"$config")" || return 1
+  grep -Fxq '    location ^~ /phpmyadmin/ {' <<<"$panel_config" &&
+    grep -Fxq '    location @lpanel_phpmyadmin_authorized {' <<<"$panel_config" &&
+    grep -Fxq '        access_by_lua_block {' <<<"$panel_config" &&
+    grep -Fxq '        fastcgi_pass unix:/run/php/lpanel-pma.sock;' <<<"$panel_config" &&
+    ! grep -Eq '^[[:space:]]*return[[:space:]]+503([[:space:]]|;)' <<<"$panel_config"
+}
+
 render_panel() {
   local c k; read -r c k <<<"$(cert_for "$PANEL")"
   cat <<EOF
 # Managed by Lpanel — Client Panel Domain${ADMIN:+ (admin panel is on $ADMIN)}
 map \$pma_entry \$lpanel_pma_filename {
     default \$realpath_root/\$pma_entry;
-    lpanel-signon.php $PREFIX/current/packaging/phpmyadmin/signon.php;
+$(if [[ $2 == 0 ]]; then printf '    lpanel-signon.php %s/current/packaging/phpmyadmin/signon.php;\n' "$PREFIX"; fi)
 }
 server {
     listen 80;
@@ -349,7 +380,7 @@ $(security_headers '$lpanel_panel_referrer_policy')
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
 $(proxy_block /api/)
-$(phpmyadmin_locations "$1")
+$(phpmyadmin_locations "$1" "$2")
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
@@ -361,10 +392,6 @@ phpmyadmin_installed() {
   [[ -e "$current" || -L "$current" ]]
 }
 
-nginx_lua_loaded() {
-  grep -E '^[[:blank:]]*load_module[[:blank:]]+[^;[:space:]]*/ngx_http_lua_module\.so[[:blank:]]*;' >/dev/null
-}
-
 cmd_check_phpmyadmin_lua() {
   if phpmyadmin_installed && ! { nginx -T -q | nginx_lua_loaded; }; then
     die "installed phpMyAdmin requires a valid nginx config with libnginx-mod-http-lua enabled"
@@ -372,14 +399,18 @@ cmd_check_phpmyadmin_lua() {
 }
 
 phpmyadmin_locations() {
-  local upstream="$API"
+  local upstream="$API" auth_path=/api/internal/phpmyadmin/session user_header=x_lpanel_pma_user
   if [[ "$upstream" == unix:* ]]; then upstream+=:; fi
+  if [[ $2 == 1 ]]; then
+    auth_path=/api/client/phpmyadmin-auth
+    user_header=x_lpanel_client
+  fi
   cat <<EOF
     location ^~ /api/internal/phpmyadmin/ { return 404; }
     location = /_lpanel_phpmyadmin_auth {
         internal;
         error_log /dev/null crit;
-        proxy_pass http://$upstream/api/internal/phpmyadmin/session;
+        proxy_pass http://$upstream$auth_path;
         proxy_method GET;
         proxy_pass_request_body off;
         proxy_pass_request_headers off;
@@ -405,7 +436,9 @@ EOF
             satisfy all;
             auth_request /_lpanel_phpmyadmin_auth;
             auth_request_set $lpanel_pma_session $upstream_http_x_lpanel_pma_session;
-            auth_request_set $lpanel_pma_user $upstream_http_x_lpanel_pma_user;
+EOF
+  printf '            auth_request_set $lpanel_pma_user $upstream_http_%s;\n' "$user_header"
+  cat <<'EOF'
             error_page 401 403 = @lpanel_phpmyadmin_denied;
             client_max_body_size 16m;
             # try_files runs after auth_request. A named location preserves the method and body.
@@ -452,6 +485,9 @@ EOF
         satisfy all;
         lua_need_request_body off;
         access_by_lua_block {
+            if not string.match(ngx.var.lpanel_pma_user or "", "^%d+$") then
+                return ngx.exit(ngx.HTTP_FORBIDDEN)
+            end
             -- The limits above run before access. Start an independent timer
             -- before the first body read and terminate the request on expiry.
             local upload_timeout = 30
@@ -477,12 +513,14 @@ EOF
         fastcgi_param LPANEL_PMA_SESSION $lpanel_pma_session;
         fastcgi_param LPANEL_PMA_HOST $host;
 EOF
-  cat <<EOF
+  if [[ $2 == 0 ]]; then
+    cat <<EOF
         fastcgi_param PHP_ADMIN_VALUE "open_basedir=/opt/lpanel/tools/phpmyadmin:/var/lib/lpanel/pma-tmp:/run/lpanel-pma:$PREFIX/current/packaging/phpmyadmin
 auto_prepend_file=$PREFIX/current/packaging/phpmyadmin/guard.php
 session.gc_maxlifetime=3600
 display_errors=Off";
 EOF
+  fi
   cat <<'EOF'
         # Reuse the complete body, including the decoded length of chunked requests.
         fastcgi_request_buffering on;
@@ -525,7 +563,7 @@ $(auth_proxy)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)
-$(phpmyadmin_locations "$1")
+$(phpmyadmin_locations "$1" "$2")
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
@@ -862,7 +900,7 @@ def clear_journal():
         cleanup_done()
     except OSError as error:
         print(f"Could not clean up nginx render journal: {error}", file=sys.stderr)
-        if action != "commit" and journal.exists():
+        if journal.exists() and not (action == "commit" and (journal / "decision").stat().st_size):
             raise
 
 
@@ -938,7 +976,7 @@ elif action == "restore":
 elif action == "apply":
     (journal / "apply-ready").replace(journal / "service")
     sync_dir(journal)
-elif action == "commit":
+elif action in ("commit", "commit-deferred"):
     # Keep the journal under its original name until the decision is durable.
     # If the sync fails, restore the pending decision using the spare inode.
     decision = journal / "decision"
@@ -949,7 +987,8 @@ elif action == "commit":
         (journal / "rollback-ready").replace(decision)
         sync_dir(journal)
         raise
-    clear_journal()
+    if action == "commit":
+        clear_journal()
 elif action == "clear":
     clear_journal()
 else:
@@ -1205,7 +1244,8 @@ new_nginx_conflicts() {
 NGINX_SYSTEM_VHOSTS=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account)
 
 cmd_render() (
-  local expected_api_version="${1:-}"
+  local expected_api_version="${1:-}" defer_commit="${2:-}"
+  [[ -z "$defer_commit" || "$defer_commit" == --defer-commit && -n "$expected_api_version" ]] || return 1
   local fetched_ranges=""
   # Activation already holds the lock. On a cache miss, let the scheduled
   # refresh fetch the ranges instead of waiting on the network during activation.
@@ -1219,7 +1259,7 @@ cmd_render() (
   local names=("${NGINX_SYSTEM_VHOSTS[@]}")
   local targets=() stage ranges n probe previous_socket generation conflicts
   local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state
-  local main_config main_changed=0 in_place=0 pma_upload_deadline=0
+  local main_config main_changed=0 in_place=0 pma_upload_deadline=0 legacy_pma=0
   stage="$(mktemp -d)" || return 1
   cleanup_render() {
     local status=0
@@ -1251,11 +1291,19 @@ cmd_render() (
   else
     log "phpMyAdmin PHP endpoints disabled: enable libnginx-mod-http-lua and run lpanel-system render"
   fi
+  # A pinned activation driver can render for an API that predates the
+  # isolated sign-on exchange. Use the compatibility API's client gate then.
+  local current="$PREFIX/current"
+  if [[ -f "$current/packaging/systemd/panel/lpanel-api.service" &&
+        ! -f "$current/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" &&
+        ! -f "$current/packaging/phpmyadmin/guard.php" ]]; then
+    legacy_pma=1
+  fi
   render_default include_hash_bucket >"$stage/lpanel-00-default.conf" || return 1
-  render_panel "$pma_upload_deadline" >"$stage/lpanel-panel.conf" || return 1
+  render_panel "$pma_upload_deadline" "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
   render_landing >"$stage/lpanel-landing.conf" || return 1
   render_mail    >"$stage/lpanel-mail.conf" || return 1
-  if [[ -n "$ADMIN" ]]; then render_admin "$pma_upload_deadline" >"$stage/lpanel-admin.conf" || return 1; fi
+  if [[ -n "$ADMIN" ]]; then render_admin "$pma_upload_deadline" "$legacy_pma" >"$stage/lpanel-admin.conf" || return 1; fi
   if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf" || return 1; fi
   if ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
     printf '%s\n' "$ranges" >"$stage/ips" || return 1
@@ -1364,6 +1412,11 @@ cmd_render() (
   fi
   if [[ -n "$expected_api_version" ]] && ! verify_panel_api "$expected_api_version"; then
     die "nginx did not serve the expected panel API; restoring previous config"
+  fi
+  if [[ "$defer_commit" == --defer-commit ]]; then
+    # Activation owns the journal from this point through its commit decision.
+    committed=1
+    return 0
   fi
   nginx_render_journal commit || return 1
   committed=1
@@ -1506,7 +1559,132 @@ public_ip() {
 
 points_here() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1}' | sort -u | grep -qxF "$2"; }
 
+install_certbot_hook() (
+  local directory="${LE%/*}/renewal-hooks/deploy" work
+  install -d -m 0755 -- "$directory" || return 1
+  work="$(mktemp)" || return 1
+  trap 'rm -f -- "$work"' EXIT
+  printf '#!/usr/bin/env bash\nexec /usr/local/sbin/lpanel-system render\n' >"$work" &&
+    atomic_install "$work" "$directory/50-lpanel-render" 0755 || return 1
+
+  python3 -I - "${LE%/*}/renewal" <<'PY' || log "review the Certbot renewal migration messages"
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+renewal = Path(sys.argv[1])
+if not renewal.is_dir():
+    sys.exit(0)
+try:
+    from configobj import ConfigObj, ConfigObjError
+except ImportError:
+    sys.exit("Certbot ConfigObj unavailable; existing renewal profiles were left untouched")
+
+hook = "/usr/local/sbin/lpanel-system render"
+
+
+def trusted(path, kind):
+    info = path.lstat()
+    return kind(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+
+
+def read_profile(path):
+    return ConfigObj(str(path), encoding="utf-8", default_encoding="utf-8",
+                     file_error=True, raise_errors=True).dict()
+
+
+def migrate(profile, directory):
+    original = profile.read_bytes()
+    if hook.encode() not in original:
+        return
+    expected = read_profile(profile)
+    params = expected.get("renewalparams", {})
+    if not isinstance(params, dict):
+        raise ValueError("renewalparams is not a section")
+    keys = [key for key in ("renew_hook", "deploy_hook") if params.get(key) == hook]
+    if not keys:
+        return
+    lines = original.splitlines(keepends=True)
+    for key in keys:
+        exact = f"{key} = {hook}".encode()
+        matches = [index for index, line in enumerate(lines) if line.rstrip(b"\r\n") == exact]
+        if len(matches) != 1:
+            raise ValueError("could not identify a unique exact Lpanel deploy hook line")
+        del lines[matches[0]]
+        del params[key]
+    temp = Path(tempfile.mkdtemp(prefix=".lpanel-hook-", dir=renewal))
+    keep_backup = False
+    try:
+        replacement = temp / "new"
+        backup = temp / "previous"
+        with replacement.open("xb") as stream:
+            stream.write(b"".join(lines))
+            stream.flush()
+            info = profile.stat()
+            os.fchown(stream.fileno(), info.st_uid, info.st_gid)
+            shutil.copystat(profile, replacement)
+            os.fsync(stream.fileno())
+        if read_profile(replacement) != expected:
+            raise ValueError("removing the line would change other renewal settings")
+        os.link(profile, backup, follow_symlinks=False)
+        with backup.open("rb") as previous:
+            os.fsync(previous.fileno())
+        stage = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(stage)
+            os.fsync(directory)
+            os.replace(replacement, profile)
+            try:
+                if read_profile(profile) != expected:
+                    raise ValueError("installed renewal settings did not match")
+                os.fsync(directory)
+            except (OSError, ValueError, ConfigObjError, KeyboardInterrupt):
+                try:
+                    restored = temp / "restore"
+                    os.link(backup, restored, follow_symlinks=False)
+                    os.replace(restored, profile)
+                    os.fsync(directory)
+                except OSError as error:
+                    keep_backup = True
+                    raise OSError(f"renewal profile recovery incomplete; original saved in {temp}") from error
+                raise
+        finally:
+            os.close(stage)
+    finally:
+        if not keep_backup:
+            shutil.rmtree(temp)
+
+
+try:
+    if not all(trusted(path, stat.S_ISDIR) for path in (renewal.parent, renewal)):
+        sys.exit("Untrusted Certbot renewal directory; existing renewal profiles were left untouched")
+    lock = renewal.parent / ".certbot.lock"
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as guard:
+        fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(guard.fileno()), lock.stat()):
+            sys.exit("Certbot lock changed; existing renewal profiles were left untouched")
+        directory = os.open(renewal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for profile in sorted(renewal.glob("*.conf")):
+                try:
+                    if trusted(profile, stat.S_ISREG):
+                        migrate(profile, directory)
+                except (OSError, ValueError, ConfigObjError) as error:
+                    print(f"Certbot profile {profile} left untouched: {error}", file=sys.stderr)
+        finally:
+            os.close(directory)
+except OSError as error:
+    sys.exit(f"Existing Certbot renewal profiles were left untouched: {error}")
+PY
+)
+
 cmd_ssl() {
+  install_certbot_hook || log "review Certbot deploy hook installation and migration messages"
   local ip; ip="$(public_ip)"
   cmd_render || return 1   # make sure the ACME location and global real IP config are served
 
@@ -1550,8 +1728,7 @@ cmd_ssl() {
     log "requesting certificate for $d$([[ ${#names[@]} -gt 2 ]] && echo " + www.$d")"
     err="$(mktemp)"
     if certbot certonly "${auth_args[@]}" --cert-name "$d" "${names[@]}" \
-         --non-interactive --agree-tos "${email_args[@]}" --keep-until-expiring --expand \
-         --deploy-hook "/usr/local/sbin/lpanel-system render" >/dev/null 2>"$err"; then
+         --non-interactive --agree-tos "${email_args[@]}" --keep-until-expiring --expand >/dev/null 2>"$err"; then
       log "certificate ok for $d"
     else
       log "certificate FAILED for $d: $(tail -n 3 "$err" | tr '\n' ' ')"; failed=1
@@ -1593,7 +1770,13 @@ case "${1:-}" in
       *) die "unknown recovery option: $2" ;;
     esac
     ;;
-  render) cmd_render "${2:-}" ;;
+  render) cmd_render "${2:-}" "${3:-}" ;;
+  commit-activation-nginx)
+    lock_panel_config inherited system-nginx && nginx_render_pending &&
+      [[ -s "$NGINX_RENDER_JOURNAL/service" && ! -s "$NGINX_RENDER_JOURNAL/decision" ]] ||
+      die "no verified activation nginx journal under the configuration lock"
+    nginx_render_journal commit-deferred
+    ;;
   remove-vhosts) cmd_remove_vhosts "${2:-}" ;;
   check-panel-api)
     [[ -n "${2:-}" ]] || die "expected panel API version is required"
@@ -1601,6 +1784,9 @@ case "${1:-}" in
     ;;
   check-phpmyadmin-lua) cmd_check_phpmyadmin_lua ;;
   ssl)    cmd_ssl ;;
+  install-certbot-hook) install_certbot_hook ;;
+  update-postfix-tls) update_postfix_tls ;;
+  check-phpmyadmin) check_phpmyadmin ;;
   status) cmd_status ;;
   *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

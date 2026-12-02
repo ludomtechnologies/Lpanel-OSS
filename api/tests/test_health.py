@@ -26,3 +26,38 @@ def test_health_version(
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "version": expected}
+
+
+def test_maintenance_serves_reads_without_starting_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lpanel import db
+
+    db_url = f"sqlite:///{tmp_path / 'panel.db'}"
+    db.migrate(db_url)
+
+    def unexpected_worker(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("API maintenance started a background worker")
+
+    for worker in (
+        "run_worker",
+        "mailer.supervise_worker",
+        "LicenseService.run",
+        "orders.run_signup_cleanup",
+        "phpmyadmin.run_schedule",
+    ):
+        monkeypatch.setattr(f"lpanel.main.{worker}", unexpected_worker)
+
+    monkeypatch.setenv("LPANEL_DB_URL", db_url)
+    monkeypatch.setenv("LPANEL_MAINTENANCE", "1")
+    app = create_app()
+    with TestClient(app) as client:
+        assert client.get("/api/health").headers["X-Lpanel-Maintenance"] == "1"
+        assert client.get("/api/public/plans").status_code == 200
+        for method, path in (
+            ("POST", "/api/auth/login"),
+            ("POST", "/api/public/signup"),
+            ("PATCH", "/api/client/profile"),
+            ("DELETE", "/api/admin/sites/1"),
+        ):
+            assert client.request(method, path).status_code == 503

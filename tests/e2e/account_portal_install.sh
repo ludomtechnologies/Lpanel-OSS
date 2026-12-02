@@ -99,7 +99,7 @@ PATH="$work/bin:$PATH" bash "$root/install.sh" --role panel --web-stack fpm \
   --account-url "$account_url" --license-key lpk-oi234-56789-abcde-fghjs \
   --admin-domain admin.example.com --panel-domain panel.example.com \
   --mail-host mail.example.com --landing-domain example.com \
-  --repo lpanel-test/local --version "$version" --yes --skip-ssl --no-auto-update
+  --repo lpanel-test/local --version "$version" --allow-unsigned --yes --skip-ssl --no-auto-update
 
 installed=/opt/lpanel/current
 [[ "$(cat "$installed/VERSION")" == "$version" ]]
@@ -109,6 +109,7 @@ cmp "$key_dir/test-portal.pem" "$installed_key"
 grep -Fxq 'LPANEL_LICENSE_KEY="LPK-01234-56789-ABCDE-FGHJS"' /etc/lpanel/secrets.env
 grep -Fxq "LPANEL_ACCOUNT_URL=\"$account_url\"" /etc/lpanel/lpanel.conf
 "$python" - "$installed_key" "$account_url" <<'PY'
+import hashlib
 import json
 import sys
 import time
@@ -132,7 +133,12 @@ claims = json.loads(decode(payload))
 assert claims["iss"] == sys.argv[2]
 conf = Path("/etc/lpanel/lpanel.conf").read_text().splitlines()
 fingerprint, = (line.split("=", 1)[1].strip('"') for line in conf if line.startswith("LPANEL_SERVER_FINGERPRINT="))
-assert claims["fp"] == fingerprint
+machine_id = "".join(Path("/etc/machine-id").read_text().split())
+assert machine_id
+dmi_uuid = Path("/sys/class/dmi/id/product_uuid")
+product_uuid = "".join(dmi_uuid.read_text().split()).lower() if dmi_uuid.is_file() else ""
+expected_fingerprint = hashlib.sha256(f"lpanel:{machine_id}:{product_uuid}".encode()).hexdigest()
+assert claims["fp"] == fingerprint == expected_fingerprint
 assert claims["plan"] == "lifetime" and claims["status"] == "active"
 assert claims["iat"] <= time.time() < claims["exp"]
 assert claims["exp"] - claims["iat"] == 30 * 86400

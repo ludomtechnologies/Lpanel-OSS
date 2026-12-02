@@ -5,7 +5,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 
 const VERSION_FILE: &str = "/opt/lpanel/current/VERSION";
-const HEALTH_LISTEN: &str = "127.0.0.1:7444";
+const HEALTH_LISTEN: &str = "127.0.0.1:743";
 
 #[derive(Serialize)]
 struct Health {
@@ -40,14 +40,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let listen: SocketAddr = match env::var("LPANEL_NODE_HEALTH_LISTEN") {
+        Ok(value) if value == "127.0.0.1:7444" => HEALTH_LISTEN.parse()?,
         Ok(value) => value.parse()?,
         Err(env::VarError::NotPresent) => HEALTH_LISTEN.parse()?,
         Err(error) => return Err(error.into()),
     };
-    if !listen.ip().is_loopback() {
+    if !listen.ip().is_loopback() || !(1..1024).contains(&listen.port()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "LPANEL_NODE_HEALTH_LISTEN must be a loopback address",
+            "LPANEL_NODE_HEALTH_LISTEN must be a loopback address with a privileged port",
         )
         .into());
     }
