@@ -235,9 +235,7 @@ nginx() {
   local config_dir="${NGINX_TEST_DIR:-$NGINX_DIR}"
   assert_config_locked || return 1
   if [[ "${*}" == -T ]]; then
-    if [[ "${LUA_MODULE:-loaded}" == loaded ]]; then
-      printf '# configuration file /etc/nginx/modules-enabled/50-mod-http-lua.conf:\nload_module\n "modules/ngx_http_lua_module.so";\n'
-    fi
+    [[ "$NGINX_LUA" == 1 ]] || return 1
     if [[ -f "$config_dir/lpanel-panel.conf" ]]; then
       printf '# configuration file %s:\n' "$config_dir/lpanel-panel.conf"
       cat "$config_dir/lpanel-panel.conf"
@@ -268,8 +266,8 @@ nginx() {
     if [[ "$NGINX_DUMP_INVALID" == 1 ]]; then return 1; fi
     if [[ "$NGINX_LUA" == 0 ]]; then printf '# '; fi
     printf 'load_module modules/ngx_http_lua_module.so;\n'
-  elif [[ "$NGINX_LUA" == 0 ]] && grep -Fq 'access_by_lua_block' "$config_dir/lpanel-panel.conf"; then
-    printf 'nginx: [emerg] unknown directive "access_by_lua_block"\n' >&2
+  elif [[ "$NGINX_LUA" == 0 ]] && grep -Fq 'lua_need_request_body' "$config_dir/lpanel-panel.conf"; then
+    printf 'nginx: [emerg] unknown directive "lua_need_request_body" in %s/lpanel-panel.conf:123\n' "$NGINX_DIR" >&2
     return 1
   fi
 }
@@ -278,6 +276,7 @@ nginx() {
 source <(sed -n '/^test_nginx_candidate() {$/,/^}$/ { s/^test_nginx_candidate()/test_nginx_mount_syscalls()/; p; }' \
   "$ROOT/scripts/lpanel-system")
 test_nginx_candidate() {
+  if [[ "$NAMESPACE_MODE" == in-place ]]; then return 2; fi
   if [[ "$NAMESPACE_MODE" != isolated ]]; then
     test_nginx_mount_syscalls "$@"
     return
@@ -498,7 +497,14 @@ grep -Fq 'phpMyAdmin PHP endpoints disabled' "$test_tmp/pma-disabled"
 grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
 grep -Fq 'auth_request /_lpanel_phpmyadmin_auth;' "$panel_conf"
 if grep -Eq 'fastcgi_pass|access_by_lua_block' "$panel_conf"; then exit 1; fi
-cmd_render
+# Restricted hosts must reach the same fail-closed result inside the journal.
+NGINX_LUA=0 NAMESPACE_MODE=in-place cmd_render
+grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
+
+# Repairing invalid live files can restore the Lua endpoints before installation.
+NGINX_DUMP_INVALID=1 cmd_render
+grep -Fq 'access_by_lua_block' "$panel_conf"
+NGINX_DUMP_INVALID=1 NAMESPACE_MODE=in-place cmd_render
 grep -Fq 'access_by_lua_block' "$panel_conf"
 
 # Repairing an invalid live config validates the Lua-enabled candidate when
@@ -510,6 +516,8 @@ grep -Fq 'access_by_lua_block' "$panel_conf"
 cp "$panel_conf" "$test_tmp/installed-pma.conf"
 : >"$test_tmp/services"
 if NGINX_LUA=0 cmd_render; then exit 1; fi
+cmp "$test_tmp/installed-pma.conf" "$panel_conf"
+if NGINX_LUA=0 NAMESPACE_MODE=in-place cmd_render; then exit 1; fi
 cmp "$test_tmp/installed-pma.conf" "$panel_conf"
 if grep -Eq '^systemctl (start|restart|reload|stop) nginx$' "$test_tmp/services"; then exit 1; fi
 
@@ -988,6 +996,7 @@ NGINX_ACTIVE=1
 # and unrelated directives on the same line and across multiple lines.
 cat >"$NGINX_MAIN_CONFIG" <<'EOF'
 # worker_shutdown_timeout 90s;
+env NAME=${{PLACEHOLDER};
 http {
     map $host $mapped { worker_shutdown_timeout untouched; }
     map $host $other { default a}b; }
@@ -1062,7 +1071,7 @@ for phase in apply commit; do
 done
 NAMESPACE_MODE=isolated
 # The isolated-candidate stub expects a single-line timeout directive.
-render_nginx_main "$test_tmp/original-nginx.conf" >"$NGINX_MAIN_CONFIG"
+nginx_config_tokens shutdown-timeout <"$test_tmp/original-nginx.conf" >"$NGINX_MAIN_CONFIG"
 
 # An unexpected log-directory symlink blocks render before nginx and is left alone.
 mv "$NGINX_LOG_DIR/domains" "$NGINX_LOG_DIR/old-domains"
@@ -1177,7 +1186,7 @@ grep -q 'Full (strict)' "$test_tmp/no-token"
 (
   lock_panel_config acquire
   check_phpmyadmin
-  if LUA_MODULE=absent check_phpmyadmin; then exit 1; fi
+  if NGINX_LUA=0 check_phpmyadmin; then exit 1; fi
 )
 rm -- "$PREFIX/tools/phpmyadmin/current"
 NGINX_LUA=0 cmd_render

@@ -334,18 +334,12 @@ EOF
 
 nginx_lua_loaded() {
   # nginx -T dumps only files reached through the active include graph.
-  awk '
-    { sub(/#.*/, ""); config = config " " $0 }
-    END {
-      pattern = "(^|[;{}])[[:space:]]*load_module[[:space:]]+[^;[:space:]]*ngx_http_lua_module[.]so[\042\047]?[[:space:]]*;"
-      exit config !~ pattern
-    }
-  '
+  nginx_config_tokens lua-module
 }
 
 check_phpmyadmin() {
   local config panel_config
-  config="$(nginx -T 2>/dev/null)" && nginx_lua_loaded <<<"$config" &&
+  config="$(nginx -T 2>/dev/null)" &&
     systemctl is-active --quiet nginx || return 1
   panel_config="$(awk -v file="$NGINX_DIR/lpanel-panel.conf:" '
     /^# configuration file / { panel = ($4 == file); next }
@@ -1134,31 +1128,42 @@ cmd_cloudflare_ips() (
   log "Cloudflare IP ranges refreshed"
 )
 
-render_nginx_main() {
-  python3 -I - "$1" <<'PY'
+nginx_config_tokens() {
+  python3 -I /dev/fd/3 "$1" 3<<'PY'
 import re
 import sys
-from pathlib import Path
 
-config = Path(sys.argv[1]).read_bytes()
+config = sys.stdin.buffer.read()
 # nginx recognizes comments, quotes and a closing brace only at a token
 # boundary. For example, an unquoted value of a}b contains no block delimiter.
+# An unescaped $ keeps nginx in variable mode through consecutive opening braces.
 pattern = rb'''
     \#[^\n]*
   | "(?:\\.|[^"\\])*"
   | '(?:\\.|[^'\\])*'
   | [;{}]
-  | (?:\\.|\$\{|[^ \t\r\n;{\\#}'"])(?:\\.|\$\{|[^ \t\r\n;{\\])*
+  | (?:\\.|\$\{+|[^ \t\r\n;{\\#}'"])(?:\\.|\$\{+|[^ \t\r\n;{\\])*
 '''
 tokens = [match for match in re.finditer(pattern, config, re.DOTALL | re.VERBOSE)
           if not match[0].startswith(b"#")]
+quotes = b"'\""
+if sys.argv[1] == "lua-module":
+    for index, name in enumerate(tokens[:-2]):
+        if index and tokens[index - 1][0] not in (b";", b"}"):
+            continue
+        if name[0].strip(quotes) == b"load_module" and tokens[index + 2][0] == b";":
+            path = tokens[index + 1][0].strip(quotes)
+            if path.rsplit(b"/", 1)[-1] == b"ngx_http_lua_module.so":
+                sys.exit(0)
+    sys.exit(1)
+
 depth = 0
 for index, name in enumerate(tokens):
     if name[0] == b"{":
         depth += 1
     elif name[0] == b"}":
         depth -= 1
-    if depth or name[0].strip(b"'\"") != b"worker_shutdown_timeout":
+    if depth or name[0].strip(quotes) != b"worker_shutdown_timeout":
         continue
     if index and tokens[index - 1][0] not in (b";", b"}"):
         continue
@@ -1222,10 +1227,21 @@ PY
   return 1
 }
 
+disable_optional_phpmyadmin() {
+  local stage="$1" legacy_pma="$2"
+  if phpmyadmin_installed ||
+      ! grep -Fq "unknown directive \"lua_need_request_body\" in $NGINX_DIR/lpanel-panel.conf:" "$stage/nginx-test.log"; then
+    return 1
+  fi
+  render_panel 0 "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
+  log "phpMyAdmin PHP endpoints disabled: enable libnginx-mod-http-lua and run lpanel-system render"
+}
+
 validate_render() {
   local stage="$1" candidate="$1/conf.d" errors="$1/nginx-test.log" n status
-  local generation="$2" main_config="$3" probe_config="$1/candidate-probe.conf"
-  shift 3
+  local generation="$2" main_config="$3" legacy_pma="$4" probe_config="$1/candidate-probe.conf"
+  local use_hash_bucket=1 use_lua=1
+  shift 4
   cp -a -- "$NGINX_DIR/." "$candidate" || return 1
   for n in "$@"; do
     rm -f -- "$candidate/$n.conf" || return 1
@@ -1235,16 +1251,24 @@ validate_render() {
   done
   render_nginx_probe "$stage/probe.sock" "$generation" >"$probe_config" || return 1
   render_default include_hash_bucket "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
-  if test_nginx_candidate "$candidate" "$stage/nginx.conf" "$main_config" "$errors"; then return 0
-  else status=$?
-  fi
-  if [[ $status -eq 2 ]]; then return 2; fi
-  # Let nginx resolve includes and directive contexts. If an administrator
-  # already set the HTTP hash bucket, retry with only their setting.
-  grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$errors" || return 1
-  render_default >"$stage/lpanel-00-default.conf" || return 1
-  render_default "" "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
-  test_nginx_candidate "$candidate" "$stage/nginx.conf" "$main_config" "$errors"
+  while true; do
+    if test_nginx_candidate "$candidate" "$stage/nginx.conf" "$main_config" "$errors"; then return 0
+    else status=$?
+    fi
+    if [[ $status -eq 2 ]]; then return 2; fi
+    # Let nginx resolve includes and directive contexts before retrying.
+    if [[ $use_hash_bucket -eq 1 ]] &&
+        grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$errors"; then
+      use_hash_bucket=0
+      render_default >"$stage/lpanel-00-default.conf" || return 1
+      render_default "" "$probe_config" >"$candidate/lpanel-00-default.conf" || return 1
+    elif [[ $use_lua -eq 1 ]] && disable_optional_phpmyadmin "$stage" "$legacy_pma"; then
+      use_lua=0
+      cp -p -- "$stage/lpanel-panel.conf" "$candidate/" || return 1
+    else
+      return 1
+    fi
+  done
 }
 
 new_nginx_conflicts() {
@@ -1276,7 +1300,7 @@ cmd_render() (
   local names=("${NGINX_SYSTEM_VHOSTS[@]}")
   local targets=() stage ranges n probe previous_socket generation conflicts
   local action=start downloaded=0 was_active=0 runtime_created=0 committed=0 service_attempted=0 service_state
-  local main_config main_changed=0 in_place=0 pma_upload_deadline=0 legacy_pma=0
+  local main_config main_changed=0 in_place=0 legacy_pma=0 use_hash_bucket=1 use_lua=1
   stage="$(mktemp -d)" || return 1
   cleanup_render() {
     local status=0
@@ -1296,18 +1320,13 @@ cmd_render() (
   trap 'exit 143' TERM
   main_config="$(realpath -e -- "$NGINX_MAIN_CONFIG")" || return 1
   [[ -f "$main_config" ]] || die "nginx main config is not a regular file"
-  render_nginx_main "$main_config" >"$stage/nginx.conf" || return 1
+  nginx_config_tokens shutdown-timeout <"$main_config" >"$stage/nginx.conf" || return 1
   if ! cmp -s "$stage/nginx.conf" "$main_config"; then
     main_changed=1
   fi
-  # A render may repair an invalid live config. Keep any warnings emitted
-  # before the change to detect new server name conflicts. For an installed
-  # phpMyAdmin, always require the candidate to validate with Lua enabled.
-  if nginx -T -q 2>"$stage/nginx-before.log" | nginx_lua_loaded || phpmyadmin_installed; then
-    pma_upload_deadline=1
-  else
-    log "phpMyAdmin PHP endpoints disabled: enable libnginx-mod-http-lua and run lpanel-system render"
-  fi
+  # The live config may be invalid. Keep its warnings for comparison and
+  # let the candidate's test determine whether Lua endpoints can be enabled.
+  LC_ALL=C nginx -T -q >/dev/null 2>"$stage/nginx-before.log" || true
   # A pinned activation driver can render for an API that predates the
   # isolated sign-on exchange. Use the compatibility API's client gate then.
   local current="$PREFIX/current"
@@ -1317,7 +1336,7 @@ cmd_render() (
     legacy_pma=1
   fi
   render_default include_hash_bucket >"$stage/lpanel-00-default.conf" || return 1
-  render_panel "$pma_upload_deadline" "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
+  render_panel 1 "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
   render_landing >"$stage/lpanel-landing.conf" || return 1
   render_mail    >"$stage/lpanel-mail.conf" || return 1
   if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf" || return 1; fi
@@ -1348,7 +1367,7 @@ cmd_render() (
   generation="$(new_nginx_generation)" || return 1
   render_nginx_probe "$NGINX_PROBE_DIR/probe.sock" "$generation" >"$stage/nginx-probe.conf" || return 1
   : >"$stage/empty.conf" || return 1
-  if validate_render "$stage" "$generation" "$main_config" "${names[@]}"; then
+  if validate_render "$stage" "$generation" "$main_config" "$legacy_pma" "${names[@]}"; then
     conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
     if [[ -n "$conflicts" ]]; then
       printf '%s\n' "$conflicts" >&2
@@ -1394,22 +1413,21 @@ cmd_render() (
   if [[ $main_changed -eq 1 ]]; then
     atomic_install "$stage/nginx.conf" "$main_config" 0600 "$main_config" || return 1
   fi
-  if ! nginx -t -q 2>"$stage/nginx-test.log"; then
-    # The isolated test already handles an administrator's hash bucket setting.
-    # On restricted hosts, retry that same check inside the live transaction.
-    if [[ $in_place -eq 1 ]] &&
+  while ! LC_ALL=C nginx -t -q 2>"$stage/nginx-test.log"; do
+    # Restricted hosts validate and retry inside the existing render journal.
+    if [[ $in_place -eq 1 && $use_hash_bucket -eq 1 ]] &&
         grep -Fq '"server_names_hash_bucket_size" directive is duplicate in ' "$stage/nginx-test.log"; then
+      use_hash_bucket=0
       render_default >"$stage/lpanel-00-default.conf" || return 1
       atomic_install "$stage/lpanel-00-default.conf" "$NGINX_DIR/lpanel-00-default.conf" 0644 || return 1
+    elif [[ $in_place -eq 1 && $use_lua -eq 1 ]] && disable_optional_phpmyadmin "$stage" "$legacy_pma"; then
+      use_lua=0
+      atomic_install "$stage/lpanel-panel.conf" "$NGINX_DIR/lpanel-panel.conf" 0644 || return 1
     else
       cat "$stage/nginx-test.log" >&2
       die "nginx rejected the new config; restoring previous config"
     fi
-    if ! nginx -t -q 2>"$stage/nginx-test.log"; then
-      cat "$stage/nginx-test.log" >&2
-      die "nginx rejected the new config; restoring previous config"
-    fi
-  fi
+  done
   conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
   if [[ -n "$conflicts" ]]; then
     printf '%s\n' "$conflicts" >&2
