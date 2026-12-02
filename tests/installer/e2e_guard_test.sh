@@ -18,6 +18,8 @@ reject() {
   grep -Fq -- "$expected" <<<"$output" || { echo "$output" >&2; exit 1; }
 }
 
+# The sourced parse_args function populates these arrays.
+declare -a media allow_unsigned
 parse_args 'release 1' --allow-unsigned --release-key public --portal-key private \
   --log-dir logs -- 'release 2' 'release 3'
 [[ "${media[*]}" == 'release 1 release 2 release 3' && "${#media[@]}" == 3 ]]
@@ -122,7 +124,7 @@ ln -s missing "$vm/etc/nginx/conf.d/lpanel-panel.conf"
 
   query_status=0
   run_step leftover 'unit file remains' '' assert_no_lpanel_units >"$work/console"
-  [[ "$failures" == 3 && "${passed[leftover]:-}" != yes ]]
+  [[ "$successes" == 0 && "$failures" == 3 && "$skipped" == 0 && "${passed[leftover]:-}" != yes ]]
   for output in "$log_dir/leftover.log" "$work/console"; do
     grep -Eq 'line [0-9]+: die: Lpanel unit files remain: lpanel-api\.service.*\(exit 1\)' "$output"
   done
