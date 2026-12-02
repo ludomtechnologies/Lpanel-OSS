@@ -22,6 +22,8 @@ afterEach(() => {
 
 async function mountSites(password: string | null) {
   vi.stubGlobal('window', new EventTarget())
+  vi.stubGlobal('Document', class {})
+  vi.stubGlobal('ShadowRoot', class {})
   const requests: Request[] = []
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const request = input as Request
