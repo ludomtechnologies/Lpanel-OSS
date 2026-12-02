@@ -192,7 +192,7 @@ impl Runner {
         let pending: Value = serde_json::from_slice(&bytes).unwrap();
         let Some(id) = pending["project"]
             .as_str()
-            .filter(|_| pending["path"] == "/")
+            .filter(|_| pending["path"] == "/" && pending["committed"] == false)
         else {
             return false;
         };
@@ -1358,12 +1358,6 @@ fn install_params_with_limits(
     queue_worker: bool,
     limits: Option<Value>,
 ) -> Result<AppInstallParams, ResponseError> {
-    let vars = HashMap::from([
-        ("LPANEL_ADMIN_DOMAIN", "admin.example.net"),
-        ("LPANEL_PANEL_DOMAIN", "panel.example.net"),
-        ("LPANEL_MAIL_HOST", "mail.example.net"),
-        ("LPANEL_LANDING_DOMAIN", "example.net"),
-    ]);
     let passwd = tempfile::NamedTempFile::new().unwrap();
     lpanel_proto::validate::appinstall_params(
         json!({
@@ -1376,12 +1370,18 @@ fn install_params_with_limits(
         .unwrap()
         .clone(),
         passwd.path(),
-        |name| {
-            vars.get(name)
-                .map(|value| (*value).to_owned())
-                .ok_or(std::env::VarError::NotPresent)
-        },
+        install_domain,
     )
+}
+
+fn install_domain(name: &str) -> Result<String, std::env::VarError> {
+    match name {
+        "LPANEL_ADMIN_DOMAIN" => Ok("admin.example.net".into()),
+        "LPANEL_PANEL_DOMAIN" => Ok("panel.example.net".into()),
+        "LPANEL_MAIL_HOST" => Ok("mail.example.net".into()),
+        "LPANEL_LANDING_DOMAIN" => Ok("example.net".into()),
+        _ => Err(std::env::VarError::NotPresent),
+    }
 }
 
 async fn install_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
@@ -1395,6 +1395,117 @@ async fn install_joomla(fixture: &Fixture, path: &str) -> Result<Value, Response
         |_, _| {},
     )
     .await
+}
+
+#[tokio::test]
+async fn install_status_matches_only_the_dispatched_request() {
+    let fixture = Fixture::new(Failure::None);
+    let mut input = params();
+    input.version = JOOMLA_VERSION.into();
+    let id = "1".repeat(32);
+    input.request_id = Some(id.clone());
+    input.dispatch_deadline_ns = Some(std::num::NonZeroU64::MIN);
+    let error = super::run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, timed_out().message);
+    assert!(fixture.runner.calls.lock().unwrap().is_empty());
+
+    let mut input = params();
+    input.version = JOOMLA_VERSION.into();
+    input.request_id = Some(id.clone());
+    super::run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.to_owned()),
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    for (request_id, expected) in [(id, "installed"), ("2".repeat(32), "absent")] {
+        let reply = super::status(
+            &fixture.ops,
+            json!({
+                "site_id": {"user": "alice", "domain": "example.com"},
+                "path": "/", "request_id": request_id,
+            })
+            .as_object()
+            .unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            install_domain,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, json!({"state": expected}));
+    }
+}
+
+#[tokio::test]
+async fn published_install_is_reported_while_staging_cleanup_is_pending() {
+    let fixture = Fixture::new(Failure::None);
+    let staging_root = fixture.at("home/.lpanel-appinstall");
+    fixture
+        .install(|_, phase| {
+            if phase == "publish" {
+                let record = Pending::load(&fixture.ops.fs, "alice").unwrap().unwrap();
+                // Publication uses its pinned descriptor, while cleanup must reopen it.
+                fs::set_permissions(
+                    staging_root.join(record.id),
+                    fs::Permissions::from_mode(0o770),
+                )
+                .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    let record = Pending::load(&fixture.ops.fs, "alice").unwrap().unwrap();
+    assert!(record.committed);
+    let staging = staging_root.join(&record.id);
+    assert!(staging.exists());
+    assert_eq!(fixture.database_present().await, (true, true));
+    let params = json!({
+        "site_id": {"user": "alice", "domain": "example.com"},
+        "path": "/", "request_id": record.id,
+    });
+    // Background cleanup can hold this lock. A committed receipt stays readable.
+    let account = fixture
+        .ops
+        .lock_account_database("alice", Instant::now() + INSTALL_TIMEOUT)
+        .await
+        .unwrap();
+    let result = super::status(
+        &fixture.ops,
+        params.as_object().unwrap(),
+        Instant::now() + Duration::from_millis(50),
+        install_domain,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, json!({"state": "installed"}));
+    drop(account);
+
+    let result = site::dispatch(
+        &fixture.ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com", "preserve_php_pool": true})
+            .as_object()
+            .unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, json!({"deleted": true}));
+
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o710)).unwrap();
+    recover(&fixture.ops).await;
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    assert!(!staging.exists());
+    assert_eq!(fixture.database_present().await, (true, true));
 }
 
 #[tokio::test]
@@ -1623,7 +1734,24 @@ async fn joomla_update_rpc_rejects_caller_supplied_package_metadata() {
 async fn joomla_install_rejects_bad_checksums_and_rolls_back_failed_installers() {
     for failure in [Failure::Checksum, Failure::JoomlaInstall] {
         let fixture = Fixture::new(failure);
-        let error = install_joomla(&fixture, "/").await.unwrap_err();
+        let mut input = params();
+        input.version = JOOMLA_VERSION.into();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let events = progress.clone();
+        let error = super::run(
+            fixture.ops.clone(),
+            input,
+            Zeroizing::new(PASSWORD.to_owned()),
+            move |_, phase| events.lock().unwrap().push(phase),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            progress
+                .lock()
+                .unwrap()
+                .ends_with(&["rollback", "rollback_complete"])
+        );
         assert!(matches!(error.code, ErrorCode::CommandFailed));
         let extracted = fixture
             .runner

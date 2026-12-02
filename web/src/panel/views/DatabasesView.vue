@@ -48,7 +48,7 @@ function create() {
 }
 
 function remove(database: ClientSchema['ClientDatabaseView']) {
-  if (pending.value || locked.value || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
+  if (pending.value || locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id, signal)
     if (signal.aborted) return
@@ -99,13 +99,16 @@ function refreshDatabases() {
           <thead><tr><th scope="col">Database</th><th scope="col">User</th><th scope="col">Account</th><th scope="col">Actions</th></tr></thead>
           <tbody>
             <tr v-for="database in data" :key="database.id">
-              <th scope="row">{{ database.name }}</th><td>{{ database.db_user }}</td>
+              <th scope="row">
+                {{ database.name }}
+                <small v-if="database.pending_action === 'appinstall'">App installation pending</small>
+              </th><td>{{ database.db_user }}</td>
               <td>{{ database.account_username }}</td>
               <td>
                 <div class="actions">
                   <button type="button" :disabled="locked || !database.phpmyadmin_available"
                     :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
-                  <button type="button" :disabled="locked" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button>
+                  <button type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button>
                 </div>
               </td>
             </tr>

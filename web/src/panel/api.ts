@@ -27,6 +27,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async setSitePhp(id: number, body: ClientSchema['SitePhp'], signal: AbortSignal) {
       return responseData(await api.PATCH('/api/client/sites/{id}/php', { params: { path: { id } }, body, signal }))
     },
+    async installApp(id: number, body: ClientSchema['AppInstallRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/appinstall', {
+        params: { path: { id } }, body, cache: 'no-store', signal,
+      }))
+    },
+    async recoverAppPassword(id: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/jobs/{id}/appinstall/password', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
     async issueSsl(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },

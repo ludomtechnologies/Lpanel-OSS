@@ -34,7 +34,6 @@ class JobOutcome:
 JobHandler = Callable[[Job], Awaitable[JobResult | JobOutcome]]
 RecoveryHandler = Callable[[Job], Awaitable[JobOutcome | None]]
 POLL_INTERVAL = 1.0
-UPDATE_WORKERS = 4
 logger = logging.getLogger(__name__)
 
 
@@ -92,13 +91,16 @@ def recover_interrupted_jobs(engine: Engine, recoverable: tuple[str, ...]) -> li
 
 
 def claim_next_job(
-    engine: Engine, *, separate_kind: str | None = None, dedicated: bool = False
+    engine: Engine,
+    *,
+    include_kind: str | None = None,
+    exclude_kinds: tuple[str, ...] = (),
 ) -> Job | None:
     queued = select(Job.id).where(Job.status == "queued")
-    if separate_kind is not None:
-        queued = queued.where(
-            Job.kind == separate_kind if dedicated else Job.kind != separate_kind
-        )
+    if include_kind is not None:
+        queued = queued.where(Job.kind == include_kind)
+    if exclude_kinds:
+        queued = queued.where(Job.kind.not_in(exclude_kinds))
     next_id = queued.order_by(Job.id).limit(1)
     # The independent workers frequently poll empty lanes. Avoid competing
     # for SQLite's writer lock unless this lane has something to claim.
@@ -176,7 +178,7 @@ async def run_worker(
     stop: asyncio.Event,
     *,
     recovery_handlers: Mapping[str, RecoveryHandler] | None = None,
-    long_running_kind: str | None = None,
+    dedicated_workers: Mapping[str, int] | None = None,
 ) -> None:
     database_path = database_path.resolve()
     lock_path = database_path.with_name(f"{database_path.name}.jobs")
@@ -198,7 +200,11 @@ async def run_worker(
                 )
             else:
                 await process_queue(
-                    engine, handlers, stop, recovery_handlers or {}, long_running_kind
+                    engine,
+                    handlers,
+                    stop,
+                    recovery_handlers or {},
+                    dedicated_workers or {},
                 )
                 return
             finally:
@@ -232,7 +238,7 @@ async def process_queue(
     handlers: Mapping[str, JobHandler],
     stop: asyncio.Event,
     recovery_handlers: Mapping[str, RecoveryHandler],
-    long_running_kind: str | None,
+    dedicated_workers: Mapping[str, int],
 ) -> None:
     while not stop.is_set():
         try:
@@ -247,7 +253,7 @@ async def process_queue(
     else:
         return
 
-    if long_running_kind is None:
+    if not dedicated_workers:
         await _process_jobs(
             engine,
             handlers,
@@ -264,27 +270,26 @@ async def process_queue(
                 engine,
                 handlers,
                 stop,
-                partial(claim_next_job, separate_kind=long_running_kind),
+                partial(claim_next_job, exclude_kinds=tuple(dedicated_workers)),
                 recovery_handlers,
-                deque(job for job in interrupted if job.kind != long_running_kind),
+                deque(job for job in interrupted if job.kind not in dedicated_workers),
             )
         )
-        claim_update = partial(
-            claim_next_job, separate_kind=long_running_kind, dedicated=True
-        )
-        # Give each interrupted update to one worker, just like a newly claimed job.
-        updates = [job for job in interrupted if job.kind == long_running_kind]
-        for slot in range(UPDATE_WORKERS):
-            workers.create_task(
-                _process_jobs(
-                    engine,
-                    handlers,
-                    stop,
-                    claim_update,
-                    recovery_handlers,
-                    deque(updates[slot::UPDATE_WORKERS]),
+        for kind, count in dedicated_workers.items():
+            claim = partial(claim_next_job, include_kind=kind)
+            # Give each interrupted job to one worker, just like a newly claimed job.
+            lane = [job for job in interrupted if job.kind == kind]
+            for slot in range(count):
+                workers.create_task(
+                    _process_jobs(
+                        engine,
+                        handlers,
+                        stop,
+                        claim,
+                        recovery_handlers,
+                        deque(lane[slot::count]),
+                    )
                 )
-            )
 
 
 async def _process_jobs(

@@ -21,7 +21,15 @@ from lpanel.routers.dependencies import (
     get_settings,
     require_license_active,
 )
-from lpanel.services import accounts, database_quota, databases, phpmyadmin, sites, ssl
+from lpanel.services import (
+    accounts,
+    appinstall,
+    database_quota,
+    databases,
+    phpmyadmin,
+    sites,
+    ssl,
+)
 from lpanel.services.client_budgets import RateLimited
 from lpanel.services.database_quota import DatabaseQuotaView
 
@@ -81,6 +89,7 @@ class SiteView(BaseModel):
     certificate_expires_at: datetime | None
     ssl_job: ClientSslJob | None = None
     ssl_issue_pending: bool = False
+    app_install_job_id: str | None = None
 
     @computed_field
     def ssl_pending(self) -> bool:
@@ -93,6 +102,7 @@ class SiteView(BaseModel):
         expires_at: datetime | None = None,
         ssl_job: Job | None = None,
         issue_pending: bool = False,
+        app_install_job_id: int | None = None,
     ) -> "SiteView":
         client_issue_pending = (
             ssl_job is not None and ssl_job.status in ssl.PENDING_STATUSES
@@ -112,6 +122,9 @@ class SiteView(BaseModel):
             if ssl_job is not None
             else None,
             ssl_issue_pending=issue_pending,
+            app_install_job_id=str(app_install_job_id)
+            if app_install_job_id is not None
+            else None,
         )
 
 
@@ -122,7 +135,7 @@ class ClientDatabaseView(BaseModel):
     db_user: str
     account_username: str
     phpmyadmin_available: bool
-    pending_action: databases.Action | None
+    pending_action: databases.PendingAction | None
     password_reset_required: bool
 
 
@@ -216,7 +229,13 @@ def refresh_database_quota(
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(
-        select(Site, Certificate.expires_at, Job, ssl.pending_issue())
+        select(
+            Site,
+            Certificate.expires_at,
+            Job,
+            ssl.pending_issue(),
+            appinstall.latest_job_id(),
+        )
         .select_from(Site)
         .join(Account, Account.id == Site.account_id)
         .outerjoin(Certificate)
@@ -225,8 +244,8 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
         .order_by(Site.id)
     )
     return [
-        SiteView.from_site(site, expires_at, job, issue_pending)
-        for site, expires_at, job, issue_pending in rows
+        SiteView.from_site(site, expires_at, job, issue_pending, install_id)
+        for site, expires_at, job, issue_pending, install_id in rows
     ]
 
 
@@ -246,7 +265,9 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
             name=database.name,
             db_user=database.db_user,
             account_username=account.username,
-            pending_action=cast(databases.Action | None, database.pending_action),
+            pending_action=cast(
+                databases.PendingAction | None, database.pending_action
+            ),
             password_reset_required=database.password_reset_required,
             phpmyadmin_available=(
                 available

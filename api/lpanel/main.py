@@ -18,7 +18,15 @@ from lpanel.middleware import PanelIngress
 from lpanel.routers import admin, auth, client, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
-from lpanel.services import database_quota, mailer, orders, phpmyadmin, ssl, wordpress
+from lpanel.services import (
+    appinstall,
+    database_quota,
+    mailer,
+    orders,
+    phpmyadmin,
+    ssl,
+    wordpress,
+)
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
 from lpanel.services.phpmyadmin import LaunchLimiter
@@ -49,6 +57,13 @@ def create_app(
         phpmyadmin.CHECK: phpmyadmin.run_check,
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
+        appinstall.INSTALL: partial(
+            appinstall.run_job,
+            engine,
+            agent,
+            settings.secret_key.get_secret_value(),
+            licensing,
+        ),
     }
     handlers.update(job_handlers or {})
 
@@ -64,7 +79,7 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
-                long_running_kind=wordpress.UPDATE,
+                dedicated_workers={wordpress.UPDATE: 4, appinstall.INSTALL: 1},
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
@@ -72,6 +87,9 @@ def create_app(
                         phpmyadmin.recover_install, recovery_agent
                     ),
                     phpmyadmin.CHECK: phpmyadmin.run_check,
+                    appinstall.INSTALL: partial(
+                        appinstall.recover, engine, recovery_agent
+                    ),
                 },
             )
         )
@@ -81,6 +99,9 @@ def create_app(
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
+        app_password_cleanup = asyncio.create_task(
+            appinstall.run_password_cleanup(engine, stop)
+        )
         phpmyadmin_schedule = asyncio.create_task(phpmyadmin.run_schedule(engine, stop))
         quota_worker = asyncio.create_task(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
@@ -104,6 +125,7 @@ def create_app(
                     license_worker,
                     signup_cleanup,
                     credential_cleanup,
+                    app_password_cleanup,
                     phpmyadmin_schedule,
                     quota_worker,
                 )

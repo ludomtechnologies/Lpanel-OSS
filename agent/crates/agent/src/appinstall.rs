@@ -26,6 +26,7 @@ use lpanel_proto::{
     validate::{self, AppInstallParams, AppUpdateRecipe, DbIdentity, stable_release_version},
 };
 use minijinja::{Value as TemplateValue, context};
+use nix::time::{ClockId, clock_gettime};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde_json::{Map, Value, json};
 use tokio::{
@@ -100,6 +101,36 @@ pub(crate) async fn update(
         std::env::var(name)
     })?;
     update_target(ops, target, deadline).await
+}
+
+pub(crate) async fn status(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Value, ResponseError> {
+    let input = validate::appinstall_status(params, &ops.fs.system_path("/etc/passwd"), read_env)?;
+    let user = &input.site_id.user;
+    let matching_record = || {
+        Pending::load(&ops.fs, user).map(|record| {
+            record.filter(|record| {
+                record.id == input.request_id
+                    && record.site.domain == input.site_id.domain
+                    && record.path == input.path
+            })
+        })
+    };
+    // A durable commit settles the install even while cleanup holds the account lock.
+    if matching_record()?.is_some_and(|record| record.committed) {
+        return Ok(json!({"state": "installed"}));
+    }
+    let _account = ops.lock_account_database(user, deadline).await?;
+    if let Some(record) = matching_record()? {
+        return Ok(json!({"state": if record.committed { "installed" } else { "pending" }}));
+    }
+    let path = state::install_file(user, &input.site_id.domain, &input.path);
+    let committed = state::read(&ops.fs, &path)?.is_some_and(|app| app.id == input.request_id);
+    Ok(json!({"state": if committed { "installed" } else { "absent" }}))
 }
 
 async fn update_target(
@@ -196,6 +227,17 @@ async fn install_with_env(
         laravel::require_git(&ops.fs)?;
     }
     let _account = ops.lock_account_database(user, deadline).await?;
+    // A disconnected caller can reconcile after the cutoff, even if this
+    // worker was waiting for the account lock when the connection ended.
+    if let Some(cutoff) = input.dispatch_deadline_ns {
+        let now =
+            clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
+        if Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32)
+            >= Duration::from_nanos(cutoff.get())
+        {
+            return Err(timed_out());
+        }
+    }
     let _database = timeout_at(deadline, ops.database_service.read())
         .await
         .map_err(|_| timed_out())?;
@@ -228,7 +270,10 @@ async fn install_with_env(
             "application already recorded at this path",
         ));
     }
-    let id = database::new_operation_lock()?;
+    let id = match &input.request_id {
+        Some(id) => id.clone(),
+        None => database::new_operation_lock()?,
+    };
     let (project, base) = if narrow_root {
         site.app_destination(&ops.fs, "/", Path::new("public_html"))
             .map_err(fs_error)?;
@@ -323,10 +368,12 @@ async fn install_with_env(
         Ok(workspace) => workspace,
         Err(error) => {
             let error = fs_error(error);
+            progress(0, "rollback");
             pending
                 .finish(ops, None)
                 .await
                 .map_err(|cleanup| rollback_error(&error, cleanup))?;
+            progress(0, "rollback_complete");
             return Err(error);
         }
     };
@@ -412,7 +459,10 @@ async fn install_with_env(
     };
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => return Err(rollback_error(&error, cleanup)),
-        (Err(error), Ok(false)) => return Err(error),
+        (Err(error), Ok(false)) => {
+            progress(0, "rollback_complete");
+            return Err(error);
+        }
         (Ok(()), Ok(false)) => {
             return Err(ResponseError::new(
                 ErrorCode::Internal,

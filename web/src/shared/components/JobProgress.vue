@@ -16,6 +16,33 @@ const labels: Record<Job['status'], string> = {
   ok: 'Completed',
   failed: 'Failed',
 }
+const installPhases = new Map([
+  ['prepare', 'Preparing the installation'],
+  ['tools', 'Preparing installation tools'],
+  ['download', 'Downloading and verifying the release'],
+  ['extract', 'Extracting the release'],
+  ['composer_project', 'Creating the Laravel project'],
+  ['create_database', 'Creating the database'],
+  ['run', 'Running the application setup'],
+  ['write_file', 'Writing application settings'],
+  ['set_docroot', 'Setting the document root'],
+  ['cron', 'Setting up the scheduler'],
+  ['queue_worker', 'Setting up the queue worker'],
+  ['cleanup', 'Removing installation files'],
+  ['publish', 'Publishing the application'],
+  ['rollback', 'Rolling back installation changes'],
+  ['rollback_complete', 'Rollback completed'],
+  ['checking', 'Checking the installation outcome'],
+  ['not_committed', 'No installation was published'],
+])
+const installProgress = computed(() => {
+  if (job.value?.kind !== 'appinstall.run') return ''
+  const { phase, step } = job.value.result ?? {}
+  if (typeof phase !== 'string') return ''
+  const label = installPhases.get(phase)
+  if (!label) return ''
+  return typeof step === 'number' && step > 0 ? `Step ${step} · ${label}` : label
+})
 
 const validId = computed(() => validJobId(props.jobId))
 const pending = computed(() => !job.value || job.value.status === 'queued' || job.value.status === 'running')
@@ -56,8 +83,10 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
     <p v-if="!validId" class="error" role="alert">Invalid job ID.</p>
     <template v-else>
       <p role="status">{{ job ? labels[job.status] : loadError ? 'Status unavailable' : 'Loading status…' }}</p>
+      <p v-if="installProgress" role="status">{{ installProgress }}</p>
       <progress v-if="pending && !loadError" aria-label="Job progress" />
       <p v-if="job?.status === 'failed'" class="error">{{ job.error || 'Job execution failed.' }}</p>
+      <slot v-if="job" :job="job" />
       <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
       <button v-if="loadError" type="button" @click="retry++">Retry</button>
     </template>

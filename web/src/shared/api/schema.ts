@@ -1056,6 +1056,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/jobs/{id}/appinstall/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Recover Password */
+        post: operations["recover_password_api_client_jobs__id__appinstall_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/me": {
         parameters: {
             query?: never;
@@ -1172,6 +1189,23 @@ export interface paths {
         post?: never;
         /** Delete Site */
         delete: operations["delete_site_api_client_sites__id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/appinstall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Install */
+        post: operations["install_api_client_sites__id__appinstall_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1411,6 +1445,7 @@ export interface components {
             id: number;
             /** Is Public */
             is_public: boolean;
+            laravel_limits: components["schemas"]["LaravelLimits"] | null;
             /** Max Databases */
             max_databases: number;
             /** Max Db User Connections */
@@ -1426,6 +1461,8 @@ export interface components {
             period: "monthly" | "yearly";
             /** Price Cents */
             price_cents: number;
+            /** Revision */
+            revision: number;
             /** Slug */
             slug: string;
             /** Sort Order */
@@ -1473,6 +1510,37 @@ export interface components {
             php_version: string;
             /** Ssl Enabled */
             ssl_enabled: boolean;
+        };
+        /** AppInstallPassword */
+        AppInstallPassword: {
+            /** Password */
+            password: string;
+        };
+        /** AppInstallQueued */
+        AppInstallQueued: {
+            /** Job Id */
+            job_id: string;
+            /** Password */
+            password: string | null;
+        };
+        /** AppInstallRequest */
+        AppInstallRequest: {
+            /** Admin Email */
+            admin_email?: string | null;
+            /** Admin User */
+            admin_user?: string | null;
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "wordpress" | "laravel" | "joomla";
+            /**
+             * Path
+             * @default /
+             */
+            path?: string;
+            /** Version */
+            version: string;
         };
         /** AuditEntry */
         AuditEntry: {
@@ -1567,9 +1635,36 @@ export interface components {
             /** Password Reset Required */
             password_reset_required: boolean;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_password") | null;
+            pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
             /** Phpmyadmin Available */
             phpmyadmin_available: boolean;
+        };
+        /** ClientJobView */
+        ClientJobView: {
+            /** App Install Password Available */
+            app_install_password_available: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Error */
+            error: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /** Id */
+            id: number;
+            /** Kind */
+            kind: string;
+            /** Result */
+            result: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "ok" | "failed";
         };
         /** ClientOrderReceipt */
         ClientOrderReceipt: {
@@ -1778,7 +1873,7 @@ export interface components {
             /** Password Reset Required */
             password_reset_required: boolean;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_password") | null;
+            pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
         };
         /** DatabaseListItem */
         DatabaseListItem: {
@@ -1798,7 +1893,7 @@ export interface components {
             /** Password Reset Required */
             password_reset_required: boolean;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_password") | null;
+            pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
             /** Phpmyadmin Available */
             phpmyadmin_available: boolean;
         };
@@ -1848,7 +1943,7 @@ export interface components {
             /** Password Reset Required */
             password_reset_required: boolean;
             /** Pending Action */
-            pending_action: ("create" | "delete" | "set_password") | null;
+            pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
         };
         /** DiskQuotaSummary */
         DiskQuotaSummary: {
@@ -1917,6 +2012,15 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "running" | "ok" | "failed";
+        };
+        /** LaravelLimits */
+        LaravelLimits: {
+            /** Cpu Percent */
+            cpu_percent: number;
+            /** Memory Mb */
+            memory_mb: number;
+            /** Tasks Max */
+            tasks_max: number;
         };
         /** LicenseKeyView */
         LicenseKeyView: {
@@ -2172,6 +2276,7 @@ export interface components {
              * @default false
              */
             is_public?: boolean;
+            laravel_limits?: components["schemas"]["LaravelLimits"] | null;
             /** Max Databases */
             max_databases: number;
             /**
@@ -2252,6 +2357,7 @@ export interface components {
             features?: string[];
             /** Is Public */
             is_public?: boolean;
+            laravel_limits?: components["schemas"]["LaravelLimits"] | null;
             /** Max Databases */
             max_databases?: number;
             /** Max Db User Connections */
@@ -2267,6 +2373,8 @@ export interface components {
             period?: "monthly" | "yearly";
             /** Price Cents */
             price_cents?: number;
+            /** Revision */
+            revision: number;
             /** Slug */
             slug?: string;
             /** Sort Order */
@@ -2475,6 +2583,8 @@ export interface components {
             account_id: number;
             /** Aliases */
             aliases: string[];
+            /** App Install Job Id */
+            app_install_job_id?: string | null;
             /** Certificate Expires At */
             certificate_expires_at: string | null;
             /** Domain */
@@ -3613,6 +3723,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AdminPlanView"];
                 };
+            };
+            /** @description The slug conflicts or the plan revision is stale. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -4833,7 +4950,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JobView"];
+                    "application/json": components["schemas"]["ClientJobView"] | components["schemas"]["JobView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recover_password_api_client_jobs__id__appinstall_password_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppInstallPassword"];
                 };
             };
             /** @description Validation Error */
@@ -5158,6 +5306,50 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    install_api_client_sites__id__appinstall_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppInstallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppInstallQueued"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

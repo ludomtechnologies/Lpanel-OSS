@@ -143,6 +143,10 @@ class Plan(Base):
     max_sites: Mapped[int]
     max_databases: Mapped[int]
     max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
+    laravel_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    revision: Mapped[int] = mapped_column(server_default="0")
     features: Mapped[list[str]] = mapped_column(JSON, default=list)
     is_public: Mapped[bool] = mapped_column(server_default="0")
     sort_order: Mapped[int] = mapped_column(server_default="0")
@@ -388,6 +392,9 @@ class Job(Base):
     )
     kind: Mapped[str]
     params: Mapped[dict[str, object]] = mapped_column(JSON)
+    app_install_credential: Mapped[str | None]
+    app_install_handoff: Mapped[str | None]
+    app_install_handoff_expires_at: Mapped[datetime | None]
     status: Mapped[str] = mapped_column(
         Enum(
             "queued",

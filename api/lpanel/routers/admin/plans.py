@@ -37,6 +37,8 @@ class AdminPlanView(PublicPlanView):
     is_public: bool
     sort_order: int
     created_at: datetime
+    laravel_limits: plans.LaravelLimits | None
+    revision: int
 
 
 @router.get(
@@ -99,7 +101,13 @@ def create_plan(
     return AdminPlanView.model_validate(plan)
 
 
-@router.patch("/{id}", max_body_size=PLAN_BODY_LIMIT)
+@router.patch(
+    "/{id}",
+    max_body_size=PLAN_BODY_LIMIT,
+    responses={
+        409: {"description": "The slug conflicts or the plan revision is stale."}
+    },
+)
 def update_plan(
     id: PlanId,
     data: plans.PlanUpdate,

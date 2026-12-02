@@ -49,7 +49,7 @@ function create() {
 }
 
 function reset(database: AdminSchema['DatabaseView']) {
-  if (locked.value || !globalThis.confirm(`Reset the password for "${database.db_user}"? Update any applications using this database.`)) return
+  if (locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Reset the password for "${database.db_user}"? Update any applications using this database.`)) return
   void runWithPassword(async (signal) => {
     const { password } = await api.resetDatabasePassword(database.id, signal)
     if (signal.aborted) return
@@ -59,7 +59,7 @@ function reset(database: AdminSchema['DatabaseView']) {
 }
 
 function remove(database: AdminSchema['DatabaseView']) {
-  if (locked.value || !globalThis.confirm(`Permanently delete the database "${database.name}" and its data?`)) return
+  if (locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Permanently delete the database "${database.name}" and its data?`)) return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id)
     if (signal.aborted) return
@@ -111,13 +111,16 @@ function remove(database: AdminSchema['DatabaseView']) {
           </thead>
           <tbody>
             <tr v-for="database in data" :key="database.id">
-              <th scope="row">{{ database.name }}</th><td>{{ database.db_user }}</td><td>{{ database.account_id }}</td>
+              <th scope="row">
+                {{ database.name }}
+                <small v-if="database.pending_action === 'appinstall'">App installation pending</small>
+              </th><td>{{ database.db_user }}</td><td>{{ database.account_id }}</td>
               <td>
                 <div class="actions">
                   <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"
                     :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
-                  <button type="button" :disabled="locked || creating" @click="reset(database)">Reset password</button>
-                  <button type="button" :disabled="locked || creating" @click="remove(database)">Delete</button>
+                  <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="reset(database)">Reset password</button>
+                  <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="remove(database)">Delete</button>
                 </div>
               </td>
             </tr>

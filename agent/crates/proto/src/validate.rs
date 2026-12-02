@@ -133,13 +133,15 @@ fn rebuild_session_id(params: &Map<String, Value>) -> Result<&str, ResponseError
 fn hex_id<'a>(value: Option<&'a Value>, message: &'static str) -> Result<&'a str, ResponseError> {
     value
         .and_then(Value::as_str)
-        .filter(|id| {
-            id.len() == 32
-                && id
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .filter(|id| is_hex_id(id))
         .ok_or_else(|| invalid(message))
+}
+
+fn is_hex_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
@@ -288,6 +290,8 @@ pub struct AppInstallParams {
     #[serde(default)]
     pub queue_worker: bool,
     pub queue_limits: Option<AppQueueLimits>,
+    pub request_id: Option<String>,
+    pub dispatch_deadline_ns: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -328,6 +332,9 @@ pub fn appinstall_params(
         .map_err(|_| invalid("invalid appinstall.run parameters"))?;
     validate_db_user_connections(u64::from(input.max_user_connections))?;
     validate_app_site(&mut input.site_id, &input.path, passwd_path, &read_env)?;
+    if let Some(id) = &input.request_id {
+        appinstall_request_id(id)?;
+    }
     if !matches!(input.app.as_str(), "wordpress" | "laravel" | "joomla") {
         return Err(invalid("app: unknown quick app"));
     }
@@ -378,6 +385,34 @@ pub fn appinstall_params(
     }
     appinstall_locale(&input.locale)?;
     Ok(input)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallStatus {
+    pub site_id: AppInstallSite,
+    pub path: String,
+    pub request_id: String,
+}
+
+pub fn appinstall_status(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<AppInstallStatus, ResponseError> {
+    let mut input: AppInstallStatus = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid appinstall.status parameters"))?;
+    validate_app_site(&mut input.site_id, &input.path, passwd, &read_env)?;
+    appinstall_request_id(&input.request_id)?;
+    Ok(input)
+}
+
+fn appinstall_request_id(id: &str) -> Result<(), ResponseError> {
+    if is_hex_id(id) {
+        Ok(())
+    } else {
+        Err(invalid("request_id: expected 32 lowercase hex digits"))
+    }
 }
 
 #[derive(Deserialize)]

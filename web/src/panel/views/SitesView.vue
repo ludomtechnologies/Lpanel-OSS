@@ -5,6 +5,7 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
+import InstallAppWizard from '../components/InstallAppWizard.vue'
 
 const api = useClientApi()
 const toast = useToasts()
@@ -19,7 +20,13 @@ const { busy, run } = useAction()
 const accountId = ref<number | ''>('')
 const domain = ref('')
 const editing = ref<ClientSchema['SiteView'] | null>(null)
+const installing = ref<ClientSchema['SiteView'] | null>(null)
 const phpVersion = ref('')
+
+function closeInstaller() {
+  installing.value = null
+  void refresh()
+}
 
 function editPhp(site: ClientSchema['SiteView']) {
   editing.value = site
@@ -69,6 +76,7 @@ function remove(site: ClientSchema['SiteView']) {
       <h2 id="sites-title">Sites</h2>
       <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
     </div>
+    <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form v-if="available.length" class="client-surface client-form" @submit.prevent="create">
         <h3>Add a site</h3>
@@ -110,6 +118,11 @@ function remove(site: ClientSchema['SiteView']) {
               <td><div class="actions">
                 <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
                   type="button" :disabled="busy" :aria-label="`Change PHP for ${site.domain}`" @click="editPhp(site)">Change PHP</button>
+                <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
+                  type="button" :disabled="busy || !!installing" :aria-label="`Install app on ${site.domain}`" @click="installing = site">Install app</button>
+                <RouterLink v-if="site.app_install_job_id"
+                  :to="{ name: 'job', params: { id: site.app_install_job_id } }"
+                  :aria-label="`Installation job for ${site.domain}`">Installation job</RouterLink>
                 <button type="button" :disabled="busy || !!editing" :aria-label="`Delete ${site.domain}`" @click="remove(site)">Delete</button>
               </div></td>
             </tr>

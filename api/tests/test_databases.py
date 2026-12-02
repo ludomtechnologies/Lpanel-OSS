@@ -568,11 +568,11 @@ def test_plan_changes_and_rebuild_reconcile_database_logins(
             path = "/api/admin/plans"
             for value in (0, 101):
                 rejected = await client.patch(
-                    f"{path}/1", json={"max_db_user_connections": value}
+                    f"{path}/1", json={"max_db_user_connections": value, "revision": 0}
                 )
                 assert rejected.status_code == 422
             changed = await client.patch(
-                f"{path}/1", json={"max_db_user_connections": 7}
+                f"{path}/1", json={"max_db_user_connections": 7, "revision": 0}
             )
             assert changed.status_code == 200, changed.text
             assert changed.json()["max_db_user_connections"] == 7

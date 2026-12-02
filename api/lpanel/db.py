@@ -119,12 +119,29 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
             for col in schema.get_columns("email_tokens")
         )
     elif revision == "0025":
+        if any(
+            col["name"] == "app_install_credential"
+            for col in schema.get_columns("jobs")
+        ):
+            replacement = "0025c"
+            legacy = True
+        else:
+            legacy = any(
+                index["name"] == "ix_sessions_expires_at"
+                for index in schema.get_indexes("sessions")
+            ) and all(
+                col["name"] != "max_db_user_connections"
+                for col in schema.get_columns("plans")
+            )
+    elif revision == "0026":
+        replacement = "0026b"
         legacy = any(
-            index["name"] == "ix_sessions_expires_at"
-            for index in schema.get_indexes("sessions")
-        ) and all(
-            col["name"] != "max_db_user_connections"
-            for col in schema.get_columns("plans")
+            col["name"] == "laravel_limits" for col in schema.get_columns("plans")
+        )
+    elif revision == "0027":
+        replacement = "0027a"
+        legacy = any(
+            col["name"] == "laravel_revision" for col in schema.get_columns("plans")
         )
     else:
         return

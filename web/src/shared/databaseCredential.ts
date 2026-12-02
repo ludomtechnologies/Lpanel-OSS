@@ -1,21 +1,27 @@
-import { computed, onMounted, onScopeDispose, ref, watch, type Ref } from 'vue'
+import { computed, onMounted, onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import { useSessionStore } from './session'
 import { useToasts } from './toasts'
 
 export function useDatabaseCredential(routeName: string, generatingPassword: Ref<boolean>) {
+  return usePasswordCredential<{ dbUser: string; password: string }>(routeName, generatingPassword, 'database')
+}
+
+export function usePasswordCredential<T extends { password: string }>(
+  routeName: string, generatingPassword: Ref<boolean>, subject: string,
+) {
   const router = useRouter()
   const session = useSessionStore()
   const toast = useToasts()
-  const credential = ref<{ dbUser: string; password: string } | null>(null)
+  const credential = shallowRef<T | null>(null)
   const passwordProtected = computed(() => generatingPassword.value || credential.value !== null)
 
   function allowNavigation() {
     if (!passwordProtected.value) return true
     toast.show(credential.value
-      ? 'Copy the database password and select Done before leaving.'
-      : 'Wait for the database password request to finish before leaving.', 'error')
+      ? `Copy the ${subject} password and select Done before leaving.`
+      : `Wait for the ${subject} password request to finish before leaving.`, 'error')
     return false
   }
 

@@ -510,8 +510,10 @@ Added in M12–M17:
 - [x] **T14.5 Joomla recipe**
   Download the official release package and verify its published SHA-256. Install with the Joomla CLI installer (`php installation/joomla.php install` with site name, admin user, email, password and database parameters), then remove `installation/`. Updates use `php cli/joomla.php core:update` with recoverable file and database rollback and a protected archive verified against official Joomla release metadata. Verify the core schema, requested administrator and removal of `installation/` before publishing a fresh install. Admin passwords are limited to 72 bytes. Managed updates use the recipe engine’s staged tree and durable database recovery record.
 
-- [ ] **T14.6a Install app wizard**
-  Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, password (generated, shown once), with live progress from the job.
+- [x] **T14.6a Install app wizard**
+  Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, a generated password, and live job progress. The same client can retrieve the password once more from the job within its expiration window.
+  Dispatch checks the current owner, hosting account, site, plan and license. The account's current plan supplies memory, CPU and task limits for new Laravel installs.
+  Admin plan edits send only changed fields and the loaded revision. The API rejects stale revisions. An install's committed publication settles its job while staging cleanup continues, and reserved database rows show their pending state.
   *Done when:* component tests with a mocked API client cover the wizard and progress, including failure and rollback display.
 
 - [ ] **T14.6b Installed apps and admin app settings**
@@ -681,6 +683,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+- (from final integration) P3: an intermittent Rust test failure was seen twice during merges (passed on rerun, test not named in the log). Run `cargo test -- --test-threads=1` and with `RUST_TEST_SHUFFLE` to find and fix the flaky test.
 - (from recipes merge review) P3: database/temporary.rs recover_revocation holds the configuration lock while revoking temporary MariaDB logins (bounded by its deadline, downgrade recovery only); move the SQL work outside the lock.
 - (from T14.4 fix) P3: the manual hosted-config rebuild can prune a stale vhost while its Laravel queue worker stays active; stop the worker in that path.
 
@@ -1060,3 +1063,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T12.2 review, for T6.7) Confirmation is rate-limited by IP and email, and token redemption is serialized before hashing (resolved in T6.7 follow-up).
 
 - (from H5 security review) P3 — Show the last database quota check time in the admin directory when displaying cached quota status. (Resolved in H5.)
+- (from T14.6a review, resolved in T14.6a) P3 — Make the generated app administrator password recoverable on retry when the original queue response is lost. Tie the credential handoff to the original request.
+- (from T14.6a review, resolved in T14.6a) P3 — Preserve the sanitized install failure reason through reconciliation so a confirmed absent install can report the original timeout or configuration failure.
