@@ -98,7 +98,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0025\n"
+    assert heads.stdout == "0026\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -156,6 +156,35 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
     assert current.stdout == heads.stdout
 
 
+@pytest.mark.parametrize("lane_revision", ["0025", "0025a"])
+def test_migrate_from_either_0025_schema(db_path: Path, lane_revision: str) -> None:
+    db_url = f"sqlite:///{db_path}"
+    with db.create_db_engine(db_url, mode="rwc").begin() as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, lane_revision)
+        if lane_revision == "0025a":
+            connection.exec_driver_sql(
+                "UPDATE alembic_version SET version_num = '0025'"
+            )
+        connection.exec_driver_sql(
+            "INSERT INTO jobs (kind, params) VALUES ('test', '{}')"
+        )
+
+    for _ in range(2):
+        assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
+    assert db.current_revision(db_url) == "0026"
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT kind FROM jobs").fetchall() == [("test",)]
+        assert "max_db_user_connections" in {
+            row[1] for row in connection.execute("PRAGMA table_info(plans)")
+        }
+        for table in ("sessions", "email_tokens"):
+            assert f"ix_{table}_expires_at" in {
+                row[1] for row in connection.execute(f"PRAGMA index_list({table})")
+            }
+
+
 def test_failed_migration_rolls_back_schema_changes(db_path: Path) -> None:
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.execute("CREATE TABLE plans (id INTEGER PRIMARY KEY)")
@@ -206,7 +235,7 @@ def test_migrate_backfills_provisioned_disk_from_completed_receipts(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update FROM phpmyadmin_update WHERE id = 1"
@@ -231,7 +260,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -267,7 +296,7 @@ def test_migrate_from_legacy_panel_settings_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT value FROM settings WHERE key = 'signups_open'"
@@ -294,7 +323,7 @@ def test_migrate_phpmyadmin_signon_and_schedule_lanes(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM phpmyadmin_tokens"
@@ -314,7 +343,7 @@ def test_migrate_from_legacy_client_resources_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         tables = {
             name
@@ -338,7 +367,7 @@ def test_migrate_from_legacy_rebuild_dispatch_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT boot_id, deadline_ns FROM rebuild_dispatch WHERE id = 1"
@@ -379,7 +408,7 @@ def test_migrate_from_legacy_phpmyadmin_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update, next_check_at FROM phpmyadmin_update WHERE id = 1"
@@ -424,7 +453,7 @@ def test_migrate_from_legacy_signup_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("""
             SELECT provision_error, json_extract(plan_snapshot, '$.slug'), upgrade_account_id
@@ -460,7 +489,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0025"
+    assert db.current_revision(db_url) == "0026"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
@@ -528,6 +557,27 @@ def test_admin_create_requires_stdin_password(db_path: Path) -> None:
         assert connection.execute("SELECT count(*) FROM users").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("length", [11, 129])
+def test_admin_password_setters_reject_out_of_range_lengths(
+    db_path: Path, length: int
+) -> None:
+    assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
+    args = ["--username", "Admin", "--password-stdin"]
+    invalid = "x" * length + "\n"
+    rejected = runner.invoke(cli.app, ["admin", "create", *args], input=invalid)
+    assert rejected.exit_code == 1
+    assert "12 to 128 characters" in rejected.stderr
+    assert (
+        runner.invoke(
+            cli.app, ["admin", "create", *args], input="old-password\n"
+        ).exit_code
+        == 0
+    )
+    rejected = runner.invoke(cli.app, ["admin", "reset-password", *args], input=invalid)
+    assert rejected.exit_code == 1
+    assert "12 to 128 characters" in rejected.stderr
+
+
 def test_admin_reset_password_revokes_credentials_under_restriction(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -538,6 +588,15 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
 
     expires = datetime.now() + timedelta(hours=1)
     with closing(sqlite3.connect(db_path)) as connection, connection:
+        identity = auth.token_hash("admin")
+        connection.executemany(
+            "INSERT INTO auth_attempts (scope, subject, attempted_at) VALUES (?, ?, ?)",
+            [
+                ("admin:login:identity", identity, expires.isoformat()),
+                (f"admin:login:pair:{identity}", "192.0.2.1", expires.isoformat()),
+                ("admin:login:ip", "192.0.2.1", expires.isoformat()),
+            ],
+        )
         connection.execute(
             "INSERT INTO sessions"
             " (user_id, token_hash, csrf_token, ip, user_agent, expires_at)"
@@ -580,6 +639,9 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
             "SELECT password_hash FROM users WHERE role = 'client'"
         ).fetchone() == ("untouched",)
         assert connection.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert connection.execute("SELECT scope FROM auth_attempts").fetchall() == [
+            ("admin:login:ip",)
+        ]
         assert connection.execute(
             "SELECT kind, used_at IS NOT NULL FROM email_tokens ORDER BY kind"
         ).fetchall() == [("reset", 1), ("verify", 0)]

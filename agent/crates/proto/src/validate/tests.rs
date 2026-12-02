@@ -78,6 +78,7 @@ fn domains_normalize_case_and_idna() {
         ("XN--BCHER-KVA.EXAMPLE", "xn--bcher-kva.example"),
         ("faß.example", "xn--fa-hia.example"),
         ("A--B.c", "a--b.c"),
+        ("ab--cd.example.test", "ab--cd.example.test"),
         ("1.example", "1.example"),
         ("example.123", "example.123"),
     ] {

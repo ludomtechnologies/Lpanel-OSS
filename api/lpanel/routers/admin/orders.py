@@ -3,12 +3,12 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import Order, User
-from lpanel.routers.admin.pagination import BeforeId, page
+from lpanel.routers.admin.pagination import PAGE_SIZE, BeforeId, page
 from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
     Agent,
@@ -75,19 +75,33 @@ def order_errors() -> Iterator[None]:
 
 @router.get(
     "",
-    responses={200: {"headers": {NEXT_CURSOR_HEADER: {"schema": {"type": "string"}}}}},
+    responses={
+        200: {
+            "headers": {
+                header: {
+                    "description": "Pass this value as before_id to get the next page.",
+                    "schema": {"type": "string"},
+                }
+                for header in (NEXT_CURSOR_HEADER, "X-Next-Cursor")
+            }
+        }
+    },
 )
 def list_orders(
-    db: Db, response: Response, before_id: BeforeId | None = None
+    db: Db,
+    response: Response,
+    before_id: BeforeId | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = PAGE_SIZE,
 ) -> list[OrderView]:
     def order_view(order: Order) -> OrderView:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
         return view
 
-    result = page(db, select(Order), Order.id, before_id, order_view)
+    result = page(db, select(Order), Order.id, before_id, order_view, limit=limit)
     if result.next_before_id is not None:
         response.headers[NEXT_CURSOR_HEADER] = result.next_before_id
+        response.headers["X-Next-Cursor"] = result.next_before_id
     return result.items
 
 

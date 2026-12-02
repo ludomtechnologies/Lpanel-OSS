@@ -1983,6 +1983,8 @@ export interface components {
         PhpMyAdminLaunch: {
             /** Token */
             token: string;
+            /** Url */
+            url: string;
         };
         /** PhpMyAdminSettings */
         PhpMyAdminSettings: {
@@ -3145,6 +3147,7 @@ export interface operations {
         parameters: {
             query?: {
                 before_id?: (number | string) | null;
+                limit?: number;
             };
             header?: never;
             path?: never;
@@ -3155,7 +3158,10 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description Pass this value as before_id to get the next page. */
                     "X-Next-Before-Id"?: string;
+                    /** @description Pass this value as before_id to get the next page. */
+                    "X-Next-Cursor"?: string;
                     [name: string]: unknown;
                 };
                 content: {

@@ -8,7 +8,12 @@ from lpanel.db import create_db_engine, write_transaction
 from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services.audit import audit
-from lpanel.services.auth import password_hasher, replace_password, utcnow
+from lpanel.services.auth import (
+    password_hasher,
+    replace_password,
+    utcnow,
+    validate_new_password,
+)
 from lpanel.services.mailer import MailError, mailbox_address
 
 
@@ -19,8 +24,7 @@ def _admin_username(username: str) -> str:
 
 
 def _hash_password(password: str) -> str:
-    if not 1 <= len(password) <= 1024:
-        raise ValueError("The password must contain between 1 and 1024 characters.")
+    validate_new_password(password)
     return password_hasher.hash(password)
 
 

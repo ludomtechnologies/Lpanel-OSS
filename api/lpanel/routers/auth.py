@@ -17,11 +17,20 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.services import auth, orders
-from lpanel.services.auth import EmailPurpose, Role
+from lpanel.services.auth import (
+    MAX_NEW_PASSWORD_LENGTH,
+    MIN_NEW_PASSWORD_LENGTH,
+    EmailPurpose,
+    Role,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 AuthHost = Annotated[Role, Depends(require_auth_host)]
 CsrfCheck = Depends(require_csrf)
+NewPassword = Annotated[
+    SecretStr,
+    Field(min_length=MIN_NEW_PASSWORD_LENGTH, max_length=MAX_NEW_PASSWORD_LENGTH),
+]
 
 
 class UserView(BaseModel):
@@ -57,11 +66,11 @@ class TokenRequest(BaseModel):
 
 
 class PasswordResetRequest(TokenRequest):
-    password: SecretStr = Field(min_length=1, max_length=1024)
+    password: NewPassword
 
 
 class VerifyEmailRequest(TokenRequest):
-    password: SecretStr | None = Field(default=None, min_length=1, max_length=1024)
+    password: NewPassword | None = None
     signup: bool = False
 
 
@@ -104,13 +113,21 @@ def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfRe
     return CsrfResponse(csrf_token=token)
 
 
-@router.post("/login", dependencies=[CsrfCheck])
-def login(
-    data: LoginRequest, request: Request, response: Response, role: AuthHost, db: Db
+async def login_role(request: Request) -> Role:
+    require_csrf(request)
+    return require_auth_host(request)
+
+
+@router.post("/login")
+async def login(
+    data: LoginRequest,
+    request: Request,
+    response: Response,
+    role: Annotated[Role, Depends(login_role)],
 ) -> LoginResponse:
     try:
-        result = auth.login(
-            db,
+        result = await auth.login(
+            request.app.state.db,
             role,
             data.identifier,
             data.password.get_secret_value(),

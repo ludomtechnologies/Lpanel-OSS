@@ -11,7 +11,7 @@ import secrets
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -415,6 +415,8 @@ async def run_schedule(engine: Engine, stop: asyncio.Event) -> None:
 
 TOKEN_LIFETIME = timedelta(seconds=30)
 TOKEN_PATTERN = r"^[A-Za-z0-9_-]{43}\.[a-f0-9]{64}$"
+ADMIN_GRANT_COOKIE = "__Secure-lpanel-pma-admin"
+ADMIN_GRANT_PATTERN = r"([1-9][0-9]{0,18})\.([0-9]{1,12})\.([a-f0-9]{64})"
 PROVISION_TIMEOUT = 8
 LAUNCH_LIMIT = 6
 DATABASE_LAUNCH_LIMIT = 12
@@ -434,6 +436,70 @@ def _token_proof(session: LoginSession, nonce: str) -> str:
     return hmac.digest(
         session_binding(session).encode(), nonce.encode(), "sha256"
     ).hex()
+
+
+def _admin_grant(session: LoginSession, expiry: int) -> str:
+    payload = f"{session.id}.{expiry}"
+    proof = hmac.digest(
+        session.token_hash.encode(), f"phpmyadmin-admin:{payload}".encode(), "sha256"
+    ).hex()
+    return f"{payload}.{proof}"
+
+
+def admin_grant_session(db: Session, grant: str) -> LoginSession | None:
+    parsed = re.fullmatch(ADMIN_GRANT_PATTERN, grant)
+    if parsed is None:
+        return None
+    session_id, expiry = int(parsed[1]), int(parsed[2])
+    now = utcnow()
+    if session_id > 2**63 - 1 or expiry <= now.replace(tzinfo=UTC).timestamp():
+        return None
+    with db.begin():
+        session = db.scalar(
+            select(LoginSession)
+            .join(User)
+            .where(
+                LoginSession.id == session_id,
+                LoginSession.expires_at > now,
+                User.role == "admin",
+                User.status == "active",
+            )
+        )
+    if session is None or not hmac.compare_digest(grant, _admin_grant(session, expiry)):
+        return None
+    return session
+
+
+def _launch_details(db: Session, token: str) -> tuple[int, LoginSession, User]:
+    row = db.execute(
+        select(PhpMyAdminToken.database_id, LoginSession, User)
+        .join(LoginSession, LoginSession.id == PhpMyAdminToken.session_id)
+        .join(User, User.id == LoginSession.user_id)
+        .where(
+            PhpMyAdminToken.token_hash == token_hash(token),
+            PhpMyAdminToken.expires_at > utcnow(),
+            LoginSession.expires_at > utcnow(),
+            User.status == "active",
+        )
+    ).one_or_none()
+    if row is None:
+        raise InvalidToken
+    database_id, session, user = row
+    nonce, _, proof = token.partition(".")
+    if not hmac.compare_digest(proof, _token_proof(session, nonce)):
+        raise InvalidToken
+    return database_id, session, user
+
+
+def admin_launch_session(db: Session, token: str) -> LoginSession | None:
+    if re.fullmatch(TOKEN_PATTERN, token) is None:
+        return None
+    with db.begin():
+        try:
+            _, session, user = _launch_details(db, token)
+        except InvalidToken:
+            return None
+        return session if user.role == "admin" else None
 
 
 class LaunchLimiter:
@@ -489,6 +555,10 @@ class TemporaryLogin(BaseModel):
     password: str
     database: str
     expires_at: int
+
+
+class ExchangeLogin(TemporaryLogin):
+    admin_grant: str | None = None
 
 
 def _available_database(
@@ -557,28 +627,15 @@ def exchange(
     agent: AgentClient,
     database_path: Path,
     token: str,
-) -> TemporaryLogin:
+) -> ExchangeLogin:
     with write_transaction(db):
-        digest = token_hash(token)
-        row = db.execute(
-            select(PhpMyAdminToken.database_id, LoginSession, User)
-            .join(LoginSession, LoginSession.id == PhpMyAdminToken.session_id)
-            .join(User, User.id == LoginSession.user_id)
-            .where(
-                PhpMyAdminToken.token_hash == digest,
-                PhpMyAdminToken.expires_at > utcnow(),
-                LoginSession.expires_at > utcnow(),
-                User.status == "active",
-            )
-        ).one_or_none()
-        if row is None:
-            raise InvalidToken
-        database_id, session, user = row
-        nonce, _, proof = token.partition(".")
-        if not hmac.compare_digest(proof, _token_proof(session, nonce)):
-            raise InvalidToken
+        database_id, session, user = _launch_details(db, token)
         account_id = _available_database(db, database_id, user)[1].id
-        db.execute(delete(PhpMyAdminToken).where(PhpMyAdminToken.token_hash == digest))
+        db.execute(
+            delete(PhpMyAdminToken).where(
+                PhpMyAdminToken.token_hash == token_hash(token)
+            )
+        )
         audit(
             db,
             "db.phpmyadmin.exchange",
@@ -640,4 +697,9 @@ def exchange(
         or not re.fullmatch(r"[a-f0-9]{32}", login.password)
     ):
         raise AgentProtocolError("Agent did not return a valid database login.")
-    return login
+    return ExchangeLogin(
+        **login.model_dump(),
+        admin_grant=_admin_grant(session, login.expires_at)
+        if user.role == "admin"
+        else None,
+    )

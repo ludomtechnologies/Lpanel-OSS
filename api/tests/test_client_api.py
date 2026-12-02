@@ -183,9 +183,8 @@ def test_phpmyadmin_auth_uses_the_authenticated_user_across_sessions(
                 )
     with TestClient(app, base_url="https://admin.example.test") as browser:
         response = browser.get(endpoint, headers=headers("admin"))
-        assert response.status_code == (204 if internal else 403)
-        if internal:
-            assert response.headers["X-Lpanel-Pma-User"] == "3"
+        assert response.status_code == 403
+        assert user_header not in response.headers
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -576,6 +575,13 @@ def test_profile_and_password_require_csrf_and_change_only_the_caller(
         ).status_code
         == 422
     )
+    for new_password in ("a" * 11, "a" * 129):
+        assert (
+            browser.post(
+                password, json={**body, "new_password": new_password}, headers=headers()
+            ).status_code
+            == 422
+        )
     assert (
         browser.patch(profile, json={"name": "  "}, headers=headers()).status_code
         == 422

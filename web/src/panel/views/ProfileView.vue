@@ -6,7 +6,7 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
-import { MAX_PASSWORD_LENGTH } from '../../shared/validation'
+import { MAX_PASSWORD_LENGTH, validateNewPassword } from '../../shared/validation'
 import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
@@ -80,11 +80,13 @@ function savePassword() {
     passwordError.value = 'Enter the same new password in both fields.'
     return
   }
-  if (!currentPassword.value || !newPassword.value) return
-  if ([...currentPassword.value].length > MAX_PASSWORD_LENGTH || [...newPassword.value].length > MAX_PASSWORD_LENGTH) {
-    passwordError.value = 'Use 1,024 characters or fewer for each password.'
+  if (!currentPassword.value) return
+  if ([...currentPassword.value].length > MAX_PASSWORD_LENGTH) {
+    passwordError.value = 'Use 1,024 characters or fewer for your current password.'
     return
   }
+  passwordError.value = validateNewPassword(newPassword.value)
+  if (passwordError.value) return
   const body = { current_password: currentPassword.value, new_password: newPassword.value }
   save(async (loaded, signal) => {
     await api.changePassword(body, loaded.csrf_token, signal)

@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, monotonic_ns, sleep
 
 import pytest
@@ -152,6 +152,47 @@ def signup_headers(browser: TestClient) -> dict[str, str]:
     return {CSRF_HEADER: response.json()["csrf_token"]}
 
 
+def test_signup_mail_cap_is_global_and_counts_in_flight_mail(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, landing, _ = panel
+    monkeypatch.setattr(mailer, "SIGNUP_QUEUE_LIMIT", 2)
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    with Session(app.state.db) as db, db.begin():
+        db.scalars(select(OutboxEmail)).one().status = "sending"
+
+    async def concurrent_signups() -> list[int]:
+        async def signup(i: int) -> int:
+            peer = TestClient(app, base_url=LANDING, client=(f"192.0.2.{i}", 50000))
+            response = await asyncio.to_thread(
+                peer.post,
+                SIGNUP,
+                json={**SIGNUP_DATA, "email": f"extra{i}@example.net"},
+                headers=signup_headers(peer),
+            )
+            return response.status_code
+
+        return sorted(await asyncio.gather(signup(2), signup(3)))
+
+    assert asyncio.run(concurrent_signups()) == [202, 429]
+    with Session(app.state.db) as db, db.begin():
+        mail = db.scalars(select(OutboxEmail).order_by(OutboxEmail.id)).all()
+        assert [item.status for item in mail] == ["sending", "queued"]
+        assert len(db.scalars(select(PendingSignup)).all()) == 2
+        mail[0].status = "sent"
+    response = landing.post(
+        SIGNUP,
+        json={**SIGNUP_DATA, "email": "next@example.net"},
+        headers=signup_headers(landing),
+    )
+    assert response.status_code == 202
+
+
 def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
     app, landing, admin = panel
     headers = signup_headers(landing)
@@ -212,7 +253,7 @@ def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
 
 
 def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
-    app, landing, _ = panel
+    app, landing, admin = panel
     headers = signup_headers(landing)
     app.state.license.dev = False
 
@@ -236,6 +277,49 @@ def test_open_signup_rejects_a_restricted_license(panel: TYPE_PANEL) -> None:
     app.state.license.dev = True
     assert signup_headers(landing) == headers
     assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 202
+    (token,) = verification_tokens(app)
+    client, csrf = confirmation_client(app)
+    app.state.license.dev = False
+    confirmation = redeem(client, csrf, token)
+    assert confirmation.status_code == 402
+    assert confirmation.json()["code"] == "license_restricted"
+    assert admin.get(ORDERS).json() == []
+
+    app.state.license.dev = True
+    assert redeem(client, csrf, token).status_code == 204
+    (order,) = admin.get(ORDERS).json()
+    app.state.license.dev = False
+    approval = admin.post(
+        f"{ORDERS}/{order['id']}/approve", json={"revision": order["revision"]}
+    )
+    assert approval.status_code == 402
+    assert approval.json()["code"] == "license_restricted"
+    assert admin.get(ORDERS).json() == [order]
+
+
+def test_signup_accepts_ascii_dns_labels_with_interior_double_hyphens(
+    panel: TYPE_PANEL,
+) -> None:
+    app, landing, _ = panel
+    headers = signup_headers(landing)
+    for domain in ("xn--a.customer.test", "-ab.customer.test"):
+        assert (
+            landing.post(
+                SIGNUP, json=SIGNUP_DATA | {"primary_domain": domain}, headers=headers
+            ).status_code
+            == 422
+        )
+    response = landing.post(
+        SIGNUP,
+        json=SIGNUP_DATA | {"primary_domain": "AB--CD.customer.test"},
+        headers=headers,
+    )
+    assert response.status_code == 202
+    with Session(app.state.db) as db:
+        assert (
+            db.scalars(select(PendingSignup)).one().primary_domain
+            == "ab--cd.customer.test"
+        )
 
 
 def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> None:
@@ -631,7 +715,7 @@ def test_signup_confirmation_is_rate_limited(panel: TYPE_PANEL, bucket: str) -> 
             assert response.status_code == (400 if bucket == "ip" else 409)
 
 
-def test_signup_serializes_token_consumption_before_hashing(
+def test_signup_hashes_without_the_write_lock_and_rechecks_replaced_token(
     panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, landing, admin = panel
@@ -643,7 +727,6 @@ def test_signup_serializes_token_consumption_before_hashing(
     )
     (token,) = verification_tokens(app)
     first, first_csrf = confirmation_client(app)
-    second, second_csrf = confirmation_client(app, "192.0.2.6")
     hashing = Event()
     release = Event()
     passwords: list[str] = []
@@ -658,26 +741,79 @@ def test_signup_serializes_token_consumption_before_hashing(
 
     monkeypatch.setattr(auth, "password_hasher", RecordingHasher())
 
-    async def race() -> list[int]:
-        winner = asyncio.create_task(
+    async def race() -> int:
+        confirmation = asyncio.create_task(
             asyncio.to_thread(redeem, first, first_csrf, token)
         )
         assert await asyncio.to_thread(hashing.wait, 5)
-        loser = asyncio.create_task(
-            asyncio.to_thread(redeem, second, second_csrf, token)
-        )
         try:
-            await asyncio.sleep(0.05)
+            replacement = await asyncio.wait_for(
+                asyncio.to_thread(
+                    landing.post,
+                    SIGNUP,
+                    json={**SIGNUP_DATA, "name": "Replacement"},
+                    headers=signup_headers(landing),
+                ),
+                timeout=2,
+            )
+            assert replacement.status_code == 202
         finally:
             release.set()
-        return [
-            response.status_code for response in await asyncio.gather(winner, loser)
-        ]
+        return (await confirmation).status_code
 
-    assert asyncio.run(race()) == [204, 400]
+    assert asyncio.run(race()) == 400
     assert passwords == [OWNER_PASSWORD]
+    assert admin.get(ORDERS).json() == []
+    _, replacement_token = verification_tokens(app)
+    for length in (11, 129):
+        rejected = first.post(
+            "/api/auth/verify-email",
+            headers=first_csrf,
+            json={"token": replacement_token, "password": "x" * length, "signup": True},
+        )
+        assert rejected.status_code == 422
+    assert passwords == [OWNER_PASSWORD]
+    second, second_csrf = confirmation_client(app, "192.0.2.6")
+    assert redeem(second, second_csrf, replacement_token).status_code == 204
     (order,) = admin.get(ORDERS).json()
     assert order["confirmed_at"]
+
+
+def test_concurrent_signup_confirmations_consume_the_token_once(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, landing, admin = panel
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    (token,) = verification_tokens(app)
+    first, first_csrf = confirmation_client(app)
+    second, second_csrf = confirmation_client(app, "192.0.2.6")
+    hashing = Barrier(2)
+    hasher = auth.password_hasher
+
+    class ConcurrentHasher:
+        def hash(self, password: str) -> str:
+            hashing.wait(timeout=5)
+            return hasher.hash(password)
+
+    monkeypatch.setattr(auth, "password_hasher", ConcurrentHasher())
+
+    async def redeem_concurrently() -> list[int]:
+        responses = await asyncio.gather(
+            asyncio.to_thread(redeem, first, first_csrf, token),
+            asyncio.to_thread(redeem, second, second_csrf, token),
+        )
+        return sorted(response.status_code for response in responses)
+
+    assert asyncio.run(redeem_concurrently()) == [204, 400]
+    (order,) = admin.get(ORDERS).json()
+    assert order["confirmed_at"]
+    with Session(app.state.db) as db:
+        assert db.scalars(select(PendingSignup)).all() == []
 
 
 def test_pending_signup_expires_on_a_timer(
@@ -761,6 +897,86 @@ def test_admin_orders_page_is_bounded_and_uses_the_last_id(panel: TYPE_PANEL) ->
     rest = admin.get(ORDERS, params={"before_id": before_id})
     assert [row["id"] for row in rest.json()] == [first_id + 1, first_id]
     assert "X-Next-Before-Id" not in rest.headers
+
+
+def test_admin_orders_use_a_bounded_cursor(panel: TYPE_PANEL) -> None:
+    app, _, admin = panel
+    first_id = seed_legacy_order(app, verified=True)
+    with Session(app.state.db) as db, db.begin():
+        original = db.get_one(Order, first_id)
+        for _ in range(2):
+            db.add(
+                Order(
+                    user_id=original.user_id,
+                    plan_id=original.plan_id,
+                    plan_snapshot=original.plan_snapshot,
+                    primary_domain=original.primary_domain,
+                )
+            )
+    first = admin.get(ORDERS, params={"limit": 2})
+    first_ids = [row["id"] for row in first.json()]
+    assert first_ids == [first_id + 2, first_id + 1]
+    assert first.headers["x-next-cursor"] == str(first_ids[-1])
+    with Session(app.state.db) as db, db.begin():
+        original = db.get_one(Order, first_id)
+        db.add(
+            Order(
+                user_id=original.user_id,
+                plan_id=original.plan_id,
+                plan_snapshot=original.plan_snapshot,
+                primary_domain=original.primary_domain,
+            )
+        )
+    older = admin.get(
+        ORDERS, params={"before_id": first.headers["x-next-cursor"], "limit": 2}
+    )
+    assert [row["id"] for row in older.json()] == [first_id]
+    assert "x-next-cursor" not in older.headers
+    assert admin.get(ORDERS, params={"limit": 101}).status_code == 422
+    assert admin.get(ORDERS, params={"before_id": 0}).status_code == 422
+
+
+@pytest.mark.parametrize("disk_mb", [0, 2**32])
+def test_replacement_order_rejects_out_of_range_disk_quota(
+    panel: TYPE_PANEL, disk_mb: int
+) -> None:
+    app, landing, _ = panel
+    order_id = seed_legacy_order(app, verified=True)
+    with Session(app.state.db) as db, db.begin():
+        order = db.get_one(Order, order_id)
+        order.status = "rejected"
+        user = db.get_one(User, order.user_id)
+        user.password_hash = auth.password_hasher.hash(OWNER_PASSWORD)
+        plan = db.scalars(select(Plan)).one()
+        plan.disk_mb = disk_mb
+    plan = landing.get(f"/api/public/plans/{SIGNUP_DATA['plan_slug']}").json()
+    client, csrf = confirmation_client(app)
+    login = client.post(
+        "/api/auth/login",
+        json={"identifier": SIGNUP_DATA["email"], "password": OWNER_PASSWORD},
+        headers=csrf,
+    )
+    assert login.status_code == 200
+    options = client.get("/api/client/upgrade-options").json()
+    assert options["replacement"]["plans"] == []
+    path = "/api/client/orders/replacement"
+    data = {
+        "rejected_order_id": order_id,
+        "plan_slug": plan["slug"],
+        "plan_revision": plan["signup_revision"],
+        "primary_domain": "replacement.customer.test",
+    }
+    headers = {CSRF_HEADER: login.json()["csrf_token"]}
+    app.state.license.dev = False
+    blocked = client.post(path, json=data, headers=headers)
+    assert blocked.status_code == 402
+    assert blocked.json()["code"] == "license_restricted"
+    app.state.license.dev = True
+    response = client.post(path, json=data, headers=headers)
+    assert response.status_code == 409
+    assert "disk quota" in response.json()["detail"]
+    with Session(app.state.db) as db:
+        assert db.scalars(select(Order.id)).all() == [order_id]
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject"])

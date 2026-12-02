@@ -19,6 +19,7 @@ from lpanel.routers import admin, auth, client, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import mailer, orders, phpmyadmin, ssl, wordpress
+from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
 from lpanel.services.phpmyadmin import LaunchLimiter
 
@@ -79,6 +80,7 @@ def create_app(
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
+        credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         phpmyadmin_schedule = asyncio.create_task(phpmyadmin.run_schedule(engine, stop))
         try:
             yield
@@ -95,7 +97,11 @@ def create_app(
                     raise
             finally:
                 await asyncio.gather(
-                    mail_worker, license_worker, signup_cleanup, phpmyadmin_schedule
+                    mail_worker,
+                    license_worker,
+                    signup_cleanup,
+                    credential_cleanup,
+                    phpmyadmin_schedule,
                 )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)

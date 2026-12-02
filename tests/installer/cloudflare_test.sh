@@ -383,6 +383,10 @@ for vhost in admin panel landing mail account; do
     grep -q phpmyadmin "$NGINX_DIR/lpanel-$vhost.conf"; then exit 1; fi
 done
 panel_conf="$NGINX_DIR/lpanel-panel.conf"
+admin_conf="$NGINX_DIR/lpanel-admin.conf"
+grep -Fxq '    location = /phpmyadmin { return 404; }' "$admin_conf"
+grep -Fxq '    location ^~ /phpmyadmin/ { return 404; }' "$admin_conf"
+if grep -Eq 'lpanel-signon|fastcgi_pass|auth_request /_lpanel_phpmyadmin_auth' "$admin_conf"; then exit 1; fi
 grep -Fq 'location ^~ /phpmyadmin/' "$panel_conf"
 default_tls="$(sed -n '/listen 443 ssl http2 default_server;/,/^}$/p' "$default_conf")"
 grep -Fxq '    ssl_protocols TLSv1.2 TLSv1.3;' <<<"$default_tls"
@@ -404,24 +408,31 @@ grep -Fxq '    ~^/phpmyadmin(?:/|$) same-origin;' "$default_conf"
 grep -Fq "lpanel-signon.php $PREFIX/current/packaging/phpmyadmin/signon.php;" "$panel_conf"
 for role in panel admin; do
   grep -Fxq "    access_log /var/log/nginx/lpanel-$role.access.log lpanel_panel;" "$NGINX_DIR/lpanel-$role.conf"
-  grep -Fxq '    add_header Referrer-Policy "$lpanel_panel_referrer_policy" always;' "$NGINX_DIR/lpanel-$role.conf"
   grep -Fxq '    location ^~ /api/internal/phpmyadmin/ { return 404; }' "$NGINX_DIR/lpanel-$role.conf"
-  grep -Fxq '            auth_request /_lpanel_phpmyadmin_auth;' "$NGINX_DIR/lpanel-$role.conf"
-  grep -Fxq '        access_by_lua_block {' "$NGINX_DIR/lpanel-$role.conf"
+  grep -Fxq '    add_header X-Frame-Options "DENY" always;' "$NGINX_DIR/lpanel-$role.conf"
+done
+grep -Fxq '    add_header Referrer-Policy "$lpanel_panel_referrer_policy" always;' "$panel_conf"
+grep -Fxq '    add_header Content-Security-Policy "$lpanel_client_csp" always;' "$panel_conf"
+for csp_conf in "$admin_conf" "$default_conf"; do
+  grep -Fq "default-src 'none'; script-src 'self'; style-src 'self';" "$csp_conf"
+  grep -Fq "frame-ancestors 'none'" "$csp_conf"
 done
 auth_location="$(sed -n '/^    location = \/_lpanel_phpmyadmin_auth {$/,/^    }$/p' "$panel_conf")"
 for directive in \
   'internal;' 'proxy_pass http://unix:/run/lpanel-api/proxy.sock:/api/internal/phpmyadmin/session;' \
   'proxy_method GET;' 'proxy_pass_request_body off;' 'proxy_cache off;' \
-  'proxy_set_header Host $host;' 'proxy_set_header Cookie $http_cookie;' 'proxy_set_header X-Real-IP $remote_addr;'; do
+  'proxy_set_header Host $host;' 'proxy_set_header Cookie $http_cookie;' 'proxy_set_header X-Real-IP $remote_addr;' \
+  'proxy_set_header X-Lpanel-Pma-Entry $pma_entry;' 'proxy_set_header X-Lpanel-Pma-Launch $lpanel_pma_launch;'; do
   grep -Fxq "        $directive" <<<"$auth_location"
 done
 php_location="$(sed -n '/^        location .*?<pma_script>/,/^        }$/p' "$panel_conf")"
 grep -Fq 'index\.php|url\.php|js/messages\.php|lpanel-signon\.php' <<<"$php_location"
 for directive in \
   'set $pma_entry $pma_script;' 'satisfy all;' 'auth_request /_lpanel_phpmyadmin_auth;' \
+  'set $lpanel_pma_launch $arg_t;' \
   'auth_request_set $lpanel_pma_session $upstream_http_x_lpanel_pma_session;' \
   'auth_request_set $lpanel_pma_user $upstream_http_x_lpanel_pma_user;' \
+  'auth_request_set $lpanel_pma_admin_launch $upstream_http_x_lpanel_pma_admin_launch;' \
   'error_page 401 403 = @lpanel_phpmyadmin_denied;' \
   'try_files "" @lpanel_phpmyadmin_authorized;'; do
   grep -Fxq "            $directive" <<<"$php_location"
@@ -449,6 +460,7 @@ for directive in \
   'client_body_timeout 15s;' 'satisfy all;' 'lua_need_request_body off;' 'access_by_lua_block {' \
   'fastcgi_param SCRIPT_FILENAME $lpanel_pma_filename;' \
   'fastcgi_param LPANEL_PMA_SESSION $lpanel_pma_session;' \
+  'fastcgi_param LPANEL_PMA_ADMIN_LAUNCH $lpanel_pma_admin_launch;' \
   'fastcgi_request_buffering on;' 'fastcgi_max_temp_file_size 0;' \
   'fastcgi_hide_header Referrer-Policy;' 'fastcgi_read_timeout 70s;' \
   'fastcgi_pass unix:/run/php/lpanel-pma.sock;'; do
@@ -460,6 +472,7 @@ grep -Fq "json_encode(['token' => \$token]" "$ROOT/packaging/phpmyadmin/signon.p
 if grep -Ei '127\.0\.0\.1|tcp://|Cookie:|X-CSRF-Token|\$_COOKIE|\$_SERVER\[.HTTP_' \
     "$ROOT/packaging/phpmyadmin/signon.php"; then exit 1; fi
 for lua_line in \
+  'string.match(ngx.var.lpanel_pma_user or "", "^%d+$")' \
   'local upload_timeout = 30' 'ngx.sleep(upload_timeout)' \
   'ngx.req.read_body()' 'assert(ngx.thread.kill(timer))' 'if ngx.now() >= deadline then'; do
   grep -Fq "$lua_line" <<<"$authorized_location"

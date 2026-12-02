@@ -239,6 +239,10 @@ security_headers() {
 EOF
 }
 
+panel_csp() {
+  printf '%s' "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+}
+
 proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY_SETTINGS]
   local upstream="${2:-$API}" forwarded_for='$proxy_add_x_forwarded_for'
   if [[ "$upstream" == unix:* ]]; then
@@ -296,6 +300,10 @@ map \$uri \$lpanel_panel_referrer_policy {
     default strict-origin-when-cross-origin;
     /phpmyadmin/lpanel-signon.php no-referrer;
     ~^/phpmyadmin(?:/|\$) same-origin;
+}
+map \$uri \$lpanel_client_csp {
+    default "$(panel_csp)";
+    ~^/phpmyadmin(?:/|\$) "";
 }
 map \$server_name \$lpanel_pma_service { default phpmyadmin; }
 limit_req_zone \$binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;
@@ -372,6 +380,7 @@ server {
     server_name $PANEL;
 $(tls_block "$c" "$k")
 $(security_headers '$lpanel_panel_referrer_policy')
+    add_header Content-Security-Policy "\$lpanel_client_csp" always;
     root $PREFIX/current/web/panel;
     index index.html;
     client_max_body_size 256m;
@@ -417,6 +426,8 @@ phpmyadmin_locations() {
         proxy_cache off;
         proxy_set_header Content-Length "";
         proxy_set_header Cookie \$http_cookie;
+        proxy_set_header X-Lpanel-Pma-Entry \$pma_entry;
+        proxy_set_header X-Lpanel-Pma-Launch \$lpanel_pma_launch;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
@@ -433,12 +444,14 @@ EOF
         location ~ ^/phpmyadmin/(?<pma_script>index\.php|url\.php|js/messages\.php|lpanel-signon\.php)$ {
             error_log /dev/null crit;
             set $pma_entry $pma_script;
+            set $lpanel_pma_launch $arg_t;
             satisfy all;
             auth_request /_lpanel_phpmyadmin_auth;
             auth_request_set $lpanel_pma_session $upstream_http_x_lpanel_pma_session;
 EOF
   printf '            auth_request_set $lpanel_pma_user $upstream_http_%s;\n' "$user_header"
   cat <<'EOF'
+            auth_request_set $lpanel_pma_admin_launch $upstream_http_x_lpanel_pma_admin_launch;
             error_page 401 403 = @lpanel_phpmyadmin_denied;
             client_max_body_size 16m;
             # try_files runs after auth_request. A named location preserves the method and body.
@@ -511,6 +524,7 @@ EOF
         fastcgi_param SCRIPT_FILENAME $lpanel_pma_filename;
         fastcgi_param HTTP_PROXY "";
         fastcgi_param LPANEL_PMA_SESSION $lpanel_pma_session;
+        fastcgi_param LPANEL_PMA_ADMIN_LAUNCH $lpanel_pma_admin_launch;
         fastcgi_param LPANEL_PMA_HOST $host;
 EOF
   if [[ $2 == 0 ]]; then
@@ -550,7 +564,8 @@ server {
     listen [::]:443 ssl http2;
     server_name $ADMIN;
 $(tls_block "$c" "$k")
-$(security_headers '$lpanel_panel_referrer_policy')
+$(security_headers)
+    add_header Content-Security-Policy "$(panel_csp)" always;
     add_header X-Robots-Tag "noindex, nofollow" always;
     root $PREFIX/current/web/admin;
     index index.html;
@@ -563,7 +578,9 @@ $(auth_proxy)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)
-$(phpmyadmin_locations "$1" "$2")
+    location ^~ /api/internal/phpmyadmin/ { return 404; }
+    location = /phpmyadmin { return 404; }
+    location ^~ /phpmyadmin/ { return 404; }
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF
@@ -1303,7 +1320,7 @@ cmd_render() (
   render_panel "$pma_upload_deadline" "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
   render_landing >"$stage/lpanel-landing.conf" || return 1
   render_mail    >"$stage/lpanel-mail.conf" || return 1
-  if [[ -n "$ADMIN" ]]; then render_admin "$pma_upload_deadline" "$legacy_pma" >"$stage/lpanel-admin.conf" || return 1; fi
+  if [[ -n "$ADMIN" ]]; then render_admin >"$stage/lpanel-admin.conf" || return 1; fi
   if [[ -n "$ACCOUNT" ]]; then render_account >"$stage/lpanel-account.conf" || return 1; fi
   if ranges="$(cloudflare_cidrs "$CF_CACHE")"; then
     printf '%s\n' "$ranges" >"$stage/ips" || return 1

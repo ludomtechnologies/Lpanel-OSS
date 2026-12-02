@@ -26,11 +26,15 @@ def page[Row: Identified, T: BaseModel](
     id_column: InstrumentedAttribute[int],
     before_id: int | None,
     view: Callable[[Row], T],
+    *,
+    limit: int | None = None,
 ) -> Page[T]:
+    if limit is None:
+        limit = PAGE_SIZE
     if before_id is not None:
         query = query.where(id_column < before_id)
-    rows = list(db.scalars(query.order_by(id_column.desc()).limit(PAGE_SIZE + 1)))
+    rows = list(db.scalars(query.order_by(id_column.desc()).limit(limit + 1)))
     return Page[T](
-        items=[view(row) for row in rows[:PAGE_SIZE]],
-        next_before_id=str(rows[PAGE_SIZE - 1].id) if len(rows) > PAGE_SIZE else None,
+        items=[view(row) for row in rows[:limit]],
+        next_before_id=str(rows[limit - 1].id) if len(rows) > limit else None,
     )

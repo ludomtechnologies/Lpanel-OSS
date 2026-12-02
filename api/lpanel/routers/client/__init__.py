@@ -3,7 +3,12 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
-from lpanel.routers.auth import UserView, password_hash_busy, too_many_attempts
+from lpanel.routers.auth import (
+    NewPassword,
+    UserView,
+    password_hash_busy,
+    too_many_attempts,
+)
 from lpanel.routers.client import orders, resources, wordpress
 from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
 from lpanel.routers.jobs import JobId, JobView
@@ -33,7 +38,7 @@ class ClientPasswordChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     current_password: SecretStr = Field(min_length=1, max_length=1024)
-    new_password: SecretStr = Field(min_length=1, max_length=1024)
+    new_password: NewPassword
 
 
 @router.get("/me")

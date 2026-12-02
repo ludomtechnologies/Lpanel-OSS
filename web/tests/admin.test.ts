@@ -401,10 +401,12 @@ const order: AdminSchema['OrderView'] = {
   },
 }
 
-test('the Orders view pages through orders by their last ID', async () => {
+test('the Orders view pages through orders by their last ID and can return to the first page', async () => {
+  const firstPage = () => Response.json([order], { headers: { 'X-Next-Before-Id': '4' } })
   const fetchMock = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([order], { headers: { 'X-Next-Before-Id': '4' } }))
+    .mockResolvedValueOnce(firstPage())
     .mockResolvedValueOnce(Response.json([{ ...order, id: 3, primary_domain: 'older.example.test' }]))
+    .mockResolvedValueOnce(firstPage())
   const app = renderer.createApp(OrdersView)
   app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
   const root = new TestNode('root')
@@ -412,6 +414,7 @@ test('the Orders view pages through orders by their last ID', async () => {
   onTestFinished(() => app.unmount())
 
   await vi.waitFor(() => expect(root.content).toContain(order.primary_domain))
+  expect(root.button('Previous').props.disabled).toBe(true)
   root.button('Reject').click()
   await nextTick()
   expect(root.button('Next').props.disabled).toBe(true)
@@ -420,8 +423,11 @@ test('the Orders view pages through orders by their last ID', async () => {
   root.button('Next').click()
   await vi.waitFor(() => expect(root.content).toContain('older.example.test'))
   expect(root.content).not.toContain(order.primary_domain)
+  expect(root.button('Next').props.disabled).toBe(true)
+  root.button('Previous').click()
+  await vi.waitFor(() => expect(root.content).toContain(order.primary_domain))
   expect(fetchMock.mock.calls.map(([input]) => (input as Request).url)).toEqual([
-    `${origin}/api/admin/orders`, `${origin}/api/admin/orders?before_id=4`,
+    `${origin}/api/admin/orders`, `${origin}/api/admin/orders?before_id=4`, `${origin}/api/admin/orders`,
   ])
 })
 

@@ -18,7 +18,8 @@ import pytest
 from alembic import command
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, event, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -36,6 +37,7 @@ class FakeSMTP(socketserver.TCPServer):
         super().__init__(("127.0.0.1", 0), SMTPHandler)
         self.attempts: Queue[tuple[str, str, EmailMessage]] = Queue()
         self.replies: deque[bytes] = deque()
+        self.smtputf8 = False
 
 
 class SMTPHandler(socketserver.StreamRequestHandler):
@@ -52,12 +54,15 @@ class SMTPHandler(socketserver.StreamRequestHandler):
             verb, _, data = line.strip().partition(b" ")
             match verb.upper():
                 case b"EHLO" | b"HELO":
-                    self.respond(b"250 fake.smtp")
+                    if self.server.smtputf8:
+                        self.respond(b"250-fake.smtp\r\n250-8BITMIME\r\n250 SMTPUTF8")
+                    else:
+                        self.respond(b"250 fake.smtp")
                 case b"MAIL":
-                    sender = data.decode("ascii").removeprefix("FROM:")
+                    sender = data.decode().removeprefix("FROM:")
                     self.respond(b"250 Sender accepted")
                 case b"RCPT":
-                    recipient = data.decode("ascii").removeprefix("TO:")
+                    recipient = data.decode().removeprefix("TO:")
                     self.respond(b"250 Recipient accepted")
                 case b"DATA":
                     self.respond(b"354 End with <CRLF>.<CRLF>")
@@ -141,6 +146,31 @@ def process(settings: Settings, lock_path: Path) -> bool:
     return mailer.process_next(
         db.create_db_engine(settings.db_url), settings, lock_path
     )
+
+
+def test_authentication_mail_has_priority_over_signup_and_order_mail(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path
+) -> None:
+    queue_order(settings)
+    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        for address, purpose, context in [
+            ("signup@example.test", "verify", {"signup": True}),
+            ("reset@example.test", "reset", {}),
+            ("verify@example.test", "verify", {}),
+        ]:
+            auth.queue_token_message(
+                session, settings, address, settings.panel_domain, purpose, context
+            )
+
+    for expected in (
+        "reset@example.test",
+        "verify@example.test",
+        "client@example.test",
+        "signup@example.test",
+    ):
+        assert process(settings, tmp_path / "mail.lock")
+        _, _, message = smtp.attempts.get(timeout=1)
+        assert message["To"] == expected
 
 
 @pytest.mark.parametrize(
@@ -325,6 +355,90 @@ def test_worker_continues_after_recipient_charset_error(
         assert (sent.status, sent.attempts) == ("sent", 1)
         assert sent.sent_at is not None
     assert smtp.attempts.empty()
+
+
+@pytest.mark.parametrize("supports_smtputf8", [True, False])
+def test_password_reset_for_legacy_international_mailbox(
+    settings: Settings, tmp_path: Path, smtp: FakeSMTP, supports_smtputf8: bool
+) -> None:
+    smtp.smtputf8 = supports_smtputf8
+    address = "élise@example.test"
+    create_admin(settings.db_url, "admin", "old@example.test", "old-password")
+    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        session.execute(
+            update(User).where(User.username == "admin").values(email=address)
+        )
+
+    client = TestClient(
+        create_app(settings), base_url=f"https://{settings.admin_domain}"
+    )
+    headers = {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
+    assert (
+        client.post(
+            "/api/auth/forgot-password", json={"email": address}, headers=headers
+        ).status_code
+        == 202
+    )
+    assert process(settings, tmp_path / "mail.lock")
+    if not supports_smtputf8:
+        assert smtp.attempts.empty()
+        assert outbox(settings).status == "queued"
+        assert (
+            outbox(settings).last_error == "Could not deliver mail to the SMTP relay."
+        )
+        return
+
+    sender, recipient, message = smtp.attempts.get_nowait()
+    assert " SMTPUTF8" in sender
+    assert recipient == f"<{address}>"
+    token_url = next(
+        line
+        for line in message.get_body(preferencelist=("plain",))
+        .get_content()
+        .splitlines()
+        if line.startswith("https://")
+    )
+    (token,) = parse_qs(urlsplit(token_url).fragment)["token"]
+    assert (
+        client.post(
+            "/api/auth/reset-password",
+            json={"token": token, "password": "new-password"},
+            headers=headers,
+        ).status_code
+        == 204
+    )
+    assert outbox(settings).status == "sent"
+
+
+def test_accepted_mail_stays_claimed_while_retrying_its_outcome_write(
+    settings: Settings, tmp_path: Path, smtp: FakeSMTP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue_order(settings)
+    engine = db.create_db_engine(settings.db_url)
+    lock_path = tmp_path / "mail.lock"
+    writes = 0
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def interrupt_first_outcome(
+        _connection, _cursor, statement, parameters, _context, _executemany
+    ):
+        nonlocal writes
+        if statement.startswith("UPDATE outbox_emails") and "sent" in parameters:
+            writes += 1
+            if writes == 1:
+                raise OperationalError(
+                    statement, parameters, OSError("transient write failure")
+                )
+
+    def check_worker_lock(_delay: float) -> None:
+        assert not process(settings, lock_path)
+
+    monkeypatch.setattr(mailer, "sleep", check_worker_lock)
+    assert mailer.process_next(engine, settings, lock_path)
+    assert writes == 2
+    assert outbox(settings).status == "sent" and outbox(settings).attempts == 1
+    assert not mailer.process_next(engine, settings, lock_path)
+    assert smtp.attempts.qsize() == 1
 
 
 def test_worker_reschedules_unexpected_delivery_error(
@@ -603,3 +717,7 @@ def test_mail_test_cli_reports_relay_result(
     assert invalid.exit_code == 1
     assert "single email address" in invalid.stderr
     assert smtp.attempts.empty()
+
+    (tmp_path / "secrets.env").write_text("LPANEL_SMTP_FROM=override@example.test\n")
+    assert runner.invoke(cli.app, args).exit_code == 0
+    assert smtp.attempts.get_nowait()[0] == "<override@example.test>"

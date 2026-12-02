@@ -3,7 +3,7 @@ import logging
 import os
 import random
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel, Field, JsonValue
@@ -30,6 +30,7 @@ from lpanel.models import Account, Site
 
 STATUS_FILE = Path("/var/lib/lpanel/license-status.json")
 REFUSAL_FILE = Path("/etc/lpanel/license-status.json")
+CHECK_INTERVAL = timedelta(seconds=DAY)
 OFFLINE = "The account portal could not verify the license. Using the current token."
 REFUSAL_MESSAGES = {
     "expired": "The subscription has expired. Renew it at the account portal.",
@@ -51,6 +52,10 @@ class LicenseStatus(BaseModel):
     message: str
 
 
+class SavedLicenseStatus(LicenseStatus):
+    next_check_at: datetime | None = None
+
+
 class LicenseRestricted(Exception):
     pass
 
@@ -67,13 +72,22 @@ class LicenseService:
         )
         self.lock = asyncio.Lock()
         self.checked_at: datetime | None = None
-        self.published: LicenseStatus | None = None
+        self.next_check_at: datetime | None = None
+        self.published: SavedLicenseStatus | None = None
+        now = datetime.now(UTC)
         try:
-            previous = LicenseStatus.model_validate_json(
+            previous = SavedLicenseStatus.model_validate_json(
                 read_bounded(STATUS_FILE, 4096)
             )
             if previous.checked_at and previous.checked_at.utcoffset() is not None:
-                self.checked_at = min(previous.checked_at, datetime.now(UTC))
+                self.checked_at = min(previous.checked_at, now)
+            if (
+                previous.next_check_at
+                and previous.next_check_at.utcoffset() is not None
+            ):
+                self.next_check_at = min(previous.next_check_at, now + CHECK_INTERVAL)
+            elif self.checked_at is not None:
+                self.next_check_at = self.checked_at + CHECK_INTERVAL
         except (OSError, ValueError):
             pass
 
@@ -136,40 +150,62 @@ class LicenseService:
 
     def publish(self) -> LicenseStatus:
         status = self.status()
-        if status != self.published:
+        next_check_at = self.next_check_at
+        if (
+            self.checked_at is not None
+            and next_check_at == self.checked_at + CHECK_INTERVAL
+        ):
+            next_check_at = None
+        saved = SavedLicenseStatus(
+            **status.model_dump(),
+            next_check_at=next_check_at,
+        )
+        if saved != self.published:
             try:
-                _write_status(status)
+                _write_status(saved)
             except OSError:
                 logger.warning("Could not publish license status")
             else:
-                self.published = status
+                self.published = saved
         return status
 
-    async def refresh(self) -> LicenseStatus:
+    async def refresh(self, *, automatic: bool = False) -> LicenseStatus:
         async with self.lock:
             if not self.dev and self.configured:
+                completed = False
                 try:
                     stats = await asyncio.to_thread(_stats, self.engine)
-                    await self.agent.call("license.store_token", {"stats": stats})
+                    result = await self.agent.call(
+                        "license.store_token", {"stats": stats}
+                    )
+                    completed = isinstance(result, dict) and result.get("outcome") in (
+                        "renewed",
+                        "refused",
+                        "restricted",
+                    )
                 except (AgentError, SQLAlchemyError):
                     logger.warning("Could not complete license refresh")
                 self.checked_at = datetime.now(UTC)
+                if automatic or completed:
+                    self.next_check_at = self.checked_at + CHECK_INTERVAL
             return self.publish()
 
     async def run(self, stop: asyncio.Event) -> None:
-        # A first check gets a randomized slot across the day. Persisted attempt
-        # times keep frequent API restarts from indefinitely postponing renewal.
-        delay = random.uniform(0, DAY)
-        if self.checked_at is not None:
-            delay = max(0, DAY - (datetime.now(UTC) - self.checked_at).total_seconds())
-        loop = asyncio.get_running_loop()
-        next_check = loop.time() + delay
+        # Persist the randomized first deadline before the first check, too.
+        scheduled = self.configured and not self.dev
+        if scheduled and self.next_check_at is None:
+            self.next_check_at = datetime.now(UTC) + timedelta(
+                seconds=random.uniform(0, DAY)
+            )
         while not stop.is_set():
             if self.dev or self.configured or STATUS_FILE.parent.is_dir():
                 self.publish()
-            if self.configured and not self.dev and loop.time() >= next_check:
-                await self.refresh()
-                next_check = loop.time() + DAY
+            if (
+                scheduled
+                and self.next_check_at is not None
+                and datetime.now(UTC) >= self.next_check_at
+            ):
+                await self.refresh(automatic=True)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=60)
             except TimeoutError:
@@ -195,10 +231,11 @@ def _portal_status() -> PortalStatus | None:
         return PortalStatus("unreadable")
 
 
-def _write_status(status: LicenseStatus) -> None:
+def _write_status(status: SavedLicenseStatus) -> None:
+    exclude = {"next_check_at"} if status.next_check_at is None else None
     with tempfile.NamedTemporaryFile(dir=STATUS_FILE.parent, delete=False) as staged:
         try:
-            staged.write(status.model_dump_json().encode() + b"\n")
+            staged.write(status.model_dump_json(exclude=exclude).encode() + b"\n")
             staged.flush()
             os.fsync(staged.fileno())
             staged.close()

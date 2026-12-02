@@ -118,6 +118,14 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
             col["name"] == "signup_details"
             for col in schema.get_columns("email_tokens")
         )
+    elif revision == "0025":
+        legacy = any(
+            index["name"] == "ix_sessions_expires_at"
+            for index in schema.get_indexes("sessions")
+        ) and all(
+            col["name"] != "max_db_user_connections"
+            for col in schema.get_columns("plans")
+        )
     else:
         return
 

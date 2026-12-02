@@ -4,6 +4,7 @@ declare(strict_types=1);
 const LPANEL_PMA_COOKIE = 'lpanel_pma_signon';
 // The HTTPS session cookie used by phpMyAdmin's Session::setUp().
 const LPANEL_PMA_UI_COOKIE = '__Secure-phpMyAdmin_https';
+const LPANEL_PMA_ADMIN_COOKIE = '__Secure-lpanel-pma-admin';
 const LPANEL_PMA_COOKIE_OPTIONS = [
     'path' => '/phpmyadmin',
     'secure' => true,
@@ -35,14 +36,18 @@ $lpanelHost = $_SERVER['LPANEL_PMA_HOST'] ?? '';
 $lpanelMethod = $_SERVER['REQUEST_METHOD'] ?? '';
 $lpanelOrigin = $_SERVER['HTTP_ORIGIN'] ?? null;
 $lpanelFetchSite = $_SERVER['HTTP_SEC_FETCH_SITE'] ?? null;
+$lpanelSignon = basename($_SERVER['SCRIPT_FILENAME'] ?? '') === 'signon.php';
+$lpanelAdminLaunch = $lpanelSignon && $lpanelMethod === 'GET'
+    && ($_SERVER['LPANEL_PMA_ADMIN_LAUNCH'] ?? '') === '1';
 if (!preg_match('/\A[a-z0-9.-]+\z/', $lpanelHost)
     || ($lpanelOrigin !== null && $lpanelOrigin !== 'https://' . $lpanelHost)
-    || ($lpanelFetchSite !== null && !in_array($lpanelFetchSite, ['same-origin', 'none'], true))
+    || (!$lpanelAdminLaunch && $lpanelFetchSite !== null
+        && !in_array($lpanelFetchSite, ['same-origin', 'none'], true))
     || (!in_array($lpanelMethod, ['GET', 'HEAD'], true) && $lpanelOrigin === null)) {
     lpanelPmaError(403, 'Open phpMyAdmin from the panel on this origin.');
 }
 
-if (basename($_SERVER['SCRIPT_FILENAME'] ?? '') !== 'signon.php') {
+if (!$lpanelSignon) {
     $id = $_COOKIE[LPANEL_PMA_COOKIE] ?? '';
     $uiId = $_COOKIE[LPANEL_PMA_UI_COOKIE] ?? '';
     if (!lpanelPmaValidSessionId($id) || !lpanelPmaValidSessionId($uiId)) {
