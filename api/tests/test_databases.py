@@ -186,7 +186,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             AsyncClient(transport=local, base_url="http://localhost") as php,
         ):
             listing = await client.get(client_db, headers=headers("client"))
-            assert [row["id"] for row in listing.json()] == ["13"]
+            assert [row["id"] for row in listing.json()] == [13]
             database_id = listing.json()[0]["id"]
             forbidden = await client.post(
                 f"{client_db}/12/phpmyadmin", headers=headers("client")

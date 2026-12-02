@@ -2,7 +2,16 @@ import { CSRF_HEADER, checkResponse, responseData, usePanelApi, type PanelApi } 
 import type { components } from '../shared/api/schema'
 
 export type ClientSchema = components['schemas']
-type DatabaseId = ClientSchema['ClientDatabaseView']['id']
+export type ClientDatabase = Omit<ClientSchema['ClientDatabaseView'], 'id' | 'id_exact'> & { id: string }
+
+function databaseId({ id, id_exact: exact }: ClientSchema['ClientDatabaseView']): string | undefined {
+  if (typeof id !== 'number' || id <= 0) return
+  if (Number.isSafeInteger(id)) return String(id)
+  if (typeof exact === 'string' && /^[1-9][0-9]{0,18}$/.test(exact)
+    && Number(exact) === id && BigInt(exact) <= 0x7fff_ffff_ffff_ffffn) {
+    return exact
+  }
+}
 
 export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
@@ -57,14 +66,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async issueSsl(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },
-    async databases(signal: AbortSignal) {
+    async databases(signal: AbortSignal): Promise<ClientDatabase[]> {
       const databases = responseData(await api.GET('/api/client/databases', { signal }))
-      if (databases.some(({ id }) => typeof id !== 'string' || !/^[1-9][0-9]{0,18}$/.test(id))) {
-        throw new Error('Expected database IDs as decimal strings.')
-      }
-      return databases
+      return databases.flatMap((database) => {
+        if (database == null) return []
+        const id = databaseId(database)
+        return id === undefined ? [] : [{ ...database, id }]
+      })
     },
-    async openPhpMyAdmin(id: DatabaseId, signal: AbortSignal) {
+    async openPhpMyAdmin(id: string, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases/{id}/phpmyadmin', {
         params: { path: { id } }, signal,
       }))
@@ -72,12 +82,12 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async createDatabase(body: ClientSchema['ClientDatabaseCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases', { body, cache: 'no-store', signal }))
     },
-    async resetDatabasePassword(id: DatabaseId, signal: AbortSignal) {
+    async resetDatabasePassword(id: string, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases/{id}/reset-password', {
         params: { path: { id } }, cache: 'no-store', signal,
       }))
     },
-    async deleteDatabase(id: DatabaseId, signal: AbortSignal) {
+    async deleteDatabase(id: string, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/databases/{id}', { params: { path: { id } }, signal }))
     },
     async profile(signal: AbortSignal) {

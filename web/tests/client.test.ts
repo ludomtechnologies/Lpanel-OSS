@@ -500,15 +500,15 @@ test('sites display pending operations from the API', async () => {
 
 test('client database password reset preserves adjacent wide IDs and protects the credential', async () => {
   vi.stubGlobal('confirm', () => true)
-  const first = { id: '9007199254740992', account_id: account.id, account_username: account.username,
+  const first = { id: 2 ** 53, id_exact: '9007199254740992', account_id: account.id, account_username: account.username,
     db_user: 'alice_first', name: 'alice_first', pending_action: null }
-  const second = { ...first, id: '9007199254740993', db_user: 'alice_second', name: 'alice_second' }
+  const second = { ...first, id_exact: '9007199254740993', db_user: 'alice_second', name: 'alice_second' }
   let reset = false
   const { root, requests, router } = await mountPanel('/databases', (request) => {
     switch (new URL(request.url).pathname) {
       case '/api/client/accounts': return Response.json([account])
       case '/api/client/databases': return Response.json([first, { ...second, pending_action: reset ? null : 'set_password' }])
-      case `/api/client/databases/${second.id}/reset-password`:
+      case `/api/client/databases/${second.id_exact}/reset-password`:
         reset = true
         return Response.json({ password: 'new-database-password' })
       default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
@@ -521,7 +521,7 @@ test('client database password reset preserves adjacent wide IDs and protects th
   await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('new-database-password'))
   expect(root.content).toContain(`Copy the password for ${second.db_user}`)
   const post = requests.find(({ method }) => method === 'POST')
-  expect(post?.url).toBe(`${origin}/api/client/databases/${second.id}/reset-password`)
+  expect(post?.url).toBe(`${origin}/api/client/databases/${second.id_exact}/reset-password`)
   expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(post?.cache).toBe('no-store')
   expect(root.button('Sign out').props.disabled).toBe(true)
@@ -533,20 +533,31 @@ test('client database password reset preserves adjacent wide IDs and protects th
   expect(root.content).not.toContain('Password reset pending')
 })
 
-test('client database actions are unavailable when the list contains a numeric ID', async () => {
+test('a numeric database ID remains actionable alongside unexpected rows', async () => {
+  vi.stubGlobal('confirm', () => true)
+  const database = { id: 42, account_id: account.id, account_username: account.username,
+    db_user: 'alice_app', name: 'alice_app', pending_action: null }
   const { root, requests } = await mountPanel('/databases', (request) => {
     switch (new URL(request.url).pathname) {
       case '/api/client/accounts': return Response.json([account])
-      case '/api/client/databases': return Response.json([{
-        id: 2 ** 53, account_id: account.id, account_username: account.username,
-        db_user: 'alice_app', name: 'alice_app', pending_action: null,
-      }])
+      case '/api/client/databases': return Response.json([
+        { ...database, id: 2 ** 53, name: 'missing exact ID' },
+        null,
+        { ...database, id: 2 ** 53, id_exact: '9007199254740994', name: 'mismatched exact ID' },
+        database,
+      ])
+      case '/api/client/databases/42/reset-password': return Response.json({ password: 'new-database-password' })
       default: throw new Error(`Unexpected request ${request.method} ${request.url}`)
     }
   })
-  await vi.waitFor(() => expect(root.content).toContain('Could not load your databases.'))
-  expect(root.findAll('button').some(({ content }) => content === 'Reset password')).toBe(false)
-  expect(requests.every(({ method }) => method === 'GET')).toBe(true)
+  const reset = () => root.findAll('button').filter(({ content }) => content === 'Reset password')
+  await vi.waitFor(() => expect(reset()).toHaveLength(1))
+  expect(root.content).toContain(database.name)
+  expect(root.content).not.toContain('exact ID')
+  reset()[0]!.click()
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('new-database-password'))
+  expect(requests.find(({ method }) => method === 'POST')?.url)
+    .toBe(`${origin}/api/client/databases/42/reset-password`)
 })
 
 test('saving the profile uses its session token and updates the displayed name', async () => {

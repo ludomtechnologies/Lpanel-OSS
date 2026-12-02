@@ -8,9 +8,7 @@ import { usePhpMyAdmin } from '../../shared/phpmyadmin'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
-import { useClientApi, type ClientSchema } from '../api'
-
-type Database = ClientSchema['ClientDatabaseView']
+import { useClientApi, type ClientDatabase as Database } from '../api'
 
 const pendingLabels: Record<NonNullable<Database['pending_action']>, string> = {
   appinstall: 'App installation pending',

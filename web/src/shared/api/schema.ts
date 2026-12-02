@@ -1767,7 +1767,12 @@ export interface components {
             /** Db User */
             db_user: string;
             /** Id */
-            id: string;
+            id: number;
+            /**
+             * Id Exact
+             * @description Exact decimal ID when it exceeds JavaScript's safe integer range.
+             */
+            id_exact?: string | null;
             /** Name */
             name: string;
             /** Password Reset Required */

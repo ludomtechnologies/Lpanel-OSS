@@ -1673,6 +1673,7 @@ def test_client_database_password_reset_round_trips_adjacent_wide_ids(
                 password_reset_required=True,
             )
             for database_id, name in [
+                (first_id - 1, "alice_safe"),
                 (first_id, "alice_first"),
                 (second_id, "alice_second"),
             ]
@@ -1688,11 +1689,17 @@ def test_client_database_password_reset_round_trips_adjacent_wide_ids(
             path = f"{BASE}/databases"
             listing = await browser.get(path)
             assert listing.status_code == 200, listing.text
-            first, second = listing.json()
-            assert (first["id"], second["id"]) == (str(first_id), str(second_id))
+            safe, first, second = listing.json()
+            assert safe["id"] == first_id - 1
+            assert "id_exact" not in safe
+            assert (first["id"], second["id"]) == (first_id, second_id)
+            assert (first["id_exact"], second["id_exact"]) == (
+                str(first_id),
+                str(second_id),
+            )
 
             fake_agent.queue_result({"name": "alice_second", "db_user": "alice_second"})
-            reset = await browser.post(f"{path}/{second['id']}/reset-password")
+            reset = await browser.post(f"{path}/{second['id_exact']}/reset-password")
             assert reset.status_code == 200, reset.text
             (call,) = fake_agent.calls
             assert call["op"] == "db.set_password"

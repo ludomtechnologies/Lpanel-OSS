@@ -267,7 +267,8 @@ nginx() {
     if [[ "$NGINX_LUA" == 0 ]]; then printf '# '; fi
     printf 'load_module modules/ngx_http_lua_module.so;\n'
   elif [[ "$NGINX_LUA" == 0 ]] && grep -Fq 'lua_need_request_body' "$config_dir/lpanel-panel.conf"; then
-    printf 'nginx: [emerg] unknown directive "lua_need_request_body" in %s/lpanel-panel.conf:123\n' "$NGINX_DIR" >&2
+    printf 'nginx: [emerg] unknown directive "lua_need_request_body" in %s:123\n' \
+      "${NGINX_LUA_ERROR_PATH:-$NGINX_DIR/lpanel-panel.conf}" >&2
     return 1
   fi
 }
@@ -492,14 +493,18 @@ grep -Fxq "    listen unix:$NGINX_PROBE_DIR/probe.sock;" "$NGINX_PROBE_CONFIG"
 [[ "$(sed -n '2p' "$test_tmp/services")" == 'candidate nginx -t -q' ]]
 
 # Without an installed phpMyAdmin, missing Lua keeps authenticated PHP requests closed.
-NGINX_LUA=0 cmd_render >"$test_tmp/pma-disabled"
+NGINX_LUA=0 NGINX_LUA_ERROR_PATH="$NGINX_DIR/./lpanel-panel.conf" cmd_render >"$test_tmp/pma-disabled"
 grep -Fq 'phpMyAdmin PHP endpoints disabled' "$test_tmp/pma-disabled"
 grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
 grep -Fq 'auth_request /_lpanel_phpmyadmin_auth;' "$panel_conf"
 if grep -Eq 'fastcgi_pass|access_by_lua_block' "$panel_conf"; then exit 1; fi
 # Restricted hosts must reach the same fail-closed result inside the journal.
-NGINX_LUA=0 NAMESPACE_MODE=in-place cmd_render
+NGINX_LUA=0 NGINX_LUA_ERROR_PATH="$NGINX_DIR//lpanel-panel.conf" NAMESPACE_MODE=in-place cmd_render
 grep -Fxq '    location @lpanel_phpmyadmin_authorized { return 503; }' "$panel_conf"
+# The same diagnostic in another vhost must still fail the render.
+cp "$panel_conf" "$test_tmp/pma-disabled.conf"
+if NGINX_LUA=0 NGINX_LUA_ERROR_PATH="$NGINX_DIR/./custom/lpanel-panel.conf" cmd_render; then exit 1; fi
+cmp "$test_tmp/pma-disabled.conf" "$panel_conf"
 
 # Repairing invalid live files can restore the Lua endpoints before installation.
 NGINX_DUMP_INVALID=1 cmd_render

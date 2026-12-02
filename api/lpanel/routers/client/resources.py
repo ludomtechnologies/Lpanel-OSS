@@ -129,7 +129,12 @@ class SiteView(BaseModel):
 
 
 class ClientDatabaseView(BaseModel):
-    id: str
+    id: int
+    id_exact: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Exact decimal ID when it exceeds JavaScript's safe integer range.",
+    )
     account_id: int
     name: str
     db_user: str
@@ -260,7 +265,8 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
     )
     return [
         ClientDatabaseView(
-            id=str(database.id),
+            id=database.id,
+            id_exact=str(database.id) if database.id >= 2**53 else None,
             account_id=account.id,
             name=database.name,
             db_user=database.db_user,

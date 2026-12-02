@@ -518,7 +518,22 @@ if [[ -f "$journal/files" && ! -s "$journal/service" ]]; then
 fi
 if [[ "$*" == '-T -q' ]]; then
   if [[ -f "$ACTIVATION_TEST_ROOT/nginx-lua-enabled" ]]; then
-    printf '# configuration file /etc/nginx/modules-enabled/50-mod-http-lua.conf:\nload_module\n  "/custom modules/#enabled/ngx_http_lua_module.so";\n'
+    cat <<'CONF'
+# configuration file /etc/nginx/nginx.conf:
+include /etc/nginx/modules-enabled/*.conf;
+http {
+  init_by_lua_block {
+    -- A quote " in a line comment cannot consume the next file.
+    --[=[
+      Another quote ' and a closing brace } in a long comment.
+    ]=]
+    local example = [[-- not a comment }]]
+  }
+}
+# configuration file /etc/nginx/modules-enabled/50-mod-http-lua.conf:
+load_module
+  "/custom modules/#enabled/custom_ngx_http_lua_module.so";
+CONF
   fi
 elif [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
   grep -Fxq 'worker_shutdown_timeout 30s;' "$ACTIVATION_TEST_ROOT/etc/nginx/nginx.conf"

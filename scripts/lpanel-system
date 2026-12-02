@@ -1137,23 +1137,60 @@ config = sys.stdin.buffer.read()
 # nginx recognizes comments, quotes and a closing brace only at a token
 # boundary. For example, an unquoted value of a}b contains no block delimiter.
 # An unescaped $ keeps nginx in variable mode through consecutive opening braces.
-pattern = rb'''
+nginx_token = re.compile(rb'''
     \#[^\n]*
   | "(?:\\.|[^"\\])*"
   | '(?:\\.|[^'\\])*'
   | [;{}]
   | (?:\\.|\$\{+|[^ \t\r\n;{\\#}'"])(?:\\.|\$\{+|[^ \t\r\n;{\\])*
-'''
-tokens = [match for match in re.finditer(pattern, config, re.DOTALL | re.VERBOSE)
-          if not match[0].startswith(b"#")]
+''', re.DOTALL | re.VERBOSE)
+# Lua blocks have their own lexer. Ignore braces inside strings and comments,
+# including long brackets such as --[=[ ... ]=].
+lua_token = re.compile(rb'''
+    (?:--)?\[(?P<level>=*)\[.*?\](?P=level)\]
+  | --[^\r\n]*
+  | "(?:\\.|[^"\\])*"
+  | '(?:\\.|[^'\\])*'
+  | [{}]
+''', re.DOTALL | re.VERBOSE)
 quotes = b"'\""
+
+
+def lua_block_end(start):
+    depth = 1
+    for token in lua_token.finditer(config, start):
+        if token[0] == b"{":
+            depth += 1
+        elif token[0] == b"}":
+            depth -= 1
+            if depth == 0:
+                return token.start()
+    return len(config)
+
+
+tokens = []
+directive = None
+position = 0
+while (token := nginx_token.search(config, position)) is not None:
+    position = token.end()
+    value = token[0]
+    if value.startswith(b"#"):
+        continue
+    tokens.append(token)
+    if value in (b"{", b"}", b";"):
+        if value == b"{" and directive is not None and directive.endswith(b"_by_lua_block"):
+            position = lua_block_end(position)
+        directive = None
+    elif directive is None:
+        directive = value.strip(quotes)
+
 if sys.argv[1] == "lua-module":
     for index, name in enumerate(tokens[:-2]):
         if index and tokens[index - 1][0] not in (b";", b"}"):
             continue
         if name[0].strip(quotes) == b"load_module" and tokens[index + 2][0] == b";":
             path = tokens[index + 1][0].strip(quotes)
-            if path.rsplit(b"/", 1)[-1] == b"ngx_http_lua_module.so":
+            if path.endswith(b"ngx_http_lua_module.so"):
                 sys.exit(0)
     sys.exit(1)
 
@@ -1229,10 +1266,23 @@ PY
 
 disable_optional_phpmyadmin() {
   local stage="$1" legacy_pma="$2"
-  if phpmyadmin_installed ||
-      ! grep -Fq "unknown directive \"lua_need_request_body\" in $NGINX_DIR/lpanel-panel.conf:" "$stage/nginx-test.log"; then
-    return 1
-  fi
+  if phpmyadmin_installed; then return 1; fi
+  python3 -I - "$NGINX_DIR/lpanel-panel.conf" "$stage/nginx-test.log" <<'PY' || return 1
+import os
+import re
+import sys
+
+managed_path = os.path.normpath(os.fsencode(sys.argv[1]))
+with open(sys.argv[2], "rb") as errors:
+    for line in errors:
+        error = re.fullmatch(
+            rb'nginx: \[emerg\] unknown directive "lua_need_request_body" in (.+):[0-9]+',
+            line.rstrip(b"\r\n"),
+        )
+        if error and os.path.normpath(error[1]) == managed_path:
+            sys.exit(0)
+sys.exit(1)
+PY
   render_panel 0 "$legacy_pma" >"$stage/lpanel-panel.conf" || return 1
   log "phpMyAdmin PHP endpoints disabled: enable libnginx-mod-http-lua and run lpanel-system render"
 }
