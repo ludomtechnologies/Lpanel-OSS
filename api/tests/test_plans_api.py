@@ -145,7 +145,7 @@ def test_plan_writes_accept_exact_body_limit(panel: tuple[FastAPI, TestClient]) 
     updated = browser.patch(
         path,
         headers=headers,
-        content=b'{"name":"Updated"}'.ljust(PLAN_BODY_LIMIT),
+        content=b'{"name":"Updated","revision":0}'.ljust(PLAN_BODY_LIMIT),
     )
     assert updated.status_code == 200
     assert updated.json()["name"] == "Updated"
@@ -163,6 +163,8 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "created_at": plan["created_at"],
             "is_public": False,
             "sort_order": 0,
+            "laravel_limits": None,
+            "revision": 0,
         }
         path = f"{ADMIN_PLANS}/{plan['id']}"
         assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == [plan]
@@ -170,9 +172,9 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         assert landing.get(f"{PUBLIC_PLANS}/starter").status_code == 404
 
         changes = {"name": "Starter Plus", "is_public": True, "sort_order": -1}
-        response = browser.patch(path, headers=ADMIN, json=changes)
+        response = browser.patch(path, headers=ADMIN, json={**changes, "revision": 0})
         assert response.status_code == 200
-        assert response.json() == {**plan, **changes}
+        assert response.json() == {**plan, **changes, "revision": 1}
         detail = landing.get(f"{PUBLIC_PLANS}/starter").json()
         assert re.fullmatch(r"[a-f0-9]{64}", detail.pop("signup_revision"))
         assert detail == {
@@ -180,7 +182,9 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "name": changes["name"],
         }
         assert (
-            browser.patch(path, headers=ADMIN, json={"is_public": False}).status_code
+            browser.patch(
+                path, headers=ADMIN, json={"is_public": False, "revision": 1}
+            ).status_code
             == 200
         )
         assert landing.get(f"{PUBLIC_PLANS}/starter").status_code == 404
@@ -189,7 +193,12 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         assert deleted.status_code == 204
         assert deleted.content == b""
         assert browser.get(path, headers=ADMIN).status_code == 404
-        assert browser.patch(path, headers=ADMIN, json=changes).status_code == 404
+        assert (
+            browser.patch(
+                path, headers=ADMIN, json={**changes, "revision": 2}
+            ).status_code
+            == 404
+        )
         assert browser.delete(path, headers=ADMIN).status_code == 404
 
     with Session(app.state.db) as db:
@@ -493,7 +502,13 @@ def test_plan_conflicts_roll_back_changes_and_audit(
     path = f"{ADMIN_PLANS}/{first['id']}"
     assert (
         browser.patch(
-            path, headers=ADMIN, json={"slug": second["slug"], "is_public": True}
+            path,
+            headers=ADMIN,
+            json={
+                "slug": second["slug"],
+                "is_public": True,
+                "revision": first["revision"],
+            },
         ).status_code
         == 409
     )
@@ -540,6 +555,10 @@ def test_plan_writes_reject_invalid_values_and_internal_fields(
         {"max_sites": True},
         {"features": [1]},
         {"is_public": None},
+        {"laravel_limits": {"memory_mb": 512, "cpu_percent": 75}},
+        {"laravel_limits": {"memory_mb": 0, "cpu_percent": 75, "tasks_max": 20}},
+        {"laravel_limits": {"memory_mb": 512, "cpu_percent": True, "tasks_max": 20}},
+        {"laravel_limits": {"memory_mb": 512, "cpu_percent": 75, "tasks_max": 2**32}},
     ]:
         assert (
             browser.post(
@@ -547,8 +566,118 @@ def test_plan_writes_reject_invalid_values_and_internal_fields(
             ).status_code
             == 422
         )
-        assert browser.patch(path, headers=ADMIN, json=invalid).status_code == 422
+        assert (
+            browser.patch(
+                path, headers=ADMIN, json={"revision": 0, **invalid}
+            ).status_code
+            == 422
+        )
     assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == [created]
+
+
+def test_admin_can_configure_and_clear_laravel_limits(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    limits = {"memory_mb": 512, "cpu_percent": 75, "tasks_max": 20}
+    response = browser.post(
+        ADMIN_PLANS,
+        headers=ADMIN,
+        json={**PLAN_FIELDS, "is_public": True, "laravel_limits": limits},
+    )
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert created["laravel_limits"] == limits
+    path = f"{ADMIN_PLANS}/{created['id']}"
+
+    with TestClient(app, base_url="https://example.test") as landing:
+        public = landing.get(f"{PUBLIC_PLANS}/starter")
+        assert public.status_code == 200
+        assert "laravel_limits" not in public.json()
+        assert "revision" not in public.json()
+    assert browser.get(path, headers=ADMIN).json() == created
+    response = browser.patch(
+        path,
+        headers=ADMIN,
+        json={"laravel_limits": None, "revision": created["revision"]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {**created, "laravel_limits": None, "revision": 1}
+
+
+@pytest.mark.parametrize(
+    "new_limits", [None, {"memory_mb": 256, "cpu_percent": 50, "tasks_max": 10}]
+)
+def test_stale_plan_edit_preserves_current_laravel_policy(
+    panel: tuple[FastAPI, TestClient], new_limits: dict[str, int] | None
+) -> None:
+    app, tab_a = panel
+    tab_b = TestClient(app, base_url=str(tab_a.base_url))
+    original_limits = {"memory_mb": 512, "cpu_percent": 75, "tasks_max": 20}
+    created = tab_a.post(
+        ADMIN_PLANS,
+        headers=ADMIN,
+        json={**PLAN_FIELDS, "laravel_limits": original_limits},
+    )
+    assert created.status_code == 201
+    path = f"{ADMIN_PLANS}/{created.json()['id']}"
+    stale = tab_b.get(path, headers=ADMIN).json()
+    changed = tab_a.patch(
+        path,
+        headers=ADMIN,
+        json={
+            "laravel_limits": new_limits,
+            "revision": stale["revision"],
+        },
+    )
+    assert changed.status_code == 200
+    current = changed.json()
+    assert current["laravel_limits"] == new_limits
+    assert current["revision"] == stale["revision"] + 1
+
+    description = {"description": "Updated from the second tab"}
+    assert (
+        tab_b.patch(
+            path, headers=ADMIN, json={**description, "revision": stale["revision"]}
+        ).status_code
+        == 409
+    )
+
+    policy_edit = {"laravel_limits": original_limits, "name": "Stale plan name"}
+    stale_patch = {**policy_edit, "revision": stale["revision"]}
+    assert tab_b.patch(path, headers=ADMIN, json=stale_patch).status_code == 409
+    assert tab_b.patch(path, headers=ADMIN, json=policy_edit).status_code == 422
+    assert (
+        tab_b.patch(path, headers=ADMIN, json={"laravel_limits": None}).status_code
+        == 422
+    )
+    assert tab_a.get(path, headers=ADMIN).json() == current
+    with Session(app.state.db) as db:
+        assert db.scalars(select(AuditLog.action).order_by(AuditLog.id)).all() == [
+            "plan.create",
+            "plan.update",
+        ]
+
+    saved = tab_b.patch(
+        path, headers=ADMIN, json={**description, "revision": current["revision"]}
+    )
+    assert saved.status_code == 200
+    assert saved.json() == {
+        **current,
+        **description,
+        "revision": current["revision"] + 1,
+    }
+    restored = tab_a.patch(
+        path,
+        headers=ADMIN,
+        json={
+            "laravel_limits": original_limits,
+            "revision": saved.json()["revision"],
+        },
+    )
+    assert restored.status_code == 200
+    assert restored.json()["laravel_limits"] == original_limits
+    assert tab_b.patch(path, headers=ADMIN, json=stale_patch).status_code == 409
 
 
 def test_deleted_plan_id_stays_retired_after_replacement(
@@ -566,7 +695,9 @@ def test_deleted_plan_id_stays_retired_after_replacement(
     replacement = created.json()
     assert replacement["id"] > deleted_id
     assert (
-        browser.patch(deleted_path, headers=ADMIN, json={"name": "Updated"}).status_code
+        browser.patch(
+            deleted_path, headers=ADMIN, json={"name": "Updated", "revision": 0}
+        ).status_code
         == 404
     )
     assert browser.delete(deleted_path, headers=ADMIN).status_code == 404
@@ -603,7 +734,11 @@ def test_plan_writes_reject_unpaired_surrogates(
             ADMIN_PLANS,
             {**public_fields, "slug": "invalid", field: invalid_value},
         ),
-        ("PATCH", path, {"name": "Updated", field: invalid_value}),
+        (
+            "PATCH",
+            path,
+            {"name": "Updated", "revision": plan["revision"], field: invalid_value},
+        ),
     ]:
         response = browser.request(
             method, url, headers=headers, content=json.dumps(body)
@@ -642,11 +777,19 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                     password_hash="unused",
                     name="Client",
                 ),
-                Plan(**{**PLAN_FIELDS, "features": old_features}, id=1, is_public=True),
                 AuditLog(action="plan.delete", target="plan:5", details={}),
             ]
         )
         db.flush()
+        db.execute(
+            text(
+                "INSERT INTO plans (id, slug, name, description, price_cents, currency, "
+                "period, disk_mb, bandwidth_gb, max_sites, max_databases, features, is_public) "
+                "VALUES (1, :slug, :name, :description, :price_cents, :currency, :period, "
+                ":disk_mb, :bandwidth_gb, :max_sites, :max_databases, :features, 1)"
+            ),
+            {**PLAN_FIELDS, "features": json.dumps(old_features)},
+        )
         db.execute(
             text(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
@@ -661,6 +804,9 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
     migrate(settings.db_url)
 
     with Session(engine) as db, db.begin():
+        existing = db.get_one(Plan, 1)
+        assert existing.laravel_limits is None
+        assert existing.revision == 0
         assert db.scalars(select(Account.plan_id)).one() == 1
         assert db.scalars(select(Order.plan_id)).one() == 1
         assert db.scalars(select(AuditLog.target)).one() == "plan:5"

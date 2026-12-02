@@ -13,6 +13,7 @@ from sqlalchemy import event, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
+from lpanel.agent import AgentCommandFailedError
 from lpanel.config import Settings
 from lpanel.db import migrate
 from lpanel.main import create_app
@@ -30,7 +31,20 @@ from lpanel.models import (
 )
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, client_budgets, databases, jobs, plans, sites, ssl
+from lpanel.services import (
+    admin as admin_service,
+)
+from lpanel.services import (
+    appinstall,
+    auth,
+    client_budgets,
+    databases,
+    jobs,
+    phpmyadmin,
+    plans,
+    sites,
+    ssl,
+)
 
 BASE = "/api/client"
 ORIGIN = "https://panel.example.test"
@@ -151,6 +165,485 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
     return app
 
 
+APP_INSTALL = {
+    "app": "joomla",
+    "version": "5.4.10",
+    "path": "/cms",
+    "admin_user": "site-admin",
+    "admin_email": "admin@EXAMPLE.TEST",
+}
+LARAVEL_INSTALL = {"app": "laravel", "version": "^12.0"}
+LARAVEL_LIMITS = {"memory_mb": 192, "cpu_percent": 40, "tasks_max": 19}
+
+
+def test_admin_database_list_includes_app_install_reservations(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    index = tmp_path / "index.php"
+    index.touch()
+    monkeypatch.setattr(phpmyadmin, "PMA_INDEX", index)
+
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    assert (
+        client.post(BASE + "/sites/1/appinstall", json=APP_INSTALL).status_code == 202
+    )
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    path = "/api/admin/databases"
+    response = admin.get(path)
+    assert response.status_code == 200, response.text
+    existing, reserved = response.json()
+    assert existing["name"] == "bob_prod" and existing["phpmyadmin_available"]
+    assert reserved["account_id"] == 1 and reserved["pending_action"] == "appinstall"
+    assert reserved["phpmyadmin_available"] is False
+    detail = f"{path}/{reserved['id']}"
+    assert admin.get(detail).json()["pending_action"] == "appinstall"
+    assert admin.delete(detail).status_code == 409
+    assert admin.post(f"{detail}/reset-password").status_code == 409
+    assert admin.post(f"{detail}/reconcile").status_code == 409
+    client_response = client.get(BASE + "/databases")
+    assert client_response.status_code == 200
+    (client_reserved,) = client_response.json()
+    assert client_reserved["pending_action"] == "appinstall"
+    assert client_reserved["phpmyadmin_available"] is False
+    assert client.delete(f"{BASE}/databases/{reserved['id']}").status_code == 409
+    assert fake_agent.calls == []
+
+
+@pytest.mark.parametrize("when", ["before_tools", "during_tools"])
+def test_disabled_install_owner_cannot_provision(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    queued = browser.post(
+        BASE + "/sites/1/appinstall",
+        json={**APP_INSTALL, "app": "wordpress", "version": "6.8.2"},
+    )
+    assert queued.status_code == 202
+    job_id = int(queued.json()["job_id"])
+    calls = []
+
+    def disable() -> None:
+        with Session(app.state.db) as db:
+            admin_service.disable_user(db, 1)
+
+    async def agent_call(op, *args, **kwargs):
+        calls.append(op)
+        assert op == "tools.ensure"
+        disable()
+        return {}
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    if when == "before_tools":
+        disable()
+    claimed = jobs.claim_next_job(app.state.db)
+    assert claimed is not None and claimed.id == job_id
+    outcome = asyncio.run(
+        appinstall.run_job(
+            app.state.db, app.state.agent, "test-secret", app.state.license, claimed
+        )
+    )
+    jobs.finish_job(app.state.db, job_id, outcome)
+    assert calls == (["tools.ensure"] if when == "during_tools" else [])
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, job_id)
+        assert job.status == "failed" and "active client" in (job.error or "")
+        assert job.app_install_credential is None
+        assert job.app_install_handoff is None
+        assert db.get(Database, job.params["database_id"]) is None
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("suspend", "hosting account"),
+        ("delete", "hosting account"),
+        ("move_site", "site is unavailable"),
+        ("restrict_license", "license"),
+    ],
+)
+def test_install_dispatch_checks_current_account_site_and_license(
+    app: FastAPI, fake_agent: FakeAgent, change: str, reason: str
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    queued = browser.post(BASE + "/sites/1/appinstall", json=APP_INSTALL)
+    assert queued.status_code == 202
+    job = jobs.claim_next_job(app.state.db)
+    assert job is not None and str(job.id) == queued.json()["job_id"]
+    with Session(app.state.db) as db, db.begin():
+        if change == "suspend":
+            db.get_one(Account, 1).status = "suspended"
+        elif change == "delete":
+            db.get_one(Account, 1).deletion_pending = True
+        elif change == "move_site":
+            db.get_one(Site, 1).account_id = 2
+        else:
+            app.state.license.dev = False
+
+    async def dispatch() -> None:
+        async with fake_agent.serve():
+            outcome = await appinstall.run_job(
+                app.state.db, app.state.agent, "test-secret", app.state.license, job
+            )
+            jobs.finish_job(app.state.db, job.id, outcome)
+
+    asyncio.run(dispatch())
+    assert fake_agent.calls == []
+    with Session(app.state.db) as db:
+        finished = db.get_one(Job, job.id)
+        assert finished.status == "failed" and reason in (finished.error or "")
+        assert db.get(Database, job.params["database_id"]) is None
+
+
+@pytest.mark.parametrize(
+    "dispatch_limits", [{"memory_mb": 128, "cpu_percent": 25, "tasks_max": 15}, None]
+)
+def test_laravel_install_uses_current_account_plan_limits(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatch_limits: dict[str, int] | None,
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    endpoint = BASE + "/sites/1/appinstall"
+    assert browser.post(endpoint, json=LARAVEL_INSTALL).status_code == 409
+    assert browser.get(BASE + "/accounts").json()[0]["database_count"] == 0
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Job.id).where(Job.kind == appinstall.INSTALL)) is None
+
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    plan_path = "/api/admin/plans/1"
+    initial_plan = admin.get(plan_path)
+    assert initial_plan.status_code == 200, initial_plan.text
+    configured_plan = admin.patch(
+        plan_path,
+        json={
+            "laravel_limits": LARAVEL_LIMITS,
+            "revision": initial_plan.json()["revision"],
+        },
+    )
+    assert configured_plan.status_code == 200, configured_plan.text
+    assert (
+        browser.post(
+            endpoint, json={**LARAVEL_INSTALL, "queue_limits": LARAVEL_LIMITS}
+        ).status_code
+        == 422
+    )
+    response = browser.post(endpoint, json=LARAVEL_INSTALL)
+    assert response.status_code == 202, response.text
+    job_id = int(response.json()["job_id"])
+
+    # Older queued jobs carry fixed values. Dispatch must ignore them.
+    with Session(app.state.db) as db, db.begin():
+        job = db.get_one(Job, job_id)
+        params = job.params["agent_params"]
+        assert isinstance(params, dict) and "queue_limits" not in params
+        job.params = {
+            **job.params,
+            "agent_params": {
+                **params,
+                "queue_limits": {"memory_mb": 256, "cpu_percent": 50, "tasks_max": 32},
+            },
+        }
+
+    calls = []
+
+    async def agent_call(op, params=None, **kwargs):
+        calls.append(op)
+        if op == "tools.ensure":
+            response = admin.patch(
+                plan_path,
+                json={
+                    "laravel_limits": dispatch_limits,
+                    "revision": configured_plan.json()["revision"],
+                },
+            )
+            assert response.status_code == 200, response.text
+            return {}
+        assert op == appinstall.INSTALL and dispatch_limits is not None
+        assert params["queue_limits"] == dispatch_limits
+        return {
+            "app": "laravel",
+            "version": "v12.0.0",
+            "path": "/",
+            "database": params["db_name"],
+        }
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    claimed = jobs.claim_next_job(app.state.db)
+    assert claimed is not None and claimed.id == job_id
+    outcome = asyncio.run(
+        appinstall.run_job(
+            app.state.db, app.state.agent, "test-secret", app.state.license, claimed
+        )
+    )
+    jobs.finish_job(app.state.db, job_id, outcome)
+    final = browser.get(BASE + f"/jobs/{job_id}").json()
+    if dispatch_limits is None:
+        assert calls == ["tools.ensure"]
+        assert final["status"] == "failed" and "hosting plan" in final["error"]
+        assert browser.get(BASE + "/accounts").json()[0]["database_count"] == 0
+    else:
+        assert calls == ["tools.ensure", appinstall.INSTALL]
+        assert final["status"] == "ok"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_client_install_job_reserves_a_database_and_displays_progress(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    endpoint = BASE + "/sites/1/appinstall"
+    assert (
+        browser.post(endpoint, json=APP_INSTALL, headers={CSRF_HEADER: ""}).status_code
+        == 403
+    )
+    assert (
+        browser.post(endpoint, json={**APP_INSTALL, "path": "/../escape"}).status_code
+        == 422
+    )
+    assert (
+        browser.post(
+            endpoint, json={**APP_INSTALL, "password": "unexpected"}
+        ).status_code
+        == 422
+    )
+    response = browser.post(endpoint, json=APP_INSTALL)
+    assert response.status_code == 202, response.text
+    assert response.headers["cache-control"] == "no-store"
+    job_id = int(response.json()["job_id"])
+    password = response.json()["password"]
+    assert isinstance(password, str) and 12 <= len(password) <= 72
+    assert browser.post(endpoint, json=APP_INSTALL).status_code == 409
+    assert browser.delete(BASE + "/sites/1").status_code == 409
+    assert (
+        browser.get(BASE + f"/jobs/{job_id}", headers=headers("bob")).status_code == 404
+    )
+
+    with Session(app.state.db) as db:
+        queued = db.get(Job, job_id)
+        assert queued is not None and password not in str(queued.params)
+        assert (
+            queued.app_install_credential
+            and password not in queued.app_install_credential
+        )
+        database = db.get(Database, queued.params["database_id"])
+        assert database is not None and database.pending_action == "appinstall"
+        db_name = database.name
+    assert browser.get(BASE + "/accounts").json()[0]["database_count"] == 1
+    assert browser.get(BASE + "/sites").json()[0]["app_install_job_id"] == str(job_id)
+
+    async def agent_call(op, params, *, stdin, on_progress):
+        assert op == "appinstall.run"
+        assert stdin == password and password not in str(params)
+        assert params["admin_email"] == "admin@example.test"
+        assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
+        assert params["db_name"] == db_name
+        await on_progress(3, "create_database")
+        progress = browser.get(BASE + f"/jobs/{job_id}")
+        assert progress.json()["result"] == {"phase": "create_database", "step": 3}
+        assert password not in progress.text
+        if fails:
+            await on_progress(0, "rollback")
+            assert (
+                browser.get(BASE + f"/jobs/{job_id}").json()["result"]["phase"]
+                == "rollback"
+            )
+            await on_progress(0, "rollback_complete")
+            raise AgentCommandFailedError(f"An error could mention {password}")
+        return {
+            "app": "joomla",
+            "version": "5.4.10",
+            "path": "/cms",
+            "database": db_name,
+        }
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    claimed = jobs.claim_next_job(app.state.db)
+    assert claimed is not None and claimed.id == job_id
+    outcome = asyncio.run(
+        appinstall.run_job(
+            app.state.db,
+            app.state.agent,
+            "test-secret",
+            app.state.license,
+            claimed,
+        )
+    )
+    jobs.finish_job(app.state.db, job_id, outcome)
+    final = browser.get(BASE + f"/jobs/{job_id}")
+    assert password not in final.text
+    assert final.json()["status"] == ("failed" if fails else "ok")
+    assert final.json()["result"] == (
+        {"phase": "rollback_complete"}
+        if fails
+        else {"app": "joomla", "path": "/cms", "version": "5.4.10"}
+    )
+    assert browser.get(BASE + "/accounts").json()[0]["database_count"] == (
+        0 if fails else 1
+    )
+    with Session(app.state.db) as db:
+        completed = db.get(Job, job_id)
+        assert completed is not None and completed.app_install_credential is None
+        reservation = db.scalar(select(Database).where(Database.name == db_name))
+        assert (
+            (reservation is None) if fails else (reservation.pending_operation is None)
+        )
+        assert db.scalar(
+            select(AuditLog.id).where(
+                AuditLog.action == "job.enqueue", AuditLog.target == f"job:{job_id}"
+            )
+        )
+
+
+@pytest.mark.parametrize("final_state", ["installed", "absent"])
+def test_interrupted_install_keeps_its_reservation_until_the_agent_settles(
+    app: FastAPI,
+    fake_agent: FakeAgent,
+    final_state: str,
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    endpoint = BASE + "/sites/1/appinstall"
+    app.state.license.dev = False
+    assert browser.post(endpoint, json=APP_INSTALL).status_code == 402
+    app.state.license.dev = True
+    assert (
+        browser.post(endpoint, json={**LARAVEL_INSTALL, "path": "/app"}).status_code
+        == 422
+    )
+    queued = browser.post(endpoint, json=APP_INSTALL)
+    assert queued.status_code == 202
+    job = jobs.claim_next_job(app.state.db)
+    assert job is not None
+
+    async def recover() -> None:
+        async with fake_agent.serve():
+            if final_state == "absent":
+                fake_agent.queue_error("config_test_failed", "Sensitive agent error")
+            else:
+                fake_agent.queue_response(b"")
+            outcome = await appinstall.run_job(
+                app.state.db, app.state.agent, "test-secret", app.state.license, job
+            )
+            assert outcome.reconcile
+            with Session(app.state.db) as db, db.begin():
+                interrupted = db.get_one(Job, job.id)
+                # Simulate the dispatch fence having elapsed and a new worker.
+                interrupted.params = {**interrupted.params, "dispatch_deadline_ns": 1}
+            restarted = jobs.recover_interrupted_jobs(
+                app.state.db, (appinstall.INSTALL,)
+            )
+            (running,) = restarted
+            fake_agent.queue_result({"state": "pending"})
+            fake_agent.queue_result({"state": final_state})
+            pending = await appinstall.recover(app.state.db, app.state.agent, running)
+            assert pending is None
+            assert browser.get(BASE + "/accounts").json()[0]["database_count"] == 1
+            assert browser.delete(BASE + "/sites/1").status_code == 409
+            settled = await appinstall.recover(app.state.db, app.state.agent, running)
+            assert settled is not None
+            jobs.finish_job(app.state.db, job.id, settled)
+            if final_state == "installed":
+                fake_agent.queue_result({"deleted": True})
+                deleted = await asyncio.to_thread(browser.delete, BASE + "/sites/1")
+                assert deleted.status_code == 204, deleted.text
+
+    asyncio.run(recover())
+    expected = [appinstall.INSTALL, "appinstall.status", "appinstall.status"]
+    if final_state == "installed":
+        expected.append("site.delete")
+    assert [call["op"] for call in fake_agent.calls] == expected
+    final = browser.get(BASE + f"/jobs/{job.id}").json()
+    assert final["status"] == ("ok" if final_state == "installed" else "failed")
+    assert final["error"] == (
+        None
+        if final_state == "installed"
+        else "The server configuration could not be applied."
+    )
+    assert browser.get(BASE + "/accounts").json()[0]["database_count"] == (
+        final_state == "installed"
+    )
+
+
+@pytest.mark.parametrize("state", ["queued", "completed", "expired"])
+def test_app_install_password_handoff_is_one_use_and_expires(
+    app: FastAPI, fake_agent: FakeAgent, state: str
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    queued = browser.post(BASE + "/sites/1/appinstall", json=APP_INSTALL)
+    assert queued.status_code == 202
+    job_id = int(queued.json()["job_id"])
+    password = queued.json()["password"]
+    job_path = BASE + f"/jobs/{job_id}"
+    password_path = job_path + "/appinstall/password"
+
+    if state == "completed":
+        job = jobs.claim_next_job(app.state.db)
+        assert job is not None and job.id == job_id
+
+        async def complete() -> None:
+            async with fake_agent.serve():
+                fake_agent.queue_result(
+                    {
+                        "app": "joomla",
+                        "version": "5.4.10",
+                        "path": "/cms",
+                        "database": job.params["agent_params"]["db_name"],
+                    }
+                )
+                outcome = await appinstall.run_job(
+                    app.state.db, app.state.agent, "test-secret", app.state.license, job
+                )
+                jobs.finish_job(app.state.db, job_id, outcome)
+
+        asyncio.run(complete())
+        assert browser.get(job_path).json()["status"] == "ok"
+    elif state == "expired":
+        with Session(app.state.db) as db, db.begin():
+            db.get_one(Job, job_id).app_install_handoff_expires_at = auth.utcnow()
+        appinstall.purge_expired_passwords(app.state.db)
+
+    view = browser.get(job_path)
+    assert view.json()["app_install_password_available"] is (state != "expired")
+    assert password not in view.text
+    assert browser.post(password_path, headers=headers("bob")).status_code == 404
+    assert browser.post(password_path, headers={CSRF_HEADER: ""}).status_code == 403
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = sorted(
+            pool.map(lambda _: browser.post(password_path), range(2)),
+            key=lambda response: response.status_code,
+        )
+    assert second.status_code == 404
+    if state == "expired":
+        assert first.status_code == 404
+    else:
+        assert first.status_code == 200
+        assert first.json() == {"password": password}
+        assert first.headers["cache-control"] == "no-store"
+    assert browser.get(job_path).json()["app_install_password_available"] is False
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, job_id)
+        assert job.app_install_handoff is None
+        assert job.app_install_handoff_expires_at is None
+        assert (job.app_install_credential is None) is (state == "completed")
+
+
 @pytest.mark.parametrize("restricted", [False, True])
 def test_every_client_resource_route_hides_other_clients(
     app: FastAPI, fake_agent: FakeAgent, restricted: bool
@@ -168,6 +661,7 @@ def test_every_client_resource_route_hides_other_clients(
         ("PATCH", "/sites/2/php", {"php_version": "8.4"}),
         ("DELETE", "/databases/2", None),
         ("POST", "/sites/2/ssl", None),
+        ("POST", "/sites/2/appinstall", {"app": "laravel", "version": "^12.0"}),
         (
             "POST",
             "/orders/upgrade",

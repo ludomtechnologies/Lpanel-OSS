@@ -28,6 +28,7 @@ from lpanel.services.audit import audit
 
 _SUFFIX = re.compile(r"[a-z0-9]{1,16}")
 Action = Literal["create", "delete", "set_password"]
+PendingAction = Literal[Action, "appinstall"]
 
 
 class DatabaseNotFound(Exception):

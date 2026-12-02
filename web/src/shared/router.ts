@@ -12,6 +12,7 @@ export function createPanelRouter(
   api: PanelApi,
   session: ReturnType<typeof useSessionStore>,
   sections: RouteRecordRaw[] = [{ path: '/', name: 'home', component: PanelHome }],
+  jobView: Component = JobProgress,
 ) {
   const router = createRouter({
     history,
@@ -21,7 +22,7 @@ export function createPanelRouter(
       {
         path: '/jobs/:id(\\d+)',
         name: 'job',
-        component: JobProgress,
+        component: jobView,
         props: (route) => ({ jobId: String(route.params.id), loadJob: api.job }),
       },
       { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },

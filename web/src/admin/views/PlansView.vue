@@ -16,7 +16,7 @@ const { busy, run } = useAction()
 const plans = ref<Plan[]>([])
 const savedOrder = ref<number[]>([])
 const dragging = ref<number | null>(null)
-const editing = ref<{ id: number | null; form: PlanForm } | null>(null)
+const editing = ref<{ original: Plan | null; form: PlanForm } | null>(null)
 const dirty = computed(() => plans.value.some((plan, index) => plan.id !== savedOrder.value[index]))
 const locked = computed(() => busy.value || Boolean(editing.value))
 
@@ -28,32 +28,58 @@ watch(data, (rows) => {
 function edit(plan?: Plan) {
   if (plan) {
     editing.value = {
-      id: plan.id,
+      original: plan,
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
         max_sites: plan.max_sites, max_databases: plan.max_databases, is_public: plan.is_public,
+        laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         featureLines: plan.features.join('\n'),
       },
     }
     return
   }
   editing.value = {
-    id: null,
+    original: null,
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
       disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, featureLines: '', is_public: false,
+      laravel_limits: null,
     },
   }
 }
 
+function toggleLaravel() {
+  if (!editing.value) return
+  editing.value.form.laravel_limits = editing.value.form.laravel_limits
+    ? null
+    : { memory_mb: 0, cpu_percent: 0, tasks_max: 0 }
+}
+
 function save() {
   if (!editing.value) return
-  const { id, form: { featureLines, ...fields } } = editing.value
+  const { original, form: { featureLines, laravel_limits, ...fields } } = editing.value
   const body = { ...fields, name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
-    if (id === null) await api.createPlan(body)
-    else await api.updatePlan(id, body, signal)
+    if (!original) {
+      await api.createPlan({ ...body, laravel_limits })
+    } else {
+      const previous = original.laravel_limits
+      const laravelChanged = laravel_limits?.memory_mb !== previous?.memory_mb
+        || laravel_limits?.cpu_percent !== previous?.cpu_percent
+        || laravel_limits?.tasks_max !== previous?.tasks_max
+      const patch: AdminSchema['PlanUpdate'] = { revision: original.revision }
+      for (const field of Object.keys(fields) as (keyof typeof fields)[]) {
+        if (body[field] !== original[field]) Object.assign(patch, { [field]: body[field] })
+      }
+      if (featureLines !== original.features.join('\n')
+        && (body.features.length !== original.features.length
+          || body.features.some((feature, index) => feature !== original.features[index]))) {
+        patch.features = body.features
+      }
+      if (laravelChanged) patch.laravel_limits = laravel_limits
+      if (Object.keys(patch).length > 1) await api.updatePlan(original.id, patch, signal)
+    }
     if (signal.aborted) return
     editing.value = null
     toast.show('Plan saved.')
@@ -102,7 +128,9 @@ function saveOrder() {
     try {
       for (const [sortOrder, plan] of reordered.entries()) {
         if (signal.aborted) return
-        if (plan.sort_order !== sortOrder) await api.updatePlan(plan.id, { sort_order: sortOrder }, signal)
+        if (plan.sort_order !== sortOrder) {
+          await api.updatePlan(plan.id, { sort_order: sortOrder, revision: plan.revision }, signal)
+        }
       }
       if (!signal.aborted) toast.show('Plan order saved.')
     } finally {
@@ -124,7 +152,7 @@ function saveOrder() {
     </div>
 
     <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">
-      <h3>{{ editing.id === null ? 'New plan' : 'Edit plan' }}</h3>
+      <h3>{{ editing.original ? 'Edit plan' : 'New plan' }}</h3>
       <fieldset :disabled="busy">
         <div class="form-grid">
           <label class="field">Name<input v-model="editing.form.name" required pattern=".*\S.*"></label>
@@ -142,6 +170,15 @@ function saveOrder() {
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
+        </div>
+        <label class="actions">
+          <input type="checkbox" :checked="editing.form.laravel_limits !== null" @change="toggleLaravel">
+          Allow new Laravel installations
+        </label>
+        <div v-if="editing.form.laravel_limits" class="form-grid">
+          <label class="field">Laravel memory (MiB)<input v-model.number="editing.form.laravel_limits.memory_mb" type="number" min="1" max="4294967295" required></label>
+          <label class="field">Laravel CPU (%)<input v-model.number="editing.form.laravel_limits.cpu_percent" type="number" min="1" max="4294967295" required></label>
+          <label class="field">Laravel maximum tasks<input v-model.number="editing.form.laravel_limits.tasks_max" type="number" min="1" max="4294967295" required></label>
         </div>
         <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
         <div class="actions form-actions">

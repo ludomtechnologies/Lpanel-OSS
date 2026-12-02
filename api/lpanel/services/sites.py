@@ -36,7 +36,7 @@ from lpanel.models import (
     SiteIdSequence,
     SiteName,
 )
-from lpanel.services import accounts, client_budgets, hosted_config
+from lpanel.services import accounts, appinstall, client_budgets, hosted_config
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -580,6 +580,10 @@ def delete(
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             _require_no_pending(db, account.id, site_id)
+            if appinstall.pending_for_site(db, account.id, site_id):
+                raise SiteConflict(
+                    "Wait for the app installation to finish before deleting this site."
+                )
             pending: dict[str, JsonValue] = {"action": "delete"}
             previous, cutoff = _record_operation(site, pending, agent)
             params: dict[str, JsonValue] = {

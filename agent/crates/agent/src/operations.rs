@@ -104,6 +104,11 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
     }),
+    ("appinstall.status", |ops, params, deadline| {
+        Box::pin(appinstall::status(ops, params, deadline, |name| {
+            std::env::var(name)
+        }))
+    }),
     ("appinstall.update", |ops, params, deadline| {
         Box::pin(appinstall::update(ops, params, deadline))
     }),

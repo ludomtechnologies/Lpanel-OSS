@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
@@ -39,6 +40,15 @@ def _validate_text(value: str) -> str:
 
 
 PlanText = Annotated[str, AfterValidator(_validate_text)]
+ResourceLimit = Annotated[int, Field(ge=1, le=2**32 - 1)]
+
+
+class LaravelLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_mb: ResourceLimit
+    cpu_percent: ResourceLimit
+    tasks_max: ResourceLimit
 
 
 class PlanTerms(BaseModel):
@@ -76,6 +86,7 @@ class PlanCreate(BaseModel):
     bandwidth_gb: Amount
     max_sites: Amount
     max_databases: Amount
+    laravel_limits: LaravelLimits | None = None
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -94,14 +105,16 @@ class PlanUpdate(BaseModel):
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
+    laravel_limits: LaravelLimits | None = None
+    revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None
     sort_order: SortOrder | SkipJsonSchema[None] = None
 
     @field_validator("*", mode="before")
     @classmethod
-    def require_value(cls, value: object) -> object:
-        if value is None:
+    def require_value(cls, value: object, info: ValidationInfo) -> object:
+        if value is None and info.field_name != "laravel_limits":
             raise ValueError("Omit the field to keep its current value.")
         return value
 
@@ -152,11 +165,19 @@ def create_plan(
 def update_plan(
     db: Session, plan_id: int, data: PlanUpdate, user_id: int, ip: str
 ) -> Plan | None:
+    changes = data.model_dump(exclude_unset=True, exclude={"revision"})
     with _write_plan(db):
-        plan = db.get(Plan, plan_id)
+        plan = db.get(Plan, plan_id, populate_existing=True)
         if plan is None:
             return None
-        for field, value in data.model_dump(exclude_unset=True).items():
+        if data.revision != plan.revision:
+            raise PlanConflict(
+                "This plan changed. Cancel this edit and refresh the plan."
+            )
+        if not changes:
+            return plan
+        plan.revision += 1
+        for field, value in changes.items():
             setattr(plan, field, value)
         audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return plan

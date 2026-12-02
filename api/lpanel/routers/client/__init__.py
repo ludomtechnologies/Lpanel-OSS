@@ -4,9 +4,10 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
 from lpanel.routers.auth import UserView, password_hash_busy, too_many_attempts
-from lpanel.routers.client import orders, resources, wordpress
+from lpanel.routers.client import appinstall, orders, resources, wordpress
 from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
 from lpanel.services.jobs import find_job
 
@@ -14,6 +15,7 @@ router = APIRouter(prefix="/api/client", tags=["client"])
 router.include_router(resources.router)
 router.include_router(orders.router)
 router.include_router(wordpress.router)
+router.include_router(appinstall.router)
 
 
 class ClientProfileView(BaseModel):
@@ -34,6 +36,10 @@ class ClientPasswordChange(BaseModel):
 
     current_password: SecretStr = Field(min_length=1, max_length=1024)
     new_password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class ClientJobView(JobView):
+    app_install_password_available: bool
 
 
 @router.get("/me")
@@ -85,8 +91,16 @@ def change_password(
 
 
 @router.get("/jobs/{id}")
-def get_job(id: JobId, user: Client, db: Db) -> JobView:
+def get_job(id: JobId, user: Client, db: Db) -> ClientJobView | JobView:
     job = find_job(db, id, owner_user_id=user.id)
     if job is None:
         raise HTTPException(404, "Job not found.")
-    return JobView.model_validate(job)
+    view = JobView.model_validate(job)
+    if job.kind != appinstall_service.INSTALL:
+        return view
+    return ClientJobView(
+        **view.model_dump(),
+        app_install_password_available=appinstall_service.password_available(
+            job, user.id
+        ),
+    )

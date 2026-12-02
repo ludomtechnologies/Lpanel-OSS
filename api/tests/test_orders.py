@@ -970,7 +970,15 @@ def test_plan_deletion_preserves_rejected_order_terms(panel: TYPE_PANEL) -> None
     (pending,) = admin.get(ORDERS).json()
     path = f"/api/admin/plans/{pending['plan_id']}"
     assert (
-        admin.patch(path, json={"name": "New name", "disk_mb": 250}).status_code == 200
+        admin.patch(
+            path,
+            json={
+                "name": "New name",
+                "disk_mb": 250,
+                "revision": admin.get(path).json()["revision"],
+            },
+        ).status_code
+        == 200
     )
     assert (
         admin.post(

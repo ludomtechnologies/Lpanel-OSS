@@ -7,7 +7,7 @@ type Schemas = components['schemas']
 export type PanelUser = Schemas['UserView']
 export type PanelRole = PanelUser['role']
 export type LoginData = Schemas['LoginRequest']
-export type Job = Schemas['JobView']
+export type Job = Schemas['JobView'] | Schemas['ClientJobView']
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
 export const CSRF_HEADER = 'X-CSRF-Token'
 

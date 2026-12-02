@@ -7,6 +7,7 @@ import { createMemoryHistory, isNavigationFailure, NavigationFailureType } from 
 
 import LoginView from '../src/admin/LoginView.vue'
 import DatabasesView from '../src/admin/views/DatabasesView.vue'
+import ClientDatabasesView from '../src/panel/views/DatabasesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
 import PanelShell from '../src/shared/components/PanelShell.vue'
 import { createPanelRouter } from '../src/shared/router'
@@ -16,6 +17,35 @@ import { renderer, TestNode } from './renderer'
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test.each(['admin', 'client'] as const)('the %s database list disables controls on a pending app reservation', async (role) => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === `/api/${role}/me`) return Response.json({ role })
+    if (path === `/api/${role}/accounts`) return Response.json([])
+    if (path === `/api/${role}/databases`) {
+      return Response.json([{ id: 42, account_id: 1, account_username: 'alice',
+        db_user: 'alice_app', name: 'alice_app', pending_action: 'appinstall', phpmyadmin_available: false }])
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp({ render: () => h(PanelShell, { title: 'Lpanel' }) })
+  const pinia = createPinia()
+  const api = createPanelApi(role, `https://${role}.example.test`)
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
+    { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
+    { path: '/databases', name: 'databases', component: role === 'admin' ? DatabasesView : ClientDatabasesView },
+  ])
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/databases')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('App installation pending'))
+  expect(root.button('Delete').props.disabled).toBe(true)
+  if (role === 'admin') expect(root.button('Reset password').props.disabled).toBe(true)
 })
 
 test.each([

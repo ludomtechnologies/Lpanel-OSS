@@ -62,7 +62,7 @@ class DatabaseView(BaseModel):
     account_id: int
     name: str
     db_user: str
-    pending_action: databases.Action | None
+    pending_action: databases.PendingAction | None
     password_reset_required: bool
     created_at: datetime
 

@@ -7,12 +7,12 @@ import { createPanelRouter } from './router'
 import { useSessionStore } from './session'
 import './styles.css'
 
-export function mountPanel(root: Component, login: Component, role: PanelRole, sections?: RouteRecordRaw[]) {
+export function mountPanel(root: Component, login: Component, role: PanelRole, sections?: RouteRecordRaw[], jobView?: Component) {
   const app = createApp(root)
   const pinia = createPinia()
   const api = createPanelApi(role)
   app.provide(panelApiKey, api)
   app.use(pinia)
-  app.use(createPanelRouter(createWebHistory(), login, api, useSessionStore(pinia), sections))
+  app.use(createPanelRouter(createWebHistory(), login, api, useSessionStore(pinia), sections, jobView))
   app.mount('#app')
 }

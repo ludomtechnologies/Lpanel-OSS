@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     get_settings,
     require_license_active,
 )
-from lpanel.services import accounts, databases, phpmyadmin, sites, ssl
+from lpanel.services import accounts, appinstall, databases, phpmyadmin, sites, ssl
 from lpanel.services.client_budgets import RateLimited
 
 router = APIRouter()
@@ -74,6 +74,7 @@ class SiteView(BaseModel):
     ssl_enabled: bool
     certificate_expires_at: datetime | None
     ssl_job: ClientSslJob | None = None
+    app_install_job_id: str | None = None
 
     @classmethod
     def from_site(
@@ -81,6 +82,7 @@ class SiteView(BaseModel):
         site: Site,
         expires_at: datetime | None = None,
         ssl_job: Job | None = None,
+        app_install_job_id: int | None = None,
     ) -> "SiteView":
         return cls(
             id=site.id,
@@ -97,6 +99,9 @@ class SiteView(BaseModel):
             )
             if ssl_job is not None
             else None,
+            app_install_job_id=str(app_install_job_id)
+            if app_install_job_id is not None
+            else None,
         )
 
 
@@ -106,6 +111,7 @@ class ClientDatabaseView(BaseModel):
     name: str
     db_user: str
     account_username: str
+    pending_action: databases.PendingAction | None
     phpmyadmin_available: bool
 
 
@@ -163,7 +169,7 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(
-        select(Site, Certificate.expires_at, Job)
+        select(Site, Certificate.expires_at, Job, appinstall.latest_job_id())
         .select_from(Site)
         .join(Account, Account.id == Site.account_id)
         .outerjoin(Certificate)
@@ -171,7 +177,10 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
         .where(Account.owner_user_id == user.id)
         .order_by(Site.id)
     )
-    return [SiteView.from_site(site, expires_at, job) for site, expires_at, job in rows]
+    return [
+        SiteView.from_site(site, expires_at, job, install_id)
+        for site, expires_at, job, install_id in rows
+    ]
 
 
 @router.get("/databases")
@@ -190,6 +199,7 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
             name=database.name,
             db_user=database.db_user,
             account_username=account.username,
+            pending_action=database.pending_action,
             phpmyadmin_available=(
                 available
                 and account.status == "active"

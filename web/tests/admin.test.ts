@@ -161,12 +161,14 @@ test('admin settings guard stale saves and the license view follows the current 
   expect(root.content).not.toContain('License status refresh failed.')
 })
 
+const starter: AdminSchema['AdminPlanView'] = {
+  id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
+  period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
+  disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, is_public: true,
+  laravel_limits: null, revision: 0,
+}
+
 test('a reordered plan list is saved through CSRF-protected plan updates', async () => {
-  const starter: AdminSchema['AdminPlanView'] = {
-    id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
-    period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
-    disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1, is_public: true,
-  }
   const plus = { ...starter, id: 2, name: 'Plus', slug: 'plus', sort_order: 1 }
   const saved = [{ ...plus, sort_order: 0 }, { ...starter, sort_order: 1 }]
   const fetchMock = vi.spyOn(globalThis, 'fetch')
@@ -200,8 +202,61 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   ])
   for (const [sortOrder, patch] of requests.filter(({ method }) => method === 'PATCH').entries()) {
     expect(patch.headers.get('X-CSRF-Token')).toBe('admin-token')
-    expect(await patch.json()).toEqual({ sort_order: sortOrder })
+    expect(await patch.json()).toEqual({ sort_order: sortOrder, revision: 0 })
   }
+})
+
+test.each(['description', 'limits', 'disable'] as const)('a stale plan form sends only changed fields for %s and keeps the edit open on conflict', async (change) => {
+  const limits = { memory_mb: 512, cpu_percent: 75, tasks_max: 20 }
+  const opened = { ...starter, laravel_limits: limits, revision: 3 }
+  const description = 'Updated plan description'
+  const conflict = 'This plan changed. Cancel this edit and refresh the plan.'
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([opened]))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ detail: conflict }, { status: 409 }))
+  const pinia = createPinia()
+  const app = renderer.createApp(PlansView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(pinia)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.button('Edit').props.disabled).toBe(false))
+  root.button('Edit').click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  if (change === 'description') {
+    const [textarea] = form.findAll('textarea')
+    textarea.value = description
+    textarea.dispatchEvent(new Event('input'))
+  } else if (change === 'disable') {
+    const toggle = form.findAll('label').find((node) => node.content.includes('Allow new Laravel installations'))?.findAll('input')[0]
+    if (!toggle) throw new Error('Missing Laravel toggle')
+    const toggleLaravel = toggle.props.onChange as () => void
+    toggleLaravel()
+  } else {
+    const memory = form.findAll('label').find((node) => node.content.includes('Laravel memory'))?.findAll('input')[0]
+    if (!memory) throw new Error('Missing Laravel memory field')
+    memory.value = '768'
+    memory.dispatchEvent(new Event('input'))
+  }
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  const toast = useToasts(pinia)
+  await vi.waitFor(() => expect(toast.message).toBe(conflict))
+  const patch = fetchMock.mock.calls.map(([request]) => request as Request).find((request) => request.method === 'PATCH')
+  expect(patch?.headers.get('X-CSRF-Token')).toBe('admin-token')
+  const body = await patch?.json()
+  if (change === 'description') {
+    expect(body).toEqual({ description, revision: opened.revision })
+  } else {
+    expect(body).toEqual({
+      laravel_limits: change === 'disable' ? null : { ...limits, memory_mb: 768 },
+      revision: opened.revision,
+    })
+  }
+  expect(root.findAll('form')).toHaveLength(1)
 })
 
 test('database password reset uses only the one-time response and skips the cache', async () => {

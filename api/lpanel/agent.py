@@ -25,7 +25,7 @@ _OPERATION_TIMEOUTS = {
     "site.set_php": 180.0,
 }
 _LARAVEL_INSTALL_TIMEOUT = 515.0
-_MAX_APP_PROGRESS = 34
+_MAX_APP_PROGRESS = 35
 
 
 class AgentError(Exception):
