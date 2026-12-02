@@ -402,10 +402,21 @@ def test_interrupted_operations_keep_reservations_and_retry(
         assert mutation_params(first) == mutation_params(retry)
 
 
+@pytest.mark.parametrize(
+    ("error_message", "status"),
+    [
+        ("php: FPM version is not installed", 422),
+        ("site request dispatch deadline has passed", 504),
+    ],
+)
 def test_confirmed_rejection_releases_reserved_names(
-    settings: Settings, engine: Engine, fake_agent: FakeAgent
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    error_message: str,
+    status: int,
 ) -> None:
-    fake_agent.queue_error("validation", "php: FPM version is not installed")
+    fake_agent.queue_error("validation", error_message)
     fake_agent.queue_result(
         {"docroot": "/home/other/web/xn--bcher-kva.example/public_html"}
     )
@@ -415,7 +426,7 @@ def test_confirmed_rejection_releases_reserved_names(
     async def exercise() -> None:
         async with fake_agent.serve(), browser(settings) as client:
             response = await client.post(SITES, json=SITE)
-            assert response.status_code == 422
+            assert response.status_code == status
             assert (await client.get(SITES)).json() == []
             response = await client.post(SITES, json={**SITE, "account_id": 2})
             assert response.status_code == 201, response.text

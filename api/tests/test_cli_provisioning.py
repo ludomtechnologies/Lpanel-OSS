@@ -125,6 +125,11 @@ def test_plan_commands(plan: None, engine: Engine, fake_agent: FakeAgent) -> Non
     listed = runner.invoke(cli.app, ["plan", "list"])
     assert listed.exit_code == 0, listed.output
     assert listed.stdout == "1\tstarter\tStarter\n"
+    with Session(engine) as session, session.begin():
+        session.get_one(Plan, 1).name = "Starter\tPlus\nSecond line\r\\literal"
+    escaped = runner.invoke(cli.app, ["plan", "list"])
+    assert escaped.exit_code == 0, escaped.output
+    assert escaped.stdout == "1\tstarter\tStarter\\tPlus\\nSecond line\\r\\\\literal\n"
     duplicate = runner.invoke(cli.app, PLAN_ADD)
     assert duplicate.exit_code == 1
     assert "slug already exists" in duplicate.stderr

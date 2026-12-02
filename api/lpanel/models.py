@@ -366,6 +366,7 @@ class PhpMyAdminToken(Base):
         ForeignKey("databases.id", ondelete="CASCADE"), index=True
     )
     expires_at: Mapped[datetime] = mapped_column(index=True)
+    launch_ip: Mapped[str | None]
 
 
 class Certificate(Base):

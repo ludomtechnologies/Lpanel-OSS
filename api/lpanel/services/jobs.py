@@ -131,6 +131,15 @@ def finish_job(engine: Engine, job_id: int, outcome: JobOutcome) -> None:
         audit(db, f"job.{job.status}", f"job:{job_id}")
 
 
+def record_recovery_error(engine: Engine, job_id: int, error: str) -> None:
+    with Session(engine) as db, db.begin():
+        db.execute(
+            update(Job)
+            .where(Job.id == job_id, Job.status == "running")
+            .values(error=error)
+        )
+
+
 async def execute_job(job: Job, handlers: Mapping[str, JobHandler]) -> JobOutcome:
     handler = handlers.get(job.kind)
     if handler is None:
@@ -289,13 +298,23 @@ async def _process_jobs(
     next_recovery = 0.0
     clock = asyncio.get_running_loop().time
     completed: tuple[int, JobOutcome] | None = None
-    while not stop.is_set() or completed is not None:
+    recovering: tuple[Job, str] | None = None
+    while not stop.is_set() or completed is not None or recovering is not None:
         try:
             if completed is not None:
                 # Retry storing the outcome after a database failure. The handler
                 # has already run and may have applied changes outside SQLite.
                 await run_db_operation(finish_job, engine, *completed)
                 completed = None
+                continue
+            if recovering is not None:
+                recovery_job, error = recovering
+                await run_db_operation(
+                    record_recovery_error, engine, recovery_job.id, error
+                )
+                recovery_job.error = error
+                pending.append(recovery_job)
+                recovering = None
                 continue
             if pending and clock() >= next_recovery:
                 interrupted = pending[0]
@@ -313,12 +332,18 @@ async def _process_jobs(
         except SQLAlchemyError as exc:
             logger.error("Job queue database operation failed (%s)", type(exc).__name__)
             if stop.is_set():
-                return
+                # The lifespan bounds this grace period. Allow another write
+                # without running a new handler after shutdown begins.
+                await asyncio.sleep(POLL_INTERVAL)
+                continue
         else:
             if job is not None:
                 outcome = await execute_job(job, handlers)
                 if outcome.reconcile and job.kind in recovery_handlers:
-                    pending.append(job)
+                    if outcome.error is None:
+                        pending.append(job)
+                    else:
+                        recovering = (job, outcome.error)
                 else:
                     completed = (job.id, outcome)
                 continue

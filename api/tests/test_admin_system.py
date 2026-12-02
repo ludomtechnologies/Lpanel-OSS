@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
+import subprocess
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -889,6 +890,58 @@ def test_lost_rebuild_reply_blocks_mutations_until_its_dispatch_deadline(
         "system.rebuild",
         "site.delete",
     ]
+
+
+def test_updater_liveness_tracks_a_lock_inherited_from_flock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "update.lock"
+    liveness = path.with_suffix(".live")
+    monkeypatch.setattr(system, "UPDATE_LOCK_FILE", path)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+    assert system.updater_running() is False
+    path.touch(mode=0o600)
+    with path.open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert system.updater_running() is True
+    assert system.updater_running() is False
+    os.mkfifo(liveness, mode=0o644)
+    assert system.updater_running() is False
+
+    # Match `exec 9>>"$LOCK"; flock -n 9`: the acquiring subprocess exits
+    # while its parent retains the lock's open file description.
+    with liveness.open("r+b", buffering=0), path.open("ab") as lock:
+        fd = lock.fileno()
+        subprocess.run(["flock", "-n", str(fd)], check=True, pass_fds=(fd,))
+        with path.open("rb") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert system.updater_running() is True
+    assert system.updater_running() is False
+    with path.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_updater_liveness_requires_a_trusted_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "update.lock"
+    liveness = path.with_suffix(".live")
+    monkeypatch.setattr(system, "UPDATE_LOCK_FILE", path)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+    liveness.touch()
+    assert system.updater_running() is None
+    liveness.unlink()
+    os.mkfifo(liveness, mode=0o644)
+    with liveness.open("r+b", buffering=0):
+        liveness.chmod(0o666)
+        assert system.updater_running() is None
+        liveness.chmod(0o644)
+        monkeypatch.setattr(system, "_UPDATER_UID", os.getuid() + 1)
+        assert system.updater_running() is None
+        monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+        liveness.rename(tmp_path / "other.live")
+        liveness.symlink_to(tmp_path / "other.live")
+        assert system.updater_running() is None
 
 
 def test_updates_reads_published_status_and_installed_version(

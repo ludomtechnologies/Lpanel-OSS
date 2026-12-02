@@ -985,14 +985,14 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     check_phpmyadmin_compatibility "$new"
     if [[ ! -x /usr/bin/git ]]; then
       log "installing Git for Laravel recipes"
-      apt-get update 8>&- 9>&- \
-        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git 8>&- 9>&- \
+      apt-get update 6>&- 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git 6>&- 8>&- 9>&- \
         || die "could not install Git"
     fi
     if [[ ! -x /usr/bin/unzip ]]; then
       log "installing unzip for verified WordPress packages"
-      apt-get update -qq 8>&- 9>&- \
-        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 8>&- 9>&- \
+      apt-get update -qq 6>&- 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 6>&- 8>&- 9>&- \
         || die "could not install unzip"
     fi
     if [[ $ROLLBACK -eq 1 ]]; then

@@ -26,6 +26,11 @@ _OPERATION_TIMEOUTS = {
 }
 _LARAVEL_INSTALL_TIMEOUT = 515.0
 _MAX_APP_PROGRESS = 34
+_UNFRAMED_VALIDATION = {
+    "invalid request envelope",
+    "request line exceeds 1 MiB",
+    "request line must end with a newline",
+}
 
 
 class AgentError(Exception):
@@ -225,6 +230,18 @@ def _decode_frame(line: bytes, request_id: str) -> dict[str, JsonValue]:
     if not isinstance(response, dict):
         raise AgentProtocolError("Agent response must be a JSON object.")
     if response.get("id") != request_id:
+        if (
+            response.keys() == {"id", "ok", "error"}
+            and response["id"] is None
+            and response["ok"] is False
+            and isinstance(error := response["error"], dict)
+            and error.keys() == {"code", "message"}
+            and isinstance(message := error["message"], str)
+        ):
+            if error["code"] == "validation" and message in _UNFRAMED_VALIDATION:
+                raise AgentValidationError(message, before_dispatch=True)
+            if error["code"] == "internal" and message == "request timed out":
+                raise AgentInternalError(message, before_dispatch=True)
         raise AgentProtocolError("Agent response ID does not match the request.")
     return cast(dict[str, JsonValue], response)
 

@@ -98,7 +98,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0026\n"
+    assert heads.stdout == "0026a\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -173,7 +173,7 @@ def test_migrate_from_either_0025_schema(db_path: Path, lane_revision: str) -> N
 
     for _ in range(2):
         assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("SELECT kind FROM jobs").fetchall() == [("test",)]
         assert "max_db_user_connections" in {
@@ -235,7 +235,7 @@ def test_migrate_backfills_provisioned_disk_from_completed_receipts(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update FROM phpmyadmin_update WHERE id = 1"
@@ -260,7 +260,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -296,7 +296,7 @@ def test_migrate_from_legacy_panel_settings_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT value FROM settings WHERE key = 'signups_open'"
@@ -323,7 +323,7 @@ def test_migrate_phpmyadmin_signon_and_schedule_lanes(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM phpmyadmin_tokens"
@@ -343,7 +343,7 @@ def test_migrate_from_legacy_client_resources_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         tables = {
             name
@@ -367,7 +367,7 @@ def test_migrate_from_legacy_rebuild_dispatch_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT boot_id, deadline_ns FROM rebuild_dispatch WHERE id = 1"
@@ -408,7 +408,7 @@ def test_migrate_from_legacy_phpmyadmin_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update, next_check_at FROM phpmyadmin_update WHERE id = 1"
@@ -453,7 +453,7 @@ def test_migrate_from_legacy_signup_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("""
             SELECT provision_error, json_extract(plan_snapshot, '$.slug'), upgrade_account_id
@@ -489,7 +489,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0026"
+    assert db.current_revision(db_url) == "0026a"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
@@ -702,6 +702,7 @@ def test_doctor_reports_broken_and_healthy_services(
 
     php_root = db_path.parent / "php"
     (php_root / "8.4" / "fpm").mkdir(parents=True)
+    (php_root / "8.3" / "fpm").mkdir(parents=True)
     monkeypatch.setattr(doctor, "_PHP_ROOT", php_root)
     broken = True
     ran: list[tuple[str, ...]] = []
@@ -730,6 +731,10 @@ def test_doctor_reports_broken_and_healthy_services(
         ran.append(argv)
         if argv[-1] == "-t":
             assert not privileges_dropped
+        if argv[1] == "list-unit-files":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="php8.4-fpm.service enabled enabled\n", stderr=""
+            )
         if argv[1] == "show":
             if argv[-1] == "postfix.service":
                 state = "exited" if broken else "running"
@@ -814,6 +819,7 @@ def test_doctor_reports_broken_and_healthy_services(
     assert not db_path.exists()
     assert ("/usr/sbin/nginx", "-t") in ran
     assert ("/usr/bin/systemctl", "is-active", "--", "php8.4-fpm.service") in ran
+    assert not any(argv[-1] == "php8.3-fpm.service" for argv in ran)
 
     broken = False
     status_file.write_text(json.dumps({**status, "state": "available"}))
@@ -853,8 +859,8 @@ def test_doctor_reports_broken_and_healthy_services(
             malformed_url.stdout
         )
     assert "Update status OK" in malformed_url.stdout
-    assert missing_status.exit_code == 1
-    assert "Update status check failed" in missing_status.stdout
+    assert missing_status.exit_code == 0
+    assert "The updater has not checked for updates yet." in missing_status.stdout
     assert "account portal" not in missing_status.stdout.lower()
     for role, domain in (
         ("admin", "admin.example.test"),
@@ -930,6 +936,66 @@ def test_doctor_validates_dns_destinations(
     else:
         with pytest.raises(ValueError, match=failure):
             doctor._dns("example.test", panel_ip, allow_cloudflare=allow_cloudflare)
+
+
+def test_doctor_accepts_local_ipv6_for_dual_stack_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def resolve(*args: object, **kwargs: object) -> list[tuple[object, ...]]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.2", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2001:db8::2", 443, 0, 0)),
+        ]
+
+    def run(*argv: str) -> str:
+        assert argv == (
+            "/usr/sbin/ip",
+            "-j",
+            "-6",
+            "address",
+            "show",
+            "scope",
+            "global",
+        )
+        return '[{"addr_info":[{"local":"2001:db8::2"}]}]'
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(doctor, "_run", run)
+    assert doctor._dns("example.test", "192.0.2.2", allow_cloudflare=False) == (
+        "192.0.2.2, 2001:db8::2"
+    )
+
+
+def test_doctor_distinguishes_manual_rollback_from_interrupted_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-status.json"
+    monkeypatch.setattr(system, "UPDATE_STATUS_FILE", path)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+    monkeypatch.setattr(system, "updater_running", lambda: False)
+    status = {
+        "state": "rolled_back",
+        "message": "rolled back to 1.0.0",
+        "current": "1.0.0",
+        "latest": "",
+        "channel": "stable",
+        "auto_update": True,
+        "checked_at": "2026-12-01T00:00:00Z",
+    }
+    path.write_text(json.dumps(status))
+    assert "Manual rollback completed" in doctor._update_status()
+    path.write_text(
+        json.dumps({**status, "message": "update failed and was rolled back"})
+    )
+    with pytest.raises(ValueError, match="rolled_back"):
+        doctor._update_status()
+    path.write_text(json.dumps({**status, "state": "updating"}))
+    with pytest.raises(ValueError, match="updater stopped"):
+        doctor._update_status()
+    path.write_text("{unreadable")
+    with pytest.raises(ValueError, match="unreadable"):
+        doctor._update_status()
 
 
 @pytest.mark.parametrize(

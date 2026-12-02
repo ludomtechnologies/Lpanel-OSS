@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import Order, User
-from lpanel.routers.admin.pagination import PAGE_SIZE, BeforeId, page
+from lpanel.routers.admin.pagination import PAGE_SIZE, BeforeId, Page, page
 from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
     Agent,
@@ -92,7 +92,8 @@ def list_orders(
     response: Response,
     before_id: BeforeId | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = PAGE_SIZE,
-) -> list[OrderView]:
+    pagination: Literal["headers", "body"] = "headers",
+) -> list[OrderView] | Page[OrderView]:
     def order_view(order: Order) -> OrderView:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
@@ -102,7 +103,7 @@ def list_orders(
     if result.next_before_id is not None:
         response.headers[NEXT_CURSOR_HEADER] = result.next_before_id
         response.headers["X-Next-Cursor"] = result.next_before_id
-    return result.items
+    return result if pagination == "body" else result.items
 
 
 @router.post(

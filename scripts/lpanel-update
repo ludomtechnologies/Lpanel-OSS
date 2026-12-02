@@ -157,6 +157,17 @@ deny_update_license() {
 }
 
 # --- single instance -------------------------------------------------------
+liveness="${LOCK%.lock}.live"
+if [[ ! -e "$liveness" && ! -L "$liveness" ]]; then
+  mkfifo -m 0644 -- "$liveness" || [[ -p "$liveness" ]] || exit 1
+fi
+if [[ -L "$liveness" || ! -p "$liveness" || ! -O "$liveness" ]]; then
+  echo "invalid lpanel-update liveness FIFO" >&2
+  exit 1
+fi
+# Open the writer before attempting the lock, and inherit it alongside FD 9.
+# No data is sent. Readers can tell when the last writer closes.
+exec 6<>"$liveness"
 exec 9>>"$LOCK"
 flock -n 9 || { echo "another lpanel-update is running" >&2; exit 1; }
 if [[ -d "$UNINSTALL_STATE" && ! -f "$UNINSTALL_STATE/files.done" ]]; then

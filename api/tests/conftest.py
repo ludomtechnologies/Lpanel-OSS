@@ -36,13 +36,32 @@ class FakeAgent:
 
     @asynccontextmanager
     async def serve(self) -> AsyncIterator[None]:
+        connections: set[asyncio.Task[None]] = set()
+        writers: set[asyncio.StreamWriter] = set()
+
+        def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writers.add(writer)
+            task = asyncio.create_task(self._handle_connection(reader, writer))
+            connections.add(task)
+            task.add_done_callback(connections.discard)
+            task.add_done_callback(lambda _: writers.discard(writer))
+
         server = await asyncio.start_unix_server(
-            self._handle_connection, self.socket_path, limit=1024 * 1024
+            accept, self.socket_path, limit=1024 * 1024
         )
         try:
-            async with server:
-                yield
+            yield
         finally:
+            server.close()
+            for writer in writers:
+                writer.close()
+            for task in connections:
+                task.cancel()
+            await asyncio.gather(*connections, return_exceptions=True)
+            await asyncio.gather(
+                *(writer.wait_closed() for writer in writers), return_exceptions=True
+            )
+            await server.wait_closed()
             self.socket_path.unlink(missing_ok=True)
 
     async def _handle_connection(

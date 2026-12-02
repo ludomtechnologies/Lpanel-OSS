@@ -270,6 +270,50 @@ def test_plan_reorder_accepts_catalogs_above_the_edit_body_limit(
     assert [plan["id"] for plan in changed.json()] == ids[::-1]
 
 
+def test_bulk_reorder_is_atomic_and_accepts_large_catalogs(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    ids = list(range(10000, 13000))
+    path = f"{ADMIN_PLANS}/reorder"
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            Plan(**{**PLAN_FIELDS, "slug": f"plan-{id}", "id": id}) for id in ids
+        )
+
+    reverse = ids[::-1]
+    assert (
+        browser.put(path, json={"expected_ids": ids, "ids": reverse}).status_code == 401
+    )
+    assert (
+        browser.put(
+            path,
+            headers=ADMIN,
+            json={"expected_ids": ids, "ids": [*reverse[:-1], reverse[0]]},
+        ).status_code
+        == 409
+    )
+    assert (
+        browser.put(
+            path, headers=ADMIN, json={"expected_ids": ids, "ids": reverse}
+        ).status_code
+        == 204
+    )
+    assert (
+        browser.put(
+            path, headers=ADMIN, json={"expected_ids": ids, "ids": ids}
+        ).status_code
+        == 409
+    )
+
+    with Session(app.state.db) as db:
+        ordered = db.execute(
+            select(Plan.id, Plan.sort_order).order_by(Plan.sort_order)
+        ).all()
+        assert ordered == list(zip(reverse, range(len(ids)), strict=True))
+        assert db.scalars(select(AuditLog.action)).all() == ["plan.reorder"]
+
+
 def test_public_catalog_orders_and_projects_existing_plans(
     panel: tuple[FastAPI, TestClient],
 ) -> None:
@@ -728,6 +772,18 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
             {**PLAN_FIELDS, "features": json.dumps(old_features)},
         )
         db.execute(
+            text("""
+                INSERT INTO plans (
+                    id, slug, name, description, price_cents, currency, period,
+                    disk_mb, bandwidth_gb, max_sites, max_databases, features, is_public
+                ) VALUES (
+                    2, 'legacy-null', :name, :description, :price_cents, :currency, :period,
+                    :disk_mb, :bandwidth_gb, :max_sites, :max_databases, 'null', 0
+                )
+                """),
+            PLAN_FIELDS,
+        )
+        db.execute(
             text(
                 "INSERT INTO accounts (owner_user_id, plan_id, username) VALUES (1, 1, 'client')"
             )
@@ -741,6 +797,7 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
     migrate(settings.db_url)
 
     with Session(engine) as db, db.begin():
+        assert db.get_one(Plan, 2).features == []
         assert db.scalars(select(Account.plan_id)).one() == 1
         assert db.scalars(select(Order.plan_id)).one() == 1
         assert db.scalars(select(AuditLog.target)).one() == "plan:5"

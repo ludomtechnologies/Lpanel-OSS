@@ -225,9 +225,7 @@ def test_worker_persists_issuance_status_and_keeps_installed_cert_on_failure(
                 browser, browser.post(issue_path, headers=ADMIN).json()["id"]
             )
             assert job["status"] == "failed"
-            assert (
-                job["error"] == "The agent did not install a certificate for this job."
-            )
+            assert job["error"] == "The agent returned an invalid certificate response."
             site = browser.get(site_path, headers=ADMIN).json()
             assert site["ssl_enabled"] is True
             assert site["certificate"] == {
@@ -420,8 +418,9 @@ def test_restart_recovers_installed_certificate_without_reissuing(
         ).all() == ["job.enqueue", "job.start", "job.ok"]
 
 
+@pytest.mark.parametrize("installed", [False, True])
 def test_lost_issuance_reply_stays_deduplicated_until_agent_confirms(
-    panel: Panel, fake_agent: FakeAgent
+    panel: Panel, fake_agent: FakeAgent, installed: bool
 ) -> None:
     app, browser, site_path, _, _ = panel
     fake_agent.queue_result(None)
@@ -439,8 +438,14 @@ def test_lost_issuance_reply_stays_deduplicated_until_agent_confirms(
             assert pending["id"] == job_id
             assert pending["status"] == "running"
             assert browser.get(site_path, headers=ADMIN).json()["certificate"] is None
-            fake_agent.queue_result({"expires_at": "2099-06-15T12:34:56Z"})
-            assert wait_for_job(browser, job_id)["status"] == "ok"
+            fake_agent.queue_result(
+                {"expires_at": "2099-06-15T12:34:56Z" if installed else None}
+            )
+            result = wait_for_job(browser, job_id)
+            assert result["status"] == ("ok" if installed else "failed")
+            assert result["error"] == (
+                None if installed else "Could not reach the agent."
+            )
 
     assert [call["op"] for call in fake_agent.calls[:2]] == [ssl.PREPARE, ssl.ISSUE]
     assert all(call["op"] == ssl.RECOVER for call in fake_agent.calls[2:])

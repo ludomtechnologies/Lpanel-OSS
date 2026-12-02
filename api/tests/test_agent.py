@@ -208,6 +208,32 @@ def test_rejects_invalid_replies(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(
+    ("code", "message", "error_type"),
+    [
+        ("validation", "request line exceeds 1 MiB", AgentValidationError),
+        ("internal", "request timed out", AgentInternalError),
+        ("internal", "unrelated error", AgentProtocolError),
+    ],
+)
+def test_agent_only_accepts_known_unframed_errors(
+    fake_agent: FakeAgent, code: str, message: str, error_type: type[AgentError]
+) -> None:
+    fake_agent.queue_response(
+        {"id": None, "ok": False, "error": {"code": code, "message": message}}
+    )
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            with pytest.raises(error_type) as failure:
+                await AgentClient(fake_agent.socket_path).call("system.ping")
+            if error_type is not AgentProtocolError:
+                assert failure.value.before_dispatch
+                assert (failure.value.code, failure.value.message) == (code, message)
+
+    asyncio.run(exercise())
+
+
 def test_request_limit_and_large_response(fake_agent: FakeAgent) -> None:
     large_result = "x" * (1024 * 1024)
     fake_agent.queue_result(large_result)

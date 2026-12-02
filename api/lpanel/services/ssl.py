@@ -351,7 +351,9 @@ async def recover(agent: AgentClient, engine: Engine, job: Job) -> JobOutcome | 
                 expires_at = None
         if expires_at is None:
             return outcome(
-                target, None, "The agent did not install a certificate for this job."
+                target,
+                None,
+                job.error or "The agent did not install a certificate for this job.",
             )
         return outcome(target, expires_at)
     except AgentError as exc:

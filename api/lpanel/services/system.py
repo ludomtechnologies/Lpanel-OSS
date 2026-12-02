@@ -129,7 +129,9 @@ def read_updates() -> Updates:
     running = updater_running()
     return Updates(
         current_version=release_version(),
-        status=read_update_status(UPDATE_STATUS_FILE, UpdateStatus),
+        status=read_update_status(
+            UPDATE_STATUS_FILE, UpdateStatus, require_updater_owner=True
+        ),
         manual_status=read_update_status(
             MANUAL_UPDATE_STATUS_FILE, ManualUpdateStatus, require_updater_owner=True
         ),
@@ -138,6 +140,36 @@ def read_updates() -> Updates:
 
 
 def updater_running() -> bool | None:
+    try:
+        fd = os.open(
+            UPDATE_LOCK_FILE.with_suffix(".live"),
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+    except FileNotFoundError:
+        return _updater_lock_held()
+    except OSError:
+        return None
+
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISFIFO(info.st_mode)
+            or info.st_uid != _UPDATER_UID
+            or info.st_mode & 0o022
+        ):
+            return None
+        if os.read(fd, 1):
+            return None
+    except BlockingIOError:
+        return True
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return _updater_lock_held()
+
+
+def _updater_lock_held() -> bool | None:
     # Inspect the kernel's lock table without opening the root-owned file or
     # briefly taking a lock that would make a concurrent updater exit.
     try:
@@ -166,7 +198,11 @@ def updater_running() -> bool | None:
 
 
 def read_update_status[T: UpdateStatus](
-    path: Path, status_type: type[T], *, require_updater_owner: bool = False
+    path: Path,
+    status_type: type[T],
+    *,
+    require_updater_owner: bool = False,
+    raise_unreadable: bool = False,
 ) -> T | None:
     try:
         # The API owns the parent directory. Open only a regular status file,
@@ -192,6 +228,8 @@ def read_update_status[T: UpdateStatus](
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
+        if raise_unreadable:
+            raise ValueError("Updater status is unreadable.") from None
         logger.warning("Could not read updater status from %s.", path)
     return None
 

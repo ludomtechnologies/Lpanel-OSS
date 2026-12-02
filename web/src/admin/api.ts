@@ -72,7 +72,10 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     },
     async orders(beforeId: string | undefined, signal: AbortSignal) {
       const result = await api.GET('/api/admin/orders', { params: { query: { before_id: beforeId } }, signal })
-      return { items: responseData(result), next_before_id: result.response.headers.get('X-Next-Before-Id') }
+      const data = responseData(result)
+      return Array.isArray(data)
+        ? { items: data, next_before_id: result.response.headers.get('X-Next-Before-Id') }
+        : { items: data.items, next_before_id: data.next_cursor }
     },
     async approveOrder(id: number, body: AdminSchema['OrderApproval'], signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/orders/{id}/approve', { params: { path: { id } }, body, signal }))
@@ -85,6 +88,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     },
     async reorderPlans(body: AdminSchema['PlanOrder'], signal: AbortSignal) {
       return planCatalog(await api.PUT('/api/admin/plans/order', { body, signal }))
+    },
+    async reorderPlansByIds(body: AdminSchema['PlanReorder'], signal: AbortSignal) {
+      checkResponse(await api.PUT('/api/admin/plans/reorder', { body, signal }))
     },
     async createPlan(body: AdminSchema['PlanCreate']) {
       return responseData(await api.POST('/api/admin/plans', { body }))

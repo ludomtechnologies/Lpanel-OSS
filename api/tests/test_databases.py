@@ -178,7 +178,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
         panel_url = f"https://{settings.panel_domain}"
         client_db = "/api/client/databases"
         fake_agent.queue_result(PMA_LOGIN)
-        external = ASGITransport(app=app, client=("192.0.2.1", 50000))
+        external = ASGITransport(app=app, client=("192.0.2.42", 50000))
         local = exchange_transport(app)
         async with (
             fake_agent.serve(),
@@ -278,6 +278,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
     with Session(engine) as db:
         assert [row.database_id for row in db.scalars(select(PhpMyAdminToken))] == [12]
         rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [row.ip for row in rows] == ["192.0.2.42"] * 3
         assert [(row.action, row.target, row.user_id) for row in rows] == [
             ("db.phpmyadmin.issue", "database:13", 2),
             ("db.phpmyadmin.issue", "database:12", 3),

@@ -30,9 +30,11 @@ Slug = Annotated[
 ]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
-Amount = Annotated[int, Field(ge=0, le=2**63 - 1)]
+MAX_SAFE_INTEGER = 2**53 - 1
+Amount = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
 DatabaseUserConnections = Annotated[int, Field(ge=1, le=100)]
-SortOrder = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
+SortOrder = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER)]
+PlanId = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]
 
 
 def _validate_text(value: str) -> str:
@@ -124,6 +126,13 @@ class PlanOrder(BaseModel):
     revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 
 
+class PlanReorder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_ids: list[PlanId]
+    ids: list[PlanId]
+
+
 def list_plans(db: Session, *, public_only: bool = False) -> Sequence[Plan]:
     query = select(Plan).order_by(Plan.sort_order, Plan.id)
     if public_only:
@@ -199,10 +208,17 @@ def update_plan(
     return plan
 
 
-def reorder_plans(db: Session, data: PlanOrder, user_id: int, ip: str) -> list[Plan]:
+def reorder_plans(
+    db: Session, data: PlanOrder | PlanReorder, user_id: int, ip: str
+) -> list[Plan]:
     with _write_plan(db):
         current = list_plans(db)
-        if data.revision != order_revision(current):
+        matches = (
+            data.revision == order_revision(current)
+            if isinstance(data, PlanOrder)
+            else data.expected_ids == [plan.id for plan in current]
+        )
+        if not matches:
             raise PlanConflict(
                 "The plan order changed. Review the current order and try again."
             )

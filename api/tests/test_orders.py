@@ -894,6 +894,9 @@ def test_admin_orders_page_is_bounded_and_uses_the_last_id(panel: TYPE_PANEL) ->
     assert len(rows) == 50
     before_id = first.headers["X-Next-Before-Id"]
     assert before_id == str(rows[-1]["id"])
+    body = admin.get(ORDERS, params={"pagination": "body"}).json()
+    assert body["items"] == rows
+    assert body["next_cursor"] == before_id
     rest = admin.get(ORDERS, params={"before_id": before_id})
     assert [row["id"] for row in rest.json()] == [first_id + 1, first_id]
     assert "X-Next-Before-Id" not in rest.headers

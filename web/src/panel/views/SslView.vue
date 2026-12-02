@@ -13,7 +13,7 @@ const { data, pending, error, refresh } = useResource(api.sites, 'Could not load
 const { busy, run } = useAction()
 
 function issuancePending(site: ClientSchema['SiteView']) {
-  return Boolean(site.ssl_issue_pending || site.ssl_job?.pending)
+  return Boolean(site.ssl_issue_pending || site.ssl_pending || site.ssl_job?.pending)
 }
 
 watch([data, pending, busy], ([sites, loading, issuing], _previous, onCleanup) => {

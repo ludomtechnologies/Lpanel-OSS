@@ -102,20 +102,22 @@ function cancelOrder() {
 function saveOrder() {
   const revision = data.value?.revision
   const ids = plans.value.map(({ id }) => id)
-  if (!revision) {
-    toast.show('Reload the catalog to get the plan order revision.', 'error')
-    return
-  }
   if (ids.some((id) => !Number.isSafeInteger(id))) {
     toast.show('The catalog contains a plan ID outside the supported range.', 'error')
     return
   }
   void run(async (signal) => {
     try {
-      const catalog = await api.reorderPlans({ ids, revision }, signal)
-      if (signal.aborted) return
-      data.value = catalog
-      toast.show('Plan order saved.')
+      if (revision) {
+        const catalog = await api.reorderPlans({ ids, revision }, signal)
+        if (signal.aborted) return
+        data.value = catalog
+      } else {
+        await api.reorderPlansByIds({ ids, expected_ids: savedOrder.value }, signal)
+        if (signal.aborted) return
+        await refresh()
+      }
+      if (!signal.aborted) toast.show('Plan order saved.')
     } catch (failure) {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) await refresh()
       throw failure

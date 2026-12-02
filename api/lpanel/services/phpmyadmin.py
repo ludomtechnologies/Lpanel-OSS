@@ -470,9 +470,13 @@ def admin_grant_session(db: Session, grant: str) -> LoginSession | None:
     return session
 
 
-def _launch_details(db: Session, token: str) -> tuple[int, LoginSession, User]:
+def _launch_details(
+    db: Session, token: str
+) -> tuple[int, str | None, LoginSession, User]:
     row = db.execute(
-        select(PhpMyAdminToken.database_id, LoginSession, User)
+        select(
+            PhpMyAdminToken.database_id, PhpMyAdminToken.launch_ip, LoginSession, User
+        )
         .join(LoginSession, LoginSession.id == PhpMyAdminToken.session_id)
         .join(User, User.id == LoginSession.user_id)
         .where(
@@ -484,11 +488,11 @@ def _launch_details(db: Session, token: str) -> tuple[int, LoginSession, User]:
     ).one_or_none()
     if row is None:
         raise InvalidToken
-    database_id, session, user = row
+    database_id, launch_ip, session, user = row
     nonce, _, proof = token.partition(".")
     if not hmac.compare_digest(proof, _token_proof(session, nonce)):
         raise InvalidToken
-    return database_id, session, user
+    return database_id, launch_ip, session, user
 
 
 def admin_launch_session(db: Session, token: str) -> LoginSession | None:
@@ -496,7 +500,7 @@ def admin_launch_session(db: Session, token: str) -> LoginSession | None:
         return None
     with db.begin():
         try:
-            _, session, user = _launch_details(db, token)
+            _, _, session, user = _launch_details(db, token)
         except InvalidToken:
             return None
         return session if user.role == "admin" else None
@@ -614,6 +618,7 @@ def issue(
                 session_id=session.id,
                 database_id=database_id,
                 expires_at=now + TOKEN_LIFETIME,
+                launch_ip=ip,
             )
         )
         audit(
@@ -629,7 +634,7 @@ def exchange(
     token: str,
 ) -> ExchangeLogin:
     with write_transaction(db):
-        database_id, session, user = _launch_details(db, token)
+        database_id, launch_ip, session, user = _launch_details(db, token)
         account_id = _available_database(db, database_id, user)[1].id
         db.execute(
             delete(PhpMyAdminToken).where(
@@ -641,7 +646,7 @@ def exchange(
             "db.phpmyadmin.exchange",
             f"database:{database_id}",
             user_id=user.id,
-            ip=session.ip,
+            ip=launch_ip if launch_ip is not None else session.ip,
         )
     with accounts.lock_existing(db, database_path, account_id):
         with db.begin():
