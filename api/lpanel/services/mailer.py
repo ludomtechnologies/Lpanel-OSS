@@ -21,7 +21,7 @@ from jinja2 import (
     TemplateError,
     select_autoescape,
 )
-from sqlalchemy import Engine, select
+from sqlalchemy import ColumnElement, Engine, and_, case, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -53,6 +53,26 @@ SUBJECTS = {
     "order_rejected": "Your Lpanel order was rejected",
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
+SIGNUP_QUEUE_LIMIT = 100
+
+
+def signup_mail() -> ColumnElement[bool]:
+    return and_(
+        OutboxEmail.template == "verify_email",
+        OutboxEmail.context["signup"].as_boolean().is_(True),
+    )
+
+
+def signup_queue_full(db: Session) -> bool:
+    return (
+        db.scalar(
+            select(OutboxEmail.id)
+            .where(OutboxEmail.status.in_(("queued", "sending")), signup_mail())
+            .offset(SIGNUP_QUEUE_LIMIT - 1)
+            .limit(1)
+        )
+        is not None
+    )
 
 
 class MailError(Exception):
@@ -261,7 +281,15 @@ def _process_due(
             email = db.scalar(
                 select(OutboxEmail)
                 .where((OutboxEmail.status == "sending") | due)
-                .order_by(OutboxEmail.status.desc(), OutboxEmail.id)
+                .order_by(
+                    OutboxEmail.status.desc(),
+                    case(
+                        (signup_mail(), 1),
+                        (OutboxEmail.template.in_(AUTH_PATHS), 0),
+                        else_=1,
+                    ),
+                    OutboxEmail.id,
+                )
                 .limit(1)
             )
         if email is None:

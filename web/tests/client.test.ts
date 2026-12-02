@@ -351,7 +351,7 @@ test('saving the profile uses its session token and updates the displayed name',
 
 test.each([
   { label: 'name save', formIndex: 0, values: ['Draft name'], method: 'PATCH', replacement: otherUser },
-  { label: 'password change', formIndex: 1, values: ['current', 'replacement', 'replacement'], method: 'POST', replacement: otherUser },
+  { label: 'password change', formIndex: 1, values: ['current', 'replacement password', 'replacement password'], method: 'POST', replacement: otherUser },
   { label: 'name save after signing back in', formIndex: 0, values: ['Draft name'], method: 'PATCH', replacement: user },
 ])('a stale $label is rejected without getting a replacement CSRF token', async ({ formIndex, values, method, replacement }) => {
   let activeSession = clientSession

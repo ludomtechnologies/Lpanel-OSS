@@ -287,6 +287,7 @@ def test_session_expires(settings: Settings, monkeypatch: pytest.MonkeyPatch) ->
     [
         ("192.0.2.1", "192.0.2.1", "192.0.2.1"),
         ("127.0.0.2", "::ffff:127.0.0.3", "127.0.0.1"),
+        ("2001:db8:1234:5678::1", "2001:db8:1234:5678::2", "2001:db8:1234:5678::1"),
     ],
 )
 def test_login_rate_limit_per_ip(
@@ -314,7 +315,13 @@ def test_login_rate_limit_per_ip(
             == ("auth.login_attempt", "auth:admin", bucket, None, {})
             for row in rows
         )
-        assert len(db.scalars(select(AuthAttempt)).all()) == 10
+        assert len(db.scalars(select(AuthAttempt)).all()) == 15
+        ip_subjects = db.scalars(
+            select(AuthAttempt.subject)
+            .where(AuthAttempt.scope == "admin:login:ip")
+            .distinct()
+        ).all()
+        assert ip_subjects == [auth.ip_bucket(bucket)]
 
 
 def test_installed_proxy_and_health_listeners(
@@ -617,23 +624,26 @@ def test_login_rate_limit_per_email_survives_restart(
             identifier = "administrator" if n % 2 else " ADMIN@EXAMPLE.TEST "
             assert login(client, identifier, "wrong-password").status_code == 401
     with browser(settings, "admin", "192.0.2.10") as client:
-        assert login(client, "admin@example.test", "admin-password").status_code == 429
+        assert login(client, "admin@example.test", "wrong-password").status_code == 429
+        assert login(client, "admin@example.test", "admin-password").status_code == 200
         monkeypatch.setattr(auth, "utcnow", lambda: now + auth.RATE_WINDOW)
         assert login(client, "admin@example.test", "admin-password").status_code == 200
 
 
-@pytest.mark.parametrize("bucket", ["ip", "identity"])
+@pytest.mark.parametrize("bucket", ["ip", "pair"])
 def test_login_checks_rate_limit_before_waiting_for_hash(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, bucket: str
 ) -> None:
     ip = "192.0.2.1"
-    subject = ip if bucket == "ip" else auth.token_hash("admin@example.test")
+    scope = (
+        "admin:login:ip"
+        if bucket == "ip"
+        else (f"admin:login:pair:{auth.token_hash('admin@example.test')}")
+    )
     with Session(create_db_engine(settings.db_url)) as db, db.begin():
         now = auth.utcnow()
         db.add_all(
-            AuthAttempt(
-                scope=f"admin:login:{bucket}", subject=subject, attempted_at=now
-            )
+            AuthAttempt(scope=scope, subject=ip, attempted_at=now)
             for _ in range(auth.ATTEMPT_LIMIT)
         )
 
@@ -655,6 +665,80 @@ def test_login_checks_rate_limit_before_waiting_for_hash(
     with Session(create_db_engine(settings.db_url)) as db:
         assert len(db.scalars(select(AuthAttempt)).all()) == auth.ATTEMPT_LIMIT
         assert db.scalar(auth_audit_rows) is None
+
+
+def test_successful_logins_do_not_charge_identity(settings: Settings) -> None:
+    for i in range(auth.ATTEMPT_LIMIT + 1):
+        with browser(settings, "admin", f"192.0.2.{i + 2}") as client:
+            assert login(client, "administrator", "admin-password").status_code == 200
+    with Session(create_db_engine(settings.db_url)) as db:
+        assert (
+            db.scalar(
+                select(AuthAttempt.id).where(
+                    AuthAttempt.scope == "admin:login:identity"
+                )
+            )
+            is None
+        )
+
+
+def test_charge_attempt_buckets_ipv6_and_prunes_an_indexed_batch(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(auth, "CREDENTIAL_CLEANUP_BATCH", 2)
+    engine = create_db_engine(settings.db_url)
+    now = auth.utcnow()
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            AuthAttempt(
+                scope="obsolete", subject=str(i), attempted_at=now - auth.RATE_WINDOW
+            )
+            for i in range(3)
+        )
+    with engine.connect() as connection:
+        expired = auth.expired_attempts(now).compile(
+            engine, compile_kwargs={"literal_binds": True}
+        )
+        plan = connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {expired}").all()
+        assert any("ix_auth_attempts_attempted_at" in row[3] for row in plan)
+        assert all("TEMP B-TREE" not in row[3] for row in plan)
+    with Session(engine) as db:
+        for i in range(auth.ATTEMPT_LIMIT):
+            with db.begin():
+                auth.charge_attempt(
+                    db, "request_reset", "admin", f"2001:db8::a{i}", f"email-{i}", now
+                )
+            if i == 0:
+                with db.begin():
+                    assert db.scalars(
+                        select(AuthAttempt.subject).where(
+                            AuthAttempt.scope == "obsolete"
+                        )
+                    ).all() == ["2"]
+        with pytest.raises(auth.RateLimited), db.begin():
+            auth.charge_attempt(
+                db, "request_reset", "admin", "2001:db8::100", "another", now
+            )
+        with db.begin():
+            auth.charge_attempt(
+                db, "request_reset", "admin", "2001:db8:0:1::100", "another", now
+            )
+
+
+@pytest.mark.parametrize("path", ["reset-password", "verify-email"])
+@pytest.mark.parametrize(
+    "length, status", [(11, 422), (12, 400), (128, 400), (129, 422)]
+)
+def test_token_password_length_bounds(
+    settings: Settings, path: str, length: int, status: int
+) -> None:
+    with browser(settings, "client") as client:
+        response = client.post(
+            f"/api/auth/{path}",
+            headers=csrf(client),
+            json={"token": "unknown-token", "password": "🎈" * length},
+        )
+        assert response.status_code == status
 
 
 def test_verification_token_is_single_use_and_role_bound(settings: Settings) -> None:
@@ -733,6 +817,14 @@ def test_password_reset_is_single_use_and_revokes_sessions(settings: Settings) -
             )
             assert (response.status_code, response.content) == (202, b"")
         token = mail_token(settings, "password_reset")
+        with browser(settings, "client", "192.0.2.99") as attacker:
+            for _ in range(auth.ATTEMPT_LIMIT):
+                assert (
+                    login(
+                        attacker, "customer@example.test", "wrong-password"
+                    ).status_code
+                    == 401
+                )
 
         def redeem(password: str) -> tuple[int, str]:
             with browser(settings, "client") as guest:
@@ -748,6 +840,32 @@ def test_password_reset_is_single_use_and_revokes_sessions(settings: Settings) -
                 executor.map(redeem, ["new-password-1", "new-password-2"])
             )
         assert (first[0], second[0]) == (204, 400)
+        with Session(create_db_engine(settings.db_url)) as db:
+            assert (
+                db.scalar(
+                    select(AuthAttempt.id).where(
+                        AuthAttempt.scope == "client:login:identity"
+                    )
+                )
+                is None
+            )
+            assert (
+                db.scalar(
+                    select(AuthAttempt.id).where(
+                        AuthAttempt.scope.startswith("client:login:pair:")
+                    )
+                )
+                is None
+            )
+            assert (
+                db.scalar(
+                    select(AuthAttempt.id).where(
+                        AuthAttempt.scope == "client:login:ip",
+                        AuthAttempt.subject == "192.0.2.99",
+                    )
+                )
+                is not None
+            )
         assert client.get("/api/client/me").status_code == 401
         assert (
             login(client, "customer@example.test", "customer-password").status_code
@@ -1003,6 +1121,15 @@ def test_waiting_login_with_valid_session_gets_next_hash_slot(
     ]
 
 
+def test_immediate_hash_operations_can_take_an_available_slot_with_priority_waiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(auth, "_available_hash_slots", 1)
+    monkeypatch.setattr(auth, "_priority_hash_waiters", 1)
+    with auth.password_hash_slot():
+        assert auth._available_hash_slots == 0
+
+
 def test_login_queue_is_bounded_and_leaves_shared_workers_available(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1015,7 +1142,7 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
         admin_cookie = admin.cookies[SESSION_COOKIE]
         client_cookie = client.cookies[SESSION_COOKIE]
 
-    hashing, waiting, resume = Event(), Event(), Event()
+    hashing, waiting, priority_waiting, resume = Event(), Event(), Event(), Event()
     started = 0
     started_lock = Lock()
     waiting_threads: set[str] = set()
@@ -1031,6 +1158,8 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
         return True
 
     def observe_wait(timeout: float | None = None) -> bool:
+        if current_thread().name.startswith("lpanel-priority-login"):
+            priority_waiting.set()
         waiting_threads.add(current_thread().name)
         if len(waiting_threads) == auth.LOGIN_WORKER_LIMIT - 2:
             waiting.set()
@@ -1042,12 +1171,20 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
 
     async def check() -> None:
         anyio.to_thread.current_default_thread_limiter().total_tokens = 2
-        async with AsyncClient(
-            transport=ASGITransport(
-                app=create_app(settings), client=("192.0.2.2", 50000)
-            ),
-            base_url=f"https://{settings.admin_domain}",
-        ) as client:
+        async with (
+            AsyncClient(
+                transport=ASGITransport(
+                    app=create_app(settings), client=("192.0.2.2", 50000)
+                ),
+                base_url=f"https://{settings.admin_domain}",
+            ) as client,
+            AsyncClient(
+                transport=ASGITransport(
+                    app=create_app(settings), client=("192.0.2.3", 50000)
+                ),
+                base_url=f"https://{settings.admin_domain}",
+            ) as priority_client,
+        ):
 
             async def attempt(index: int) -> Response:
                 return await client.post(
@@ -1060,6 +1197,7 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
                 asyncio.create_task(attempt(index))
                 for index in range(auth.LOGIN_WORKER_LIMIT)
             ]
+            priority: asyncio.Task[Response] | None = None
             try:
                 async with asyncio.timeout(5):
                     assert await asyncio.to_thread(hashing.wait, 4)
@@ -1067,6 +1205,20 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
                     overflow = await attempt(auth.LOGIN_WORKER_LIMIT)
                     assert overflow.status_code == 503
                     assert overflow.headers["retry-after"] == "1"
+                    priority = asyncio.create_task(
+                        priority_client.post(
+                            "/api/auth/login",
+                            headers={
+                                "Cookie": f"{CSRF_COOKIE}=csrf; {SESSION_COOKIE}={admin_cookie}",
+                                CSRF_HEADER: "csrf",
+                            },
+                            json={
+                                "identifier": "administrator",
+                                "password": "admin-password",
+                            },
+                        )
+                    )
+                    assert await asyncio.to_thread(priority_waiting.wait, 4)
                     assert (
                         await client.get(
                             "/api/admin/me",
@@ -1086,6 +1238,44 @@ def test_login_queue_is_bounded_and_leaves_shared_workers_available(
             statuses = [response.status_code for response in responses]
             assert statuses.count(401) == auth.ATTEMPT_LIMIT
             assert statuses.count(429) == auth.LOGIN_WORKER_LIMIT - auth.ATTEMPT_LIMIT
-            assert started == auth.ATTEMPT_LIMIT
+            assert priority is not None
+            assert (await priority).status_code == 200
+            assert started == auth.ATTEMPT_LIMIT + 1
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("role", ["admin", "client"])
+def test_fetch_metadata_blocks_cross_site_api_writes(
+    settings: Settings, role: auth.Role
+) -> None:
+    with browser(settings, role) as client:
+        credentials = {
+            "identifier": "administrator"
+            if role == "admin"
+            else "customer@example.test",
+            "password": "admin-password" if role == "admin" else "customer-password",
+        }
+        assert (
+            client.get(
+                "/api/auth/csrf", headers={"Sec-Fetch-Site": "cross-site"}
+            ).status_code
+            == 200
+        )
+        headers = csrf(client)
+        blocked = client.post(
+            "/api/auth/login",
+            json=credentials,
+            headers=headers | {"Sec-Fetch-Site": "cross-site"},
+        )
+        assert blocked.status_code == 403
+        assert blocked.headers["cache-control"] == "no-store"
+        assert blocked.json()["detail"] == "Cross-site API request denied."
+        assert (
+            client.post(
+                "/api/auth/login",
+                json=credentials,
+                headers=headers | {"Sec-Fetch-Site": "same-origin"},
+            ).status_code
+            == 200
+        )

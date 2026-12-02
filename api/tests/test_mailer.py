@@ -148,6 +148,31 @@ def process(settings: Settings, lock_path: Path) -> bool:
     )
 
 
+def test_authentication_mail_has_priority_over_signup_and_order_mail(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path
+) -> None:
+    queue_order(settings)
+    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        for address, purpose, context in [
+            ("signup@example.test", "verify", {"signup": True}),
+            ("reset@example.test", "reset", {}),
+            ("verify@example.test", "verify", {}),
+        ]:
+            auth.queue_token_message(
+                session, settings, address, settings.panel_domain, purpose, context
+            )
+
+    for expected in (
+        "reset@example.test",
+        "verify@example.test",
+        "client@example.test",
+        "signup@example.test",
+    ):
+        assert process(settings, tmp_path / "mail.lock")
+        _, _, message = smtp.attempts.get(timeout=1)
+        assert message["To"] == expected
+
+
 @pytest.mark.parametrize(
     ("role", "request_path", "action_path"),
     [

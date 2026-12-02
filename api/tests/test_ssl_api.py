@@ -269,6 +269,27 @@ def test_queued_issuance_does_not_run_against_a_changed_site(
     assert browser.get(site_path, headers=ADMIN).json()["certificate"] is None
 
 
+def test_suspended_account_cannot_request_or_receive_issuance(
+    panel: Panel, fake_agent: FakeAgent
+) -> None:
+    app, browser, site_path, _, site_id = panel
+    client = TestClient(app, base_url="https://panel.example.test")
+    client_headers = {**ADMIN, "Cookie": f"{SESSION_COOKIE}=owner; {CSRF_COOKIE}=csrf"}
+    client_path = f"/api/client/sites/{site_id}/ssl"
+    queued = client.post(client_path, headers=client_headers)
+    assert queued.status_code == 202
+    with Session(app.state.db) as db, db.begin():
+        db.execute(update(Account).values(status="suspended"))
+
+    assert client.post(client_path, headers=client_headers).status_code == 404
+    assert browser.post(f"{site_path}/ssl", headers=ADMIN).status_code == 404
+    with browser:
+        job = wait_for_job(browser, int(queued.json()["job_id"]))
+    assert job["status"] == "failed"
+    assert fake_agent.calls == []
+    assert browser.get(site_path, headers=ADMIN).json()["certificate"] is None
+
+
 def test_lost_preparation_reply_fails_job_and_allows_another_request(
     panel: Panel, fake_agent: FakeAgent
 ) -> None:

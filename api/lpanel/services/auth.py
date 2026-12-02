@@ -2,17 +2,18 @@ import asyncio
 import hashlib
 import hmac
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from ipaddress import IPv6Address, ip_address, ip_network
 from secrets import token_urlsafe
 from threading import BoundedSemaphore, Condition
 from typing import Literal
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
-from sqlalchemy import Engine, delete, func, select, update
+from sqlalchemy import Engine, Select, delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -28,16 +29,23 @@ SESSION_LIFETIME = timedelta(hours=12)
 EMAIL_TOKEN_LIFETIME = timedelta(hours=1)
 RATE_WINDOW = timedelta(minutes=15)
 ATTEMPT_LIMIT = 5
+MIN_NEW_PASSWORD_LENGTH = 12
+MAX_NEW_PASSWORD_LENGTH = 128
 CREDENTIAL_CLEANUP_INTERVAL = 60
 CREDENTIAL_CLEANUP_BATCH = 500
 LOGIN_HASH_WAIT = 0.25
 LOGIN_WORKER_LIMIT = 8
+PRIORITY_LOGIN_WORKER_LIMIT = 2
 logger = logging.getLogger(__name__)
 password_hasher = PasswordHasher(type=Type.ID)
 # Bound submissions before handing work to the executor's unbounded queue.
 _login_capacity = BoundedSemaphore(LOGIN_WORKER_LIMIT)
 _login_workers = ThreadPoolExecutor(
     max_workers=LOGIN_WORKER_LIMIT, thread_name_prefix="lpanel-login"
+)
+_priority_login_capacity = BoundedSemaphore(PRIORITY_LOGIN_WORKER_LIMIT)
+_priority_login_workers = ThreadPoolExecutor(
+    max_workers=PRIORITY_LOGIN_WORKER_LIMIT, thread_name_prefix="lpanel-priority-login"
 )
 # The API runs in one process. Keep concurrent Argon2 work to about 128 MiB.
 _password_hash_slots = Condition()
@@ -67,39 +75,86 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def check_attempt(
-    db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
-) -> list[tuple[str, str]]:
-    cutoff = now - RATE_WINDOW
-    buckets = [(f"{role}:{action}:ip", ip)]
-    if identity is not None:
-        buckets.append((f"{role}:{action}:identity", token_hash(identity)))
+def ip_bucket(ip: str) -> str:
+    try:
+        address = ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(address, IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ip_network((address, 64), strict=False))
+    return str(address)
+
+
+def _check_buckets(db: Session, buckets: list[tuple[str, str]], now: datetime) -> None:
     for scope, subject in buckets:
-        count = db.scalar(
-            select(func.count())
-            .select_from(AuthAttempt)
+        recent = (
+            select(AuthAttempt.id)
             .where(
                 AuthAttempt.scope == scope,
                 AuthAttempt.subject == subject,
-                AuthAttempt.attempted_at > cutoff,
+                AuthAttempt.attempted_at > now - RATE_WINDOW,
             )
+            .offset(ATTEMPT_LIMIT - 1)
+            .limit(1)
         )
-        if count is not None and count >= ATTEMPT_LIMIT:
+        if db.scalar(recent) is not None:
             raise RateLimited
+
+
+def expired_attempts(now: datetime) -> Select[tuple[int]]:
+    return (
+        select(AuthAttempt.id)
+        .where(AuthAttempt.attempted_at <= now - RATE_WINDOW)
+        .order_by(AuthAttempt.attempted_at, AuthAttempt.id)
+        .limit(CREDENTIAL_CLEANUP_BATCH)
+    )
+
+
+def _record_attempt(db: Session, buckets: list[tuple[str, str]], now: datetime) -> None:
+    db.add_all(
+        AuthAttempt(scope=scope, subject=subject, attempted_at=now)
+        for scope, subject in buckets
+    )
+
+
+def _charge_attempt(
+    db: Session,
+    action: str,
+    role: Role,
+    ip: str,
+    buckets: list[tuple[str, str]],
+    now: datetime,
+) -> None:
+    _check_buckets(db, buckets, now)
+    db.execute(delete(AuthAttempt).where(AuthAttempt.id.in_(expired_attempts(now))))
+    _record_attempt(db, buckets, now)
+    audit(db, f"auth.{action}_attempt", f"auth:{role}", ip=ip)
+
+
+def _attempt_buckets(
+    action: str, role: Role, ip: str, identity: str | None
+) -> list[tuple[str, str]]:
+    buckets = [(f"{role}:{action}:ip", ip_bucket(ip))]
+    if identity is not None:
+        buckets.append((f"{role}:{action}:identity", token_hash(identity)))
     return buckets
+
+
+def check_attempt(
+    db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
+) -> None:
+    _check_buckets(db, _attempt_buckets(action, role, ip, identity), now)
 
 
 def charge_attempt(
     db: Session, action: str, role: Role, ip: str, identity: str | None, now: datetime
 ) -> None:
     # The caller holds SQLite's write lock across the checks and all inserts.
-    buckets = check_attempt(db, action, role, ip, identity, now)
-    db.execute(delete(AuthAttempt).where(AuthAttempt.attempted_at <= now - RATE_WINDOW))
-    db.add_all(
-        AuthAttempt(scope=scope, subject=subject, attempted_at=now)
-        for scope, subject in buckets
+    _charge_attempt(
+        db, action, role, ip, _attempt_buckets(action, role, ip, identity), now
     )
-    audit(db, f"auth.{action}_attempt", f"auth:{role}", ip=ip)
 
 
 @contextmanager
@@ -107,7 +162,9 @@ def password_hash_slot(*, wait: float = 0, priority: bool = False) -> Iterator[N
     global _available_hash_slots, _priority_hash_waiters
 
     def available() -> bool:
-        return _available_hash_slots > 0 and (priority or _priority_hash_waiters == 0)
+        return _available_hash_slots > 0 and (
+            priority or wait == 0 or _priority_hash_waiters == 0
+        )
 
     with _password_hash_slots:
         if priority:
@@ -170,6 +227,31 @@ def replace_password(
     user.password_hash = password_hash
     cancel_sessions(db, user.id)
     consume_email_tokens(db, user.id, "reset", now)
+    clear_login_attempts(db, user)
+
+
+def clear_login_attempts(db: Session, user: User) -> None:
+    for identity in {user.email, user.username} - {None}:
+        assert identity is not None
+        digest = token_hash(identity)
+        db.execute(
+            delete(AuthAttempt).where(
+                AuthAttempt.scope == f"{user.role}:login:identity",
+                AuthAttempt.subject == digest,
+            )
+        )
+        db.execute(
+            delete(AuthAttempt).where(
+                AuthAttempt.scope == f"{user.role}:login:pair:{digest}"
+            )
+        )
+
+
+def validate_new_password(password: str) -> None:
+    if not MIN_NEW_PASSWORD_LENGTH <= len(password) <= MAX_NEW_PASSWORD_LENGTH:
+        raise ValueError(
+            f"Use {MIN_NEW_PASSWORD_LENGTH} to {MAX_NEW_PASSWORD_LENGTH} characters."
+        )
 
 
 def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
@@ -194,6 +276,7 @@ def change_client_password(
     new_password: str,
     ip: str,
 ) -> bool:
+    validate_new_password(new_password)
     user_id, stored_hash = user.id, user.password_hash
     with password_hash_slot():
         with write_transaction(db):
@@ -225,6 +308,7 @@ def change_client_password(
         current.password_hash = new_hash
         cancel_sessions(db, user_id, keep_session_id=session.id)
         consume_email_tokens(db, user_id, "reset", now)
+        clear_login_attempts(db, current)
         record_auth_action(db, "auth.password_change", user_id, ip)
     return True
 
@@ -238,21 +322,46 @@ async def login(
     user_agent: str,
     previous_token: str | None,
 ) -> tuple[User, str, str] | None:
-    def authenticate() -> tuple[User, str, str] | None:
+    def authenticate(*, priority: bool = False) -> tuple[User, str, str] | None:
         with Session(engine, expire_on_commit=False) as db:
             return _login(
-                db, role, identifier, password, ip, user_agent, previous_token
+                db,
+                role,
+                identifier,
+                password,
+                ip,
+                user_agent,
+                previous_token,
+                priority=priority,
             )
 
-    if not _login_capacity.acquire(blocking=False):
+    if previous_token:
+
+        def authenticate_priority() -> tuple[bool, tuple[User, str, str] | None]:
+            with Session(engine) as db:
+                live = find_session(db, role, previous_token) is not None
+            return live, authenticate(priority=True) if live else None
+
+        live, result = await _run_login_work(
+            _priority_login_workers, _priority_login_capacity, authenticate_priority
+        )
+        if live:
+            return result
+    return await _run_login_work(_login_workers, _login_capacity, authenticate)
+
+
+async def _run_login_work[T](
+    executor: ThreadPoolExecutor, capacity: BoundedSemaphore, work: Callable[[], T]
+) -> T:
+    if not capacity.acquire(blocking=False):
         raise PasswordHashBusy
     try:
-        work = _login_workers.submit(authenticate)
+        future = executor.submit(work)
     except BaseException:
-        _login_capacity.release()
+        capacity.release()
         raise
-    work.add_done_callback(lambda _: _login_capacity.release())
-    result = asyncio.wrap_future(work)
+    future.add_done_callback(lambda _: capacity.release())
+    result = asyncio.wrap_future(future)
     try:
         # A cancelled request must still count against capacity until work ends.
         return await asyncio.shield(result)
@@ -269,34 +378,50 @@ def _login(
     ip: str,
     user_agent: str,
     previous_token: str | None,
+    *,
+    priority: bool,
 ) -> tuple[User, str, str] | None:
     identifier = identifier.strip().casefold()
     field = User.email if "@" in identifier else User.username
     lookup = select(User).where(field == identifier, User.role == role)
-    with db.begin():
-        identity = db.scalar(lookup.with_only_columns(User.email)) or identifier
-        check_attempt(db, "login", role, ip, identity, utcnow())
+    normalized_ip = ip_bucket(ip)
 
-    # Check the cookie against a live session for this role before granting
-    # priority. Keep the admission wait outside SQLite transactions.
-    priority = find_session(db, role, previous_token) is not None
+    def buckets(user: User | None) -> tuple[list[tuple[str, str]], tuple[str, str]]:
+        identity = (user.email or user.username or identifier) if user else identifier
+        digest = token_hash(identity)
+        return [
+            (f"{role}:login:ip", normalized_ip),
+            (f"{role}:login:pair:{digest}", normalized_ip),
+        ], (f"{role}:login:identity", digest)
+
+    with db.begin():
+        ip_buckets, _ = buckets(db.scalar(lookup))
+        _check_buckets(db, ip_buckets, utcnow())
     with password_hash_slot(wait=LOGIN_HASH_WAIT, priority=priority):
         with write_transaction(db):
             user = db.scalar(lookup.execution_options(populate_existing=True))
-            identity = user.email if user and user.email else identifier
-            charge_attempt(db, "login", role, ip, identity, utcnow())
+            ip_buckets, identity_bucket = buckets(user)
+            _charge_attempt(db, "login", role, ip, ip_buckets, utcnow())
 
-        if user is not None and (
-            user.status != "active"
-            or (role == "client" and user.email_verified_at is None)
-        ):
-            user = None
-        stored_hash = user.password_hash if user else DUMMY_HASH
+        eligible = (
+            user is not None
+            and user.status == "active"
+            and (role == "admin" or user.email_verified_at is not None)
+        )
+        stored_hash = (
+            user.password_hash if user is not None and eligible else DUMMY_HASH
+        )
         try:
             password_hasher.verify(stored_hash, password)
         except (VerificationError, InvalidHashError):
-            return None
-    if user is None:
+            eligible = False
+    if user is None or not eligible:
+        with write_transaction(db):
+            current_hash = db.scalar(lookup.with_only_columns(User.password_hash))
+            if current_hash == (user.password_hash if user else None):
+                now = utcnow()
+                _check_buckets(db, [identity_bucket], now)
+                _record_attempt(db, [identity_bucket], now)
         return None
 
     # Recheck under the write lock in case a reset or disable raced verification.
@@ -310,7 +435,7 @@ def _login(
             or (role == "client" and current.email_verified_at is None)
         ):
             return None
-        if previous_token:
+        if priority and previous_token:
             db.execute(
                 delete(LoginSession).where(
                     LoginSession.token_hash == token_hash(previous_token)
@@ -503,6 +628,7 @@ def redeem_email_token(
             return False
     new_hash = None
     if password is not None:
+        validate_new_password(password)
         with password_hash_slot():
             new_hash = password_hasher.hash(password)
 

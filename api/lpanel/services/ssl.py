@@ -80,7 +80,11 @@ def find_target(
     if row is None:
         return None
     site, account = row
-    if account.deletion_pending or site.pending_action in ("create", "delete"):
+    if (
+        account.status == "suspended"
+        or account.deletion_pending
+        or site.pending_action in ("create", "delete")
+    ):
         return None
     return IssueTarget(
         site_id=site.id,

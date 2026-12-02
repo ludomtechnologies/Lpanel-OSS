@@ -8,9 +8,9 @@ export function usePhpMyAdmin(
 
   function open(id: number) {
     void run(async (signal) => {
-      const { token } = await launch(id, signal)
+      const { url } = await launch(id, signal)
       if (!signal.aborted) {
-        globalThis.location.assign(`/phpmyadmin/lpanel-signon.php?t=${encodeURIComponent(token)}`)
+        globalThis.location.assign(url)
       }
     }, 'Could not open phpMyAdmin.')
   }

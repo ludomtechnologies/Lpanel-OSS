@@ -5,7 +5,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ApiError, checkResponse, responseData, usePanelApi } from '../../shared/api/panel'
 import type { components } from '../../shared/api/schema'
 import { useToasts } from '../../shared/toasts'
-import { MAX_PASSWORD_LENGTH } from '../../shared/validation'
+import { validateNewPassword } from '../../shared/validation'
 
 const route = useRoute()
 const router = useRouter()
@@ -59,9 +59,9 @@ watch([token, signup, orderOnly], async ([value, isSignup, confirmOnly], _, onCl
 
 async function verify() {
   if (pending.value || !token.value || ((signup.value || orderOnly.value) && !review.value)) return
-  if (!orderOnly.value && (!password.value || [...password.value].length > MAX_PASSWORD_LENGTH)) {
-    error.value = 'Enter a password of up to 1,024 characters.'
-    return
+  if (!orderOnly.value) {
+    error.value = validateNewPassword(password.value)
+    if (error.value) return
   }
   pending.value = true
   error.value = ''

@@ -478,6 +478,13 @@ def test_profile_and_password_require_csrf_and_change_only_the_caller(
         ).status_code
         == 422
     )
+    for new_password in ("a" * 11, "a" * 129):
+        assert (
+            browser.post(
+                password, json={**body, "new_password": new_password}, headers=headers()
+            ).status_code
+            == 422
+        )
     assert (
         browser.patch(profile, json={"name": "  "}, headers=headers()).status_code
         == 422

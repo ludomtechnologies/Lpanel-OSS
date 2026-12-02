@@ -707,30 +707,35 @@ async fn tls_alias_change_rechecks_collisions_after_the_order() {
 }
 
 #[tokio::test]
-async fn installs_tls_on_a_suspension_page_and_its_saved_vhost() {
+async fn suspended_account_cannot_prepare_or_issue_a_certificate() {
     let mut fixture = Fixture::with_outputs(
         successful_change()
             .chain([0; 4].map(output))
             .chain(successful_restart())
             .chain(successful_restart())
-            .chain([output(0)])
-            .chain(shared_pool_change()),
+            .chain([output(0)]),
     );
-    use_faked_issuer(&mut fixture);
+    let issuer = use_faked_issuer(&mut fixture);
     fixture.create("example.com", &[]).await.unwrap();
+    tracked_rpc(&fixture.ops, "ssl.prepare_issue", ATTEMPT)
+        .await
+        .unwrap();
     suspend(&fixture).await;
-    issue(&fixture).await.unwrap();
 
-    let live = fixture.path(VHOST);
-    let saved = fs::read_to_string(live.with_extension("off")).unwrap();
-    let live = fs::read_to_string(live).unwrap();
-    assert!(live.contains(SUSPENDED_MARKER));
-    assert!(live.contains("return 503"));
-    assert!(saved.contains("fastcgi_pass"));
-    for config in [live, saved] {
-        assert!(config.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
+    for result in [
+        tracked_rpc(&fixture.ops, "ssl.prepare_issue", OTHER_ATTEMPT).await,
+        tracked_rpc(&fixture.ops, "ssl.issue", ATTEMPT).await,
+        issue(&fixture).await,
+    ] {
+        assert!(matches!(result.unwrap_err().code, ErrorCode::Conflict));
     }
-    assert!(!fixture.path(POOL).exists());
+    assert!(issuer.orders.lock().unwrap().is_empty());
+    assert!(!fixture.path(TLS_DIR).exists());
+    assert!(
+        fs::read_to_string(fixture.path(VHOST))
+            .unwrap()
+            .contains(SUSPENDED_MARKER)
+    );
 }
 
 async fn suspend(fixture: &Fixture) {
@@ -744,93 +749,29 @@ async fn suspend(fixture: &Fixture) {
     .unwrap();
 }
 
-struct CheckSavedTlsVhost {
-    runner: Arc<HostedRunner>,
-    live: PathBuf,
-    cert: PathBuf,
-    key: PathBuf,
-    previous_key: Vec<u8>,
-}
-
-impl CommandRunner for CheckSavedTlsVhost {
-    fn run<'a>(
-        &'a self,
-        command: &'a Command,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
-        if command.program == "/usr/sbin/nginx"
-            && command.args.starts_with(&["-t".into(), "-c".into()])
-        {
-            let scratch = fs::read_to_string(Path::new(&command.args[2])).unwrap();
-            let saved = fs::read_to_string(self.live.with_extension("off")).unwrap();
-            assert!(scratch.contains(&saved));
-            assert!(scratch.contains("fastcgi_pass"));
-            assert!(scratch.contains(&format!("ssl_certificate_key {TLS_DIR}/{TLS_KEY_FILE};")));
-            assert!(
-                fs::read_to_string(&self.live)
-                    .unwrap()
-                    .contains(SUSPENDED_MARKER)
-            );
-            assert!(self.cert.is_file());
-            assert!(fs::read(&self.key).unwrap() != self.previous_key);
-            assert_eq!(fs::metadata(&self.key).unwrap().mode() & 0o777, 0o600);
-        }
-        self.runner.run(command)
-    }
-}
-
 #[tokio::test]
-async fn failed_saved_vhost_validation_rolls_back_both_vhosts_and_existing_certificate() {
+async fn suspension_during_acme_prevents_certificate_installation() {
     let mut fixture = Fixture::with_outputs(
         successful_change()
             .chain([0; 4].map(output))
             .chain(successful_restart())
             .chain(successful_restart())
-            .chain([output(0)])
-            .chain(shared_pool_change())
-            .chain([0, 1, 0].map(output)),
+            .chain([output(0)]),
     );
-    use_faked_issuer(&mut fixture);
     fixture.create("example.com", &[]).await.unwrap();
+    let (issuer, pending) = start_paused_issue(&mut fixture).await;
     suspend(&fixture).await;
-    issue(&fixture).await.unwrap();
-    let live = fixture.path(VHOST);
-    let cert = fixture.path(TLS_DIR).join(TLS_CERT_FILE);
-    let key = fixture.path(TLS_DIR).join(TLS_KEY_FILE);
-    let paths = [
-        live.clone(),
-        live.with_extension("off"),
-        cert.clone(),
-        key.clone(),
-    ];
-    let before = paths.each_ref().map(|path| fs::read(path).unwrap());
-    let generation = nginx_generation(&fixture.ops.fs).unwrap();
-    let calls = fixture.runner.calls().len();
-    fixture.ops.runner = Arc::new(CheckSavedTlsVhost {
-        runner: fixture.runner.clone(),
-        live,
-        cert,
-        key,
-        previous_key: before[3].clone(),
-    });
+    issuer.pause.as_ref().unwrap().resume.notify_one();
 
-    let error = issue(&fixture).await.unwrap_err();
+    let result = pending.await.unwrap();
+    assert!(matches!(result.unwrap_err().code, ErrorCode::Conflict));
+    assert!(!fixture.path(TLS_DIR).exists());
     assert!(
-        matches!(error.code, ErrorCode::ConfigTestFailed),
-        "{error:?}"
-    );
-    assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
-    assert_eq!(nginx_generation(&fixture.ops.fs).unwrap(), generation);
-    assert_eq!(
-        fixture.runner.services.served_generations().last(),
-        Some(&generation)
+        fs::read_to_string(fixture.path(VHOST))
+            .unwrap()
+            .contains(SUSPENDED_MARKER)
     );
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
-    assert!(
-        matches!(&fixture.runner.calls()[calls..], [baseline, saved, restored]
-        if baseline.args == ["-t", "-q"]
-            && saved.args[..2] == ["-t", "-c"]
-            && restored.args == ["-t"])
-    );
 }
 
 #[tokio::test]

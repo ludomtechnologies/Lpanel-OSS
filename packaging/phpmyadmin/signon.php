@@ -37,6 +37,11 @@ if (!is_array($login) || !is_string($login['username'] ?? null)
     || !is_int($login['expires_at'] ?? null) || $login['expires_at'] <= time()) {
     lpanelPmaError(503, 'The phpMyAdmin sign-on service is unavailable.');
 }
+$adminGrant = $login['admin_grant'] ?? null;
+if ($lpanelAdminLaunch && (!is_string($adminGrant)
+        || !preg_match('/\A[1-9][0-9]{0,18}\.[0-9]{1,12}\.[a-f0-9]{64}\z/', $adminGrant))) {
+    lpanelPmaError(503, 'The phpMyAdmin sign-on service is unavailable.');
+}
 
 function lpanelPmaWriteSession(string $name, array $data): string
 {
@@ -77,4 +82,19 @@ setcookie(LPANEL_PMA_COOKIE, $signonId, LPANEL_PMA_COOKIE_OPTIONS);
 setcookie(LPANEL_PMA_UI_COOKIE, $uiId, array_replace(LPANEL_PMA_COOKIE_OPTIONS, [
     'path' => '/phpmyadmin/',
 ]));
-header('Location: /phpmyadmin/index.php?route=/database/structure&db=' . rawurlencode($login['database']), true, 303);
+$destination = '/phpmyadmin/index.php?route=/database/structure&db=' . rawurlencode($login['database']);
+if ($lpanelAdminLaunch) {
+    setcookie(LPANEL_PMA_ADMIN_COOKIE, $adminGrant, array_replace(LPANEL_PMA_COOKIE_OPTIONS, [
+        'expires' => $login['expires_at'],
+    ]));
+    // Start a same-origin navigation from the sign-on document. An HTTP
+    // redirect would carry the admin page's Fetch Metadata to the next request.
+    header("Content-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    header('Content-Type: text/html; charset=UTF-8');
+    $escaped = htmlspecialchars($destination, ENT_QUOTES, 'UTF-8');
+    echo '<!doctype html><title>phpMyAdmin</title><meta http-equiv="refresh" content="0;url=',
+        $escaped, '"><a href="', $escaped, '">Continue to phpMyAdmin</a>';
+} else {
+    setcookie(LPANEL_PMA_ADMIN_COOKIE, '', array_replace(LPANEL_PMA_COOKIE_OPTIONS, ['expires' => 1]));
+    header('Location: ' . $destination, true, 303);
+}

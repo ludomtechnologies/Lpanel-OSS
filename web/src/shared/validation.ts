@@ -1,6 +1,15 @@
 import type { LoginData } from './api/panel'
 
 export const MAX_PASSWORD_LENGTH = 1024
+const MIN_NEW_PASSWORD_LENGTH = 12
+const MAX_NEW_PASSWORD_LENGTH = 128
+
+export function validateNewPassword(password: string): string {
+  const length = [...password].length
+  return length < MIN_NEW_PASSWORD_LENGTH || length > MAX_NEW_PASSWORD_LENGTH
+    ? `Use ${MIN_NEW_PASSWORD_LENGTH} to ${MAX_NEW_PASSWORD_LENGTH} characters for your new password.`
+    : ''
+}
 
 export function validateLogin({ identifier, password }: LoginData): Partial<Record<keyof LoginData, string>> {
   const errors: Partial<Record<keyof LoginData, string>> = {}

@@ -528,6 +528,27 @@ def test_admin_create_requires_stdin_password(db_path: Path) -> None:
         assert connection.execute("SELECT count(*) FROM users").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("length", [11, 129])
+def test_admin_password_setters_reject_out_of_range_lengths(
+    db_path: Path, length: int
+) -> None:
+    assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
+    args = ["--username", "Admin", "--password-stdin"]
+    invalid = "x" * length + "\n"
+    rejected = runner.invoke(cli.app, ["admin", "create", *args], input=invalid)
+    assert rejected.exit_code == 1
+    assert "12 to 128 characters" in rejected.stderr
+    assert (
+        runner.invoke(
+            cli.app, ["admin", "create", *args], input="old-password\n"
+        ).exit_code
+        == 0
+    )
+    rejected = runner.invoke(cli.app, ["admin", "reset-password", *args], input=invalid)
+    assert rejected.exit_code == 1
+    assert "12 to 128 characters" in rejected.stderr
+
+
 def test_admin_reset_password_revokes_credentials_under_restriction(
     db_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -538,6 +559,15 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
 
     expires = datetime.now() + timedelta(hours=1)
     with closing(sqlite3.connect(db_path)) as connection, connection:
+        identity = auth.token_hash("admin")
+        connection.executemany(
+            "INSERT INTO auth_attempts (scope, subject, attempted_at) VALUES (?, ?, ?)",
+            [
+                ("admin:login:identity", identity, expires.isoformat()),
+                (f"admin:login:pair:{identity}", "192.0.2.1", expires.isoformat()),
+                ("admin:login:ip", "192.0.2.1", expires.isoformat()),
+            ],
+        )
         connection.execute(
             "INSERT INTO sessions"
             " (user_id, token_hash, csrf_token, ip, user_agent, expires_at)"
@@ -580,6 +610,9 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
             "SELECT password_hash FROM users WHERE role = 'client'"
         ).fetchone() == ("untouched",)
         assert connection.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert connection.execute("SELECT scope FROM auth_attempts").fetchall() == [
+            ("admin:login:ip",)
+        ]
         assert connection.execute(
             "SELECT kind, used_at IS NOT NULL FROM email_tokens ORDER BY kind"
         ).fetchall() == [("reset", 1), ("verify", 0)]

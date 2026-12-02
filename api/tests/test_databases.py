@@ -206,6 +206,19 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             assert issued.status_code == 200
             assert issued.headers["Cache-Control"] == "no-store"
             token = issued.json()["token"]
+            assert (
+                issued.json()["url"]
+                == f"{panel_url}/phpmyadmin/lpanel-signon.php?t={token}"
+            )
+            assert (
+                await client.get(
+                    "/api/internal/phpmyadmin/session",
+                    headers={
+                        "X-Lpanel-Pma-Entry": "lpanel-signon.php",
+                        "X-Lpanel-Pma-Launch": token,
+                    },
+                )
+            ).status_code == 401
             with Session(engine) as db:
                 stored = db.get(PhpMyAdminToken, auth.token_hash(token))
                 assert stored is not None
@@ -264,6 +277,76 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             ("db.phpmyadmin.issue", "database:12", 3),
             ("db.phpmyadmin.exchange", "database:13", 2),
         ]
+
+
+def test_admin_phpmyadmin_launch_on_client_host_uses_a_revocable_grant(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    installed_phpmyadmin: Path,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Database(id=13, account_id=1, **PAIR))
+    fake_agent.queue_result(PMA_LOGIN)
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        panel_url = f"https://{settings.panel_domain}"
+        auth_path = "/api/internal/phpmyadmin/session"
+        async with (
+            fake_agent.serve(),
+            browser(settings) as admin,
+            AsyncClient(transport=ASGITransport(app=app), base_url=panel_url) as client,
+            AsyncClient(
+                transport=exchange_transport(app), base_url="http://localhost"
+            ) as php,
+        ):
+            launched = await admin.post(f"{DATABASES}/13/phpmyadmin")
+            assert launched.status_code == 200
+            token = launched.json()["token"]
+            assert (
+                launched.json()["url"]
+                == f"{panel_url}/phpmyadmin/lpanel-signon.php?t={token}"
+            )
+            assert "no-store" == launched.headers["cache-control"]
+            signon = {
+                "X-Lpanel-Pma-Entry": "lpanel-signon.php",
+                "X-Lpanel-Pma-Launch": token,
+            }
+            assert (await admin.get(auth_path, headers=signon)).status_code == 403
+            admitted = await client.get(auth_path, headers=signon)
+            assert admitted.status_code == 204
+            assert admitted.headers["x-lpanel-pma-admin-launch"] == "1"
+            binding = admitted.headers["x-lpanel-pma-session"]
+            assert hmac.compare_digest(
+                binding, auth.token_hash(f"phpmyadmin:{auth.token_hash('admin-token')}")
+            )
+
+            exchanged = await php.post(PMA_EXCHANGE_PATH, json={"token": token})
+            assert exchanged.status_code == 200
+            grant = exchanged.json()["admin_grant"]
+            assert fake_agent.calls[0]["params"]["admin"] is True
+            assert (await client.get(auth_path, headers=signon)).status_code == 401
+            assert (
+                await php.post(PMA_EXCHANGE_PATH, json={"token": token})
+            ).status_code == 404
+
+            cookie = {"Cookie": f"{phpmyadmin.ADMIN_GRANT_COOKIE}={grant}"}
+            authorized = await client.get(auth_path, headers=cookie)
+            assert authorized.status_code == 204
+            assert authorized.headers["x-lpanel-pma-session"] == binding
+            assert (
+                await client.get("/api/client/me", headers=cookie)
+            ).status_code == 401
+            assert (await admin.get("/api/admin/me", headers=cookie)).status_code == 401
+            tampered = cookie["Cookie"] + "0"
+            assert (
+                await client.get(auth_path, headers={"Cookie": tampered})
+            ).status_code == 401
+            assert (await admin.post("/api/auth/logout")).status_code == 204
+            assert (await client.get(auth_path, headers=cookie)).status_code == 401
+
+    asyncio.run(exercise())
 
 
 def test_phpmyadmin_limits_launches_before_taking_the_write_lock(

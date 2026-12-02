@@ -82,6 +82,13 @@ class PanelIngress:
             return
 
         method = scope["method"]
+        if method not in {"GET", "HEAD", "OPTIONS"} and "cross-site" in headers.getlist(
+            "sec-fetch-site"
+        ):
+            await self.reject(
+                scope, receive, send, 403, "Cross-site API request denied."
+            )
+            return
         route_path = path.removesuffix("/")
         if method == "POST" and route_path == SIGNUP_PATH:
             rejection = await run_in_threadpool(require_signups_open, self.engine)

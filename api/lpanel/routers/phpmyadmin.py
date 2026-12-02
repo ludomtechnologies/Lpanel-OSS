@@ -6,21 +6,25 @@ from pydantic import BaseModel, ConfigDict, Field
 from lpanel.middleware import PMA_EXCHANGE_PATH
 from lpanel.routers.admin.databases import DatabaseId, database_errors
 from lpanel.routers.dependencies import (
+    SESSION_COOKIE,
     Agent,
     Authenticated,
     DatabasePath,
     Db,
     client_ip,
+    get_settings,
+    has_host,
     require_admin,
     require_client,
 )
-from lpanel.services import phpmyadmin
+from lpanel.services import auth, phpmyadmin
 
 router = APIRouter()
 
 
 class PhpMyAdminLaunch(BaseModel):
     token: str
+    url: str
 
 
 @router.post(
@@ -39,10 +43,15 @@ def launch(
     limiter = cast(phpmyadmin.LaunchLimiter, request.app.state.phpmyadmin_launches)
     if not phpmyadmin.installed():
         raise HTTPException(503, "phpMyAdmin is not installed.")
+    panel_domain = get_settings(request).panel_domain
+    if not panel_domain:
+        raise HTTPException(503, "The client panel domain is not configured.")
     try:
         with database_errors():
+            token = phpmyadmin.issue(db, current, id, client_ip(request), limiter)
             return PhpMyAdminLaunch(
-                token=phpmyadmin.issue(db, current, id, client_ip(request), limiter)
+                token=token,
+                url=f"https://{panel_domain}/phpmyadmin/lpanel-signon.php?t={token}",
             )
     except phpmyadmin.LaunchRateLimited as error:
         raise HTTPException(
@@ -53,9 +62,36 @@ def launch(
 
 
 @router.get("/api/internal/phpmyadmin/session", include_in_schema=False)
-def authorize(current: Authenticated) -> Response:
-    binding = phpmyadmin.session_binding(current[0])
-    return Response(status_code=204, headers={"X-Lpanel-Pma-Session": binding})
+def authorize(request: Request, db: Db) -> Response:
+    if not has_host(request, get_settings(request).panel_domain):
+        raise HTTPException(403, "Client panel host required.")
+    kind = request.headers.get("X-Lpanel-Pma-Entry")
+    if kind == "lpanel-signon.php":
+        token = request.headers.get("X-Lpanel-Pma-Launch", "")
+        session = phpmyadmin.admin_launch_session(db, token)
+        if session is not None:
+            return Response(
+                status_code=204,
+                headers={
+                    "X-Lpanel-Pma-Session": phpmyadmin.session_binding(session),
+                    "X-Lpanel-Pma-Admin-Launch": "1",
+                },
+            )
+    elif grant := request.cookies.get(phpmyadmin.ADMIN_GRANT_COOKIE):
+        session = phpmyadmin.admin_grant_session(db, grant)
+        if session is None:
+            raise HTTPException(401, "phpMyAdmin login expired.")
+        return Response(
+            status_code=204,
+            headers={"X-Lpanel-Pma-Session": phpmyadmin.session_binding(session)},
+        )
+    current = auth.find_session(db, "client", request.cookies.get(SESSION_COOKIE))
+    if current is None:
+        raise HTTPException(401, "Authentication required.")
+    return Response(
+        status_code=204,
+        headers={"X-Lpanel-Pma-Session": phpmyadmin.session_binding(current[0])},
+    )
 
 
 class ExchangeRequest(BaseModel):
@@ -64,13 +100,15 @@ class ExchangeRequest(BaseModel):
     token: Annotated[str, Field(pattern=phpmyadmin.TOKEN_PATTERN)]
 
 
-@router.post(PMA_EXCHANGE_PATH, include_in_schema=False)
+@router.post(
+    PMA_EXCHANGE_PATH, include_in_schema=False, response_model_exclude_none=True
+)
 def exchange(
     data: ExchangeRequest,
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
-) -> phpmyadmin.TemporaryLogin:
+) -> phpmyadmin.ExchangeLogin:
     try:
         with database_errors():
             return phpmyadmin.exchange(db, agent, database_path, data.token)

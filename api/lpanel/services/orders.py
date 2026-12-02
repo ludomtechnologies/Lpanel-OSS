@@ -105,6 +105,8 @@ def signup(
         return
     domain = sites.primary_domain(domain, settings)
     with write_transaction(db):
+        if mailer.signup_queue_full(db):
+            raise auth.RateLimited
         plan = plans.find_public_plan(db, plan_slug)
         if plan is None:
             raise OrderNotFound("Plan not found.")
@@ -435,7 +437,9 @@ def _signup_eligible(db: Session, user: User | None, order: Order | None) -> boo
 
 def _pending_signup(db: Session, token: str) -> PendingSignup | None:
     return db.scalar(
-        select(PendingSignup).where(PendingSignup.token_hash == auth.token_hash(token))
+        select(PendingSignup)
+        .where(PendingSignup.token_hash == auth.token_hash(token))
+        .execution_options(populate_existing=True)
     )
 
 
@@ -464,8 +468,8 @@ def confirm_signup(
     password: str | None,
     authorize: Callable[[], None],
 ) -> Literal["unknown", "invalid", "changed", "confirmed"]:
-    # Hold the write lock from lookup through consumption so only the request
-    # that can consume this link can spend an Argon2 slot.
+    if password is not None:
+        auth.validate_new_password(password)
     with write_transaction(db):
         now = auth.utcnow()
         pending = _pending_signup(db, token)
@@ -475,6 +479,24 @@ def confirm_signup(
         if pending is None:
             return "unknown"
         if pending.expires_at <= now or pending.confirm_only != (password is None):
+            return "invalid"
+        authorize()
+
+    password_hash = None
+    if password is not None:
+        with auth.password_hash_slot():
+            password_hash = auth.password_hasher.hash(password)
+
+    # A concurrent confirmation, signup replacement or expiry may have
+    # invalidated the link while Argon2 was running.
+    with write_transaction(db):
+        now = auth.utcnow()
+        pending = _pending_signup(db, token)
+        if (
+            pending is None
+            or pending.expires_at <= now
+            or pending.confirm_only != (password_hash is None)
+        ):
             return "invalid"
         snapshot = plans.PlanSnapshot.model_validate(pending.plan_snapshot)
         plan = db.get(Plan, snapshot.id)
@@ -490,12 +512,8 @@ def confirm_signup(
         if verified != pending.confirm_only or not _signup_eligible(db, user, order):
             return "invalid"
         authorize()
-        # Consume the link before hashing. A failed confirmation rolls this back.
         db.delete(pending)
-        db.flush()
-        if password is not None:
-            with auth.password_hash_slot():
-                password_hash = auth.password_hasher.hash(password)
+        if password_hash is not None:
             if user is None:
                 user = User(email=pending.email, role="client")
                 db.add(user)
@@ -504,6 +522,7 @@ def confirm_signup(
             user.email_verified_at = now
             db.flush()
             auth.invalidate_client_credentials(db, user.id, now)
+            auth.clear_login_attempts(db, user)
             auth.record_auth_action(db, "auth.verify", user.id, ip)
         assert user is not None
         if order is None or order.status == "rejected":

@@ -161,6 +161,7 @@ pub(super) async fn dispatch_with_env(
                 let (user, domain, id) =
                     validate::ssl_site_params(&params, &fs.system_path("/etc/passwd"), &read_env)?;
                 let site = Site::load(&fs, user, &domain)?;
+                site.require_unsuspended()?;
                 if !site.live {
                     return Err(conflict(
                         "no live vhost matching the account suspension state",
@@ -226,6 +227,7 @@ pub(super) async fn prepare_issue_with_env(
     let fs = ops.fs.clone();
     let (attempt, vhosts) = tokio::task::spawn_blocking(move || {
         let site = Site::load(&fs, &user, &domain)?;
+        site.require_unsuspended()?;
         let vhosts = site.open_vhosts(&fs).map_err(fs_error)?;
         Ok::<_, ResponseError>((site.attempt(&id), vhosts))
     })
@@ -461,6 +463,7 @@ impl<'a> Order<'a> {
         slot: SemaphorePermit<'a>,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
+        site.require_unsuspended()?;
         let names = std::iter::once(&site.names[0])
             .chain(aliases.unwrap_or(&site.names[1..]))
             .cloned()
@@ -579,6 +582,13 @@ struct Site {
 }
 
 impl Site {
+    fn require_unsuspended(&self) -> Result<(), ResponseError> {
+        if self.suspended {
+            return Err(conflict("certificate issuance requires an active account"));
+        }
+        Ok(())
+    }
+
     fn attempt(&self, id: &str) -> IssueAttempt {
         IssueAttempt {
             user: self.user.clone(),

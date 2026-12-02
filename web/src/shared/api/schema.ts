@@ -1930,6 +1930,8 @@ export interface components {
         PhpMyAdminLaunch: {
             /** Token */
             token: string;
+            /** Url */
+            url: string;
         };
         /** PhpMyAdminSettings */
         PhpMyAdminSettings: {

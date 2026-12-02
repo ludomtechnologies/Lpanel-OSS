@@ -152,6 +152,47 @@ def signup_headers(browser: TestClient) -> dict[str, str]:
     return {CSRF_HEADER: response.json()["csrf_token"]}
 
 
+def test_signup_mail_cap_is_global_and_counts_in_flight_mail(
+    panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, landing, _ = panel
+    monkeypatch.setattr(mailer, "SIGNUP_QUEUE_LIMIT", 2)
+    assert (
+        landing.post(
+            SIGNUP, json=SIGNUP_DATA, headers=signup_headers(landing)
+        ).status_code
+        == 202
+    )
+    with Session(app.state.db) as db, db.begin():
+        db.scalars(select(OutboxEmail)).one().status = "sending"
+
+    async def concurrent_signups() -> list[int]:
+        async def signup(i: int) -> int:
+            peer = TestClient(app, base_url=LANDING, client=(f"192.0.2.{i}", 50000))
+            response = await asyncio.to_thread(
+                peer.post,
+                SIGNUP,
+                json={**SIGNUP_DATA, "email": f"extra{i}@example.net"},
+                headers=signup_headers(peer),
+            )
+            return response.status_code
+
+        return sorted(await asyncio.gather(signup(2), signup(3)))
+
+    assert asyncio.run(concurrent_signups()) == [202, 429]
+    with Session(app.state.db) as db, db.begin():
+        mail = db.scalars(select(OutboxEmail).order_by(OutboxEmail.id)).all()
+        assert [item.status for item in mail] == ["sending", "queued"]
+        assert len(db.scalars(select(PendingSignup)).all()) == 2
+        mail[0].status = "sent"
+    response = landing.post(
+        SIGNUP,
+        json={**SIGNUP_DATA, "email": "next@example.net"},
+        headers=signup_headers(landing),
+    )
+    assert response.status_code == 202
+
+
 def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
     app, landing, admin = panel
     headers = signup_headers(landing)
@@ -647,7 +688,7 @@ def test_signup_confirmation_is_rate_limited(panel: TYPE_PANEL, bucket: str) -> 
             assert response.status_code == (400 if bucket == "ip" else 409)
 
 
-def test_signup_serializes_token_consumption_before_hashing(
+def test_signup_hashes_without_the_write_lock_and_rechecks_replaced_token(
     panel: TYPE_PANEL, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, landing, admin = panel
@@ -659,7 +700,6 @@ def test_signup_serializes_token_consumption_before_hashing(
     )
     (token,) = verification_tokens(app)
     first, first_csrf = confirmation_client(app)
-    second, second_csrf = confirmation_client(app, "192.0.2.6")
     hashing = Event()
     release = Event()
     passwords: list[str] = []
@@ -674,24 +714,40 @@ def test_signup_serializes_token_consumption_before_hashing(
 
     monkeypatch.setattr(auth, "password_hasher", RecordingHasher())
 
-    async def race() -> list[int]:
-        winner = asyncio.create_task(
+    async def race() -> int:
+        confirmation = asyncio.create_task(
             asyncio.to_thread(redeem, first, first_csrf, token)
         )
         assert await asyncio.to_thread(hashing.wait, 5)
-        loser = asyncio.create_task(
-            asyncio.to_thread(redeem, second, second_csrf, token)
-        )
         try:
-            await asyncio.sleep(0.05)
+            replacement = await asyncio.wait_for(
+                asyncio.to_thread(
+                    landing.post,
+                    SIGNUP,
+                    json={**SIGNUP_DATA, "name": "Replacement"},
+                    headers=signup_headers(landing),
+                ),
+                timeout=2,
+            )
+            assert replacement.status_code == 202
         finally:
             release.set()
-        return [
-            response.status_code for response in await asyncio.gather(winner, loser)
-        ]
+        return (await confirmation).status_code
 
-    assert asyncio.run(race()) == [204, 400]
+    assert asyncio.run(race()) == 400
     assert passwords == [OWNER_PASSWORD]
+    assert admin.get(ORDERS).json() == []
+    _, replacement_token = verification_tokens(app)
+    for length in (11, 129):
+        rejected = first.post(
+            "/api/auth/verify-email",
+            headers=first_csrf,
+            json={"token": replacement_token, "password": "x" * length, "signup": True},
+        )
+        assert rejected.status_code == 422
+    assert passwords == [OWNER_PASSWORD]
+    second, second_csrf = confirmation_client(app, "192.0.2.6")
+    assert redeem(second, second_csrf, replacement_token).status_code == 204
     (order,) = admin.get(ORDERS).json()
     assert order["confirmed_at"]
 
