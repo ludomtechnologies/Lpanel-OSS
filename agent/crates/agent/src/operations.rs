@@ -53,6 +53,7 @@ pub(crate) struct Operations {
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
+    pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -275,6 +276,7 @@ impl Operations {
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
             license_refresh: Arc::default(),
+            joomla_checksums: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

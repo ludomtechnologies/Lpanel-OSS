@@ -422,6 +422,13 @@ impl Plan {
             return Ok(None);
         }
         let mut txn = ConfigTxn::for_rebuild(fs.clone());
+        let pruned_vhosts = self
+            .delete
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| is_live_vhost(path))
+            .collect();
+        crate::appinstall::stage_pruned_workers(fs, &mut txn, &pruned_vhosts, deadline)?;
         let mut nginx = Vec::new();
         let mut php = BTreeMap::<String, (Vec<PathBuf>, bool)>::new();
         let mut live_removals = HashSet::new();

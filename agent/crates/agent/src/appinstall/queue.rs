@@ -1,11 +1,11 @@
-use std::{io, time::Duration};
+use std::{collections::HashSet, io, path::Path, time::Duration};
 
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::{
-    Pending, fs_error, invalid_recipe, laravel,
+    Pending, check_deadline, fs_error, invalid_recipe, laravel,
     schedule::{laravel_units, lock_account_launches},
     state::{self, Installed},
 };
@@ -15,6 +15,7 @@ use crate::{
     fs_root::{FsRoot, SiteDocroot, appinstall::app_root},
     operations::Operations,
     site,
+    templates::vhost_path,
 };
 
 pub(super) fn unit(user: &str, domain: &str) -> String {
@@ -130,6 +131,7 @@ pub(crate) fn stage_account_workers(
     user: &str,
     stop: bool,
     php_version: Option<String>,
+    has_managed_site: impl Fn(&str) -> bool,
 ) -> Result<bool, ResponseError> {
     if Pending::load(fs, user)?.is_some_and(|record| record.laravel_update.is_some()) {
         return Err(ResponseError::new(
@@ -141,7 +143,8 @@ pub(crate) fn stage_account_workers(
     for app in account_manifests(fs, Some(user))? {
         if stop {
             changed |= stage_removal(fs, txn, user, &app.domain)?;
-        } else if app.queue_limits.is_some()
+        } else if has_managed_site(&app.domain)
+            && app.queue_limits.is_some()
             && (php_version.is_some() || !unit_exists(fs, &unit(user, &app.domain))?)
         {
             check_update_pending(fs, user, &app.domain)?;
@@ -162,6 +165,25 @@ pub(crate) fn stage_account_workers(
         }
     }
     Ok(changed)
+}
+
+pub(crate) fn stage_pruned_workers(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    vhosts: &HashSet<&Path>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if vhosts.is_empty() {
+        return Ok(());
+    }
+    for app in account_manifests(fs, None)? {
+        check_deadline(deadline)?;
+        if vhosts.contains(vhost_path(&app.domain).as_path()) {
+            check_update_pending(fs, &app.user, &app.domain)?;
+            stage_removal(fs, txn, &app.user, &app.domain)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn set_worker(

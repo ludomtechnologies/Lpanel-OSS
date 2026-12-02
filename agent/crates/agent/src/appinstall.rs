@@ -51,9 +51,10 @@ use crate::{
     templates::{self, certificate_dir, render_vhost_with_root},
 };
 pub(crate) use inventory::list;
+pub(crate) use joomla::ReleaseChecksums as JoomlaReleaseChecksums;
 pub(crate) use login::login;
 use pending::{Pending, PendingDatabase};
-pub(crate) use queue::{restore_workers, set_worker, stage_account_workers};
+pub(crate) use queue::{restore_workers, set_worker, stage_account_workers, stage_pruned_workers};
 pub(crate) use recipe::relative_path;
 use recipe::{ChecksumFormat, Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
@@ -72,6 +73,16 @@ const VENDOR_DOWNLOAD_OWNER: Owner = Owner {
     uid: 65534,
     gid: 65534,
 };
+
+fn check_download_identity(owner: Owner) -> Result<(), ResponseError> {
+    if owner.uid == VENDOR_DOWNLOAD_OWNER.uid || owner.gid == VENDOR_DOWNLOAD_OWNER.gid {
+        return Err(ResponseError::new(
+            ErrorCode::Internal,
+            "vendor download identity overlaps the site user",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) async fn run(
     ops: Operations,
@@ -169,8 +180,18 @@ pub(crate) async fn recover(ops: &Operations) {
 }
 
 pub(crate) async fn retry_pending(ops: &Operations) {
+    let mut receipts_scanned = false;
     loop {
         recover(ops).await;
+        if !receipts_scanned {
+            match state::reap_orphaned_joomla_receipts(ops, Instant::now() + CLEANUP_TIMEOUT).await
+            {
+                Ok(()) => receipts_scanned = true,
+                Err(error) => {
+                    tracing::warn!(error = %error.message, "cannot remove orphaned Joomla receipts");
+                }
+            }
+        }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
@@ -576,27 +597,19 @@ impl Install<'_> {
                     &render(&url, public)?,
                     &render(&checksum_url, public)?,
                     checksum_format,
-                    self.site.owner,
                 )
                 .await?;
             }
             Step::WordPressDownload => {
-                wordpress::check_download_identity(self.site.owner)?;
                 let url = wordpress::archive_url(
                     &render("{{ version }}", public)?,
                     &render("{{ locale }}", public)?,
                 )?;
-                // The checksum fetch must also be isolated from the site UID.
-                self.download(
-                    &url,
-                    &format!("{url}.sha1"),
-                    ChecksumFormat::WordPressSha1,
-                    VENDOR_DOWNLOAD_OWNER,
-                )
-                .await?;
+                self.download(&url, &format!("{url}.sha1"), ChecksumFormat::WordPressSha1)
+                    .await?;
             }
             Step::WordPressLiteSpeed => {
-                wordpress::check_download_identity(self.site.owner)?;
+                check_download_identity(self.site.owner)?;
                 wordpress::install_litespeed(
                     self.ops,
                     self.deadline,
@@ -700,7 +713,6 @@ impl Install<'_> {
         url: &str,
         checksum_url: &str,
         format: ChecksumFormat,
-        downloader: Owner,
     ) -> Result<(), ResponseError> {
         self.archive = Some(
             Download {
@@ -708,7 +720,6 @@ impl Install<'_> {
                 workspace: &self.workspace,
                 pending: &mut self.pending,
                 deadline: self.deadline,
-                downloader,
             }
             .verified(url, checksum_url, format)
             .await?,
@@ -866,7 +877,6 @@ struct Download<'a> {
     workspace: &'a Workspace,
     pending: &'a mut Pending,
     deadline: Instant,
-    downloader: Owner,
 }
 
 impl Download<'_> {
@@ -893,32 +903,67 @@ impl Download<'_> {
             ChecksumFormat::GithubRelease => (&SHA256, 128 * 1024, "SHA-256"),
             ChecksumFormat::WordPressSha1 => (&SHA1_FOR_LEGACY_USE_ONLY, 8192, "checksum"),
         };
-        let mut checksum = self.fetch(checksum_url, "checksum", checksum_limit).await?;
-        let mut file = self.fetch(url, "download", ARCHIVE_LIMIT).await?;
+        let cacheable = matches!(checksum_format, ChecksumFormat::GithubRelease);
+        let owner = self.pending.site.owner;
+        let downloader = match checksum_format {
+            ChecksumFormat::GithubRelease | ChecksumFormat::WordPressSha1 => {
+                // Both inputs to verification must be isolated from the site UID.
+                check_download_identity(owner)?;
+                VENDOR_DOWNLOAD_OWNER
+            }
+            ChecksumFormat::Text => owner,
+        };
+        let cached = if cacheable {
+            self.ops
+                .joomla_checksums
+                .lock()
+                .await
+                .get(url, Instant::now())
+        } else {
+            None
+        };
+        let checksum = if cached.is_none() {
+            Some(
+                self.fetch(checksum_url, "checksum", checksum_limit, downloader)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let mut file = self
+            .fetch(url, "download", ARCHIVE_LIMIT, downloader)
+            .await?;
         let mut verified = self.workspace.staging_file(archive).map_err(fs_error)?;
         let checksum_path = self.workspace.root_path("checksum");
         let download_path = self.workspace.root_path("download");
         let name = name.to_owned();
-        let url = url.to_owned();
+        let archive_url = url.to_owned();
         let deadline = self.deadline;
-        let owner = self.pending.site.owner;
-        spawn_blocking(move || -> Result<(), ResponseError> {
-            checksum.rewind().map_err(fs_error)?;
-            let mut expected = String::new();
-            checksum
-                .take(checksum_limit + 1)
-                .read_to_string(&mut expected)
-                .map_err(fs_error)?;
-            if expected.len() as u64 > checksum_limit {
-                return Err(invalid_recipe());
-            }
-            let expected = match checksum_format {
-                ChecksumFormat::Text | ChecksumFormat::WordPressSha1 => {
-                    checksum_for(&expected, &name, algorithm.output_len() * 2).map(str::to_owned)
+        let remember = spawn_blocking(move || -> Result<Option<String>, ResponseError> {
+            let (expected, fetched) = if let Some(mut checksum) = checksum {
+                checksum.rewind().map_err(fs_error)?;
+                let mut metadata = String::new();
+                checksum
+                    .take(checksum_limit + 1)
+                    .read_to_string(&mut metadata)
+                    .map_err(fs_error)?;
+                if metadata.len() as u64 > checksum_limit {
+                    return Err(invalid_recipe());
                 }
-                ChecksumFormat::GithubRelease => github_asset_checksum(&expected, &name, &url),
-            }
-            .ok_or_else(|| {
+                let digest = match checksum_format {
+                    ChecksumFormat::Text | ChecksumFormat::WordPressSha1 => {
+                        checksum_for(&metadata, &name, algorithm.output_len() * 2)
+                            .map(str::to_owned)
+                    }
+                    ChecksumFormat::GithubRelease => {
+                        github_asset_checksum(&metadata, &name, &archive_url)
+                    }
+                };
+                (digest, true)
+            } else {
+                (cached, false)
+            };
+            let expected = expected.ok_or_else(|| {
                 ResponseError::new(
                     ErrorCode::CommandFailed,
                     format!("vendor archive {checksum_name} is invalid"),
@@ -961,20 +1006,36 @@ impl Download<'_> {
                 .set_permissions(fs::Permissions::from_mode(0o440))
                 .map_err(fs_error)?;
             fs::remove_file(download_path).map_err(fs_error)?;
-            fs::remove_file(checksum_path).map_err(fs_error)
+            if fetched {
+                fs::remove_file(checksum_path).map_err(fs_error)?;
+            }
+            Ok((fetched && cacheable).then_some(expected))
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
+        if let Some(digest) = remember {
+            self.ops
+                .joomla_checksums
+                .lock()
+                .await
+                .remember(url.to_owned(), digest, Instant::now());
+        }
         Ok(archive)
     }
 
-    async fn fetch(&mut self, url: &str, name: &str, limit: u64) -> Result<File, ResponseError> {
+    async fn fetch(
+        &mut self,
+        url: &str,
+        name: &str,
+        limit: u64,
+        downloader: Owner,
+    ) -> Result<File, ResponseError> {
         let file = self.workspace.staging_file(name).map_err(fs_error)?;
         let command = fetch_command(
             url,
             file.try_clone().map_err(fs_error)?,
             limit,
-            self.downloader,
+            downloader,
             true,
         );
         self.pending

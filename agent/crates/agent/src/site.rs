@@ -22,8 +22,8 @@ use crate::{
     operations::{Operations, timed_out},
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, docroot,
-        pool_path, render_php_pool, render_vhost, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, pool_path,
+        render_php_pool, render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -109,7 +109,10 @@ pub(crate) fn stage_suspension(
     if suspended {
         pool_changed = stage_pool_suspension(fs, txn, user, true, false)?;
     }
-    let workers_changed = crate::appinstall::stage_account_workers(fs, txn, user, suspended, None)?;
+    let workers_changed =
+        crate::appinstall::stage_account_workers(fs, txn, user, suspended, None, |domain| {
+            managed_vhost(&vhosts, user, domain).is_ok()
+        })?;
     Ok(!changes.is_empty() || pool_changed || workers_changed)
 }
 
@@ -205,7 +208,7 @@ pub(crate) async fn dispatch(
     dispatch_with_env(ops, action, params, deadline, |key| env::var(key)).await
 }
 
-async fn dispatch_with_env(
+pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     action: Action,
     params: &Map<String, Value>,
@@ -429,7 +432,8 @@ fn prepare_create(
 ) -> Result<(Option<ConfigTxn>, Value), ResponseError> {
     let requested = unique_names(templates.names())?;
     let domain = templates.domain();
-    let result = json!({"docroot": docroot(user, domain)});
+    let result =
+        || crate::appinstall::docroot(fs, user, domain).map(|root| json!({"docroot": root}));
     let existing_vhosts = hosted_vhosts(fs, deadline, None)?;
     if let Some(request_id) = request_id
         && let Ok((existing, _)) = managed_vhost(&existing_vhosts, user, domain)
@@ -446,7 +450,7 @@ fn prepare_create(
         if account_pool(fs, user)?
             .is_some_and(|pool| pool.version == php && pool.disabled() == suspended)
         {
-            return Ok((None, result));
+            return Ok((None, result()?));
         }
     }
     let (owner, web_gid) = site_owner(fs, user)?;
@@ -495,7 +499,7 @@ fn prepare_create(
         add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
     }
     add_nginx_apply(&mut txn, &vhost.path, "reload")?;
-    Ok((Some(txn), result))
+    Ok((Some(txn), result()?))
 }
 
 fn prepare_delete(
@@ -552,7 +556,8 @@ fn prepare_php_switch(
     deadline: Instant,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
     let (_, suspended) = ready_account(fs, user)?;
-    managed_vhost(&hosted_vhosts(fs, deadline, Some(user))?, user, domain)?;
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    managed_vhost(&vhosts, user, domain)?;
     let old = account_pool(fs, user)?
         .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed PHP-FPM pool not found"))?;
     if old.disabled() != suspended {
@@ -585,7 +590,17 @@ fn prepare_php_switch(
         txn.stage_removal(&old.path).map_err(fs_error)?;
         return Ok(Some(txn));
     }
-    crate::appinstall::stage_account_workers(fs, &mut txn, user, false, Some(php.to_owned()))?;
+    crate::appinstall::stage_account_workers(
+        fs,
+        &mut txn,
+        user,
+        false,
+        Some(php.to_owned()),
+        |domain| {
+            managed_vhost(&vhosts, user, domain)
+                .is_ok_and(|(normal, _)| normal.path == vhost_path(domain))
+        },
+    )?;
     if !php_binary_exists(fs, &old.version)? {
         txn.check_uninstalled_php_pool(user, old.version);
         let probe = txn.stage_php_probe(php).map_err(fs_error)?;

@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use tokio::{task::spawn_blocking, time::Instant};
 
 use super::{
-    Pending, ScopedCommand, VENDOR_DOWNLOAD_OWNER, check_deadline, fs_error,
+    Pending, ScopedCommand, check_deadline, check_download_identity, fs_error,
     schedule::{self, LaunchLocks, run_scope, schedule_busy},
     state::Installed,
 };
@@ -95,16 +95,6 @@ pub(super) fn interval(schedule: WordPressSchedule) -> u64 {
         WordPressSchedule::Daily => 24 * 60,
         WordPressSchedule::Weekly => 7 * 24 * 60,
     }
-}
-
-pub(super) fn check_download_identity(owner: Owner) -> Result<(), ResponseError> {
-    if owner.uid == VENDOR_DOWNLOAD_OWNER.uid || owner.gid == VENDOR_DOWNLOAD_OWNER.gid {
-        return Err(ResponseError::new(
-            ErrorCode::Internal,
-            "WordPress download identity overlaps the site user",
-        ));
-    }
-    Ok(())
 }
 
 pub(super) async fn install_litespeed(
