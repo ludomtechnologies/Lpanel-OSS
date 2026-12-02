@@ -1484,6 +1484,22 @@ fn add_hosted_site(fs: &FsRoot, user: &str, domain: &str, uid: u32) {
         .unwrap();
 }
 
+fn prepare_account_group_for_deletion(fs: &FsRoot) {
+    if !geteuid().is_root() {
+        // Site setup used the runner's group for both the web server and the
+        // tenant. Deletion requires the tenant's group to be private.
+        let owner = site::agent_owner();
+        let web_gid = if owner.gid == 33 { 34 } else { 33 };
+        fs.write_atomic(
+            "/etc/group",
+            format!("www-data:x:{web_gid}:\nalice:x:{}:\n", owner.gid).as_bytes(),
+            0o644,
+            owner,
+        )
+        .unwrap();
+    }
+}
+
 fn write_manifest(fs: &FsRoot, app: &Installed) {
     let path = app.file();
     fs.durable_private_directory(path.parent().unwrap())
@@ -2828,19 +2844,7 @@ async fn wordpress_recovery_drift_allows_suspension_and_forced_deletion() {
         b"tenant data"
     );
     suspend_wordpress_account(&fixture.ops).await.unwrap();
-    if !geteuid().is_root() {
-        // The unprivileged fixture shares its real group with the fake web
-        // server to create the site. Deletion only uses the fake account's
-        // private group, so give the web server its own entry for preflight.
-        let owner = site::agent_owner();
-        fs.write_atomic(
-            "/etc/group",
-            format!("www-data:x:33:\nalice:x:{}:\n", owner.gid).as_bytes(),
-            0o644,
-            owner,
-        )
-        .unwrap();
-    }
+    prepare_account_group_for_deletion(fs);
 
     crate::account::dispatch(
         &fixture.ops,
@@ -3589,9 +3593,19 @@ async fn forced_account_deletion_removes_only_its_app_manifests() {
     fixture.install_laravel(true).await.unwrap();
     let alice = fixture.manifest();
     let unit = queue::unit("alice", "example.com");
-    add_hosted_site(fs, "bobby", "other.example", 23002);
-    let bobby = scheduled_root(fs, "bobby", "other.example", 0);
+    let bobby = if geteuid().is_root() {
+        add_hosted_site(fs, "bobby", "other.example", 23002);
+        scheduled_root(fs, "bobby", "other.example", 0)
+    } else {
+        // Seed the unrelated manifest without creating two logins with the same UID and GID.
+        Installed {
+            user: "bobby".into(),
+            domain: "other.example".into(),
+            ..scheduled_root(fs, "alice", "example.com", 0)
+        }
+    };
     write_manifest(fs, &bobby);
+    prepare_account_group_for_deletion(fs);
     let params = json!({"user": "alice", "force": true});
     let result = crate::account::dispatch(
         &fixture.ops,

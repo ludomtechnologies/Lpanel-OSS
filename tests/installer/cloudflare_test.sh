@@ -273,8 +273,10 @@ nginx() {
     return 1
   fi
 }
+# Read the original source because Bash 5.2 can reprint heredocs incorrectly.
 # shellcheck disable=SC1090
-source <(declare -f test_nginx_candidate | sed '1s/test_nginx_candidate/test_nginx_mount_syscalls/')
+source <(sed -n '/^test_nginx_candidate() {$/,/^}$/ { s/^test_nginx_candidate()/test_nginx_mount_syscalls()/; p; }' \
+  "$ROOT/scripts/lpanel-system")
 test_nginx_candidate() {
   if [[ "$NAMESPACE_MODE" != isolated ]]; then
     test_nginx_mount_syscalls "$@"
@@ -659,7 +661,8 @@ RELOAD_IGNORED=0
 
 # Interrupt a partial live write so recovery is exercised across processes.
 # shellcheck disable=SC1090
-source <(declare -f atomic_install | sed '1s/atomic_install/real_atomic_install/')
+source <(sed -n '/^atomic_install() {/,/^}$/ { s/^atomic_install()/real_atomic_install()/; p; }' \
+  "$ROOT/scripts/lpanel-system")
 atomic_install() {
   real_atomic_install "$@" || return 1
   if [[ -f "$test_tmp/kill-on-write" && "$2" == "$default_conf" ]]; then
@@ -931,7 +934,8 @@ mv -fT "$NGINX_DIR/backup-copy" "$backup"
 
 # Replay after a second interruption that consumed some backup links.
 # shellcheck disable=SC1090
-source <(declare -f nginx_render_journal | sed '1s/nginx_render_journal/real_nginx_render_journal/')
+source <(sed -n '/^nginx_render_journal() {$/,/^}$/ { s/^nginx_render_journal()/real_nginx_render_journal()/; p; }' \
+  "$ROOT/scripts/lpanel-system")
 nginx_render_journal() {
   real_nginx_render_journal "$@" || return 1
   if [[ "$1" == restore && -f "$test_tmp/kill-after-restore" ]]; then

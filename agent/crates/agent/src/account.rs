@@ -41,7 +41,7 @@ const ACCOUNT_COMMENT: &str = "Lpanel hosting account";
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_REVOCATION_TIME: Duration = Duration::from_secs(10);
 const HOME_CLEANUP_BATCH: usize = 4096;
-type SetQuota = fn(&File, u32, u64) -> io::Result<bool>;
+pub(crate) type SetQuota = fn(&File, u32, u64) -> io::Result<bool>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -97,7 +97,10 @@ pub(crate) async fn dispatch(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    dispatch_with_quota(ops, action, params, deadline, quota::set).await
+    let set_quota: SetQuota = quota::set;
+    #[cfg(test)]
+    let set_quota = ops.account_quota.unwrap_or(set_quota);
+    dispatch_with_quota(ops, action, params, deadline, set_quota).await
 }
 
 async fn dispatch_with_quota(
@@ -342,10 +345,14 @@ impl AccountOperation<'_> {
         let user = user.to_owned();
         let deadline = self.deadline;
         let set_quota = self.set_quota;
+        #[cfg(test)]
+        let (home_owner, web_gid) = self.ops.account_home_ownership.unwrap_or((owner, web_gid));
+        #[cfg(not(test))]
+        let home_owner = owner;
         let quota_enforced = spawn_blocking(move || {
             check_deadline(deadline)?;
             let home = fs
-                .create_account_home(&user, owner, web_gid)
+                .create_account_home(&user, home_owner, web_gid)
                 .map_err(fs_error)?;
             check_deadline(deadline)?;
             set_quota(&home, owner.uid, u64::from(disk_mb.unwrap_or(0)) * 1024)

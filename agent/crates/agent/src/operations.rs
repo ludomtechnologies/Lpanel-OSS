@@ -56,6 +56,10 @@ pub(crate) struct Operations {
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
+    #[cfg(test)]
+    pub(crate) account_home_ownership: Option<(Owner, u32)>,
+    #[cfg(test)]
+    pub(crate) account_quota: Option<account::SetQuota>,
 }
 
 type Op = for<'a> fn(
@@ -274,6 +278,10 @@ impl Operations {
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
+            #[cfg(test)]
+            account_home_ownership: None,
+            #[cfg(test)]
+            account_quota: None,
         }
     }
 

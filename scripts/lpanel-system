@@ -717,7 +717,7 @@ EOF
 nginx_probe_state() {
   local generation socket
   if [[ ! -e "$NGINX_PROBE_CONFIG" && ! -L "$NGINX_PROBE_CONFIG" ]]; then
-    return
+    return 0
   fi
   [[ -f "$NGINX_PROBE_CONFIG" && ! -L "$NGINX_PROBE_CONFIG" ]] || return 1
   generation="$(sed -nE 's/^    return 200 ([a-f0-9]{32});$/\1/p' "$NGINX_PROBE_CONFIG")"

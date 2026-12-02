@@ -1715,7 +1715,8 @@ mod account_removal_tests {
         let root = File::open(temp.path()).unwrap();
         let mut directory = root.try_clone().unwrap();
         for _ in 0..600 {
-            directory = account_directory(&directory, "nested-directory").unwrap();
+            // Exercise the descriptor limit without exhausting the path length on overlayfs.
+            directory = account_directory(&directory, "d").unwrap();
         }
         fs::write(directory_path(&directory).join("leaf"), b"tenant data").unwrap();
         drop(directory);

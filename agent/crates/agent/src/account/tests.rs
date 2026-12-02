@@ -48,11 +48,7 @@ fn account_owner() -> Owner {
 }
 
 fn web_gid() -> u32 {
-    if geteuid().is_root() {
-        33
-    } else {
-        getegid().as_raw()
-    }
+    if account_owner().gid == 33 { 34 } else { 33 }
 }
 
 type CommandHook = (&'static str, fn(&Path) -> io::Result<()>);
@@ -282,6 +278,12 @@ impl Fixture {
             RecoveryHealth::default(),
         );
         ops.database_session = Some(Arc::default());
+        ops.account_quota = Some(|_, _, _| Ok(false));
+        // Keep the synthetic Unix identities distinct, while using IDs the
+        // runner can assign to real directories in the temporary filesystem.
+        if !geteuid().is_root() {
+            ops.account_home_ownership = Some((account_owner(), getegid().as_raw()));
+        }
         Self { ops, root, runner }
     }
 
@@ -433,14 +435,13 @@ async fn creates_nologin_account_with_expected_modes_and_quota_metadata() {
         result,
         json!({"user": "alice", "home": "/home/alice", "disk_mb": 128, "quota_enforced": false})
     );
+    let (home_owner, home_web_gid) = fixture
+        .ops
+        .account_home_ownership
+        .unwrap_or((account_owner(), web_gid()));
     for (path, uid, gid, mode) in [
-        (
-            "/home/alice",
-            account_owner().uid,
-            account_owner().gid,
-            0o711,
-        ),
-        ("/home/alice/web", account_owner().uid, web_gid(), 0o750),
+        ("/home/alice", home_owner.uid, home_owner.gid, 0o711),
+        ("/home/alice/web", home_owner.uid, home_web_gid, 0o750),
         (RECORD, geteuid().as_raw(), getegid().as_raw(), 0o600),
     ] {
         let attrs = fs::metadata(fixture.path(path)).unwrap();

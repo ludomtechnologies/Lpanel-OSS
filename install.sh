@@ -297,7 +297,8 @@ normalize_license_key() {  # remove whitespace/dashes before optional prefix; va
   local k body whitespace fold
   local LC_ALL=C.UTF-8
   # Match Python str.isspace(), including whitespace from pasted Unicode text.
-  whitespace=$' \t\n\v\f\r\x1c\x1d\x1e\x1f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
+  # Decode escapes after setting the locale, even if Bash parsed this function in C.
+  printf -v whitespace '%b' ' \t\n\v\f\r\x1c\x1d\x1e\x1f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
   k="${1//["$whitespace"]/}"; k="${k//-/}"
   # Unicode uppercases that become ASCII; other non-ASCII letters fail validation.
   for fold in 'ß:SS' 'ı:I' 'ſ:S' 'ﬀ:FF' 'ﬁ:FI' 'ﬂ:FL' 'ﬃ:FFI' 'ﬄ:FFL' 'ﬅ:ST' 'ﬆ:ST'; do

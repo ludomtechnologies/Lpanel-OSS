@@ -51,9 +51,15 @@ mkdir -p "$fixture/uv-$triple" "$fixture/wheel-index"
 real_uv="$(type -P uv)"
 test_python="$(readlink -e -- "$("$real_uv" python find --offline --no-python-downloads --managed-python 3.12)")"
 export real_uv
+tar() {
+  if [[ "$1" == -xzf && "$2" == */cpython-*.tar.gz ]]; then
+    touch "$fixture/python-extracted"
+  fi
+  command tar "$@"
+}
 python_asset="cpython-3.12.16+20261124-${triple%-musl}-gnu-install_only_stripped.tar.gz"
 # Terminal data adds hundreds of links and is unused by the fixture CLI.
-tar -czf "$fixture/$python_asset" --exclude=./share/terminfo --transform='flags=r;s,^\.$,python,;s,^\./,python/,' \
+command tar -czf "$fixture/$python_asset" --exclude=./share/terminfo --transform='flags=r;s,^\.$,python,;s,^\./,python/,' \
   -C "${test_python%/bin/*}" .
 cat >"$fixture/uv-$triple/uv" <<'STUB'
 #!/usr/bin/env bash
@@ -173,12 +179,6 @@ cargo() {
   printf '#!/usr/bin/env bash\nexit 0\n' | tee "$target_dir/"{lpanel-agent,lpanel-node} >/dev/null
 }
 curl() { cp "$fixture/${4##*/}" "$3"; }
-tar() {
-  if [[ "$1" == -xzf && "$2" == */cpython-*.tar.gz ]]; then
-    touch "$fixture/python-extracted"
-  fi
-  command tar "$@"
-}
 uv() {
   case "$1" in
     export)

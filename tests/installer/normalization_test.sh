@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 FIXTURES="$ROOT/docs/contract-fixtures/normalization.json"
 
+# Exercise Unicode normalization when Bash parses the helpers in a C locale.
+export LC_ALL=C
 # Source the licensing helpers and alphabet only, excluding installer setup and main.
 # shellcheck disable=SC1090
 source <(sed -n '/^normalize_license_key()/,/^server_fingerprint()/ {
@@ -13,7 +15,6 @@ declare -F normalize_license_key valid_license_key >/dev/null
 
 # The Python property tests supply already-normalized mutations in one batch.
 if [[ "${1:-}" == --canonical-stdin ]]; then
-  export LC_ALL=C
   while IFS=$'\t' read -r expected_valid key; do
     actual_valid=false
     if valid_license_key "$key"; then actual_valid=true; fi

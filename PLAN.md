@@ -138,6 +138,9 @@ Added in M12–M17:
   Create `agent/` as a Cargo workspace with `crates/proto` (lib), `crates/agent` (binary `lpanel-agent`) and `crates/node` (binary `lpanel-node`, hello-world `serve` plus `/health` on `LPANEL_NODE_HEALTH_LISTEN`), `api/` (uv project, distribution `lpanel`, console script `lpanel`), `web/` (Vite Vue TS with **three** build entries, `admin`, `panel` for clients and `landing`, so that `npm run build` writes `dist/admin/`, `dist/panel/` and `dist/landing/`), `tests/e2e/`. Add `.github/workflows/ci.yml` running the agent/API/web command blocks from AGENTS.md on push and PR, plus `.editorconfig`. Keep the existing installer files, README and workflows.
   *Done when:* CI is green on hello-world versions of each component, `GET /api/health` returns the release version as described in the installer contract, and `scripts/build-release.sh 0.0.1 amd64` produces a tarball locally (if the toolchains are available).
 
+- [x] **T0.2 CI on fresh unprivileged runners**
+  Verify the agent, API and installer suites on a clean Ubuntu 24.04 checkout as an unprivileged user. Keep privileged filesystem coverage in the agent workflow and verify the full suite as root.
+
 ## M1 — Agent foundation
 
 - [x] **T1.1 Socket server and protocol**
