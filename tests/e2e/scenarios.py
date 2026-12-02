@@ -37,7 +37,7 @@ from urllib.request import (
 
 if TYPE_CHECKING:
     from aiosmtpd.smtp import SMTP, Envelope, Session
-    from selenium.webdriver.chrome.webdriver import WebDriver
+    from playwright.sync_api import Browser, Page
 
 WORK = Path(os.environ["LPANEL_E2E_WORK"])
 ADMIN = os.environ["LPANEL_E2E_ADMIN"]
@@ -49,6 +49,7 @@ CLIENT = f"customer@{SITE}"
 SESSION = "__Host-lpanel-session"
 PLAN_SLUG = "e2e-plan"
 PLAN_NAME = "Disposable VM Hosting"
+BROWSER_TIMEOUT = 25_000
 
 
 def require(condition: object, message: str) -> None:
@@ -153,56 +154,67 @@ class Web:
 
 
 @contextmanager
-def browser(host: str) -> Iterator[WebDriver]:
-    from selenium import webdriver
-    from selenium.webdriver.chrome.service import Service
+def headless_chromium(*args: str) -> Iterator[tuple[Browser, str]]:
+    from playwright.sync_api import sync_playwright
 
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium
+        instance = chromium.launch(
+            channel="chromium",
+            headless=True,
+            timeout=BROWSER_TIMEOUT,
+            args=["--no-proxy-server", *args],
+        )
+        try:
+            yield instance, chromium.executable_path
+        finally:
+            instance.close()
+
+
+def browser_check() -> None:
+    with headless_chromium() as (instance, path):
+        page = instance.new_page()
+        page.goto("data:text/html,<title>Lpanel E2E</title>", timeout=BROWSER_TIMEOUT)
+        require(page.title() == "Lpanel E2E", "Chromium did not render the test page")
+        print(f"Chromium {instance.version} at {path}")
+
+
+@contextmanager
+def browser(host: str) -> Iterator[Page]:
     cert = Path("/etc/letsencrypt/live") / host / "cert.pem"
     pem = subprocess.check_output(["openssl", "x509", "-in", cert, "-pubkey", "-noout"])
     der = subprocess.check_output(
         ["openssl", "pkey", "-pubin", "-outform", "DER"], input=pem
     )
     pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
-    options = webdriver.ChromeOptions()
-    options.binary_location = "/usr/bin/chromium"
     # Chromium runs inside the disposable VM. Pin the test leaf's key.
-    for arg in (
-        "--headless",
-        "--no-sandbox",
-        "--no-proxy-server",
-        "--disable-dev-shm-usage",
-        f"--ignore-certificate-errors-spki-list={pin}",
+    with headless_chromium(f"--ignore-certificate-errors-spki-list={pin}") as (
+        instance,
+        _,
     ):
-        options.add_argument(arg)
-    with webdriver.Chrome(
-        service=Service("/usr/bin/chromedriver"), options=options
-    ) as driver:
-        driver.set_page_load_timeout(25)
-        driver.get(f"https://{host}/")
-        yield driver
+        page = instance.new_page()
+        page.set_default_timeout(BROWSER_TIMEOUT)
+        page.goto(f"https://{host}/")
+        yield page
 
 
 def browser_login(host: str, identifier: str, password: str) -> None:
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.support import expected_conditions as conditions
-    from selenium.webdriver.support.ui import WebDriverWait
+    from playwright.sync_api import Error, expect
 
-    with browser(host) as driver:
-        wait = WebDriverWait(driver, 25)
-        wait.until(
-            conditions.visibility_of_element_located((By.ID, "login-identifier"))
-        ).send_keys(identifier)
-        driver.find_element(By.ID, "login-password").send_keys(password)
-        driver.find_element(By.CSS_SELECTOR, "form button[type=submit]").click()
-        wait.until(
-            lambda page: page.get_cookie(SESSION), "Login did not set a session cookie"
-        )
-        wait.until(
-            lambda page: (
-                page.current_url == f"https://{host}/"
-                and not page.find_elements(By.ID, "login-identifier")
-            ),
-            "Login did not return to the authenticated home page",
+    home = f"https://{host}/"
+    with browser(host) as page:
+        identifier_field = page.locator("#login-identifier")
+        identifier_field.fill(identifier)
+        try:
+            page.locator("#login-password").fill(password)
+        except Error:
+            raise RuntimeError("Could not fill the login password field") from None
+        page.locator("form button[type=submit]").click()
+        page.wait_for_url(home)
+        expect(identifier_field).to_have_count(0, timeout=BROWSER_TIMEOUT)
+        require(
+            any(cookie["name"] == SESSION for cookie in page.context.cookies(home)),
+            "Login did not set a session cookie",
         )
 
 
@@ -318,8 +330,7 @@ def isolation() -> None:
 
 
 def plan() -> None:
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.support.ui import WebDriverWait
+    from playwright.sync_api import expect
 
     web = Web("admin")
     plan_data = {
@@ -351,14 +362,11 @@ def plan() -> None:
         any(row["slug"] == PLAN_SLUG for row in public),
         "plan is missing from public API",
     )
-    with browser(LANDING) as driver:
-        WebDriverWait(driver, 25).until(
-            lambda page: any(
-                heading.is_displayed() and heading.text == PLAN_NAME
-                for heading in page.find_elements(By.CSS_SELECTOR, "main article h2")
-            ),
-            "Plan never appeared on the landing page",
+    with browser(LANDING) as page:
+        heading = page.locator("main article").get_by_role(
+            "heading", level=2, name=PLAN_NAME, exact=True
         )
+        expect(heading).to_be_visible(timeout=BROWSER_TIMEOUT)
 
 
 def smtp() -> None:
@@ -534,6 +542,7 @@ def phpmyadmin() -> None:
 
 if __name__ == "__main__":
     steps = {
+        "browser-check": browser_check,
         "domains": domains,
         "smtp": smtp,
         "admin-login": admin_login,

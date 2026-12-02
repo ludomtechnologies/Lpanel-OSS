@@ -11,6 +11,7 @@ Usage: $0 [--allow-unsigned] [--release-key FILE] [--portal-key FILE]
 Use media from make-test-releases.sh. The runner looks beside release N
 for install.sh, release.pub and portal-signing.pem. Each archive needs
 SHA256SUMS and, by default, SHA256SUMS.minisig beside it.
+Browser setup downloads Playwright from PyPI and Chromium from its browser CDN.
 USAGE
 }
 die() { echo "e2e: $*" >&2; exit 1; }
@@ -189,13 +190,25 @@ configure_fixtures() {
   printf '%s\n' '# Lpanel disposable VM' "$acme_server" >>"$certbot"
 }
 
+prepare_browser() {
+  local python="$work/browser-venv/bin/python"
+  /usr/bin/python3 -m venv "$work/browser-venv" || die "could not create the browser virtual environment"
+  "$python" -m pip install --disable-pip-version-check 'playwright==1.65.3' ||
+    die "could not install Playwright in the browser virtual environment"
+  "$python" -m playwright install --with-deps --no-shell chromium ||
+    die "could not install Playwright Chromium or its system dependencies"
+  "$python" "$here/scenarios.py" browser-check | tee "$work/browser-info" ||
+    die "Playwright Chromium could not launch and render a test page"
+}
+
 bootstrap() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl minisign \
-    iproute2 pebble dnsmasq-base certbot python3 python3-aiosmtpd chromium chromium-driver python3-selenium
+    iproute2 pebble dnsmasq-base certbot python3 python3-aiosmtpd python3-venv
 
   stage_media
+  prepare_browser
   configure_fixtures ""
 
   dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --local=/test/ \
@@ -431,23 +444,25 @@ main() {
 
   export LPANEL_E2E_WORK="$work" LPANEL_E2E_ADMIN="$admin" LPANEL_E2E_PANEL="$panel" \
     LPANEL_E2E_MAIL="$mail" LPANEL_E2E_LANDING="$landing" LPANEL_E2E_SITE="$site"
+  export PLAYWRIGHT_BROWSERS_PATH="$work/browsers"
   export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
   export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,$admin,$panel,$mail,$landing,$site"
   export no_proxy="$NO_PROXY"
 
   declare -A passed=()
   successes=0 failures=0 skipped=0
-  run_step setup 'Prepare release media, DNS, Pebble, SMTP, and account portal' '' bootstrap
+  run_step setup 'Prepare release media, Chromium, DNS, Pebble, SMTP, and account portal' '' bootstrap
+  if [[ ${passed[setup]:-} == yes ]]; then cat "$work/browser-info"; fi
   run_step unsigned_install 'Installer refuses unsigned media by default' setup unsigned_install
   run_step install 'Install release N with four distinct HTTPS domains and activate its license' setup install_release
   run_step admin_login 'Admin signs in on the admin domain and is rejected on the client domain' install \
-    /usr/bin/python3 "$here/scenarios.py" admin-login
+    "$work/browser-venv/bin/python" "$here/scenarios.py" admin-login
   run_step plan 'Create a public plan and see it render on the landing page' admin_login \
-    /usr/bin/python3 "$here/scenarios.py" plan
+    "$work/browser-venv/bin/python" "$here/scenarios.py" plan
   run_step signup 'Sign up on the landing domain and verify email from the SMTP sink' plan \
     /usr/bin/python3 "$here/scenarios.py" signup
   run_step client_login 'Client signs in on the client domain and is rejected on the admin domain' signup \
-    /usr/bin/python3 "$here/scenarios.py" client-login
+    "$work/browser-venv/bin/python" "$here/scenarios.py" client-login
   run_step isolation 'Host-only cookies and admin API host isolation' 'admin_login client_login' \
     /usr/bin/python3 "$here/scenarios.py" isolation
   run_step approval 'Approve the signup and serve the provisioned site placeholder' signup \
