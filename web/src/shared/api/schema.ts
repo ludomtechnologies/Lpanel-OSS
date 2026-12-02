@@ -1544,7 +1544,7 @@ export interface components {
             /** Features */
             features: string[];
             /** Id */
-            id: number;
+            id: number | string;
             /** Is Public */
             is_public: boolean;
             laravel_limits: components["schemas"]["LaravelLimits"] | null;
@@ -1767,7 +1767,7 @@ export interface components {
             /** Db User */
             db_user: string;
             /** Id */
-            id: number;
+            id: string;
             /** Name */
             name: string;
             /** Password Reset Required */
@@ -2456,16 +2456,16 @@ export interface components {
         /** PlanOrder */
         PlanOrder: {
             /** Ids */
-            ids: number[];
+            ids: (number | string)[];
             /** Revision */
             revision: string;
         };
         /** PlanReorder */
         PlanReorder: {
             /** Expected Ids */
-            expected_ids: number[];
+            expected_ids: (number | string)[];
             /** Ids */
-            ids: number[];
+            ids: (number | string)[];
         };
         /** PlanSnapshot */
         PlanSnapshot: {

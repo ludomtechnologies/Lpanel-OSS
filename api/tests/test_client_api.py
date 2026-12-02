@@ -1658,6 +1658,53 @@ def test_client_database_password_reset_rejects_foreign_owners(
         )
 
 
+def test_client_database_password_reset_round_trips_adjacent_wide_ids(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    first_id = 2**53
+    second_id = first_id + 1
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            Database(
+                id=database_id,
+                account_id=1,
+                name=name,
+                db_user=name,
+                password_reset_required=True,
+            )
+            for database_id, name in [
+                (first_id, "alice_first"),
+                (second_id, "alice_second"),
+            ]
+        )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            path = f"{BASE}/databases"
+            listing = await browser.get(path)
+            assert listing.status_code == 200, listing.text
+            first, second = listing.json()
+            assert (first["id"], second["id"]) == (str(first_id), str(second_id))
+
+            fake_agent.queue_result({"name": "alice_second", "db_user": "alice_second"})
+            reset = await browser.post(f"{path}/{second['id']}/reset-password")
+            assert reset.status_code == 200, reset.text
+            (call,) = fake_agent.calls
+            assert call["op"] == "db.set_password"
+            assert call["params"]["name"] == call["params"]["db_user"] == "alice_second"
+            assert reset.json()["password"] == call["params"]["password"]
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.get_one(Database, first_id).password_reset_required
+        assert not db.get_one(Database, second_id).password_reset_required
+
+
 def test_client_site_requires_exact_assignment_before_reserving_domain(
     app: FastAPI, fake_agent: FakeAgent
 ) -> None:
@@ -1896,12 +1943,20 @@ def test_client_php_change_budget_is_per_account_and_admin_is_exempt(
             ) as browser,
         ):
             path = f"{BASE}/sites/1/php"
+            issued = await browser.post(
+                "/api/admin/sites/1/ssl",
+                headers={**headers("admin"), "Host": "admin.example.test"},
+            )
+            assert issued.status_code == 202
             for batch in range(2):
                 for php in ("8.4", "8.3"):
                     fake_agent.queue_result({"php": php})
                     response = await browser.patch(path, json={"php_version": php})
                     assert response.status_code == 200, response.text
-                    assert response.json()["php_version"] == php
+                    site = response.json()
+                    assert site["php_version"] == php
+                    assert site["ssl_issue_pending"] is site["ssl_pending"] is True
+                    assert site["ssl_job"] is None
                     assert fake_agent.calls[-1]["params"]["graceful_php"] is True
                 rejected = await browser.patch(path, json={"php_version": "8.4"})
                 assert rejected.status_code == 429

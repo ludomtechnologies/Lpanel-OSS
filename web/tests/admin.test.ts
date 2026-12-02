@@ -250,11 +250,13 @@ const starter: AdminSchema['AdminPlanView'] = {
 }
 
 test.each([
-  { conflict: false, hasRevision: true },
-  { conflict: true, hasRevision: true },
-  { conflict: false, hasRevision: false },
-])('a plan reorder uses one CSRF-protected write (%o)', async ({ conflict, hasRevision }) => {
-  const plus = { ...starter, id: 2, name: 'Plus', slug: 'plus', sort_order: 1 }
+  { conflict: false, hasRevision: true, id: 2 },
+  { conflict: true, hasRevision: true, id: 2 },
+  { conflict: false, hasRevision: false, id: 2 },
+  { conflict: false, hasRevision: true, id: '9007199254740993' },
+  { conflict: false, hasRevision: false, id: '9007199254740993' },
+])('a plan reorder uses one CSRF-protected write (%o)', async ({ conflict, hasRevision, id }) => {
+  const plus = { ...starter, id, name: 'Plus', slug: 'plus', sort_order: 1 }
   const saved = [{ ...plus, sort_order: 0 }, { ...starter, sort_order: 1 }]
   const revision = 'a'.repeat(64)
   const headers = hasRevision ? new Headers({ 'X-Plan-Order-Revision': revision }) : new Headers()
@@ -289,7 +291,7 @@ test.each([
     ...(conflict || !hasRevision ? [['GET', '/api/admin/plans']] : []),
   ])
   expect(requests[2].headers.get('X-CSRF-Token')).toBe('admin-token')
-  expect(await requests[2].json()).toEqual(hasRevision ? { ids: [2, 1], revision } : { ids: [2, 1], expected_ids: [1, 2] })
+  expect(await requests[2].json()).toEqual(hasRevision ? { ids: [id, 1], revision } : { ids: [id, 1], expected_ids: [1, id] })
 })
 
 test('the Jobs view sends the exact next-page cursor and can return to the first page', async () => {

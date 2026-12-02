@@ -323,6 +323,42 @@ def test_bulk_reorder_is_atomic_and_accepts_large_catalogs(
         assert db.scalars(select(AuditLog.action)).all() == ["plan.reorder"]
 
 
+@pytest.mark.parametrize("with_revision", [True, False])
+def test_admin_can_reorder_legacy_plan_ids_without_rounding(
+    panel: tuple[FastAPI, TestClient], with_revision: bool
+) -> None:
+    app, browser = panel
+    ids = [1, 2**53, 2**53 + 1, 2**63 - 1]
+    with Session(app.state.db) as db, db.begin():
+        db.execute(
+            insert(Plan),
+            [PLAN_FIELDS | {"id": value, "slug": f"plan-{value}"} for value in ids],
+        )
+
+    catalog = browser.get(ADMIN_PLANS, headers=ADMIN)
+    exact_ids = [ids[0], *(str(value) for value in ids[1:])]
+    assert [plan["id"] for plan in catalog.json()] == exact_ids
+    detail = browser.get(f"{ADMIN_PLANS}/{exact_ids[-1]}", headers=ADMIN)
+    assert detail.json()["id"] == exact_ids[-1]
+    path = f"{ADMIN_PLANS}/{'order' if with_revision else 'reorder'}"
+    body = (
+        {"revision": catalog.headers["X-Plan-Order-Revision"]}
+        if with_revision
+        else {"expected_ids": exact_ids}
+    )
+    for invalid in (str(2**63), "01", "1e1", True, 1.0):
+        assert (
+            browser.put(
+                path, headers=ADMIN, json=body | {"ids": [*exact_ids[1:], invalid]}
+            ).status_code
+            == 422
+        )
+    reordered = browser.put(path, headers=ADMIN, json=body | {"ids": exact_ids[::-1]})
+    assert reordered.status_code == (200 if with_revision else 204), reordered.text
+    listing = browser.get(ADMIN_PLANS, headers=ADMIN)
+    assert [plan["id"] for plan in listing.json()] == exact_ids[::-1]
+
+
 def test_public_catalog_orders_and_projects_existing_plans(
     panel: tuple[FastAPI, TestClient],
 ) -> None:

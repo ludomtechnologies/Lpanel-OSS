@@ -2,6 +2,7 @@ import { CSRF_HEADER, checkResponse, responseData, usePanelApi, type PanelApi } 
 import type { components } from '../shared/api/schema'
 
 export type ClientSchema = components['schemas']
+type DatabaseId = ClientSchema['ClientDatabaseView']['id']
 
 export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
@@ -57,9 +58,13 @@ export function createClientApi({ role, client: api }: PanelApi) {
       return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },
     async databases(signal: AbortSignal) {
-      return responseData(await api.GET('/api/client/databases', { signal }))
+      const databases = responseData(await api.GET('/api/client/databases', { signal }))
+      if (databases.some(({ id }) => typeof id !== 'string' || !/^[1-9][0-9]{0,18}$/.test(id))) {
+        throw new Error('Expected database IDs as decimal strings.')
+      }
+      return databases
     },
-    async openPhpMyAdmin(id: number, signal: AbortSignal) {
+    async openPhpMyAdmin(id: DatabaseId, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases/{id}/phpmyadmin', {
         params: { path: { id } }, signal,
       }))
@@ -67,7 +72,12 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async createDatabase(body: ClientSchema['ClientDatabaseCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/databases', { body, cache: 'no-store', signal }))
     },
-    async deleteDatabase(id: number, signal: AbortSignal) {
+    async resetDatabasePassword(id: DatabaseId, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/databases/{id}/reset-password', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
+    async deleteDatabase(id: DatabaseId, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/databases/{id}', { params: { path: { id } }, signal }))
     },
     async profile(signal: AbortSignal) {

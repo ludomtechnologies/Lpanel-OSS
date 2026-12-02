@@ -7,6 +7,12 @@ import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 import InstallAppWizard from '../components/InstallAppWizard.vue'
 
+const pendingLabels: Record<NonNullable<ClientSchema['SiteView']['pending_action']>, string> = {
+  create: 'Creation pending',
+  delete: 'Deletion pending',
+  set_php: 'PHP change pending',
+  set_aliases: 'Alias change pending',
+}
 const api = useClientApi()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(async (signal) => {
@@ -112,7 +118,10 @@ function remove(site: ClientSchema['SiteView']) {
           <thead><tr><th scope="col">Domain</th><th scope="col">Account</th><th scope="col">PHP</th><th scope="col">Aliases</th><th scope="col">Actions</th></tr></thead>
           <tbody>
             <tr v-for="site in data.sites" :key="site.id">
-              <th scope="row">{{ site.domain }}</th>
+              <th scope="row">
+                {{ site.domain }}
+                <small v-if="site.pending_action">{{ pendingLabels[site.pending_action] }}</small>
+              </th>
               <td>{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
               <td>{{ site.php_version }}</td><td>{{ site.aliases.join(', ') || '—' }}</td>
               <td><div class="actions">

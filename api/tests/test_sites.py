@@ -453,9 +453,14 @@ def test_connection_timeout_releases_site_reservations(
             assert fake_agent.calls == []
 
             fake_agent.queue_error("validation", "php: FPM version is not installed")
+            fake_agent.queue_error(
+                "validation", "site request dispatch deadline has passed"
+            )
             fake_agent.queue_result({"docroot": "/home/tenant/web/site/public_html"})
             async with fake_agent.serve():
                 assert (await client.post(SITES, json=SITE)).status_code == 422
+                assert (await client.get(SITES)).json() == []
+                assert (await client.post(SITES, json=SITE)).status_code == 504
                 assert (await client.get(SITES)).json() == []
                 created = await client.post(SITES, json={**SITE, "php_version": "8.4"})
                 assert created.status_code == 201, created.text
@@ -467,7 +472,7 @@ def test_connection_timeout_releases_site_reservations(
             assert (await client.get(path)).json()["pending_action"] is None
 
     asyncio.run(exercise())
-    assert [call["op"] for call in fake_agent.calls] == ["site.create", "site.create"]
+    assert [call["op"] for call in fake_agent.calls] == ["site.create"] * 3
 
 
 @pytest.mark.parametrize("applied", [False, True])

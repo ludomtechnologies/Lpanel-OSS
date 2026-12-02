@@ -65,8 +65,8 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
   return {
     role,
     client: api,
-    async currentUser() {
-      return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/client/me'))
+    async currentUser(signal?: AbortSignal) {
+      return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/client/me', { signal }))
     },
     async login(body: LoginData) {
       return responseData(await api.POST('/api/auth/login', { body })).user

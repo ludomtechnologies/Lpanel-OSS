@@ -3,12 +3,14 @@ import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { ApiError, checkResponse, usePanelApi } from '../../shared/api/panel'
+import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
 import { MAX_PASSWORD_LENGTH } from '../../shared/validation'
 
 const route = useRoute()
 const router = useRouter()
 const api = usePanelApi()
+const session = useSessionStore()
 const toast = useToasts()
 const token = computed(() => /^#token=([a-f0-9]{64})$/.exec(route.hash)?.[1])
 const password = ref('')
@@ -50,6 +52,11 @@ async function reset() {
     if (signal.aborted) return
     password.value = ''
     confirmation.value = ''
+    if (session.user) {
+      session.user = null
+      await session.restore(api, signal)
+    }
+    if (signal.aborted) return
     await router.replace({ name: 'login' })
     toast.show('Password reset. Sign in with your new password.')
   } catch (failure) {

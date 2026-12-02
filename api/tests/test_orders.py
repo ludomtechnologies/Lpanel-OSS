@@ -226,6 +226,8 @@ def test_signup_guards_and_rate_limit(panel: TYPE_PANEL) -> None:
     assert (
         unavailable.status_code == 503 and "no sender is configured" in unavailable.text
     )
+    app.state.settings.smtp_from = "séndér@example.test"
+    assert landing.post(SIGNUP, json=SIGNUP_DATA, headers=headers).status_code == 503
     app.state.settings.smtp_from = sender
     smtp_host = app.state.settings.smtp_host
     app.state.settings.smtp_host = "invalid relay"

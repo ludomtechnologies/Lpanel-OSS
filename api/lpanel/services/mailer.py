@@ -11,7 +11,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from ipaddress import ip_address
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 
 import idna
 from jinja2 import (
@@ -37,6 +37,8 @@ POLL_INTERVAL = 1.0
 MAX_RESTART_DELAY = 30.0
 OUTCOME_WRITE_ATTEMPTS = 3
 OUTCOME_RETRY_DELAY = 0.1
+OUTCOME_WRITE_BUDGET = 3.0
+OUTCOME_MAX_BUSY_TIMEOUT = 0.5
 
 logger = logging.getLogger(__name__)
 templates = Environment(
@@ -133,8 +135,19 @@ def validate_relay(settings: Settings) -> tuple[str, Address]:
         raise RelayConfigError("Configure a valid LPANEL_SMTP_PORT.")
     try:
         sender = mailbox_address(settings.smtp_from, "LPANEL_SMTP_FROM")
+        if not sender.username.isascii():
+            raise MailError("LPANEL_SMTP_FROM must use an ASCII local part.")
+        if not sender.domain.isascii():
+            sender = Address(
+                username=sender.username,
+                domain=idna.encode(sender.domain, uts46=True, std3_rules=True).decode(
+                    "ascii"
+                ),
+            )
     except MailError as exc:
         raise RelayConfigError(str(exc)) from None
+    except UnicodeError:
+        raise RelayConfigError("Configure a valid LPANEL_SMTP_FROM domain.") from None
     return host, sender
 
 
@@ -252,9 +265,14 @@ def _save_outcome(
     retry: bool = False,
 ) -> None:
     delivered_at = utcnow()
+    deadline = monotonic() + OUTCOME_WRITE_BUDGET
     for attempt in range(OUTCOME_WRITE_ATTEMPTS):
+        # SQLite can wait for a writer at both BEGIN and COMMIT.
+        busy_timeout = min(OUTCOME_MAX_BUSY_TIMEOUT, (deadline - monotonic()) / 2)
         try:
-            with write_transaction(db):
+            with write_transaction(
+                db, busy_timeout_ms=max(0, int(busy_timeout * 1000))
+            ):
                 email = db.get(OutboxEmail, email_id, populate_existing=True)
                 if email is None or email.status != "sending":
                     return
@@ -265,9 +283,14 @@ def _save_outcome(
                 else:
                     _record_failure(email, error, retry=retry)
         except SQLAlchemyError:
-            if attempt == OUTCOME_WRITE_ATTEMPTS - 1:
+            if (
+                attempt == OUTCOME_WRITE_ATTEMPTS - 1
+                or monotonic() + OUTCOME_RETRY_DELAY >= deadline
+            ):
                 raise
             sleep(OUTCOME_RETRY_DELAY)
+            if monotonic() >= deadline:
+                raise
         else:
             return
 

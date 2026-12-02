@@ -5,6 +5,7 @@ import random
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy import Engine, func, select
@@ -73,6 +74,7 @@ class LicenseService:
         self.lock = asyncio.Lock()
         self.checked_at: datetime | None = None
         self.next_check_at: datetime | None = None
+        self.next_check_monotonic: float | None = None
         self.published: SavedLicenseStatus | None = None
         now = datetime.now(UTC)
         try:
@@ -90,6 +92,14 @@ class LicenseService:
                 self.next_check_at = self.checked_at + CHECK_INTERVAL
         except (OSError, ValueError):
             pass
+        if self.next_check_at is not None:
+            self.next_check_monotonic = monotonic() + max(
+                0, (self.next_check_at - now).total_seconds()
+            )
+
+    def _schedule_check(self, now: datetime, delay: float) -> None:
+        self.next_check_at = now + timedelta(seconds=delay)
+        self.next_check_monotonic = monotonic() + delay
 
     def status(self, now: datetime | None = None) -> LicenseStatus:
         now = now or datetime.now(UTC)
@@ -187,23 +197,23 @@ class LicenseService:
                     logger.warning("Could not complete license refresh")
                 self.checked_at = datetime.now(UTC)
                 if automatic or completed:
-                    self.next_check_at = self.checked_at + CHECK_INTERVAL
+                    self._schedule_check(
+                        self.checked_at, CHECK_INTERVAL.total_seconds()
+                    )
             return self.publish()
 
     async def run(self, stop: asyncio.Event) -> None:
         # Persist the randomized first deadline before the first check, too.
         scheduled = self.configured and not self.dev
-        if scheduled and self.next_check_at is None:
-            self.next_check_at = datetime.now(UTC) + timedelta(
-                seconds=random.uniform(0, DAY)
-            )
+        if scheduled and self.next_check_monotonic is None:
+            self._schedule_check(datetime.now(UTC), random.uniform(0, DAY))
         while not stop.is_set():
             if self.dev or self.configured or STATUS_FILE.parent.is_dir():
                 self.publish()
             if (
                 scheduled
-                and self.next_check_at is not None
-                and datetime.now(UTC) >= self.next_check_at
+                and self.next_check_monotonic is not None
+                and monotonic() >= self.next_check_monotonic
             ):
                 await self.refresh(automatic=True)
             try:

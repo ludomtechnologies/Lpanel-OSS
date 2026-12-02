@@ -9,12 +9,13 @@ export const useSessionStore = defineStore('session', () => {
   const signingOut = ref(false)
   const signOutBlocked = ref(false)
 
-  async function restore(api: PanelApi) {
+  async function restore(api: PanelApi, signal?: AbortSignal) {
     restoreError.value = ''
     try {
-      const account = await api.currentUser()
-      user.value = account.role === api.role ? account : null
+      const account = await api.currentUser(signal)
+      if (!signal?.aborted) user.value = account.role === api.role ? account : null
     } catch (error) {
+      if (signal?.aborted) return user.value !== null
       user.value = null
       if (!(error instanceof ApiError && (error.status === 401 || error.status === 403))) {
         restoreError.value = 'Could not verify your session. Please try again.'

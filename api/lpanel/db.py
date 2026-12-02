@@ -58,6 +58,11 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
 
     @event.listens_for(engine, "begin")
     def begin(connection: Connection) -> None:
+        busy_timeout_ms = connection.get_execution_options().get(
+            "sqlite_busy_timeout_ms"
+        )
+        if busy_timeout_ms is not None:
+            connection.exec_driver_sql(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
         # Serialize migrations and read-then-write operations that opt in.
         immediate = mode == "rwc" or connection.get_execution_options().get(
             "sqlite_begin_immediate", False
@@ -68,9 +73,16 @@ def create_db_engine(db_url: str, *, mode: Literal["ro", "rw", "rwc"] = "rw") ->
 
 
 @contextmanager
-def write_transaction(db: Session) -> Iterator[None]:
+def write_transaction(
+    db: Session, *, busy_timeout_ms: int | None = None
+) -> Iterator[None]:
     with db.begin():
-        db.connection(execution_options={"sqlite_begin_immediate": True})
+        db.connection(
+            execution_options={
+                "sqlite_begin_immediate": True,
+                "sqlite_busy_timeout_ms": busy_timeout_ms,
+            }
+        )
         yield
 
 

@@ -10,6 +10,14 @@ import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
 
+type Database = ClientSchema['ClientDatabaseView']
+
+const pendingLabels: Record<NonNullable<Database['pending_action']>, string> = {
+  appinstall: 'App installation pending',
+  create: 'Creation pending',
+  delete: 'Deletion pending',
+  set_password: 'Password reset pending',
+}
 const api = useClientApi()
 const session = useSessionStore()
 const toast = useToasts()
@@ -18,7 +26,7 @@ const accounts = useResource(api.accounts, 'Could not load your accounts.')
 const available = computed(() => accounts.data.value?.filter(
   (item) => item.status === 'active' && item.database_count < item.plan.max_databases,
 ) ?? [])
-const { busy: generating, run: runCreate } = useAction()
+const { busy: generating, run: runGenerate } = useAction()
 const { busy: deleting, run: runDelete } = useAction()
 const { busy: opening, open: openPhpMyAdmin } = usePhpMyAdmin(api.openPhpMyAdmin)
 const { credential, passwordProtected, copyPassword } = useDatabaseCredential('databases', generating)
@@ -36,7 +44,7 @@ function create() {
     name: `${owner.username}_${suffix.value}`,
     db_user: `${owner.username}_${userSuffix.value}`,
   }
-  void runCreate(async (signal) => {
+  void runGenerate(async (signal) => {
     const { password } = await api.createDatabase(body, signal)
     if (signal.aborted) return
     credential.value = { dbUser: body.db_user, password }
@@ -47,7 +55,23 @@ function create() {
   }, 'Could not create the database. Refresh the list before trying again.', false)
 }
 
-function remove(database: ClientSchema['ClientDatabaseView']) {
+function canResetPassword(database: Database) {
+  return (!database.pending_action || database.pending_action === 'set_password')
+    && accounts.data.value?.some(({ id, status }) => id === database.account_id && status === 'active')
+}
+
+function resetPassword(database: Database) {
+  if (pending.value || locked.value || !canResetPassword(database)
+    || !globalThis.confirm(`Reset the password for ${database.db_user}? Applications using the current password will need the new one.`)) return
+  void runGenerate(async (signal) => {
+    const { password } = await api.resetDatabasePassword(database.id, signal)
+    if (signal.aborted) return
+    credential.value = { dbUser: database.db_user, password }
+    void refresh()
+  }, 'Could not reset the database password.', false)
+}
+
+function remove(database: Database) {
   if (pending.value || locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id, signal)
@@ -101,13 +125,16 @@ function refreshDatabases() {
             <tr v-for="database in data" :key="database.id">
               <th scope="row">
                 {{ database.name }}
-                <small v-if="database.pending_action === 'appinstall'">App installation pending</small>
+                <small v-if="database.pending_action">{{ pendingLabels[database.pending_action] }}</small>
+                <small v-if="database.password_reset_required && !database.pending_action">Password reset required</small>
               </th><td>{{ database.db_user }}</td>
               <td>{{ database.account_username }}</td>
               <td>
                 <div class="actions">
                   <button type="button" :disabled="locked || !database.phpmyadmin_available"
                     :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
+                  <button type="button" :disabled="locked || !canResetPassword(database)"
+                    :aria-label="`Reset password for ${database.name}`" @click="resetPassword(database)">Reset password</button>
                   <button type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button>
                 </div>
               </td>
