@@ -26,18 +26,16 @@ done
 bundle="$(realpath -e -- "${bundle:-$root/dist/e2e}")"
 identity="$HOME/.ssh/lpanel_e2e_vm"
 [[ -r "$identity" ]] || die "missing SSH identity $identity"
-[[ -f "$bundle/SHA256SUMS" ]] || die "missing bundle SHA256SUMS"
-files=("$bundle/SHA256SUMS")
+files=()
+for sidecar in install.sh SHA256SUMS release.pub portal-signing.pem; do
+  [[ -f "$bundle/$sidecar" ]] || die "missing bundle $sidecar; rebuild with make-test-releases.sh"
+  files+=("$bundle/$sidecar")
+done
 if [[ -f "$bundle/SHA256SUMS.minisig" ]]; then
   files+=("$bundle/SHA256SUMS.minisig")
-  [[ -f "$bundle/release.pub" && -f "$bundle/portal-signing.pem" ]] ||
-    die "signed media needs release.pub and portal-signing.pem"
 else
   (( ${#unsigned[@]} > 0 )) || die "missing bundle SHA256SUMS.minisig"
 fi
-for sidecar in release.pub portal-signing.pem; do
-  if [[ -f "$bundle/$sidecar" ]]; then files+=("$bundle/$sidecar"); fi
-done
 
 shopt -s nullglob
 archives=("$bundle"/lpanel-*-linux-*.tar.gz)

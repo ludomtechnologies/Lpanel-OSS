@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only on an explicitly marked, fresh systemd VM.
+# Run only on an explicitly marked, disposable systemd VM.
 set -Eeuo pipefail
 umask 077
 
@@ -8,9 +8,9 @@ usage() {
 Usage: $0 [--allow-unsigned] [--release-key FILE] [--portal-key FILE]
           [--log-dir DIR] RELEASE_N RELEASE_N_PLUS_1 BROKEN_RELEASE_N_PLUS_2
 
-Each archive needs SHA256SUMS beside it. Signed archives also need
-SHA256SUMS.minisig and the test release public key. By default the runner
-looks beside release N for release.pub and portal-signing.pem.
+Use media from make-test-releases.sh. The runner looks beside release N
+for install.sh, release.pub and portal-signing.pem. Each archive needs
+SHA256SUMS and, by default, SHA256SUMS.minisig beside it.
 USAGE
 }
 die() { echo "e2e: $*" >&2; exit 1; }
@@ -49,6 +49,28 @@ guard_host() {
     die "refusing to run without a root-owned /etc/lpanel-e2e-disposable marker"
 }
 
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
+reset_early_install() {
+  local root="$1" path unexpected prefix="$1/opt/lpanel"
+  for path in "$root/etc/lpanel" "$prefix/current" "$prefix/previous" \
+    "$root/root/lpanel-credentials.txt" "$root/var/lib/lpanel/panel.db" \
+    "$root/var/lib/lpanel-agent" "$root/var/lib/lpanel-uninstall"; do
+    if exists "$path"; then
+      die "an installed or configured Lpanel was found at $path; restore the clean VM snapshot or use a fresh disposable VM"
+    fi
+  done
+  if exists "$prefix"; then
+    [[ -d "$prefix" && ! -L "$prefix" && -O "$prefix" &&
+       -f "$prefix/.e2e-install" && ! -L "$prefix/.e2e-install" && -O "$prefix/.e2e-install" ]] ||
+      die "unrecognized Lpanel state at $prefix; restore the clean VM snapshot or use a fresh disposable VM"
+    unexpected="$(find "$prefix" -mindepth 1 -maxdepth 1 ! -name .e2e-install ! -name releases -print -quit)"
+    [[ -z "$unexpected" ]] && ! mountpoint -q -- "$prefix" ||
+      die "unexpected files in $prefix; restore the clean VM snapshot or use a fresh disposable VM"
+    rm -rf --one-file-system --preserve-root=all -- "$prefix"
+  fi
+}
+
 prepare_inputs() {
   local arch path asset i sidecar
   case "$(uname -m)" in
@@ -64,9 +86,7 @@ prepare_inputs() {
     versions[i]="${BASH_REMATCH[1]}"
     media[i]="$path"
     [[ -f "${path%/*}/SHA256SUMS" ]] || die "SHA256SUMS is missing beside $path"
-    if [[ -f "${path%/*}/SHA256SUMS.minisig" ]]; then
-      signed=1
-    elif (( ${#allow_unsigned[@]} == 0 )); then
+    if [[ ! -f "${path%/*}/SHA256SUMS.minisig" ]] && (( ${#allow_unsigned[@]} == 0 )); then
       die "SHA256SUMS.minisig is missing beside $path (see --allow-unsigned)"
     fi
     staged[i]="$work/media/$i/$asset"
@@ -74,20 +94,35 @@ prepare_inputs() {
   [[ "${versions[0]}" != "${versions[1]}" && "${versions[0]}" != "${versions[2]}" &&
      "${versions[1]}" != "${versions[2]}" ]] || die "release versions must be distinct"
 
-  sidecar="${media[0]%/*}/release.pub"
-  if [[ -z "$release_key" && -f "$sidecar" ]]; then release_key="$sidecar"; fi
   sidecar="${media[0]%/*}/portal-signing.pem"
-  if [[ -z "$portal_key" && -f "$sidecar" ]]; then portal_key="$sidecar"; fi
-  if (( signed )); then
-    [[ -n "$release_key" && -n "$portal_key" ]] ||
-      die "signed test releases require their release public key and matching portal private key"
-  fi
-  if [[ -n "$release_key" ]]; then release_key="$(realpath -e -- "$release_key")"; fi
-  if [[ -n "$portal_key" ]]; then portal_key="$(realpath -e -- "$portal_key")"; fi
+  portal_key="${portal_key:-$sidecar}"
+  release_key="${release_key:-${media[0]%/*}/release.pub}"
+  bundle_installer="${media[0]%/*}/install.sh"
+  [[ -f "$bundle_installer" && -f "$release_key" && -f "$portal_key" ]] ||
+    die "missing install.sh, release.pub or portal-signing.pem; rebuild the bundle with make-test-releases.sh"
+}
+
+public_key() { sed -n '/^RW[A-Za-z0-9+/=]*$/p' "$@"; }
+
+check_checksum() {
+  local file="$1" manifest="$2" asset sum
+  asset="${file##*/}"
+  sum="$(awk -v asset="$asset" 'substr($0,65,2) ~ /^ [ *]$/ && substr($0,67)==asset' "$manifest")"
+  [[ -n "$sum" && "$(wc -l <<<"$sum")" == 1 ]] || die "expected one checksum for $asset"
+  (cd "${file%/*}" && sha256sum -c <<<"$sum")
 }
 
 stage_media() {
-  local i path asset dir media_dir stage sum
+  local i path asset dir media_dir key
+  install -m 0600 "$portal_key" "$work/portal-signing.pem"
+  openssl pkey -in "$work/portal-signing.pem" -pubout -out "$work/portal.pem"
+  install -m 0600 "$release_key" "$work/release.pub"
+  install -m 0700 "$bundle_installer" "$work/install.sh"
+  key="$(public_key "$work/release.pub")"
+  [[ "$key" =~ ^RW[A-Za-z0-9+/=]{54}$ ]] || die "invalid test release public key"
+  grep -Fxq "LPANEL_PUBKEY=\"$key\"" "$work/install.sh" ||
+    die "bundled installer does not embed the test release public key"
+
   for i in "${!media[@]}"; do
     path="${media[i]}" asset="${path##*/}" dir="${path%/*}" media_dir="${staged[i]%/*}"
     mkdir -p -- "$media_dir"
@@ -98,29 +133,60 @@ stage_media() {
     else
       (( ${#allow_unsigned[@]} > 0 )) || die "missing signature for $asset"
     fi
-    sum="$(awk -v asset="$asset" 'substr($0,65,2) ~ /^ [ *]$/ && substr($0,67)==asset' "$media_dir/SHA256SUMS")"
-    [[ -n "$sum" && "$(wc -l <<<"$sum")" == 1 ]] || die "expected one checksum for $asset"
-    (cd "$media_dir" && sha256sum -c <<<"$sum")
-
-    if [[ -z "$portal_key" ]]; then
-      # Explicitly unsigned local builds can use the VM's ephemeral portal key.
-      stage="$work/unpacked/${asset%.tar.gz}"
-      mkdir -p -- "$stage"
-      tar -xzf "${staged[i]}" -C "$stage" --strip-components=1 --no-same-owner
-      install -d -m 0755 "$stage/packaging/license-keys"
-      install -m 0644 "$work/portal.pem" "$stage/packaging/license-keys/test-portal.pem"
-      tar -czf "${staged[i]}" -C "${stage%/*}" "${stage##*/}"
-      (cd "$media_dir" && sha256sum -- "$asset" >SHA256SUMS)
-      rm -rf -- "$stage"
-    else
-      tar -xOzf "${staged[i]}" "${asset%.tar.gz}/packaging/license-keys/test-portal.pem" |
-        cmp - "$work/portal.pem" || die "portal key does not match $asset"
+    check_checksum "${staged[i]}" "$media_dir/SHA256SUMS"
+    if (( i == 0 )); then
+      check_checksum "$work/install.sh" "$media_dir/SHA256SUMS"
     fi
+    tar -xOzf "${staged[i]}" "${asset%.tar.gz}/packaging/release.pub" |
+      cmp -s - "$work/release.pub" || die "release key does not match $asset"
+    tar -xOzf "${staged[i]}" "${asset%.tar.gz}/packaging/license-keys/test-portal.pem" |
+      cmp -s - "$work/portal.pem" || die "portal key does not match $asset"
   done
   # Keep an otherwise identical copy without the detached signature.
   mkdir "$work/unsigned"
   ln -- "${staged[0]}" "$work/unsigned/${staged[0]##*/}"
   cp -- "${staged[0]%/*}/SHA256SUMS" "$work/unsigned/"
+}
+
+configure_fixtures() {
+  local root="$1" hosts="$1/etc/hosts" certbot="$1/etc/letsencrypt/cli.ini"
+  local dropin="$1/etc/systemd/system/lpanel-update.service.d/90-e2e.conf"
+  local ca="$1/usr/local/share/ca-certificates/lpanel-e2e-local.crt"
+  local hosts_entry="127.0.0.1 $admin $panel $mail $landing $site"
+  local acme_server='server = https://127.0.0.1:14000/dir'
+  local update_condition=$'[Unit]\nConditionPathExists=!/etc/lpanel-e2e-disposable'
+  local path
+  for path in "$hosts" "$certbot" "$dropin" "$ca"; do
+    if exists "$path"; then
+      [[ -f "$path" && ! -L "$path" && -O "$path" ]] || die "unrecognized fixture file at $path"
+    fi
+  done
+  if exists "$dropin"; then
+    cmp -s "$dropin" <(printf '%s\n' "$update_condition") || die "unrecognized updater drop-in at $dropin"
+  fi
+  if exists "$ca"; then
+    [[ "$(openssl x509 -in "$ca" -noout -subject -nameopt RFC2253)" == 'subject=CN=Lpanel-E2E' ]] ||
+      die "unrecognized local CA at $ca"
+  fi
+
+  # Remove only the exact records left by earlier runs, including the first suite version.
+  if [[ -f "$certbot" ]] && grep -Fxq '# Lpanel disposable VM' "$certbot"; then
+    sed -i '/^# Lpanel disposable VM$/{ $!N; /\nserver = https:\/\/127\.0\.0\.1:14000\/dir$/d; P; D; }' "$certbot"
+  fi
+  if [[ -f "$certbot" ]] && grep -Eq '^[[:space:]]*server[[:space:]]*=' "$certbot"; then
+    die "existing ACME server configured at $certbot"
+  fi
+  if grep -Fxq "$hosts_entry" "$hosts"; then
+    sed -i "/^${hosts_entry//./\\.}\$/d" "$hosts"
+  fi
+  # Keep the scheduled GitHub check from racing the local updater assertions.
+  mkdir -p -- "${dropin%/*}"
+  if [[ ! -f "$dropin" ]]; then printf '%s\n' "$update_condition" >"$dropin"; fi
+  for path in "$hosts" "$certbot"; do
+    if [[ -s "$path" && -n "$(tail -c 1 -- "$path")" ]]; then printf '\n' >>"$path"; fi
+  done
+  printf '%s\n' "$hosts_entry" >>"$hosts"
+  printf '%s\n' '# Lpanel disposable VM' "$acme_server" >>"$certbot"
 }
 
 bootstrap() {
@@ -129,29 +195,12 @@ bootstrap() {
   apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl minisign \
     iproute2 pebble dnsmasq-base certbot python3 python3-aiosmtpd chromium chromium-driver python3-selenium
 
-  # Keep the scheduled GitHub check from racing the local updater assertions.
-  mkdir -p /etc/systemd/system/lpanel-update.service.d
-  printf '[Unit]\nConditionPathExists=!/etc/lpanel-e2e-disposable\n' \
-    >/etc/systemd/system/lpanel-update.service.d/90-e2e.conf
-
-  if [[ -n "$portal_key" ]]; then
-    install -m 0600 "$portal_key" "$work/portal-signing.pem"
-  else
-    openssl genpkey -algorithm ED25519 -out "$work/portal-signing.pem"
-  fi
-  openssl pkey -in "$work/portal-signing.pem" -pubout -out "$work/portal.pem"
-  if [[ -n "$release_key" ]]; then
-    cp -- "$release_key" "$work/release.pub"
-  else
-    minisign -G -W -p "$work/release.pub" -s "$work/throwaway.key"
-    rm -- "$work/throwaway.key"
-  fi
   stage_media
+  configure_fixtures ""
 
-  printf '127.0.0.1 %s %s %s %s %s\n' "$admin" "$panel" "$mail" "$landing" "$site" >>/etc/hosts
   dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --local=/test/ \
     --listen-address=127.0.0.1 --bind-interfaces --port=15353 \
-    >"$log_dir/dnsmasq.log" 2>&1 &
+    >"$log_dir/dnsmasq.log" 2>&1 9>&- &
   echo "$!" >"$work/dnsmasq.pid"
 
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=Lpanel-E2E \
@@ -166,13 +215,11 @@ bootstrap() {
   }}' >"$work/pebble.json"
   env -u PEBBLE_VA_ALWAYS_VALID PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 \
     pebble -config "$work/pebble.json" -strict=false -dnsserver 127.0.0.1:15353 \
-    >"$log_dir/pebble.log" 2>&1 &
+    >"$log_dir/pebble.log" 2>&1 9>&- &
   echo "$!" >"$work/pebble.pid"
   curl -fsS --noproxy '*' --cacert "$work/service.crt" --retry 20 --retry-connrefused \
     --retry-max-time 30 --max-time 3 https://127.0.0.1:15000/roots/0 >"$work/pebble-root.pem"
   openssl x509 -in "$work/pebble-root.pem" -noout
-  printf '\n# Lpanel disposable VM\nserver = https://127.0.0.1:14000/dir\n' >>/etc/letsencrypt/cli.ini
-
 
   local release="$work/portal-release"
   mkdir "$release"
@@ -184,12 +231,12 @@ bootstrap() {
     --python "$work/portal-venv/bin/python" --find-links "$release/api/wheels" lpanel
   "$work/portal-venv/bin/python" "$here/../fakes/account_portal.py" --port 18443 \
     --ssl-certfile "$work/service.crt" --ssl-keyfile "$work/service.key" \
-    --signing-key "$work/portal-signing.pem" >"$log_dir/account-portal.log" 2>&1 &
+    --signing-key "$work/portal-signing.pem" >"$log_dir/account-portal.log" 2>&1 9>&- &
   echo "$!" >"$work/portal.pid"
   curl -fsS --noproxy '*' --cacert "$work/service.crt" --retry 20 --retry-connrefused \
     --retry-max-time 30 --max-time 3 https://127.0.0.1:18443/openapi.json >/dev/null
 
-  /usr/bin/python3 "$here/scenarios.py" smtp >"$log_dir/smtp.log" 2>&1 &
+  /usr/bin/python3 "$here/scenarios.py" smtp >"$log_dir/smtp.log" 2>&1 9>&- &
   echo "$!" >"$work/smtp.pid"
   for _ in {1..50}; do
     if [[ -f "$work/smtp-ready" ]]; then break; fi
@@ -211,11 +258,9 @@ BASH
 }
 
 install_panel() {
-  local archive="$1" pubkey
+  local archive="$1"
   shift
-  pubkey="$(awk '/^RW[A-Za-z0-9+/=]*$/ {print}' "$work/release.pub")"
-  [[ -n "$pubkey" ]] || die "invalid test release public key"
-  PATH="$work/bin:$PATH" LPANEL_PUBKEY="$pubkey" bash "$here/../../install.sh" \
+  PATH="$work/bin:$PATH" bash "$work/install.sh" \
     --role panel --web-stack fpm --account-url https://127.0.0.1:18443 \
     --license-key LPK-01234-56789-ABCDE-FGHJS --admin-domain "$admin" \
     --panel-domain "$panel" --mail-host "$mail" --landing-domain "$landing" \
@@ -236,12 +281,20 @@ assert_release() {
   local version="$1"
   [[ "$(readlink -e /opt/lpanel/current)" == "/opt/lpanel/releases/$version" ]]
   [[ "$(cat /opt/lpanel/current/VERSION)" == "$version" ]]
+  cmp -s /opt/lpanel/current/packaging/release.pub "$work/release.pub" ||
+    die "installed release $version is missing the test release key"
+  [[ "$(public_key /etc/lpanel/release.pub)" == "$(public_key "$work/release.pub")" ]] ||
+    die "the updater's installed key does not match the test release key"
   curl -fsS --noproxy '*' --max-time 5 --cacert "$work/pebble-root.pem" \
     "https://$admin/api/health" | jq -e --arg version "$version" \
     '.status == "ok" and .version == $version'
 }
 
 install_release() {
+  # Mark an initially empty prefix so a retry can identify a candidate left
+  # by an installer that stopped before writing any service configuration.
+  mkdir -m 0755 /opt/lpanel
+  touch /opt/lpanel/.e2e-install
   install_panel "${staged[0]}" "${allow_unsigned[@]}"
   assert_release "${versions[0]}"
   # The installer configures Postfix on 25. Send panel mail to the test sink.
@@ -260,7 +313,7 @@ unsigned_update() {
   mkdir "$work/unsigned-update"
   ln -- "${staged[1]}" "$work/unsigned-update/$asset"
   cp -- "${staged[1]%/*}/SHA256SUMS" "$work/unsigned-update/"
-  if lpanel-update --local "$work/unsigned-update/$asset" --yes >"$work/unsigned-update.log" 2>&1; then
+  if /usr/local/sbin/lpanel-update --local "$work/unsigned-update/$asset" --yes >"$work/unsigned-update.log" 2>&1; then
     die "updater accepted an unsigned release"
   fi
   cat "$work/unsigned-update.log"
@@ -270,14 +323,14 @@ unsigned_update() {
 }
 
 update_release() {
-  lpanel-update --local "${staged[1]}" --yes "${allow_unsigned[@]}"
+  /usr/local/sbin/lpanel-update --local "${staged[1]}" --yes "${allow_unsigned[@]}"
   assert_release "${versions[1]}"
   [[ "$(readlink -e /opt/lpanel/previous)" == "/opt/lpanel/releases/${versions[0]}" ]]
   jq -e --arg version "${versions[1]}" '.state == "updated" and .current == $version' /var/lib/lpanel/update-status.json
 }
 
 broken_update() {
-  if lpanel-update --local "${staged[2]}" --yes "${allow_unsigned[@]}" >"$work/broken-update.log" 2>&1; then
+  if /usr/local/sbin/lpanel-update --local "${staged[2]}" --yes "${allow_unsigned[@]}" >"$work/broken-update.log" 2>&1; then
     die "broken release unexpectedly succeeded"
   fi
   cat "$work/broken-update.log"
@@ -290,7 +343,7 @@ broken_update() {
 }
 
 manual_rollback() {
-  lpanel-update --rollback --yes
+  /usr/local/sbin/lpanel-update --rollback --yes
   assert_release "${versions[0]}"
   jq -e --arg version "${versions[0]}" '.state == "rolled_back" and .current == $version' /var/lib/lpanel/update-status.json
 }
@@ -329,30 +382,43 @@ run_step() {
   fi
 }
 
-cleanup() {
-  local pid_file
-  for pid_file in "$work/"*.pid; do
+cleanup_work() {
+  local directory="$1" pid_file pid
+  [[ -d "$directory" && ! -L "$directory" && "$(stat -c '%u:%a' -- "$directory")" == "$EUID:700" ]] ||
+    die "unrecognized E2E work directory at $directory"
+  for pid_file in "$directory/"*.pid; do
     [[ -f "$pid_file" ]] || continue
-    kill "$(cat "$pid_file")" 2>/dev/null || true
+    pid="$(cat "$pid_file")"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+      grep -zFxq "LPANEL_E2E_WORK=$directory" "/proc/$pid/environ" 2>/dev/null; then
+      kill -- "$pid" 2>/dev/null || true
+    fi
   done
-  rm -rf -- "$work"
+  rm -rf --one-file-system -- "$directory"
 }
 
 main() {
+  local state=/var/tmp/lpanel-e2e stale
   parse_args "$@"
   guard_host "$EUID" /etc/os-release /etc/lpanel-e2e-disposable
   [[ -d /run/systemd/system ]] || die "systemd is required"
-  [[ ! -e /etc/lpanel/lpanel.conf && ! -e /opt/lpanel/current && ! -e /root/lpanel-credentials.txt ]] ||
-    die "this suite requires a fresh VM"
+  exec 9>>/run/lpanel-e2e.lock
+  flock -n 9 || die "another E2E run is active"
+  reset_early_install ""
 
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   admin=admin.lpanel.test panel=panel.lpanel.test mail=mail.lpanel.test
   landing=lpanel.test site=site.lpanel-e2e.test
-  work="$(mktemp -d /tmp/lpanel-e2e.XXXXXX)"
-  trap cleanup EXIT
+  if ! exists "$state"; then mkdir -m 0700 -- "$state"; fi
+  [[ -d "$state" && ! -L "$state" && "$(stat -c '%u:%a' -- "$state")" == "$EUID:700" ]] ||
+    die "unrecognized E2E state directory at $state"
+  for stale in "$state"/run.*; do
+    if exists "$stale"; then cleanup_work "$stale"; fi
+  done
+  work="$(mktemp -d "$state/run.XXXXXX")"
+  trap 'cleanup_work "$work"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  signed=0
   versions=() staged=()
   prepare_inputs
   if [[ -z "$log_dir" ]]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise argument validation and the VM guard with fixtures only.
+# Exercise argument validation, the VM guard, and retry cleanup with fixtures only.
 set -Eeuo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -43,4 +43,42 @@ guard_host 0 "$work/os-release" "$work/marker"
 printf 'ID_LIKE=debian\nID=fedora\n' >"$work/os-release"
 reject 'expected Debian or Ubuntu' guard_host 0 "$work/os-release" "$work/marker"
 
-printf 'PASS E2E argument parsing and disposable VM guard\n'
+vm="$work/vm"
+prefix="$vm/opt/lpanel"
+mkdir -p "$prefix/releases/0.9.0" "$vm/etc/letsencrypt"
+reject 'unrecognized Lpanel state' reset_early_install "$vm"
+touch "$prefix/.e2e-install" "$prefix/unrelated"
+reject 'unexpected files' reset_early_install "$vm"
+[[ -f "$prefix/unrelated" ]]
+rm "$prefix/unrelated"
+ln -s releases/missing "$prefix/current"
+reject 'installed or configured Lpanel' reset_early_install "$vm"
+[[ -L "$prefix/current" ]]
+rm "$prefix/current"
+mkdir "$vm/etc/lpanel"
+reject 'installed or configured Lpanel' reset_early_install "$vm"
+rmdir "$vm/etc/lpanel"
+reset_early_install "$vm"
+[[ ! -e "$prefix" ]]
+
+admin=admin.lpanel.test panel=panel.lpanel.test mail=mail.lpanel.test
+landing=lpanel.test site=site.lpanel-e2e.test
+hosts_entry="127.0.0.1 $admin $panel $mail $landing $site"
+server='server = https://127.0.0.1:14000/dir'
+printf '%s\n' "$hosts_entry" '127.0.0.1 localhost' "$hosts_entry" >"$vm/etc/hosts"
+printf '%s\n' '# Lpanel disposable VM' "$server" 'email = example@example.com' \
+  '# Lpanel disposable VM' "$server" >"$vm/etc/letsencrypt/cli.ini"
+for _ in 1 2; do
+  configure_fixtures "$vm"
+  diff -u <(printf '%s\n' '127.0.0.1 localhost' "$hosts_entry") "$vm/etc/hosts"
+  diff -u <(printf '%s\n' 'email = example@example.com' '# Lpanel disposable VM' "$server") \
+    "$vm/etc/letsencrypt/cli.ini"
+done
+printf '%s\n' 'server = https://unrelated.example/dir' >"$vm/etc/letsencrypt/cli.ini"
+reject 'existing ACME server configured' configure_fixtures "$vm"
+grep -Fxq 'server = https://unrelated.example/dir' "$vm/etc/letsencrypt/cli.ini"
+printf '%s\n' 'unrelated drop-in' >"$vm/etc/systemd/system/lpanel-update.service.d/90-e2e.conf"
+reject 'unrecognized updater drop-in' configure_fixtures "$vm"
+grep -Fxq 'unrelated drop-in' "$vm/etc/systemd/system/lpanel-update.service.d/90-e2e.conf"
+
+printf 'PASS E2E arguments, disposable VM guard, and retry cleanup\n'

@@ -51,6 +51,13 @@ mkdir "$work/release"
 tar -xzf "$work/base.tar.gz" --strip-components=1 -C "$work/release"
 
 minisign -G -W -p "$work/bundle/release.pub" -s "$work/release.key"
+# Embed the key using the same substitution as the release workflow.
+key="$(sed -n '/^RW[A-Za-z0-9+/=]*$/p' "$work/bundle/release.pub")"
+[[ "$key" =~ ^RW[A-Za-z0-9+/=]{54}$ ]] || die "invalid generated public key"
+sed "s|^LPANEL_PUBKEY=\"\" .*|LPANEL_PUBKEY=\"$key\"|" "$root/install.sh" >"$work/bundle/install.sh"
+grep -Fxq "LPANEL_PUBKEY=\"$key\"" "$work/bundle/install.sh" || die "could not embed test release key"
+chmod 0700 "$work/bundle/install.sh"
+install -m 0755 "$work/bundle/install.sh" "$work/release/install.sh"
 openssl genpkey -algorithm ED25519 -out "$work/bundle/portal-signing.pem"
 install -m 0644 "$work/bundle/release.pub" "$work/release/packaging/release.pub"
 mkdir -p "$work/release/packaging/license-keys"
@@ -112,7 +119,7 @@ for i in "${!versions[@]}"; do
 done
 (
   cd "$work/bundle"
-  sha256sum -- "${assets[@]}" >SHA256SUMS
+  sha256sum -- "${assets[@]}" install.sh >SHA256SUMS
   minisign -Sm SHA256SUMS -s "$work/release.key" -t "Lpanel disposable VM test releases"
   minisign -Vm SHA256SUMS -p release.pub
   sha256sum -c SHA256SUMS

@@ -4,8 +4,11 @@ Full-system tests live here. Run the T9.4 suite on a fresh disposable Debian 12
 VM booted with systemd. Use a VM with the same architecture as the build host
 and at least 2 GiB of RAM and 8 GiB of free disk space. The VM needs HTTPS access
 to its Debian package repositories. The suite installs nginx, PHP-FPM, MariaDB
-and Postfix and writes files under `/etc` and `/opt/lpanel`. Discard the VM
-after each run.
+and Postfix and writes files under `/etc` and `/opt/lpanel`. After an early
+failure you can rerun on the same VM. The runner refreshes its own fixtures and
+removes an unfinished release it marked before installation. Once Lpanel
+configuration or an installed release exists, restore the clean snapshot or
+start with a fresh disposable VM.
 
 ## Full install, provisioning, and update suite
 
@@ -21,7 +24,8 @@ The default output is `dist/e2e`, with releases `0.9.0`, `0.9.1` and `0.9.2`
 for the build host. The last release contains an API that starts and answers
 health requests with a failing status. Pass `--version MAJOR.MINOR.PATCH` to
 change the starting version and `--output DIR` to choose a new bundle directory.
-The bundle includes a signed `SHA256SUMS`, the test release verification key
+The bundle includes a standalone `install.sh` with the test verification key
+embedded, a signed `SHA256SUMS` covering the installer and the archives,
 `release.pub`, and the fake portal's test-only private key
 `portal-signing.pem`. Keep the bundle private and use its keys only in these
 VMs. The builder destroys the temporary minisign private key when it exits.
@@ -60,15 +64,14 @@ bash tests/e2e/run.sh \
   "$media/lpanel-0.9.2-linux-amd64.tar.gz"
 ```
 
-Each tarball needs its `SHA256SUMS` beside it. Signed media also needs the
-matching `SHA256SUMS.minisig`, a release public key, and the fake portal private
-key corresponding to `packaging/license-keys/test-portal.pem` in all three
-archives. By default the runner reads the two keys next to release N. Use
-`--release-key FILE` and `--portal-key FILE` for other paths. For locally
-built unsigned media, pass `--allow-unsigned` to the runner or SSH wrapper.
-The runner verifies checksums before adding its ephemeral fake portal public
-key to private staging copies if the unsigned media has no matching key.
-Existing detached signatures are always verified.
+Copy the entire bundle, including `install.sh`, `SHA256SUMS`, and
+`SHA256SUMS.minisig`. The runner verifies the bundle before using its installer.
+It checks that every archive contains the same release verification key and
+the matching fake portal public key. The updater uses the key saved by the
+bundled installer. The runner reads both keys next to release N by default.
+Use `--release-key FILE` and `--portal-key FILE` for other paths to the matching
+keys. To run a bundle without its detached signature, pass `--allow-unsigned`
+to the runner or SSH wrapper. Any detached signature present is still verified.
 
 The suite exercises real Pebble HTTP-01 validation with local DNS. It checks
 the four system domains over HTTPS, renders the plan and logs in with
@@ -81,7 +84,7 @@ PASS, FAIL, and steps skipped because a prerequisite failed. The runner exits
 non-zero if any test fails or is skipped. Use `--log-dir` with an unused path
 to choose the VM log destination.
 
-The argument and VM guard test runs safely with fixtures on a development
+The argument, VM guard, and retry cleanup test runs safely with fixtures on a development
 machine.
 
 ```bash
