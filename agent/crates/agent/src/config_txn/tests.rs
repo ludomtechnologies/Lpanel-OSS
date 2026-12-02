@@ -2136,11 +2136,20 @@ async fn assert_serves(fixture: &Fixture, report: RecoveryReport, expected_statu
     let socket = fixture.path("/agent.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let expected_errors = serde_json::to_value(&report.service_errors).unwrap();
-    let task = tokio::spawn(crate::serve_with_recovery(
-        listener,
-        geteuid().as_raw(),
+    let ops = Arc::new(crate::Operations::new(
+        fixture.fs.clone(),
+        Arc::new(FakeRunner::default()),
         RecoveryHealth::new(report),
     ));
+    // Serve RPCs without background recovery so the test controls each retry.
+    let task = tokio::spawn(async move {
+        crate::serve_with_context(
+            geteuid().as_raw(),
+            || async { listener.accept().await.map(|(stream, _)| stream) },
+            ops,
+        )
+        .await
+    });
     let mut client = BufReader::new(UnixStream::connect(&socket).await.unwrap());
     client
         .get_mut()

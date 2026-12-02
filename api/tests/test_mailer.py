@@ -529,6 +529,7 @@ def test_worker_cancellation_propagates(
         ({"smtp_port": 65536}, "LPANEL_SMTP_PORT"),
         ({"smtp_from": "invalid-sender"}, "LPANEL_SMTP_FROM"),
         ({"smtp_from": ""}, "LPANEL_SMTP_FROM"),
+        ({"smtp_from": "sender@"}, "LPANEL_SMTP_FROM"),
     ],
 )
 def test_invalid_relay_settings_preserve_queued_mail(
@@ -543,19 +544,19 @@ def test_invalid_relay_settings_preserve_queued_mail(
     database_path = db.db_path(settings.db_url)
     lock_path = database_path.with_name(f"{database_path.name}.mail")
 
-    async def run_worker() -> None:
-        await asyncio.wait_for(
-            mailer.supervise_worker(
-                db.create_db_engine(settings.db_url),
-                database_path,
-                invalid,
-                asyncio.Event(),
-            ),
-            timeout=5,
-        )
+    class FailOnWait(asyncio.Event):
+        async def wait(self) -> bool:
+            pytest.fail("Invalid relay settings must disable the worker before a retry")
 
-    asyncio.run(run_worker())
-    assert error in caplog.text
+    asyncio.run(
+        mailer.supervise_worker(
+            db.create_db_engine(settings.db_url), database_path, invalid, FailOnWait()
+        )
+    )
+    assert any(
+        record.message.startswith("Mail worker disabled: ") and error in record.message
+        for record in caplog.records
+    )
     email = outbox(settings)
     assert (email.status, email.attempts) == ("queued", 0)
     assert email.last_error is None and email.next_attempt_at is None

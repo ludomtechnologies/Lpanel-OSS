@@ -91,7 +91,7 @@ class RelayConfigError(MailError):
 
 def mailbox_address(value: str, label: str) -> Address:
     invalid = f"{label} must be a single email address."
-    if not value.isprintable():
+    if not value or not value.isprintable():
         raise MailError(invalid)
     try:
         try:
@@ -110,7 +110,8 @@ def mailbox_address(value: str, label: str) -> Address:
             ):
                 raise MailError(invalid) from None
             address = parsed.addresses[0]
-    except (CharsetError, HeaderParseError, ValueError):
+    except (CharsetError, HeaderParseError, IndexError, ValueError):
+        # Older email parsers can index past the end of an incomplete addr-spec.
         raise MailError(invalid) from None
     if not address.username or not address.domain:
         raise MailError(invalid)
