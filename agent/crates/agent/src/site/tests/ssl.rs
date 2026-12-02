@@ -17,6 +17,7 @@ use crate::{
 };
 
 const TLS_DIR: &str = "/etc/lpanel/ssl/example.com";
+const RENEWAL_CURSOR: &str = "/var/lib/lpanel-agent/ssl-renewal/next-domain";
 const EXPIRY: OffsetDateTime = datetime!(2099-06-15 12:34:56 UTC);
 const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ATTEMPT: &str = "fedcba9876543210fedcba9876543210";
@@ -874,6 +875,122 @@ async fn all_acme_entry_points_share_a_fail_fast_panel_limit() {
     }
     use_faked_issuer(&mut fixture);
     issue(&fixture).await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_renewal_resumes_after_a_batch_deadline_and_agent_restart() {
+    let mut fixture =
+        Fixture::with_outputs(successful_change().chain((0..4).flat_map(|_| shared_pool_change())));
+    for domain in ["a.example.org", "example.com", "z.example.org"] {
+        fixture.create(domain, &[]).await.unwrap();
+        seed_certificate(&fixture, domain, OffsetDateTime::now_utc());
+    }
+    let issuer = set_issuer(&mut fixture, Some(OrderPause::default()));
+    let ops = fixture.ops.clone();
+    let task = tokio::spawn(async move {
+        renew_due_with_env(
+            &ops,
+            &Map::new(),
+            Instant::now() + REQUEST_TIMEOUT,
+            original_system_domains,
+        )
+        .await
+    });
+    timeout(
+        CONFIG_TIMEOUT,
+        issuer.pause.as_ref().unwrap().started.notified(),
+    )
+    .await
+    .unwrap();
+
+    let overlap = renew_due_with_env(
+        &fixture.ops,
+        &Map::new(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(overlap.code, ErrorCode::Conflict));
+
+    pause();
+    advance(Duration::from_secs(6 * 3600)).await;
+    let result = task.await.unwrap().unwrap();
+    resume();
+    let results = result["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["status"], "failed");
+    assert_eq!(results[1]["domain"], "example.com");
+    assert_eq!(results[1]["error"]["message"], "request timed out");
+    assert_eq!(results[2]["domain"], "z.example.org");
+    assert_eq!(results[2]["error"]["message"], "request timed out");
+    assert_eq!(*issuer.orders.lock().unwrap(), [vec!["a.example.org"]]);
+
+    fixture.ops = Operations::new(
+        FsRoot::new(fixture.root.path()).unwrap(),
+        fixture.runner.clone(),
+        RecoveryHealth::default(),
+    );
+    let issuer = use_faked_issuer(&mut fixture);
+    *issuer.failed_domain.lock().unwrap() = Some("a.example.org".into());
+    let restarted = renew_due_with_env(
+        &fixture.ops,
+        &Map::new(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *issuer.orders.lock().unwrap(),
+        [["example.com"], ["z.example.org"], ["a.example.org"]]
+    );
+    let results = restarted["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["domain"], "a.example.org");
+    assert_eq!(results[0]["status"], "failed");
+    assert_eq!(results[1]["domain"], "example.com");
+    assert_eq!(results[1]["status"], "renewed");
+    assert_eq!(results[2]["domain"], "z.example.org");
+    assert_eq!(results[2]["status"], "renewed");
+}
+
+#[tokio::test]
+async fn scheduled_renewal_rejects_invalid_or_untrusted_cursor_state() {
+    let mut fixture = Fixture::with_outputs(successful_change());
+    fixture.create("example.com", &[]).await.unwrap();
+    seed_certificate(&fixture, "example.com", OffsetDateTime::now_utc());
+    let issuer = use_faked_issuer(&mut fixture);
+    let path = Path::new(RENEWAL_CURSOR);
+    let fs = &fixture.ops.fs;
+    fs.durable_private_directory(path.parent().unwrap())
+        .unwrap();
+    for (contents, mode, error) in [
+        (
+            "../example.com",
+            0o600,
+            "invalid certificate renewal cursor",
+        ),
+        (
+            "example.com",
+            0o666,
+            "untrusted file ownership or permissions",
+        ),
+    ] {
+        fs.write_atomic(path, contents.as_bytes(), mode, agent_owner())
+            .unwrap();
+        let result = renew_due_with_env(
+            &fixture.ops,
+            &Map::new(),
+            Instant::now() + REQUEST_TIMEOUT,
+            original_system_domains,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(result.code, ErrorCode::Internal));
+        assert!(result.message.contains(error), "{result:?}");
+        assert!(issuer.orders.lock().unwrap().is_empty());
+    }
 }
 
 struct DelayedNginxTest(Arc<HostedRunner>);

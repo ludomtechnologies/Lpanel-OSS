@@ -33,12 +33,16 @@ const DOMAINS: [&str; 2] = ["example.test", "www.example.test"];
 const TOKENS: [&str; 2] = ["Abc0123456789_token-one", "Abc0123456789_token-two"];
 
 #[test]
-fn validates_chain_framing_and_rejects_expired_leaf_certificates() {
+fn validates_chain_framing_and_leaf_validity_window() {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(DOMAINS.map(str::to_owned)).unwrap();
     let names = DOMAINS.into_iter().map(str::to_owned).collect();
     let valid = params.self_signed(&key).unwrap().pem();
-    assert!(verify_leaf(&format!("{valid}{valid}"), &key, &names).is_ok());
+    assert!(verify_leaf(&format!("\n{valid}\r\n{valid}"), &key, &names).is_ok());
+    assert!(matches!(
+        verify_leaf(&format!("{valid}intervening junk\n{valid}"), &key, &names),
+        Err(AcmeError::Certificate)
+    ));
     for suffix in [
         "trailing junk",
         "-----BEGIN CERTIFICATE-----\ninvalid\n-----END CERTIFICATE-----\n",
@@ -53,6 +57,13 @@ fn validates_chain_framing_and_rejects_expired_leaf_certificates() {
     let expired = params.self_signed(&key).unwrap().pem();
     assert!(matches!(
         verify_leaf(&expired, &key, &names),
+        Err(AcmeError::Certificate)
+    ));
+    params.not_before = OffsetDateTime::now_utc() + time::Duration::days(1);
+    params.not_after = params.not_before + time::Duration::days(30);
+    let future = params.self_signed(&key).unwrap().pem();
+    assert!(matches!(
+        verify_leaf(&future, &key, &names),
         Err(AcmeError::Certificate)
     ));
 }

@@ -11,8 +11,9 @@ use nix::fcntl::{Flock, FlockArg};
 use nix::unistd::{getegid, geteuid};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
-use super::{new_operation_lock, valid_operation_lock};
+use super::{check_deadline, new_operation_lock, valid_operation_lock};
 use crate::fs_root::{FsRoot, Owner};
 
 const DIRECTORY: &str = "/var/lib/lpanel-agent/databases";
@@ -250,6 +251,28 @@ pub(super) fn matches_receipt(
 pub(super) fn clear_receipt(fs: &FsRoot, name: &str) -> Result<(), ResponseError> {
     fs.remove_file(Path::new(&receipt_path(name)))
         .map_err(state_error)
+}
+
+pub(super) fn clear_account_receipts(
+    fs: &FsRoot,
+    user: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    // Pending::sync_directory has already established this directory.
+    for entry in fs
+        .protected_names(Path::new(DIRECTORY))
+        .map_err(state_error)?
+    {
+        check_deadline(deadline)?;
+        if let Some(name) = entry
+            .to_str()
+            .and_then(|name| name.strip_prefix("created-"))
+            && validate::db_identifier(user, name).is_ok()
+        {
+            clear_receipt(fs, name)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn phpmyadmin_lock(fs: &FsRoot, subject: &str) -> Result<String, ResponseError> {

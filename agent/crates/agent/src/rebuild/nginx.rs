@@ -22,6 +22,8 @@ pub(super) fn check_includes(
     retained: &[PathBuf],
     rendered: &BTreeMap<&Path, &DesiredFile>,
     deletions: &[PathBuf],
+    unmanaged_saved: &HashSet<PathBuf>,
+    requested: &HashSet<String>,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
     let main = Path::new(MAIN_CONFIG);
@@ -47,6 +49,7 @@ pub(super) fn check_includes(
     let mut visited = HashSet::new();
     while let Some((source, path)) = pending.pop() {
         check_deadline(deadline)?;
+        let saved_include = unmanaged_saved.contains(&path);
         let target = if rendered.contains_key(path.as_path()) {
             path
         } else {
@@ -62,6 +65,9 @@ pub(super) fn check_includes(
                 &source,
                 format!("points to planned deletion {}", target.display()),
             ));
+        }
+        if !requested.is_empty() && (saved_include || unmanaged_saved.contains(&target)) {
+            check_server_names(fs, &source, &target, requested, deadline)?;
         }
         if !visited.insert(target.clone()) {
             continue;

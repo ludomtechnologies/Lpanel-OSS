@@ -1138,7 +1138,7 @@ async fn cleanup_with_session(
                     "account database namespace still has grants that require administrator review",
                 ));
             }
-            return Ok(());
+            return journal::clear_account_receipts(fs, user, deadline);
         }
         // Revocation already locked and killed the logins. Wait for the killed
         // sessions to exit before dropping schemas they could still modify.

@@ -28,7 +28,10 @@ use crate::{
         FsRoot, Owner, PMA_ROOT, PMA_STATE, PMA_STORAGE, PhpMyAdminAcl, PhpMyAdminRelease,
         PhpMyAdminStorage, PhpMyAdminStore, phpmyadmin_archive_hash, prepare_phpmyadmin_release,
     },
-    operations::{Operations, ServiceState, command_failed, settled_service_state, timed_out},
+    operations::{
+        Operations, ServiceState, command_failed, settled_service_state, timed_out,
+        transient_service_state,
+    },
     site::{php_binary_exists, php_command, php_test},
     system_info::PHP_ROOT,
 };
@@ -176,6 +179,9 @@ async fn install_release(
                 "installation deadline passed",
             ));
         }
+        // ConfigGuard has settled earlier journals. The current download is
+        // protected separately by the installer lock and excluded here.
+        store.reclaim_stages(package.as_deref().and_then(Path::parent), deadline)?;
         Activation::capture(&fs, &store, candidate, owner, package.as_deref())
     })
     .await?;
@@ -728,8 +734,30 @@ async fn pool_transaction(ops: &Operations, deadline: Instant) -> Result<ConfigT
         .await
         .map_err(io::Error::other)
         .map_err(fs_error)??;
+    let mut txn = ConfigTxn::new(ops.fs.clone());
     let (version, pool) = match configured {
-        Some(configured) => configured,
+        Some((version, pool)) if php_binary_exists(&ops.fs, &version)? => (version, pool),
+        Some((version, _)) => {
+            let unit = format!("php{version}-fpm.service");
+            let state = timeout_at(
+                deadline,
+                transient_service_state(ops.runner.as_ref(), &unit),
+            )
+            .await
+            .map_err(|_| timed_out())?;
+            if !matches!(state, Some(ServiceState::Inactive | ServiceState::Failed)) {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "previous phpMyAdmin PHP-FPM service has not stopped",
+                ));
+            }
+            txn.stage_removal(pool_config_path(&version))
+                .map_err(fs_error)?;
+            (
+                default_fpm_version(ops, deadline).await?,
+                PoolConfig::Missing,
+            )
+        }
         None => (
             default_fpm_version(ops, deadline).await?,
             PoolConfig::Missing,
@@ -743,7 +771,6 @@ async fn pool_transaction(ops: &Operations, deadline: Instant) -> Result<ConfigT
     )
     .await
     .map_err(|_| timed_out())?;
-    let mut txn = ConfigTxn::new(ops.fs.clone());
     txn.test(php_test(&version));
     let action = match state {
         Some(ServiceState::Active)
@@ -869,11 +896,16 @@ async fn curl(
     output: &OsStr,
     deadline: Instant,
 ) -> Result<Output, ResponseError> {
-    let limit = limit.to_string();
-    checked(
+    // curl on Debian 12 only enforces --max-filesize with a known length.
+    let limit_arg = limit.to_string();
+    let fsize = format!("--fsize={limit}:{limit}");
+    let response = checked(
         ops,
-        "/usr/bin/curl",
+        "/usr/bin/prlimit",
         [
+            fsize.as_ref(),
+            "--".as_ref(),
+            "/usr/bin/curl".as_ref(),
             "--disable".as_ref(),
             "--proto".as_ref(),
             "=https".as_ref(),
@@ -883,7 +915,7 @@ async fn curl(
             "--connect-timeout".as_ref(),
             "15".as_ref(),
             "--max-filesize".as_ref(),
-            limit.as_ref(),
+            limit_arg.as_ref(),
             "--output".as_ref(),
             output,
             "--".as_ref(),
@@ -891,7 +923,14 @@ async fn curl(
         ],
         deadline,
     )
-    .await
+    .await?;
+    if output == "-" && response.stdout.len() as u64 > limit {
+        return Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "phpMyAdmin download exceeds the size limit",
+        ));
+    }
+    Ok(response)
 }
 
 async fn checked(

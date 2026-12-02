@@ -646,6 +646,54 @@ fn reports_unmanaged_destination_and_wildcard_conflicts() {
 }
 
 #[test]
+fn ignores_unincluded_saved_vhosts_but_validates_explicit_includes() {
+    let fixture = Fixture::new(false);
+    let saved = "/etc/nginx/lpanel/sites/custom.off";
+    fixture.write(saved, b"server_name unfinished\n");
+    fixture.write(
+        "/etc/nginx/nginx.conf",
+        "http { include lpanel/sites/*.conf; }",
+    );
+    assert_eq!(
+        fixture.plan(desired(false)).unwrap()["unmanaged"],
+        json!([saved])
+    );
+
+    fixture.write(
+        "/etc/nginx/nginx.conf",
+        format!("http {{ include {saved}; }}"),
+    );
+    let error = fixture.plan(desired(false)).unwrap_err();
+    assert!(error.message.contains("unterminated"));
+
+    fixture.write(saved, b"server { server_name example.com; }");
+    let error = fixture.plan(desired(false)).unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+}
+
+#[test]
+fn rerender_preserves_the_site_create_receipt() {
+    let fixture = Fixture::new(false);
+    fixture.seed_current_configs(false);
+    let vhost = fixture.path(VHOST);
+    let mut contents = fs::read_to_string(&vhost).unwrap();
+    contents.push_str("# Force a rebuild rewrite\n");
+    let request = "1234567890abcdef1234567890abcdef";
+    append_create_marker(&mut contents, Some(request));
+    fs::write(vhost, contents).unwrap();
+    let input = desired(false);
+    let (_, RebuildInput::Inline(input)) =
+        validate::rebuild_input_params(input.as_object().unwrap()).unwrap()
+    else {
+        unreachable!()
+    };
+    let plan = plan(&fixture.fs, &input, deadline(), system_domains).unwrap();
+    let contents = plan.change[Path::new(VHOST)].render(&fixture.fs).unwrap();
+    assert!(contents.ends_with(&format!("{request}\n")));
+    assert!(!contents.contains("Force a rebuild rewrite"));
+}
+
+#[test]
 fn writes_no_plan_for_an_overlapping_retained_symlink() {
     let fixture = Fixture::new(false);
     let target = "/etc/nginx/snippets/custom.conf";

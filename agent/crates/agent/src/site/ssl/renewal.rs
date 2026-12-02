@@ -1,19 +1,29 @@
-use std::{collections::BTreeMap, env, io::Read};
+use std::{collections::BTreeMap, env, ffi::OsStr, io, io::Read, path::Path};
 
 use lpanel_proto::{ResponseError, validate};
 use serde_json::{Map, Value, json};
 use time::{Duration, OffsetDateTime};
 use tokio::time::Instant;
 
-use super::{Order, Site, fs_error, installed_expiry, lock_config, vhost_path};
+use super::{
+    ACME_ISSUANCE_TIMEOUT, Order, Site, conflict, fs_error, installed_expiry, lock_config,
+};
 use crate::{
     REQUEST_TIMEOUT,
     fs_root::FsRoot,
     operations::{Operations, timed_out},
-    site::{hosted_vhost_paths, parse_vhost},
+    site::{agent_owner, hosted_vhost_paths, parse_vhost, vhost_path},
 };
 
 const RENEWAL_WINDOW: Duration = Duration::days(30);
+// Leave time for rollback and the reply before the CLI's six-hour timeout.
+const BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 3600 + 55 * 60);
+const SITE_BUDGET: std::time::Duration = REQUEST_TIMEOUT
+    .saturating_add(ACME_ISSUANCE_TIMEOUT)
+    .saturating_add(REQUEST_TIMEOUT);
+const CURSOR_DIR: &str = "/var/lib/lpanel-agent/ssl-renewal";
+const CURSOR_FILE: &str = "next-domain";
+const MAX_DOMAIN_BYTES: usize = 253;
 
 pub(crate) async fn renew_due(
     ops: &Operations,
@@ -31,28 +41,58 @@ pub(in crate::site) async fn renew_due_with_env(
 ) -> Result<Value, ResponseError> {
     validate::ssl_renew_due_params(params)?;
     let ops = ops.clone();
+    let batch_deadline = Instant::now() + BATCH_TIMEOUT;
     tokio::spawn(async move {
+        let _batch = ops
+            .issuance_reservations
+            .renewal_batch
+            .try_lock()
+            .map_err(|_| conflict("a scheduled certificate renewal is already running"))?;
         let cutoff = OffsetDateTime::now_utc() + RENEWAL_WINDOW;
-        let (candidates, discovery_errors) = {
+        let ((mut candidates, discovery_errors), cursor) = {
             let _guard = lock_config(&ops, deadline).await?;
             let fs = ops.fs.clone();
-            tokio::task::spawn_blocking(move || candidates(&fs, cutoff, deadline))
-                .await
-                .map_err(|error| fs_error(error.into()))??
+            tokio::task::spawn_blocking(move || {
+                let cursor = load_cursor(&fs).map_err(fs_error)?;
+                Ok::<_, ResponseError>((candidates(&fs, cutoff, deadline)?, cursor))
+            })
+            .await
+            .map_err(|error| fs_error(error.into()))??
         };
-        let mut results = Vec::new();
-        for (domain, user) in candidates {
-            match renew_site(&ops, &user, &domain, cutoff, read_env.clone()).await {
-                Ok(Some(expires_at)) => results.push(json!({
+        // Use a lower bound so a site leaving the due set cannot reset the rotation.
+        let prioritized = cursor.map_or_else(BTreeMap::new, |domain| candidates.split_off(&domain));
+        let mut pending = prioritized.into_iter().chain(candidates).peekable();
+        let mut results = BTreeMap::new();
+        // Keep the per-order deadlines intact through installation and rollback.
+        while let Some((domain, user)) = pending
+            .next_if(|_| batch_deadline.saturating_duration_since(Instant::now()) >= SITE_BUDGET)
+        {
+            let result = match renew_site(&ops, &user, &domain, cutoff, read_env.clone()).await {
+                Ok(Some(expires_at)) => json!({
                     "domain": domain, "status": "renewed", "expires_at": expires_at,
-                })),
-                Ok(None) => (),
-                Err(error) => results.push(json!({
+                }),
+                Ok(None) => continue,
+                Err(error) => json!({
                     "domain": domain, "status": "failed", "error": error,
-                })),
+                }),
+            };
+            results.insert(domain, result);
+        }
+        if let Some((domain, _)) = pending.peek() {
+            let fs = ops.fs.clone();
+            let next_domain = domain.clone();
+            tokio::task::spawn_blocking(move || store_cursor(&fs, &next_domain))
+                .await
+                .map_err(|error| fs_error(error.into()))?
+                .map_err(fs_error)?;
+            for (domain, _) in pending {
+                let result = json!({
+                    "domain": domain, "status": "failed", "error": timed_out(),
+                });
+                results.insert(domain, result);
             }
         }
-        let mut reply = json!({"results": results});
+        let mut reply = json!({"results": results.into_values().collect::<Vec<_>>()});
         if !discovery_errors.is_empty() {
             reply["discovery_errors"] = json!(discovery_errors);
         }
@@ -60,6 +100,42 @@ pub(in crate::site) async fn renew_due_with_env(
     })
     .await
     .map_err(|error| fs_error(error.into()))?
+}
+
+fn load_cursor(fs: &FsRoot) -> io::Result<Option<String>> {
+    let file = fs
+        .trusted_directory(Path::new(CURSOR_DIR))
+        .and_then(|directory| {
+            FsRoot::open_trusted_file_at(&directory, OsStr::new(CURSOR_FILE), 0o077)
+        });
+    let file = match file {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut domain = String::new();
+    file.take((MAX_DOMAIN_BYTES + 1) as u64)
+        .read_to_string(&mut domain)?;
+    if domain.len() > MAX_DOMAIN_BYTES
+        || validate::normalize_domain(&domain).as_ref().ok() != Some(&domain)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid certificate renewal cursor",
+        ));
+    }
+    Ok(Some(domain))
+}
+
+fn store_cursor(fs: &FsRoot, domain: &str) -> io::Result<()> {
+    let directory = Path::new(CURSOR_DIR);
+    fs.durable_private_directory(directory)?;
+    fs.write_atomic(
+        directory.join(CURSOR_FILE),
+        domain.as_bytes(),
+        0o600,
+        agent_owner(),
+    )
 }
 
 type Candidates = (BTreeMap<String, String>, Vec<Value>);

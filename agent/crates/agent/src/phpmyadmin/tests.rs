@@ -100,7 +100,17 @@ impl CommandRunner for Vendor {
             self.commands.lock().unwrap().push(command.clone());
             let args = &command.args;
             let stdout = match command.program.to_str().unwrap() {
-                "/usr/bin/curl" => {
+                "/usr/bin/prlimit" => {
+                    assert_eq!(args[1..3], ["--", "/usr/bin/curl"]);
+                    let limit = if args.last().unwrap().to_str().unwrap().ends_with(".sha256") {
+                        1024
+                    } else if args.last().unwrap().to_str().unwrap().ends_with(".asc") {
+                        16 * 1024
+                    } else {
+                        MAX_ARCHIVE_SIZE
+                    };
+                    assert_eq!(args[0], format!("--fsize={limit}:{limit}").as_str());
+                    let args = &args[3..];
                     assert_eq!(args[..3], ["--disable", "--proto", "=https"]);
                     let url =
                         format!("https://files.phpmyadmin.net/phpMyAdmin/{VERSION}/{FILENAME}");
@@ -151,6 +161,29 @@ fn owner() -> Owner {
     }
 }
 
+#[test]
+fn reclaims_abandoned_stages_without_touching_live_or_unrelated_paths() {
+    let (root, ops) = root(Arc::new(FakeRunner::new([])));
+    let store = ops.fs.phpmyadmin_store().unwrap();
+    let tools = root.path().join(PMA_ROOT.trim_start_matches('/'));
+    let live = store.stage().unwrap();
+    let abandoned = store.stage().unwrap().keep();
+    fs::write(abandoned.join("archive"), b"unfinished download").unwrap();
+    let release = tools.join(VERSION);
+    fs::create_dir(&release).unwrap();
+    let link = tools.join(".stage-Link");
+    symlink(&release, &link).unwrap();
+    fs::write(tools.join(".stage-file"), b"unrelated file").unwrap();
+    store
+        .reclaim_stages(Some(live.path()), Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    assert!(!abandoned.exists());
+    assert!(live.path().is_dir());
+    assert!(release.is_dir());
+    assert!(link.is_symlink());
+    assert!(tools.join(".stage-file").is_file());
+}
+
 #[tokio::test]
 async fn bad_checksum_leaves_the_active_release_and_skips_extraction() {
     let vendor = Vendor::new(&[0; 32]);
@@ -163,7 +196,7 @@ async fn bad_checksum_leaves_the_active_release_and_skips_extraction() {
         .await
         .unwrap_err();
     assert_eq!(err.message, "phpMyAdmin archive SHA-256 mismatch");
-    assert_eq!(vendor.programs(), ["/usr/bin/curl", "/usr/bin/curl"]);
+    assert_eq!(vendor.programs(), ["/usr/bin/prlimit", "/usr/bin/prlimit"]);
     assert_eq!(
         fs::read_link(tools.join("current")).unwrap(),
         Path::new("5.2.2")
@@ -211,9 +244,9 @@ async fn verified_release_is_staged_with_a_private_config_then_activated() {
     assert_eq!(
         vendor.programs(),
         [
-            "/usr/bin/curl",
-            "/usr/bin/curl",
-            "/usr/bin/curl",
+            "/usr/bin/prlimit",
+            "/usr/bin/prlimit",
+            "/usr/bin/prlimit",
             "/usr/bin/gpgv",
             "/usr/bin/tar",
             "/usr/bin/php"
@@ -306,8 +339,12 @@ async fn unsuccessful_pool_validation_preserves_acl_and_restores_previous_pool()
 }
 
 #[tokio::test]
-async fn first_install_waits_for_the_selected_release_over_fastcgi() {
+async fn migrates_an_uninstalled_pool_and_verifies_the_replacement_over_fastcgi() {
     let runner = Arc::new(FakeRunner::new([
+        Ok(output(
+            1,
+            "Job=\nActiveState=inactive\nLoadState=not-found\n",
+        )),
         Ok(output(0, "8.3")),
         Ok(output(0, ACTIVE)),
         Ok(output(0, "")),
@@ -320,6 +357,9 @@ async fn first_install_waits_for_the_selected_release_over_fastcgi() {
     let (root, ops) = root(runner.clone());
     fs::create_dir_all(root.path().join("etc/php/8.5/fpm/pool.d")).unwrap();
     fs::write(root.path().join("usr/sbin/php-fpm8.5"), b"").unwrap();
+    let old_pool = root.path().join("etc/php/8.2/fpm/pool.d/lpanel-pma.conf");
+    fs::create_dir_all(old_pool.parent().unwrap()).unwrap();
+    fs::write(&old_pool, POOL).unwrap();
     let store = ops.fs.phpmyadmin_store().unwrap();
     let readiness = respond_to_probe(&ops.fs, VERSION, None);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -330,14 +370,16 @@ async fn first_install_waits_for_the_selected_release_over_fastcgi() {
         .unwrap();
     readiness.await.unwrap();
     assert_eq!(store.current().unwrap().as_deref(), Some(VERSION));
+    assert!(!old_pool.exists());
     assert_eq!(
         fs::read_to_string(root.path().join("etc/php/8.3/fpm/pool.d/lpanel-pma.conf")).unwrap(),
         POOL
     );
     let calls = runner.calls();
-    assert_eq!(calls[0].program, "/usr/bin/php");
-    assert_eq!(calls[4].args, ["start", STORAGE_UNIT]);
-    assert_eq!(calls[6].args, ["reload", "--", "php8.3-fpm.service"]);
+    assert_eq!(calls[0].args.last().unwrap(), "php8.2-fpm.service");
+    assert_eq!(calls[1].program, "/usr/bin/php");
+    assert_eq!(calls[5].args, ["start", STORAGE_UNIT]);
+    assert_eq!(calls[7].args, ["reload", "--", "php8.3-fpm.service"]);
 }
 
 fn capture(fs: &FsRoot, store: &PhpMyAdminStore) -> Activation {

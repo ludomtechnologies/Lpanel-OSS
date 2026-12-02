@@ -437,7 +437,40 @@ impl PhpMyAdminStore {
     pub(crate) fn stage(&self) -> io::Result<tempfile::TempDir> {
         tempfile::Builder::new()
             .prefix(".stage-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&self.path)
+    }
+
+    pub(crate) fn reclaim_stages(
+        &self,
+        current_stage: Option<&Path>,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
+        for entry in fs::read_dir(&self.path)? {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "phpMyAdmin staging cleanup timed out",
+                ));
+            }
+            let path = entry?.path();
+            if current_stage == Some(&path)
+                || !path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.len() == ".stage-".len() + 6 && valid_stage_name(name))
+            {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir()
+                && metadata.uid() == geteuid().as_raw()
+                && metadata.mode() & 0o022 == 0
+            {
+                fs::remove_dir_all(path)?;
+            }
+        }
+        File::open(&self.path)?.sync_all()
     }
 
     pub(crate) fn current(&self) -> io::Result<Option<String>> {
@@ -567,9 +600,7 @@ impl PhpMyAdminRelease {
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        if !self.stage.strip_prefix(".stage-").is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        }) {
+        if !valid_stage_name(&self.stage) {
             return Err(io::Error::other("invalid phpMyAdmin release stage"));
         }
         Ok(())
@@ -609,6 +640,12 @@ impl PhpMyAdminRelease {
             .join(&self.stage)
             .join(format!("phpMyAdmin-{version}-all-languages"))
     }
+}
+
+fn valid_stage_name(name: &str) -> bool {
+    name.strip_prefix(".stage-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 pub(crate) fn phpmyadmin_archive_hash(archive: &Path, max_size: u64) -> io::Result<[u8; 32]> {

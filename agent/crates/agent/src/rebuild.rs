@@ -333,6 +333,7 @@ struct Plan {
     change: BTreeMap<PathBuf, DesiredFile>,
     delete: Vec<PathBuf>,
     unmanaged: Vec<String>,
+    unmanaged_saved_vhosts: HashSet<PathBuf>,
     retained_vhosts: Vec<PathBuf>,
     retained_live_pools: BTreeMap<String, (PathBuf, DesiredFile)>,
 }
@@ -383,10 +384,11 @@ fn plan(
         check_deadline(deadline)?;
         file.render(fs)?;
     }
-    if plan
-        .delete
-        .iter()
-        .any(|path| path.parent() == Some(Path::new(SITES_DIR)))
+    if (!desired.names.is_empty() && !plan.unmanaged_saved_vhosts.is_empty())
+        || plan
+            .delete
+            .iter()
+            .any(|path| path.parent() == Some(Path::new(SITES_DIR)))
     {
         let rendered_vhosts = plan
             .create
@@ -400,6 +402,8 @@ fn plan(
             &plan.retained_vhosts,
             &rendered_vhosts,
             &plan.delete,
+            &plan.unmanaged_saved_vhosts,
+            &desired.names,
             deadline,
         )?;
     }
@@ -608,17 +612,20 @@ impl Plan {
             if candidate.is_some() || live_account_pool {
                 return Err(unmanaged_conflict(&path));
             }
-            if matches!(kind, ConfigKind::Vhost) && extension == Some("conf") {
-                self.retained_vhosts.push(path.clone());
-            }
-            if matches!(kind, ConfigKind::Vhost) && !desired.names.is_empty() {
-                if file.is_some() {
-                    nginx::check_server_names(fs, &path, &path, &desired.names, deadline)?;
-                } else if extension == Some("conf") {
-                    let target = fs
-                        .resolved_config_path(&path)
-                        .map_err(|error| nginx::include_error(&path, error))?;
-                    nginx::check_server_names(fs, &path, &target, &desired.names, deadline)?;
+            if matches!(kind, ConfigKind::Vhost) {
+                if extension == Some("conf") {
+                    self.retained_vhosts.push(path.clone());
+                    if !desired.names.is_empty() {
+                        let target = if file.is_some() {
+                            path.clone()
+                        } else {
+                            fs.resolved_config_path(&path)
+                                .map_err(|error| nginx::include_error(&path, error))?
+                        };
+                        nginx::check_server_names(fs, &path, &target, &desired.names, deadline)?;
+                    }
+                } else {
+                    self.unmanaged_saved_vhosts.insert(path.clone());
                 }
             }
             self.unmanaged.push(path.display().to_string());

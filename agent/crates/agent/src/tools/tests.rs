@@ -384,6 +384,23 @@ async fn composer_timeout_stops_and_checks_the_unit_before_stage_cleanup() {
 }
 
 #[tokio::test]
+async fn later_install_reclaims_the_composer_stage_after_verifying_shutdown() {
+    let fixture = Fixture::new();
+    fixture
+        .ensure("2.1.0", Failure::ComposerStopUnconfirmed)
+        .await
+        .unwrap_err();
+    let (_, workspace) = fixture.vendor.transient.lock().unwrap().clone().unwrap();
+    assert!(workspace.exists());
+    let unrelated = fixture.tools.join(".stage-stray");
+    fs::write(&unrelated, b"keep").unwrap();
+
+    fixture.ensure("2.1.0", Failure::None).await.unwrap();
+    assert!(!workspace.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+}
+
+#[tokio::test]
 async fn feed_failures_use_installed_tools_only_when_both_verify() {
     let fixture = Fixture::new();
     assert!(fixture.ensure("2.1.0", Failure::WpFeed).await.is_err());

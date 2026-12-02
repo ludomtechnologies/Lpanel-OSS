@@ -257,6 +257,14 @@ fn publish_renewal(
             );
             return Err(internal("could not restore pre-renewal license state"));
         }
+    } else if result.is_ok() {
+        // A durable token and refusal update completes this renewal. Remove
+        // only the snapshots it created, leaving older recovery copies alone.
+        for backup in [&token_backup, &refusal_backup] {
+            if let Err(error) = fs.discard_backup(backup) {
+                tracing::warn!(%error, "could not remove committed license snapshot");
+            }
+        }
     }
     result
 }
@@ -283,6 +291,36 @@ mod tests {
     use std::{fs, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn committed_renewals_reclaim_only_their_own_backups() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        fs.private_directory(Path::new(CONFIG_DIR)).unwrap();
+        let owner = license_owner(&fs).unwrap();
+        let token = Path::new(TOKEN_PATH);
+        fs.write_atomic(token, b"old token\n", 0o640, owner)
+            .unwrap();
+        fs.write_atomic(REFUSAL_PATH, b"old refusal\n", 0o640, owner)
+            .unwrap();
+        fs.backup(token).unwrap();
+        let backup_dir = Path::new(crate::fs_root::CONFIG_BACKUPS);
+        let existing = fs.protected_names(backup_dir).unwrap();
+        assert_eq!(existing.len(), 1);
+
+        for token_value in ["first renewal", "second renewal"] {
+            publish_renewal(
+                &fs,
+                token,
+                token_value,
+                owner,
+                Instant::now() + Duration::from_secs(5),
+                |backup| fs.write_backed_up(backup, CLEAR, 0o640, owner),
+            )
+            .unwrap();
+            assert_eq!(fs.protected_names(backup_dir).unwrap(), existing);
+        }
+    }
 
     #[test]
     fn renewal_restores_both_files_when_clearing_the_refusal_fails_after_rename() {
