@@ -281,6 +281,7 @@ sed -e '$d' -e "s|/var/cache/lpanel|$fixture/cache|g" \
 cat >>"$fixture/install.sh" <<'STUB'
 preflight() {
   PREFIX="$TEST_RELEASE_PREFIX"; LOG="$fixture/log"; ETC="$fixture/etc"; ARCH="$TEST_RELEASE_ARCH"
+  CF_CACHE="$fixture/var/cloudflare-ips.txt"
 }
 ensure_bootstrap_tools() { :; }
 ask_questions() { :; }
@@ -430,6 +431,9 @@ systemctl() {
     'show --property=MainPID,ActiveState,SubState lpanel-api.service')
       printf 'MainPID=42\nActiveState=active\nSubState=running\n' ;;
     'start lpanel-api') : ;;
+    'start --no-block lpanel-cloudflare-ips.service')
+      [[ "$(cat "$TEST_RELEASE_PREFIX/current/VERSION")" == "$TEST_RELEASE_VERSION" ]] || return 1
+      touch "$fixture/cloudflare-refresh-queued" ;;
   esac
 }
 export -f curl minisign runuser systemctl write_panel_config assert_release_permissions getent id apt-get groupadd usermod
@@ -669,6 +673,7 @@ pack_media() {
   grep -Fxq 'same-version rebuild' "$update_root/current/identity"
 )
 [[ "$(cat "$fixture/install/current/VERSION")" == "$version" ]]
+[[ -f "$fixture/cloudflare-refresh-queued" ]]
 [[ "$(cat "$update_root/current/VERSION")" == "$version" ]]
 [[ -s "$fixture/install/panel.db" && ! -e "$UV_PYTHON_INSTALL_DIR" ]]
 installed="$(readlink -e "$fixture/install/current")"

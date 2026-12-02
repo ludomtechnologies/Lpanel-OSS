@@ -518,7 +518,7 @@ if [[ -f "$journal/files" && ! -s "$journal/service" ]]; then
 fi
 if [[ "$*" == '-T -q' ]]; then
   if [[ -f "$ACTIVATION_TEST_ROOT/nginx-lua-enabled" ]]; then
-    printf 'load_module modules/ngx_http_lua_module.so;\n'
+    printf '# configuration file /etc/nginx/modules-enabled/50-mod-http-lua.conf:\nload_module\n  "/custom modules/#enabled/ngx_http_lua_module.so";\n'
   fi
 elif [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
   grep -Fxq 'worker_shutdown_timeout 30s;' "$ACTIVATION_TEST_ROOT/etc/nginx/nginx.conf"

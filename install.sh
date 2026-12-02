@@ -1544,6 +1544,9 @@ panel_main() {
   if [[ $SKIP_SSL -eq 0 ]]; then
     info "Requesting Let's Encrypt certificates"
     /usr/local/sbin/lpanel-system ssl || warn "some certificates could not be issued yet; run 'lpanel-system ssl' once DNS points here"
+  elif ! cloudflare_cidrs "$CF_CACHE" >/dev/null; then
+    systemctl start --no-block lpanel-cloudflare-ips.service ||
+      warn "could not queue a Cloudflare IP refresh; the timer will retry it"
   fi
 
   systemctl enable --now lpanel-update.timer >/dev/null 2>&1
