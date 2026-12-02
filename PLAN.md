@@ -573,6 +573,26 @@ Added in M12–M17:
   *Done when:* tests (fake MariaDB) cover resumable measurement, over/under-quota transitions with one alert per crossing, plan changes, and that another account is unaffected; API and both panels show usage, quota state and last-verified time.
 - (from H5 owner decision) v1.1: automatic database write lock for over-quota accounts. Role-based locking failed review (definer objects owned by the rw role keep writing, busy sessions keep access, roles may break app definers); revisit with direct-grant privilege masks and bounded termination of busy sessions.
 
+## MH2 — P3 follow-up cleanup (after v0.1.0-beta.1)
+
+Each task takes the open items under "## Follow-ups" (not marked resolved, verified, or owner decision) whose code lives in its scope. For each item: fix it with a test, or mark it "(deferred: <reason>)" when it needs a design decision, belongs to a later milestone (e.g. "for T16.3"), or the risk of the change outweighs the benefit. Mark fixed items "(resolved in H6x)". Do not touch items outside the scope; leave them for the matching task.
+
+- [ ] **H6a P3 cleanup: agent core**
+  Scope: `agent/` except the app installer (config_txn, fs_root, account, site, database, acme/ssl, rebuild, phpmyadmin, license, tools, operations).
+  *Done when:* every open follow-up in this scope is resolved with a test or deferred with a reason; full checks pass.
+
+- [ ] **H6b P3 cleanup: app installer and recipes**
+  Scope: `agent/crates/agent/src/appinstall*`, recipes, and their API/web parts (WordPress, Laravel, Joomla, cron, quick apps).
+  *Done when:* every open follow-up in this scope is resolved with a test or deferred with a reason; full checks pass.
+
+- [ ] **H6c P3 cleanup: API and web**
+  Scope: `api/` and `web/` (auth, signup, orders, mailer, licensing API, resources, jobs, CLI, admin/client/landing apps).
+  *Done when:* every open follow-up in this scope is resolved with a test or deferred with a reason; full checks pass.
+
+- [ ] **H6d P3 cleanup: installer, scripts, packaging, nginx**
+  Scope: `install.sh`, `uninstall.sh`, `scripts/`, `packaging/`, nginx/PHP templates, `tests/e2e/`.
+  *Done when:* every open follow-up in this scope is resolved with an installer test or deferred with a reason; full checks pass, including `shellcheck -S warning` over `tests/installer/*.sh`.
+
 ## M15 — OpenLiteSpeed (v1.1)
 
 - [ ] **T15.1 Own the OpenLiteSpeed config**
