@@ -14,6 +14,7 @@ esac
 
 repo="$fixture/repo"
 export WEB_DIST="$repo/web/dist"
+export SOURCE_DATE_EPOCH=0
 mkdir -p "$repo"/{scripts,agent,api,packaging/systemd/{panel,node}} "$WEB_DIST"/{admin,panel,landing}
 mkdir -p "$repo/packaging/license-keys"
 openssl genpkey -algorithm ED25519 -out "$fixture/license-key.pem"
@@ -28,10 +29,17 @@ for unit in lpanel-agent.service lpanel-api.service lpanel-update.service lpanel
   printf '# lpanel-api-maintenance-v1\n[Service]\n' >"$repo/packaging/systemd/panel/$unit"
 done
 cp "$ROOT/packaging/systemd/node/"* "$repo/packaging/systemd/node/"
-# Exercise real activation and license locking without writing system paths.
+# Exercise activation and license locking with fixture-local PHP and package detection.
+mkdir -p "$fixture/bin"
+ln -s /bin/false "$fixture/bin/git"
+ln -s /bin/false "$fixture/bin/unzip"
 sed -e 's|^PREFIX=.*|PREFIX="$TEST_RELEASE_PREFIX"|' \
     -e "s|^ETC=.*|ETC=$fixture/etc|" \
     -e 's|^SYSTEMD_DIR=.*|SYSTEMD_DIR="$TEST_RELEASE_PREFIX/systemd"|' \
+    -e "s|^PHP_DIR=.*|PHP_DIR=$fixture/php|" \
+    -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$fixture/bin|" \
+    -e "s|/usr/bin/git|$fixture/bin/git|g" \
+    -e "s|/usr/bin/unzip|$fixture/bin/unzip|g" \
     -e "s|/usr/local/|$fixture/usr/local/|g" \
     -e '/^  switch_to "\$TARGET"$/i\  assert_release_permissions "$TARGET"' \
     -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
@@ -387,6 +395,7 @@ exec(compile(script, "<restore database>", "exec"))
 }
 getent() { [[ "$*" == 'group lpanel-proxy' ]]; }
 id() { [[ "$*" == '-nG www-data' ]] && printf 'www-data lpanel-proxy\n'; }
+apt-get() { printf 'Unexpected package manager call: apt-get %s\n' "$*" >&2; return 98; }
 groupadd() { touch "$fixture/unexpected-user-change"; return 98; }
 usermod() { touch "$fixture/unexpected-user-change"; return 98; }
 systemctl() {
@@ -410,7 +419,7 @@ systemctl() {
     'start lpanel-api') : ;;
   esac
 }
-export -f curl minisign runuser systemctl write_panel_config assert_release_permissions getent id groupadd usermod
+export -f curl minisign runuser systemctl write_panel_config assert_release_permissions getent id apt-get groupadd usermod
 export UV_CACHE_DIR="$fixture/activation-uv-cache" UV_PYTHON_INSTALL_DIR="$fixture/no-managed-python"
 export UV_PYTHON_INSTALL_MIRROR=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1
 unset NO_PROXY no_proxy
