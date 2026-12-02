@@ -2216,6 +2216,35 @@ async fn account_cleanup_ignores_other_namespaces_and_unrelated_pending_work() {
 }
 
 #[tokio::test]
+async fn account_cleanup_removes_receipts_for_missing_schemas_only_in_its_namespace() {
+    let (_root, fs) = state_dir();
+    let other = DbIdentity {
+        name: "alice2_store",
+        db_user: "alice2_app",
+    };
+    let receipt = Pending::new(&DB, Phase::CreateReady).unwrap();
+    let other_receipt = Pending::new(&other, Phase::CreateReady).unwrap();
+    receipt.store_receipt(&fs).unwrap();
+    other_receipt.store_receipt(&fs).unwrap();
+    let mut session = FakeSession {
+        schema: false,
+        ..FakeSession::provisioned()
+    };
+    cleanup_with_session(
+        &fs,
+        &mut session,
+        "alice",
+        &new_operation_lock().unwrap(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert!(!session.login);
+    assert!(!journal::matches_receipt(&fs, &DB, receipt.lock()).unwrap());
+    assert!(journal::matches_receipt(&fs, &other, other_receipt.lock()).unwrap());
+}
+
+#[tokio::test]
 async fn account_cleanup_requires_administrator_review_of_residual_grants() {
     let (_root, fs) = state_dir();
     let mut session = FakeSession::provisioned();

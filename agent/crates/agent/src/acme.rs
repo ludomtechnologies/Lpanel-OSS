@@ -376,7 +376,8 @@ fn verify_leaf(
         remaining = rest;
     }
     let expiry = leaf.validity().not_after.to_datetime();
-    if expiry <= OffsetDateTime::now_utc() {
+    let now = OffsetDateTime::now_utc();
+    if leaf.validity().not_before.to_datetime() > now || expiry <= now {
         return Err(AcmeError::Certificate);
     }
     let san = leaf
@@ -403,8 +404,12 @@ fn verify_leaf(
 }
 
 fn certificate_pem(chain: &str) -> Result<(Vec<u8>, &str), AcmeError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     let chain = chain.trim_ascii_start();
+    if !chain.starts_with(BEGIN) {
+        return Err(AcmeError::Certificate);
+    }
     let end = chain.find(END).ok_or(AcmeError::Certificate)? + END.len();
     let (pem, rest) = chain.split_at(end);
     let ("CERTIFICATE", der) =

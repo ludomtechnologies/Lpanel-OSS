@@ -107,6 +107,9 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
     let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
         .await
         .map_err(config_error)?;
+    // Once earlier journals have settled, the only published tool inputs
+    // are versioned files. No current transaction refers to a download stage.
+    reclaim_stages(ops, deadline).await?;
     let fs = ops.fs.clone();
     let (txn, releases) = on_disk(move || {
         let mut txn = ConfigTxn::new(fs.clone());
@@ -123,6 +126,48 @@ async fn ensure_tools(ops: &Operations, deadline: Instant) -> Result<Value, Resp
         .await
         .map_err(config_error)?;
     Ok(tool_versions(&releases))
+}
+
+async fn reclaim_stages(ops: &Operations, deadline: Instant) -> Result<(), ResponseError> {
+    let fs = ops.fs.clone();
+    let stages = on_disk(move || {
+        let root = Path::new(TOOLS);
+        let mut stages = Vec::new();
+        for name in fs.protected_names(root)? {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let Some(name) = name.to_str().filter(|name| {
+                name.strip_prefix(".stage-").is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+            }) else {
+                continue;
+            };
+            let path = fs.system_path(TOOLS).join(name);
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir()
+                && metadata.uid() == geteuid().as_raw()
+                && metadata.mode() & 0o777 == 0o700
+            {
+                stages.push((path, format!("lpanel-composer{name}.service")));
+            }
+        }
+        Ok(stages)
+    })
+    .await?;
+    for (path, unit) in stages {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        // A transient Composer unit may still hold a writable bind mount.
+        if let Err(error) = stop_transient_unit(ops.runner.as_ref(), &unit, deadline).await {
+            tracing::warn!(%unit, %error, "retaining tool stage until the unit stops");
+            continue;
+        }
+        on_disk(move || fs::remove_dir_all(path)).await?;
+    }
+    Ok(())
 }
 
 async fn use_installed(

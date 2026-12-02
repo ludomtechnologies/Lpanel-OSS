@@ -22,8 +22,8 @@ use crate::{
     operations::{Operations, timed_out},
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, docroot,
-        pool_path, render_php_pool, render_vhost, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, pool_path,
+        render_php_pool, render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -205,7 +205,7 @@ pub(crate) async fn dispatch(
     dispatch_with_env(ops, action, params, deadline, |key| env::var(key)).await
 }
 
-async fn dispatch_with_env(
+pub(crate) async fn dispatch_with_env(
     ops: &Operations,
     action: Action,
     params: &Map<String, Value>,
@@ -429,7 +429,6 @@ fn prepare_create(
 ) -> Result<(Option<ConfigTxn>, Value), ResponseError> {
     let requested = unique_names(templates.names())?;
     let domain = templates.domain();
-    let result = json!({"docroot": docroot(user, domain)});
     let existing_vhosts = hosted_vhosts(fs, deadline, None)?;
     if let Some(request_id) = request_id
         && let Ok((existing, _)) = managed_vhost(&existing_vhosts, user, domain)
@@ -446,11 +445,15 @@ fn prepare_create(
         if account_pool(fs, user)?
             .is_some_and(|pool| pool.version == php && pool.disabled() == suspended)
         {
-            return Ok((None, result));
+            return Ok((
+                None,
+                json!({"docroot": crate::appinstall::docroot(fs, user, domain)?}),
+            ));
         }
     }
     let (owner, web_gid) = site_owner(fs, user)?;
-    let mut vhost = templates.render_vhost(false)?;
+    let root = crate::appinstall::docroot(fs, user, domain)?;
+    let mut vhost = templates.render_active_vhost(&root)?;
     append_create_marker(&mut vhost.contents, request_id);
     let disabled = vhost.path.with_extension("off");
     for existing in existing_vhosts {
@@ -495,7 +498,7 @@ fn prepare_create(
         add_php_apply(&mut txn, &pool.path, php, pool_changes)?;
     }
     add_nginx_apply(&mut txn, &vhost.path, "reload")?;
-    Ok((Some(txn), result))
+    Ok((Some(txn), json!({"docroot": root})))
 }
 
 fn prepare_delete(

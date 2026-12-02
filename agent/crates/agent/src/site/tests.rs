@@ -21,6 +21,7 @@ use crate::{
     },
     config_txn::{PHP_PROBE_DIR, RecoveryHealth, nginx_generation},
     fs_root::CONFIG_BACKUPS,
+    templates::docroot,
 };
 
 mod ssl;

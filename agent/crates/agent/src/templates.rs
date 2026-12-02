@@ -97,6 +97,17 @@ impl<'a> SiteTemplates<'a> {
         render_vhost(self.fs, self.user, &self.domain, &self.aliases, suspended)
     }
 
+    pub(crate) fn render_active_vhost(&self, root: &str) -> Result<RenderedConfig, ResponseError> {
+        render_vhost_with_root(
+            self.user,
+            &self.domain,
+            &self.aliases,
+            false,
+            hosted_tls(self.fs, &self.domain)?,
+            root,
+        )
+    }
+
     pub fn render_pool(&self) -> Result<RenderedConfig, ResponseError> {
         render_php_pool(self.user, self.php)
     }
@@ -118,13 +129,23 @@ pub(crate) fn render_vhost(
     aliases: &[String],
     suspended: bool,
 ) -> Result<RenderedConfig, ResponseError> {
-    let has_tls = has_tls(fs, &certificate_dir(domain)).map_err(|error| {
+    render_vhost_with_tls(
+        fs,
+        user,
+        domain,
+        aliases,
+        suspended,
+        hosted_tls(fs, domain)?,
+    )
+}
+
+fn hosted_tls(fs: &FsRoot, domain: &str) -> Result<bool, ResponseError> {
+    has_tls(fs, &certificate_dir(domain)).map_err(|error| {
         ResponseError::new(
             ErrorCode::Internal,
             format!("cannot inspect hosted TLS files: {error}"),
         )
-    })?;
-    render_vhost_with_tls(fs, user, domain, aliases, suspended, has_tls)
+    })
 }
 
 pub(crate) fn render_vhost_with_tls(

@@ -50,6 +50,7 @@ pub(crate) struct IssuanceReservations {
     names: Mutex<ReservedNames>,
     prepared: Mutex<HashMap<IssueAttempt, PreparedIssue>>,
     slots: Semaphore,
+    renewal_batch: tokio::sync::Mutex<()>,
 }
 
 type ReservedNames = HashMap<String, Weak<()>>;
@@ -72,6 +73,7 @@ impl Default for IssuanceReservations {
             names: Mutex::default(),
             prepared: Mutex::default(),
             slots: Semaphore::new(MAX_CONCURRENT_ORDERS),
+            renewal_batch: tokio::sync::Mutex::const_new(()),
         }
     }
 }

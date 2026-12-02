@@ -1043,9 +1043,23 @@ impl Journal {
                 expected.as_slice(),
             ) {
                 ([], [], []) => true,
-                ([backup], [command], [service]) => {
+                ([previous @ .., backup], [command], [service]) => {
                     command.php_pool.as_deref() == Some(backup.path())
                         && php_pool_user(backup.path(), &service.unit) == Some(PMA_USER)
+                        && match previous {
+                            [] => true,
+                            [previous] => previous
+                                .path()
+                                .ancestors()
+                                .nth(3)
+                                .and_then(Path::file_name)
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|version| {
+                                    lpanel_proto::validate::php_version_name(version).is_ok()
+                                        && previous.path() == pma_pool_path(version)
+                                }),
+                            _ => false,
+                        }
                 }
                 _ => false,
             };

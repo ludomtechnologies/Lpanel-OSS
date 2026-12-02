@@ -2180,6 +2180,43 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
     .unwrap();
     assert_eq!(retained.docroot.as_deref(), Some("public"));
     assert!(retained.cron.is_empty());
+
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    fixture
+        .ops
+        .fs
+        .remove_file(&templates::pool_path("alice", "8.3"))
+        .unwrap();
+    account["state"]["suspended"] = json!(false);
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            record,
+            account.to_string().as_bytes(),
+            0o600,
+            site::agent_owner(),
+        )
+        .unwrap();
+    let create = json!({
+        "user": "alice", "domain": "example.com", "aliases": [], "php": "8.3",
+        "request_id": "1234567890abcdef1234567890abcdef",
+    });
+    for _ in 0..2 {
+        let result = site::dispatch_with_env(
+            &fixture.ops,
+            site::Action::Create,
+            create.as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            system_domains,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result["docroot"],
+            format!("/{SITE}/.lpanel-app-{}/public", retained.id)
+        );
+    }
 }
 
 impl Fixture {
