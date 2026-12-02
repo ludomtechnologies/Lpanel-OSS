@@ -101,6 +101,12 @@ enum Failure {
     WriterSymlink,
     LaravelMigration,
     LaravelPlatform,
+    LaravelUpdate,
+    LaravelStagedBoot,
+    LaravelLiveBoot,
+    LaravelQueueRestart,
+    WordPressLoginLint,
+    WordPressLoginGrant,
     WordPressArchiveChecksum,
     WordPressMissingChecksum,
     WordPressFilesChecksum,
@@ -487,6 +493,23 @@ impl CommandRunner for Runner {
                         .iter()
                         .any(|arg| arg.ends_with("/laravel-composer.php"))
                     {
+                        if argv.contains(&"--update") {
+                            self.check_php_config(&argv);
+                            assert!(FsRoot::new(&self.root)?.lock_configuration().is_ok());
+                            assert!(self.queue.lock().unwrap().active.is_empty());
+                            assert!(!cwd.join("storage/large-upload").exists());
+                            assert_eq!(&argv[argv.len() - 3..], ["--update", "8.3", "12.0.1"]);
+                            assert_eq!(fs::read(cwd.join("composer.lock"))?, b"lock-12.0.1");
+                            fs::write(cwd.join("composer.lock"), b"lock-12.0.2")?;
+                            write_laravel_version(cwd, "12.0.2")?;
+                            fs::write(cwd.join("public/index.php"), b"staged only")?;
+                            if matches!(self.failure, Failure::LaravelUpdate) {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            } else {
+                                output.stdout = b"LPANEL_LARAVEL_UPDATED=12.0.2\n".to_vec();
+                            }
+                            return Ok(output);
+                        }
                         let project_args = &argv[argv.len() - 3..];
                         assert_eq!(project_args[1], "^12.0");
                         assert_eq!(project_args[2], "8.3");
@@ -509,10 +532,129 @@ impl CommandRunner for Runner {
                             chown(cwd.join("public"), Some(owner.uid()), Some(owner.gid()))?;
                         }
                         fs::write(cwd.join("public/index.php"), b"laravel")?;
+                        fs::create_dir_all(cwd.join("bootstrap/cache"))?;
+                        for name in ["packages.php", "services.php"] {
+                            let path = cwd.join("bootstrap/cache").join(name);
+                            fs::write(&path, b"old manifests")?;
+                            own_like(&path, cwd)?;
+                        }
+                        fs::write(cwd.join("artisan"), b"site entrypoint")?;
+                        fs::write(cwd.join("bootstrap/app.php"), b"application bootstrap")?;
+                        for (name, bytes) in [
+                            ("composer.json", b"{}".as_slice()),
+                            ("composer.lock", b"lock-12.0.1"),
+                        ] {
+                            let file = cwd.join(name);
+                            fs::write(&file, bytes)?;
+                            own_like(&file, cwd)?;
+                        }
+                        write_laravel_version(cwd, "12.0.1")?;
                         output.stdout = b"LPANEL_LARAVEL_VERSION=v12.0.1\n".to_vec();
+                    } else if argv.iter().any(|arg| arg.ends_with("/laravel-boot.php")) {
+                        self.check_php_config(&argv);
+                        let uid = fs::metadata(cwd)?.uid();
+                        assert!(uid >= 1000);
+                        assert!(argv.contains(&format!("--reuid={uid}").as_str()));
+                        assert!(argv.contains(&"opcache.enable_cli=0"));
+                        let [launcher, mode, domain] = &argv[argv.len() - 3..] else {
+                            unreachable!();
+                        };
+                        assert!(FsRoot::new(&self.root)?.lock_configuration().is_ok());
+                        assert_eq!(fs::metadata(launcher)?.mode() & 0o777, 0o440);
+                        assert_eq!(
+                            fs::read(launcher)?,
+                            include_bytes!("../../recipes/laravel-boot.php")
+                        );
+                        if *mode == "--stage" {
+                            assert!(Path::new(domain).join("storage/framework/down").is_file());
+                            fs::create_dir(cwd.join("public"))?;
+                            return Ok(output);
+                        }
+                        assert_eq!(domain, &"example.com");
+                        assert_eq!(fs::read(cwd.join("composer.lock"))?, b"lock-12.0.2");
+                        for name in ["packages.php", "services.php"] {
+                            let path = cwd.join("bootstrap/cache").join(name);
+                            match *mode {
+                                "--prepare" => {
+                                    assert_eq!(cwd.file_name().unwrap(), "payload");
+                                    assert_eq!(fs::read(&path)?, b"old manifests");
+                                    fs::write(&path, b"regenerated manifests")?;
+                                }
+                                "--verify" => {
+                                    assert!(cwd.starts_with(self.root.join(SITE)));
+                                    assert!(self.queue.lock().unwrap().active.is_empty());
+                                    assert_eq!(fs::read(&path)?, b"regenerated manifests");
+                                    if matches!(self.failure, Failure::LaravelLiveBoot) {
+                                        // A rewritten manifest has a new inode. Rollback
+                                        // must restore the original directory as a unit.
+                                        let replacement = path.with_extension("new");
+                                        fs::write(&replacement, b"changed during boot")?;
+                                        fs::rename(replacement, &path)?;
+                                    }
+                                }
+                                _ => panic!("unexpected Laravel boot probe"),
+                            }
+                        }
+                        match (*mode, self.failure) {
+                            ("--prepare", Failure::LaravelStagedBoot) => {
+                                output.status = ExitStatus::from_raw(1 << 8);
+                            }
+                            ("--verify", Failure::LaravelLiveBoot) => (),
+                            _ => output.stdout = b"LPANEL_LARAVEL_BOOTED\n".to_vec(),
+                        }
+                    } else if let Some(start) = argv.iter().position(|arg| *arg == "--parents") {
+                        assert!(argv.contains(&"/usr/bin/cp"));
+                        let paths = &argv[start + 2..argv.len() - 1];
+                        assert_eq!(
+                            paths,
+                            [
+                                "composer.json",
+                                "composer.lock",
+                                "vendor",
+                                "bootstrap/cache",
+                                "artisan",
+                                "bootstrap/app.php"
+                            ]
+                        );
+                        let stage = Path::new(argv.last().unwrap());
+                        assert!(cwd.join("storage/framework/down").is_file());
+                        assert!(FsRoot::new(&self.root)?.lock_configuration().is_ok());
+                        for name in paths {
+                            let source = cwd.join(name);
+                            let target = stage.join(name);
+                            if source.is_dir() {
+                                fs::create_dir_all(&target)?;
+                                own_like(&target, stage)?;
+                                copy_tree(&source, &target)?;
+                            } else {
+                                fs::copy(source, &target)?;
+                                own_like(&target, stage)?;
+                            }
+                        }
                     } else if argv.contains(&"/usr/bin/cp") {
                         let source = Path::new(argv[argv.len() - 2]);
                         copy_tree(source, cwd)?;
+                    } else if argv
+                        .windows(2)
+                        .any(|args| args == ["artisan", "down"] || args == ["artisan", "up"])
+                    {
+                        self.check_php_config(&argv);
+                        let fs = FsRoot::new(&self.root)?;
+                        assert!(fs.lock_configuration().is_ok());
+                        assert!(schedule::lock_site_job(&fs, "alice", "example.com").is_err());
+                        let down = cwd.join("storage/framework/down");
+                        if argv.contains(&"down") {
+                            assert!(argv.contains(&"--render=errors::503"));
+                            std::fs::create_dir_all(down.parent().unwrap())?;
+                            let maintenance = down.with_file_name("maintenance.php");
+                            std::fs::write(&down, br#"{"status":503,"template":"Maintenance","except":[],"secret":null}"#)?;
+                            std::fs::write(&maintenance, b"stub")?;
+                            own_like(&down, cwd)?;
+                            own_like(&maintenance, cwd)?;
+                        } else {
+                            std::fs::remove_file(down.with_file_name("maintenance.php"))?;
+                            std::fs::remove_file(down)?;
+                        }
                     } else if argv.contains(&"/usr/bin/mariadb-dump") {
                         assert!(argv.contains(&"--single-transaction"));
                         assert!(argv.contains(&"--add-drop-database"));
@@ -606,6 +748,53 @@ impl CommandRunner for Runner {
                                 output.status = ExitStatus::from_raw(1 << 8);
                             }
                         }
+                    } else if argv.last() == Some(&"-l") {
+                        self.check_php_config(&argv);
+                        assert_eq!(
+                            command.stdin_bytes(),
+                            Some(include_bytes!("../../recipes/wordpress-login.php").as_slice())
+                        );
+                        if matches!(self.failure, Failure::WordPressLoginLint) {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        }
+                    } else if argv
+                        .iter()
+                        .any(|arg| arg.contains("LPANEL_LARAVEL_LOGIN_READY"))
+                    {
+                        self.check_php_config(&argv);
+                        assert_eq!(argv.last(), Some(&"https://example.com/login"));
+                        assert!(
+                            argv.iter()
+                                .any(|arg| arg.contains("APP_RUNNING_IN_CONSOLE"))
+                        );
+                        if cwd.join("routes/has-login").is_file() {
+                            output.stdout = b"LPANEL_LARAVEL_LOGIN_READY\n".to_vec();
+                        }
+                    } else if argv
+                        .last()
+                        .is_some_and(|arg| arg.contains("LPANEL_LOGIN_ISSUED"))
+                    {
+                        self.check_php_config(&argv);
+                        assert_eq!(cwd, self.root.join(DOCROOT).join("blog"));
+                        let input: Value =
+                            serde_json::from_slice(command.stdin_bytes().unwrap()).unwrap();
+                        assert_eq!(input["origin"], "https://example.com");
+                        assert_eq!(input["path"], "/blog/");
+                        let digest = input["digest"].as_str().unwrap();
+                        assert_eq!(digest.len(), 64);
+                        assert!(!format!("{command:?}").contains(digest));
+                        if input["revoke"] == true {
+                            return Ok(output);
+                        }
+                        let directory = cwd.join("wp-content/mu-plugins");
+                        fs::create_dir_all(&directory)?;
+                        own_like(&directory, cwd)?;
+                        if matches!(self.failure, Failure::WordPressLoginGrant) {
+                            // The PHP process can fail during shutdown after
+                            // preparing the grant and printing its receipt.
+                            output.status = ExitStatus::from_raw(1 << 8);
+                        }
+                        output.stdout = b"LPANEL_LOGIN_ISSUED\n".to_vec();
                     } else if let Some(wp) = argv
                         .iter()
                         .position(|arg| *arg == "/opt/lpanel/tools/bin/wp")
@@ -900,6 +1089,20 @@ impl CommandRunner for Runner {
                     assert!(self.root.join(project).join(".env").is_file());
                     let mut queue = self.queue.lock().unwrap();
                     queue.launches += 1;
+                    if self
+                        .root
+                        .join(project)
+                        .join("storage/framework/down")
+                        .try_exists()?
+                    {
+                        assert!(FsRoot::new(&self.root)?.lock_configuration().is_ok());
+                        if queue.launches == 2
+                            && matches!(self.failure, Failure::LaravelQueueRestart)
+                        {
+                            output.status = ExitStatus::from_raw(1 << 8);
+                            return Ok(output);
+                        }
+                    }
                     queue
                         .active
                         .insert((*unit).to_owned(), self.root.join(project));
@@ -1017,12 +1220,36 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
         let target = destination.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             fs::create_dir(&target)?;
+            own_like(&target, destination)?;
             copy_tree(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), target)?;
+            fs::copy(entry.path(), &target)?;
+            own_like(&target, destination)?;
         }
     }
     Ok(())
+}
+
+fn own_like(path: &Path, directory: &Path) -> io::Result<()> {
+    if geteuid().is_root() {
+        let owner = fs::metadata(directory)?;
+        chown(path, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    Ok(())
+}
+
+fn write_laravel_version(project: &Path, version: &str) -> io::Result<()> {
+    let vendor = project.join("vendor");
+    let composer = vendor.join("composer");
+    fs::create_dir_all(&composer)?;
+    own_like(&vendor, project)?;
+    own_like(&composer, project)?;
+    let metadata = composer.join("installed.json");
+    fs::write(
+        &metadata,
+        format!(r#"{{"packages":[{{"name":"laravel/framework","version":"v{version}"}}]}}"#),
+    )?;
+    own_like(&metadata, project)
 }
 
 struct Fixture {
@@ -1343,12 +1570,6 @@ fn install_params_with_limits(
     queue_worker: bool,
     limits: Option<Value>,
 ) -> Result<AppInstallParams, ResponseError> {
-    let vars = HashMap::from([
-        ("LPANEL_ADMIN_DOMAIN", "admin.example.net"),
-        ("LPANEL_PANEL_DOMAIN", "panel.example.net"),
-        ("LPANEL_MAIL_HOST", "mail.example.net"),
-        ("LPANEL_LANDING_DOMAIN", "example.net"),
-    ]);
     let passwd = tempfile::NamedTempFile::new().unwrap();
     lpanel_proto::validate::appinstall_params(
         json!({
@@ -1361,12 +1582,19 @@ fn install_params_with_limits(
         .unwrap()
         .clone(),
         passwd.path(),
-        |name| {
-            vars.get(name)
-                .map(|value| (*value).to_owned())
-                .ok_or(std::env::VarError::NotPresent)
-        },
+        system_domains,
     )
+}
+
+fn system_domains(name: &str) -> Result<String, std::env::VarError> {
+    let domain = match name {
+        "LPANEL_ADMIN_DOMAIN" => "admin.example.net",
+        "LPANEL_PANEL_DOMAIN" => "panel.example.net",
+        "LPANEL_MAIL_HOST" => "mail.example.net",
+        "LPANEL_LANDING_DOMAIN" => "example.net",
+        _ => return Err(std::env::VarError::NotPresent),
+    };
+    Ok(domain.to_owned())
 }
 
 async fn install_joomla(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
@@ -3411,6 +3639,7 @@ async fn recover_after_password_change(move_payload: bool, replace: bool) {
         }),
         update_database: None,
         publication: Some(publication.clone()),
+        laravel_update: None,
         scope: None,
         committed: false,
         transactional: false,
@@ -3508,6 +3737,7 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
         database: None,
         update_database: None,
         publication: None,
+        laravel_update: None,
         scope: None,
         committed: true,
         transactional: false,
@@ -3558,6 +3788,7 @@ async fn rollback_uses_the_pinned_parent_after_a_tenant_rename() {
         database: None,
         update_database: None,
         publication: Some(publication.clone()),
+        laravel_update: None,
         scope: None,
         committed: false,
         transactional: false,
@@ -3626,6 +3857,7 @@ async fn legacy_recovery_preserves_databases_with_uncertain_ownership() {
         }),
         update_database: None,
         publication: None,
+        laravel_update: None,
         scope: None,
         committed: false,
         transactional: false,
@@ -3921,4 +4153,570 @@ async fn a_slow_sites_backlog_cannot_fill_other_sites_worker_slots() {
     schedule::tick_at(&fixture.ops, now).await.unwrap();
     assert_eq!(fixture.cron_runs_in(SITE), 9);
     assert_eq!(fixture.cron_runs_in("home/alice/web/other.example"), 1);
+}
+
+#[tokio::test]
+async fn installed_app_inventory_reads_live_versions_and_ignores_symlinked_metadata() {
+    let fixture = Fixture::new(Failure::None);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    let fs = &fixture.ops.fs;
+    let target = json!({"site_id": {"user": "alice", "domain": "example.com"}});
+    let manifest = fixture
+        .at(DOCROOT)
+        .join("cms/administrator/manifests/files/joomla.xml");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    let owner = site::active_app_site(fs, "alice", "example.com")
+        .unwrap()
+        .0
+        .owner;
+    std::fs::write(
+        &manifest,
+        b"<extension><version>5.4.11</version></extension>",
+    )
+    .unwrap();
+    if geteuid().is_root() {
+        chown(&manifest, Some(owner.uid), Some(owner.gid)).unwrap();
+    }
+    let read = || {
+        super::list(
+            &fixture.ops,
+            target.as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            system_domains,
+        )
+    };
+    assert_eq!(
+        read().await.unwrap(),
+        json!([{"app": "joomla", "path": "/cms", "version": "5.4.11"}])
+    );
+
+    std::fs::rename(&manifest, manifest.with_extension("old")).unwrap();
+    symlink(manifest.with_extension("old"), &manifest).unwrap();
+    assert_eq!(
+        read().await.unwrap(),
+        json!([{"app": "joomla", "path": "/cms", "version": null}])
+    );
+
+    assert!(matches!(
+        launch_app(&fixture, "/cms").await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    enable_app_tls(&fixture);
+    assert_eq!(
+        launch_app(&fixture, "/cms").await.unwrap(),
+        json!({"app": "joomla", "https": true})
+    );
+}
+
+async fn launch_app(fixture: &Fixture, path: &str) -> Result<Value, ResponseError> {
+    let params = json!({"site_id": {"user": "alice", "domain": "example.com"}, "path": path});
+    super::login(
+        &fixture.ops,
+        params.as_object().unwrap(),
+        Instant::now() + INSTALL_TIMEOUT,
+        system_domains,
+    )
+    .await
+}
+
+fn enable_app_tls(fixture: &Fixture) {
+    let cert = certificate_dir("example.com");
+    fs::create_dir_all(fixture.at("etc/lpanel/ssl/example.com")).unwrap();
+    for (file, mode) in [("fullchain.pem", 0o644), ("privkey.pem", 0o600)] {
+        fixture
+            .ops
+            .fs
+            .write_atomic(cert.join(file), b"fixture", mode, site::agent_owner())
+            .unwrap();
+    }
+}
+
+fn laravel_project(fixture: &Fixture) -> PathBuf {
+    let app = state::root_install(&fixture.ops.fs, "alice", "example.com")
+        .unwrap()
+        .unwrap();
+    fixture
+        .at(SITE)
+        .join(app_root(app.project.as_deref(), None))
+}
+
+#[tokio::test]
+async fn laravel_login_requires_https_and_falls_back_without_a_login_route() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(false).await.unwrap();
+    assert!(matches!(
+        launch_app(&fixture, "/").await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    assert!(!fixture.runner.calls.lock().unwrap().iter().any(|call| {
+        call.args
+            .iter()
+            .any(|arg| arg == "https://example.com/login")
+    }));
+    enable_app_tls(&fixture);
+    assert_eq!(
+        launch_app(&fixture, "/").await.unwrap(),
+        json!({"app": "laravel", "https": true, "login_path": "/"})
+    );
+    let project = laravel_project(&fixture);
+    fs::create_dir(project.join("routes")).unwrap();
+    fs::write(project.join("routes/has-login"), b"GET /login").unwrap();
+    assert_eq!(
+        launch_app(&fixture, "/").await.unwrap(),
+        json!({
+            "app": "laravel", "https": true, "login_path": "/login"
+        })
+    );
+}
+
+#[tokio::test]
+async fn laravel_update_publishes_dependencies_and_preserves_existing_application_files() {
+    for failure in [
+        Failure::None,
+        Failure::LaravelUpdate,
+        Failure::LaravelStagedBoot,
+        Failure::LaravelLiveBoot,
+    ] {
+        let fixture = Fixture::new(failure);
+        fixture.install_laravel(false).await.unwrap();
+        let project = laravel_project(&fixture);
+        let env = fs::read(project.join(".env")).unwrap();
+        fs::create_dir_all(project.join("storage")).unwrap();
+        let upload = File::create(project.join("storage/large-upload")).unwrap();
+        upload.set_len(300_000_000).unwrap();
+        let result = super::update_target(
+            &fixture.ops,
+            laravel_target(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await;
+        let version = if matches!(failure, Failure::None) {
+            assert_eq!(
+                result.unwrap(),
+                json!({
+                    "app": "laravel", "path": "/", "updated": true, "version": "12.0.2"
+                })
+            );
+            "12.0.2"
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error.code, ErrorCode::CommandFailed));
+            if matches!(
+                failure,
+                Failure::LaravelStagedBoot | Failure::LaravelLiveBoot
+            ) {
+                assert!(error.message.contains("boot"));
+            }
+            "12.0.1"
+        };
+        assert_eq!(laravel_project(&fixture), project);
+        assert_eq!(
+            fs::read(project.join("composer.lock")).unwrap(),
+            format!("lock-{version}").as_bytes()
+        );
+        let (site, _) = site::active_app_site(&fixture.ops.fs, "alice", "example.com").unwrap();
+        assert_eq!(
+            inventory::laravel_version(&File::open(&project).unwrap(), site.owner).as_deref(),
+            Some(version)
+        );
+        assert_eq!(
+            fs::read(project.join("public/index.php")).unwrap(),
+            b"laravel"
+        );
+        assert_eq!(fs::read(project.join(".env")).unwrap(), env);
+        assert_eq!(upload.metadata().unwrap().len(), 300_000_000);
+        assert!(!project.join("storage/framework/down").exists());
+        assert_laravel_manifests(&project, version == "12.0.2");
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+fn laravel_target() -> AppInstallTarget {
+    AppInstallTarget {
+        site_id: wordpress_identity(),
+        path: "/".into(),
+        app: Some(AppUpdateRecipe::Laravel),
+    }
+}
+
+fn assert_laravel_manifests(project: &Path, updated: bool) {
+    let expected: &[u8] = if updated {
+        b"regenerated manifests"
+    } else {
+        b"old manifests"
+    };
+    for name in ["packages.php", "services.php"] {
+        assert_eq!(
+            fs::read(project.join("bootstrap/cache").join(name)).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn laravel_update_drains_queue_before_staging_and_checks_restart_before_commit() {
+    for failure in [
+        Failure::None,
+        Failure::LaravelLiveBoot,
+        Failure::LaravelQueueRestart,
+    ] {
+        let fixture = Fixture::new(failure);
+        fixture.install_laravel(true).await.unwrap();
+        let project = laravel_project(&fixture);
+        let unit = queue::unit("alice", "example.com");
+        let (stopping, wait_for_stop) = oneshot::channel();
+        let (resume, wait_for_resume) = oneshot::channel();
+        *fixture.runner.queue_stop_gate.lock().unwrap() = Some((stopping, wait_for_resume));
+        let while_draining = async {
+            tokio::time::timeout(Duration::from_secs(5), wait_for_stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                fixture
+                    .runner
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .active
+                    .contains_key(&unit)
+            );
+            assert_eq!(
+                fs::read(project.join("composer.lock")).unwrap(),
+                b"lock-12.0.1"
+            );
+            assert_laravel_manifests(&project, false);
+            assert!(project.join("storage/framework/down").is_file());
+            assert!(fixture.ops.fs.lock_configuration().is_ok());
+            assert!(
+                !fixture
+                    .runner
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|cmd| cmd.args.iter().any(|arg| arg == "--update"))
+            );
+            let record = Pending::load(&fixture.ops.fs, "alice").unwrap().unwrap();
+            assert!(!record.committed);
+            assert!(record.laravel_update.unwrap().restart_queue);
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            super::update_target(
+                &fixture.ops,
+                laravel_target(),
+                Instant::now() + INSTALL_TIMEOUT,
+            ),
+            while_draining
+        );
+        let updated = matches!(failure, Failure::None);
+        assert_eq!(result.is_ok(), updated);
+        assert_laravel_manifests(&project, updated);
+        let jobs = fixture.runner.queue.lock().unwrap();
+        assert_eq!(
+            jobs.launches,
+            if matches!(failure, Failure::LaravelQueueRestart) {
+                3
+            } else {
+                2
+            }
+        );
+        assert!(jobs.active.contains_key(&unit));
+        assert!(!project.join("storage/framework/down").exists());
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn laravel_update_refuses_publication_if_the_queue_does_not_stop() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let project = laravel_project(&fixture);
+    fixture.runner.queue.lock().unwrap().stop_fails = true;
+    let error = super::update_target(
+        &fixture.ops,
+        laravel_target(),
+        Instant::now() + INSTALL_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("lpanel-queue-"));
+    assert_eq!(
+        fs::read(project.join("composer.lock")).unwrap(),
+        b"lock-12.0.1"
+    );
+    assert_laravel_manifests(&project, false);
+    assert_eq!(fixture.runner.queue.lock().unwrap().launches, 1);
+    assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn laravel_update_rolls_back_commit_write_errors_after_restarting_the_queue() {
+    for renamed in [false, true] {
+        let fixture = Fixture::new(Failure::None);
+        fixture.install_laravel(true).await.unwrap();
+        let project = laravel_project(&fixture);
+        let runner = fixture.runner.clone();
+        let live = project.clone();
+        let result = laravel::update_target_with_commit(
+            &fixture.ops,
+            laravel_target(),
+            Instant::now() + INSTALL_TIMEOUT,
+            move |record, fs| {
+                assert!(record.committed);
+                assert!(schedule::lock_site_job(fs, "alice", "example.com").is_err());
+                assert_eq!(runner.queue.lock().unwrap().active.len(), 1);
+                assert!(live.join("storage/framework/down").is_file());
+                assert_eq!(
+                    std::fs::read(live.join("composer.lock")).unwrap(),
+                    b"lock-12.0.2"
+                );
+                assert_laravel_manifests(&live, true);
+                if renamed {
+                    record.store(fs).unwrap();
+                }
+                Err(fs_error(io::Error::other("commit write failed")))
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().message.contains("commit write failed"));
+        assert_eq!(
+            fs::read(project.join("composer.lock")).unwrap(),
+            b"lock-12.0.1"
+        );
+        assert_laravel_manifests(&project, false);
+        assert!(!project.join("storage/framework/down").exists());
+        assert_eq!(fixture.runner.queue.lock().unwrap().launches, 3);
+        assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn laravel_update_recovery_restores_an_interrupted_dependency_exchange() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let app = state::root_install(fs, "alice", "example.com")
+        .unwrap()
+        .unwrap();
+    let site = schedule::active_site(fs, &app).unwrap();
+    let project = laravel_project(&fixture);
+    let live = File::open(&project).unwrap();
+    let id = database::new_operation_lock().unwrap();
+    let workspace = Workspace::create(fs, &id, site.owner).unwrap();
+    let payload = workspace.path("payload").unwrap();
+    write_laravel_version(&payload, "12.0.2").unwrap();
+    fs::write(payload.join("composer.lock"), b"lock-12.0.2").unwrap();
+    fs::create_dir_all(payload.join("bootstrap/cache")).unwrap();
+    for name in ["packages.php", "services.php"] {
+        fs::write(
+            payload.join("bootstrap/cache").join(name),
+            b"regenerated manifests",
+        )
+        .unwrap();
+    }
+    let staged_cache = File::open(payload.join("bootstrap/cache")).unwrap();
+    let live_cache = File::open(project.join("bootstrap/cache")).unwrap();
+    // A missing previous file must be removed on rollback.
+    fs::remove_file(project.join("bootstrap/cache/services.php")).unwrap();
+    let staged = workspace.payload().unwrap();
+    let files = ConfigTxn::prepare_app_tree(
+        &staged,
+        &live,
+        vec!["vendor".into(), "composer.lock".into()],
+        false,
+    )
+    .unwrap();
+    Pending {
+        id,
+        site: site.clone(),
+        path: "/".into(),
+        base: None,
+        project: None,
+        database: None,
+        update_database: None,
+        publication: None,
+        laravel_update: Some(laravel::Publication {
+            project: app.project.unwrap(),
+            site: app.site,
+            files: Some(files),
+            maintenance_php: None,
+            manifests: Some(
+                ConfigTxn::prepare_app_tree(
+                    &staged_cache,
+                    &live_cache,
+                    vec!["packages.php".into(), "services.php".into()],
+                    false,
+                )
+                .unwrap(),
+            ),
+            restart_queue: true,
+        }),
+        scope: None,
+        committed: false,
+        transactional: true,
+    }
+    .store(fs)
+    .unwrap();
+    fixture.runner.queue.lock().unwrap().active.clear();
+    crate::fs_root::appinstall::move_update_entry(
+        &staged,
+        &live,
+        std::ffi::OsStr::new("vendor"),
+        true,
+    )
+    .unwrap();
+    for (name, exchange) in [("packages.php", true), ("services.php", false)] {
+        crate::fs_root::appinstall::move_update_entry(
+            &staged_cache,
+            &live_cache,
+            std::ffi::OsStr::new(name),
+            exchange,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory::laravel_version(&live, site.owner).as_deref(),
+        Some("12.0.2")
+    );
+
+    assert!(Pending::laravel_update_pending(fs, "alice", "example.com").unwrap());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+    pending::recover_all(&fixture.ops).await.unwrap();
+    assert_eq!(
+        inventory::laravel_version(&live, site.owner).as_deref(),
+        Some("12.0.1")
+    );
+    assert_eq!(
+        fs::read(project.join("composer.lock")).unwrap(),
+        b"lock-12.0.1"
+    );
+    assert_eq!(
+        fs::read(project.join("bootstrap/cache/packages.php")).unwrap(),
+        b"old manifests"
+    );
+    assert!(!project.join("bootstrap/cache/services.php").exists());
+    assert_eq!(fixture.runner.queue.lock().unwrap().launches, 2);
+    assert!(Pending::load(fs, "alice").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn wordpress_login_lint_failure_revokes_grant_and_removes_published_plugin() {
+    let fixture = Fixture::new(Failure::WordPressLoginLint);
+    fixture
+        .install_wordpress("/blog", &wordpress::InstallEnvironment::default())
+        .await
+        .unwrap();
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    enable_app_tls(&fixture);
+    // An earlier login may already have installed the managed plugin.
+    let directory = fixture.at(DOCROOT).join("blog/wp-content/mu-plugins");
+    fs::create_dir_all(&directory).unwrap();
+    let plugin = directory.join("lpanel-admin-login.php");
+    fs::write(&plugin, include_bytes!("../../recipes/wordpress-login.php")).unwrap();
+    own_like(&plugin, &fixture.at(DOCROOT).join("blog")).unwrap();
+    let failure = launch_app(&fixture, "/blog").await.unwrap_err();
+    assert!(matches!(failure.code, ErrorCode::CommandFailed));
+    assert!(
+        failure
+            .message
+            .contains("validate the WordPress login plugin")
+    );
+    let commands = fixture.runner.calls.lock().unwrap();
+    let issued = commands
+        .iter()
+        .position(|command| {
+            command
+                .stdin_bytes()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+                .is_some_and(|value| value["digest"].is_string() && value["revoke"].is_null())
+        })
+        .unwrap();
+    let linted = commands
+        .iter()
+        .position(|command| command.args.last().is_some_and(|arg| arg == "-l"))
+        .unwrap();
+    let revoked = commands
+        .iter()
+        .position(|command| {
+            command
+                .stdin_bytes()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+                .is_some_and(|value| value["revoke"] == true)
+        })
+        .unwrap();
+    assert!(issued < linted && linted < revoked);
+    assert!(!plugin.exists());
+}
+
+#[tokio::test]
+async fn wordpress_login_does_not_publish_after_grant_failure() {
+    let fixture = Fixture::new(Failure::WordPressLoginGrant);
+    fixture
+        .install_wordpress("/blog", &wordpress::InstallEnvironment::default())
+        .await
+        .unwrap();
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    enable_app_tls(&fixture);
+    assert!(matches!(
+        launch_app(&fixture, "/blog").await.unwrap_err().code,
+        ErrorCode::CommandFailed
+    ));
+    let directory = fixture.at(DOCROOT).join("blog/wp-content/mu-plugins");
+    assert!(directory.is_dir());
+    assert!(!directory.join("lpanel-admin-login.php").exists());
+    assert!(fixture.runner.calls.lock().unwrap().iter().any(|command| {
+        command
+            .stdin_bytes()
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .is_some_and(|value| value["revoke"] == true)
+    }));
+}
+
+#[tokio::test]
+async fn wordpress_login_issues_unique_https_grants_using_only_the_digest_in_its_scope() {
+    let fixture = Fixture::new(Failure::None);
+    fixture
+        .install_wordpress("/blog", &wordpress::InstallEnvironment::default())
+        .await
+        .unwrap();
+    add_php_pool(&fixture.ops.fs, "alice", "8.3");
+    let launch = || launch_app(&fixture, "/blog");
+    assert!(matches!(
+        launch().await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    enable_app_tls(&fixture);
+
+    let issued = launch().await.unwrap();
+    let reissued = launch().await.unwrap();
+    assert_eq!(issued["app"], "wordpress");
+    assert_eq!(issued["https"], true);
+    assert_ne!(issued["token"], reissued["token"]);
+    let plugin = fixture
+        .at(DOCROOT)
+        .join("blog/wp-content/mu-plugins/lpanel-admin-login.php");
+    assert_eq!(
+        fs::read(&plugin).unwrap(),
+        include_bytes!("../../recipes/wordpress-login.php")
+    );
+    assert_eq!(fs::metadata(&plugin).unwrap().mode() & 0o777, 0o644);
+    let token = issued["token"].as_str().unwrap();
+    let expected = HEXLOWER.encode(digest(&SHA256, token.as_bytes()).as_ref());
+    let calls = fixture.runner.calls.lock().unwrap();
+    let granted = calls
+        .iter()
+        .filter(|command| {
+            command
+                .args
+                .last()
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|arg| arg.contains("LPANEL_LOGIN_ISSUED"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(granted.len(), 2);
+    let payload: Value = serde_json::from_slice(granted[0].stdin_bytes().unwrap()).unwrap();
+    assert_eq!(payload["digest"], expected);
+    assert!(!String::from_utf8_lossy(granted[0].stdin_bytes().unwrap()).contains(token));
 }

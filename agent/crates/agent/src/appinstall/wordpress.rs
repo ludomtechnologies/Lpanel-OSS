@@ -433,8 +433,7 @@ impl Update<'_> {
         } else {
             open_directory(&payload, Path::new("wordpress")).map_err(fs_error)?
         };
-        let tree =
-            ConfigTxn::prepare_wordpress_tree(&staged, &live, entries, !core).map_err(fs_error)?;
+        let tree = ConfigTxn::prepare_app_tree(&staged, &live, entries, !core).map_err(fs_error)?;
         let publication = Publication {
             stage: vendor.workspace.id().to_owned(),
             core,

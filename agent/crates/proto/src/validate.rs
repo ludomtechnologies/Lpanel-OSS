@@ -310,6 +310,7 @@ impl AppQueueLimits {
 pub enum AppUpdateRecipe {
     WordPress,
     Joomla,
+    Laravel,
 }
 
 pub fn appinstall_params(
@@ -405,7 +406,9 @@ fn composer_constraint(value: &str) -> Result<(), ResponseError> {
     // Composer checks the constraint grammar. Keep the wire value limited
     // to numeric versions, wildcards and operators.
     if value.len() <= 128
-        && (value == "*" || value.bytes().any(|byte| byte.is_ascii_digit()))
+        && value
+            .bytes()
+            .any(|byte| byte.is_ascii_digit() || b"*xX".contains(&byte))
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || b".*xX^~<>=!| ,-".contains(&byte))
@@ -422,6 +425,33 @@ pub struct AppInstallTarget {
     pub site_id: AppInstallSite,
     pub path: String,
     pub app: Option<AppUpdateRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppInstallSelection {
+    pub site_id: AppInstallSite,
+    pub path: Option<String>,
+}
+
+pub fn appinstall_selection(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+    require_path: bool,
+) -> Result<AppInstallSelection, ResponseError> {
+    let mut input: AppInstallSelection = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid installed app selection"))?;
+    if require_path != input.path.is_some() {
+        return Err(invalid("unexpected installed app path parameter"));
+    }
+    validate_app_site(
+        &mut input.site_id,
+        input.path.as_deref().unwrap_or("/"),
+        passwd,
+        &read_env,
+    )?;
+    Ok(input)
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

@@ -513,8 +513,9 @@ Added in M12–M17:
   Client "Install app" wizard: app, version, path (`/` or a subfolder), admin user and email, password (generated, shown once), with live progress from the job.
   *Done when:* component tests with a mocked API client cover the wizard and progress, including failure and rollback display.
 
-- [ ] **T14.6b Installed apps and admin app settings**
+- [x] **T14.6b Installed apps and admin app settings**
   Client list of installed apps with version, "Update" and "Log in as admin" (WordPress: one-time login link via a small mu-plugin; Joomla and Laravel: a link to the login page). Admin can enable or disable each app and set the default versions.
+  App login requires HTTPS. WordPress writes the grant, lints the mu-plugin with the site's PHP and publishes the plugin atomically. Laravel probes for GET `/login` in HTTP mode and links to the site with a note when the route is absent. Managed Laravel updates stay within the installed framework's major version. The maintenance window drains the managed queue worker before staging. A single journal covers `vendor`, `composer.lock` and `bootstrap/cache`. The updater verifies staged and live HTTP kernel boot, verifies the worker restart and records the commit before reopening the site.
   *Done when:* component and API tests cover update, login-as-admin link (one-time, own sites only) and the admin settings.
 
 ## MH — Hardening before release (follow-ups)
@@ -665,6 +666,10 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+- (from T14.6b review) P3: Laravel update staging copied unrelated uploads under a 256 MiB per-file limit. The update now stages only its dependencies, cache and PHP entrypoints. (resolved in T14.6b)
+- (from T14.6b review) P3: Laravel app settings accepted malformed Composer constraints such as `~>12.0`. Settings now validate numeric release constraints before saving. (resolved in T14.6b)
+- (from T14.6b review-2) P3: Laravel login could miss routes registered only in HTTP mode. Route detection now bootstraps the HTTP kernel in HTTP mode. (resolved in T14.6b)
+- (from T14.6b) P3: Exercise the maintenance window on a provisioned VM with PHP-FPM requests already in flight and a managed queue worker active.
 - (from recipes merge review) P3: database/temporary.rs recover_revocation holds the configuration lock while revoking temporary MariaDB logins (bounded by its deadline, downgrade recovery only); move the SQL work outside the lock.
 - (from T14.4 fix) P3: the manual hosted-config rebuild can prune a stale vhost while its Laravel queue worker stays active; stop the worker in that path.
 

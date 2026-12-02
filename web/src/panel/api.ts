@@ -13,6 +13,19 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },
+    async installedApps(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/apps', { params: { path: { id } }, signal }))
+    },
+    async updateApp(id: number, path: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/apps/update', {
+        params: { path: { id } }, body: { path }, signal,
+      }))
+    },
+    async appLogin(id: number, path: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/apps/login', {
+        params: { path: { id } }, body: { path }, cache: 'no-store', signal,
+      }))
+    },
     async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites', { body, signal }))
     },

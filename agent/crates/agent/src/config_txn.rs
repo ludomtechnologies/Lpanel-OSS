@@ -48,7 +48,7 @@ use crate::{
 };
 
 mod app_tree;
-pub(crate) use app_tree::WordPressTree;
+pub(crate) use app_tree::AppTree;
 mod php_switch;
 pub(crate) mod queue;
 mod rebuild_php;

@@ -22,6 +22,7 @@ use super::{
 const STAGING: &str = "/home/.lpanel-appinstall";
 const PAYLOAD: &str = "payload";
 const RETAINED: &str = ".retained";
+const WORDPRESS_LOGIN_PLUGIN: &str = "lpanel-admin-login.php";
 
 impl FsRoot {
     pub(crate) fn lock_app_schedule(&self, directory: &Path) -> io::Result<Flock<File>> {
@@ -874,6 +875,135 @@ pub(crate) fn open_directory(directory: &File, path: &Path) -> io::Result<File> 
         path
     };
     Ok(open_same_mount(directory, relative.as_os_str())?.into())
+}
+
+pub(crate) fn publish_wordpress_login_plugin(
+    fs: &FsRoot,
+    app: &File,
+    owner: Owner,
+    bytes: &str,
+) -> io::Result<()> {
+    let directory = open_directory(app, Path::new("wp-content/mu-plugins"))?;
+    if owner_of(&directory.metadata()?) != owner {
+        return Err(io::Error::other(
+            "unexpected WordPress plugin directory owner",
+        ));
+    }
+    if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)?.is_some() {
+        if read_app_metadata(
+            &directory,
+            Path::new(WORDPRESS_LOGIN_PLUGIN),
+            owner,
+            bytes.len() as u64,
+        )? == bytes
+        {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unexpected WordPress login plugin",
+        ));
+    }
+
+    // Use the same protected filesystem staging as app installation. The
+    // final rename publishes the exact inode and refuses to replace a site file.
+    let staging = fs.durable_protected_directory(Path::new(STAGING))?;
+    let temporary = tempfile::Builder::new()
+        .prefix("wordpress-login-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(directory_path(&staging))?;
+    let staged = File::open(temporary.path())?;
+    let name = OsStr::new(WORDPRESS_LOGIN_PLUGIN);
+    let mut file = File::create_new(directory_path(&staged).join(name))?;
+    file.write_all(bytes.as_bytes())?;
+    set_attributes(&file, 0o644, owner)?;
+    file.sync_all()?;
+    let identity = Identity::of(&file.metadata()?);
+    rename_noreplace(&staged, name, &directory, name)?;
+    let verified = directory.sync_all().and_then(|()| {
+        if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "WordPress login plugin changed during publication",
+            ))
+        }
+    });
+    if let Err(error) = verified {
+        if current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity) {
+            unlinkat(
+                &directory,
+                WORDPRESS_LOGIN_PLUGIN,
+                UnlinkatFlags::NoRemoveDir,
+            )?;
+            directory.sync_all()?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_wordpress_login_plugin(
+    app: &File,
+    owner: Owner,
+    bytes: &str,
+) -> io::Result<()> {
+    let directory = match open_directory(app, Path::new("wp-content/mu-plugins")) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(identity) = current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? else {
+        return Ok(());
+    };
+    // Never remove a tenant's replacement for the managed plugin.
+    if read_app_metadata(
+        &directory,
+        Path::new(WORDPRESS_LOGIN_PLUGIN),
+        owner,
+        bytes.len() as u64,
+    )
+    .is_ok_and(|contents| contents == bytes)
+        && current_entry(&directory, WORDPRESS_LOGIN_PLUGIN)? == Some(identity)
+    {
+        unlinkat(
+            &directory,
+            WORDPRESS_LOGIN_PLUGIN,
+            UnlinkatFlags::NoRemoveDir,
+        )?;
+        directory.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_app_metadata(
+    directory: &File,
+    path: &Path,
+    owner: Owner,
+    limit: u64,
+) -> io::Result<String> {
+    // Inspect the pinned inode before opening it for reads. An app may put
+    // symlinks, FIFOs, or devices where its version file usually lives.
+    let how = OpenHow::new()
+        .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+        .resolve(
+            ResolveFlag::RESOLVE_BENEATH
+                | ResolveFlag::RESOLVE_NO_SYMLINKS
+                | ResolveFlag::RESOLVE_NO_XDEV,
+        );
+    let file = File::from(openat2(directory, path, how)?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || owner_of(&meta) != owner || meta.nlink() != 1 || meta.len() > limit {
+        return Err(io::Error::other("invalid installed app version file"));
+    }
+    let mut contents = String::new();
+    File::open(directory_path(&file))?
+        .take(limit + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(io::Error::other("installed app version file is too large"));
+    }
+    Ok(contents)
 }
 
 fn recovery_deadline() -> Instant {

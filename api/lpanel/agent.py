@@ -25,6 +25,7 @@ _OPERATION_TIMEOUTS = {
     "site.set_php": 180.0,
 }
 _LARAVEL_INSTALL_TIMEOUT = 515.0
+_LARAVEL_UPDATE_TIMEOUT = 620.0
 _MAX_APP_PROGRESS = 34
 
 
@@ -121,10 +122,12 @@ class AgentClient:
             else self._rpc_timeout_override
         )
         if rpc_timeout is None:
-            if streaming and params is not None and params.get("app") == "laravel":
-                rpc_timeout = _LARAVEL_INSTALL_TIMEOUT
-            else:
-                rpc_timeout = _OPERATION_TIMEOUTS.get(op, self.timeout)
+            rpc_timeout = _OPERATION_TIMEOUTS.get(op, self.timeout)
+            if params is not None and params.get("app") == "laravel":
+                if streaming:
+                    rpc_timeout = _LARAVEL_INSTALL_TIMEOUT
+                elif op == "appinstall.update":
+                    rpc_timeout = _LARAVEL_UPDATE_TIMEOUT
 
         request_id = uuid4().hex
         try:

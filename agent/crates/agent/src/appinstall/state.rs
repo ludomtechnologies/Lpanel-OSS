@@ -266,8 +266,9 @@ pub(crate) fn stage_site_removal(
 ) -> Result<(), ResponseError> {
     if let Some(record) = super::Pending::load(fs, user)?
         && record.site.domain == domain
-        && (record.publication.is_some() || record.update_database.is_some())
-        && !record.committed
+        && (record.laravel_update.is_some()
+            || (!record.committed
+                && (record.publication.is_some() || record.update_database.is_some())))
     {
         return Err(ResponseError::new(
             ErrorCode::Conflict,

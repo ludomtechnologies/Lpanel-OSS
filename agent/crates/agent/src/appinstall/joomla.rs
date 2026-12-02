@@ -67,6 +67,12 @@ async fn update_install(
         .await
         .map_err(|_| timed_out())?;
     if let Some(record) = Pending::load(fs, user)? {
+        if record.laravel_update.is_some() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "Laravel update recovery is pending",
+            ));
+        }
         record.recover(ops, deadline).await?;
     }
     let guard = ConfigGuard::acquire(fs, ops.runner.as_ref(), deadline, &ops.recovery)
@@ -98,6 +104,7 @@ async fn update_install(
         database: None,
         update_database: None,
         publication: None,
+        laravel_update: None,
         scope: None,
         committed: false,
         transactional: true,

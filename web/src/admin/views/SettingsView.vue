@@ -6,6 +6,7 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
+import QuickAppSettings from './QuickAppSettings.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -89,6 +90,7 @@ async function reloadSettings() {
         <p>{{ settings.smtp_sender ?? 'No sender configured.' }}</p>
         <p>Set <code>LPANEL_SMTP_FROM</code> in <code>/etc/lpanel/lpanel.conf</code> and restart <code>lpanel-api</code> to change the sender.</p>
       </section>
+      <QuickAppSettings />
     </div>
   </section>
 </template>

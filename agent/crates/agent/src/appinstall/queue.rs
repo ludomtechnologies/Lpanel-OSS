@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::{
-    fs_error, invalid_recipe, laravel,
+    Pending, fs_error, invalid_recipe, laravel,
     schedule::{laravel_units, lock_account_launches},
     state::{self, Installed},
 };
@@ -21,12 +21,22 @@ pub(super) fn unit(user: &str, domain: &str) -> String {
     format!("lpanel-queue-{}.service", state::site_key(user, domain))
 }
 
-fn unit_exists(fs: &FsRoot, unit: &str) -> Result<bool, ResponseError> {
+pub(super) fn unit_exists(fs: &FsRoot, unit: &str) -> Result<bool, ResponseError> {
     match fs.open_trusted_file(&queue::unit_path(unit), 0o022) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(fs_error(error)),
     }
+}
+
+fn check_update_pending(fs: &FsRoot, user: &str, domain: &str) -> Result<(), ResponseError> {
+    if Pending::laravel_update_pending(fs, user, domain)? {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Laravel update recovery is pending",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn stage_removal(
@@ -121,6 +131,12 @@ pub(crate) fn stage_account_workers(
     stop: bool,
     php_version: Option<String>,
 ) -> Result<bool, ResponseError> {
+    if Pending::load(fs, user)?.is_some_and(|record| record.laravel_update.is_some()) {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Laravel update recovery is pending",
+        ));
+    }
     let mut changed = false;
     for app in account_manifests(fs, Some(user))? {
         if stop {
@@ -128,6 +144,7 @@ pub(crate) fn stage_account_workers(
         } else if app.queue_limits.is_some()
             && (php_version.is_some() || !unit_exists(fs, &unit(user, &app.domain))?)
         {
+            check_update_pending(fs, user, &app.domain)?;
             let (owner, _) = ready_account(fs, user)?;
             let site = SiteDocroot {
                 user: user.to_owned(),
@@ -174,6 +191,7 @@ pub(super) async fn set_worker_with_env(
         let guard = ConfigGuard::acquire(fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)?;
+        check_update_pending(fs, user, domain)?;
         let mut app = state::root_install(fs, user, domain)?
             .filter(is_laravel)
             .ok_or_else(|| {
@@ -247,6 +265,10 @@ pub(crate) async fn restore_workers(ops: &Operations) {
             let guard = ConfigGuard::acquire(fs, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
                 .map_err(config_error)?;
+            if Pending::laravel_update_pending(fs, user, domain)? {
+                // Update recovery restores the worker after settling its files.
+                return Ok(());
+            }
             let Ok((site, _)) = site::active_app_site(fs, user, domain) else {
                 return Ok(());
             };

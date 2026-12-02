@@ -223,6 +223,39 @@ pub(super) async fn ready(
     Ok(true)
 }
 
+// The caller holds the site launch lock. A completed guard can remain until
+// the next scheduler pass, so inspect its unit without trying to reap it.
+pub(in crate::appinstall) async fn idle_for_update(
+    ops: &Operations,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<bool, ResponseError> {
+    let key = state::site_key(user, domain);
+    for kind in [Kind::Schedule, Kind::Queue] {
+        for guard in account_guards(&ops.fs, kind, user)? {
+            if guard.key == key {
+                match ops.fs.open_trusted_file(&guard.gate(), 0o077) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(fs_error(error)),
+                    Ok(_) => return Ok(false),
+                }
+                if !matches!(
+                    timeout_at(
+                        deadline,
+                        transient_service_state(ops.runner.as_ref(), &guard.unit)
+                    )
+                    .await,
+                    Ok(Some(ServiceState::Inactive | ServiceState::Failed))
+                ) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) struct Job<'a> {
     pub site: &'a SiteDocroot,
     pub workdir: &'a Path,
