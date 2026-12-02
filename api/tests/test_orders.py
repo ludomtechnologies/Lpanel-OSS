@@ -262,7 +262,7 @@ def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> N
         response = landing.post(SIGNUP, json=data, headers=headers)
         assert response.status_code == 202 and response.content == b""
 
-    assert admin.get(ORDERS).json() == []
+    assert admin.get(ORDERS).json()["items"] == []
     with Session(app.state.db) as db:
         assert db.scalars(select(User).where(User.role == "client")).all() == []
         pending = db.scalars(select(PendingSignup)).one()
@@ -289,7 +289,7 @@ def test_signup_validation_duplicate_and_admin_rejection(panel: TYPE_PANEL) -> N
     app.state.license.dev = True
     assert redeem(client, csrf, replacement).status_code == 204
     assert redeem(client, csrf, replacement).status_code == 400
-    (order,) = admin.get(ORDERS).json()
+    (order,) = admin.get(ORDERS).json()["items"]
     path = f"{ORDERS}/{order['id']}"
     decision = {"revision": order["revision"]}
     assert order["status"] == "pending" and order["primary_domain"] == DOMAIN
@@ -382,7 +382,7 @@ def test_verified_client_can_replace_an_order_from_the_panel(
         == 200
     )
     csrf = {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
-    (initial,) = admin.get(ORDERS).json()
+    (initial,) = admin.get(ORDERS).json()["items"]
     options_path = "/api/client/upgrade-options"
     order_path = "/api/client/orders/replacement"
     assert (
@@ -407,7 +407,7 @@ def test_verified_client_can_replace_an_order_from_the_panel(
             ).status_code
             == 204
         )
-    (previous,) = admin.get(ORDERS).json()
+    (previous,) = admin.get(ORDERS).json()["items"]
     options = client.get(options_path).json()
     assert options["accounts"] == []
     replacement = options["replacement"]
@@ -431,7 +431,7 @@ def test_verified_client_can_replace_an_order_from_the_panel(
                 order_path, json=body | {"primary_domain": domain}, headers=csrf
             )
             assert conflict.status_code == 409 and conflict.json()["detail"] == reason
-        assert admin.get(ORDERS).json() == [previous]
+        assert admin.get(ORDERS).json()["items"] == [previous]
     else:
         assert (
             client.post(
@@ -463,7 +463,7 @@ def test_verified_client_can_replace_an_order_from_the_panel(
         client.get(options_path).json()["replacement"]["pending_order_id"]
         == new_order.json()["id"]
     )
-    resubmitted, original = admin.get(ORDERS).json()
+    resubmitted, original = admin.get(ORDERS).json()["items"]
     assert original["status"] == status
     if status == "failed":
         assert original["retry_mode"] is None
@@ -561,7 +561,7 @@ def test_confirmation_requires_saved_plan_terms(
     )
     failure = redeem(client, csrf, token)
     assert failure.status_code == 409 and "Sign up again" in failure.text
-    assert admin.get(ORDERS).json() == []
+    assert admin.get(ORDERS).json()["items"] == []
     with Session(app.state.db) as db:
         assert db.scalars(select(User).where(User.role == "client")).all() == []
 
@@ -649,7 +649,7 @@ def test_signup_serializes_token_consumption_before_hashing(
 
     assert asyncio.run(race()) == [204, 400]
     assert passwords == [OWNER_PASSWORD]
-    (order,) = admin.get(ORDERS).json()
+    (order,) = admin.get(ORDERS).json()["items"]
     assert order["confirmed_at"]
 
 
@@ -714,7 +714,7 @@ def test_order_decision_requires_reviewed_revision(
 ) -> None:
     app, landing, admin = panel
     order_id = seed_legacy_order(app, verified=True)
-    (before,) = admin.get(ORDERS).json()
+    (before,) = admin.get(ORDERS).json()["items"]
     assert before["confirmed_at"] is None
     replacement = SIGNUP_DATA | {"primary_domain": "replacement.example.net"}
     assert (
@@ -735,7 +735,7 @@ def test_order_decision_requires_reviewed_revision(
     assert admin.post(path, json={}).status_code == 422
     stale = admin.post(path, json={"revision": before["revision"]})
     assert stale.status_code == 409 and "review it again" in stale.text
-    (reviewed,) = admin.get(ORDERS).json()
+    (reviewed,) = admin.get(ORDERS).json()["items"]
     assert reviewed["status"] == "pending" and reviewed["confirmed_at"]
     assert reviewed["revision"] != before["revision"]
     assert reviewed["primary_domain"] == replacement["primary_domain"]
@@ -872,7 +872,7 @@ def test_generic_mailbox_verification_cannot_confirm_signup(panel: TYPE_PANEL) -
     )
     assert redeem(client, csrf, generic, signup=False).status_code == 204
     assert redeem(client, csrf, signup).status_code == 400
-    (pending,) = admin.get(ORDERS).json()
+    (pending,) = admin.get(ORDERS).json()["items"]
     assert pending["confirmed_at"] is None
     assert (
         admin.post(
@@ -951,7 +951,7 @@ def test_migration_discards_unverified_reservations_and_preserves_verified_histo
         )
     else:
         assert redeem(client, csrf, token).status_code == 204
-    (confirmed,) = admin.get(ORDERS).json()
+    (confirmed,) = admin.get(ORDERS).json()["items"]
     assert confirmed["confirmed_at"] is not None
 
 
@@ -967,7 +967,7 @@ def test_plan_deletion_preserves_rejected_order_terms(panel: TYPE_PANEL) -> None
     (token,) = verification_tokens(app)
     client, csrf = confirmation_client(app)
     assert redeem(client, csrf, token).status_code == 204
-    (pending,) = admin.get(ORDERS).json()
+    (pending,) = admin.get(ORDERS).json()["items"]
     path = f"/api/admin/plans/{pending['plan_id']}"
     assert (
         admin.patch(path, json={"name": "New name", "disk_mb": 250}).status_code == 200
@@ -979,10 +979,10 @@ def test_plan_deletion_preserves_rejected_order_terms(panel: TYPE_PANEL) -> None
         ).status_code
         == 204
     )
-    (rejected,) = admin.get(ORDERS).json()
+    (rejected,) = admin.get(ORDERS).json()["items"]
     assert admin.delete(path).status_code == 204
     assert landing.get("/api/public/plans/starter").status_code == 404
-    (detached,) = admin.get(ORDERS).json()
+    (detached,) = admin.get(ORDERS).json()["items"]
     assert detached["plan_id"] is None
     assert detached["plan_snapshot"] == rejected["plan_snapshot"]
     assert detached["plan_snapshot"]["id"] == pending["plan_id"]
@@ -1007,14 +1007,16 @@ def test_migration_preserves_legacy_order_when_plan_is_deleted(
             (status, order_id),
         )
     migrate(app.state.settings.db_url)
-    (order,) = admin.get(ORDERS).json()
+    (order,) = admin.get(ORDERS).json()["items"]
     assert order["id"] == order_id and order["status"] == status
     assert order["revision"] == 7 and order["confirmed_at"] is None
     assert order["plan_snapshot"]["slug"] == "starter"
     plan_id = order["plan_id"]
     assert order["plan_snapshot"]["id"] == plan_id
     assert admin.delete(f"/api/admin/plans/{plan_id}").status_code == 204
-    assert admin.get(ORDERS).json() == [order | {"plan_id": None, "revision": 8}]
+    assert admin.get(ORDERS).json()["items"] == [
+        order | {"plan_id": None, "revision": 8}
+    ]
     stale = admin.post(f"{ORDERS}/{order_id}/reject", json={"revision": 7})
     assert stale.status_code == 409 and "review it again" in stale.text
 
@@ -1034,7 +1036,7 @@ def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(
     (initial_token,) = verification_tokens(app)
     client, csrf = confirmation_client(app)
     assert redeem(client, csrf, initial_token).status_code == 204
-    (first,) = admin.get(ORDERS).json()
+    (first,) = admin.get(ORDERS).json()["items"]
     assert (
         admin.post(
             f"{ORDERS}/{first['id']}/reject",
@@ -1042,7 +1044,7 @@ def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(
         ).status_code
         == 204
     )
-    (rejected,) = admin.get(ORDERS).json()
+    (rejected,) = admin.get(ORDERS).json()["items"]
     with Session(app.state.db) as db:
         user = db.get_one(User, rejected["user_id"])
         original_credentials = (user.password_hash, user.email_verified_at)
@@ -1052,7 +1054,7 @@ def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(
     }
     assert landing.post(SIGNUP, json=replacement, headers=headers).status_code == 202
     _, token = verification_tokens(app)
-    assert admin.get(ORDERS).json() == [rejected]
+    assert admin.get(ORDERS).json()["items"] == [rejected]
     assert redeem(client, csrf, token).status_code == 400
     preview = client.post(SIGNUP_DETAILS, json={"token": token}, headers=csrf)
     assert preview.json()["confirm_only"] is True
@@ -1071,7 +1073,7 @@ def test_rejected_order_allows_verified_mailbox_to_confirm_a_replacement(
         ).status_code
         == 400
     )
-    confirmed, history = admin.get(ORDERS).json()
+    confirmed, history = admin.get(ORDERS).json()["items"]
     assert history == rejected
     assert confirmed["user_id"] == history["user_id"] and confirmed["confirmed_at"]
     assert confirmed["primary_domain"] == replacement["primary_domain"]
@@ -1096,7 +1098,7 @@ def approve(panel: TYPE_PANEL) -> tuple[int, int, str]:
         order_id = db.scalars(select(Order.id)).one()
     path = f"{ORDERS}/{order_id}/approve"
     decision = {
-        "revision": admin.get(ORDERS).json()[0]["revision"],
+        "revision": admin.get(ORDERS).json()["items"][0]["revision"],
         "admin_note": "Approved",
     }
     app.state.license.dev = False
@@ -1182,7 +1184,7 @@ def test_admin_can_resolve_a_failed_preflight(
     assert failed["status"] == "failed"
     assert failed["error"] == "Domain or alias is already in use."
     assert fake_agent.calls == []
-    (order,) = admin.get(ORDERS).json()
+    (order,) = admin.get(ORDERS).json()["items"]
     assert order["retry_mode"] == "edit"
     path = f"{ORDERS}/{order_id}"
     decision = {"revision": order["revision"], "admin_note": "Reviewed after failure"}
@@ -1213,7 +1215,7 @@ def test_admin_can_resolve_a_failed_preflight(
         f"{path}/approve", json=decision | {"primary_domain": "reserved.example.org"}
     )
     assert blocked.status_code == 409 and blocked.json()["detail"] == failed["error"]
-    assert admin.get(ORDERS).json() == [order]
+    assert admin.get(ORDERS).json()["items"] == [order]
     corrected = "corrected.example.net"
     stale = admin.post(
         f"{path}/approve",
@@ -1221,7 +1223,7 @@ def test_admin_can_resolve_a_failed_preflight(
         | {"revision": order["revision"] - 1, "primary_domain": corrected},
     )
     assert stale.status_code == 409 and "This order changed." in stale.json()["detail"]
-    assert admin.get(ORDERS).json() == [order]
+    assert admin.get(ORDERS).json()["items"] == [order]
     response = admin.post(
         f"{path}/approve", json=decision | {"primary_domain": corrected.upper()}
     )
@@ -1378,7 +1380,10 @@ def test_approval_worker(
                 and site_row.id == job["result"]["site_id"]
             )
             assert notices == ["verify_email", "order_approved"]
-        assert admin.get(ORDERS).json()[0]["provision_error"] == order.provision_error
+        assert (
+            admin.get(ORDERS).json()["items"][0]["provision_error"]
+            == order.provision_error
+        )
 
 
 @pytest.mark.parametrize("receipt", ["current", "foreign_key", "result"])
@@ -1439,7 +1444,7 @@ def test_upgrade_waits_for_original_order_to_finish_provisioning(
         headers=csrf,
     )
     assert submitted.status_code == 201, submitted.text
-    upgrade, original = admin.get(ORDERS).json()
+    upgrade, original = admin.get(ORDERS).json()["items"]
     assert upgrade["id"] == submitted.json()["id"] and original["id"] == order_id
     path = f"{ORDERS}/{upgrade['id']}/approve"
     decision = {"revision": upgrade["revision"]}
@@ -1589,7 +1594,7 @@ def test_retry_provisioning(
                 fake_agent.queue_result(docroot)
 
             path = f"{ORDERS}/{order_id}/approve"
-            (order_view,) = admin.get(ORDERS).json()
+            (order_view,) = admin.get(ORDERS).json()["items"]
             decision = {"revision": order_view["revision"]}
             if failure == "account_connect":
                 assert order_view["retry_mode"] == "edit"
@@ -1718,7 +1723,7 @@ def test_interrupted_approval(panel: TYPE_PANEL, finished_site: bool) -> None:
         ("ok", "provisioned") if finished_site else ("failed", "failed")
     )
     assert job_view["status"] == expected_job
-    assert admin.get(ORDERS).json()[0]["status"] == expected_order
+    assert admin.get(ORDERS).json()["items"][0]["status"] == expected_order
     with Session(app.state.db) as db:
         templates = db.scalars(
             select(OutboxEmail.template).order_by(OutboxEmail.id)

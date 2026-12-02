@@ -68,6 +68,10 @@ cat >"$test_root/bin/systemd-notify" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$*" == --ready ]]
+if [[ ! -p "$UPDATE_TEST_ROOT/update.live" || ! /proc/$PPID/fd/6 -ef "$UPDATE_TEST_ROOT/update.live" ]]; then
+  echo "updater notified systemd without holding the liveness FIFO open" >&2
+  exit 1
+fi
 if flock -n "$UPDATE_TEST_ROOT/update.lock" true; then
   echo "updater notified systemd without holding the lock" >&2
   exit 1
@@ -85,6 +89,7 @@ printf 'preserve this file\n' >"$test_root/protected"
 ln -s "$test_root/protected" "$status"
 UPDATE_TEST_CHECK_AUTH=yes GITHUB_TOKEN=sample-updater-token bash "$test_root/update" --check
 [[ ! -L "$status" && "$(stat -c '%a' "$status")" == 644 ]]
+[[ -p "$test_root/update.live" && "$(stat -c '%a' "$test_root/update.live")" == 644 ]]
 [[ "$(cat "$test_root/protected")" == 'preserve this file' ]]
 jq -e '.state == "up_to_date" and .current == "1.2.3"' "$status" >/dev/null
 

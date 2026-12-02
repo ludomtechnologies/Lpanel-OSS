@@ -20,7 +20,14 @@ def test_ssl_renew_reports_agent_results(
     status: str,
     exit_code: int,
 ) -> None:
-    monkeypatch.setenv("LPANEL_AGENT_SOCKET", str(fake_agent.socket_path))
+    config = fake_agent.socket_path.with_name("etc")
+    config.mkdir()
+    (config / "lpanel.conf").write_text("LPANEL_AGENT_SOCKET=/missing/agent.sock\n")
+    (config / "secrets.env").write_text(
+        f'LPANEL_AGENT_SOCKET="{fake_agent.socket_path}"\n'
+    )
+    monkeypatch.setattr(cli, "_PANEL_CONFIG_DIR", config)
+    monkeypatch.setenv("LPANEL_AGENT_SOCKET", "/also/missing/agent.sock")
     monkeypatch.setenv("LPANEL_LICENSE_DEV", "0")
     monkeypatch.setenv(
         "LPANEL_LICENSE_TOKEN_FILE",

@@ -5,8 +5,10 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 
-from lpanel.models import User
+from lpanel.models import Order, User
+from lpanel.routers.admin.pagination import BeforeId, Page, page_rows
 from lpanel.routers.admin.sites import site_errors
 from lpanel.routers.dependencies import (
     Db,
@@ -69,13 +71,14 @@ def order_errors() -> Iterator[None]:
 
 
 @router.get("")
-def list_orders(db: Db) -> list[OrderView]:
+def list_orders(db: Db, before_id: BeforeId | None = None) -> Page[OrderView]:
+    page, cursor = page_rows(db, select(Order), Order.id, before_id)
     result = []
-    for order in orders.list_orders(db):
+    for order in page:
         view = OrderView.model_validate(order)
         view.retry_mode = orders.failed_retry_mode(db, order)
         result.append(view)
-    return result
+    return Page[OrderView](items=result, next_cursor=cursor)
 
 
 @router.post(

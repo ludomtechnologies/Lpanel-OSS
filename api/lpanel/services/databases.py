@@ -416,12 +416,15 @@ def set_password(
     password: str | None,
     user_id: int,
     ip: str,
+    owner_user_id: int | None = None,
 ) -> tuple[Database, str | None]:
     _check_password(password)
     generated = password is None
     if generated:
         password = secrets.token_urlsafe(32)
-    with _lock_database(db, database_path, database_id) as account_id:
+    with _lock_database(
+        db, database_path, database_id, owner_user_id=owner_user_id
+    ) as account_id:
         with write_transaction(db):
             database = get(db, database_id)
             account = accounts.get(db, account_id)
@@ -429,6 +432,8 @@ def set_password(
             username = account.username
             previous = database.pending_operation
             _record_operation(database, "set_password", agent)
+            if owner_user_id is not None:
+                client_budgets.reserve(db, account_id, "databases")
             _audit(db, database, "set_password_requested", user_id, ip)
 
         _apply(

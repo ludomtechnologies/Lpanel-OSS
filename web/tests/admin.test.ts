@@ -161,7 +161,7 @@ test('admin settings guard stale saves and the license view follows the current 
   expect(root.content).not.toContain('License status refresh failed.')
 })
 
-test('a reordered plan list is saved through CSRF-protected plan updates', async () => {
+test('a reordered plan list is saved with one CSRF-protected request', async () => {
   const starter: AdminSchema['AdminPlanView'] = {
     id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
     period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
@@ -172,9 +172,7 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   const fetchMock = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json([starter, plus]))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-    .mockResolvedValueOnce(Response.json(saved[0]))
-    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-    .mockResolvedValueOnce(Response.json(saved[1]))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
     .mockResolvedValueOnce(Response.json(saved))
   const app = renderer.createApp(PlansView)
   app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
@@ -194,14 +192,11 @@ test('a reordered plan list is saved through CSRF-protected plan updates', async
   const requests = fetchMock.mock.calls.map(([request]) => request as Request)
   expect(requests.map(({ method, url }) => [method, new URL(url).pathname])).toEqual([
     ['GET', '/api/admin/plans'],
-    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/2'],
-    ['GET', '/api/auth/csrf'], ['PATCH', '/api/admin/plans/1'],
+    ['GET', '/api/auth/csrf'], ['PUT', '/api/admin/plans/reorder'],
     ['GET', '/api/admin/plans'],
   ])
-  for (const [sortOrder, patch] of requests.filter(({ method }) => method === 'PATCH').entries()) {
-    expect(patch.headers.get('X-CSRF-Token')).toBe('admin-token')
-    expect(await patch.json()).toEqual({ sort_order: sortOrder })
-  }
+  expect(requests[2].headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await requests[2].json()).toEqual({ expected_ids: [1, 2], ids: [2, 1] })
 })
 
 test('database password reset uses only the one-time response and skips the cache', async () => {
@@ -241,10 +236,10 @@ test.each([
     ? Response.json({ job_id: '9223372036854775807' }, { status: statusCode })
     : new Response(null, { status: statusCode })
   const fetchMock = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([order]))
+    .mockResolvedValueOnce(Response.json({ items: [order], next_cursor: null }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(decisionResponse)
-    .mockResolvedValueOnce(Response.json([nextOrder]))
+    .mockResolvedValueOnce(Response.json({ items: [nextOrder], next_cursor: null }))
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -297,10 +292,10 @@ test('a stale order decision refreshes the details and requires a new review', a
     plan_snapshot: { ...order.plan_snapshot, id: 3, slug: 'pro', name: 'Pro' },
   }
   const fetchMock = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([order]))
+    .mockResolvedValueOnce(Response.json({ items: [order], next_cursor: null }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(Response.json({ detail: 'This order changed. Refresh and review it again.' }, { status: 409 }))
-    .mockResolvedValueOnce(Response.json([latest]))
+    .mockResolvedValueOnce(Response.json({ items: [latest], next_cursor: null }))
 
   const app = renderer.createApp(OrdersView)
   app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
@@ -378,13 +373,13 @@ test.each([false, true])('a failed order can be edited for retry with the review
   const latest = stale ? { ...failed, revision: 2, primary_domain: 'updated.example.test' } : failed
   const conflict = stale ? 'This order changed. Refresh and review it again.' : 'Domain or alias is already in use.'
   const fetchMock = vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([failed]))
+    .mockResolvedValueOnce(Response.json({ items: [failed], next_cursor: null }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(Response.json({ detail: conflict }, { status: 409 }))
-    .mockResolvedValueOnce(Response.json([latest]))
+    .mockResolvedValueOnce(Response.json({ items: [latest], next_cursor: null }))
     .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
     .mockResolvedValueOnce(new Response(null, { status: 204 }))
-    .mockResolvedValueOnce(Response.json([{ ...latest, status: 'rejected', retry_mode: null }]))
+    .mockResolvedValueOnce(Response.json({ items: [{ ...latest, status: 'rejected', retry_mode: null }], next_cursor: null }))
   const pinia = createPinia()
   const toast = useToasts(pinia)
   const app = renderer.createApp(OrdersView)

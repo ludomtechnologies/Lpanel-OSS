@@ -25,6 +25,7 @@ from lpanel.services.audit import audit
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
+UPDATER_LOCK = Path("/run/lpanel-update.lock")
 _UPDATE_STATUS_MAX_BYTES = 64 * 1024
 _UPDATER_UID = 0
 _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
@@ -107,6 +108,7 @@ class Updates(BaseModel):
     current_version: str
     status: UpdateStatus | None
     manual_status: ManualUpdateStatus | None
+    updater_running: bool | None
 
 
 class UpdateCheck(BaseModel):
@@ -122,15 +124,59 @@ class UpdateApply(BaseModel):
 def read_updates() -> Updates:
     return Updates(
         current_version=release_version(),
-        status=read_update_status(UPDATE_STATUS_FILE, UpdateStatus),
+        status=read_update_status(
+            UPDATE_STATUS_FILE, UpdateStatus, require_updater_owner=True
+        ),
         manual_status=read_update_status(
             MANUAL_UPDATE_STATUS_FILE, ManualUpdateStatus, require_updater_owner=True
         ),
+        updater_running=updater_running(),
     )
 
 
+def updater_running() -> bool | None:
+    try:
+        with open(
+            UPDATER_LOCK.with_suffix(".live"),
+            "rb",
+            buffering=0,
+            opener=lambda path, flags: os.open(
+                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK
+            ),
+        ) as signal:
+            fd = signal.fileno()
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISFIFO(info.st_mode)
+                or info.st_uid != _UPDATER_UID
+                or info.st_mode & 0o022
+            ):
+                return None
+            # The updater holds an empty FIFO open for writing. An empty read
+            # returns EOF when the last writer exits and EAGAIN while one lives.
+            try:
+                return False if os.read(fd, 1) == b"" else None
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        # An older updater can still hold the lock during a release switch.
+        try:
+            UPDATER_LOCK.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return None
+
+
 def read_update_status[T: UpdateStatus](
-    path: Path, status_type: type[T], *, require_updater_owner: bool = False
+    path: Path,
+    status_type: type[T],
+    *,
+    require_updater_owner: bool = False,
+    raise_unreadable: bool = False,
 ) -> T | None:
     try:
         # The API owns the parent directory. Open only a regular status file,
@@ -156,6 +202,8 @@ def read_update_status[T: UpdateStatus](
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
+        if raise_unreadable:
+            raise ValueError("Updater status is unreadable.") from None
         logger.warning("Could not read updater status from %s.", path)
     return None
 

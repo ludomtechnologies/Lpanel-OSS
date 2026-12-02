@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -65,6 +65,9 @@ class ClientSslJob(BaseModel):
     pending: bool
 
 
+SiteAction = Literal["create", "delete", "set_php", "set_aliases"]
+
+
 class SiteView(BaseModel):
     id: int
     account_id: int
@@ -72,8 +75,10 @@ class SiteView(BaseModel):
     aliases: list[str]
     php_version: str
     ssl_enabled: bool
+    pending_action: SiteAction | None
     certificate_expires_at: datetime | None
     ssl_job: ClientSslJob | None = None
+    ssl_pending: bool = False
 
     @classmethod
     def from_site(
@@ -81,6 +86,7 @@ class SiteView(BaseModel):
         site: Site,
         expires_at: datetime | None = None,
         ssl_job: Job | None = None,
+        ssl_pending: bool = False,
     ) -> "SiteView":
         return cls(
             id=site.id,
@@ -89,9 +95,11 @@ class SiteView(BaseModel):
             aliases=site.aliases,
             php_version=site.php_version,
             ssl_enabled=site.ssl_enabled,
+            pending_action=cast(SiteAction | None, site.pending_action),
             certificate_expires_at=expires_at.replace(tzinfo=UTC)
             if expires_at
             else None,
+            ssl_pending=ssl_pending,
             ssl_job=ClientSslJob(
                 id=str(ssl_job.id), pending=ssl_job.status in ssl.PENDING_STATUSES
             )
@@ -107,6 +115,8 @@ class ClientDatabaseView(BaseModel):
     db_user: str
     account_username: str
     phpmyadmin_available: bool
+    pending_action: databases.Action | None
+    password_reset_required: bool
 
 
 class ClientSiteCreate(BaseModel):
@@ -163,7 +173,7 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(
-        select(Site, Certificate.expires_at, Job)
+        select(Site, Certificate.expires_at, Job, ssl.site_has_pending_job())
         .select_from(Site)
         .join(Account, Account.id == Site.account_id)
         .outerjoin(Certificate)
@@ -171,7 +181,10 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
         .where(Account.owner_user_id == user.id)
         .order_by(Site.id)
     )
-    return [SiteView.from_site(site, expires_at, job) for site, expires_at, job in rows]
+    return [
+        SiteView.from_site(site, expires_at, job, pending)
+        for site, expires_at, job, pending in rows
+    ]
 
 
 @router.get("/databases")
@@ -190,6 +203,8 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
             name=database.name,
             db_user=database.db_user,
             account_username=account.username,
+            pending_action=cast(databases.Action | None, database.pending_action),
+            password_reset_required=database.password_reset_required,
             phpmyadmin_available=(
                 available
                 and account.status == "active"
@@ -201,13 +216,10 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
     ]
 
 
-def require_owned_account_for_creation(
-    request: Request, db: Db, account_id: int, owner_user_id: int
-) -> None:
+def require_owned_account(db: Db, account_id: int, owner_user_id: int) -> None:
     # Respond with 404 for foreign accounts even when provisioning is restricted.
     with db.begin():
         accounts.get(db, account_id, owner_user_id=owner_user_id)
-    require_license_active(request)
 
 
 @router.post(
@@ -228,7 +240,7 @@ def create_site(
     database_path: DatabasePath,
 ) -> SiteView:
     with site_errors(), client_budget_errors():
-        require_owned_account_for_creation(request, db, data.account_id, user.id)
+        require_owned_account(db, data.account_id, user.id)
         site = sites.create(
             db,
             agent,
@@ -241,6 +253,7 @@ def create_site(
             user_id=user.id,
             ip=client_ip(request),
             owner_user_id=user.id,
+            authorize_creation=lambda: require_license_active(request),
         )
         return SiteView.from_site(site)
 
@@ -308,7 +321,8 @@ def create_database(
     database_path: DatabasePath,
 ) -> DatabaseCredential:
     with database_errors(), client_budget_errors():
-        require_owned_account_for_creation(request, db, data.account_id, user.id)
+        require_owned_account(db, data.account_id, user.id)
+        require_license_active(request)
         _, password = databases.create(
             db,
             agent,
@@ -346,6 +360,32 @@ def delete_database(
             owner_user_id=user.id,
         )
     return Response(status_code=204)
+
+
+@router.post("/databases/{id}/reset-password", responses={429: RATE_LIMITED})
+def reset_database_password(
+    id: DatabaseId,
+    request: Request,
+    response: Response,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> DatabaseCredential:
+    with database_errors(), client_budget_errors():
+        _, password = databases.set_password(
+            db,
+            agent,
+            id,
+            database_path=database_path,
+            password=None,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+        )
+        assert password is not None
+    response.headers["Cache-Control"] = "no-store"
+    return DatabaseCredential(password=password)
 
 
 @router.post(

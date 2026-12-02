@@ -12,12 +12,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.types import Message, Scope
 
+from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config
 from lpanel.main import create_app
 from lpanel.middleware import ACCOUNT_BODY_LIMIT
 from lpanel.models import (
     Account,
+    AccountIdSequence,
     AuditLog,
     Database,
     Job,
@@ -134,6 +136,22 @@ def test_restricted_license_blocks_accounts_creation(
     assert fake_agent.calls == []
 
 
+def test_account_id_exhaustion_never_provisions_unix_account(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.get_one(AccountIdSequence, 1).last_id = 2**63 - 1
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(ACCOUNTS, json=ACCOUNT)
+            assert response.status_code == 409, response.text
+            assert "No more account IDs" in response.json()["detail"]
+
+    asyncio.run(exercise())
+    assert not fake_agent.calls
+
+
 def test_account_lifecycle(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
@@ -245,6 +263,30 @@ def test_agent_failure_keeps_audit_intent(
         expected_status = "deleting" if op == "delete" else initial_status
         assert (account.lifecycle_status if account else None) == expected_status
         assert db.scalars(select(AuditLog.action)).one() == f"account.{op}_requested"
+
+
+@pytest.mark.parametrize("was_pending", [False, True])
+def test_delete_before_dispatch_preserves_previous_state(
+    settings: Settings,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    was_pending: bool,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Account(id=1, deletion_pending=was_pending, **ACCOUNT))
+
+    async def unavailable(*args: object, **kwargs: object) -> None:
+        raise AgentConnectionError("Agent unavailable.", before_dispatch=True)
+
+    monkeypatch.setattr(AgentClient, "call", unavailable)
+
+    async def exercise() -> None:
+        async with browser(settings) as client:
+            assert (await client.delete(f"{ACCOUNTS}/1")).status_code == 503
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        assert db.get_one(Account, 1).deletion_pending is was_pending
 
 
 def test_delete_can_resume_after_the_agent_loses_its_reply(

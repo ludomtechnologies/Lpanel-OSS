@@ -228,7 +228,7 @@ test('an SSL job remains linked and prevents another request after returning fro
     if (path === '/api/client/sites') {
       return Response.json([{
         id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], php_version: '8.3',
-        ssl_enabled: status === 'ok', certificate_expires_at: null,
+        ssl_enabled: status === 'ok', certificate_expires_at: null, ssl_pending: status === 'queued',
         ssl_job: status === 'idle' ? null : { id: jobId, pending: status === 'queued' },
       }])
     }

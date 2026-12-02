@@ -3,7 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
-from lpanel.middleware import PLAN_BODY_LIMIT
+from lpanel.middleware import PLAN_BODY_LIMIT, PLAN_REORDER_BODY_LIMIT
 from lpanel.models import Plan, User
 from lpanel.routers.dependencies import (
     Db,
@@ -30,6 +30,16 @@ class AdminPlanView(PublicPlanView):
 @router.get("", dependencies=[Depends(require_admin)])
 def list_plans(db: Db) -> list[AdminPlanView]:
     return [AdminPlanView.model_validate(plan) for plan in plans.list_plans(db)]
+
+
+@router.put("/reorder", status_code=204, max_body_size=PLAN_REORDER_BODY_LIMIT)
+def reorder_plans(
+    data: plans.PlanReorder, request: Request, db: Db, user: AdminUser
+) -> None:
+    try:
+        plans.reorder_plans(db, data, user.id, client_ip(request))
+    except plans.PlanConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/{id}", dependencies=[Depends(require_admin)])

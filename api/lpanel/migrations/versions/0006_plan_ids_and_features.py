@@ -31,7 +31,16 @@ def _repair_feature_text(connection: Connection) -> None:
     for plan_id, features in connection.execute(
         sa.select(plans.c.id, plans.c.features)
     ).all():
-        repaired = [re.sub(r"[\ud800-\udfff]", "\ufffd", text) for text in features]
+        if features is not None and (
+            not isinstance(features, list)
+            or not all(isinstance(text, str) for text in features)
+        ):
+            raise RuntimeError(
+                f"Plan {plan_id} has invalid features. Expected a list of strings."
+            )
+        repaired = [
+            re.sub(r"[\ud800-\udfff]", "\ufffd", text) for text in (features or [])
+        ]
         if repaired != features:
             connection.execute(
                 plans.update().where(plans.c.id == plan_id).values(features=repaired)

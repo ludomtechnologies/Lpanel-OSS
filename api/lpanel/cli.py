@@ -19,7 +19,6 @@ from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
     PydanticBaseSettingsSource,
-    SettingsConfigDict,
 )
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -338,7 +337,13 @@ def plan_list() -> None:
     """List hosting plans and their IDs."""
     with _panel_session() as panel:
         for plan in plans.list_plans(panel.session):
-            typer.echo(f"{plan.id}\t{plan.slug}\t{plan.name}")
+            name = (
+                plan.name.replace("\\", "\\\\")
+                .replace("\t", "\\t")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n")
+            )
+            typer.echo(f"{plan.id}\t{plan.slug}\t{name}")
 
 
 @plan_app.command("add")
@@ -730,14 +735,6 @@ def doctor() -> None:
         raise typer.Exit(1)
 
 
-class _RenewalSettings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_prefix="LPANEL_", env_file="/etc/lpanel/lpanel.conf", extra="ignore"
-    )
-
-    agent_socket: Path = Path("/run/lpanel/agent.sock")
-
-
 SSL_RENEW_REPLY_TIMEOUT_SECONDS = 6 * 60 * 60
 
 
@@ -745,7 +742,7 @@ SSL_RENEW_REPLY_TIMEOUT_SECONDS = 6 * 60 * 60
 def renew() -> None:
     """Renew hosted-site certificates due within 30 days."""
     try:
-        agent = AgentClient(_RenewalSettings().agent_socket, timeout=30)
+        agent = AgentClient(_read_command_settings().agent_socket, timeout=30)
         result, failed = asyncio.run(
             ssl.renew_due(agent, response_timeout=SSL_RENEW_REPLY_TIMEOUT_SECONDS)
         )

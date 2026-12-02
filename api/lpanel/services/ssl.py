@@ -70,6 +70,21 @@ def latest_client_job() -> ScalarSelect[int]:
     )
 
 
+def site_has_pending_job() -> ColumnElement[bool]:
+    return (
+        select(Job.id)
+        .where(
+            Job.kind == ISSUE,
+            Job.status.in_(PENDING_STATUSES),
+            Job.params["site_id"].as_integer() == Site.id,
+            Job.params["account_id"].as_integer() == Site.account_id,
+            Job.params["domain"].as_string() == Site.domain,
+        )
+        .correlate(Site)
+        .exists()
+    )
+
+
 def find_target(
     db: Session, site_id: int, *, owner_user_id: int | None = None
 ) -> IssueTarget | None:
@@ -333,7 +348,9 @@ async def recover(agent: AgentClient, engine: Engine, job: Job) -> JobOutcome | 
                 expires_at = None
         if expires_at is None:
             return outcome(
-                target, None, "The agent did not install a certificate for this job."
+                target,
+                None,
+                job.error or "The agent did not install a certificate for this job.",
             )
         return outcome(target, expires_at)
     except AgentError as exc:

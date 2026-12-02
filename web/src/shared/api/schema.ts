@@ -386,6 +386,23 @@ export interface paths {
         patch: operations["update_plan_api_admin_plans__id__patch"];
         trace?: never;
     };
+    "/api/admin/plans/reorder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Reorder Plans */
+        put: operations["reorder_plans_api_admin_plans_reorder_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/settings": {
         parameters: {
             query?: never;
@@ -937,6 +954,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/databases/{id}/reset-password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reset Database Password */
+        post: operations["reset_database_password_api_client_databases__id__reset_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/jobs/{id}": {
         parameters: {
             query?: never;
@@ -1458,6 +1492,10 @@ export interface components {
             id: number;
             /** Name */
             name: string;
+            /** Password Reset Required */
+            password_reset_required: boolean;
+            /** Pending Action */
+            pending_action: ("create" | "delete" | "set_password") | null;
             /** Phpmyadmin Available */
             phpmyadmin_available: boolean;
         };
@@ -1930,22 +1968,29 @@ export interface components {
         Page_AuditEntry_: {
             /** Items */
             items: components["schemas"]["AuditEntry"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /** Page[ClientView] */
         Page_ClientView_: {
             /** Items */
             items: components["schemas"]["ClientView"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /** Page[JobSummary] */
         Page_JobSummary_: {
             /** Items */
             items: components["schemas"]["JobSummary"][];
-            /** Next Offset */
-            next_offset: number | null;
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** Page[OrderView] */
+        Page_OrderView_: {
+            /** Items */
+            items: components["schemas"]["OrderView"][];
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /** PasswordResetRequest */
         PasswordResetRequest: {
@@ -2037,6 +2082,13 @@ export interface components {
              * @default 0
              */
             sort_order?: number;
+        };
+        /** PlanReorder */
+        PlanReorder: {
+            /** Expected Ids */
+            expected_ids: number[];
+            /** Ids */
+            ids: number[];
         };
         /** PlanSnapshot */
         PlanSnapshot: {
@@ -2305,11 +2357,18 @@ export interface components {
             domain: string;
             /** Id */
             id: number;
+            /** Pending Action */
+            pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
             /** Ssl Enabled */
             ssl_enabled: boolean;
             ssl_job?: components["schemas"]["ClientSslJob"] | null;
+            /**
+             * Ssl Pending
+             * @default false
+             */
+            ssl_pending?: boolean;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -2368,6 +2427,8 @@ export interface components {
             current_version: string;
             manual_status: components["schemas"]["ManualUpdateStatus"] | null;
             status: components["schemas"]["UpdateStatus"] | null;
+            /** Updater Running */
+            updater_running: boolean | null;
         };
         /** UpdateSchedule */
         UpdateSchedule: {
@@ -2681,7 +2742,7 @@ export interface operations {
     audit_log_api_admin_audit_log_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -2712,7 +2773,7 @@ export interface operations {
     clients_api_admin_clients_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -2962,7 +3023,7 @@ export interface operations {
     jobs_api_admin_jobs_get: {
         parameters: {
             query?: {
-                offset?: number;
+                before_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -3103,7 +3164,9 @@ export interface operations {
     };
     list_orders_api_admin_orders_get: {
         parameters: {
-            query?: never;
+            query?: {
+                before_id?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3116,7 +3179,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OrderView"][];
+                    "application/json": components["schemas"]["Page_OrderView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -3357,6 +3429,37 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AdminPlanView"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reorder_plans_api_admin_plans_reorder_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanReorder"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -4416,6 +4519,44 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    reset_database_password_api_client_databases__id__reset_password_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseCredential"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic_ns
@@ -23,10 +23,12 @@ from lpanel.agent import (
     AgentError,
     AgentNotFoundError,
     AgentProtocolError,
+    AgentTimeoutError,
     AgentValidationError,
 )
 from lpanel.config import Settings
 from lpanel.db import write_transaction
+from lpanel.license.service import LicenseRestricted
 from lpanel.models import (
     Account,
     Certificate,
@@ -404,6 +406,11 @@ def _call(
                     db.delete(site)
                 else:
                     site.pending_operation = previous
+        if (
+            isinstance(error, AgentValidationError)
+            and error.message == "site request dispatch deadline has passed"
+        ):
+            raise AgentTimeoutError(error.message) from error
         raise
 
 
@@ -421,6 +428,7 @@ def create(
     ip: str | None,
     owner_user_id: int | None = None,
     provision_plan_id: int | None = None,
+    authorize_creation: Callable[[], None] | None = None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
@@ -432,6 +440,75 @@ def create(
             db, database_path, account_id, owner_user_id=owner_user_id
         ),
     ):
+        if owner_user_id is not None:
+            license_restriction: LicenseRestricted | None = None
+            with write_transaction(db):
+                account = accounts.get(db, account_id, owner_user_id=owner_user_id)
+                accounts.require_available(account)
+                retained = None
+                try:
+                    if authorize_creation is not None:
+                        authorize_creation()
+                    _require_domain_assignment(db, account_id, domain)
+                except (LicenseRestricted, SiteDomainUnassigned) as error:
+                    # A verified receipt can settle the existing row even when
+                    # a new site.create request is prohibited.
+                    retained = db.scalar(
+                        select(Site).where(
+                            Site.account_id == account_id, Site.domain == domain
+                        )
+                    )
+                    pending = (
+                        retained.pending_operation if retained is not None else None
+                    )
+                    if (
+                        retained is None
+                        or pending is None
+                        or pending.get("action") != "create"
+                        or not isinstance(request_id := pending.get("request_id"), str)
+                        or not request_id
+                        or retained.aliases != aliases
+                        or (
+                            php_version is not None
+                            and retained.php_version != php_version
+                        )
+                    ):
+                        raise
+                    _require_settled(pending, _BOOT_ID.read_text().strip())
+                    if isinstance(error, LicenseRestricted):
+                        license_restriction = error
+                    client_budgets.reserve(db, account_id, "sites")
+                    audit(
+                        db,
+                        "site.inspect_requested",
+                        f"site:{retained.id}",
+                        user_id=user_id,
+                        ip=ip,
+                        details={"domain": domain},
+                    )
+                    username = account.username
+            if retained is not None:
+                observed = _inspect_site(agent, username, domain)
+                with write_transaction(db):
+                    assert retained.pending_operation is not None
+                    if not _observed_outcome(
+                        retained, retained.pending_operation, observed
+                    ):
+                        if license_restriction is not None:
+                            raise license_restriction
+                        raise SiteDomainUnassigned(
+                            "The domain assignment was revoked before creation completed."
+                        )
+                    retained.pending_operation = None
+                    audit(
+                        db,
+                        "site.create",
+                        f"site:{retained.id}",
+                        user_id=user_id,
+                        ip=ip,
+                        details={"domain": domain, "receipt_only": True},
+                    )
+                    return retained
         reserved = False
         if php_version is None:
             php_version, reserved = _php_for_account(
@@ -759,13 +836,7 @@ def reconcile(
                 "domain": site.domain,
             }
 
-        result = asyncio.run(agent.call("site.inspect", params))
-        try:
-            observed = _SiteInspection.model_validate(result).site
-        except ValidationError:
-            raise AgentProtocolError(
-                "Agent did not return the site's configuration."
-            ) from None
+        observed = _inspect_site(agent, account.username, site.domain)
 
         with write_transaction(db):
             site = get(db, site_id)
@@ -789,6 +860,16 @@ def reconcile(
                     _apply_edit(db, site, observed.aliases)
             site.pending_operation = None
             return site
+
+
+def _inspect_site(agent: AgentClient, user: str, domain: str) -> _AgentSite | None:
+    result = asyncio.run(agent.call("site.inspect", {"user": user, "domain": domain}))
+    try:
+        return _SiteInspection.model_validate(result).site
+    except ValidationError:
+        raise AgentProtocolError(
+            "Agent did not return the site's configuration."
+        ) from None
 
 
 def _observed_outcome(

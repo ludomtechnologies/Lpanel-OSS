@@ -110,12 +110,16 @@ def _next_account_id(db: Session) -> int:
     highest_existing_id = select(
         func.coalesce(func.max(Account.id), 0)
     ).scalar_subquery()
-    return db.scalars(
+    last_id = func.max(AccountIdSequence.last_id, highest_existing_id)
+    account_id = db.scalar(
         sql_update(AccountIdSequence)
-        .where(AccountIdSequence.id == 1)
-        .values(last_id=func.max(AccountIdSequence.last_id, highest_existing_id) + 1)
+        .where(AccountIdSequence.id == 1, last_id < 2**63 - 1)
+        .values(last_id=last_id + 1)
         .returning(AccountIdSequence.last_id)
-    ).one()
+    )
+    if account_id is None:
+        raise AccountConflict("No more account IDs are available.")
+    return account_id
 
 
 @contextmanager
@@ -397,6 +401,7 @@ def delete(
                     "Remove the account's sites and databases before deleting it."
                 )
             username = account.username
+            was_pending = account.deletion_pending
             account.deletion_pending = True
             audit(
                 db,
@@ -418,6 +423,11 @@ def delete(
             # The agent confirms the managed account is absent. This also lets
             # a retry finish after the agent completed a delete but lost its reply.
             pass
+        except AgentError as error:
+            if error.before_dispatch and not was_pending:
+                with write_transaction(db):
+                    get(db, account_id).deletion_pending = False
+            raise
         else:
             if (
                 not isinstance(result, dict)

@@ -10,7 +10,16 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
-const { data, pending, error, refresh } = useResource(api.orders, 'Could not load orders.')
+const pages = ref<(string | undefined)[]>([undefined])
+const { data, pending, error, refresh } = useResource(
+  (signal) => api.orders(pages.value.at(-1), signal), 'Could not load orders.',
+)
+
+function goTo(next: string | null) {
+  if (next === null) pages.value.pop()
+  else pages.value.push(next)
+  void refresh()
+}
 const { busy, run } = useAction()
 const decision = ref<{ order: AdminSchema['OrderView']; approve: boolean } | null>(null)
 const note = ref('')
@@ -56,7 +65,7 @@ function submit() {
       if (!signal.aborted && failure instanceof ApiError && failure.status === 409) {
         await refresh()
         if (signal.aborted) return
-        const latest = data.value?.find(({ id }) => id === selection.order.id)
+        const latest = data.value?.items.find(({ id }) => id === selection.order.id)
         if (editedDomain === undefined || latest?.revision !== selection.order.revision || latest.retry_mode !== 'edit') {
           decision.value = null
         }
@@ -98,7 +107,7 @@ function submit() {
       </div>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.length" class="table-scroll">
+      <div v-if="data?.items.length" class="table-scroll">
         <table aria-label="Orders">
           <thead>
             <tr>
@@ -107,7 +116,7 @@ function submit() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="order in data" :key="order.id">
+            <tr v-for="order in data.items" :key="order.id">
               <th scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
               <td>{{ order.user_id }}</td>
               <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
@@ -136,5 +145,10 @@ function submit() {
       </div>
       <p v-else class="admin-empty">No orders.</p>
     </ResourceState>
+    <nav v-if="pages.length > 1 || data?.next_cursor" class="actions pagination" aria-label="Order pages">
+      <button type="button" :disabled="busy || pending || !!decision || pages.length === 1" @click="goTo(null)">Previous</button>
+      <span>Page {{ pages.length }}</span>
+      <button type="button" :disabled="busy || pending || !!decision || !data?.next_cursor" @click="data?.next_cursor && goTo(data.next_cursor)">Next</button>
+    </nav>
   </section>
 </template>

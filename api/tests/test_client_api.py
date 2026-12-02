@@ -255,7 +255,7 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
     options = browser.get(f"{BASE}/upgrade-options").json()
     assert options["accounts"][0]["pending_order_id"] == order_id
     assert browser.get(f"{BASE}/accounts").json()[0]["plan"]["slug"] == "starter"
-    (review,) = admin.get("/api/admin/orders").json()
+    (review,) = admin.get("/api/admin/orders").json()["items"]
     assert review["upgrade_account_id"] == 1 and review["status"] == "pending"
 
     path = f"/api/admin/orders/{order_id}/approve"
@@ -278,7 +278,7 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
         json=body | {"plan_revision": updated["plan_revision"]},
     )
     assert new_order.status_code == 201
-    new_review = admin.get("/api/admin/orders").json()[0]
+    new_review = admin.get("/api/admin/orders").json()["items"][0]
     assert new_review["id"] == new_order.json()["id"]
     app.state.license.dev = False
     approved = admin.post(
@@ -582,6 +582,9 @@ def test_client_provisioning_limits_ssl_progress_and_deletion(
             )
             assert admin_job.status_code == 202
             job_id = str(admin_job.json()["id"])
+            listed_site = (await browser.get(f"{BASE}/sites")).json()[0]
+            assert listed_site["ssl_pending"] is True
+            assert listed_site["ssl_job"] is None
             requested = await browser.post(issue)
             assert requested.status_code == 202
             assert (
@@ -745,6 +748,12 @@ def test_pending_creations_reserve_quota_and_allow_an_identical_retry(
             assert (await browser.post(database_path, json=db_body)).status_code == 502
             account = (await browser.get(f"{BASE}/accounts")).json()[0]
             assert (account["site_count"], account["database_count"]) == (1, 1)
+            assert (await browser.get(site_path)).json()[0][
+                "pending_action"
+            ] == "create"
+            assert (await browser.get(database_path)).json()[0][
+                "pending_action"
+            ] == "create"
             assert (
                 await browser.post(
                     site_path, json={**site_body, "domain": "new.example.test"}
@@ -782,6 +791,180 @@ def test_pending_creations_reserve_quota_and_allow_an_identical_retry(
             )
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_revoked_site_assignment_only_allows_confirming_an_existing_receipt(
+    app: FastAPI,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    confirmed: bool,
+) -> None:
+    domain = "assigned.example.test"
+    assign_domain(app, domain)
+    now = monotonic_ns()
+    monkeypatch.setattr(sites, "monotonic_ns", lambda: now)
+    path = f"{BASE}/sites"
+    body = {"account_id": 1, "domain": domain}
+
+    async def exercise() -> None:
+        nonlocal now
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            fake_agent.queue_result({"php": "8.3"})
+            fake_agent.queue_response(b"")
+            assert (await browser.post(path, json=body)).status_code == 503
+            request_id = fake_agent.calls[-1]["params"]["request_id"]
+            assign_domain(app, domain, approved=False)
+            assert (await browser.post(path, json=body)).status_code == 409
+            now += 1000 * 10**9
+            observed = {"request_id": request_id, "php": "8.3", "aliases": []}
+            fake_agent.queue_result({"site": observed if confirmed else None})
+            reply = await browser.post(path, json=body)
+            assert reply.status_code == (201 if confirmed else 403), reply.text
+            assert (await browser.get(path)).json()[0]["pending_action"] == (
+                None if confirmed else "create"
+            )
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "site.php_pool",
+        "site.create",
+        "site.inspect",
+    ]
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize(
+    "receipt", ["matching", "missing", "wrong_request_id", "wrong_php"]
+)
+def test_restricted_license_allows_only_verified_site_receipt_recovery(
+    app: FastAPI,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    revoked: bool,
+    receipt: str,
+) -> None:
+    domain = "assigned.example.test"
+    fresh_domain = "fresh.example.test"
+    assign_domain(app, domain)
+    assign_domain(app, fresh_domain)
+    now = monotonic_ns()
+    monkeypatch.setattr(sites, "monotonic_ns", lambda: now)
+    path = f"{BASE}/sites"
+    body = {"account_id": 1, "domain": domain}
+
+    async def exercise() -> None:
+        nonlocal now
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            fake_agent.queue_result({"php": "8.3"})
+            fake_agent.queue_response(b"")
+            assert (await browser.post(path, json=body)).status_code == 503
+            request_id = fake_agent.calls[-1]["params"]["request_id"]
+            site_id = (await browser.get(path)).json()[0]["id"]
+            if revoked:
+                assign_domain(app, domain, approved=False)
+            app.state.license.dev = False
+            assert (
+                await browser.post(path, json=body, headers=headers("bob"))
+            ).status_code == 404
+            fresh = await browser.post(path, json={**body, "domain": fresh_domain})
+            assert fresh.status_code == 402
+            assert fresh.json()["code"] == "license_restricted"
+            assert (await browser.post(path, json=body)).status_code == 409
+            assert [call["op"] for call in fake_agent.calls] == [
+                "site.php_pool",
+                "site.create",
+            ]
+
+            now += 1000 * 10**9
+            observed = {"request_id": request_id, "php": "8.3", "aliases": []}
+            if receipt == "wrong_request_id":
+                observed["request_id"] = "0" * 32
+            if receipt == "wrong_php":
+                observed["php"] = "8.2"
+            fake_agent.queue_result(
+                {"site": None if receipt == "missing" else observed}
+            )
+            reply = await browser.post(path, json=body)
+            assert [call["op"] for call in fake_agent.calls[2:]] == ["site.inspect"]
+            assert fake_agent.calls[2]["params"] == {"user": "alice", "domain": domain}
+
+            if receipt == "matching":
+                assert reply.status_code == 201, reply.text
+                assert reply.json()["id"] == site_id
+                assert reply.json()["pending_action"] is None
+                fake_agent.queue_result({"deleted": True})
+                assert (await browser.delete(f"{path}/{site_id}")).status_code == 204
+                assert fake_agent.calls[-1]["op"] == "site.delete"
+                assert (await browser.get(path)).json() == []
+            else:
+                assert reply.status_code == (402 if receipt == "missing" else 409)
+                if receipt == "missing":
+                    assert reply.json()["code"] == "license_restricted"
+                listed = (await browser.get(path)).json()
+                assert [(site["id"], site["pending_action"]) for site in listed] == [
+                    (site_id, "create")
+                ]
+
+        with Session(app.state.db) as db:
+            records = db.scalars(
+                select(AuditLog).where(AuditLog.user_id == 1).order_by(AuditLog.id)
+            ).all()
+            actions = ["site.create_requested", "site.inspect_requested"]
+            if receipt == "matching":
+                actions += ["site.create", "site.delete_requested", "site.delete"]
+                assert records[2].details == {"domain": domain, "receipt_only": True}
+            assert [row.action for row in records] == actions
+
+    asyncio.run(exercise())
+
+
+def test_client_database_password_reset_rejects_foreign_owners(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    path = f"{BASE}/databases/2/reset-password"
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as browser,
+        ):
+            assert (await browser.post(path, headers=headers())).status_code == 404
+            assert (
+                await browser.post(path, headers={"Cookie": headers("bob")["Cookie"]})
+            ).status_code == 403
+            assert not fake_agent.calls
+            fake_agent.queue_result({"name": "bob_prod", "db_user": "bob_prod"})
+            reset = await browser.post(path, headers=headers("bob"))
+            assert reset.status_code == 200, reset.text
+            assert reset.headers["Cache-Control"] == "no-store"
+            password = reset.json()["password"]
+            assert password == fake_agent.calls[-1]["params"]["password"]
+            assert (
+                password
+                not in (
+                    await browser.get(f"{BASE}/databases", headers=headers("bob"))
+                ).text
+            )
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert (
+            db.scalar(
+                select(AuditLog.user_id).where(AuditLog.action == "db.set_password")
+            )
+            == 2
+        )
 
 
 def test_client_site_requires_exact_assignment_before_reserving_domain(

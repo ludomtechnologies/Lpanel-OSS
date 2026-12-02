@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
+import subprocess
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -878,6 +880,55 @@ def test_lost_rebuild_reply_blocks_mutations_until_its_dispatch_deadline(
     ]
 
 
+def test_updater_liveness_tracks_a_lock_inherited_from_flock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "update.lock"
+    liveness = path.with_suffix(".live")
+    monkeypatch.setattr(system, "UPDATER_LOCK", path)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+    assert system.updater_running() is False
+    path.touch(mode=0o600)
+    assert system.updater_running() is None  # A pre-upgrade updater may hold it.
+    os.mkfifo(liveness, mode=0o644)
+    assert system.updater_running() is False
+
+    # Match `exec 9>>"$LOCK"; flock -n 9`: the acquiring subprocess exits
+    # while its parent retains the lock's open file description.
+    with liveness.open("r+b", buffering=0), path.open("ab") as lock:
+        fd = lock.fileno()
+        subprocess.run(["flock", "-n", str(fd)], check=True, pass_fds=(fd,))
+        with path.open("rb") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert system.updater_running() is True
+    assert system.updater_running() is False
+    with path.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_updater_liveness_requires_a_trusted_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "update.lock"
+    liveness = path.with_suffix(".live")
+    monkeypatch.setattr(system, "UPDATER_LOCK", path)
+    monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+    liveness.touch()
+    assert system.updater_running() is None
+    liveness.unlink()
+    os.mkfifo(liveness, mode=0o644)
+    with liveness.open("r+b", buffering=0):
+        liveness.chmod(0o666)
+        assert system.updater_running() is None
+        liveness.chmod(0o644)
+        monkeypatch.setattr(system, "_UPDATER_UID", os.getuid() + 1)
+        assert system.updater_running() is None
+        monkeypatch.setattr(system, "_UPDATER_UID", os.getuid())
+        liveness.rename(tmp_path / "other.live")
+        liveness.symlink_to(tmp_path / "other.live")
+        assert system.updater_running() is None
+
+
 def test_updates_reads_published_status_and_installed_version(
     settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -897,6 +948,7 @@ def test_updates_reads_published_status_and_installed_version(
         "auto_update": False,
         "checked_at": "2026-12-01T12:00:00Z",
     }
+    monkeypatch.setattr(system, "UPDATER_LOCK", tmp_path / "updater.lock")
     path = "/api/admin/updates"
     with TestClient(
         create_app(settings), base_url=f"https://{settings.admin_domain}"
@@ -906,6 +958,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": "1.5.0-beta.1",
             "status": None,
             "manual_status": None,
+            "updater_running": False,
         }
         status_file.write_text(json.dumps(status), encoding="utf-8")
         manual_status = {
@@ -922,6 +975,7 @@ def test_updates_reads_published_status_and_installed_version(
             "current_version": api.get("/api/health").json()["version"],
             "status": status,
             "manual_status": manual_status,
+            "updater_running": False,
         }
         for state in ("rolled_back", "rollback_failed"):
             rollback = manual_status | {"state": state}

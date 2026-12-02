@@ -7,7 +7,7 @@ import ssl
 import stat
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from http.client import HTTPException, HTTPResponse
@@ -64,6 +64,34 @@ def _service(name: str) -> str:
     return _run("/usr/bin/systemctl", "is-active", "--", f"{name}.service")
 
 
+def _php_fpm_checks() -> Iterator[tuple[str, Callable[[], str]]]:
+    units = _run(
+        "/usr/bin/systemctl",
+        "list-unit-files",
+        "--type=service",
+        "--no-legend",
+        "--no-pager",
+        "php*-fpm.service",
+    )
+    for line in units.splitlines():
+        match = re.match(r"php([0-9]+\.[0-9]+)-fpm\.service\s", line)
+        if match and (_PHP_ROOT / match[1] / "fpm").is_dir():
+            name = f"php{match[1]}-fpm"
+            yield f"Service {name}", partial(_service, name)
+
+
+def _check_php_fpm() -> Iterator[tuple[str, bool, str]]:
+    try:
+        probes = list(_php_fpm_checks())
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        yield "Service PHP-FPM", False, " ".join(str(error).splitlines())
+        return
+    if not probes:
+        yield "Service PHP-FPM", False, "No installed PHP-FPM service was found."
+    for name, probe in probes:
+        yield _check(name, probe)
+
+
 def _postfix() -> str:
     argv = ("/usr/bin/systemctl", "show", "--property=SubState", "--value", "--")
     unit = "postfix.service"
@@ -118,6 +146,17 @@ def _cloudflare_networks() -> list[IPv4Network | IPv6Network]:
     return networks
 
 
+def _local_ipv6_addresses() -> set[IPv6Address]:
+    interfaces = json.loads(
+        _run("/usr/sbin/ip", "-j", "-6", "address", "show", "scope", "global")
+    )
+    return {
+        IPv6Address(info["local"])
+        for interface in interfaces
+        for info in interface["addr_info"]
+    }
+
+
 def _dns(domain: str, public_ip: str, *, allow_cloudflare: bool) -> str:
     records = socket.getaddrinfo(domain_key(domain), 443, type=socket.SOCK_STREAM)
     addresses = {_dns_ip(str(address[0])) for *_, address in records}
@@ -129,6 +168,13 @@ def _dns(domain: str, public_ip: str, *, allow_cloudflare: bool) -> str:
     except ValueError:
         origin = None
     unexpected = addresses - {origin}
+    if (
+        isinstance(origin, IPv4Address)
+        and origin in addresses
+        and any(isinstance(address, IPv6Address) for address in unexpected)
+    ):
+        with suppress(OSError, ValueError, subprocess.TimeoutExpired):
+            unexpected = unexpected - _local_ipv6_addresses()
     if not unexpected:
         return resolved
 
@@ -236,10 +282,21 @@ def _disk_space(path: Path) -> str:
 
 def _update_status() -> str:
     status = system.read_update_status(
-        system.UPDATE_STATUS_FILE, system.UpdateStatus, require_updater_owner=True
+        system.UPDATE_STATUS_FILE,
+        system.UpdateStatus,
+        require_updater_owner=True,
+        raise_unreadable=True,
     )
     if status is None:
-        raise ValueError("Updater status is missing or unreadable.")
+        return "The updater has not checked for updates yet."
+    if status.state == "updating" and system.updater_running() is False:
+        raise ValueError("The updater stopped before publishing a result.")
+    # Releases publish a different message for an operator's explicit rollback.
+    if (
+        status.state == "rolled_back"
+        and status.message == f"rolled back to {status.current}"
+    ):
+        return f"Manual rollback completed ({status.checked_at}). {status.message}"
     detail = f"{status.state} ({status.checked_at}). {status.message}"
     if status.state not in {"available", "up_to_date", "updated", "updating"}:
         raise ValueError(detail)
@@ -250,17 +307,6 @@ def _checks(settings: Settings) -> Iterator[tuple[str, Callable[[], str]]]:
     for name in _SERVICES:
         yield f"Service {name}", partial(_service, name)
     yield "Service postfix", _postfix
-    php_versions = sorted(
-        path.parent.name
-        for path in _PHP_ROOT.glob("*/fpm")
-        if path.is_dir() and re.fullmatch(r"[0-9]+\.[0-9]+", path.parent.name)
-    )
-    if php_versions:
-        for version in php_versions:
-            name = f"php{version}-fpm"
-            yield f"Service {name}", partial(_service, name)
-    else:
-        yield "Service PHP-FPM", partial(_service, "php*-fpm")
     yield "nginx configuration", _nginx
 
     domains = {
@@ -319,5 +365,6 @@ def agent_socket_check(settings: Settings) -> tuple[str, bool, str]:
 
 
 def checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
+    yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

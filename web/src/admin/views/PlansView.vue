@@ -100,13 +100,9 @@ function saveOrder() {
   const reordered = [...plans.value]
   void run(async (signal) => {
     try {
-      for (const [sortOrder, plan] of reordered.entries()) {
-        if (signal.aborted) return
-        if (plan.sort_order !== sortOrder) await api.updatePlan(plan.id, { sort_order: sortOrder }, signal)
-      }
+      await api.reorderPlans({ expected_ids: savedOrder.value, ids: reordered.map(({ id }) => id) }, signal)
       if (!signal.aborted) toast.show('Plan order saved.')
     } finally {
-      // Earlier PATCH requests may have succeeded even if a later one failed.
       if (!signal.aborted) await refresh()
     }
   }, 'Could not save the plan order.')

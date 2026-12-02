@@ -201,6 +201,50 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         ]
 
 
+def test_bulk_reorder_is_atomic_and_accepts_large_catalogs(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    ids = list(range(10000, 13000))
+    path = f"{ADMIN_PLANS}/reorder"
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            Plan(**{**PLAN_FIELDS, "slug": f"plan-{id}", "id": id}) for id in ids
+        )
+
+    reverse = ids[::-1]
+    assert (
+        browser.put(path, json={"expected_ids": ids, "ids": reverse}).status_code == 401
+    )
+    assert (
+        browser.put(
+            path,
+            headers=ADMIN,
+            json={"expected_ids": ids, "ids": [*reverse[:-1], reverse[0]]},
+        ).status_code
+        == 409
+    )
+    assert (
+        browser.put(
+            path, headers=ADMIN, json={"expected_ids": ids, "ids": reverse}
+        ).status_code
+        == 204
+    )
+    assert (
+        browser.put(
+            path, headers=ADMIN, json={"expected_ids": ids, "ids": ids}
+        ).status_code
+        == 409
+    )
+
+    with Session(app.state.db) as db:
+        ordered = db.execute(
+            select(Plan.id, Plan.sort_order).order_by(Plan.sort_order)
+        ).all()
+        assert ordered == list(zip(reverse, range(len(ids)), strict=True))
+        assert db.scalars(select(AuditLog.action)).all() == ["plan.reorder"]
+
+
 def test_public_catalog_orders_and_projects_existing_plans(
     panel: tuple[FastAPI, TestClient],
 ) -> None:
@@ -643,6 +687,7 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
                     name="Client",
                 ),
                 Plan(**{**PLAN_FIELDS, "features": old_features}, id=1, is_public=True),
+                Plan(**{**PLAN_FIELDS, "slug": "legacy-null", "features": None}, id=2),
                 AuditLog(action="plan.delete", target="plan:5", details={}),
             ]
         )
@@ -661,6 +706,7 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
     migrate(settings.db_url)
 
     with Session(engine) as db, db.begin():
+        assert db.get_one(Plan, 2).features == []
         assert db.scalars(select(Account.plan_id)).one() == 1
         assert db.scalars(select(Order.plan_id)).one() == 1
         assert db.scalars(select(AuditLog.target)).one() == "plan:5"

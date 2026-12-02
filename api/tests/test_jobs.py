@@ -18,6 +18,7 @@ from lpanel.db import create_db_engine, db_path, migrate, migration_config
 from lpanel.main import create_app
 from lpanel.models import Account, AuditLog, Job, Plan, Site, User
 from lpanel.models import Session as LoginSession
+from lpanel.routers.admin import pagination
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import auth, jobs, wordpress
 
@@ -32,6 +33,53 @@ def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     migrate(config.db_url)
     monkeypatch.setattr(jobs, "POLL_INTERVAL", 0.01)
     return config
+
+
+def test_idle_job_poll_works_while_another_connection_holds_the_write_lock(
+    settings: Settings,
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with (
+        engine.connect().execution_options(sqlite_begin_immediate=True) as connection,
+        connection.begin(),
+    ):
+        assert jobs.claim_next_job(engine) is None
+
+
+def test_job_outcome_is_retried_during_shutdown(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        job_id = jobs.enqueue(db, "test.run", {}).id
+    finish = jobs.finish_job
+    attempts = 0
+
+    def busy_once(engine: Engine, job_id: int, outcome: jobs.JobOutcome) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError(None, None, RuntimeError("database busy"))
+        finish(engine, job_id, outcome)
+
+    monkeypatch.setattr(jobs, "finish_job", busy_once)
+
+    async def exercise() -> None:
+        stop = asyncio.Event()
+
+        async def handler(job: Job) -> jobs.JobResult:
+            stop.set()
+            return {"finished": True}
+
+        async with asyncio.timeout(2):
+            await jobs.run_worker(
+                engine, db_path(settings.db_url), {"test.run": handler}, stop
+            )
+
+    asyncio.run(exercise())
+    assert attempts == 2
+    with Session(engine) as db:
+        assert db.get_one(Job, job_id).result == {"finished": True}
 
 
 @pytest.mark.parametrize("failure", ["exception", "cancelled", "self_cancelled"])
@@ -265,6 +313,7 @@ def test_overlapping_lifespans_share_one_worker(
 
 def test_job_status_requires_role_host_and_account_ownership(
     settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_db_engine(settings.db_url)
     with Session(engine) as db, db.begin():
@@ -354,11 +403,33 @@ def test_job_status_requires_role_host_and_account_ownership(
         str(unscoped_id),
         str(job_id),
     }
-    remaining = admin_browser.get("/api/admin/jobs?offset=1", headers=headers("admin"))
+    remaining = admin_browser.get(
+        f"/api/admin/jobs?before_id={full_width_id}", headers=headers("admin")
+    )
     assert [item["id"] for item in remaining.json()["items"]] == [
         str(unscoped_id),
         str(job_id),
     ]
+    monkeypatch.setattr(pagination, "PAGE_SIZE", 2)
+    listing = "/api/admin/jobs"
+    first_page = admin_browser.get(listing, headers=headers("admin")).json()
+    assert first_page["next_cursor"] == str(unscoped_id)
+    with Session(engine) as db, db.begin():
+        db.add(Job(id=full_width_id - 1, kind="test.run", params={}))
+    second_page = admin_browser.get(
+        listing,
+        params={"before_id": first_page["next_cursor"]},
+        headers=headers("admin"),
+    ).json()
+    assert [item["id"] for item in second_page["items"]] == [str(job_id)]
+    assert second_page["next_cursor"] is None
+    for invalid in ("", "0001", "bogus", str(full_width_id + 1)):
+        assert (
+            admin_browser.get(
+                listing, params={"before_id": invalid}, headers=headers("admin")
+            ).status_code
+            == 422
+        )
 
     assert admin_browser.get(admin_path).status_code == 401
     assert client_browser.get(client_path).status_code == 401

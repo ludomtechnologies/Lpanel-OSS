@@ -26,8 +26,10 @@ Slug = Annotated[
 ]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
-Amount = Annotated[int, Field(ge=0, le=2**63 - 1)]
-SortOrder = Annotated[int, Field(ge=-(2**63), le=2**63 - 1)]
+MAX_SAFE_INTEGER = 2**53 - 1
+Amount = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
+SortOrder = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER)]
+PlanId = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]
 
 
 def _validate_text(value: str) -> str:
@@ -110,6 +112,13 @@ class PlanConflict(Exception):
     pass
 
 
+class PlanReorder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_ids: list[PlanId]
+    ids: list[PlanId]
+
+
 def list_plans(db: Session, *, public_only: bool = False) -> Sequence[Plan]:
     query = select(Plan).order_by(Plan.sort_order, Plan.id)
     if public_only:
@@ -160,6 +169,20 @@ def update_plan(
             setattr(plan, field, value)
         audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
     return plan
+
+
+def reorder_plans(db: Session, data: PlanReorder, user_id: int, ip: str) -> None:
+    with _write_plan(db):
+        catalog = list_plans(db)
+        current = [plan.id for plan in catalog]
+        if current != data.expected_ids:
+            raise PlanConflict("The plan catalog changed. Refresh it and try again.")
+        if len(data.ids) != len(current) or set(data.ids) != set(current):
+            raise PlanConflict("The order must contain each plan exactly once.")
+        by_id = {plan.id: plan for plan in catalog}
+        for order, plan_id in enumerate(data.ids):
+            by_id[plan_id].sort_order = order
+        audit(db, "plan.reorder", "plans", user_id=user_id, ip=ip)
 
 
 def delete_plan(db: Session, plan_id: int, user_id: int, ip: str) -> bool:
