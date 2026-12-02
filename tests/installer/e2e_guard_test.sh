@@ -61,6 +61,16 @@ rmdir "$vm/etc/lpanel"
 reset_early_install "$vm"
 [[ ! -e "$prefix" ]]
 
+# Distro service files survive a purge and do not count as Lpanel state.
+mkdir -p "$vm"/{etc/nginx/conf.d,etc/php/8.3/fpm/pool.d,var/lib/mysql,usr/lib/systemd/system}
+touch "$vm/etc/php/8.3/fpm/pool.d/www.conf" "$vm/var/lib/mysql/ibdata1" \
+  "$vm/usr/lib/systemd/system/"{nginx,mariadb,php8.3-fpm}.service
+reset_early_install "$vm"
+[[ -z "$(remaining_lpanel_paths "$vm")" ]]
+mkdir "$vm/run" "$vm/run/lpanel-pma"
+ln -s missing "$vm/etc/nginx/conf.d/lpanel-panel.conf"
+[[ "$(remaining_lpanel_paths "$vm" | sort)" == "$vm/etc/nginx/conf.d/lpanel-panel.conf"$'\n'"$vm/run/lpanel-pma" ]]
+
 admin=admin.lpanel.test panel=panel.lpanel.test mail=mail.lpanel.test
 landing=lpanel.test site=site.lpanel-e2e.test
 hosts_entry="127.0.0.1 $admin $panel $mail $landing $site"

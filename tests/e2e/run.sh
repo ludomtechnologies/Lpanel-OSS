@@ -55,8 +55,9 @@ exists() { [[ -e "$1" || -L "$1" ]]; }
 reset_early_install() {
   local root="$1" path unexpected prefix="$1/opt/lpanel"
   for path in "$root/etc/lpanel" "$prefix/current" "$prefix/previous" \
-    "$root/root/lpanel-credentials.txt" "$root/var/lib/lpanel/panel.db" \
-    "$root/var/lib/lpanel-agent" "$root/var/lib/lpanel-uninstall"; do
+    "$root/root/lpanel-credentials.txt" "$root/var/lib/lpanel" \
+    "$root/var/lib/lpanel-agent" "$root/var/lib/lpanel-acme" "$root/var/lib/lpanel-uninstall" \
+    "$root/etc/nginx/lpanel" "$root/etc/systemd/system/lpanel-api.service"; do
     if exists "$path"; then
       die "an installed or configured Lpanel was found at $path; restore the clean VM snapshot or use a fresh disposable VM"
     fi
@@ -71,6 +72,26 @@ reset_early_install() {
     rm -rf --one-file-system --preserve-root=all -- "$prefix"
   fi
 }
+
+remaining_lpanel_paths() (
+  local path root="$1"
+  shopt -s nullglob
+  for path in "$root"/{opt,etc,var/lib,var/cache,var/log}/lpanel \
+    "$root/var/lib/"lpanel-{agent,acme,uninstall} "$root/srv/lpanel-apps" \
+    "$root/run/"lpanel{,-api,-nginx,-pma,-update.live,-update.lock} \
+    "$root/run/php/lpanel-pma.sock" "$root/root/lpanel-credentials.txt" \
+    "$root/etc/nginx/lpanel" "$root/etc/nginx/conf.d/"lpanel-*.conf \
+    "$root/var/log/nginx/domains" "$root/var/log/nginx/"lpanel-*.log* \
+    "$root/etc/php/"*/fpm/pool.d/{lpanel-pma,lp-*}.{conf,off} \
+    "$root/etc/letsencrypt/renewal-hooks/deploy/50-lpanel-render" \
+    "$root/usr/local/bin/"lpanel{,-node} \
+    "$root/usr/local/sbin/"lpanel-{update,activate,system,node-firewall,account-update} \
+    "$root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf" \
+    "$root/"{etc,run}/systemd/system/lpanel*.{service,timer,socket}{,.d} \
+    "$root/"{etc,run}/systemd/system/*.{wants,requires}/lpanel*; do
+    if exists "$path"; then printf '%s\n' "$path"; fi
+  done
+)
 
 prepare_inputs() {
   local arch path asset i sidecar
@@ -190,6 +211,20 @@ configure_fixtures() {
   printf '%s\n' '# Lpanel disposable VM' "$acme_server" >>"$certbot"
 }
 
+reset_pebble_certbot() {
+  local domain profile
+  # A fresh Pebble process has a new CA and does not know the old ACME account.
+  for domain in "$admin" "$panel" "$mail" "$landing"; do
+    profile="/etc/letsencrypt/renewal/$domain.conf"
+    if exists "$profile"; then
+      grep -Eq '^server[[:space:]]*=[[:space:]]*https://127\.0\.0\.1:14000/dir$' "$profile" ||
+        die "unrecognized Certbot profile at $profile"
+      certbot delete --non-interactive --cert-name "$domain"
+    fi
+  done
+  rm -rf --one-file-system -- /etc/letsencrypt/accounts/127.0.0.1:14000/dir
+}
+
 prepare_browser() {
   local python="$work/browser-venv/bin/python"
   /usr/bin/python3 -m venv "$work/browser-venv" || die "could not create the browser virtual environment"
@@ -210,6 +245,7 @@ bootstrap() {
   stage_media
   prepare_browser
   configure_fixtures ""
+  reset_pebble_certbot
 
   dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --local=/test/ \
     --listen-address=127.0.0.1 --bind-interfaces --port=15353 \
@@ -368,6 +404,29 @@ security_checks() {
   /usr/bin/python3 "$here/scenarios.py" phpmyadmin
 }
 
+purge_uninstall() {
+  local leftovers database name status asset="${staged[0]##*/}"
+  # Copy the script out of the verified media before it removes the installed release.
+  tar -xOzf "${staged[0]}" "${asset%.tar.gz}/uninstall.sh" >"$work/uninstall.sh"
+  bash "$work/uninstall.sh" --purge --purge-config <<<"$panel"
+  leftovers="$(remaining_lpanel_paths "")"
+  [[ -z "$leftovers" ]] || die "Lpanel paths remain after purge: $leftovers"
+  leftovers="$(systemctl list-units --all --plain --full --no-legend --no-pager 'lpanel*')"
+  [[ -z "$leftovers" ]] || die "Lpanel units are still loaded: $leftovers"
+  leftovers="$(systemctl list-unit-files --full --no-legend --no-pager 'lpanel*')"
+  [[ -z "$leftovers" ]] || die "Lpanel unit files remain: $leftovers"
+  for database in passwd group; do
+    for name in lpanel lpanel-pma lpanel-proxy; do
+      status=0
+      getent "$database" "$name" || status=$?
+      [[ "$status" == 2 ]] || die "$database lookup for $name did not confirm its removal (exit $status)"
+    done
+  done
+  [[ "$(dpkg-query -W -f='${Status}\n' nginx php-fpm mariadb-server)" == \
+    $'install ok installed\ninstall ok installed\ninstall ok installed' ]] ||
+    die 'nginx, PHP-FPM or MariaDB is missing after purge'
+}
+
 run_step() {
   local id="$1" title="$2" prerequisites="$3" dependency pid
   shift 3
@@ -475,11 +534,12 @@ main() {
   run_step broken 'Release N+2 fails its health check and rolls back to N+1' update broken_update
   run_step rollback 'Explicit rollback restores release N' update manual_rollback
 
-  journalctl -b --no-pager -n 300 -u lpanel-api -u lpanel-agent -u nginx -u mariadb \
-    >"$log_dir/systemd.log" 2>&1 || true
   if [[ -f /var/log/lpanel/install.log ]]; then
     sed -E '/^[[:space:]]*Admin password[[:space:]]/d' /var/log/lpanel/install.log >"$log_dir/installer.log"
   fi
+  run_step purge 'Purge uninstall leaves no LPanel state' rollback purge_uninstall
+  journalctl -b --no-pager -n 300 -u lpanel-api -u lpanel-agent -u nginx -u mariadb \
+    >"$log_dir/systemd.log" 2>&1 || true
   if [[ -f /var/log/letsencrypt/letsencrypt.log ]]; then
     cp /var/log/letsencrypt/letsencrypt.log "$log_dir/certbot.log"
   fi

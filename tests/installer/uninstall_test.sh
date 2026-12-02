@@ -188,10 +188,28 @@ set -eu
 printf '%s\n' "$1" >>"$uninstall_root/mariadb.calls"
 rm -- "$uninstall_root/var/lib/mysql/alice_app"
 STUB
+cat >"$test_tmp/bin/getent" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == -s && "$2" == files && ( "$3" == passwd || "$3" == group ) ]]
+[[ -f "$uninstall_root/identities/$3/$4" ]] || exit 2
+STUB
+cat >"$test_tmp/bin/userdel" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == -- && "$2" == lpanel* ]]
+rm -- "$uninstall_root/identities/passwd/$2"
+STUB
+cat >"$test_tmp/bin/groupdel" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == -- && "$2" == lpanel* && ! -e "$uninstall_root/identities/passwd/$2" ]]
+rm -- "$uninstall_root/identities/group/$2"
+STUB
 chmod +x "$test_tmp/bin/"*
 
 fixture() {
-  local conf
+  local conf unit
   export uninstall_root="$test_tmp/$1"
   release="$uninstall_root/opt/lpanel/current"
   saved="$uninstall_root/var/lib/lpanel-uninstall/uninstall.sh"
@@ -200,6 +218,13 @@ fixture() {
   mkdir -p "$uninstall_root"/{active,home/alice,run/lpanel,run/php,usr/local/bin,usr/local/sbin,usr/sbin,var/lib/mysql,var/lib/lpanel,var/log/nginx}
   mkdir -p "$uninstall_root"/etc/systemd/system/{nginx.service.d,timers.target.wants,multi-user.target.wants}
   mkdir -p "$uninstall_root"/run/systemd/system/local.target.wants
+  mkdir -p "$uninstall_root"/{var/log/lpanel,var/log/nginx/domains,var/lib/lpanel-acme,var/cache/lpanel,root}
+  mkdir -p "$uninstall_root"/run/lpanel{,-api,-nginx,-pma} "$uninstall_root"/identities/{passwd,group}
+  chmod 0700 "$uninstall_root/run/lpanel-nginx"
+  mkfifo "$uninstall_root/run/lpanel-update.live"
+  touch "$uninstall_root/run/lpanel-update.lock" "$uninstall_root/root/lpanel-credentials.txt" \
+    "$uninstall_root/var/log/lpanel/install.log" "$uninstall_root/var/log/nginx/lpanel-admin.access.log.1" \
+    "$uninstall_root/identities/"{passwd,group}/{lpanel,lpanel-pma,lpanel-proxy,unrelated}
   install -d -m 0700 "$uninstall_root"/var/lib/lpanel-agent{,/accounts,/update-backups}
   printf 'LPANEL_ROLE=panel\nLPANEL_PANEL_DOMAIN="panel.example.test"\nLPANEL_MAIL_HOST=mail.example.test\nLPANEL_LANDING_DOMAIN=example.test\n' >"$uninstall_root/etc/lpanel/lpanel.conf"
   printf 'LPANEL_SECRET_KEY=fixture\n' >"$uninstall_root/etc/lpanel/secrets.env"
@@ -223,6 +248,10 @@ STUB
   cp "$repo/packaging/systemd/panel/"*.{service,timer,socket} "$uninstall_root/etc/systemd/system/"
   cp "$repo/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
     "$uninstall_root/etc/systemd/system/nginx.service.d/"
+  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket}; do
+    mkdir "$uninstall_root/etc/systemd/system/${unit##*/}.d"
+    touch "$uninstall_root/etc/systemd/system/${unit##*/}.d/70-lpanel-test.conf"
+  done
   ln -s ../lpanel-update.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer"
   ln -s ../lpanel-renew.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer"
   ln -s ../lpanel-api.service "$uninstall_root/etc/systemd/system/multi-user.target.wants/lpanel-api.service"
@@ -284,10 +313,23 @@ assert_removed() {
      -f "$uninstall_root/usr/local/bin/lpanel" &&
      -f "$uninstall_root/var/lib/mysql/unrelated" ]]
   [[ -z "$(ls -A "$uninstall_root/active")" ]]
-  [[ -f "${saved%/*}/files.done" && "$(stat -c %a "${saved%/*}")" == 700 ]]
+  [[ ! -e "${saved%/*}" ]]
   grep -Fxq 'stop -- lpanel-update-manual.service' "$uninstall_root/systemctl.calls"
   grep -Fxq 'restart nginx' "$uninstall_root/systemctl.calls"
   grep -Fxq 'daemon-reload' "$uninstall_root/systemctl.calls"
+}
+
+assert_purged() {
+  local path
+  for path in opt/lpanel var/lib/lpanel{,-agent,-acme,-uninstall} var/cache/lpanel var/log/lpanel \
+    var/log/nginx/{domains,lpanel-admin.access.log.1} run/lpanel{,-api,-nginx,-pma,-update.live,-update.lock} \
+    run/php/lpanel-pma.sock root/lpanel-credentials.txt etc/nginx/lpanel \
+    etc/systemd/system/nginx.service.d identities/{passwd,group}/{lpanel,lpanel-proxy,lpanel-pma}; do
+    [[ ! -e "$uninstall_root/$path" && ! -L "$uninstall_root/$path" ]]
+  done
+  [[ -f "$uninstall_root/identities/passwd/unrelated" && -f "$uninstall_root/identities/group/unrelated" ]]
+  if compgen -G "$uninstall_root/etc/systemd/system/lpanel-*.d"; then return 1; fi
+  [[ "$(tail -n 1 "$uninstall_root/systemctl.calls")" == daemon-reload ]]
 }
 
 fixture default
@@ -332,8 +374,11 @@ set -eu
 rm -f "$uninstall_root/temporary-logins"
 STUB
 chmod +x "$release/bin/lpanel-agent"
-(cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh")
+(cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh") >"$test_tmp/default.log"
 assert_removed
+grep -Fq 'Installer credentials retained at /root/lpanel-credentials.txt.' "$test_tmp/default.log"
+[[ -f "$uninstall_root/root/lpanel-credentials.txt" && -f "$uninstall_root/identities/passwd/lpanel" &&
+   ! -d "$uninstall_root/etc/systemd/system/lpanel-update.timer.d" ]]
 [[ "$(grep -E '^stop -- lpanel-(phpmyadmin-exchange\.socket|api\.service)$' "$uninstall_root/systemctl.calls")" == \
    $'stop -- lpanel-phpmyadmin-exchange.socket\nstop -- lpanel-api.service' ]]
 [[ ! -e "$rollback_guard" && ! -e "$api_dropins/40-lpanel-legacy-api.conf" ]]
@@ -502,7 +547,6 @@ grep -Fq 'Re-run to resume' "$test_tmp/release-removal.log"
 rm -- "$uninstall_root/interrupt-release-removal"
 bash "$saved"
 assert_removed
-bash "$saved"
 
 fixture transient-update
 touch "$uninstall_root/active/lpanel-update-manual.service"
@@ -544,7 +588,6 @@ assert_removed
 
 for database in /var/log/lpanel/external.db /var/lib/lpanel/linked.db /var/lib/lpanel/sidecars.db; do
   fixture "external-db-${database##*/}"
-  mkdir -p "$uninstall_root/var/log/lpanel"
   touch "$uninstall_root/var/log/lpanel/external.db"
   ln -s "$uninstall_root/var/log/lpanel/external.db" "$uninstall_root/var/lib/lpanel/linked.db"
   ln -s "$uninstall_root/var/log/lpanel/external.db" "$uninstall_root/var/lib/lpanel/sidecars.db-wal"
@@ -671,10 +714,11 @@ PY
 wait_fake_agent() {
   wait "$agent_pid"
   agent_pid=""
-  rm -- "$uninstall_root$fake_agent_socket"
+  rm -f -- "$uninstall_root$fake_agent_socket"
 }
 
 fixture purge
+touch "$uninstall_root/etc/systemd/system/lpanel-update.service.d/90-e2e.conf"
 fake_agent_socket=/run/lpanel/override.sock
 printf 'LPANEL_AGENT_SOCKET=/run/lpanel/wrong.sock\n' >>"$uninstall_root/etc/lpanel/lpanel.conf"
 cat >>"$uninstall_root/etc/lpanel/secrets.env" <<'ENV'
@@ -689,6 +733,7 @@ start_fake_agent complete
 (cd "$test_tmp/caller" && printf 'panel.example.test\n' | PYTHONPATH="$PWD" bash "$release/uninstall.sh" --purge)
 wait_fake_agent
 assert_removed
+assert_purged
 [[ ! -e "$uninstall_root/home/alice" &&
    ! -e "$uninstall_root/etc/nginx/conf.d/lpanel-00-default.conf" &&
    ! -e "$uninstall_root/etc/nginx/lpanel/sites/customer.test.conf" &&
@@ -697,7 +742,8 @@ assert_removed
    ! -e "$uninstall_root/var/lib/mysql/alice_app" &&
    ! -e "$uninstall_root/var/lib/lpanel" &&
    ! -e "$uninstall_root/var/lib/lpanel-agent/update-backups" &&
-   -f "$uninstall_root/etc/lpanel/secrets.env" ]]
+   -f "$uninstall_root/etc/lpanel/secrets.env" &&
+   "$(stat -c %a "$uninstall_root/etc/lpanel")" == 700 ]]
 grep -Fxq alice "$uninstall_root/mariadb.calls"
 
 fixture partial-purge
@@ -726,7 +772,15 @@ assert_maintenance
 rm -- "$uninstall_root/reject-data-removal"
 bash "$saved"
 assert_removed
-[[ ! -e "$uninstall_root/var/lib/lpanel" ]]
+assert_purged
+
+fixture full-purge
+start_fake_agent complete
+printf 'panel.example.test\n' | bash "$release/uninstall.sh" --purge --purge-config
+wait_fake_agent
+assert_removed
+assert_purged
+[[ ! -e "$uninstall_root/etc/lpanel" ]]
 
 fixture purge-config
 if printf 'wrong.example.test\n' | bash "$release/uninstall.sh" --purge-config >"$test_tmp/config-refused" 2>&1; then exit 1; fi
@@ -758,5 +812,21 @@ bash "$saved"
    ! -f "$uninstall_root/etc/systemd/system/lpanel-node-firewall.service" &&
    ! -e "$uninstall_root/nginx.calls" && -f "$uninstall_root/var/lib/lpanel/panel.db" ]]
 grep -Fxq 'stop -- lpanel-node-firewall.service' "$uninstall_root/systemctl.calls"
+
+fixture node-purge
+rm -- "$uninstall_root/etc/systemd/system/"lpanel-*.{service,timer,socket}
+cp "$repo/packaging/systemd/node/"*.{service,timer} "$uninstall_root/etc/systemd/system/"
+printf 'LPANEL_ROLE=node\nLPANEL_PANEL_URL=https://panel.example.test\n' >"$uninstall_root/etc/lpanel/lpanel.conf"
+mkdir -p "$uninstall_root"/{srv/lpanel-apps,etc/nginx/lpanel/apps}
+printf '# Managed by Lpanel — Node.js app vhosts\ninclude /etc/nginx/lpanel/apps/*.conf;\n' \
+  >"$uninstall_root/etc/nginx/conf.d/lpanel-apps.conf"
+touch "$uninstall_root/srv/lpanel-apps/tenant"
+if printf 'panel.example.test\n' | bash "$release/uninstall.sh" --purge >"$test_tmp/node-purge-refused" 2>&1; then exit 1; fi
+grep -Fq 'remove hosted node apps before purging' "$test_tmp/node-purge-refused"
+[[ -f "$uninstall_root/srv/lpanel-apps/tenant" ]]
+rm -- "$uninstall_root/srv/lpanel-apps/tenant"
+printf 'panel.example.test\n' | bash "$release/uninstall.sh" --purge --purge-config
+[[ ! -e "$uninstall_root/srv/lpanel-apps" && ! -e "$uninstall_root/etc/nginx/lpanel/apps" &&
+   ! -e "$uninstall_root/etc/nginx/conf.d/lpanel-apps.conf" && ! -e "$uninstall_root/etc/lpanel" ]]
 
 printf 'Uninstall tests passed\n'

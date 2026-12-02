@@ -349,6 +349,7 @@ Added in M12–M17:
 
 - [x] **T9.3 uninstall.sh**
   Stops and removes Lpanel services, units, `/opt/lpanel` and the system vhosts. Keeps hosted sites, databases and `/var/lib/lpanel` unless `--purge` is passed (which asks for confirmation by having the user type the panel domain).
+  Purge removes panel-owned drop-ins, service identities, runtime files, logs, caches, and installer credentials. Successful uninstall removes the phase journal. The disposable VM suite verifies full purge after rollback and can run again with the distro packages still installed.
   Tests run uninstall.sh against a fake root with stubbed systemctl/nginx/mariadb (like the installer tests); never run it against the real system on the dev server.
   *Done when:* installer tests cover default uninstall, `--purge`, typed confirmation for `--purge-config`, and preflight refusal for mounts or a SQLite database outside managed purge paths. A root-only journal and saved runner resume interrupted work while the API stays in maintenance. nginx verifies a fresh generation, retains boot recovery through commit, and keeps a rejecting default for retained sites. Unit-file and enablement rollback is durable, privileged Python runs in isolation, and default uninstall removes the phpMyAdmin pool and managed tmpfs.
 
@@ -684,7 +685,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
-- (from T9.4 VM run) P3: `uninstall.sh --purge --purge-config` leaves /root/lpanel-credentials.txt (admin credentials written by the installer); a full purge should delete it, and the default uninstall should mention it.
+- (from T9.4 VM run) P3: `uninstall.sh --purge --purge-config` leaves /root/lpanel-credentials.txt (admin credentials written by the installer); a full purge should delete it, and the default uninstall should mention it. (resolved in T9.3)
 - (from final integration) P3: an intermittent Rust test failure was seen twice during merges (passed on rerun, test not named in the log). Run `cargo test -- --test-threads=1` and with `RUST_TEST_SHUFFLE` to find and fix the flaky test.
 - (from T14.6b review) P3: Laravel update staging copied unrelated uploads under a 256 MiB per-file limit. The update now stages only its dependencies, cache and PHP entrypoints. (resolved in T14.6b)
 - (from T14.6b review) P3: Laravel app settings accepted malformed Composer constraints such as `~>12.0`. Settings now validate numeric release constraints before saving. (resolved in T14.6b)

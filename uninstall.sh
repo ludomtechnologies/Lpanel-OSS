@@ -13,8 +13,11 @@ STATE="$ROOT/var/lib/lpanel-uninstall"
 SYSTEMD_DIR="$ROOT/etc/systemd/system"
 NGINX_DROPIN="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 NGINX_DIR="$ROOT/etc/nginx"
+NODE_NGINX_INCLUDE="$NGINX_DIR/conf.d/lpanel-apps.conf"
 PMA_TMP="$VAR/pma-tmp"
 PMA_SOCKET="$ROOT/run/php/lpanel-pma.sock"
+CREDENTIALS="$ROOT/root/lpanel-credentials.txt"
+UPDATE_LOCK="$ROOT/run/lpanel-update.lock"
 
 die() { printf '[lpanel-uninstall] ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -115,32 +118,37 @@ PY
 unit_paths() {
   local directory child path target unit dropin_dir guard
   unit_files=()
-  for unit in "${units[@]}"; do
-    path="$SYSTEMD_DIR/$unit"
-    if exists "$path"; then unit_files+=("$path"); fi
-  done
+  dropin_dirs=()
   for directory in "$SYSTEMD_DIR" "$ROOT/run/systemd/system"; do
+    for unit in "${units[@]}"; do
+      path="$directory/$unit"
+      if exists "$path"; then unit_files+=("$path"); fi
+    done
     for unit in "${units[@]}" nginx.service; do
       dropin_dir="$directory/$unit.d"
+      if [[ "$unit" != nginx.service ]] && exists "$dropin_dir"; then dropin_dirs+=("$dropin_dir"); fi
       [[ -d "$dropin_dir" && ! -L "$dropin_dir" ]] || continue
       guard="$(guard_path "$unit")" || return 1
-      for path in "$dropin_dir/"[0-9][0-9]-lpanel-*.conf; do
+      local dropins=("$dropin_dir/"[0-9][0-9]-lpanel-*.conf)
+      if [[ "$purge" == 1 && "$unit" != nginx.service ]]; then dropins=("$dropin_dir/"*.conf); fi
+      for path in "${dropins[@]}"; do
         # Keep the uninstall guard until the final data phase succeeds.
-        [[ "$path" != "$guard" ]] || continue
-        if exists "$path"; then unit_files+=("$path"); fi
+        [[ "$path" != "$guard" && ( -f "$path" || -L "$path" ) ]] || continue
+        unit_files+=("$path")
       done
     done
-    local candidates=("$directory"/*)
     for child in "$directory"/*; do
-      if [[ -d "$child" && ! -L "$child" ]]; then candidates+=("$child"/*); fi
-    done
-    for path in "${candidates[@]}"; do
-      [[ -L "$path" ]] || continue
-      target="$(readlink -- "$path")"
-      for unit in "${units[@]}"; do
-        [[ "${target##*/}" == "$unit" ]] || continue
-        if [[ "$path" != "$SYSTEMD_DIR/$unit" ]]; then unit_files+=("$path"); fi
-        break
+      # Unit aliases and enablement links may be in either systemd tree.
+      local candidates=("$child")
+      if [[ -d "$child" && ! -L "$child" && "$child" != *.d ]]; then candidates=("$child"/*); fi
+      for path in "${candidates[@]}"; do
+        [[ -L "$path" ]] || continue
+        target="$(readlink -- "$path")"
+        for unit in "${units[@]}"; do
+          [[ "${target##*/}" == "$unit" ]] || continue
+          if [[ "$path" != "$directory/$unit" ]]; then unit_files+=("$path"); fi
+          break
+        done
       done
     done
   done
@@ -233,7 +241,8 @@ load_paths() {
   fi
   unit_paths
   account_records
-  mount_paths=("$STATE" "${data_dirs[@]}" "${unit_files[@]}")
+  mount_paths=("$STATE" "${data_dirs[@]}" "${purge_paths[@]}" "${unit_files[@]}")
+  if [[ "$purge" == 1 ]]; then mount_paths+=("${dropin_dirs[@]}" "$UPDATE_LOCK"); fi
   for path in "${links[@]}"; do
     path="$ROOT/usr/local/$path"
     if managed_link "$path"; then mount_paths+=("$path"); fi
@@ -241,7 +250,8 @@ load_paths() {
   for unit in "${guarded_units[@]}"; do mount_paths+=("$(guard_path "$unit")"); done
   if [[ "$role" == panel ]]; then
     mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,uninstall-probe}.conf
-      "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock")
+      "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock"
+      "$ROOT/etc/letsencrypt/renewal-hooks/deploy/50-lpanel-render")
     if [[ "$purge" == 1 ]]; then
       mount_paths+=("$NGINX_DIR/conf.d/lpanel-sites.conf" "$NGINX_DIR/lpanel/sites" "$ETC/ssl")
       for user in "${users[@]}"; do
@@ -254,6 +264,8 @@ load_paths() {
         die "unmanaged phpMyAdmin pool: $path"
       mount_paths+=("$path")
     done
+  elif [[ "$purge" == 1 ]]; then
+    mount_paths+=("$NODE_NGINX_INCLUDE" "${node_app_dirs[@]}")
   fi
   for path in "${data_dirs[@]}"; do
     if [[ -L "$path" ]]; then die "managed deletion path is a symlink: $path"; fi
@@ -261,7 +273,7 @@ load_paths() {
 }
 
 preflight() {
-  local unit row state path
+  local unit row state path content
   check_database
   load_paths
   check_mounts "${mount_policy}" "${mount_paths[@]}"
@@ -281,6 +293,13 @@ preflight() {
         fi
       done
     fi
+  elif [[ "$purge" == 1 && ! -f "$STATE/nginx.done" ]]; then
+    for path in "${node_app_dirs[@]}"; do
+      if exists "$path"; then
+        [[ -d "$path" && ! -L "$path" ]] && content="$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)" && [[ -z "$content" ]] ||
+          die "remove hosted node apps before purging $path"
+      fi
+    done
   fi
   if ! exists "$STATE/units.done"; then
     for unit in "${units[@]}"; do
@@ -308,11 +327,13 @@ guard_path() {
 }
 
 stop_units() {
-  local unit row failed=0
+  local unit row state failed=0
   for unit in "$@"; do
     row="$(systemctl list-units --all --plain --full --no-legend --no-pager -- "$unit")" || return 1
     if [[ -n "$row" ]] || exists "$SYSTEMD_DIR/$unit"; then
       systemctl stop -- "$unit" || failed=1
+      read -r _ _ state _ <<<"$row"
+      if [[ "$state" == failed ]]; then systemctl reset-failed -- "$unit" || failed=1; fi
       if systemctl is-active --quiet -- "$unit"; then
         printf '[lpanel-uninstall] ERROR: %s is still active\n' "$unit" >&2
         failed=1
@@ -489,6 +510,7 @@ recover_phase() {
   case "$phase" in
     units) systemctl daemon-reload || return 1 ;;
     pma-pool) reload_pma_pools restore "${paths[@]}" || return 1 ;;
+    nginx) nginx -t -q || return 1 ;;
   esac
   # Once the restored entries and service state are durable, retire the
   # entire backup before cleaning it up. Recovery never reads a partial copy.
@@ -504,7 +526,7 @@ finish_uninstall() {
   if [[ "$status" != 0 ]]; then
     printf '[lpanel-uninstall] Uninstall is incomplete. Re-run to resume: sudo bash %q\n' "$STATE/uninstall.sh" >&2
     if [[ "$running_phases" == 1 ]]; then
-      recover_phase units && recover_phase pma-pool ||
+      recover_phase units && recover_phase pma-pool && recover_phase nginx ||
         printf '[lpanel-uninstall] Rollback incomplete. Backups are retained in %s.\n' "$STATE" >&2
     fi
   fi
@@ -580,6 +602,18 @@ remove_pma_mount() {
   fi
 }
 
+remove_node_nginx_include() {
+  exists "$NODE_NGINX_INCLUDE" || return 0
+  [[ -f "$NODE_NGINX_INCLUDE" && ! -L "$NODE_NGINX_INCLUDE" ]] &&
+    cmp -s "$NODE_NGINX_INCLUDE" <(printf '# Managed by Lpanel — Node.js app vhosts\ninclude /etc/nginx/lpanel/apps/*.conf;\n') ||
+    die "unmanaged node nginx include: $NODE_NGINX_INCLUDE"
+  # Preflight checked that there are no app vhosts. Removing the empty include
+  # leaves the running configuration equivalent to the tested on-disk config.
+  backup_files nginx "$NODE_NGINX_INCLUDE"
+  remove_files "$NODE_NGINX_INCLUDE"
+  nginx -t -q
+}
+
 remove_units() {
   stop_units "${storage_rollback[@]}"
   unit_paths
@@ -608,6 +642,25 @@ remove_certbot_deploy_hook() {
   fi
 }
 
+remove_system_identities() {
+  local database name status command
+  # Consult the local account database. These names belong to setup_base,
+  # ensure_proxy_group and the phpMyAdmin activation/storage setup.
+  for database in passwd group; do
+    command=userdel
+    if [[ "$database" == group ]]; then command=groupdel; fi
+    for name in lpanel-pma lpanel-proxy lpanel; do
+      status=0
+      getent -s files "$database" "$name" >/dev/null || status=$?
+      case "$status" in
+        0) "$command" -- "$name" ;;
+        2) ;;
+        *) die "could not query local $database entry for $name" ;;
+      esac
+    done
+  done
+}
+
 remove_data() {
   local path unit
   load_paths
@@ -616,15 +669,57 @@ remove_data() {
     path="$ROOT/usr/local/$unit"
     if managed_link "$path"; then remove_files "$path"; fi
   done
-  for path in "${data_dirs[@]}"; do
+  # Keep the guarded units disabled and the update lock held while deleting data.
+  for path in "${data_dirs[@]}" "${purge_paths[@]}"; do
+    exists "$path" || continue
     rm -rf --one-file-system --preserve-root=all -- "$path"
     sync -- "${path%/*}"
+  done
+  for path in "${node_app_dirs[@]}"; do
+    if exists "$path"; then
+      rmdir -- "$path"
+      sync -- "${path%/*}"
+    fi
   done
   for unit in "${guarded_units[@]}"; do
     path="$(guard_path "$unit")"
     if exists "$path"; then remove_files "$path"; fi
   done
+  for path in "${dropin_dirs[@]}" "${NGINX_DROPIN%/*}"; do
+    if [[ "$purge" == 1 && "$path" != "${NGINX_DROPIN%/*}" ]]; then
+      rm -rf --one-file-system --preserve-root=all -- "$path"
+    elif [[ -d "$path" && ! -L "$path" ]]; then
+      rmdir --ignore-fail-on-non-empty -- "$path"
+    else
+      continue
+    fi
+    sync -- "${path%/*}"
+  done
+  if [[ "$purge" == 1 ]]; then
+    if [[ "$purge_config" == 0 ]] && exists "$ETC"; then
+      # Retained secrets must stay private after the service GID can be reused.
+      [[ -d "$ETC" && ! -L "$ETC" ]] || die "untrusted Lpanel configuration directory: $ETC"
+      chmod 0700 -- "$ETC"
+      sync -- "$ETC"
+    fi
+    remove_system_identities
+    if [[ -d "$NGINX_DIR/lpanel" && ! -L "$NGINX_DIR/lpanel" ]]; then
+      rmdir --ignore-fail-on-non-empty -- "$NGINX_DIR/lpanel"
+      sync -- "$NGINX_DIR"
+    fi
+  fi
   systemctl daemon-reload
+}
+
+finish_success() {
+  check_mounts strict "$STATE" "$UPDATE_LOCK"
+  if [[ "$purge" == 1 && /proc/self/fd/9 -ef "$UPDATE_LOCK" ]]; then remove_files "$UPDATE_LOCK"; fi
+  rm -rf --one-file-system --preserve-root=all -- "$STATE"
+  sync -- "${STATE%/*}"
+  if [[ "$purge" == 0 ]] && exists "$CREDENTIALS"; then
+    printf 'Installer credentials retained at /root/lpanel-credentials.txt.\n'
+  fi
+  printf 'Lpanel uninstalled.\n'
 }
 
 save_runner() {
@@ -645,7 +740,8 @@ save_runner() {
 main() {
   local purge=0 purge_config=0 explicit=0 role socket database config domain confirmation mode="" unit self
   local resume=0 managed_pma_mount=0 mount_policy=strict
-  local -a fields unit_files mount_paths users guarded_units
+  local -a fields unit_files dropin_dirs mount_paths users guarded_units
+  local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
   local services=(lpanel-update.service lpanel-update-manual.service)
   local agent_unit=() storage_rollback=()
@@ -667,12 +763,15 @@ main() {
     private_state
     if [[ -f "$STATE/files.done" ]]; then
       if [[ ! -e "$PREFIX/current/uninstall.sh" || "$self" -ef "$STATE/uninstall.sh" ]]; then
+        mapfile -t fields <"$STATE/options"
         if [[ "$explicit" == 1 ]]; then
-          mapfile -t fields <"$STATE/options"
           [[ "$purge" == "${fields[0]}" && "$purge_config" == "${fields[1]}" ]] ||
             die "uninstall already completed with different options"
         fi
-        printf 'Lpanel uninstalled.\n'
+        purge="${fields[0]}"
+        exec 9>>"$UPDATE_LOCK"
+        flock -n 9 || die "another Lpanel update or uninstall is running"
+        finish_success
         return
       fi
     else
@@ -706,10 +805,11 @@ main() {
     panel)
       mount_policy=allow-pma
       timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
-        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer)
+        lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer)
       services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
         lpanel-phpmyadmin-exchange.socket lpanel-api.service
-        lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service)
+        lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
+        lpanel-phpmyadmin-update.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
       links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update)
@@ -732,6 +832,15 @@ main() {
   guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
   if [[ "$purge" == 1 ]]; then
     data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")
+    # Installer directories, activator/system runtime state, and generated nginx logs.
+    purge_paths=("$AGENT_STATE" "$ROOT/var/lib/lpanel-acme" "$ROOT/var/cache/lpanel" "$ROOT/var/log/lpanel"
+      "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
+      "$ROOT/var/log/nginx/"lpanel-{account,panel,admin,landing}.{access,error}.log*)
+    if [[ "$role" == panel ]]; then
+      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains")
+    else
+      node_app_dirs=("$NGINX_DIR/lpanel/apps" "$ROOT/srv/lpanel-apps")
+    fi
     mode=--purge
   fi
   if [[ "$purge_config" == 1 ]]; then data_dirs+=("$ETC"); fi
@@ -740,7 +849,7 @@ main() {
     trap 'finish_uninstall $? 0' EXIT
   fi
   # A runner reached by exec inherits the lock from the preflighted script.
-  if [[ ! "$self" -ef "$STATE/uninstall.sh" || ! /proc/self/fd/9 -ef "$ROOT/run/lpanel-update.lock" ]]; then
+  if [[ ! "$self" -ef "$STATE/uninstall.sh" || ! /proc/self/fd/9 -ef "$UPDATE_LOCK" ]]; then
     preflight
   fi
   if [[ "$resume" == 0 && ( "$purge" == 1 || "$purge_config" == 1 ) ]]; then
@@ -753,8 +862,8 @@ main() {
   fi
 
   # An inherited descriptor keeps the updater out across the exec below.
-  if [[ ! /proc/self/fd/9 -ef "$ROOT/run/lpanel-update.lock" ]]; then
-    exec 9>>"$ROOT/run/lpanel-update.lock"
+  if [[ ! /proc/self/fd/9 -ef "$UPDATE_LOCK" ]]; then
+    exec 9>>"$UPDATE_LOCK"
   fi
   flock -n 9 || die "another Lpanel update or uninstall is running"
   if [[ "$resume" == 0 ]]; then
@@ -781,6 +890,7 @@ main() {
 
   recover_phase units
   recover_phase pma-pool
+  recover_phase nginx
   if [[ ! -f "$STATE/maintenance.done" ]]; then
     maintenance
     mark_phase maintenance
@@ -800,6 +910,8 @@ main() {
     if [[ "$role" == panel ]]; then
       "$STATE/scripts/lpanel-system" remove-vhosts "$mode"
       "$STATE/scripts/lpanel-system" recover-nginx
+    elif [[ "$purge" == 1 ]]; then
+      remove_node_nginx_include
     fi
     mark_phase nginx
   fi
@@ -821,7 +933,7 @@ main() {
   fi
   remove_data
   mark_phase files
-  printf 'Lpanel uninstalled.\n'
+  finish_success
 }
 
 main "$@"

@@ -111,9 +111,9 @@ Maintainers: see [docs/RELEASING.md](docs/RELEASING.md) for how to publish a rel
 
 ## Uninstall
 
-Run `sudo bash /opt/lpanel/current/uninstall.sh` to remove the panel services, installed release, panel nginx vhosts, and phpMyAdmin pool and temporary mount. Hosted PHP sites, MariaDB databases, and `/var/lib/lpanel` are kept by default. The remaining nginx default rejects requests for unmatched domains.
+Run `sudo bash /opt/lpanel/current/uninstall.sh` to remove the panel services, installed release, panel nginx vhosts, and phpMyAdmin pool and temporary mount. Hosted PHP sites, MariaDB databases, and `/var/lib/lpanel` are kept by default. The installer credentials remain at `/root/lpanel-credentials.txt`. The remaining nginx default rejects requests for unmatched domains.
 
-Add `--purge` to also delete managed hosting accounts, their sites and databases, and the panel's data and database backups. Purge requires the configured SQLite database to be within the paths uninstall manages.
+Add `--purge` to also delete managed hosting accounts, their sites and databases, and the panel's data, database backups, logs, caches, service users and groups, and installer credentials. Purge requires the configured SQLite database to be within the paths uninstall manages. Distribution packages remain installed.
 
 `/etc/lpanel` is retained by default and with `--purge`. Add `--purge-config` to remove it, including the license key, panel secret, and node CA private key. If any retained hosted site uses files under `/etc/lpanel`, deleting that directory also requires `--purge`. Both purge options require typing the configured Client Panel Domain.
 

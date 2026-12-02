@@ -8,7 +8,8 @@ and Postfix and writes files under `/etc` and `/opt/lpanel`. After an early
 failure you can rerun on the same VM. The runner refreshes its own fixtures and
 removes an unfinished release it marked before installation. Once Lpanel
 configuration or an installed release exists, restore the clean snapshot or
-start with a fresh disposable VM.
+start with a fresh disposable VM. After a successful run, the VM can be reused
+with its distro packages still installed.
 
 ## Full install, provisioning, and update suite
 
@@ -78,7 +79,9 @@ the four system domains over HTTPS, renders the plan and logs in with
 Chromium, consumes a verification email from a local SMTP sink, provisions a
 site, and checks the database limit in both the API and MariaDB. It verifies
 the expected release and health response after updating and after each kind
-of rollback. The installer and updater both get a separate unsigned-media
+of rollback. The final step purges the installation from the release bundle
+and checks the filesystem, systemd, local identities, and retained distro
+packages. The installer and updater both get a separate unsigned-media
 refusal test, even when the main run uses the opt-in flag. The summary reports
 PASS, FAIL, and steps skipped because a prerequisite failed. The runner exits
 non-zero if any test fails or is skipped. Use `--log-dir` with an unused path
