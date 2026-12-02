@@ -14,8 +14,8 @@ from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import Response
-from pydantic import JsonValue
-from sqlalchemy import insert, select
+from pydantic import BaseModel, ConfigDict, JsonValue
+from sqlalchemy import insert, select, text
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
@@ -1091,8 +1091,26 @@ def test_cli_lists_and_decides_reviewed_orders(
             assert db.scalars(select(OutboxEmail.template)).all() == ["order_rejected"]
             return
         assert order.status == "approved" and job is not None
-        assert job.params["approver_id"] is None and job.params["ip"] is None
-        job_id, username = job.id, job.params["username"]
+
+        class PreviousProvisionRequest(BaseModel):
+            # The worker before T7.1b required both actor fields.
+            model_config = ConfigDict(extra="forbid", strict=True)
+            order_id: int
+            approver_id: int
+            ip: str
+            username: str
+            account_id: int | None = None
+
+        request = PreviousProvisionRequest.model_validate(job.params)
+        actor = db.get_one(User, request.approver_id)
+        assert (actor.username, actor.status, actor.email, request.ip) == (
+            orders.CLI_ACTOR_USERNAME,
+            "disabled",
+            None,
+            "127.0.0.1",
+        )
+        actor_id = actor.id
+        job_id, username = job.id, request.username
         assert f"job {job_id} queued" in decided.stdout
 
     fake_agent.queue_result(SYSTEM_INFO)
@@ -1115,7 +1133,7 @@ def test_cli_lists_and_decides_reviewed_orders(
             db.scalars(
                 select(AuditLog.user_id).where(AuditLog.action == "order.provisioned")
             ).one()
-            is None
+            == actor_id
         )
 
 
@@ -2008,3 +2026,53 @@ def test_interrupted_approval(panel: TYPE_PANEL, finished_site: bool) -> None:
         assert templates == (
             ["verify_email", "order_approved"] if finished_site else ["verify_email"]
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "reserved"),
+    [
+        ("queued", "{}", False),
+        ("running", '{"approver_id": "invalid"}', True),
+        ("running", "{invalid json", True),
+    ],
+)
+def test_invalid_provisioning_job_leaves_order_retryable(
+    panel: TYPE_PANEL, status: str, payload: str, reserved: bool
+) -> None:
+    app, _, admin = panel
+    order_id, job_id, username = approve(panel)
+    with Session(app.state.db) as db, db.begin():
+        db.execute(
+            text("UPDATE jobs SET params = :params, status = :status WHERE id = :id"),
+            {"params": payload, "status": status, "id": job_id},
+        )
+        if reserved:
+            order = db.get_one(Order, order_id)
+            db.add(
+                PendingAccountCreate(
+                    username=username,
+                    account_id=42,
+                    owner_user_id=order.user_id,
+                    plan_id=order.plan_id,
+                    disk_mb=500,
+                )
+            )
+        later_id = jobs.enqueue(db, "unsupported.test", {}).id
+
+    with admin:
+        failed = wait_for_job(admin, job_id)
+        assert failed["status"] == "failed"
+        assert failed["error"] == orders.INVALID_PROVISION_REQUEST
+        assert wait_for_job(admin, later_id)["error"] == "Unsupported job kind."
+    reviewed = admin.get(ORDERS).json()[0]
+    assert reviewed["status"] == "failed"
+    assert reviewed["provision_error"] == failed["error"]
+    assert reviewed["retry_mode"] == ("resume" if reserved else "edit")
+    retried = admin.post(
+        f"{ORDERS}/{order_id}/approve", json={"revision": reviewed["revision"]}
+    )
+    assert retried.status_code == 202, retried.text
+    with Session(app.state.db) as db:
+        retry = db.get_one(Job, int(retried.json()["job_id"]))
+        assert retry.params["username"] == username
+        assert retry.params["account_id"] == (42 if reserved else None)

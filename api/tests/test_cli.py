@@ -748,6 +748,7 @@ def test_doctor_reports_broken_and_healthy_services(
     (php_root / "8.3" / "fpm").mkdir(parents=True)
     monkeypatch.setattr(doctor, "_PHP_ROOT", php_root)
     broken = True
+    root_only_socket = False
     ran: list[tuple[str, ...]] = []
     privileges_dropped = False
     prepare_db_access = cli._prepare_db_access
@@ -759,7 +760,10 @@ def test_doctor_reports_broken_and_healthy_services(
         privileges_dropped = True
 
     def probe_agent(path: Path) -> str:
-        assert privileges_dropped
+        if root_only_socket and privileges_dropped:
+            raise PermissionError("Root-only agent socket")
+        if not root_only_socket:
+            assert privileges_dropped
         return agent_socket(path)
 
     def run_doctor() -> Result:
@@ -774,6 +778,8 @@ def test_doctor_reports_broken_and_healthy_services(
         ran.append(argv)
         if argv[-1] == "-t":
             assert not privileges_dropped
+        else:
+            assert privileges_dropped
         if argv[1] == "list-unit-files":
             return subprocess.CompletedProcess(
                 argv, 0, stdout="php8.4-fpm.service enabled enabled\n", stderr=""
@@ -818,6 +824,7 @@ def test_doctor_reports_broken_and_healthy_services(
         return "1024 bytes available."
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
+    monkeypatch.setattr(cli.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1000))
     monkeypatch.setattr(cli, "_prepare_db_access", drop_privileges)
     monkeypatch.setattr(doctor, "_agent_socket", probe_agent)
     monkeypatch.setattr(doctor.socket, "getaddrinfo", resolve)
@@ -869,11 +876,15 @@ def test_doctor_reports_broken_and_healthy_services(
     migrated = runner.invoke(cli.app, ["db", "migrate"])
     assert migrated.exit_code == 0, migrated.output
 
-    async def check_running_agent() -> tuple[Result, Result, Result]:
+    async def check_running_agent() -> tuple[Result, Result, Result, Result]:
+        nonlocal root_only_socket
         for _ in range(3):
             fake_agent.queue_result({"pong": True})
         async with fake_agent.serve():
             healthy = await asyncio.to_thread(run_doctor)
+            root_only_socket = True
+            inaccessible = await asyncio.to_thread(run_doctor)
+            root_only_socket = False
             with monkeypatch.context() as malformed_config:
                 malformed_config.setenv("LPANEL_DB_URL", str(db_path))
                 malformed_config.setattr(
@@ -885,9 +896,11 @@ def test_doctor_reports_broken_and_healthy_services(
                 config.read_text().replace('"account.example.test"', '""')
             )
             missing_status = await asyncio.to_thread(run_doctor)
-            return healthy, malformed_url, missing_status
+            return healthy, inaccessible, malformed_url, missing_status
 
-    healthy, malformed_url, missing_status = asyncio.run(check_running_agent())
+    healthy, inaccessible, malformed_url, missing_status = asyncio.run(
+        check_running_agent()
+    )
     assert healthy.exit_code == 0, healthy.output
     assert "Database OK" in healthy.stdout
     assert "Agent socket OK" in healthy.stdout
@@ -896,6 +909,9 @@ def test_doctor_reports_broken_and_healthy_services(
     assert "Account portal web OK" in healthy.stdout
     assert "Account portal API OK" in healthy.stdout
     assert "Update status OK" in healthy.stdout
+    assert inaccessible.exit_code == 1, inaccessible.output
+    assert "Agent socket check failed. Root-only agent socket" in inaccessible.stdout
+    assert inaccessible.stdout.count("check failed") == 1
     assert malformed_url.exit_code == 1
     for check in ("Disk space for panel database", "Database"):
         assert f"{check} check failed. LPANEL_DB_URL must be a SQLite file URL" in (

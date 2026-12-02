@@ -470,7 +470,7 @@ success_attempt=3123456789abcdef0123456789abcdef
 rm -f -- "$status"
 mkdir -- "$status"
 output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --notify-ready "--attempt-id=$success_attempt" 2>&1)"
-[[ "$output" == *'could not publish update status (updating)'* ]]
+[[ "$(grep -Fc 'could not publish update status (updating)' <<<"$output")" == 2 ]]
 [[ "$output" == *'could not publish update status (updated)'* ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]
 jq -e --arg id "$success_attempt" '.state == "updated" and .attempt_id == $id and .current == "1.2.4"' "$manual_status" >/dev/null

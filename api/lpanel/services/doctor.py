@@ -307,7 +307,6 @@ def _checks(settings: Settings) -> Iterator[tuple[str, Callable[[], str]]]:
     for name in _SERVICES:
         yield f"Service {name}", partial(_service, name)
     yield "Service postfix", _postfix
-    yield "nginx configuration", _nginx
 
     domains = {
         "admin": settings.admin_domain,
@@ -360,11 +359,12 @@ def _check(name: str, probe: Callable[[], str]) -> tuple[str, bool, str]:
     return name, True, detail
 
 
-def agent_socket_check(settings: Settings) -> tuple[str, bool, str]:
-    return _check("Agent socket", partial(_agent_socket, settings.agent_socket))
+def nginx_check() -> tuple[str, bool, str]:
+    return _check("nginx configuration", _nginx)
 
 
 def checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
+    yield _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

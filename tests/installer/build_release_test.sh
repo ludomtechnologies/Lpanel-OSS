@@ -374,16 +374,29 @@ import sys
 
 script = sys.argv.pop(1)
 db = Path(sys.argv[1])
+original = db.stat()
 fsync = os.fsync
+directory_syncs = 0
 
 def check_fsync(fd):
+    global directory_syncs
     if stat.S_ISDIR(os.fstat(fd).st_mode):
-        assert os.path.samestat(os.fstat(fd), db.parent.stat())
-        assert db.is_file()
-        assert all(not Path(str(db) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
-        assert len(list((db.parent / "state/update-backups").glob("panel-*.db"))) == 2
-        with (Path(os.environ["fixture"]) / "db-directory-syncs").open("a") as log:
-            log.write("synced\n")
+        directory_syncs += 1
+        if directory_syncs == 1:
+            (stage,) = db.parent.glob(".lpanel-restore-*")
+            assert os.path.samestat(os.fstat(fd), stage.stat())
+            assert os.path.samestat(original, (stage / "0").stat())
+        else:
+            assert os.path.samestat(os.fstat(fd), db.parent.stat())
+        if directory_syncs <= 2:
+            assert os.path.samestat(original, db.stat())
+        else:
+            assert directory_syncs == 3
+            assert not os.path.samestat(original, db.stat())
+            assert all(not Path(str(db) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+            assert len(list((db.parent / "state/update-backups").glob("panel-*.db"))) == 2
+            with (Path(os.environ["fixture"]) / "db-directory-syncs").open("a") as log:
+                log.write("synced\n")
     fsync(fd)
 
 os.fsync = check_fsync

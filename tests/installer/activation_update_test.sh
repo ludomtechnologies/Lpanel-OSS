@@ -153,7 +153,8 @@ set -euo pipefail
 [[ ! -e /proc/self/fd/8 && ! -e /proc/self/fd/9 ]]
 [[ ! -v LPANEL_ACTIVATION_RESULT ]]
 shift 3
-if [[ -f "$ACTIVATION_TEST_ROOT/fail-db-restore-sync" && "$3" == -c &&
+if [[ ( -f "$ACTIVATION_TEST_ROOT/fail-db-restore-sync" ||
+        -f "$ACTIVATION_TEST_ROOT/fail-db-sidecar-cleanup" ) && "$3" == -c &&
       "$4" == *'os.replace(replacement, target)'* ]]; then
   exec /usr/bin/python3 -I -c '
 import errno
@@ -164,16 +165,32 @@ import sys
 
 script = sys.argv.pop(1)
 db = Path(sys.argv[1])
-Path(str(db) + "-shm").write_bytes(b"original sidecar")
+root = Path(os.environ["ACTIVATION_TEST_ROOT"])
+wal = db.with_name(db.name + "-wal")
+shm = db.with_name(db.name + "-shm")
+shm.write_bytes(b"original shared memory")
+original = db.read_bytes()
 fsync = os.fsync
 
 def fail_directory_sync_once(fd):
-    if stat.S_ISDIR(os.fstat(fd).st_mode):
+    if stat.S_ISDIR(os.fstat(fd).st_mode) and db.read_bytes() != original:
         os.fsync = fsync
         raise OSError(errno.EIO, "injected SQLite restore sync failure")
     fsync(fd)
 
-os.fsync = fail_directory_sync_once
+if (root / "fail-db-sidecar-cleanup").exists():
+    wal.write_bytes(b"original WAL")
+    unlink = Path.unlink
+
+    def fail_shm_unlink(path, *args, **kwargs):
+        if path == shm:
+            assert not wal.exists() and db.read_bytes() == original
+            raise OSError(errno.EIO, "injected SQLite sidecar cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    Path.unlink = fail_shm_unlink
+else:
+    os.fsync = fail_directory_sync_once
 exec(script)
 ' "${@:4}"
 fi
@@ -428,7 +445,8 @@ case "${!#}" in
     if [[ -f "$ACTIVATION_TEST_ROOT/api-loaded-guard" ]]; then
       printf 'X-Lpanel-Maintenance: 1\r\n' >"$2"
     fi
-    if [[ -f "$ACTIVATION_TEST_ROOT/fail-loopback" && "$version" == 1.2.4 ]]; then exit 1; fi
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-loopback" ]] &&
+        grep -Fxq "$version" "$ACTIVATION_TEST_ROOT/fail-loopback"; then exit 1; fi
     printf '{"status":"ok","version":"%s"}\n' "$version" ;;
   https://panel.example.test/api/health)
     [[ -f "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]
@@ -780,8 +798,19 @@ if activate --rollback --restore-db >"$test_root/restore-output" 2>&1; then exit
 grep -Fq 'injected SQLite restore sync failure' "$test_root/restore-output"
 [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
 cmp "$test_root/prior-db" "$db"
-[[ "$(cat "$db-shm")" == 'original sidecar' && -f "$test_root/active/lpanel-api.service" ]]
+[[ "$(cat "$db-shm")" == 'original shared memory' && -f "$test_root/active/lpanel-api.service" ]]
 rm "$test_root/fail-db-restore-sync" "$db-shm"
+
+touch "$test_root/fail-db-sidecar-cleanup"
+if activate --rollback --restore-db >"$test_root/restore-output" 2>&1; then exit 1; fi
+grep -Fq 'injected SQLite sidecar cleanup failure' "$test_root/restore-output"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+cmp "$test_root/prior-db" "$db"
+[[ "$(cat "$db-wal")" == 'original WAL' && "$(cat "$db-shm")" == 'original shared memory' ]]
+[[ -f "$test_root/active/lpanel-api.service" ]]
+cmp "$test_root/expected-marker" "$marker"
+cmp "$test_root/expected-release-marker" "$release_marker"
+rm "$test_root/fail-db-sidecar-cleanup" "$db-wal" "$db-shm"
 
 touch "$test_root/refuse-during-rollback"
 result=0
@@ -1072,6 +1101,35 @@ update --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
 [[ "$(LPANEL_DB_URL="sqlite:///$db" "$new/venv/bin/lpanel" db current)" == 2 ]]
 [[ ! -e "$prefix/releases/.pending-update" ]]
+
+# A -> B has succeeded. A failed health check on B -> C must leave B active
+# and preserve A as both the rollback target and the owner of the backup.
+third="$prefix/releases/1.2.5"
+cp -a "$new" "$third"
+printf '1.2.5\n' >"$third/VERSION"
+printf '1.2.5\n' >"$test_root/fail-loopback"
+cp "$marker" "$test_root/pre-c-marker"
+cp "$release_marker" "$test_root/pre-c-release-marker"
+cp "$(cat "$marker")" "$test_root/a-db"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE version SET name = 'written on release B'")
+PY
+if activate "$third" >"$test_root/third-output" 2>&1; then exit 1; fi
+grep -Fq 'health check failed for 1.2.5' "$test_root/third-output"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
+[[ "$(db_value "$db")" == 'written on release B' ]]
+cmp "$test_root/pre-c-marker" "$marker"
+cmp "$test_root/pre-c-release-marker" "$release_marker"
+rm "$test_root/fail-loopback"
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
+[[ "$(db_value "$db")" == "$(db_value "$test_root/a-db")" ]]
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'written on release B' ]]
 
 # A legacy-readable pointer may be the only marker after a pre-H4a update.
 [[ "$(wc -l <"$marker")" == 1 ]]

@@ -438,6 +438,14 @@ try:
             shutil.copyfileobj(sys.stdin.buffer, dest)
             dest.flush()
             os.fsync(dest.fileno())
+    # Persist the saved links and the staging directory before touching any
+    # live name. The API guard keeps the files offline if recovery is interrupted.
+    stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(stage_fd)
+    finally:
+        os.close(stage_fd)
+    os.fsync(directory)
     for sidecar in paths[1:]:
         if sidecar in saved:
             sidecar.unlink()

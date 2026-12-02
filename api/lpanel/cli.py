@@ -114,14 +114,19 @@ class _Panel:
     engine: Engine
 
 
+def _service_user() -> pwd.struct_passwd:
+    try:
+        user = pwd.getpwnam("lpanel")
+    except KeyError:
+        raise RuntimeError("The lpanel service user is missing.") from None
+    if user.pw_uid == 0:
+        raise RuntimeError("The lpanel service user must be unprivileged.")
+    return user
+
+
 def _prepare_db_access() -> None:
     if os.geteuid() == 0:
-        try:
-            user = pwd.getpwnam("lpanel")
-        except KeyError:
-            raise RuntimeError("The lpanel service user is missing.") from None
-        if user.pw_uid == 0:
-            raise RuntimeError("The lpanel service user must be unprivileged.")
+        user = _service_user()
         os.initgroups(user.pw_name, user.pw_gid)
         os.setgid(user.pw_gid)
         os.setuid(user.pw_uid)
@@ -700,23 +705,23 @@ def doctor() -> None:
     except ValueError as exc:
         raise _fail(str(exc)) from None
 
-    healthy = True
-    for name, passed, detail in diagnostics.checks(settings):
-        outcome = "OK" if passed else "check failed"
-        typer.echo(f"{name} {outcome}. {detail}")
-        healthy &= passed
+    name, healthy, detail = diagnostics.nginx_check()
+    outcome = "OK" if healthy else "check failed"
+    typer.echo(f"{name} {outcome}. {detail}")
 
     # nginx -t can require root to read TLS keys. Check SQLite and the agent
     # socket with the same privileges as the API.
     try:
         _prepare_db_access()
+        if _PANEL_CONFIG_DIR.is_dir() and os.geteuid() != _service_user().pw_uid:
+            raise RuntimeError("Run doctor as root or the lpanel service user.")
     except (OSError, RuntimeError) as exc:
         raise _fail(f"Could not switch to the panel service user. {exc}") from None
 
-    name, passed, detail = diagnostics.agent_socket_check(settings)
-    outcome = "OK" if passed else "check failed"
-    typer.echo(f"{name} {outcome}. {detail}")
-    healthy &= passed
+    for name, passed, detail in diagnostics.checks(settings):
+        outcome = "OK" if passed else "check failed"
+        typer.echo(f"{name} {outcome}. {detail}")
+        healthy &= passed
 
     try:
         current = db.current_revision(settings.db_url)

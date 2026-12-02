@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, case, func, literal, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -45,12 +45,20 @@ def enqueue(
     account_id: int | None = None,
     user_id: int | None = None,
     ip: str | None = None,
+    audit_details: dict[str, object] | None = None,
 ) -> Job:
     """Queue a job and its audit entry in the caller's transaction."""
     job = Job(kind=kind, params=params, account_id=account_id)
     db.add(job)
     db.flush()
-    audit(db, "job.enqueue", f"job:{job.id}", user_id=user_id, ip=ip)
+    audit(
+        db,
+        "job.enqueue",
+        f"job:{job.id}",
+        user_id=user_id,
+        ip=ip,
+        details=audit_details,
+    )
     return job
 
 
@@ -81,6 +89,13 @@ def recover_interrupted_jobs(engine: Engine, recoverable: tuple[str, ...]) -> li
         ).all()
         for job_id in ids:
             audit(db, "job.interrupted", f"job:{job_id}")
+        # SQLite can contain malformed JSON after storage or manual repair
+        # errors. Quarantine it before ORM decoding can abort the whole batch.
+        db.execute(
+            update(Job)
+            .where(Job.status == "running", func.json_valid(Job.params) != 1)
+            .values(params={})
+        )
         return list(
             db.scalars(
                 select(Job)
@@ -111,7 +126,12 @@ def claim_next_job(
         job = db.scalar(
             update(Job)
             .where(Job.id == next_id.scalar_subquery(), Job.status == "queued")
-            .values(status="running")
+            .values(
+                status="running",
+                params=case(
+                    (func.json_valid(Job.params) == 1, Job.params), else_=literal("{}")
+                ),
+            )
             .returning(Job)
         )
         if job is not None:
@@ -323,7 +343,17 @@ async def _process_jobs(
                 continue
             if pending and clock() >= next_recovery:
                 interrupted = pending[0]
-                outcome = await recovery_handlers[interrupted.kind](interrupted)
+                try:
+                    outcome = await recovery_handlers[interrupted.kind](interrupted)
+                except SQLAlchemyError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate a failing recovery handler
+                    logger.warning(
+                        "Job %s recovery failed (%s)",
+                        interrupted.id,
+                        type(exc).__name__,
+                    )
+                    outcome = JobOutcome(error="Could not recover the interrupted job.")
                 if outcome is None:
                     pending.rotate(-1)
                     next_recovery = clock() + POLL_INTERVAL

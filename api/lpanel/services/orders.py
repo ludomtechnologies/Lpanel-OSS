@@ -7,7 +7,7 @@ from pathlib import Path
 from secrets import compare_digest, token_hex
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import Engine, Select, delete, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -43,6 +43,9 @@ from lpanel.services import (
 from lpanel.services.audit import audit
 
 PROVISION = "order.provision"
+CLI_ACTOR_USERNAME = "@lpanel-cli"
+CLI_ACTOR_IP = "127.0.0.1"
+INVALID_PROVISION_REQUEST = "Invalid provisioning job parameters."
 SIGNUP_PURGE_INTERVAL = 60.0
 logger = logging.getLogger(__name__)
 
@@ -67,11 +70,11 @@ class SignupReview(plans.PlanTerms):
 class ProvisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    order_id: int
-    approver_id: int | None
+    order_id: int = Field(gt=0, le=2**63 - 1)
+    approver_id: int | None = Field(le=2**63 - 1, ge=-(2**63))
     ip: str | None
-    username: str
-    account_id: int | None = None
+    username: str = Field(pattern=accounts.USERNAME_PATTERN)
+    account_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
 def signup_email(value: str) -> str:
@@ -735,6 +738,24 @@ def approve(
     return job
 
 
+def _cli_actor_id(db: Session) -> int:
+    # Earlier workers require a real user FK and a string IP. This reserved
+    # username cannot be created or reset through the admin CLI.
+    actor = db.scalar(select(User).where(User.username == CLI_ACTOR_USERNAME))
+    if actor is None:
+        actor = User(
+            username=CLI_ACTOR_USERNAME,
+            name="Lpanel CLI",
+            role="admin",
+            status="disabled",
+            password_hash="!",
+        )
+        db.add(actor)
+        db.flush()
+        audit(db, "user.create_system_actor", f"user:{actor.id}")
+    return actor.id
+
+
 def _approve_hosting(
     db: Session,
     order: Order,
@@ -747,9 +768,11 @@ def _approve_hosting(
 ) -> Job:
     assert user.email is not None
     details: dict[str, object] | None = None
+    approver_id = _cli_actor_id(db) if user_id is None else user_id
+    job_ip = CLI_ACTOR_IP if ip is None else ip
     if order.status == "failed":
         request = _failed_request(db, order).model_copy(
-            update={"approver_id": user_id, "ip": ip}
+            update={"approver_id": approver_id, "ip": job_ip}
         )
         if primary_domain is not None:
             if not _can_abandon_provisioning(db, request):
@@ -770,15 +793,22 @@ def _approve_hosting(
     else:
         request = ProvisionRequest(
             order_id=order.id,
-            approver_id=user_id,
-            ip=ip,
+            approver_id=approver_id,
+            ip=job_ip,
             username=_account_name(db, user.email),
         )
         action = "order.approve"
     order.status = "approved"
     order.provision_error = None
     _record_decision(db, order, action, note, user_id, ip, details=details)
-    return jobs.enqueue(db, PROVISION, request.model_dump(), user_id=user_id, ip=ip)
+    return jobs.enqueue(
+        db,
+        PROVISION,
+        request.model_dump(),
+        user_id=user_id,
+        ip=ip,
+        audit_details={"order_id": order.id, "username": request.username},
+    )
 
 
 def _failed_request(db: Session, order: Order) -> ProvisionRequest:
@@ -907,6 +937,107 @@ def _outcome(
     return jobs.JobOutcome(result=result, error=error, persist=persist)
 
 
+def _invalid_provision_job(job: Job) -> jobs.JobOutcome:
+    def persist(db: Session) -> bool:
+        params = job.params if isinstance(job.params, dict) else {}
+        enqueued = db.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "job.enqueue", AuditLog.target == f"job:{job.id}"
+            )
+        )
+        intent = enqueued.details if enqueued is not None else {}
+        order_id = intent.get("order_id")
+        if order_id is None and enqueued is not None:
+            # Legacy approvals logged their decision immediately before enqueue
+            # in the same SQLite write transaction.
+            decision = db.scalar(
+                select(AuditLog)
+                .where(AuditLog.id < enqueued.id)
+                .order_by(AuditLog.id.desc())
+                .limit(1)
+            )
+            if decision is not None and decision.action in (
+                "order.approve",
+                "order.retry",
+            ):
+                match = re.fullmatch(r"order:([0-9]{1,19})", decision.target)
+                if match is not None:
+                    order_id = int(match[1])
+        if order_id is None:
+            order_id = params.get("order_id")
+        if type(order_id) is not int or not 0 < order_id <= 2**63 - 1:
+            return True
+        order = db.get(Order, order_id)
+        if (
+            order is None
+            or order.status != "approved"
+            or order.upgrade_account_id is not None
+        ):
+            return True
+
+        order.status = "failed"
+        order.provision_error = INVALID_PROVISION_REQUEST
+        audit(db, "order.failed", f"order:{order.id}", details={"job_id": job.id})
+
+        # Restore retry metadata from the enqueue record and the account
+        # reservation. The worker never dispatches the damaged request.
+        account = (
+            db.get(Account, job.account_id) if job.account_id is not None else None
+        )
+        username = intent.get("username") or params.get("username")
+        if account is not None and (account.owner_user_id, account.plan_id) == (
+            order.user_id,
+            order.plan_id,
+        ):
+            username = account.username
+            account_id = account.id
+        else:
+            account_id = None
+            if not isinstance(username, str) or not re.fullmatch(
+                accounts.USERNAME_PATTERN, username
+            ):
+                # A legacy record can lose its only copy of the username. Only
+                # start afresh if there is no potentially related reservation.
+                if (
+                    db.scalar(
+                        select(PendingAccountCreate.account_id)
+                        .where(
+                            PendingAccountCreate.owner_user_id == order.user_id,
+                            PendingAccountCreate.plan_id == order.plan_id,
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    return True
+                user = db.get(User, order.user_id)
+                if user is None or user.email is None:
+                    return True
+                username = _account_name(db, user.email)
+            pending = db.get(PendingAccountCreate, username)
+            if pending is not None:
+                if (pending.owner_user_id, pending.plan_id) != (
+                    order.user_id,
+                    order.plan_id,
+                ):
+                    return True
+                account_id = pending.account_id
+        stored_job = db.get_one(Job, job.id)
+        if stored_job.account_id != account_id:
+            stored_job.account_id = None
+        approver_id = enqueued.user_id if enqueued is not None else None
+        stored_job.params = ProvisionRequest(
+            order_id=order.id,
+            username=username,
+            account_id=account_id,
+            approver_id=approver_id if approver_id is not None else _cli_actor_id(db),
+            ip=enqueued.ip if enqueued is not None and enqueued.ip else CLI_ACTOR_IP,
+        ).model_dump()
+        return True
+
+    return jobs.JobOutcome(error=INVALID_PROVISION_REQUEST, persist=persist)
+
+
 def _require_provisioning_license(licensing: LicenseService) -> None:
     if licensing.status().state == "restricted":
         raise OrderConflict("License restriction prevents provisioning.")
@@ -920,16 +1051,24 @@ def _provision(
     licensing: LicenseService,
     job: Job,
 ) -> jobs.JobOutcome:
-    request = ProvisionRequest.model_validate(job.params)
+    try:
+        request = ProvisionRequest.model_validate(job.params)
+    except ValidationError:
+        return _invalid_provision_job(job)
     result: dict[str, object] = {"username": request.username}
     stage = "Provisioning preflight"
     try:
         _require_provisioning_license(licensing)
         with Session(engine, expire_on_commit=False) as db:
             with db.begin():
+                if (
+                    request.approver_id is not None
+                    and db.get(User, request.approver_id) is None
+                ):
+                    return _invalid_provision_job(job)
                 order = db.get(Order, request.order_id)
                 if order is None or order.status != "approved":
-                    return jobs.JobOutcome(error="Approved order not found.")
+                    return _invalid_provision_job(job)
                 _confirmed_client(db, order)
                 plan = (
                     db.get(Plan, order.plan_id) if order.plan_id is not None else None
@@ -1029,11 +1168,22 @@ async def provision(
 
 
 def _recover(engine: Engine, job: Job) -> jobs.JobOutcome:
-    request = ProvisionRequest.model_validate(job.params)
+    try:
+        request = ProvisionRequest.model_validate(job.params)
+    except ValidationError:
+        return _invalid_provision_job(job)
     result: dict[str, object] = {"username": request.username}
-    if job.account_id is not None:
-        result["account_id"] = job.account_id
-        with Session(engine) as db:
+    with Session(engine) as db:
+        if (
+            request.approver_id is not None
+            and db.get(User, request.approver_id) is None
+        ):
+            return _invalid_provision_job(job)
+        order = db.get(Order, request.order_id)
+        if order is None or order.status != "approved":
+            return _invalid_provision_job(job)
+        if job.account_id is not None:
+            result["account_id"] = job.account_id
             site_id = db.scalar(
                 select(Site.id)
                 .join(Order, Order.primary_domain == Site.domain)
@@ -1050,9 +1200,9 @@ def _recover(engine: Engine, job: Job) -> jobs.JobOutcome:
                     Site.pending_operation.is_(None),
                 )
             )
-        if site_id is not None:
-            result["site_id"] = site_id
-            return _outcome(request, result=result)
+            if site_id is not None:
+                result["site_id"] = site_id
+                return _outcome(request, result=result)
     return _outcome(
         request,
         error="Provisioning was interrupted. Retry the order to resume.",
