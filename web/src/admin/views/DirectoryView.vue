@@ -13,11 +13,17 @@ const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
   clients: { title: 'Clients', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
-  accounts: { title: 'Accounts', columns: ['Username', 'Client ID', 'Plan ID', 'Status'] },
+  accounts: { title: 'Accounts', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified'] },
   'audit-log': { title: 'Audit log', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
   jobs: { title: 'Jobs', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
+const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+const databaseStatus = {
+  unknown: 'Awaiting complete check',
+  within_quota: 'Within quota',
+  over_quota: 'Over quota',
+}
 
 const { data, pending, error, refresh } = useResource(async (signal) => {
   switch (props.section) {
@@ -37,7 +43,14 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
         next: null,
         rows: accounts.map((item) => ({
           id: item.id,
-          cells: [item.username, item.owner_user_id, item.plan_id, item.status],
+          cells: [
+            item.username, item.owner_user_id, item.plan_id, item.status,
+            item.database_quota ? `${mib.format(item.database_quota.database_bytes / 2 ** 20)} MiB${item.database_quota.database_complete ? '' : ' (partial)'}` : null,
+            item.database_quota?.file_bytes == null ? null : `${mib.format(item.database_quota.file_bytes / 2 ** 20)} MiB`,
+            item.database_quota ? `${mib.format(item.database_quota.disk_mb)} MiB` : null,
+            item.database_quota ? databaseStatus[item.database_quota.status] : 'Awaiting check',
+            formatDate(item.database_quota?.last_verified_at ?? null),
+          ],
         })),
       }
     }

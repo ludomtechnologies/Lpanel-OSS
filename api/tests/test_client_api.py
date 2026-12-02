@@ -24,6 +24,7 @@ from lpanel.models import (
     EmailToken,
     Job,
     Order,
+    OutboxEmail,
     Plan,
     Setting,
     Site,
@@ -64,6 +65,7 @@ def app(tmp_path: Path, fake_agent: FakeAgent) -> FastAPI:
         db_url=f"sqlite:///{tmp_path / 'panel.db'}",
         agent_socket=fake_agent.socket_path,
         admin_domain="admin.example.test",
+        admin_email="operator@example.test",
         panel_domain="panel.example.test",
         license_dev="1",
         license_token_file=tmp_path / "license.token",
@@ -209,6 +211,7 @@ def test_every_client_resource_route_hides_other_clients(
             "/orders/upgrade",
             {"account_id": 2, "plan_slug": "starter", "plan_revision": "a" * 64},
         ),
+        ("POST", "/accounts/2/database-quota/refresh", None),
         ("GET", "/jobs/2", None),
     ]:
         response = browser.request(method, BASE + path, json=body)
@@ -1423,3 +1426,131 @@ def test_client_php_change_budget_is_per_account_and_admin_is_exempt(
             assert "graceful_php" not in fake_agent.calls[-1]["params"]
 
     asyncio.run(exercise())
+
+
+def test_database_quota_is_scoped_and_alerts_once_per_crossing(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    client_path = f"{BASE}/accounts/1/database-quota/refresh"
+    admin = "https://admin.example.test"
+    admin_path = f"{admin}/api/admin/accounts/1/database-quota/refresh"
+    summary = f"{admin}/api/admin/accounts/disk-quota-summary"
+    mib = 2**20
+    over = {
+        "database_bytes": 20 * mib,
+        "database_complete": True,
+        "file_bytes": 500 * mib,
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            no_csrf = await client.post(
+                client_path, headers={"Cookie": headers()["Cookie"]}
+            )
+            assert no_csrf.status_code == 403
+            wrong_host = await client.post(
+                "/api/admin/accounts/1/database-quota/refresh", headers=headers("admin")
+            )
+            assert wrong_host.status_code == 403
+            assert (await client.get(summary, headers=headers())).status_code == 401
+            forbidden = await client.post(client_path, headers=headers("bob"))
+            assert forbidden.status_code == 404
+            assert fake_agent.calls == []
+
+            fake_agent.queue_result(over)
+            checked = await client.post(client_path, headers=headers())
+            assert checked.status_code == 200, checked.text
+            quota = checked.json()
+            assert quota["status"] == "over_quota"
+            assert quota["database_bytes"] == 20 * mib
+            assert quota["file_bytes"] == 500 * mib
+            assert quota["disk_mb"] == 512
+            assert quota["last_verified_at"] == quota["checked_at"]
+            accounts = (await client.get(f"{BASE}/accounts", headers=headers())).json()
+            assert len(accounts) == 1
+            assert accounts[0]["database_quota"] == quota
+            assert accounts[0]["disk_used_mb"] == 520
+            bob = (await client.get(f"{BASE}/accounts", headers=headers("bob"))).json()
+            assert bob[0]["database_quota"] is None
+            assert (
+                await client.post(client_path, headers=headers())
+            ).status_code == 429
+
+            listing = await client.get(
+                f"{admin}/api/admin/accounts", headers=headers("admin")
+            )
+            assert listing.json()[0]["database_quota"] == quota
+            assert (await client.get(summary, headers=headers("admin"))).json() == {
+                "over_quota_accounts": 1
+            }
+
+            async def refresh_admin(reading: dict[str, object]) -> dict[str, object]:
+                fake_agent.queue_result(reading)
+                response = await client.post(admin_path, headers=headers("admin"))
+                assert response.status_code == 200, response.text
+                result: dict[str, object] = response.json()
+                return result
+
+            still_over = await refresh_admin(over)
+            assert still_over["status"] == "over_quota"
+            incomplete = await refresh_admin(
+                {"database_bytes": mib, "database_complete": False, "file_bytes": None}
+            )
+            assert incomplete["status"] == "over_quota"
+            assert incomplete["last_verified_at"] == still_over["last_verified_at"]
+            with Session(app.state.db) as db, db.begin():
+                db.get_one(Plan, 1).disk_mb = 520
+            recovered = await refresh_admin(over)
+            assert recovered["disk_mb"] == 520
+            assert recovered["status"] == "within_quota"
+            assert (await client.get(summary, headers=headers("admin"))).json() == {
+                "over_quota_accounts": 0
+            }
+            assert (await refresh_admin(over))["status"] == "within_quota"
+
+            # A partial subtotal can prove an overage but cannot prove recovery.
+            crossed_again = await refresh_admin(
+                {
+                    "database_bytes": 521 * mib,
+                    "database_complete": False,
+                    "file_bytes": None,
+                }
+            )
+            assert crossed_again["status"] == "over_quota"
+
+    asyncio.run(exercise())
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("db.quota_refresh", {"user": "alice"}),
+    ] * 6
+    with Session(app.state.db) as db:
+        entries = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "db.quota_status")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [(entry.user_id, entry.details) for entry in entries] == [
+            (1, {"status": "over_quota"}),
+            (3, {"status": "within_quota"}),
+            (3, {"status": "over_quota"}),
+        ]
+        notices = db.scalars(select(OutboxEmail).order_by(OutboxEmail.id)).all()
+        assert [(item.template, item.to, item.context) for item in notices] == [
+            (
+                "disk_quota_exceeded",
+                "operator@example.test",
+                {"username": "alice", "disk_mb": 512},
+            ),
+            (
+                "disk_quota_recovered",
+                "operator@example.test",
+                {"username": "alice", "disk_mb": 520},
+            ),
+            (
+                "disk_quota_exceeded",
+                "operator@example.test",
+                {"username": "alice", "disk_mb": 520},
+            ),
+        ]

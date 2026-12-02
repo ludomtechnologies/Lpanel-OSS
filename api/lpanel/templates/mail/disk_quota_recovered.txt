@@ -1,0 +1,3 @@
+Hosting account {{ username }} is back within its {{ disk_mb }} MiB disk quota.
+
+Open Accounts in the Lpanel admin panel for the latest usage.

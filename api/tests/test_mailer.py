@@ -721,3 +721,32 @@ def test_mail_test_cli_reports_relay_result(
     (tmp_path / "secrets.env").write_text("LPANEL_SMTP_FROM=override@example.test\n")
     assert runner.invoke(cli.app, args).exit_code == 0
     assert smtp.attempts.get_nowait()[0] == "<override@example.test>"
+
+
+@pytest.mark.parametrize(
+    ("template", "phrase"),
+    [
+        ("disk_quota_exceeded", "is over its"),
+        ("disk_quota_recovered", "is back within its"),
+    ],
+)
+def test_delivers_disk_quota_alert(
+    settings: Settings, smtp: FakeSMTP, tmp_path: Path, template: str, phrase: str
+) -> None:
+    with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        session.add(
+            OutboxEmail(
+                to="operator@example.test",
+                template=template,
+                context={"username": "alice", "disk_mb": 512},
+            )
+        )
+
+    assert process(settings, tmp_path / "mailer.lock")
+    _, recipient, message = smtp.attempts.get(timeout=1)
+    assert recipient == "<operator@example.test>"
+    for subtype in ("plain", "html"):
+        body = message.get_body(preferencelist=(subtype,))
+        assert body is not None
+        assert f"alice {phrase} 512 MiB disk quota" in body.get_content()
+    assert outbox(settings).status == "sent"

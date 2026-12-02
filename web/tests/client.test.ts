@@ -266,7 +266,7 @@ test('an overview upgrade link selects the owned account and posts one order for
   })
 
   await vi.waitFor(() => expect(root.content).toContain('1 of 2 used'))
-  expect(root.content).toContain('0 of 512 MB used')
+  expect(root.content).toContain('0 of 512 MiB used')
   expect(root.content).toContain('10 GB allowance')
   const link = root.findAll('a').find(({ props }) => props.href === '/upgrade?account=7')
   expect(link).toBeDefined()
@@ -552,4 +552,42 @@ test('password changes require matching confirmation, preserve input, and clear 
   expect(mutation?.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await mutation?.json()).toEqual({ current_password: ' current password ', new_password: newPassword })
   expect(form.findAll('input').map(({ value }) => value)).toEqual(['', '', ''])
+})
+
+test('overview shows disk usage and clears the warning on recovery', async () => {
+  let databaseQuota = {
+    database_bytes: 16 * 2 ** 20,
+    database_complete: false,
+    file_bytes: null as number | null,
+    disk_mb: 512,
+    status: 'over_quota',
+    checked_at: '2026-11-30T12:00:00Z',
+    last_verified_at: '2026-11-30T11:00:00Z',
+  }
+  const { root, requests } = await mountPanel('/', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/accounts') {
+      const disk_used_mb = databaseQuota.file_bytes == null ? null : (databaseQuota.file_bytes + databaseQuota.database_bytes) / 2 ** 20
+      return Response.json([{ ...account, disk_used_mb, database_quota: databaseQuota }])
+    }
+    expect(path).toBe('/api/client/accounts/7/database-quota/refresh')
+    expect(request.method).toBe('POST')
+    databaseQuota = { ...databaseQuota, status: 'within_quota', database_complete: true, file_bytes: 500 * 2 ** 20, database_bytes: 2 ** 20 }
+    return Response.json(databaseQuota)
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('This account is over its disk quota.'))
+  expect(root.content).toContain('16 MiB (partial)')
+  expect(root.content).toContain('Last verified')
+  expect(root.content).toContain('Disk usage check incomplete.')
+  expect(root.content).toContain('512 MiB allowance')
+  const check = root.findAll('button').find(button => button.content.includes('Check disk usage'))
+  expect(check).toBeDefined()
+  const click = check?.props.onClick as () => void
+  click()
+  await vi.waitFor(() => expect(root.content).toContain('501 of 512 MiB used'))
+  expect(root.content).not.toContain('This account is over its disk quota.')
+  expect(root.content).not.toContain('Disk usage check incomplete.')
+  const post = requests.find(({ method }) => method === 'POST')
+  expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
 })

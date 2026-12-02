@@ -104,6 +104,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/accounts', { signal }))
     },
+    async diskQuotaSummary(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/accounts/disk-quota-summary', { signal }))
+    },
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/sites', { signal }))
     },

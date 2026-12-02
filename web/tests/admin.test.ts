@@ -151,6 +151,8 @@ test('admin settings guard stale saves and the license view follows the current 
         return failLicensePoll
           ? new Response(null, { status: 503 })
           : Response.json(license)
+      case '/api/admin/accounts/disk-quota-summary':
+        return Response.json({ over_quota_accounts: 2 })
       case '/api/admin/license/key':
         return Response.json({ key })
       case '/api/auth/csrf':
@@ -173,6 +175,7 @@ test('admin settings guard stale saves and the license view follows the current 
   onTestFinished(() => app.unmount())
 
   await vi.waitFor(() => expect(root.content).toContain('License grace.'))
+  await vi.waitFor(() => expect(root.content).toContain('2 accounts are over their disk quotas.'))
   await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(1))
   const [form] = root.findAll('form')
   const toggle = form.findAll('input').find((node) => node.props.role === 'switch')
@@ -235,7 +238,7 @@ test('admin settings guard stale saves and the license view follows the current 
 
   root.button('Check now').click()
   await vi.waitFor(() => expect(root.content).toContain('The license is active.'))
-  expect(root.findAll('aside')).toHaveLength(0)
+  expect(root.findAll('aside').filter(node => node.content.includes('License grace.'))).toHaveLength(0)
   expect(root.content).not.toContain('License status refresh failed.')
 })
 
