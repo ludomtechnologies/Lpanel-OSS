@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# Run only on an explicitly marked, fresh systemd VM.
+set -Eeuo pipefail
+umask 077
+
+usage() {
+  cat <<USAGE
+Usage: $0 [--allow-unsigned] [--release-key FILE] [--portal-key FILE]
+          [--log-dir DIR] RELEASE_N RELEASE_N_PLUS_1 BROKEN_RELEASE_N_PLUS_2
+
+Each archive needs SHA256SUMS beside it. Signed archives also need
+SHA256SUMS.minisig and the test release public key. By default the runner
+looks beside release N for release.pub and portal-signing.pem.
+USAGE
+}
+die() { echo "e2e: $*" >&2; exit 1; }
+
+parse_args() {
+  media=()
+  allow_unsigned=()
+  release_key="" portal_key="" log_dir=""
+  while (( $# )); do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --allow-unsigned) allow_unsigned=(--allow-unsigned); shift ;;
+      --release-key|--portal-key|--log-dir)
+        [[ -n "${2:-}" && "$2" != --* ]] || die "$1 requires a value"
+        case "$1" in
+          --release-key) release_key="$2" ;;
+          --portal-key) portal_key="$2" ;;
+          --log-dir) log_dir="$2" ;;
+        esac
+        shift 2 ;;
+      --) shift; media+=("$@"); break ;;
+      -*) die "unknown option: $1" ;;
+      *) media+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#media[@]} == 3 ]] || die "pass exactly three release tarballs (see --help)"
+}
+
+guard_host() {
+  local uid="$1" os_release="$2" marker="$3"
+  [[ "$uid" == 0 ]] || die "run as root on a disposable VM"
+  [[ -r "$os_release" ]] &&
+    grep -Exq "ID=(debian|ubuntu|\"debian\"|\"ubuntu\"|'debian'|'ubuntu')" "$os_release" ||
+    die "expected Debian or Ubuntu in /etc/os-release"
+  [[ -f "$marker" && ! -L "$marker" && -O "$marker" ]] ||
+    die "refusing to run without a root-owned /etc/lpanel-e2e-disposable marker"
+}
+
+prepare_inputs() {
+  local arch path asset i sidecar
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "unsupported VM architecture" ;;
+  esac
+  local pattern="^lpanel-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-linux-$arch\.tar\.gz$"
+  for i in "${!media[@]}"; do
+    path="$(realpath -e -- "${media[i]}")"
+    asset="${path##*/}"
+    [[ -f "$path" && "$asset" =~ $pattern ]] || die "unexpected release archive: $path"
+    versions[i]="${BASH_REMATCH[1]}"
+    media[i]="$path"
+    [[ -f "${path%/*}/SHA256SUMS" ]] || die "SHA256SUMS is missing beside $path"
+    if [[ -f "${path%/*}/SHA256SUMS.minisig" ]]; then
+      signed=1
+    elif (( ${#allow_unsigned[@]} == 0 )); then
+      die "SHA256SUMS.minisig is missing beside $path (see --allow-unsigned)"
+    fi
+    staged[i]="$work/media/$i/$asset"
+  done
+  [[ "${versions[0]}" != "${versions[1]}" && "${versions[0]}" != "${versions[2]}" &&
+     "${versions[1]}" != "${versions[2]}" ]] || die "release versions must be distinct"
+
+  sidecar="${media[0]%/*}/release.pub"
+  if [[ -z "$release_key" && -f "$sidecar" ]]; then release_key="$sidecar"; fi
+  sidecar="${media[0]%/*}/portal-signing.pem"
+  if [[ -z "$portal_key" && -f "$sidecar" ]]; then portal_key="$sidecar"; fi
+  if (( signed )); then
+    [[ -n "$release_key" && -n "$portal_key" ]] ||
+      die "signed test releases require their release public key and matching portal private key"
+  fi
+  if [[ -n "$release_key" ]]; then release_key="$(realpath -e -- "$release_key")"; fi
+  if [[ -n "$portal_key" ]]; then portal_key="$(realpath -e -- "$portal_key")"; fi
+}
+
+stage_media() {
+  local i path asset dir media_dir stage sum
+  for i in "${!media[@]}"; do
+    path="${media[i]}" asset="${path##*/}" dir="${path%/*}" media_dir="${staged[i]%/*}"
+    mkdir -p -- "$media_dir"
+    cp -- "$path" "$dir/SHA256SUMS" "$media_dir/"
+    if [[ -f "$dir/SHA256SUMS.minisig" ]]; then
+      cp -- "$dir/SHA256SUMS.minisig" "$media_dir/"
+      minisign -Vm "$media_dir/SHA256SUMS" -p "$work/release.pub"
+    else
+      (( ${#allow_unsigned[@]} > 0 )) || die "missing signature for $asset"
+    fi
+    sum="$(awk -v asset="$asset" 'substr($0,65,2) ~ /^ [ *]$/ && substr($0,67)==asset' "$media_dir/SHA256SUMS")"
+    [[ -n "$sum" && "$(wc -l <<<"$sum")" == 1 ]] || die "expected one checksum for $asset"
+    (cd "$media_dir" && sha256sum -c <<<"$sum")
+
+    if [[ -z "$portal_key" ]]; then
+      # Explicitly unsigned local builds can use the VM's ephemeral portal key.
+      stage="$work/unpacked/${asset%.tar.gz}"
+      mkdir -p -- "$stage"
+      tar -xzf "${staged[i]}" -C "$stage" --strip-components=1 --no-same-owner
+      install -d -m 0755 "$stage/packaging/license-keys"
+      install -m 0644 "$work/portal.pem" "$stage/packaging/license-keys/test-portal.pem"
+      tar -czf "${staged[i]}" -C "${stage%/*}" "${stage##*/}"
+      (cd "$media_dir" && sha256sum -- "$asset" >SHA256SUMS)
+      rm -rf -- "$stage"
+    else
+      tar -xOzf "${staged[i]}" "${asset%.tar.gz}/packaging/license-keys/test-portal.pem" |
+        cmp - "$work/portal.pem" || die "portal key does not match $asset"
+    fi
+  done
+  # Keep an otherwise identical copy without the detached signature.
+  mkdir "$work/unsigned"
+  ln -- "${staged[0]}" "$work/unsigned/${staged[0]##*/}"
+  cp -- "${staged[0]%/*}/SHA256SUMS" "$work/unsigned/"
+}
+
+bootstrap() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends ca-certificates curl jq openssl minisign \
+    iproute2 pebble dnsmasq-base certbot python3 python3-aiosmtpd chromium chromium-driver python3-selenium
+
+  # Keep the scheduled GitHub check from racing the local updater assertions.
+  mkdir -p /etc/systemd/system/lpanel-update.service.d
+  printf '[Unit]\nConditionPathExists=!/etc/lpanel-e2e-disposable\n' \
+    >/etc/systemd/system/lpanel-update.service.d/90-e2e.conf
+
+  if [[ -n "$portal_key" ]]; then
+    install -m 0600 "$portal_key" "$work/portal-signing.pem"
+  else
+    openssl genpkey -algorithm ED25519 -out "$work/portal-signing.pem"
+  fi
+  openssl pkey -in "$work/portal-signing.pem" -pubout -out "$work/portal.pem"
+  if [[ -n "$release_key" ]]; then
+    cp -- "$release_key" "$work/release.pub"
+  else
+    minisign -G -W -p "$work/release.pub" -s "$work/throwaway.key"
+    rm -- "$work/throwaway.key"
+  fi
+  stage_media
+
+  printf '127.0.0.1 %s %s %s %s %s\n' "$admin" "$panel" "$mail" "$landing" "$site" >>/etc/hosts
+  dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --local=/test/ \
+    --listen-address=127.0.0.1 --bind-interfaces --port=15353 \
+    >"$log_dir/dnsmasq.log" 2>&1 &
+  echo "$!" >"$work/dnsmasq.pid"
+
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=Lpanel-E2E \
+    -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+    -keyout "$work/service.key" -out "$work/service.crt"
+  install -m 0644 "$work/service.crt" /usr/local/share/ca-certificates/lpanel-e2e-local.crt
+  update-ca-certificates
+
+  jq -n --arg cert "$work/service.crt" --arg key "$work/service.key" '{pebble: {
+    listenAddress: "127.0.0.1:14000", managementListenAddress: "127.0.0.1:15000",
+    certificate: $cert, privateKey: $key, httpPort: 80, tlsPort: 443
+  }}' >"$work/pebble.json"
+  env -u PEBBLE_VA_ALWAYS_VALID PEBBLE_VA_NOSLEEP=1 PEBBLE_WFE_NONCEREJECT=0 \
+    pebble -config "$work/pebble.json" -strict=false -dnsserver 127.0.0.1:15353 \
+    >"$log_dir/pebble.log" 2>&1 &
+  echo "$!" >"$work/pebble.pid"
+  curl -fsS --noproxy '*' --cacert "$work/service.crt" --retry 20 --retry-connrefused \
+    --retry-max-time 30 --max-time 3 https://127.0.0.1:15000/roots/0 >"$work/pebble-root.pem"
+  openssl x509 -in "$work/pebble-root.pem" -noout
+  printf '\n# Lpanel disposable VM\nserver = https://127.0.0.1:14000/dir\n' >>/etc/letsencrypt/cli.ini
+
+
+  local release="$work/portal-release"
+  mkdir "$release"
+  # Use the verified release's Python and wheelhouse without contacting PyPI.
+  tar -xzf "${staged[0]}" --strip-components=1 -C "$release"
+  "$release/bin/uv" venv --offline --no-config --no-python-downloads \
+    --python "$release/api/python/bin/python3" "$work/portal-venv"
+  "$release/bin/uv" pip install --offline --no-config --no-index \
+    --python "$work/portal-venv/bin/python" --find-links "$release/api/wheels" lpanel
+  "$work/portal-venv/bin/python" "$here/../fakes/account_portal.py" --port 18443 \
+    --ssl-certfile "$work/service.crt" --ssl-keyfile "$work/service.key" \
+    --signing-key "$work/portal-signing.pem" >"$log_dir/account-portal.log" 2>&1 &
+  echo "$!" >"$work/portal.pid"
+  curl -fsS --noproxy '*' --cacert "$work/service.crt" --retry 20 --retry-connrefused \
+    --retry-max-time 30 --max-time 3 https://127.0.0.1:18443/openapi.json >/dev/null
+
+  /usr/bin/python3 "$here/scenarios.py" smtp >"$log_dir/smtp.log" 2>&1 &
+  echo "$!" >"$work/smtp.pid"
+  for _ in {1..50}; do
+    if [[ -f "$work/smtp-ready" ]]; then break; fi
+    sleep 0.2
+  done
+  [[ -f "$work/smtp-ready" ]] || die "SMTP sink did not start"
+
+  # Keep real transport for every curl call except public IP discovery on this VM.
+  mkdir "$work/bin"
+  cat >"$work/bin/curl" <<'BASH'
+#!/usr/bin/env bash
+if [[ "$*" == '-fsS4 --max-time 5 https://api.ipify.org' ]]; then
+  printf '127.0.0.1\n'
+else
+  exec /usr/bin/curl "$@"
+fi
+BASH
+  chmod 0755 "$work/bin/curl"
+}
+
+install_panel() {
+  local archive="$1" pubkey
+  shift
+  pubkey="$(awk '/^RW[A-Za-z0-9+/=]*$/ {print}' "$work/release.pub")"
+  [[ -n "$pubkey" ]] || die "invalid test release public key"
+  PATH="$work/bin:$PATH" LPANEL_PUBKEY="$pubkey" bash "$here/../../install.sh" \
+    --role panel --web-stack fpm --account-url https://127.0.0.1:18443 \
+    --license-key LPK-01234-56789-ABCDE-FGHJS --admin-domain "$admin" \
+    --panel-domain "$panel" --mail-host "$mail" --landing-domain "$landing" \
+    --local-release "$archive" --yes --no-auto-update "$@" 2>&1 |
+    sed -E '/^[[:space:]]*Admin password[[:space:]]/d'
+}
+
+unsigned_install() {
+  if install_panel "$work/unsigned/${staged[0]##*/}" >"$work/unsigned-install.log"; then
+    die "installer accepted an unsigned release"
+  fi
+  cat "$work/unsigned-install.log"
+  grep -F 'unsigned; signed releases are required' "$work/unsigned-install.log"
+  [[ ! -e /opt/lpanel/current && ! -e /etc/lpanel/lpanel.conf ]]
+}
+
+assert_release() {
+  local version="$1"
+  [[ "$(readlink -e /opt/lpanel/current)" == "/opt/lpanel/releases/$version" ]]
+  [[ "$(cat /opt/lpanel/current/VERSION)" == "$version" ]]
+  curl -fsS --noproxy '*' --max-time 5 --cacert "$work/pebble-root.pem" \
+    "https://$admin/api/health" | jq -e --arg version "$version" \
+    '.status == "ok" and .version == $version'
+}
+
+install_release() {
+  install_panel "${staged[0]}" "${allow_unsigned[@]}"
+  assert_release "${versions[0]}"
+  # The installer configures Postfix on 25. Send panel mail to the test sink.
+  sed -i 's/^LPANEL_SMTP_PORT=.*/LPANEL_SMTP_PORT="12525"/' /etc/lpanel/lpanel.conf
+  grep -Fx 'LPANEL_SMTP_PORT="12525"' /etc/lpanel/lpanel.conf
+  systemctl restart lpanel-api
+  curl -fsS --noproxy '*' --max-time 5 --retry-all-errors --retry 15 --retry-delay 1 \
+    --cacert "$work/pebble-root.pem" "https://$admin/api/health" >/dev/null
+  assert_release "${versions[0]}"
+  jq -e '.state == "active"' /etc/lpanel/license-status.json
+  /usr/bin/python3 "$here/scenarios.py" domains
+}
+
+unsigned_update() {
+  local asset="${staged[1]##*/}"
+  mkdir "$work/unsigned-update"
+  ln -- "${staged[1]}" "$work/unsigned-update/$asset"
+  cp -- "${staged[1]%/*}/SHA256SUMS" "$work/unsigned-update/"
+  if lpanel-update --local "$work/unsigned-update/$asset" --yes >"$work/unsigned-update.log" 2>&1; then
+    die "updater accepted an unsigned release"
+  fi
+  cat "$work/unsigned-update.log"
+  grep -F 'unsigned; signed releases are required' "$work/unsigned-update.log"
+  assert_release "${versions[0]}"
+  [[ ! -e "/opt/lpanel/releases/${versions[1]}" ]]
+}
+
+update_release() {
+  lpanel-update --local "${staged[1]}" --yes "${allow_unsigned[@]}"
+  assert_release "${versions[1]}"
+  [[ "$(readlink -e /opt/lpanel/previous)" == "/opt/lpanel/releases/${versions[0]}" ]]
+  jq -e --arg version "${versions[1]}" '.state == "updated" and .current == $version' /var/lib/lpanel/update-status.json
+}
+
+broken_update() {
+  if lpanel-update --local "${staged[2]}" --yes "${allow_unsigned[@]}" >"$work/broken-update.log" 2>&1; then
+    die "broken release unexpectedly succeeded"
+  fi
+  cat "$work/broken-update.log"
+  grep -F "health check failed for ${versions[2]}" "$work/broken-update.log"
+  assert_release "${versions[1]}"
+  [[ "$(readlink -e /opt/lpanel/previous)" == "/opt/lpanel/releases/${versions[0]}" ]]
+  [[ ! -e "/opt/lpanel/releases/${versions[2]}" ]]
+  jq -e --arg current "${versions[1]}" --arg latest "${versions[2]}" \
+    '.state == "rolled_back" and .current == $current and .latest == $latest' /var/lib/lpanel/update-status.json
+}
+
+manual_rollback() {
+  lpanel-update --rollback --yes
+  assert_release "${versions[0]}"
+  jq -e --arg version "${versions[0]}" '.state == "rolled_back" and .current == $version' /var/lib/lpanel/update-status.json
+}
+
+security_checks() {
+  local listeners
+  listeners="$(ss -H -ltn 'sport = :8090')"
+  [[ -z "$listeners" ]] || die "unexpected TCP listener on port 8090: $listeners"
+  /usr/bin/python3 "$here/scenarios.py" phpmyadmin
+}
+
+run_step() {
+  local id="$1" title="$2" prerequisites="$3" dependency pid
+  shift 3
+  local -a required=()
+  read -r -a required <<<"$prerequisites"
+  for dependency in "${required[@]}"; do
+    if [[ "${passed[$dependency]:-}" != yes ]]; then
+      printf 'SKIP %s (requires %s)\n' "$title" "$dependency"
+      (( skipped += 1 ))
+      return 0
+    fi
+  done
+  printf 'RUN  %s\n' "$title"
+  # Run outside the wait condition so errexit applies within each step.
+  ( "$@" ) >"$log_dir/$id.log" 2>&1 &
+  pid=$!
+  if wait "$pid"; then
+    printf 'PASS %s\n' "$title"
+    passed[$id]=yes
+    (( successes += 1 ))
+  else
+    printf 'FAIL %s (see %s/%s.log)\n' "$title" "$log_dir" "$id"
+    tail -n 25 "$log_dir/$id.log"
+    (( failures += 1 ))
+  fi
+}
+
+cleanup() {
+  local pid_file
+  for pid_file in "$work/"*.pid; do
+    [[ -f "$pid_file" ]] || continue
+    kill "$(cat "$pid_file")" 2>/dev/null || true
+  done
+  rm -rf -- "$work"
+}
+
+main() {
+  parse_args "$@"
+  guard_host "$EUID" /etc/os-release /etc/lpanel-e2e-disposable
+  [[ -d /run/systemd/system ]] || die "systemd is required"
+  [[ ! -e /etc/lpanel/lpanel.conf && ! -e /opt/lpanel/current && ! -e /root/lpanel-credentials.txt ]] ||
+    die "this suite requires a fresh VM"
+
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  admin=admin.lpanel.test panel=panel.lpanel.test mail=mail.lpanel.test
+  landing=lpanel.test site=site.lpanel-e2e.test
+  work="$(mktemp -d /tmp/lpanel-e2e.XXXXXX)"
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  signed=0
+  versions=() staged=()
+  prepare_inputs
+  if [[ -z "$log_dir" ]]; then
+    log_dir="$(mktemp -d /var/tmp/lpanel-e2e-logs.XXXXXX)"
+  else
+    mkdir -m 0700 -- "$log_dir"
+    log_dir="$(realpath -e -- "$log_dir")"
+  fi
+  printf 'Logs: %s\n' "$log_dir"
+
+  export LPANEL_E2E_WORK="$work" LPANEL_E2E_ADMIN="$admin" LPANEL_E2E_PANEL="$panel" \
+    LPANEL_E2E_MAIL="$mail" LPANEL_E2E_LANDING="$landing" LPANEL_E2E_SITE="$site"
+  export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+  export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,$admin,$panel,$mail,$landing,$site"
+  export no_proxy="$NO_PROXY"
+
+  declare -A passed=()
+  successes=0 failures=0 skipped=0
+  run_step setup 'Prepare release media, DNS, Pebble, SMTP, and account portal' '' bootstrap
+  run_step unsigned_install 'Installer refuses unsigned media by default' setup unsigned_install
+  run_step install 'Install release N with four distinct HTTPS domains and activate its license' setup install_release
+  run_step admin_login 'Admin signs in on the admin domain and is rejected on the client domain' install \
+    /usr/bin/python3 "$here/scenarios.py" admin-login
+  run_step plan 'Create a public plan and see it render on the landing page' admin_login \
+    /usr/bin/python3 "$here/scenarios.py" plan
+  run_step signup 'Sign up on the landing domain and verify email from the SMTP sink' plan \
+    /usr/bin/python3 "$here/scenarios.py" signup
+  run_step client_login 'Client signs in on the client domain and is rejected on the admin domain' signup \
+    /usr/bin/python3 "$here/scenarios.py" client-login
+  run_step isolation 'Host-only cookies and admin API host isolation' 'admin_login client_login' \
+    /usr/bin/python3 "$here/scenarios.py" isolation
+  run_step approval 'Approve the signup and serve the provisioned site placeholder' signup \
+    /usr/bin/python3 "$here/scenarios.py" approval
+  run_step database 'Create a MariaDB database and enforce the one-database plan limit' 'client_login approval' \
+    /usr/bin/python3 "$here/scenarios.py" database
+  run_step security 'No listener on TCP 8090 or phpMyAdmin on the admin domain' install security_checks
+  run_step unsigned_update 'Updater refuses unsigned media by default' install unsigned_update
+  run_step update 'Update from release N to N+1' install update_release
+  run_step broken 'Release N+2 fails its health check and rolls back to N+1' update broken_update
+  run_step rollback 'Explicit rollback restores release N' update manual_rollback
+
+  journalctl -b --no-pager -n 300 -u lpanel-api -u lpanel-agent -u nginx -u mariadb \
+    >"$log_dir/systemd.log" 2>&1 || true
+  if [[ -f /var/log/lpanel/install.log ]]; then
+    sed -E '/^[[:space:]]*Admin password[[:space:]]/d' /var/log/lpanel/install.log >"$log_dir/installer.log"
+  fi
+  if [[ -f /var/log/letsencrypt/letsencrypt.log ]]; then
+    cp /var/log/letsencrypt/letsencrypt.log "$log_dir/certbot.log"
+  fi
+  printf '\nSummary: %s PASS, %s FAIL, %s SKIP\n' "$successes" "$failures" "$skipped"
+  (( failures == 0 && skipped == 0 ))
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

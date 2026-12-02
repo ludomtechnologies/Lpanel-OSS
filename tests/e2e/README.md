@@ -1,6 +1,92 @@
 # End-to-end tests
 
-Full-system tests live here and require a Debian or Ubuntu VM with systemd.
+Full-system tests live here. Run the T9.4 suite on a fresh disposable Debian 12
+VM booted with systemd. Use a VM with the same architecture as the build host
+and at least 2 GiB of RAM and 8 GiB of free disk space. The VM needs HTTPS access
+to its Debian package repositories. The suite installs nginx, PHP-FPM, MariaDB
+and Postfix and writes files under `/etc` and `/opt/lpanel`. Discard the VM
+after each run.
+
+## Full install, provisioning, and update suite
+
+Build the test artifacts from the checkout on your development machine or CI
+build worker. Use the normal release build prerequisites, including Cargo with
+the matching Linux musl target, Node.js/npm, uv, OpenSSL, and minisign.
+
+```bash
+bash tests/e2e/make-test-releases.sh
+```
+
+The default output is `dist/e2e`, with releases `0.9.0`, `0.9.1` and `0.9.2`
+for the build host. The last release contains an API that starts and answers
+health requests with a failing status. Pass `--version MAJOR.MINOR.PATCH` to
+change the starting version and `--output DIR` to choose a new bundle directory.
+The bundle includes a signed `SHA256SUMS`, the test release verification key
+`release.pub`, and the fake portal's test-only private key
+`portal-signing.pem`. Keep the bundle private and use its keys only in these
+VMs. The builder destroys the temporary minisign private key when it exits.
+
+For a run over SSH, provision the VM with root SSH access from
+`~/.ssh/lpanel_e2e_vm`, verify its SSH host key, and create the following
+marker **inside the VM**.
+
+```bash
+install -o root -g root -m 0600 /dev/null /etc/lpanel-e2e-disposable
+```
+
+From the development machine or CI worker, run the following command.
+
+```bash
+bash tests/e2e/remote.sh HOST
+```
+
+The wrapper copies the committed checkout and the bundle to `root@HOST`, runs
+the suite, streams the step results, and retrieves logs even if the suite
+returns a failure. Local logs are under `dist/e2e-logs.*`. Pass a bundle
+directory after `HOST` to override the default. CI can run the same two commands
+after provisioning and marking a fresh VM, upload `dist/e2e-logs.*` as artifacts
+on success or failure, then destroy the VM. Configure CI to supply the SSH
+identity and the verified host key without printing either.
+
+To run directly from a VM console, copy the checkout and bundle to the marked
+VM, then run the following as root from the checkout. For arm64, use the
+`linux-arm64.tar.gz` filenames.
+
+```bash
+media=/root/lpanel-e2e-media
+bash tests/e2e/run.sh \
+  "$media/lpanel-0.9.0-linux-amd64.tar.gz" \
+  "$media/lpanel-0.9.1-linux-amd64.tar.gz" \
+  "$media/lpanel-0.9.2-linux-amd64.tar.gz"
+```
+
+Each tarball needs its `SHA256SUMS` beside it. Signed media also needs the
+matching `SHA256SUMS.minisig`, a release public key, and the fake portal private
+key corresponding to `packaging/license-keys/test-portal.pem` in all three
+archives. By default the runner reads the two keys next to release N. Use
+`--release-key FILE` and `--portal-key FILE` for other paths. For locally
+built unsigned media, pass `--allow-unsigned` to the runner or SSH wrapper.
+The runner verifies checksums before adding its ephemeral fake portal public
+key to private staging copies if the unsigned media has no matching key.
+Existing detached signatures are always verified.
+
+The suite exercises real Pebble HTTP-01 validation with local DNS. It checks
+the four system domains over HTTPS, renders the plan and logs in with
+Chromium, consumes a verification email from a local SMTP sink, provisions a
+site, and checks the database limit in both the API and MariaDB. It verifies
+the expected release and health response after updating and after each kind
+of rollback. The installer and updater both get a separate unsigned-media
+refusal test, even when the main run uses the opt-in flag. The summary reports
+PASS, FAIL, and steps skipped because a prerequisite failed. The runner exits
+non-zero if any test fails or is skipped. Use `--log-dir` with an unused path
+to choose the VM log destination.
+
+The argument and VM guard test runs safely with fixtures on a development
+machine.
+
+```bash
+bash tests/installer/e2e_guard_test.sh
+```
 
 ## Licensing and installer activation
 

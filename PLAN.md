@@ -352,7 +352,7 @@ Added in M12–M17:
   Tests run uninstall.sh against a fake root with stubbed systemctl/nginx/mariadb (like the installer tests); never run it against the real system on the dev server.
   *Done when:* installer tests cover default uninstall, `--purge`, typed confirmation for `--purge-config`, and preflight refusal for mounts or a SQLite database outside managed purge paths. A root-only journal and saved runner resume interrupted work while the API stays in maintenance. nginx verifies a fresh generation, retains boot recovery through commit, and keeps a rejecting default for retained sites. Unit-file and enablement rollback is durable, privileged Python runs in isolation, and default uninstall removes the phpMyAdmin pool and managed tmpfs.
 
-- [ ] **T9.4 E2E tests**
+- [x] **T9.4 E2E tests**
   `tests/e2e/` runs against a fresh Debian 12 VM (Vagrant, LXD, or a CI runner with systemd) using `install.sh --local-release` and a Pebble ACME test server. Covers:
   - install with distinct Admin Panel, Client Panel, Mail Server Host and Landing Page domains
   - admin login at `https://<admin>/` and client login at `https://<panel>/`; each role's login is rejected on the other domain
