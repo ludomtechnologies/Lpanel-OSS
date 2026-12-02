@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs::File,
     io::{self, Read, Seek},
@@ -37,6 +38,41 @@ const DB_OPTIONS: &str = "database.cnf";
 const CLI_ADAPTER: &str = "joomla-update.php";
 const RELEASES: &str = "https://api.github.com/repos/joomla/joomla-cms/releases/tags";
 const PACKAGES: &str = "https://github.com/joomla/joomla-cms/releases/download";
+const CHECKSUM_CACHE_TTL: Duration = Duration::from_secs(3600);
+const CHECKSUM_CACHE_CAPACITY: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct ReleaseChecksums {
+    entries: VecDeque<ReleaseChecksum>,
+}
+
+struct ReleaseChecksum {
+    url: String,
+    digest: String,
+    expires: Instant,
+}
+
+impl ReleaseChecksums {
+    pub(super) fn get(&self, url: &str, now: Instant) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|entry| entry.url == url && entry.expires > now)
+            .map(|entry| entry.digest.clone())
+    }
+
+    pub(super) fn remember(&mut self, url: String, digest: String, now: Instant) {
+        self.entries
+            .retain(|entry| entry.url != url && entry.expires > now);
+        if self.entries.len() == CHECKSUM_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ReleaseChecksum {
+            url,
+            digest,
+            expires: now + CHECKSUM_CACHE_TTL,
+        });
+    }
+}
 
 pub(super) async fn update_target(
     ops: &Operations,
@@ -255,7 +291,6 @@ impl Update<'_> {
         }
         validate::stable_release_version(version)?;
         Download {
-            downloader: self.pending.site.owner,
             ops: self.ops,
             workspace: self.workspace,
             pending: self.pending,

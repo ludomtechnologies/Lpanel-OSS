@@ -856,6 +856,14 @@ def test_lost_rebuild_reply_blocks_mutations_until_its_dispatch_deadline(
     settings: Settings, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = 1
+    call = AgentClient.call
+
+    async def check_timeout(self, op, params=None, *, response_timeout=None):
+        if op == "system.rebuild":
+            assert response_timeout is not None and response_timeout >= 180.0
+        return await call(self, op, params, response_timeout=response_timeout)
+
+    monkeypatch.setattr(AgentClient, "call", check_timeout)
     monkeypatch.setattr(hosted_config, "monotonic_ns", lambda: now)
     fake_agent.queue_response(b"")
     fake_agent.queue_result({"deleted": True})
@@ -872,6 +880,7 @@ def test_lost_rebuild_reply_blocks_mutations_until_its_dispatch_deadline(
                 assert (await api.post("system/rebuild")).status_code == 503
             with Session(create_db_engine(settings.db_url)) as db:
                 deadline = db.get_one(RebuildDispatch, 1).deadline_ns
+            assert deadline == now + 105_000_000_000
             assert fake_agent.calls[0]["params"]["dispatch_deadline_ns"] == deadline
             async with AsyncClient(
                 transport=ASGITransport(app=create_app(settings)),

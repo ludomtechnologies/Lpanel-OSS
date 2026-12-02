@@ -191,17 +191,25 @@ async fn dispatch_with_context(line: &[u8], deadline: Instant, ops: &Operations)
 
 async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations) -> Response {
     let expired = Instant::now() >= deadline;
-    let deadline = match request.op.as_str() {
+    let timeout = match request.op.as_str() {
         "account.suspend"
         | "account.unsuspend"
         | "account.delete"
         | "site.delete"
         | "site.set_php"
-        | "appinstall.set_queue_worker" => {
-            deadline + config_txn::queue::LIFECYCLE_TIMEOUT - REQUEST_TIMEOUT
+        | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "system.rebuild"
+            if request
+                .params
+                .get("dry_run")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true) =>
+        {
+            config_txn::queue::LIFECYCLE_TIMEOUT
         }
-        _ => deadline,
+        _ => REQUEST_TIMEOUT,
     };
+    let deadline = deadline + (timeout - REQUEST_TIMEOUT);
     let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
         Some(_) if expired => Err(ResponseError::new(ErrorCode::Internal, "request timed out")),
         // Operations enforce their deadline and finish any required rollback

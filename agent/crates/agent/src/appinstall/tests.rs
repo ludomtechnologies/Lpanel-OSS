@@ -20,7 +20,11 @@ use lpanel_proto::validate::{
 };
 use nix::unistd::geteuid;
 use ring::digest::digest;
-use tokio::sync::{Notify, oneshot};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::{Notify, oneshot},
+};
 
 use super::*;
 use crate::{
@@ -84,6 +88,8 @@ fn wordpress_archive() -> &'static [u8] {
 const JOOMLA_VERSION: &str = "5.4.10";
 const JOOMLA_ARCHIVE: &str = "Joomla_5.4.10-Stable-Full_Package.tar.gz";
 const JOOMLA_URL: &str = "https://github.com/joomla/joomla-cms/releases/download/5.4.10/Joomla_5.4.10-Stable-Full_Package.tar.gz";
+const JOOMLA_METADATA_URL: &str =
+    "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10";
 
 #[derive(Clone, Copy, Default)]
 enum Failure {
@@ -138,6 +144,7 @@ struct Runner {
     refuse_scope_stop: AtomicBool,
     failure: Failure,
     joomla_database: Mutex<Vec<u8>>,
+    tamper_joomla_archive: AtomicBool,
     restore_blocked: AtomicBool,
 }
 
@@ -378,14 +385,19 @@ impl CommandRunner for Runner {
                             }
                             return Ok(output);
                         }
-                        if !url.starts_with(WORDPRESS_ARCHIVE_URL) {
+                        if url.starts_with(WORDPRESS_ARCHIVE_URL)
+                            || url.starts_with("https://api.github.com/repos/joomla/joomla-cms/")
+                            || url.starts_with("https://github.com/joomla/joomla-cms/")
+                        {
+                            assert!(argv.contains(&"--reuid=65534"));
+                            assert!(argv.contains(&"--regid=65534"));
+                            assert_eq!(cwd, Path::new("/"));
+                        } else {
                             let owner = fs::metadata(self.root.join(DOCROOT))?;
                             assert!(argv.contains(&format!("--reuid={}", owner.uid()).as_str()));
                             assert!(argv.contains(&format!("--regid={}", owner.gid()).as_str()));
                         }
                         if url.starts_with(WORDPRESS_ARCHIVE_URL) {
-                            assert!(argv.contains(&"--reuid=65534"));
-                            assert!(argv.contains(&"--regid=65534"));
                             if url == format!("{WORDPRESS_ARCHIVE_URL}.sha1") {
                                 assert!(argv.contains(&"--fsize=8192:8192"));
                                 if matches!(self.failure, Failure::WordPressMissingChecksum) {
@@ -422,10 +434,7 @@ impl CommandRunner for Runner {
                                 release["assets"][0]["digest"] = json!(format!("sha256:{digest}"));
                                 release
                             } else {
-                                assert_eq!(
-                                    url,
-                                    "https://api.github.com/repos/joomla/joomla-cms/releases/tags/5.4.10"
-                                );
+                                assert_eq!(url, JOOMLA_METADATA_URL);
                                 json!({
                                     "draft": false,
                                     "prerelease": false,
@@ -445,6 +454,11 @@ impl CommandRunner for Runner {
                                     || url.ends_with("/Joomla_5.4.11-Stable-Update_Package.zip")
                             );
                             file.write_all(ARCHIVE)?;
+                            if url == JOOMLA_URL
+                                && self.tamper_joomla_archive.load(Ordering::Relaxed)
+                            {
+                                file.write_all(b"changed archive bytes")?;
+                            }
                         }
                     } else if argv.contains(&"/usr/bin/tar") {
                         let index = argv.iter().position(|arg| *arg == "/usr/bin/tar").unwrap();
@@ -1309,6 +1323,7 @@ impl Fixture {
             refuse_scope_stop: AtomicBool::default(),
             failure,
             joomla_database: Mutex::new(b"original schema and rows".to_vec()),
+            tamper_joomla_archive: AtomicBool::default(),
             restore_blocked: AtomicBool::new(false),
         });
         let mut ops = Operations::new(fs, runner.clone(), Default::default());
@@ -1794,6 +1809,94 @@ async fn installs_joomla_in_the_recorded_subfolder_from_the_verified_copy() {
 }
 
 #[tokio::test]
+async fn orphaned_joomla_receipts_are_removed_after_rollback() {
+    let fixture = Fixture::new(Failure::None);
+    install_joomla(&fixture, "/cms").await.unwrap();
+    let fs = &fixture.ops.fs;
+    let manifest = state::install_file("alice", "example.com", "/cms");
+    let app = state::read(fs, &manifest).unwrap().unwrap();
+
+    // An older agent removed the other site's JSON manifest during deletion.
+    let orphan = state::install_file("freddy", "retired.example", "/").with_extension("joomla");
+    fs.durable_private_directory(orphan.parent().unwrap())
+        .unwrap();
+    fs.write_atomic(&orphan, app.id.as_bytes(), 0o600, site::agent_owner())
+        .unwrap();
+
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let activation = fs.lock_configuration().unwrap();
+    assert!(
+        state::reap_orphaned_joomla_receipts(&fixture.ops, deadline)
+            .await
+            .is_err()
+    );
+    assert!(fs.path_exists(&orphan).unwrap());
+    drop(activation);
+
+    state::reap_orphaned_joomla_receipts(&fixture.ops, deadline)
+        .await
+        .unwrap();
+    assert!(!fs.path_exists(&orphan).unwrap());
+    assert!(app.is_joomla(fs).unwrap());
+}
+
+#[tokio::test]
+async fn joomla_reuses_verified_release_metadata_and_checks_every_archive() {
+    // A failure after verification makes the same install safe to retry.
+    let fixture = Fixture::new(Failure::JoomlaInstall);
+    let metadata_requests = || {
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| {
+                command
+                    .args
+                    .last()
+                    .is_some_and(|arg| arg == JOOMLA_METADATA_URL)
+            })
+            .count()
+    };
+    for _ in 0..2 {
+        let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed));
+        assert!(!error.message.contains("SHA-256"), "{error:?}");
+    }
+    assert_eq!(metadata_requests(), 1);
+
+    fixture
+        .runner
+        .tamper_joomla_archive
+        .store(true, Ordering::Relaxed);
+    let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+    assert!(error.message.contains("SHA-256 mismatch"));
+    assert_eq!(metadata_requests(), 1);
+
+    {
+        let mut cache = fixture.ops.joomla_checksums.lock().await;
+        let now = Instant::now();
+        assert!(cache.get(JOOMLA_URL, now).is_some());
+        assert!(
+            cache
+                .get(JOOMLA_URL, now + Duration::from_secs(3600))
+                .is_none()
+        );
+        *cache = JoomlaReleaseChecksums::default();
+    }
+    for _ in 0..2 {
+        let error = install_joomla(&fixture, "/cms").await.unwrap_err();
+        assert!(error.message.contains("SHA-256 mismatch"));
+    }
+    assert_eq!(
+        metadata_requests(),
+        3,
+        "failed verification must not populate the cache"
+    );
+}
+
+#[tokio::test]
 async fn joomla_protects_existing_log_and_temporary_files_on_publication() {
     for path in ["/", "/apps/cms"] {
         let fixture = Fixture::new(Failure::None);
@@ -2217,6 +2320,53 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
             format!("/{SITE}/.lpanel-app-{}/public", retained.id)
         );
     }
+}
+
+#[tokio::test]
+async fn recreated_site_reports_the_retained_application_docroot() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(false).await.unwrap();
+    fixture
+        .runner
+        .run(&site::php_command("start", "8.3"))
+        .await
+        .unwrap();
+    let project = fixture.manifest().project.unwrap();
+    let retained_docroot = format!(
+        "/{SITE}/{}/public",
+        app_root(Some(&project), None).display()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    site::dispatch(
+        &fixture.ops,
+        site::Action::Delete,
+        json!({"user": "alice", "domain": "example.com", "preserve_php_pool": true})
+            .as_object()
+            .unwrap(),
+        deadline,
+    )
+    .await
+    .unwrap();
+
+    let create = json!({"user": "alice", "domain": "example.com", "aliases": [], "php": "8.3",
+        "request_id": "e4c1ec828e0d4c36b5295cf83cca2e0b"});
+    for _ in 0..2 {
+        let result = site::dispatch_with_env(
+            &fixture.ops,
+            site::Action::Create,
+            create.as_object().unwrap(),
+            deadline,
+            system_domains,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, json!({"docroot": retained_docroot}));
+    }
+    assert!(
+        fs::read_to_string(fixture.at(VHOST))
+            .unwrap()
+            .contains(&format!("root {retained_docroot};"))
+    );
 }
 
 impl Fixture {
@@ -2966,7 +3116,15 @@ async fn suspension_stops_an_active_quick_app_install_scope() {
         .unwrap();
 
     let ops = fixture.ops.clone();
-    let suspension = tokio::spawn(async move { suspend_wordpress_account(&ops).await });
+    let suspension = tokio::spawn(async move {
+        crate::account::dispatch(
+            &ops,
+            crate::account::Action::Suspend,
+            json!({"user": "alice"}).as_object().unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+    });
     tokio::time::timeout(Duration::from_secs(5), wait_for_stop_request)
         .await
         .unwrap()
@@ -3470,6 +3628,161 @@ async fn toggling_queue_rolls_back_a_failed_start_and_site_deletion_stops_it() {
     .unwrap();
     assert!(!path.exists());
     assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+}
+
+async fn queue_rebuild_fixture() -> Fixture {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let boot_id = fixture.at("proc/sys/kernel/random/boot_id");
+    fs::create_dir_all(boot_id.parent().unwrap()).unwrap();
+    fs::write(boot_id, "b66b4bd0-60ce-4faf-ad43-d364c421a621\n").unwrap();
+    fs::write(
+        fixture.at("etc/nginx/fastcgi.conf"),
+        "# FastCGI parameters\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.at(&format!("proc/{}/maps", std::process::id())),
+        "master address space",
+    )
+    .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn rebuild_rpc_allows_a_healthy_worker_to_drain() {
+    let fixture = queue_rebuild_fixture().await;
+    fixture
+        .ops
+        .fs
+        .remove_file(&templates::pool_path("alice", "8.3"))
+        .unwrap();
+    let unit_path = fixture
+        .at("etc/systemd/system")
+        .join(queue::unit("alice", "example.com"));
+    let (stopping, started) = oneshot::channel();
+    let (resume, drained) = oneshot::channel();
+    *fixture.runner.queue_stop_gate.lock().unwrap() = Some((stopping, drained));
+    let (client, server) = UnixStream::pair().unwrap();
+    let server = tokio::spawn(crate::serve_connection_with_context(
+        server,
+        Arc::new(fixture.ops.clone()),
+    ));
+    let mut client = BufReader::new(client);
+    let now = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
+    let cutoff = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32)
+        + crate::config_txn::queue::LIFECYCLE_TIMEOUT;
+    let request = json!({
+        "id": "rebuild",
+        "op": "system.rebuild",
+        "params": {"dry_run": false, "accounts": [{"user": "alice", "suspended": false}],
+                   "sites": [], "dispatch_deadline_ns": cutoff.as_nanos()}
+    });
+    client
+        .get_mut()
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    tokio::select! {
+        result = started => result.unwrap(),
+        _ = client.read_line(&mut reply) => panic!("rebuild replied before drain: {reply}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    assert!(unit_path.is_file());
+    assert!(fixture.at(VHOST).is_file());
+    resume.send(()).unwrap();
+    client.read_line(&mut reply).await.unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], "rebuild");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(!unit_path.exists());
+    assert!(!fixture.at(VHOST).exists());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+    drop(client);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_stops_the_queue_before_pruning_the_vhost() {
+    let fixture = queue_rebuild_fixture().await;
+    let retained =
+        templates::render_vhost(&fixture.ops.fs, "alice", "retained.example.com", &[], false)
+            .unwrap();
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            &retained.path,
+            retained.contents.as_bytes(),
+            0o644,
+            site::agent_owner(),
+        )
+        .unwrap();
+    let unit = queue::unit("alice", "example.com");
+    let unit_path = fixture.at("etc/systemd/system").join(&unit);
+    let rebuild = || async {
+        crate::rebuild::dispatch_with_env(
+            &fixture.ops,
+            json!({"dry_run": false,
+                "accounts": [{"user": "alice", "suspended": false}],
+                "sites": [{"user": "alice", "domain": "retained.example.com", "aliases": [], "php": "8.3"}]})
+                .as_object()
+                .unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+            system_domains,
+        )
+        .await
+    };
+
+    fixture.runner.queue.lock().unwrap().stop_fails = true;
+    let error = rebuild().await.unwrap_err();
+    assert!(error.message.contains(&unit), "{error:?}");
+    assert!(unit_path.is_file());
+    assert!(fixture.at(VHOST).is_file());
+
+    fixture.runner.queue.lock().unwrap().stop_fails = false;
+    rebuild().await.unwrap();
+    assert!(!unit_path.exists());
+    assert!(!fixture.at(VHOST).exists());
+    assert!(fixture.ops.fs.path_exists(&retained.path).unwrap());
+    assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+    assert!(fixture.manifest().worker_enabled());
+
+    let fs = &fixture.ops.fs;
+    add_php_pool(fs, "alice", "8.2");
+    fs.remove_file(&templates::pool_path("alice", "8.2"))
+        .unwrap();
+    let change_php = async |php| {
+        site::dispatch(
+            &fixture.ops,
+            site::Action::SetPhp,
+            json!({"user": "alice", "domain": "retained.example.com", "php": php})
+                .as_object()
+                .unwrap(),
+            Instant::now() + INSTALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(site::active_app_php_version(fs, "alice").unwrap(), php);
+        assert!(!unit_path.exists());
+        assert!(fixture.runner.queue.lock().unwrap().active.is_empty());
+    };
+    change_php("8.2").await;
+
+    // A managed vhost using the pruned domain can now belong to another account.
+    add_hosted_site(fs, "bobby", "bobby.example", 24001);
+    let reassigned = templates::render_vhost(fs, "bobby", "example.com", &[], false).unwrap();
+    fs.write_atomic(
+        &reassigned.path,
+        reassigned.contents.as_bytes(),
+        0o644,
+        site::agent_owner(),
+    )
+    .unwrap();
+    change_php("8.3").await;
 }
 
 #[tokio::test]

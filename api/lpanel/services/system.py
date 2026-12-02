@@ -30,6 +30,9 @@ _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
 # Leave space below the agent's 1 MiB line limit for the RPC envelope and fields.
 _REBUILD_CHUNK_BYTES = 1024 * 1024 - 1024
 _REBUILD_SESSION_BYTES = 16 * 1024 * 1024
+# Match the agent's queue lifecycle budget and leave room for rollback and I/O.
+_REBUILD_APPLY_TIMEOUT = 105.0
+_REBUILD_REPLY_TIMEOUT = 180.0
 logger = logging.getLogger(__name__)
 
 
@@ -239,8 +242,10 @@ async def call_agent[T: BaseModel](
     op: str,
     result_type: type[T],
     params: dict[str, JsonValue] | None = None,
+    *,
+    response_timeout: float | None = None,
 ) -> T:
-    result = await agent.call(op, params)
+    result = await agent.call(op, params, response_timeout=response_timeout)
     try:
         return result_type.model_validate(result)
     except ValidationError:
@@ -358,6 +363,12 @@ async def _apply_rebuild(
     if dry_run:
         return await call_agent(agent, "system.rebuild", RebuildPlan, params)
 
-    with hosted_config.dispatch(db, agent.timeout) as deadline:
+    with hosted_config.dispatch(db, _REBUILD_APPLY_TIMEOUT) as deadline:
         params["dispatch_deadline_ns"] = deadline
-        return await call_agent(agent, "system.rebuild", RebuildPlan, params)
+        return await call_agent(
+            agent,
+            "system.rebuild",
+            RebuildPlan,
+            params,
+            response_timeout=_REBUILD_REPLY_TIMEOUT,
+        )

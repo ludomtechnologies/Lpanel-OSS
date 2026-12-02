@@ -7,20 +7,22 @@ use data_encoding::HEXLOWER;
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
+use tokio::{task::spawn_blocking, time::Instant};
 
 use crate::{
-    account::{ready_account, web_group},
-    config_txn::ConfigTxn,
+    account::{config_error, ready_account, web_group},
+    config_txn::{ConfigGuard, ConfigTxn},
     fs_root::{
         FsRoot, SiteDocroot,
         appinstall::{Identity, app_root},
     },
+    operations::Operations,
     site::agent_owner,
     templates,
 };
 
 use super::{
-    fs_error,
+    check_deadline, fs_error,
     recipe::{Cron, invalid_recipe, relative_path, validate_argv},
 };
 
@@ -309,7 +311,7 @@ pub(crate) fn stage_account_removal(
             "quick app database rollback is pending for this account",
         ));
     }
-    super::queue::stage_account_workers(fs, txn, user, true, None)?;
+    super::queue::stage_account_workers(fs, txn, user, true, None, |_| false)?;
     for directory in manifest_directories(fs)? {
         for path in records(fs, &directory)? {
             if read(fs, &path)?.is_some_and(|app| app.user == user) {
@@ -332,6 +334,64 @@ fn stage_joomla_removal(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(fs_error(error)),
     }
+}
+
+pub(super) async fn reap_orphaned_joomla_receipts(
+    ops: &Operations,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let fs = ops.fs.clone();
+    let receipts = spawn_blocking(move || -> Result<Vec<PathBuf>, ResponseError> {
+        let mut receipts = Vec::new();
+        for directory in manifest_directories(&fs)? {
+            if !is_manifest_key(directory.file_name()) {
+                continue;
+            }
+            let names = match fs.protected_names(&directory) {
+                Ok(names) => names,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fs_error(error)),
+            };
+            for name in &names {
+                let path = Path::new(name);
+                if path.extension().is_some_and(|ext| ext == "joomla")
+                    && is_manifest_key(path.file_stem())
+                    && names
+                        .binary_search(&path.with_extension("json").into_os_string())
+                        .is_err()
+                {
+                    receipts.push(directory.join(path));
+                }
+            }
+        }
+        Ok(receipts)
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))??;
+    if receipts.is_empty() {
+        return Ok(());
+    }
+
+    // A publication may have been in progress during discovery. Replay any
+    // configuration journal and recheck each companion while writers are excluded.
+    let fs = &ops.fs;
+    let _guard = ConfigGuard::acquire(fs, ops.runner.as_ref(), deadline, &ops.recovery)
+        .await
+        .map_err(config_error)?;
+    for receipt in receipts {
+        check_deadline(deadline)?;
+        match fs.open_trusted_file(&receipt.with_extension("json"), 0o077) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(fs_error(error)),
+        }
+        match fs.open_trusted_file(&receipt, 0o077) {
+            Ok(_) => fs.remove_file(&receipt).map_err(fs_error)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(fs_error(error)),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn manifest_directories(fs: &FsRoot) -> Result<Vec<PathBuf>, ResponseError> {

@@ -581,7 +581,7 @@ Each task takes the open items under "## Follow-ups" (not marked resolved, verif
   Scope: `agent/` except the app installer (config_txn, fs_root, account, site, database, acme/ssl, rebuild, phpmyadmin, license, tools, operations).
   *Done when:* every open follow-up in this scope is resolved with a test or deferred with a reason; full checks pass.
 
-- [ ] **H6b P3 cleanup: app installer and recipes**
+- [x] **H6b P3 cleanup: app installer and recipes**
   Scope: `agent/crates/agent/src/appinstall*`, recipes, and their API/web parts (WordPress, Laravel, Joomla, cron, quick apps).
   *Done when:* every open follow-up in this scope is resolved with a test or deferred with a reason; full checks pass.
 
@@ -713,9 +713,9 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T14.6b review) P3: Laravel update staging copied unrelated uploads under a 256 MiB per-file limit. The update now stages only its dependencies, cache and PHP entrypoints. (resolved in T14.6b)
 - (from T14.6b review) P3: Laravel app settings accepted malformed Composer constraints such as `~>12.0`. Settings now validate numeric release constraints before saving. (resolved in T14.6b)
 - (from T14.6b review-2) P3: Laravel login could miss routes registered only in HTTP mode. Route detection now bootstraps the HTTP kernel in HTTP mode. (resolved in T14.6b)
-- (from T14.6b) P3: Exercise the maintenance window on a provisioned VM with PHP-FPM requests already in flight and a managed queue worker active.
+- (from T14.6b) P3: Exercise the maintenance window on a provisioned VM with PHP-FPM requests already in flight and a managed queue worker active. (deferred: verifying that real PHP-FPM requests drain requires a provisioned systemd VM)
 - (from recipes merge review) P3: database/temporary.rs recover_revocation holds the configuration lock while revoking temporary MariaDB logins (bounded by its deadline, downgrade recovery only); move the SQL work outside the lock. (deferred: moving SQL outside the configuration lock needs a release fence so timer recovery cannot revoke credentials issued after a capable release resumes)
-- (from T14.4 fix) P3: the manual hosted-config rebuild can prune a stale vhost while its Laravel queue worker stays active; stop the worker in that path. (deferred: H6b owns the Laravel worker lifecycle and must define how a rebuild omission interacts with pending app recovery and later worker restoration)
+- (from T14.4 fix) P3: the manual hosted-config rebuild can prune a stale vhost while its Laravel queue worker stays active. Rebuild drains and removes the worker in the same configuration transaction, with an RPC deadline that allows a graceful stop. A PHP switch only stages workers for live managed vhosts owned by the account. (resolved in H6b) (deferred: H6b owns the Laravel worker lifecycle and must define how a rebuild omission interacts with pending app recovery and later worker restoration)
 
 - (from H4a review) P3 — A failed manual rollback can publish the wrong active version. The updater now rereads `current` and reports `rollback_failed` with the pending record path when recovery remains pending. (resolved in H4a)
 
@@ -932,7 +932,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T13.2 review) P3 — Remove the phpMyAdmin router’s import-order dependency so it can be imported before the admin router. Importing the router directly works in the merged code. (resolved in H2b)
 - (from T13.2 review, resolved in T13.2) P3 — Treat a PHP session storage warning as a failed sign-on instead of sending a success redirect.
 - (from T14.1 review) P3 — Reclaim abandoned tool staging directories after a crash, preserving any referenced by a pending journal (tools.rs). Installation reclaims abandoned stages after journal recovery and verified Composer unit shutdown. (resolved in H6a)
-- (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds. Verified the existing dedicated AgentClient timeouts for both operations. (resolved in H6a)
+- (from T14.1 review, for T14.2) P3 — Use a dedicated long RPC timeout for `tools.ensure` and `appinstall.run`. The installer has a 150-second budget and the default AgentClient timeout is 35 seconds. Verified the existing dedicated AgentClient timeouts for both operations, including the longer override for Laravel installs. (resolved in H6a) (verified in H6b)
 - (from T12.2 review, resolved in T12.2) Closed signups return HTTP 403 before the API reads or parses the request body.
 - (from T12.2 review, for T6.7, extends the T5.5 mail worker follow-up) Refuse signup while the mail worker is disabled, including when `LPANEL_SMTP_FROM` is blank. Verified sender and relay configuration checks in the signup route. (resolved in H2a)
 - (from T12.2 review, resolved in T12.2) Failed license status polls preserve the last known status and banner and indicate the refresh failure.
@@ -1029,13 +1029,13 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T14.1 review, resolved in T14.2) P3 — `tools.ensure` and `appinstall.run` use dedicated AgentClient timeouts that cover installation and cleanup.
 - (from T14.2 review, resolved in T14.2) P3 — Scheduled jobs log failures when collected during the batch and at its end.
 - (from T14.2 review, resolved in T14.2) P3 — Forced account deletion removes the account’s app manifests.
-- (from T14.2 review) P3 — When `site.create` reuses a retained quick-app tree with a narrowed document root, return the resolved root used by the nginx vhost. Creation and idempotent replay report the root used to render the vhost. (resolved in H6a)
-- (from T14.3 review, for T16.3) P3 — Verify a fresh load-balanced WordPress install against the private MariaDB listener and node-specific grants when T16.3 lands.
-- (from T14.3 review) P3 — Rolling back to an agent with the previous strict manifest decoder can block account deletion because it rejects the WordPress manifest field.
-- (from T14.5 review) P3 — Repeated fresh Joomla installs share GitHub's unauthenticated API quota for release metadata. Cache verified release metadata to reduce redundant requests.
-- (from T14.5 review) **P3 — Deletion after a panel rollback can orphan Joomla receipts.** An older agent deletes the JSON manifest and skips the `.joomla` sidecar. After upgrading again, cleanup still discovers receipts through their JSON manifests, so an orphan can persist indefinitely. [state.rs](/root/LPanel/lanes/l/Lpanel-OSS/agent/crates/agent/src/appinstall/state.rs:102), [state.rs](/root/LPanel/lanes/l/Lpanel-OSS/agent/crates/agent/src/appinstall/state.rs:287)
-- (from T14.5 follow-up) P3 — Coordinate managed Joomla updates with live site writes. File publication exchanges a staged copy, and database rollback restores the pre-update dump. Writes to the live site after the snapshots can require reconciliation.
-- (from T14.5 follow-up) P3 — Define a retention policy for Joomla trees the recipe engine quarantines after successful updates.
+- (from T14.2 review) P3 — When `site.create` reuses a retained quick-app tree with a narrowed document root, return the resolved root used by the nginx vhost. Creation and idempotent replay report the root used to render the vhost. (resolved in H6a) (resolved in H6b)
+- (from T14.3 review, for T16.3) P3 — Verify a fresh load-balanced WordPress install against the private MariaDB listener and node-specific grants. (deferred: T16.3 owns the listener and grants)
+- (from T14.3 review) P3 — Rolling back to an agent with the previous strict manifest decoder can block account deletion because it rejects the WordPress manifest field. (deferred: choose supported rollback targets and whether to migrate deployed manifests or reject incompatible downgrades before activation)
+- (from T14.5 review) P3 — Repeated fresh Joomla installs share GitHub's unauthenticated API quota for release metadata. Fetch metadata and archives under the isolated vendor-download identity, cache the exact asset's SHA-256 after verification, and check every downloaded archive against it. (resolved in H6b)
+- (from T14.5 review) **P3 — Deletion after a panel rollback can orphan Joomla receipts.** An older agent deletes the JSON manifest and skips the `.joomla` sidecar. Startup now reclaims those sidecars after checking under the configuration lock that their manifests are absent. (resolved in H6b)
+- (from T14.5 follow-up) P3 — Coordinate managed Joomla updates with live site writes. File publication exchanges a staged copy, and database rollback restores the pre-update dump. Writes to the live site after the snapshots can require reconciliation. (deferred: design a maintenance window that drains HTTP requests and coordinates writes from tenant jobs and database clients through commit or rollback)
+- (from T14.5 follow-up) P3 — Define a retention policy for Joomla trees the recipe engine quarantines after successful updates. (deferred: choose how long to preserve tenant rollback data and what to retain after account deletion)
 - (from H3a verification, for H2b) P3 — Synchronize the account deletion check in `test_interrupted_mutations_can_retry_without_plaintext_state` with the pending database create. The test relies on a 250 ms agent timeout and intermittently gets HTTP 502 where it expects the in-progress HTTP 409.
 - (from H4b review) P3 — The nginx renderer can mistake the second `{` in a value such as `${{PLACEHOLDER}` for a block opener and emit a duplicate `worker_shutdown_timeout`. nginx validation rejects the candidate and preserves the previous configuration. [nginx tokenizer](https://github.com/nginx/nginx/blob/release-1.22.1/src/core/ngx_conf_file.c#L678)
 - (from H4b review) P3 — If the initial Cloudflare feed fetch fails during an install with `--skip-ssl`, activation leaves the next attempt to the daily timer. Until a refresh succeeds, proxied users can share rate-limit buckets keyed by Cloudflare edge IPs.

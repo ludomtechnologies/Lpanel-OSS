@@ -109,7 +109,10 @@ pub(crate) fn stage_suspension(
     if suspended {
         pool_changed = stage_pool_suspension(fs, txn, user, true, false)?;
     }
-    let workers_changed = crate::appinstall::stage_account_workers(fs, txn, user, suspended, None)?;
+    let workers_changed =
+        crate::appinstall::stage_account_workers(fs, txn, user, suspended, None, |domain| {
+            managed_vhost(&vhosts, user, domain).is_ok()
+        })?;
     Ok(!changes.is_empty() || pool_changed || workers_changed)
 }
 
@@ -555,7 +558,8 @@ fn prepare_php_switch(
     deadline: Instant,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
     let (_, suspended) = ready_account(fs, user)?;
-    managed_vhost(&hosted_vhosts(fs, deadline, Some(user))?, user, domain)?;
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    managed_vhost(&vhosts, user, domain)?;
     let old = account_pool(fs, user)?
         .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "managed PHP-FPM pool not found"))?;
     if old.disabled() != suspended {
@@ -588,7 +592,17 @@ fn prepare_php_switch(
         txn.stage_removal(&old.path).map_err(fs_error)?;
         return Ok(Some(txn));
     }
-    crate::appinstall::stage_account_workers(fs, &mut txn, user, false, Some(php.to_owned()))?;
+    crate::appinstall::stage_account_workers(
+        fs,
+        &mut txn,
+        user,
+        false,
+        Some(php.to_owned()),
+        |domain| {
+            managed_vhost(&vhosts, user, domain)
+                .is_ok_and(|(normal, _)| normal.path == vhost_path(domain))
+        },
+    )?;
     if !php_binary_exists(fs, &old.version)? {
         txn.check_uninstalled_php_pool(user, old.version);
         let probe = txn.stage_php_probe(php).map_err(fs_error)?;
