@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable
 from datetime import timedelta
 from time import monotonic_ns
-from typing import Literal, cast
+from typing import cast
 
 from cryptography.fernet import Fernet, InvalidToken
 from idna import IDNAError, encode
@@ -27,7 +27,7 @@ from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
 from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.models import Account, Database, Job, Plan, Site, User
-from lpanel.services import accounts, auth, client_budgets, jobs, plans
+from lpanel.services import accounts, auth, client_budgets, jobs, plans, quick_apps
 from lpanel.services.audit import audit
 
 INSTALL = "appinstall.run"
@@ -63,13 +63,9 @@ logger = logging.getLogger(__name__)
 class AppInstallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    app: Literal["wordpress", "laravel", "joomla"]
+    app: quick_apps.QuickApp
     version: str = Field(min_length=1, max_length=128)
-    path: str = Field(
-        default="/",
-        max_length=201,
-        pattern=r"^/(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})*)?$",
-    )
+    path: quick_apps.AppPath = "/"
     admin_user: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$"
     )
@@ -77,6 +73,7 @@ class AppInstallRequest(BaseModel):
 
     @model_validator(mode="after")
     def check_recipe(self) -> "AppInstallRequest":
+        quick_apps.validate_version(self.app, self.version)
         if self.app == "laravel":
             if (
                 self.path != "/"
@@ -86,21 +83,8 @@ class AppInstallRequest(BaseModel):
                 raise ValueError(
                     "Laravel requires the root path and has no built-in admin login."
                 )
-            if not re.fullmatch(r"[0-9.*xX^~<>=!| ,\-]+", self.version) or (
-                self.version != "*" and not re.search(r"[0-9]", self.version)
-            ):
-                raise ValueError("Enter a Composer version constraint for Laravel.")
             return self
 
-        number = r"(?:0|[1-9][0-9]*)"
-        release = rf"{number}\.{number}\.{number}"
-        if self.app == "wordpress":
-            release = rf"{number}\.{number}(?:\.{number})?"
-        version_limit = (
-            30 if self.app == "wordpress" and self.version.count(".") == 1 else 32
-        )
-        if len(self.version) > version_limit or not re.fullmatch(release, self.version):
-            raise ValueError("Enter a stable release version.")
         if not self.admin_user or not self.admin_email:
             raise ValueError("An administrator username and email are required.")
         local, _, domain = self.admin_email.partition("@")
@@ -170,6 +154,11 @@ def _require_laravel_limits(db: Session, plan_id: int) -> plans.LaravelLimits:
         ) from None
 
 
+def _require_app_enabled(db: Session, app: quick_apps.QuickApp) -> None:
+    if not quick_apps.install_enabled(db, app):
+        raise accounts.AccountConflict("New installations of this app are disabled.")
+
+
 def queue(
     db: Session,
     site_id: int,
@@ -195,6 +184,7 @@ def queue(
             or site.pending_operation
         ):
             raise accounts.AccountConflict("The site is unavailable for installation.")
+        _require_app_enabled(db, body.app)
         outstanding = (
             select(Job.id)
             .join(Account)
@@ -379,9 +369,11 @@ def _authorized_params(
         or params["site_id"] != {"user": account.username, "domain": site.domain}
     ):
         raise accounts.AccountConflict("The site is unavailable for installation.")
+    app = cast(quick_apps.QuickApp, params["app"])
+    _require_app_enabled(db, app)
     plan = db.get_one(Plan, account.plan_id)
     params["max_user_connections"] = plan.max_db_user_connections
-    if params["app"] == "laravel":
+    if app == "laravel":
         params["queue_limits"] = _require_laravel_limits(
             db, account.plan_id
         ).model_dump()

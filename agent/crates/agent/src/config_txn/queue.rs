@@ -82,7 +82,7 @@ pub(super) fn is_worker_backup(workers: &[Worker], path: &Path) -> bool {
     workers.iter().any(|worker| path == unit_path(&worker.unit))
 }
 
-async fn state(
+pub(crate) async fn state(
     runner: &dyn CommandRunner,
     unit: &str,
     deadline: Instant,
@@ -156,27 +156,31 @@ pub(super) async fn stop(
     workers: &[Worker],
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    if workers.is_empty() {
+    let units: Vec<_> = workers.iter().map(|worker| worker.unit.as_str()).collect();
+    stop_units(runner, &units, deadline).await
+}
+
+pub(crate) async fn stop_units(
+    runner: &dyn CommandRunner,
+    units: &[&str],
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    if units.is_empty() {
         return Ok(());
     }
     // Submit all stop jobs together so each site gets a full drain window.
     let command = Command::new(SYSTEMCTL, STOP_TIMEOUT)
         .args(["stop", "--"])
-        .args(
-            workers
-                .iter()
-                .map(|worker| worker.unit.clone())
-                .collect::<Vec<_>>(),
-        );
+        .args(units.iter().copied());
     // A missing unit or a worker that was already stopped can return an
     // error. The absence of a pending job and an inactive cgroup decide.
     let _ = run_before_deadline(runner, &command, "stop Laravel queue workers", deadline).await;
-    for worker in workers {
+    for &unit in units {
         if !matches!(
-            state(runner, &worker.unit, deadline).await?,
+            state(runner, unit, deadline).await?,
             ServiceState::Inactive | ServiceState::Failed
         ) {
-            return Err(ConfigError::ServiceUnsettled(worker.unit.clone()));
+            return Err(ConfigError::ServiceUnsettled(unit.to_owned()));
         }
     }
     Ok(())

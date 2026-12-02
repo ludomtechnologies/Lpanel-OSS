@@ -112,6 +112,16 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("appinstall.update", |ops, params, deadline| {
         Box::pin(appinstall::update(ops, params, deadline))
     }),
+    ("appinstall.list", |ops, params, deadline| {
+        Box::pin(appinstall::list(ops, params, deadline, |name| {
+            std::env::var(name)
+        }))
+    }),
+    ("appinstall.login", |ops, params, deadline| {
+        Box::pin(appinstall::login(ops, params, deadline, |name| {
+            std::env::var(name)
+        }))
+    }),
     ("appinstall.set_schedule", |ops, params, deadline| {
         Box::pin(crate::appinstall::wordpress::set_schedule(
             ops, params, deadline,

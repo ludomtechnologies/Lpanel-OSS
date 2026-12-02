@@ -58,3 +58,12 @@ It supplies local metadata for the test GitHub repo and runs the full
 After the install, it verifies the saved token against the public key in the
 installed test release and checks that the fingerprint matches this panel.
 Discard the VM when finished.
+
+## WordPress administrator login
+
+On a disposable panel VM, provision a client-owned WordPress installation with
+working HTTPS, then run `python3 tests/e2e/wordpress_login.py PANEL_URL SITE_ID APP_PATH`.
+The script first checks grant write, read-back, and shutdown failures using a disposable WordPress stub.
+Enter the test client's session and CSRF cookie values when prompted. The test
+calls the client launch API, verifies that a replacement link revokes its
+predecessor, and checks that only one of two concurrent redemptions can log in.

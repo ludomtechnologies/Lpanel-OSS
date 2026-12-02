@@ -591,3 +591,97 @@ test('overview shows disk usage and clears the warning on recovery', async () =>
   const post = requests.find(({ method }) => method === 'POST')
   expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
 })
+
+test('installed apps show versions, run managed updates, and open an owner-site login', async () => {
+  const assign = vi.fn()
+  vi.stubGlobal('location', { assign })
+  const site = { id: 12, account_id: account.id, domain: 'my-site.example.test', ssl_enabled: true }
+  let version = '5.4.10'
+  let laravelVersion = '12.4.0'
+  const login = 'https://my-site.example.test/blog/wp-login.php?lpanel_login=1#' + 'a'.repeat(32)
+  const { root, requests } = await mountPanel('/apps', async (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([site])
+      case '/api/client/sites/12/apps': return Response.json([
+        { app: 'joomla', path: '/cms', version },
+        { app: 'wordpress', path: '/blog', version: '7.0' },
+        { app: 'laravel', path: '/', version: laravelVersion },
+      ])
+      case '/api/client/sites/12/apps/update':
+        return Response.json({ id: (await request.clone().json()).path === '/' ? '201' : '200' }, { status: 202 })
+      case '/api/client/jobs/200':
+        version = '5.4.11'
+        return Response.json({ id: 200, status: 'ok', kind: 'appinstall.update' })
+      case '/api/client/jobs/201':
+        laravelVersion = '12.4.1'
+        return Response.json({ id: 201, status: 'ok', kind: 'appinstall.update' })
+      case '/api/client/sites/12/apps/login': return Response.json({ url: login })
+    }
+    throw new Error(`Unexpected request ${request.url}`)
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('5.4.10'))
+  const row = (app: string) => root.findAll('tr').find((entry) => entry.content.startsWith(app))
+  expect(row('Laravel')?.content).toContain('12.4.0')
+  expect(row('WordPress')?.content).toContain('/blog')
+  row('Joomla')?.button('Update').click()
+  await vi.waitFor(() => expect(root.content).toContain('5.4.11'))
+  expect(root.content).toContain('Completed')
+  const update = requests.find((request) => request.url.endsWith('/apps/update'))
+  expect(update?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await update?.json()).toEqual({ path: '/cms' })
+  row('Laravel')?.button('Update').click()
+  await vi.waitFor(() => expect(root.content).toContain('12.4.1'))
+  expect(await requests.filter((request) => request.url.endsWith('/apps/update'))[1]?.json()).toEqual({ path: '/' })
+
+  row('WordPress')?.button('Log in as admin').click()
+  await vi.waitFor(() => expect(assign).toHaveBeenCalledWith(login))
+  const signIn = requests.find((request) => request.url.endsWith('/apps/login'))
+  expect(signIn?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(signIn?.cache).toBe('no-store')
+  expect(await signIn?.json()).toEqual({ path: '/blog' })
+  expect(root.content).not.toContain(login)
+})
+
+test.each([true, false])('app login blocks cleartext URLs with site HTTPS set to %s', async (ssl_enabled) => {
+  const assign = vi.fn()
+  vi.stubGlobal('location', { assign })
+  const site = { id: 12, account_id: account.id, domain: 'my-site.example.test', ssl_enabled }
+  const { root, requests } = await mountPanel('/apps', async (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([site])
+      case '/api/client/sites/12/apps': return Response.json([
+        { app: 'joomla', path: '/cms', version: '5.4.10' },
+        { app: 'laravel', path: '/', version: '12.4.0' },
+      ])
+      case '/api/client/sites/12/apps/login': {
+        const { path } = await request.json()
+        return path === '/cms'
+          ? Response.json({ url: 'http://my-site.example.test/cms/administrator/' })
+          : Response.json({ url: 'https://my-site.example.test/', note: 'This Laravel app has no /login page.' })
+      }
+    }
+    throw new Error(`Unexpected request ${request.url}`)
+  })
+  await vi.waitFor(() => expect(root.content).toContain('5.4.10'))
+  const joomla = root.findAll('tr').find((entry) => entry.content.startsWith('Joomla'))
+  const laravel = root.findAll('tr').find((entry) => entry.content.startsWith('Laravel'))
+  const joomlaLogin = joomla?.button('Log in as admin')
+  const laravelLogin = laravel?.button('Log in as admin')
+  expect(joomlaLogin?.props.disabled).toBe(!ssl_enabled)
+  expect(laravelLogin?.props.disabled).toBe(!ssl_enabled)
+  joomlaLogin?.click()
+  if (ssl_enabled) {
+    await vi.waitFor(() => expect(root.content).toContain('Could not open the app login.'))
+    laravelLogin?.click()
+    await vi.waitFor(() => expect(root.content).toContain('has no /login page'))
+    expect(root.findAll('a').find(({ content }) => content === 'Open site')?.props.href).toBe('https://my-site.example.test/')
+  } else {
+    await nextTick()
+    expect(root.content).toContain('Issue SSL first')
+    expect(requests.some((request) => request.url.endsWith('/apps/login'))).toBe(false)
+  }
+  expect(assign).not.toHaveBeenCalled()
+})

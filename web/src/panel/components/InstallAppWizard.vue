@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
 import JobProgress from '../../shared/components/JobProgress.vue'
 import { usePasswordCredential } from '../../shared/databaseCredential'
-import { useAction } from '../../shared/resource'
+import { appLabels } from '../../shared/quick-apps'
+import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useClientApi, type ClientSchema } from '../api'
 
 const props = defineProps<{ site: ClientSchema['SiteView'] }>()
 const emit = defineEmits<{ close: [] }>()
-const { installApp } = useClientApi()
+const { appCatalog, installApp } = useClientApi()
 const { job } = usePanelApi()
 const session = useSessionStore()
 const { busy, run } = useAction()
@@ -19,9 +20,13 @@ const { credential, passwordProtected, copyPassword } = usePasswordCredential<
 >('sites', busy, 'app administrator')
 
 type App = ClientSchema['AppInstallRequest']['app']
-const labels = { wordpress: 'WordPress', joomla: 'Joomla', laravel: 'Laravel' } satisfies Record<App, string>
-const app = ref<App>('wordpress')
+const { data: catalog, pending, error, refresh } = useResource(appCatalog, 'Could not load available apps.')
+const app = ref<App | null>(null)
 const version = ref('')
+watch(catalog, (apps) => { app.value = apps?.[0]?.app ?? null })
+watch(app, (recipe) => {
+  version.value = catalog.value?.find((entry) => entry.app === recipe)?.default_version ?? ''
+})
 const subfolder = ref('/')
 const path = computed(() => app.value === 'laravel' ? '/' : subfolder.value)
 const username = ref('')
@@ -34,13 +39,13 @@ const pathPattern = String.raw`/(?:[A-Za-z0-9][A-Za-z0-9_\-]{0,63}(?:/[A-Za-z0-9
 const releasePart = '(?:0|[1-9][0-9]*)'
 const stableVersion = String.raw`${releasePart}\.${releasePart}`
 const versionPattern = computed(() => {
-  if (app.value === 'laravel') return String.raw`(?:\*|[0-9.*xX^~<>=!\| ,\-]*[0-9][0-9.*xX^~<>=!\| ,\-]*)`
+  if (app.value === 'laravel') return String.raw`[0-9.*xX^~<>=!\| ,\-]+`
   if (app.value === 'wordpress') return String.raw`${stableVersion}(?:\.${releasePart})?`
   return String.raw`${stableVersion}\.${releasePart}`
 })
 
 function submit() {
-  if (jobId.value || busy.value || session.signingOut) return
+  if (!app.value || jobId.value || busy.value || session.signingOut) return
   if (!reviewing.value) {
     reviewing.value = true
     return
@@ -64,12 +69,22 @@ function submit() {
   <section class="client-surface client-form" aria-labelledby="install-app-title">
     <h3 id="install-app-title" ref="title" tabindex="-1">Install app on {{ site.domain }}</h3>
 
-    <form v-if="!jobId" method="post" @submit.prevent="submit">
+    <div v-if="!jobId && !app">
+      <p v-if="pending">Loading available apps…</p>
+      <p v-else-if="error" role="alert">{{ error }}</p>
+      <p v-else>No apps are available to install.</p>
+      <div class="actions">
+        <button v-if="error" type="button" @click="refresh">Retry</button>
+        <button type="button" @click="emit('close')">Cancel</button>
+      </div>
+    </div>
+
+    <form v-else-if="!jobId && app" method="post" @submit.prevent="submit">
       <fieldset :disabled="busy || session.signingOut">
         <template v-if="!reviewing">
           <label class="field">Application
-            <select v-model="app" @change="version = ''">
-              <option v-for="(label, recipe) in labels" :key="recipe" :value="recipe">{{ label }}</option>
+            <select v-model="app">
+              <option v-for="entry in catalog" :key="entry.app" :value="entry.app">{{ appLabels[entry.app] }}</option>
             </select>
           </label>
           <label class="field">Version
@@ -83,7 +98,7 @@ function submit() {
           <p v-else>Use / for the site root or a subfolder such as /blog.</p>
         </template>
         <template v-else>
-          <p>{{ labels[app] }} {{ version }} on <strong>{{ site.domain }}{{ path }}</strong></p>
+          <p>{{ appLabels[app] }} {{ version }} on <strong>{{ site.domain }}{{ path }}</strong></p>
           <template v-if="app !== 'laravel'">
             <label class="field">Administrator username
               <input v-model.trim="username" required maxlength="60" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}">

@@ -1087,7 +1087,20 @@ pub(crate) fn active_app_site(
     user: &str,
     domain: &str,
 ) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
-    let (owner, web_gid) = site_owner(fs, user)?;
+    read_app_site(fs, user, domain, false)
+}
+
+pub(crate) fn read_app_site(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    allow_suspended: bool,
+) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
+    let (owner, suspended) = crate::account::ready_account(fs, user)?;
+    if suspended && !allow_suspended {
+        return Err(conflict("hosting account suspension state does not match"));
+    }
+    let web_gid = crate::account::web_group(fs)?;
     let path = vhost_path(domain);
     let file = fs.open_trusted_file(&path, 0o022).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -1099,7 +1112,7 @@ pub(crate) fn active_app_site(
     let vhost = read_vhost(file, path, Some(user))?;
     if !vhost.managed
         || vhost.owner.as_deref() != Some(user)
-        || vhost.suspended
+        || vhost.suspended != suspended
         || vhost.names.first().map(String::as_str) != Some(domain)
     {
         return Err(ResponseError::new(

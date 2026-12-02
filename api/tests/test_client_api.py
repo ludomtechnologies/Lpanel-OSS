@@ -3,18 +3,19 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic, monotonic_ns, sleep
 
 import pytest
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient, Response
+from pydantic import JsonValue
 from sqlalchemy import event, insert, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentCommandFailedError
+from lpanel.agent import AgentClient, AgentCommandFailedError
 from lpanel.config import Settings
 from lpanel.db import migrate
 from lpanel.main import create_app
@@ -303,6 +304,7 @@ def test_disabled_install_owner_cannot_provision(
         ("delete", "hosting account"),
         ("move_site", "site is unavailable"),
         ("restrict_license", "license"),
+        ("disable_app", "installations of this app are disabled"),
     ],
 )
 def test_install_dispatch_checks_current_account_site_and_license(
@@ -322,6 +324,13 @@ def test_install_dispatch_checks_current_account_site_and_license(
             db.get_one(Account, 1).deletion_pending = True
         elif change == "move_site":
             db.get_one(Site, 1).account_id = 2
+        elif change == "disable_app":
+            db.add(
+                Setting(
+                    key="quick_app.joomla",
+                    value={"enabled": False, "default_version": None},
+                )
+            )
         else:
             app.state.license.dev = False
 
@@ -2050,4 +2059,281 @@ def test_database_quota_is_scoped_and_alerts_once_per_crossing(
                 "operator@example.test",
                 {"username": "alice", "disk_mb": 520},
             ),
+        ]
+
+
+def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    calls: list[dict[str, JsonValue]] = []
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
+        if op == "appinstall.list":
+            return [{"app": "wordpress", "path": "/blog", "version": "7.0"}]
+        assert op == "appinstall.login"
+        calls.append(params)
+        if params["path"] == "/blog":
+            return {"app": "wordpress", "https": True, "token": f"{len(calls):032x}"}
+        if params["path"] == "/docs":
+            return {"app": "joomla", "https": True}
+        return {"app": "laravel", "https": True, "login_path": "/login"}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    own = f"{BASE}/sites/1/apps"
+    other = f"{BASE}/sites/2/apps"
+    assert client.get(other, headers=headers()).status_code == 404
+    assert (
+        client.post(f"{other}/login", headers=headers(), json={"path": "/"}).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"{other}/update", headers=headers(), json={"path": "/"}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"{own}/login",
+            headers={"Cookie": headers()["Cookie"]},
+            json={"path": "/blog"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"{own}/login", headers=headers(), json={"path": "/../blog"}
+        ).status_code
+        == 422
+    )
+    assert client.get(own, headers=headers()).json() == [
+        {"app": "wordpress", "path": "/blog", "version": "7.0"}
+    ]
+    for number in (1, 2):
+        reply = client.post(f"{own}/login", headers=headers(), json={"path": "/blog"})
+        assert reply.status_code == 200
+        assert reply.headers["cache-control"] == "no-store"
+        assert reply.json() == {
+            "url": f"https://alice.example.test/blog/wp-login.php?lpanel_login=1#{number:032x}"
+        }
+    for path, suffix in [("/docs", "/docs/administrator/"), ("/", "/login")]:
+        reply = client.post(f"{own}/login", headers=headers(), json={"path": path})
+        assert reply.json() == {"url": f"https://alice.example.test{suffix}"}
+    with Session(app.state.db) as db, db.begin():
+        audit = list(
+            db.scalars(select(AuditLog).where(AuditLog.action == "appinstall.login"))
+        )
+        assert len(audit) == 4
+        assert all(entry.user_id == 1 and entry.target == "1" for entry in audit)
+        assert [entry.details for entry in audit] == [
+            {"path": "/blog"},
+            {"path": "/blog"},
+            {"path": "/docs"},
+            {"path": "/"},
+        ]
+        account = db.get(Account, 1)
+        assert account is not None
+        account.status = "suspended"
+    assert (
+        client.post(
+            f"{own}/login", headers=headers(), json={"path": "/blog"}
+        ).status_code
+        == 404
+    )
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("grant", "message"),
+    [
+        ({"app": "joomla", "https": False}, "Issue SSL"),
+        ({"app": "laravel", "https": False, "login_path": "/login"}, "Issue SSL"),
+    ],
+)
+def test_quick_app_login_refuses_unavailable_or_cleartext_pages(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, grant: JsonValue, message: str
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert op == "appinstall.login"
+        return grant
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    reply = client.post(
+        f"{BASE}/sites/1/apps/login", headers=headers(), json={"path": "/"}
+    )
+    assert reply.status_code == 409
+    assert message in reply.json()["detail"]
+    assert "url" not in reply.json()
+
+
+def test_laravel_login_links_to_site_when_login_route_is_absent(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert op == "appinstall.login"
+        return {"app": "laravel", "https": True, "login_path": "/"}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    reply = client.post(
+        f"{BASE}/sites/1/apps/login", headers=headers(), json={"path": "/"}
+    )
+    assert reply.json() == {
+        "url": "https://alice.example.test/",
+        "note": "This Laravel app has no /login page.",
+    }
+
+
+@pytest.mark.parametrize(
+    ("recipe", "path", "version"),
+    [("joomla", "/cms", "5.4.11"), ("laravel", "/", "12.0.1")],
+)
+def test_quick_app_update_queues_the_installed_recipe(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, recipe: str, path: str, version: str
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    calls: list[dict[str, JsonValue]] = []
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
+        if op == "appinstall.list":
+            return [
+                {"app": "joomla", "path": "/cms", "version": "5.4.10"},
+                {"app": "laravel", "path": "/", "version": "12.0.0"},
+            ]
+        assert op == "appinstall.update"
+        calls.append(params)
+        return {"updated": True, "version": version}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    update = f"{BASE}/sites/1/apps/update"
+    with TestClient(app, base_url=ORIGIN) as client:
+        assert (
+            client.post(
+                update, headers=headers(), json={"path": "/missing"}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                update, headers={"Cookie": headers()["Cookie"]}, json={"path": path}
+            ).status_code
+            == 403
+        )
+
+        response = client.post(update, headers=headers(), json={"path": path})
+        assert response.status_code == 202, response.text
+        job = f"{BASE}/jobs/{response.json()['id']}"
+        assert client.get(job, headers=headers("bob")).status_code == 404
+        until = monotonic() + 5
+        while monotonic() < until:
+            result = client.get(job, headers=headers()).json()
+            if result["status"] in ("ok", "failed"):
+                break
+            sleep(0.025)
+        assert result["status"] == "ok", result
+        assert result["result"]["version"] == version
+    assert calls == [
+        {
+            "site_id": {"user": "alice", "domain": "alice.example.test"},
+            "path": path,
+            "app": recipe,
+        }
+    ]
+    with Session(app.state.db) as db:
+        entry = db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "job.enqueue",
+                AuditLog.target == f"job:{response.json()['id']}",
+            )
+        ).one()
+        assert entry.user_id == 1
+
+
+def test_admin_quick_app_settings_validate_versions_and_filter_the_client_catalog(
+    app: FastAPI,
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    owner = TestClient(app, base_url=ORIGIN, headers=headers())
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    path = "/api/admin/apps"
+    body = {"enabled": False, "default_version": "7.0"}
+    assert owner.get(path, headers=headers("admin")).status_code == 403
+    assert admin.get(path, headers=headers()).status_code == 401
+    assert (
+        admin.put(
+            f"{path}/wordpress", headers={"X-CSRF-Token": "invalid"}, json=body
+        ).status_code
+        == 403
+    )
+    assert admin.put(f"{path}/joomla", json=body).status_code == 422
+    assert (
+        admin.put(
+            f"{path}/wordpress", json={**body, "default_version": "7.0-alpha"}
+        ).status_code
+        == 422
+    )
+    assert admin.put(f"{path}/wordpress", json=body).json() == {
+        "app": "wordpress",
+        **body,
+    }
+    for constraint in ("~>12.0", "^ 12.0", ">=12., <13", "12.*.1", "12 ||"):
+        assert (
+            admin.put(
+                f"{path}/laravel", json={"enabled": True, "default_version": constraint}
+            ).status_code
+            == 422
+        )
+    assert (
+        admin.put(
+            f"{path}/laravel", json={"enabled": True, "default_version": "^12.0"}
+        ).status_code
+        == 200
+    )
+    assert admin.get(path).json() == [
+        {"app": "wordpress", **body},
+        {"app": "joomla", "enabled": True, "default_version": None},
+        {"app": "laravel", "enabled": True, "default_version": "^12.0"},
+    ]
+    assert owner.get(f"{BASE}/apps").json() == admin.get(path).json()[1:]
+    disabled = owner.post(
+        f"{BASE}/sites/1/appinstall",
+        json={**APP_INSTALL, "app": "wordpress", "version": "7.0"},
+    )
+    assert disabled.status_code == 409
+    assert "disabled" in disabled.json()["detail"]
+    with Session(app.state.db) as db:
+        entries = list(
+            db.scalars(
+                select(AuditLog)
+                .where(AuditLog.action == "quick_app.settings")
+                .order_by(AuditLog.id)
+            )
+        )
+        assert [(entry.user_id, entry.target) for entry in entries] == [
+            (3, "wordpress"),
+            (3, "laravel"),
         ]

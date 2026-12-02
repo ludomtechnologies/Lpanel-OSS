@@ -503,6 +503,9 @@ async fn run_job(
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Launch::Deferred),
         Err(error) => return Err(fs_error(error)),
     };
+    if laravel_schedule && Pending::laravel_update_pending(fs, &app.user, &app.domain)? {
+        return Ok(Launch::Deferred);
+    }
     if state::read(fs, &app.file())?.as_ref() != Some(app.as_ref()) {
         return Ok(Launch::Changed(read_schedules(
             fs,

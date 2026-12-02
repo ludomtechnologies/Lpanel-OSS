@@ -45,6 +45,8 @@ pub(super) struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_database: Option<String>,
     pub publication: Option<Publication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laravel_update: Option<super::laravel::Publication>,
     pub scope: Option<String>,
     pub committed: bool,
     #[serde(default)]
@@ -144,6 +146,14 @@ impl Pending {
                     || !record.transactional
                     || validate::db_identifier(user, db).is_err()
             })
+            || record.laravel_update.as_ref().is_some_and(|update| {
+                !update.valid()
+                    || record.path != "/"
+                    || record.project.is_some()
+                    || record.database.is_some()
+                    || record.update_database.is_some()
+                    || record.publication.is_some()
+            })
         {
             return Err(invalid());
         }
@@ -237,6 +247,15 @@ impl Pending {
         Path::new(DIRECTORY).join(format!("{user}.json"))
     }
 
+    pub fn laravel_update_pending(
+        fs: &FsRoot,
+        user: &str,
+        domain: &str,
+    ) -> Result<bool, ResponseError> {
+        Ok(Self::load(fs, user)?
+            .is_some_and(|record| record.site.domain == domain && record.laravel_update.is_some()))
+    }
+
     pub fn publication_committed(fs: &FsRoot, user: &str, id: &str) -> Result<bool, ResponseError> {
         let committed =
             Self::load(fs, user)?.is_some_and(|record| record.committed && record.id == id);
@@ -301,8 +320,8 @@ impl Pending {
         Ok(None)
     }
 
-    // The caller holds the account database lock. Database compensation and
-    // recursive staging cleanup run after the configuration guard is released.
+    // The caller holds the account database lock. Install and Joomla callers
+    // release the configuration guard before database compensation.
     pub async fn finish(
         mut self,
         ops: &Operations,
@@ -324,6 +343,18 @@ impl Pending {
             .await
             .map_err(config_error)?;
             self.scope = None;
+            if self.laravel_update.is_none() {
+                self.store(fs)?;
+            }
+        }
+        let laravel = self.laravel_update.is_some();
+        if let Some(update) = self.laravel_update.clone() {
+            // Keep Laravel's PHP recovery future off the install stack.
+            Box::pin(update.settle(ops, &mut self)).await?;
+            if let Some(update) = &mut self.laravel_update {
+                update.maintenance_php = None;
+                update.restart_queue = false;
+            }
             self.store(fs)?;
         }
         if self.update_database.is_some() {
@@ -357,7 +388,7 @@ impl Pending {
         }
         database?;
         if let Some(workspace) = Workspace::open(fs, &self.id).map_err(fs_error)? {
-            let committed_user = self.committed.then(|| self.site.user.clone());
+            let committed_user = (self.committed && !laravel).then(|| self.site.user.clone());
             spawn_blocking(move || {
                 workspace.discard(Instant::now() + CLEANUP_TIMEOUT, committed_user.as_deref())
             })
@@ -368,6 +399,23 @@ impl Pending {
         fs.remove_file(&Self::record_path(&self.site.user))
             .map_err(fs_error)?;
         Ok(self.committed)
+    }
+
+    pub async fn recover_laravel(self, ops: &Operations) -> Result<(), ResponseError> {
+        let _site = super::schedule::lock_site_job(&ops.fs, &self.site.user, &self.site.domain)
+            .map_err(super::schedule::schedule_busy)?;
+        let Some(current) = Self::load(&ops.fs, &self.site.user)?
+            .filter(|record| record.id == self.id && record.laravel_update.is_some())
+        else {
+            return Ok(());
+        };
+        if current.committed && !Self::publication_committed(&ops.fs, &self.site.user, &self.id)? {
+            return Err(fs_error(io::Error::other(
+                "Laravel update commit decision changed",
+            )));
+        }
+        current.finish(ops, None).await?;
+        Ok(())
     }
 
     pub async fn recover(
@@ -423,6 +471,12 @@ async fn recover_account(ops: &Operations, user: &str) -> Result<(), ResponseErr
     // Do not queue behind active installations or delay ordinary requests.
     let deadline = Instant::now() + Duration::from_millis(100);
     let _account = ops.lock_account_database(user, deadline).await?;
+    if let Some(record) = Pending::load(&ops.fs, user)?
+        && record.laravel_update.is_some()
+    {
+        drop(_account);
+        return record.recover_laravel(ops).await;
+    }
     let _database = timeout_at(deadline, ops.database_service.read())
         .await
         .map_err(|_| timed_out())?;

@@ -758,3 +758,48 @@ test('update requests load, time out, and cancel without AbortSignal helpers', a
   await expect(boundedRequest(parent.signal, async (signal) => signal.aborted)).resolves.toBe(true)
   expect(vi.getTimerCount()).toBe(0)
 })
+
+test('admin can disable a quick app and set its default version', async () => {
+  vi.stubGlobal('Document', class {})
+  vi.stubGlobal('ShadowRoot', class {})
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/me': return Response.json({ id: 1, role: 'admin' })
+      case '/api/admin/apps': return Response.json([
+        { app: 'wordpress', enabled: true, default_version: '7.0' },
+        { app: 'joomla', enabled: true, default_version: null },
+        { app: 'laravel', enabled: true, default_version: '^12.0' },
+      ])
+      case '/api/admin/apps/wordpress':
+        return Response.json({ app: 'wordpress', ...await request.clone().json() })
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      default: return Response.json({}, { status: 404 })
+    }
+  })
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/settings')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('Save WordPress settings'))
+  const form = root.findAll('form').find((node) => node.content.includes('Save WordPress settings'))
+  if (!form) throw new Error('Missing WordPress settings form')
+  const [toggle, version] = form.findAll('input')
+  Object.assign(toggle, { checked: false })
+  toggle.dispatchEvent(new Event('change'))
+  version.value = '7.0.1'
+  version.dispatchEvent(new Event('input'))
+  await nextTick()
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(root.content).toContain('WordPress settings saved.'))
+  const put = fetchMock.mock.calls.map(([input]) => input as Request).find(({ method }) => method === 'PUT')
+  expect(put?.headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await put?.json()).toEqual({ enabled: false, default_version: '7.0.1' })
+})

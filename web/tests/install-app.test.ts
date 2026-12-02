@@ -33,6 +33,11 @@ async function mountSites(password: string | null) {
         return Response.json([{ id: 1, username: 'alice', status: 'active', plan: { max_sites: 1 }, site_count: 1 }])
       case '/api/client/sites':
         return Response.json([{ id: 5, account_id: 1, domain: 'alice.example.test', php_version: '8.3', aliases: [] }])
+      case '/api/client/apps':
+        return Response.json([
+          { app: 'wordpress', enabled: true, default_version: '6.8.1' },
+          { app: 'laravel', enabled: true, default_version: '^12.0' },
+        ])
       case '/api/auth/csrf':
         return Response.json({ csrf_token: 'client-token' })
       case '/api/client/sites/5/appinstall':
@@ -56,7 +61,7 @@ async function mountSites(password: string | null) {
   onTestFinished(() => app.unmount())
   await vi.waitFor(() => expect(root.content).toContain('alice.example.test'))
   root.button('Install app').click()
-  await nextTick()
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('6.8.1'))
   return { root, requests, loadJob, router }
 }
 
@@ -165,6 +170,7 @@ test('shows Laravel rollback while running and the failure after cleanup', async
   vi.useFakeTimers()
 
   const [select] = root.findAll('select')
+  expect(select.options.map((option) => option.content)).toEqual(['WordPress', 'Laravel'])
   const laravel = select.options.find((option) => option.content === 'Laravel')
   expect(laravel).toBeDefined()
   laravel!.selected = true
@@ -172,7 +178,7 @@ test('shows Laravel rollback while running and the failure after cleanup', async
   await nextTick()
   expect(root.content).toContain('Laravel installs at the site root.')
   expect(root.findAll('input')).toHaveLength(1)
-  input(root.findAll('input')[0], '^12.0')
+  expect(root.findAll('input')[0].value).toBe('^12.0')
   await submit(root)
   expect(root.content).toContain('Laravel starts without a built-in administrator login.')
   expect(root.findAll('input')).toHaveLength(0)

@@ -109,6 +109,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** App Settings */
+        get: operations["app_settings_api_admin_apps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/apps/{app}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set App Settings */
+        put: operations["set_app_settings_api_admin_apps__app__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/audit-log": {
         parameters: {
             query?: never;
@@ -970,6 +1004,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Catalog */
+        get: operations["catalog_api_client_apps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/databases": {
         parameters: {
             query?: never;
@@ -1205,6 +1256,57 @@ export interface paths {
         put?: never;
         /** Install */
         post: operations["install_api_client_sites__id__appinstall_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Installed Apps */
+        get: operations["installed_apps_api_client_sites__id__apps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/apps/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Login App */
+        post: operations["login_app_api_client_sites__id__apps_login_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/apps/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Update App */
+        post: operations["update_app_api_client_sites__id__apps_update_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1533,7 +1635,7 @@ export interface components {
              * App
              * @enum {string}
              */
-            app: "wordpress" | "laravel" | "joomla";
+            app: "wordpress" | "joomla" | "laravel";
             /**
              * Path
              * @default /
@@ -1541,6 +1643,42 @@ export interface components {
             path?: string;
             /** Version */
             version: string;
+        };
+        /** AppLogin */
+        AppLogin: {
+            /** Note */
+            note?: string | null;
+            /** Url */
+            url: string;
+        };
+        /** AppSettings */
+        AppSettings: {
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "wordpress" | "joomla" | "laravel";
+            /** Default Version */
+            default_version: string | null;
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** AppSettingsInput */
+        AppSettingsInput: {
+            /** Default Version */
+            default_version: string | null;
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** AppTarget */
+        AppTarget: {
+            /** Path */
+            path: string;
+        };
+        /** AppUpdateJob */
+        AppUpdateJob: {
+            /** Id */
+            id: string;
         };
         /** AuditEntry */
         AuditEntry: {
@@ -1968,6 +2106,18 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** InstalledApp */
+        InstalledApp: {
+            /**
+             * App
+             * @enum {string}
+             */
+            app: "wordpress" | "joomla" | "laravel";
+            /** Path */
+            path: string;
+            /** Version */
+            version: string | null;
         };
         /** JobSummary */
         JobSummary: {
@@ -3022,6 +3172,61 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiskQuotaSummary"];
+                };
+            };
+        };
+    };
+    app_settings_api_admin_apps_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppSettings"][];
+                };
+            };
+        };
+    };
+    set_app_settings_api_admin_apps__app__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app: "wordpress" | "joomla" | "laravel";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppSettings"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4759,6 +4964,26 @@ export interface operations {
             };
         };
     };
+    catalog_api_client_apps_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppSettings"][];
+                };
+            };
+        };
+    };
     list_databases_api_client_databases_get: {
         parameters: {
             query?: never;
@@ -5340,6 +5565,107 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    installed_apps_api_client_sites__id__apps_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstalledApp"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    login_app_api_client_sites__id__apps_login_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppLogin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_app_api_client_sites__id__apps_update_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppUpdateJob"];
                 };
             };
             /** @description Validation Error */

@@ -26,6 +26,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
     },
+    async appSettings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/apps', { signal }))
+    },
+    async saveAppSettings(app: AdminSchema['AppSettings']['app'], body: AdminSchema['AppSettingsInput'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/apps/{app}', { params: { path: { app } }, body, signal }))
+    },
     async clients(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/clients', { params: { query: { before_id: beforeId } }, signal }))
     },

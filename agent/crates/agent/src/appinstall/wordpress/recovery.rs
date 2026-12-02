@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Installed, fs_error, update_conflict};
 use crate::{
-    config_txn::WordPressTree,
+    config_txn::AppTree,
     database::valid_operation_lock,
     fs_root::{
         FsRoot, SiteDocroot,
@@ -39,7 +39,7 @@ pub(in crate::appinstall) struct UpdateRecord {
 pub(super) struct Publication {
     pub stage: String,
     pub core: bool,
-    pub tree: WordPressTree,
+    pub tree: AppTree,
 }
 
 impl UpdateRecord {

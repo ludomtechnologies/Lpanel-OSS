@@ -1,5 +1,7 @@
+mod inventory;
 mod joomla;
 mod laravel;
+mod login;
 mod pending;
 mod queue;
 mod recipe;
@@ -48,6 +50,8 @@ use crate::{
     site,
     templates::{self, certificate_dir, render_vhost_with_root},
 };
+pub(crate) use inventory::list;
+pub(crate) use login::login;
 use pending::{Pending, PendingDatabase};
 pub(crate) use queue::{restore_workers, set_worker, stage_account_workers};
 pub(crate) use recipe::relative_path;
@@ -148,6 +152,9 @@ async fn update_target(
         None | Some(AppUpdateRecipe::Joomla) if app.is_joomla(&ops.fs)? => {
             joomla::update_target(ops, target, deadline).await
         }
+        None | Some(AppUpdateRecipe::Laravel) if laravel::managed_project(&app) => {
+            laravel::update_target(ops, target, deadline).await
+        }
         _ => Err(missing()),
     }
 }
@@ -198,7 +205,7 @@ async fn install(
     progress: impl Fn(usize, &'static str) + Send + Sync,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    install_with_env(
+    Box::pin(install_with_env(
         ops,
         input,
         password,
@@ -206,7 +213,7 @@ async fn install(
         progress,
         deadline,
         &wordpress::InstallEnvironment::from_env(),
-    )
+    ))
     .await
 }
 
@@ -242,6 +249,12 @@ async fn install_with_env(
         .await
         .map_err(|_| timed_out())?;
     if let Some(record) = Pending::load(&ops.fs, user)? {
+        if record.laravel_update.is_some() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "Laravel update recovery is pending",
+            ));
+        }
         record.recover(ops, deadline).await?;
     }
     let guard = ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
@@ -359,6 +372,7 @@ async fn install_with_env(
         database: None,
         update_database: None,
         publication: None,
+        laravel_update: None,
         scope: None,
         committed: false,
         transactional: true,

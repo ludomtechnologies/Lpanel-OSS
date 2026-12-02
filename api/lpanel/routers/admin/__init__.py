@@ -8,6 +8,7 @@ from sqlalchemy import select
 from lpanel.models import AuditLog, Job, User
 from lpanel.routers.admin import (
     accounts,
+    apps,
     databases,
     license,
     orders,
@@ -27,6 +28,7 @@ router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
 )
 router.include_router(accounts.router)
+router.include_router(apps.router)
 router.include_router(databases.router)
 router.include_router(orders.router)
 router.include_router(plans.router)
