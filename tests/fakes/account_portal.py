@@ -16,7 +16,11 @@ from typing import Annotated, Literal
 
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+)
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import (
@@ -213,13 +217,18 @@ class FakeAccountPortal:
         activation: Activation | None = None,
         settings: Settings | None = None,
         kid: str | None = TEST_KID,
+        signing_key: Ed25519PrivateKey | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         issuer: str = ISSUER,
     ) -> None:
         if kid is not None and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", kid) is None:
             raise ValueError("Invalid signing key ID")
         self.kid = kid
-        self._signer = Ed25519PrivateKey.generate() if kid is not None else None
+        if signing_key is not None and kid is None:
+            raise ValueError("A signing key requires a key ID")
+        self._signer = (
+            (signing_key or Ed25519PrivateKey.generate()) if kid is not None else None
+        )
         self._pepper = secrets.token_bytes(32)
         self.license: License | None = None
         self._license_digest: bytes | None = None
@@ -424,6 +433,11 @@ def main() -> None:
         "--public-key", type=Path, help=f"Export the ephemeral {TEST_KID} PEM"
     )
     signer.add_argument(
+        "--signing-key",
+        type=Path,
+        help="Use the Ed25519 key from a test release bundle",
+    )
+    signer.add_argument(
         "--no-signer",
         action="store_true",
         help="Respond with 503 before input processing",
@@ -433,6 +447,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    signing_key = None
+    if args.signing_key:
+        try:
+            signing_key = load_pem_private_key(args.signing_key.read_bytes(), None)
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(f"Cannot read the test signing key: {error}")
+        if not isinstance(signing_key, Ed25519PrivateKey):
+            parser.error("The test signing key must be Ed25519.")
+
     portal = FakeAccountPortal(
         license_seed=LicenseSeed(
             id="test-license",
@@ -440,6 +463,7 @@ def main() -> None:
             plan=Plan(id="lifetime", name="Lifetime", period="lifetime"),
         ),
         kid=None if args.no_signer else TEST_KID,
+        signing_key=signing_key,
         issuer=f"https://127.0.0.1:{args.port}",
     )
     if args.script:
