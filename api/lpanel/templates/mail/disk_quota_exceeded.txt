@@ -1,0 +1,3 @@
+Hosting account {{ username }} is over its {{ disk_mb }} MiB disk quota. The total includes files and MariaDB databases.
+
+Open Accounts in the Lpanel admin panel for the latest usage.

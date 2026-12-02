@@ -10,6 +10,11 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },
+    async refreshDatabaseQuota(id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/accounts/{id}/database-quota/refresh', {
+        params: { path: { id } }, signal,
+      }))
+    },
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },

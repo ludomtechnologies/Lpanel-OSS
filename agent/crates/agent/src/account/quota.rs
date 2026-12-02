@@ -71,3 +71,27 @@ pub(super) fn set(home: &File, uid: u32, blocks: u64) -> io::Result<bool> {
         Ok(true)
     }
 }
+
+/// Read allocated space for this account UID on the home filesystem.
+pub(super) fn used_bytes(home: &File, uid: u32) -> io::Result<u64> {
+    let mut usage = std::mem::MaybeUninit::<dqblk>::zeroed();
+    // SAFETY: the fd is borrowed and the destination matches the kernel's if_dqblk ABI.
+    let result = unsafe {
+        libc::syscall(
+            SYS_quotactl_fd,
+            home.as_raw_fd(),
+            (libc::Q_GETQUOTA as u32) << 8,
+            uid,
+            usage.as_mut_ptr(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful syscall initialized the ABI struct.
+    let usage = unsafe { usage.assume_init() };
+    if usage.dqb_valid & libc::QIF_SPACE == 0 {
+        return Err(io::Error::other("filesystem quota space is unavailable"));
+    }
+    Ok(usage.dqb_curspace)
+}

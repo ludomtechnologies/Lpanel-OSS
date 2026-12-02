@@ -233,6 +233,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("db.quota_refresh", |ops, params, deadline| {
+        Box::pin(database::refresh_quota(ops, params, deadline))
+    }),
 ];
 
 impl Operations {

@@ -560,6 +560,11 @@ Added in M12–M17:
   Same for `scripts/lpanel-system`, the nginx renderer, `packaging/` (systemd units, nginx and PHP templates) and node scripts.
   *Done when:* every follow-up in that scope is resolved with an installer test or deferred with a reason.
 
+- [x] **H5 Database disk usage: monitor and alert (v1)**
+  Owner decision (2026-12-02): v1 measures and alerts, no automatic write lock. The agent measures each account's database size periodically with resumable, bounded per-table batches (cursor and partial total persisted) and reads file usage from the existing quota accounting. The API shows database and file usage against the plan quota per account (admin) and for the client's own accounts, with the last-verified time. When an account goes over quota, admins get a banner and an email (once per crossing, again when it recovers); the client panel shows a warning. No grants, roles or sessions are changed.
+  *Done when:* tests (fake MariaDB) cover resumable measurement, over/under-quota transitions with one alert per crossing, plan changes, and that another account is unaffected; API and both panels show usage, quota state and last-verified time.
+- (from H5 owner decision) v1.1: automatic database write lock for over-quota accounts. Role-based locking failed review (definer objects owned by the rw role keep writing, busy sessions keep access, roles may break app definers); revisit with direct-grant privilege masks and bounded termination of busy sessions.
+
 ## M15 — OpenLiteSpeed (v1.1)
 
 - [ ] **T15.1 Own the OpenLiteSpeed config**
@@ -953,3 +958,5 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from Claude installer review, resolved in H4a) Move account portal web proxying and installed API health to Unix sockets. Use a privileged loopback health port on nodes and pass GitHub and node enrollment secrets outside argv.
 - (from Claude installer review, resolved in H4a) Require signed releases by default, protect local media, and pin bundled uv checksums. Publish once the owner provisions the release public key and CI signing secret.
 - (from Claude installer review and H4b, resolved in H4a) Authenticate phpMyAdmin archives with the pinned release key, limit requests per client, and verify nginx’s Lua module and phpMyAdmin handler before reporting installation success.
+
+- (from H5 security review) P3 — Show the last database quota check time in the admin directory when displaying cached quota status. (Resolved in H5.)

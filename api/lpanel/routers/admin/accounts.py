@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
 
 from lpanel.agent import (
     AgentConflictError,
@@ -14,17 +15,19 @@ from lpanel.agent import (
     AgentTimeoutError,
     AgentValidationError,
 )
-from lpanel.models import User
+from lpanel.models import Account, User
 from lpanel.routers.dependencies import (
     Agent,
     DatabasePath,
     Db,
     LicenseRestrictionResponse,
     client_ip,
+    get_settings,
     require_admin,
     require_license_active,
 )
-from lpanel.services import accounts
+from lpanel.services import accounts, database_quota
+from lpanel.services.database_quota import DatabaseQuotaView
 
 router = APIRouter(prefix="/accounts")
 AccountId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -44,7 +47,10 @@ class AccountUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plan_id: ReferenceId = Field(
-        description="Assigns the panel plan. The filesystem quota is set at provisioning."
+        description=(
+            "Assigns the panel plan. Disk usage monitoring uses its quota. "
+            "The filesystem quota is set at provisioning."
+        )
     )
 
 
@@ -59,6 +65,11 @@ class AccountView(BaseModel):
         validation_alias="lifecycle_status"
     )
     created_at: datetime
+    database_quota: DatabaseQuotaView | None = None
+
+
+class DiskQuotaSummary(BaseModel):
+    over_quota_accounts: int
 
 
 @contextmanager
@@ -88,10 +99,44 @@ def list_accounts(db: Db) -> list[AccountView]:
     ]
 
 
+@router.get("/disk-quota-summary", dependencies=[Depends(require_admin)])
+def disk_quota_summary(db: Db) -> DiskQuotaSummary:
+    count = db.scalars(
+        select(func.count())
+        .select_from(Account)
+        .where(
+            Account.deletion_pending.is_(False),
+            Account.database_quota["status"].as_string() == "over_quota",
+        )
+    ).one()
+    return DiskQuotaSummary(over_quota_accounts=count)
+
+
 @router.get("/{id}", dependencies=[Depends(require_admin)])
 def get_account(id: AccountId, db: Db) -> AccountView:
     with account_errors():
         return AccountView.model_validate(accounts.get(db, id))
+
+
+@router.post("/{id}/database-quota/refresh")
+def refresh_database_quota(
+    id: AccountId,
+    request: Request,
+    user: Admin,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> database_quota.DatabaseQuotaView:
+    with account_errors():
+        return database_quota.refresh(
+            db,
+            agent,
+            database_path,
+            id,
+            admin_email=get_settings(request).admin_email,
+            user_id=user.id,
+            ip=client_ip(request),
+        )
 
 
 @router.post(

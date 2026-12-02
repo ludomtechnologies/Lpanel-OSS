@@ -47,6 +47,8 @@ SUBJECTS = {
     "order_received": "Your Lpanel order was received",
     "order_approved": "Your Lpanel order was approved",
     "order_rejected": "Your Lpanel order was rejected",
+    "disk_quota_exceeded": "Lpanel account over disk quota",
+    "disk_quota_recovered": "Lpanel account back within disk quota",
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
 
@@ -136,7 +138,7 @@ def _auth_url(settings: Settings, context: dict[str, object], path: str) -> str:
 
 
 def _render(settings: Settings, email: OutboxEmail, sender: Address) -> EmailMessage:
-    """Render auth mail from its nonce, or order mail from its primary domain."""
+    """Render a queued message using the data needed by its template."""
     subject = SUBJECTS.get(email.template)
     if subject is None:
         raise MailError("Unknown email template.")

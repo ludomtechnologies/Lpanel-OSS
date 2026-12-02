@@ -155,6 +155,7 @@ def test_account_lifecycle(
                 "id": account_id,
                 "status": "active",
                 "created_at": account["created_at"],
+                "database_quota": None,
             }
             assert (await client.get(ACCOUNTS)).json() == [account]
             assert (await client.get(path)).json() == account

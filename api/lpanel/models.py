@@ -201,6 +201,7 @@ class Account(Base):
         server_default="active",
     )
     deletion_pending: Mapped[bool] = mapped_column(server_default="0")
+    database_quota: Mapped[dict[str, object] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )

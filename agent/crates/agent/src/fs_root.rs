@@ -833,7 +833,7 @@ impl FsRoot {
         Ok(home)
     }
 
-    fn open_account_home(
+    pub(crate) fn open_account_home(
         &self,
         user: &str,
         owner: Owner,

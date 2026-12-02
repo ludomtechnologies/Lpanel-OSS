@@ -22,11 +22,21 @@ const license = useResource(
 provide(licenseKey, license)
 
 const { data, error, refresh } = license
-watch([authenticated, () => route.path], refresh)
+const quota = useResource(
+  (signal) => authenticated.value ? api.diskQuotaSummary(signal) : Promise.resolve(null),
+  'Could not load disk quota alerts.',
+  { keepDataOnError: true },
+)
+const overQuota = computed(() => quota.data.value?.over_quota_accounts ?? 0)
+watch([authenticated, () => route.path], () => {
+  void refresh()
+  void quota.refresh()
+})
 let poll: ReturnType<typeof globalThis.setInterval> | undefined
 onMounted(() => {
   poll = globalThis.setInterval(() => {
     if (authenticated.value && !license.pending.value) void refresh()
+    if (authenticated.value && !quota.pending.value) void quota.refresh()
   }, 60_000)
 })
 onScopeDispose(() => globalThis.clearInterval(poll))
@@ -53,6 +63,10 @@ onScopeDispose(() => globalThis.clearInterval(poll))
           </div>
         </aside>
         <p v-if="authenticated && data && error" class="error" role="status">License status refresh failed.</p>
+        <aside v-if="authenticated && overQuota" class="admin-banner quota-warning" role="status">
+          <strong>{{ overQuota === 1 ? '1 account is over its disk quota.' : `${overQuota} accounts are over their disk quotas.` }}</strong>
+          <RouterLink :to="{ name: 'accounts' }">View accounts</RouterLink>
+        </aside>
       </template>
     </PanelShell>
   </div>

@@ -91,6 +91,8 @@ pub(crate) struct FakeSession {
     lock_busy: bool,
     on_operation_lock: Option<Box<dyn FnOnce() + Send + Sync>>,
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    quota_tables: Vec<(&'static str, String, Option<u64>)>,
+    quota_size_queries: Vec<String>,
     bravo: bool,
     quick_app: bool,
     pub(crate) quick_app_password: Option<String>,
@@ -174,6 +176,7 @@ impl SqlSession for FakeSession {
             }));
         }
         match sql {
+            "SET SESSION lock_wait_timeout = 1" => {}
             CREATE_DB => self.schema = true,
             CREATE_USER => {
                 self.login = true;
@@ -399,6 +402,32 @@ impl SqlSession for FakeSession {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
         self.name_queries.push(sql.to_owned());
+        if sql.contains("SELECT SCHEMA_NAME, '' FROM information_schema.SCHEMATA") {
+            let after = quoted_after(sql, "SCHEMA_NAME > BINARY '");
+            let prefix = quoted_after(sql, "= BINARY '");
+            return Ok(self
+                .quota_tables
+                .iter()
+                .map(|(schema, _, _)| *schema)
+                .filter(|schema| schema.starts_with(prefix) && *schema > after)
+                .min()
+                .map(|schema| vec![(schema.to_owned(), String::new())])
+                .unwrap_or_default());
+        }
+        if sql.contains("SELECT HEX(TABLE_NAME)") {
+            let schema = quoted_after(sql, "TABLE_SCHEMA = '");
+            let after = quoted_after(sql, "HEX(TABLE_NAME) > BINARY '");
+            let limit = sql.rsplit_once(" LIMIT ").unwrap().1.parse().unwrap();
+            let mut rows: Vec<_> = self
+                .quota_tables
+                .iter()
+                .filter(|(name, table, _)| *name == schema && table.as_str() > after)
+                .map(|(_, table, _)| (table.clone(), String::new()))
+                .collect();
+            rows.sort_unstable();
+            rows.truncate(limit);
+            return Ok(rows);
+        }
         let mut rows = Vec::new();
         match sql {
             s if s.starts_with("SELECT IF(JSON_EXTRACT(Priv, '$.account_locked')") => {
@@ -544,6 +573,18 @@ impl SqlSession for FakeSession {
             .into_iter()
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
             .collect())
+    }
+
+    async fn bytes(&mut self, sql: &str) -> Result<Option<u64>, Error> {
+        assert!(sql.contains("DATA_LENGTH") && sql.contains("INDEX_LENGTH"));
+        let schema = quoted_after(sql, "TABLE_SCHEMA = '");
+        let table = quoted_after(sql, "UNHEX('");
+        self.quota_size_queries.push(format!("{schema}/{table}"));
+        Ok(self
+            .quota_tables
+            .iter()
+            .find(|(name, hex, _)| *name == schema && hex == table)
+            .map_or(Some(0), |(_, _, size)| *size))
     }
 
     async fn authenticates(
@@ -2310,4 +2351,133 @@ async fn namespace_check_blocks_unpaired_legacy_resources() {
             .await
             .unwrap();
     }
+}
+
+fn quoted_after<'a>(sql: &'a str, prefix: &str) -> &'a str {
+    sql.split_once(prefix)
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn quota_resumes_at_the_next_table_and_keeps_the_partial_total() {
+    let (root, fs) = state_dir();
+    let mut session = FakeSession {
+        quota_tables: (0..20)
+            .map(|index| ("alice_store", format!("{index:02X}"), Some(100)))
+            .collect(),
+        ..FakeSession::provisioned()
+    };
+    let first = quota::sample(&fs, &mut session, "alice", 1001, Some(512), deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        json!({"database_bytes": 1600, "database_complete": false, "file_bytes": 512})
+    );
+    assert_eq!(session.quota_size_queries.len(), 16);
+    session.quota_size_queries.clear();
+
+    let reopened = FsRoot::new(root.path()).unwrap();
+    let second = quota::sample(
+        &reopened,
+        &mut session,
+        "alice",
+        1001,
+        Some(512),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second,
+        json!({"database_bytes": 2000, "database_complete": true, "file_bytes": 512})
+    );
+    assert_eq!(
+        session.quota_size_queries,
+        [
+            "alice_store/10",
+            "alice_store/11",
+            "alice_store/12",
+            "alice_store/13"
+        ]
+    );
+
+    quota::sample(&reopened, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    let replacement = quota::sample(&reopened, &mut session, "alice", 1002, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(replacement["database_bytes"], 1600);
+    assert_eq!(replacement["database_complete"], false);
+}
+
+#[tokio::test]
+async fn quota_retries_failed_tables_without_stalling_other_tables_or_accounts() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        quota_tables: vec![
+            ("alice_store", "61".to_owned(), None),
+            ("alice_store", "62".to_owned(), Some(100)),
+            ("bravo_store", "61".to_owned(), Some(50)),
+        ],
+        ..FakeSession::provisioned()
+    };
+    session.grants.insert(("bravo_app", "bravo\\_store"));
+    let grants = session.grants.clone();
+    let first = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(first["database_bytes"], 100);
+    assert_eq!(first["database_complete"], false);
+    for _ in 0..2 {
+        let retry = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+            .await
+            .unwrap();
+        assert_eq!(retry["database_complete"], false);
+    }
+
+    session.quota_size_queries.clear();
+    session.quota_tables[1].2 = Some(200);
+    let next = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(next["database_bytes"], 200);
+    assert_eq!(next["database_complete"], false);
+    assert_eq!(
+        session.quota_size_queries,
+        ["alice_store/61", "alice_store/62"]
+    );
+
+    session.quota_tables[0].2 = Some(25);
+    session.quota_size_queries.clear();
+    let verified = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(verified["database_bytes"], 225);
+    assert_eq!(verified["database_complete"], true);
+    assert_eq!(session.quota_size_queries, ["alice_store/61"]);
+
+    session.quota_size_queries.clear();
+    let other = quota::sample(&fs, &mut session, "bravo", 1003, Some(10), deadline())
+        .await
+        .unwrap();
+    assert_eq!(
+        other,
+        json!({"database_bytes": 50, "database_complete": true, "file_bytes": 10})
+    );
+    assert_eq!(session.quota_size_queries, ["bravo_store/61"]);
+    assert_eq!(session.grants, grants);
+    assert!(session.login && !session.locked);
+    assert!(session.operation_locks.is_empty());
+    assert!(
+        session
+            .statements
+            .iter()
+            .all(|sql| sql == "SET SESSION lock_wait_timeout = 1")
+    );
 }

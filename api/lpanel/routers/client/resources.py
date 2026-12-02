@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import Account, Certificate, Database, Job, Plan, Site
-from lpanel.routers.admin.accounts import ReferenceId
+from lpanel.routers.admin.accounts import AccountId, ReferenceId, account_errors
 from lpanel.routers.admin.databases import DatabaseId, database_errors
 from lpanel.routers.admin.sites import SiteId, SitePhp, site_errors
 from lpanel.routers.dependencies import (
@@ -21,8 +21,9 @@ from lpanel.routers.dependencies import (
     get_settings,
     require_license_active,
 )
-from lpanel.services import accounts, databases, phpmyadmin, sites, ssl
+from lpanel.services import accounts, database_quota, databases, phpmyadmin, sites, ssl
 from lpanel.services.client_budgets import RateLimited
+from lpanel.services.database_quota import DatabaseQuotaView
 
 router = APIRouter()
 RATE_LIMITED = {"description": "Operation limit reached. See Retry-After."}
@@ -58,6 +59,7 @@ class ClientAccountView(BaseModel):
     database_count: int
     disk_used_mb: float | None = None
     bandwidth_used_gb: float | None = None
+    database_quota: DatabaseQuotaView | None = None
 
 
 class ClientSslJob(BaseModel):
@@ -149,19 +151,55 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
         .where(Account.owner_user_id == user.id)
         .order_by(Account.id)
     )
-    return [
-        ClientAccountView.model_validate(
-            {
-                "id": account.id,
-                "username": account.username,
-                "status": account.lifecycle_status,
-                "plan": plan,
-                "site_count": site_count,
-                "database_count": database_count,
-            }
+    views = []
+    for account, plan, site_count, database_count in rows:
+        quota = (
+            DatabaseQuotaView.model_validate(account.database_quota)
+            if account.database_quota is not None
+            else None
         )
-        for account, plan, site_count, database_count in rows
-    ]
+        disk_used_mb = (
+            (quota.database_bytes + quota.file_bytes) / 2**20
+            if quota and quota.database_complete and quota.file_bytes is not None
+            else None
+        )
+        views.append(
+            ClientAccountView.model_validate(
+                {
+                    "id": account.id,
+                    "username": account.username,
+                    "status": account.lifecycle_status,
+                    "plan": plan,
+                    "site_count": site_count,
+                    "database_count": database_count,
+                    "database_quota": quota,
+                    "disk_used_mb": disk_used_mb,
+                }
+            )
+        )
+    return views
+
+
+@router.post("/accounts/{id}/database-quota/refresh", responses={429: RATE_LIMITED})
+def refresh_database_quota(
+    id: AccountId,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> database_quota.DatabaseQuotaView:
+    with account_errors(), client_budget_errors():
+        return database_quota.refresh(
+            db,
+            agent,
+            database_path,
+            id,
+            admin_email=get_settings(request).admin_email,
+            owner_user_id=user.id,
+            user_id=user.id,
+            ip=client_ip(request),
+        )
 
 
 @router.get("/sites")

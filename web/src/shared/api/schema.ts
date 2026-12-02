@@ -41,6 +41,23 @@ export interface paths {
         patch: operations["update_account_api_admin_accounts__id__patch"];
         trace?: never;
     };
+    "/api/admin/accounts/{id}/database-quota/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh Database Quota */
+        post: operations["refresh_database_quota_api_admin_accounts__id__database_quota_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/accounts/{id}/suspend": {
         parameters: {
             query?: never;
@@ -69,6 +86,23 @@ export interface paths {
         put?: never;
         /** Unsuspend Account */
         post: operations["unsuspend_account_api_admin_accounts__id__unsuspend_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/accounts/disk-quota-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Disk Quota Summary */
+        get: operations["disk_quota_summary_api_admin_accounts_disk_quota_summary_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -902,6 +936,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/accounts/{id}/database-quota/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh Database Quota */
+        post: operations["refresh_database_quota_api_client_accounts__id__database_quota_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/databases": {
         parameters: {
             query?: never;
@@ -1279,7 +1330,7 @@ export interface components {
         AccountUpdate: {
             /**
              * Plan Id
-             * @description Assigns the panel plan. The filesystem quota is set at provisioning.
+             * @description Assigns the panel plan. Disk usage monitoring uses its quota. The filesystem quota is set at provisioning.
              */
             plan_id: number;
         };
@@ -1290,6 +1341,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            database_quota?: components["schemas"]["DatabaseQuotaView"] | null;
             /** Id */
             id: number;
             /** Owner User Id */
@@ -1441,6 +1493,7 @@ export interface components {
             bandwidth_used_gb?: number | null;
             /** Database Count */
             database_count: number;
+            database_quota?: components["schemas"]["DatabaseQuotaView"] | null;
             /** Disk Used Mb */
             disk_used_mb?: number | null;
             /** Id */
@@ -1716,6 +1769,29 @@ export interface components {
             /** Password */
             password?: string | null;
         };
+        /** DatabaseQuotaView */
+        DatabaseQuotaView: {
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Database Bytes */
+            database_bytes: number;
+            /** Database Complete */
+            database_complete: boolean;
+            /** Disk Mb */
+            disk_mb: number;
+            /** File Bytes */
+            file_bytes: number | null;
+            /** Last Verified At */
+            last_verified_at?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "unknown" | "within_quota" | "over_quota";
+        };
         /** DatabaseView */
         DatabaseView: {
             /** Account Id */
@@ -1735,6 +1811,11 @@ export interface components {
             password_reset_required: boolean;
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password") | null;
+        };
+        /** DiskQuotaSummary */
+        DiskQuotaSummary: {
+            /** Over Quota Accounts */
+            over_quota_accounts: number;
         };
         /** DomainAssignment */
         DomainAssignment: {
@@ -2656,6 +2737,37 @@ export interface operations {
             };
         };
     };
+    refresh_database_quota_api_admin_accounts__id__database_quota_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseQuotaView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     suspend_account_api_admin_accounts__id__suspend_post: {
         parameters: {
             query?: never;
@@ -2714,6 +2826,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disk_quota_summary_api_admin_accounts_disk_quota_summary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiskQuotaSummary"];
                 };
             };
         };
@@ -4367,6 +4499,44 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ClientAccountView"][];
                 };
+            };
+        };
+    };
+    refresh_database_quota_api_client_accounts__id__database_quota_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DatabaseQuotaView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

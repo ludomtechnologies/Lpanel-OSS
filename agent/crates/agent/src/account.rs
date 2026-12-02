@@ -734,6 +734,27 @@ fn account_not_found() -> ResponseError {
     ResponseError::new(ErrorCode::NotFound, "managed hosting account not found")
 }
 
+pub(crate) async fn measure_database_quota_files(
+    fs: &FsRoot,
+    user: &str,
+    owner: Owner,
+    deadline: Instant,
+) -> Option<u64> {
+    let fs = fs.clone();
+    let user = user.to_owned();
+    let measure = tokio::task::spawn_blocking(move || {
+        let home = fs.open_account_home(&user, owner, false).ok()??;
+        quota::used_bytes(&home, owner.uid).ok()
+    });
+    tokio::time::timeout_at(
+        deadline.min(Instant::now() + Duration::from_secs(1)),
+        measure,
+    )
+    .await
+    .ok()?
+    .ok()?
+}
+
 pub(crate) fn check_database_access(
     fs: &FsRoot,
     user: &str,

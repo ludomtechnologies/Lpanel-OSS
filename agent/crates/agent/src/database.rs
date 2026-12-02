@@ -24,6 +24,8 @@ pub use temporary::{
     cleanup_expired as cleanup_phpmyadmin_logins, recover_revocation as recover_phpmyadmin_logins,
     revoke_all as revoke_phpmyadmin_logins,
 };
+mod quota;
+pub(crate) use quota::refresh as refresh_quota;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -38,6 +40,7 @@ trait SqlSession {
         &mut self,
         sql: &str,
     ) -> impl Future<Output = Result<Vec<(String, String)>, Error>> + Send;
+    fn bytes(&mut self, sql: &str) -> impl Future<Output = Result<Option<u64>, Error>> + Send;
     fn authenticates(
         &self,
         db: &DbIdentity<'_>,
@@ -57,6 +60,15 @@ impl SqlSession for Conn {
 
     async fn names(&mut self, sql: &str) -> Result<Vec<(String, String)>, Error> {
         self.query(sql).await
+    }
+
+    async fn bytes(&mut self, sql: &str) -> Result<Option<u64>, Error> {
+        let mut result = self.query_iter(sql).await?;
+        let sizes = result.collect::<u64>().await?;
+        let warnings = result.warnings();
+        result.drop_result().await?;
+        // Incomplete information_schema metadata can be returned with a warning.
+        Ok(sizes.first().copied().filter(|_| warnings == 0))
     }
 
     async fn authenticates(
