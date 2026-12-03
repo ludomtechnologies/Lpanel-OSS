@@ -19,7 +19,7 @@ from lpanel.middleware import PLAN_BODY_LIMIT
 from lpanel.models import Account, AuditLog, Order, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, plans
+from lpanel.services import auth, plans, site_settings, storefront
 
 ADMIN = {"Cookie": f"{SESSION_COOKIE}=admin; {CSRF_COOKIE}=csrf", CSRF_HEADER: "csrf"}
 ADMIN_PLANS = "/api/admin/plans"
@@ -36,6 +36,17 @@ PLAN_FIELDS = {
     "max_sites": 2,
     "max_databases": 3,
     "features": ["Managed TLS"],
+}
+LANDING_DEFAULTS = {
+    "promo_text": None,
+    "hero_headline": site_settings.DEFAULT_HEADLINE,
+    "hero_subheadline": site_settings.DEFAULT_SUBHEADLINE,
+    "featured_plan_slug": None,
+    "features": [item.model_dump() for item in site_settings.DEFAULT_FEATURES],
+    "faq": [item.model_dump() for item in site_settings.DEFAULT_FAQ],
+    "contact_email": None,
+    "terms_url": None,
+    "privacy_url": None,
 }
 
 
@@ -394,6 +405,7 @@ def test_public_catalog_orders_and_projects_existing_plans(
     assert hidden.headers["Cache-Control"] == "no-store"
     assert landing.post(PUBLIC_PLANS, json=PLAN_FIELDS).status_code == 405
     assert landing.get("/api/public/site").json() == {
+        **LANDING_DEFAULTS,
         "brand_name": "Example Hosting",
         "panel_url": "https://panel.example.test/",
         "logo_url": None,
@@ -445,6 +457,7 @@ def test_admin_settings_persist_for_the_landing_page(
     saved = browser.put(endpoint, json=save_body, headers=ADMIN)
     assert saved.status_code == 200
     assert saved.json() == {
+        **LANDING_DEFAULTS,
         **values,
         "revision": 1,
         "has_public_plan": True,
@@ -458,6 +471,7 @@ def test_admin_settings_persist_for_the_landing_page(
     response = landing.get("/api/public/site")
     token = response.cookies[CSRF_COOKIE]
     assert response.json() == {
+        **LANDING_DEFAULTS,
         **values,
         "panel_url": "https://panel.example.test/",
         "csrf_token": token,
@@ -468,6 +482,160 @@ def test_admin_settings_persist_for_the_landing_page(
             select(AuditLog).where(AuditLog.action == "settings.update")
         ).one()
         assert entry.user_id and entry.details == {"signups_open": True}
+
+
+def test_landing_content_is_revisioned_and_public(
+    panel: tuple[FastAPI, TestClient],
+) -> None:
+    app, browser = panel
+    endpoint = "/api/admin/settings"
+    landing = TestClient(app, base_url="https://example.test")
+    assert (
+        browser.post(
+            ADMIN_PLANS, json={**PLAN_FIELDS, "is_public": True}, headers=ADMIN
+        ).status_code
+        == 201
+    )
+    values = {
+        "promo_text": "New plans are available",
+        "hero_headline": "A home for <your> site",
+        "hero_subheadline": "Manage all your sites from one panel.",
+        "featured_plan_slug": "starter",
+        "features": [
+            {"title": "Free SSL", "text": "Request a certificate.", "icon": "shield"}
+        ],
+        "faq": [{"question": "Is SSL included?", "answer": "Yes."}],
+        "contact_email": "hello+hosting@example.test",
+        "terms_url": "https://example.test/terms",
+        "privacy_url": "https://example.test/privacy",
+    }
+    assert (
+        browser.put(
+            endpoint,
+            json={"revision": 0, **values},
+            headers={"Cookie": ADMIN["Cookie"]},
+        ).status_code
+        == 403
+    )
+    saved = browser.put(endpoint, json={"revision": 0, **values}, headers=ADMIN)
+    assert saved.status_code == 200
+    assert saved.json()["revision"] == 1
+    assert (
+        browser.put(
+            endpoint, json={"revision": 0, "hero_headline": "Stale copy"}, headers=ADMIN
+        ).status_code
+        == 409
+    )
+    public = landing.get("/api/public/site").json()
+    assert {key: public[key] for key in values} == values
+    assert "revision" not in public
+
+    plan = browser.get(ADMIN_PLANS, headers=ADMIN).json()[0]
+    assert (
+        browser.patch(
+            f"{ADMIN_PLANS}/{plan['id']}",
+            json={"is_public": False, "revision": plan["revision"]},
+            headers=ADMIN,
+        ).status_code
+        == 200
+    )
+    assert landing.get("/api/public/site").json()["featured_plan_slug"] is None
+    assert (
+        browser.get(endpoint, headers=ADMIN).json()["featured_plan_slug"] == "starter"
+    )
+
+    saved = browser.put(
+        endpoint,
+        json={
+            "revision": 1,
+            "hero_headline": " ",
+            "promo_text": None,
+            "features": [],
+            "faq": None,
+        },
+        headers=ADMIN,
+    )
+    assert saved.status_code == 200
+    public = landing.get("/api/public/site").json()
+    assert public["hero_headline"] == LANDING_DEFAULTS["hero_headline"]
+    assert public["promo_text"] is None
+    assert public["features"] == []
+    assert public["faq"] == LANDING_DEFAULTS["faq"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"promo_text": "x" * 161},
+        {"hero_headline": "x" * 101},
+        {"hero_subheadline": "x" * 321},
+        {"hero_headline": "\ud800"},
+        {"featured_plan_slug": "../secret"},
+        {"contact_email": "Display Name <hello@example.test>"},
+        {"contact_email": "hello@example.test\r\nBcc: other@example.test"},
+        {"terms_url": "http://example.test/"},
+        {"privacy_url": "https://user:secret@example.test/"},
+        {"privacy_url": "https://example.test/" + "x" * 2083},
+        {"features": [{"title": "SSL", "text": "Secure.", "icon": "unknown"}]},
+        {"features": [{"title": " ", "text": "Secure.", "icon": "shield"}]},
+        {"features": [{"title": "SSL", "text": "Secure.", "icon": "shield"}] * 13},
+        {"faq": [{"question": "SSL?", "answer": "x" * 801}]},
+        {"faq": [{"question": "SSL?", "answer": "Yes.", "html": True}]},
+    ],
+)
+def test_invalid_landing_settings_are_rejected(
+    panel: tuple[FastAPI, TestClient], invalid: dict[str, object]
+) -> None:
+    _, admin = panel
+    body = json.dumps({"revision": 0, **invalid}).encode()
+    response = admin.put(
+        "/api/admin/settings",
+        content=body,
+        headers={**ADMIN, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+    assert admin.get("/api/admin/settings", headers=ADMIN).json()["revision"] == 0
+
+
+def test_storefront_metadata_is_rendered_and_escaped(
+    panel: tuple[FastAPI, TestClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, admin = panel
+    landing = TestClient(app, base_url="https://example.test")
+    bundle = tmp_path / "web/landing"
+    bundle.mkdir(parents=True)
+    (bundle / "index.html").write_text(
+        "<head><!-- landing metadata --><title>Default</title><!-- /landing metadata -->"
+        '<script type="module" src="/assets/index.js"></script></head>',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(storefront, "release_directory", lambda: tmp_path)
+    payload = '</title><script src="/injected.js">'
+    assert (
+        admin.put(
+            "/api/admin/settings",
+            json={
+                "revision": 0,
+                "hero_headline": payload,
+                "hero_subheadline": '"> description',
+            },
+            headers=ADMIN,
+        ).status_code
+        == 200
+    )
+    page = landing.get("/api/public/storefront")
+    assert page.status_code == 200
+    assert page.headers["Content-Type"].startswith("text/html")
+    assert page.headers["Cache-Control"] == "no-store"
+    assert payload not in page.text
+    assert "&lt;/title&gt;&lt;script src=&quot;/injected.js&quot;&gt;" in page.text
+    assert (
+        '<meta property="og:description" content="&quot;&gt; description">' in page.text
+    )
+    assert '<meta property="og:url" content="https://example.test/">' in page.text
+    assert page.text.count("<script") == 1
+    assert landing.head("/api/public/storefront").content == b""
+    assert admin.get("/api/public/storefront").status_code == 404
 
 
 def test_signup_gate_rejects_malformed_json_before_the_route(

@@ -1,7 +1,7 @@
 import { createApp } from 'vue'
 import { createWebHistory } from 'vue-router'
 
-import '../shared/styles.css'
+import '../shared/theme.css'
 import './landing.css'
 import App from './App.vue'
 import { createLandingApi, landingApiKey } from './api'

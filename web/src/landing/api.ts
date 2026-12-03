@@ -4,7 +4,7 @@ import { inject, type InjectionKey } from 'vue'
 import { CSRF_HEADER, checkResponse, responseData } from '../shared/api/panel'
 import type { components, paths } from '../shared/api/schema'
 
-export type PublicPlan = components['schemas']['PublicPlanView']
+export type PublicPlan = components['schemas']['PublicPlanDetailView']
 export type PublicSite = components['schemas']['PublicSiteView']
 type SignupRequest = components['schemas']['SignupRequest']
 type PublicPaths = Pick<paths, Extract<keyof paths, `/api/public/${string}`>>
@@ -35,10 +35,13 @@ export function createLandingApi(origin = window.location.origin) {
         await api.GET('/api/public/site', { cache: 'no-store', signal }),
       )
       const panel = safeUrl(site.panel_url)
+      const logo = safeUrl(site.logo_url, origin)
       return {
         ...site,
-        logo_url: safeUrl(site.logo_url, origin)?.href ?? null,
+        logo_url: logo?.origin === origin ? logo.href : null,
         panel_url: panel?.pathname === '/' && !panel.search && !panel.hash ? panel.href : null,
+        terms_url: safeUrl(site.terms_url)?.href ?? null,
+        privacy_url: safeUrl(site.privacy_url)?.href ?? null,
       }
     },
     async plans(signal: AbortSignal) {

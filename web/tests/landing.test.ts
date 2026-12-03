@@ -16,6 +16,18 @@ const site: PublicSite = {
   panel_url: 'https://panel.example.test/',
   signups_open: true,
   csrf_token: 'signup-csrf',
+  promo_text: null,
+  hero_headline: 'A better home for your website',
+  hero_subheadline: 'Get your website online.',
+  featured_plan_slug: 'plus',
+  features: [{ icon: 'shield', title: 'Free SSL', text: 'Secure your site with HTTPS.' }],
+  faq: [
+    { question: 'Is SSL included?', answer: 'Yes, request a free certificate from your panel.' },
+    { question: 'Can I upgrade?', answer: 'Request an eligible upgrade from your client panel.' },
+  ],
+  contact_email: null,
+  terms_url: null,
+  privacy_url: null,
 }
 const starter: PublicPlan = {
   slug: 'starter', name: 'Starter', description: 'Hosting for one site',
@@ -41,7 +53,11 @@ async function mountLanding(
   respond: (request: Request) => Response | Promise<Response>,
   settings: PublicSite | (() => PublicSite) = site,
 ) {
-  vi.stubGlobal('document', { title: '' })
+  vi.stubGlobal('location', new URL(origin))
+  vi.stubGlobal('document', {
+    title: '', documentElement: { dataset: {} }, querySelector: () => null,
+    getElementById: () => null, createElement: () => ({ setAttribute: vi.fn() }), head: { append: vi.fn() },
+  })
   vi.stubGlobal('Document', class {})
   vi.stubGlobal('ShadowRoot', class {})
   const requests: Request[] = []
@@ -79,29 +95,80 @@ function submit(form: TestNode) {
   expect(event.defaultPrevented).toBe(true)
 }
 
-test('the home page shows the brand and ordered public plans, and links to plan details and client login', async () => {
+test('the storefront shows the cheapest plan, preserves plan order, highlights the featured plan, and preselects signup', async () => {
   const { root, router } = await mountLanding('/', (request) => {
     return Response.json(new URL(request.url).pathname === '/api/public/plans' ? [plus, starter] : starter)
   })
 
   await vi.waitFor(() => expect(root.findAll('article')).toHaveLength(2))
-  expect(root.findAll('h2').map(({ content }) => content)).toEqual(['Plus', 'Starter'])
-  expect(root.content).toContain('USD 125.00 / year')
-  expect(root.content).toContain('USD 5.00 / month')
+  const [featured, regular] = root.findAll('article')
+  expect(featured.findAll('h3')[0].content).toBe('Plus')
+  expect(regular.findAll('h3')[0].content).toBe('Starter')
+  expect(featured.content).toContain('Most popular')
+  expect(featured.content).toMatch(/125\.00\s*\/ year/)
+  expect(regular.content).not.toContain('Most popular')
+  expect(root.findAll('p').find(({ props }) => props.class === 'hero-price')?.content.trim())
+    .toBe('From USD 5.00 / month')
   expect(root.content).toContain('Example Hosting')
-  expect(document.title).toBe('Hosting plans | Example Hosting')
+  expect(document.title).toBe('A better home for your website | Example Hosting')
   expect(root.findAll('img')[0].props.src).toBe(`${origin}/assets/logo.png`)
-  const login = root.findAll('a').find(({ content }) => content === 'Client login')
+  const login = root.findAll('a').find(({ content }) => content === 'Log in')
   expect(login?.props.href).toBe('https://panel.example.test/')
-  const detail = root.findAll('a').find(({ content }) => content.trim() === 'View Starter plan')
-  expect(detail?.props.href).toBe('/plans/starter')
+  const order = regular.findAll('a').find(({ content }) => content.trim() === 'Choose Starter')
+  expect(order?.props.href).toBe('/signup/starter')
+  expect(root.findAll('td').map(({ content }) => content)).toEqual([
+    '5', '1', '1', '1', '1024 MB', '1024 MB', '20 GB', '20 GB',
+  ])
 
-  await router.push(String(detail?.props.href))
+  await router.push('/plans/starter')
   await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe('Starter'))
   expect(root.content).toContain('1024 MB')
   expect(root.content).toContain('TLS certificates')
-  const order = root.findAll('a').find(({ content }) => content.trim() === 'Sign up for Starter')
-  expect(order?.props.href).toBe('/signup/starter')
+  expect(root.findAll('a').find(({ content }) => content.trim() === 'Sign up for Starter')?.props.href)
+    .toBe('/signup/starter')
+})
+
+test('FAQ questions render as a native keyboard-operable disclosure group', async () => {
+  const { root } = await mountLanding('/', () => Response.json([]))
+  await vi.waitFor(() => expect(root.findAll('details')).toHaveLength(2))
+  for (const [index, details] of root.findAll('details').entries()) {
+    expect(details.props.name).toBe('landing-faq')
+    expect(details.props.open).toBeUndefined()
+    const [summary] = details.findAll('summary')
+    expect(summary.content.trim()).toBe(site.faq[index].question)
+    expect(summary.props.tabindex).toBeUndefined()
+    expect(details.findAll('p')[0].content).toBe(site.faq[index].answer)
+  }
+})
+
+test('starting prices use each currency and the cheapest plan’s actual billing period', async () => {
+  const { root } = await mountLanding('/', () => Response.json([
+    starter, { ...plus, price_cents: 300 }, { ...starter, slug: 'euro', currency: 'EUR', price_cents: 600 },
+  ]))
+  await vi.waitFor(() => expect(root.findAll('article')).toHaveLength(3))
+  expect(root.findAll('p').filter(({ props }) => props.class === 'hero-price').map(({ content }) => content.trim()))
+    .toEqual(['From USD 3.00 / year', 'From EUR 6.00 / month'])
+})
+
+test('editable storefront content renders as plain text and unsafe link schemes are dropped', async () => {
+  const markup = '<img src=x> <script>alert(1)</script>'
+  const { root } = await mountLanding('/', () => Response.json([starter]), {
+    ...site, logo_url: 'https://assets.example.test/remote.png',
+    promo_text: markup, hero_headline: markup, hero_subheadline: markup,
+    features: [{ title: markup, text: markup, icon: 'code' }],
+    faq: [{ question: markup, answer: markup }],
+    contact_email: 'hello+hosting@example.test', terms_url: 'javascript:alert(1)',
+    privacy_url: 'https://hosting.example.test/privacy',
+  })
+  await vi.waitFor(() => expect(root.findAll('h1')[0]?.content).toBe(markup))
+  expect(root.findAll('img')).toHaveLength(0)
+  expect(root.findAll('script')).toHaveLength(0)
+  expect(root.findAll('summary')[0].content.trim()).toBe(markup)
+  expect(root.findAll('a').find(({ content }) => content === 'Terms')).toBeUndefined()
+  expect(root.findAll('a').find(({ content }) => content === 'Privacy')?.props.href)
+    .toBe('https://hosting.example.test/privacy')
+  expect(root.findAll('a').find(({ content }) => content === 'hello+hosting@example.test')?.props.href)
+    .toBe('mailto:hello%2Bhosting@example.test')
 })
 
 test('signup submits the preselected plan as a single same-origin JSON request and opens the email page', async () => {
@@ -165,13 +232,14 @@ test('closed signups show the branded notice on the home page and signup deep li
   })
   await vi.waitFor(() => expect(root.content).toContain('Coming soon'))
   expect(root.content).toContain('Example Hosting')
-  expect(document.title).toBe('Coming soon | Example Hosting')
+  expect(document.title).toBe('A better home for your website | Example Hosting')
   expect(root.findAll('article')).toHaveLength(0)
-  expect(root.findAll('a').some(({ content }) => content === 'Client login')).toBe(false)
+  expect(root.findAll('a').some(({ content }) => content === 'Log in')).toBe(false)
   expect(root.findAll('img')).toHaveLength(0)
 
   await router.push('/signup/starter')
   await vi.waitFor(() => expect(root.content).toContain('Signups are currently closed.'))
+  expect(document.title).toBe('Coming soon | Example Hosting')
   expect(root.findAll('form')).toHaveLength(0)
   expect(requests.map((request) => new URL(request.url).pathname)).toEqual(['/api/public/site'])
 

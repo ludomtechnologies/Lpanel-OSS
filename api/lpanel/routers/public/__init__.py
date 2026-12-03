@@ -3,6 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from starlette.responses import HTMLResponse
 
 from lpanel.routers.auth import set_auth_cookie, too_many_attempts
 from lpanel.routers.dependencies import (
@@ -18,7 +19,15 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.routers.plans import PublicPlanDetailView, PublicPlanView
-from lpanel.services import auth, mailer, orders, plans, site_settings, sites
+from lpanel.services import (
+    auth,
+    mailer,
+    orders,
+    plans,
+    site_settings,
+    sites,
+    storefront,
+)
 from lpanel.services.plans import Slug
 
 router = APIRouter(prefix="/api/public", tags=["public"])
@@ -90,15 +99,36 @@ def get_site(request: Request, response: Response, db: Db) -> PublicSiteView:
     if signups_open:
         token = request.cookies.get(CSRF_COOKIE) or token_urlsafe(32)
         set_auth_cookie(response, CSRF_COOKIE, token)
+    slug = site.featured_plan_slug
+    public_values = site.model_dump(exclude={"signups_open", "featured_plan_slug"})
     return PublicSiteView(
-        brand_name=site.brand_name,
-        logo_url=site.logo_url,
+        **public_values,
+        featured_plan_slug=slug if slug and plans.find_public_plan(db, slug) else None,
         panel_url=f"https://{settings.panel_domain}/"
         if settings.panel_domain
         else None,
         signups_open=signups_open,
         csrf_token=token,
     )
+
+
+@router.api_route(
+    "/storefront",
+    methods=["GET", "HEAD"],
+    response_class=HTMLResponse,
+    include_in_schema=False,
+)
+def get_storefront(request: Request, db: Db) -> HTMLResponse:
+    settings = get_settings(request)
+    if not has_host(request, settings.landing_domain):
+        raise HTTPException(404)
+    try:
+        page = storefront.storefront_html(
+            site_settings.read_public_settings(db, settings), settings
+        )
+    except FileNotFoundError:
+        raise HTTPException(404) from None
+    return HTMLResponse(page)
 
 
 @router.post(

@@ -124,6 +124,8 @@ test('admin settings guard stale saves and the license view follows the current 
   const settings: AdminSchema['AdminSiteSettingsView'] = {
     brand_name: 'Example Hosting', logo_url: null, signups_open: false, revision: 0,
     branding_configured: true, has_public_plan: false, smtp_sender: null,
+    promo_text: null, hero_headline: 'Web hosting', hero_subheadline: 'Compare hosting plans.',
+    featured_plan_slug: null, features: [], faq: [], contact_email: null, terms_url: null, privacy_url: null,
   }
   const license: AdminSchema['LicenseView'] = {
     state: 'grace', plan: 'yearly', expires_at: '2027-01-01T10:00:00Z',
@@ -151,6 +153,8 @@ test('admin settings guard stale saves and the license view follows the current 
         return failLicensePoll
           ? new Response(null, { status: 503 })
           : Response.json(license)
+      case '/api/admin/plans':
+        return Response.json([])
       case '/api/admin/accounts/disk-quota-summary':
         return Response.json({ over_quota_accounts: 2 })
       case '/api/admin/license/key':
@@ -182,13 +186,17 @@ test('admin settings guard stale saves and the license view follows the current 
   if (!toggle) throw new Error('Missing signup toggle')
   Object.assign(toggle, { checked: true })
   toggle.dispatchEvent(new Event('change'))
+  const promo = form.findAll('input').find((node) => node.props.maxlength === '160')
+  if (!promo) throw new Error('Missing promo input')
+  promo.value = 'New hosting plans'
+  promo.dispatchEvent(new Event('input'))
   await nextTick()
   const submit = form.props.onSubmit as (event: Event) => void
   submit(new Event('submit', { cancelable: true }))
   await vi.waitFor(() => expect(root.content).toContain('Settings saved.'))
   const save = fetchMock.mock.calls.map(([input]) => input as Request).find((request) => request.method === 'PUT')
   expect(save?.headers.get('X-CSRF-Token')).toBe('admin-token')
-  expect(await save?.json()).toEqual({ signups_open: true, revision: 0 })
+  expect(await save?.json()).toEqual({ signups_open: true, promo_text: 'New hosting plans', revision: 0 })
 
   Object.assign(settings, { signups_open: false, revision: 2 })
   const logo = form.findAll('input').find((node) => node.props.type === 'url')

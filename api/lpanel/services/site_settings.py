@@ -1,6 +1,7 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -18,6 +19,89 @@ from lpanel.db import write_transaction
 from lpanel.models import Plan, Setting
 from lpanel.services.audit import audit
 from lpanel.services.mailer import MailError, mailbox_address
+from lpanel.services.plans import Slug
+
+
+def plain_text(value: str) -> str:
+    if any(not char.isprintable() and char != "\n" for char in value):
+        raise ValueError("Use printable text.")
+    return value
+
+
+PlainText = Annotated[str, AfterValidator(plain_text)]
+LandingIcon = Literal["shield", "code", "apps", "database", "lock", "layout"]
+
+
+class LandingFeature(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    title: PlainText = Field(min_length=1, max_length=80)
+    text: PlainText = Field(min_length=1, max_length=320)
+    icon: LandingIcon
+
+
+class LandingFaq(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    question: PlainText = Field(min_length=1, max_length=160)
+    answer: PlainText = Field(min_length=1, max_length=800)
+
+
+DEFAULT_HEADLINE = "A better home for your website"
+DEFAULT_SUBHEADLINE = (
+    "Get your website online with web hosting that puts you in control. "
+    "Set up your site, secure it with SSL, and manage it all from one panel."
+)
+DEFAULT_FEATURES = (
+    LandingFeature(
+        icon="shield",
+        title="Free SSL certificates",
+        text="Secure your site with a free Let’s Encrypt certificate and serve it over HTTPS.",
+    ),
+    LandingFeature(
+        icon="code",
+        title="Choose your PHP version",
+        text="Select from the PHP versions available on your server to suit each site.",
+    ),
+    LandingFeature(
+        icon="apps",
+        title="One-click app installs",
+        text="Set up WordPress, Laravel, or Joomla from your hosting panel.",
+    ),
+    LandingFeature(
+        icon="database",
+        title="Databases with phpMyAdmin",
+        text="Open phpMyAdmin from your panel to manage your site’s databases.",
+    ),
+    LandingFeature(
+        icon="lock",
+        title="An isolated hosting account",
+        text="Your sites run under a dedicated hosting account, separate from other customers.",
+    ),
+    LandingFeature(
+        icon="layout",
+        title="A modern control panel",
+        text="Manage your sites, databases, PHP settings, and SSL certificates in one place.",
+    ),
+)
+DEFAULT_FAQ = (
+    LandingFaq(
+        question="How do I choose a hosting plan?",
+        answer="Compare the site, database, storage, and bandwidth limits. Choose a plan with room for the sites you want to host.",
+    ),
+    LandingFaq(
+        question="Can I upgrade my plan later?",
+        answer="If an eligible upgrade is available, you can request it from your client panel. Your hosting provider reviews the request.",
+    ),
+    LandingFaq(
+        question="Is SSL included?",
+        answer="Yes. You can request a free Let’s Encrypt SSL certificate from your panel once your domain points to your hosting server.",
+    ),
+    LandingFaq(
+        question="Which apps can I install?",
+        answer="The quick app installer can set up WordPress, Laravel, and Joomla. You can also host your own PHP site.",
+    ),
+)
 
 
 class SiteSettingsInput(BaseModel):
@@ -31,7 +115,31 @@ class SiteSettingsInput(BaseModel):
     ) = None
     logo_url: HttpUrl | None = None
     signups_open: bool | SkipJsonSchema[None] = None
+    promo_text: PlainText | None = Field(default=None, max_length=160)
+    hero_headline: PlainText | None = Field(default=None, max_length=100)
+    hero_subheadline: PlainText | None = Field(default=None, max_length=320)
+    featured_plan_slug: Slug | None = None
+    features: list[LandingFeature] | None = Field(default=None, max_length=12)
+    faq: list[LandingFaq] | None = Field(default=None, max_length=12)
+    contact_email: str | None = Field(default=None, max_length=254)
+    terms_url: HttpUrl | None = None
+    privacy_url: HttpUrl | None = None
     revision: int = Field(ge=0)
+
+    @field_validator("promo_text", "hero_headline", "hero_subheadline")
+    @classmethod
+    def optional_text(cls, value: str | None) -> str | None:
+        return (value.strip() or None) if value is not None else None
+
+    @field_validator("contact_email")
+    @classmethod
+    def validate_contact_email(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        try:
+            return mailbox_address(value.strip(), "Contact email").addr_spec
+        except MailError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("brand_name", "signups_open", mode="before")
     @classmethod
@@ -47,15 +155,15 @@ class SiteSettingsInput(BaseModel):
             raise ValueError("Use printable characters for the brand name.")
         return name
 
-    @field_validator("logo_url")
+    @field_validator("logo_url", "terms_url", "privacy_url")
     @classmethod
-    def require_https_logo(cls, url: HttpUrl | None) -> HttpUrl | None:
+    def require_https_url(cls, url: HttpUrl | None) -> HttpUrl | None:
         if url and (
             url.scheme != "https"
             or url.username is not None
             or url.password is not None
         ):
-            raise ValueError("Use an HTTPS logo URL without credentials.")
+            raise ValueError("Use an HTTPS URL without credentials.")
         return url
 
 
@@ -63,6 +171,15 @@ class SiteSettingsView(BaseModel):
     brand_name: str
     logo_url: str | None
     signups_open: bool
+    promo_text: str | None
+    hero_headline: str
+    hero_subheadline: str
+    featured_plan_slug: str | None
+    features: list[LandingFeature]
+    faq: list[LandingFaq]
+    contact_email: str | None
+    terms_url: str | None
+    privacy_url: str | None
 
 
 class AdminSiteSettingsView(SiteSettingsView):
@@ -93,15 +210,27 @@ def signups_open(db: Session) -> bool:
 
 def read_public_settings(db: Session, config: Settings) -> SiteSettingsView:
     query = select(Setting.key, Setting.value).where(
-        Setting.key.in_(("brand_name", "logo_url", "signups_open"))
+        Setting.key.in_(SiteSettingsView.model_fields)
     )
     values = dict(db.execute(query).tuples().all())
-    brand = values.get("brand_name")
-    logo = values.get("logo_url")
-    return SiteSettingsView(
-        brand_name=brand if isinstance(brand, str) and brand else config.brand_name,
-        logo_url=logo if isinstance(logo, str) else None,
-        signups_open=values.get("signups_open") is True,
+    return SiteSettingsView.model_validate(
+        {
+            **dict.fromkeys(SiteSettingsView.model_fields),
+            **values,
+            "brand_name": brand
+            if isinstance(brand := values.get("brand_name"), str) and brand
+            else config.brand_name,
+            "logo_url": logo
+            if isinstance(logo := values.get("logo_url"), str)
+            else None,
+            "signups_open": values.get("signups_open") is True,
+            "hero_headline": values.get("hero_headline") or DEFAULT_HEADLINE,
+            "hero_subheadline": values.get("hero_subheadline") or DEFAULT_SUBHEADLINE,
+            "features": DEFAULT_FEATURES
+            if values.get("features") is None
+            else values["features"],
+            "faq": DEFAULT_FAQ if values.get("faq") is None else values["faq"],
+        }
     )
 
 

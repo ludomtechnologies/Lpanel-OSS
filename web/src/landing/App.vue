@@ -1,39 +1,66 @@
 <script setup lang="ts">
+import { ArrowUpRight, Moon, Sun } from '@lucide/vue'
 import { computed, onMounted, provide, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 
+import BrandMark from '../shared/components/BrandMark.vue'
+import { useTheme } from '../shared/preferences'
 import { useResource } from '../shared/resource'
 import { useLandingApi } from './api'
+import { updateLandingHead } from './seo'
 import { landingSiteKey } from './site'
 
 const route = useRoute()
-const api = useLandingApi()
-const settings = useResource(api.site, 'Could not load site settings.')
+const settings = useResource(useLandingApi().site, 'Could not load site settings.')
 provide(landingSiteKey, settings)
 
 const { data: site, pending, error, refresh } = settings
 const brand = computed(() => site.value?.brand_name.trim() || 'Lpanel Hosting')
-const closed = computed(() => site.value?.signups_open === false && route.name !== 'check-email')
+const home = computed(() => route.name === 'home')
+const closed = computed(() => site.value?.signups_open === false && ['plan', 'signup'].includes(String(route.name)))
+const contactHref = computed(() => {
+  const email = site.value?.contact_email
+  if (!email) return undefined
+  const separator = email.lastIndexOf('@')
+  return `mailto:${encodeURIComponent(email.slice(0, separator))}@${encodeURIComponent(email.slice(separator + 1))}`
+})
+const theme = useTheme()
+
+function toggleTheme() {
+  theme.value = globalThis.document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+}
 
 onMounted(() => {
   watchEffect(() => {
-    const title = closed.value ? 'Coming soon' : route.meta.title
-    globalThis.document.title = `${title} | ${brand.value}`
+    if (!site.value) return
+    const title = home.value ? site.value.hero_headline : closed.value ? 'Coming soon' : route.meta.title
+    updateLandingHead(site.value, `${title} | ${brand.value}`, home.value)
   })
 })
 </script>
 
 <template>
+  <a class="landing-skip" href="#main-content">Skip to content</a>
+  <div v-if="site?.promo_text" class="promo-bar">{{ site.promo_text }}</div>
   <header class="landing-header">
     <nav class="landing-width landing-nav" aria-label="Main">
       <RouterLink class="landing-brand" :to="{ name: 'home' }">
-        <img v-if="site?.logo_url" :src="site.logo_url" alt="" width="40" height="40" referrerpolicy="no-referrer">
-        {{ brand }}
+        <img v-if="site?.logo_url" :src="site.logo_url" alt="" width="38" height="38">
+        <BrandMark v-else />
+        <span>{{ brand }}</span>
       </RouterLink>
-      <a v-if="site?.panel_url" :href="site.panel_url" referrerpolicy="no-referrer">Client login</a>
+      <div v-if="home && site" class="landing-nav-links">
+        <a href="#pricing">Pricing</a>
+        <a v-if="site.features.length" href="#features">Features</a>
+        <a v-if="site.faq.length" href="#faq">FAQ</a>
+      </div>
+      <div class="landing-nav-actions">
+        <a v-if="site?.panel_url" :href="site.panel_url">Log in</a>
+        <a v-if="home && site?.signups_open" class="landing-cta primary nav-cta" href="#pricing">See plans <ArrowUpRight :size="15" aria-hidden="true" /></a>
+      </div>
     </nav>
   </header>
-  <main class="landing-width landing-main">
+  <main id="main-content" :class="{ 'landing-width landing-main': !home || !site }" tabindex="-1">
     <div v-if="error" class="landing-site-error">
       <p class="error" role="alert">{{ error }}</p>
       <button type="button" @click="refresh">Retry site settings</button>
@@ -42,7 +69,29 @@ onMounted(() => {
     <section v-else-if="closed" class="landing-card landing-notice">
       <h1>Coming soon</h1>
       <p>Signups are currently closed.</p>
+      <RouterLink :to="{ name: 'home' }">Back to home</RouterLink>
     </section>
     <RouterView v-else-if="site" :key="route.path" />
   </main>
+  <footer v-if="site" class="landing-footer">
+    <div class="landing-width footer-inner">
+      <RouterLink class="landing-brand" :to="{ name: 'home' }">
+        <img v-if="site.logo_url" :src="site.logo_url" alt="" width="38" height="38">
+        <BrandMark v-else />
+        <span>{{ brand }}</span>
+      </RouterLink>
+      <div class="footer-links">
+        <a v-if="site.contact_email" :href="contactHref">{{ site.contact_email }}</a>
+        <a v-if="site.terms_url" :href="site.terms_url">Terms</a>
+        <a v-if="site.privacy_url" :href="site.privacy_url">Privacy</a>
+      </div>
+      <button
+        class="landing-theme" type="button"
+        aria-label="Toggle color theme" @click="toggleTheme"
+      >
+        <Sun class="theme-sun" :size="17" aria-hidden="true" />
+        <Moon class="theme-moon" :size="17" aria-hidden="true" />
+      </button>
+    </div>
+  </footer>
 </template>

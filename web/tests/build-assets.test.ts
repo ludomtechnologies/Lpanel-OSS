@@ -15,6 +15,7 @@ const namespaceIds = new Set([
   'http://www.w3.org/2000/svg',
   'http://www.w3.org/1998/Math/MathML',
   'http://www.w3.org/1999/xlink',
+  'https://schema.org',
 ])
 
 function externalUrls(source: string, file: string): string[] {
@@ -66,13 +67,12 @@ test.each(['admin', 'panel', 'landing'])('built %s assets are same-origin and us
         expect(source).not.toMatch(/<style\b|\sstyle\s*=|<script\b(?![^>]*\bsrc\s*=)/i)
       }
     }
-    if (app !== 'landing') {
-      const html = await readFile(join(output, 'index.html'), 'utf8')
-      expect(html).toMatch(/<script src="\/theme-init\.js"><\/script>[\s\S]*<script type="module"/)
-      expect(files).toContain('theme-init.js')
-      expect(files.some((file) => file.endsWith('.woff2'))).toBe(true)
-      expect(files).toEqual(expect.arrayContaining(['licenses/Inter.txt', 'licenses/Lucide.txt']))
-    }
+    const html = await readFile(join(output, 'index.html'), 'utf8')
+    expect(html).toMatch(/<script src="\/theme-init\.js"><\/script>[\s\S]*<script type="module"/)
+    expect(files).toContain('theme-init.js')
+    expect(files.some((file) => file.endsWith('.woff2'))).toBe(true)
+    expect(files).toEqual(expect.arrayContaining(['licenses/Inter.txt', 'licenses/Lucide.txt']))
+    if (app === 'landing') expect(html).toMatch(/<!-- landing metadata -->[\s\S]*<!-- \/landing metadata -->/)
   } finally {
     await rm(output, { recursive: true, force: true })
   }

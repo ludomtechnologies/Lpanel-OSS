@@ -631,11 +631,16 @@ server {
     server_name $LANDING;
 $(tls_block "$c" "$k")
 $(security_headers)
+    add_header Content-Security-Policy "$(panel_csp)" always;
     root $PREFIX/current/web/landing;
     index index.html;
     access_log /var/log/nginx/lpanel-landing.access.log;
     error_log  /var/log/nginx/lpanel-landing.error.log;
 $(proxy_block /api/public/)
+$(proxy_block '= /api/public/storefront' "$API" '        internal;
+        proxy_intercept_errors on;
+        error_page 404 500 502 503 504 = /index.html;')
+    location = / { rewrite ^ /api/public/storefront last; }
     location / { try_files \$uri \$uri/ /index.html; }
 }
 EOF

@@ -1576,16 +1576,34 @@ export interface components {
             brand_name: string;
             /** Branding Configured */
             branding_configured: boolean;
+            /** Contact Email */
+            contact_email: string | null;
+            /** Faq */
+            faq: components["schemas"]["LandingFaq"][];
+            /** Featured Plan Slug */
+            featured_plan_slug: string | null;
+            /** Features */
+            features: components["schemas"]["LandingFeature"][];
             /** Has Public Plan */
             has_public_plan: boolean;
+            /** Hero Headline */
+            hero_headline: string;
+            /** Hero Subheadline */
+            hero_subheadline: string;
             /** Logo Url */
             logo_url: string | null;
+            /** Privacy Url */
+            privacy_url: string | null;
+            /** Promo Text */
+            promo_text: string | null;
             /** Revision */
             revision: number;
             /** Signups Open */
             signups_open: boolean;
             /** Smtp Sender */
             smtp_sender: string | null;
+            /** Terms Url */
+            terms_url: string | null;
         };
         /** AdminSiteView */
         AdminSiteView: {
@@ -2168,6 +2186,25 @@ export interface components {
              */
             status: "queued" | "running" | "ok" | "failed";
         };
+        /** LandingFaq */
+        LandingFaq: {
+            /** Answer */
+            answer: string;
+            /** Question */
+            question: string;
+        };
+        /** LandingFeature */
+        LandingFeature: {
+            /**
+             * Icon
+             * @enum {string}
+             */
+            icon: "shield" | "code" | "apps" | "database" | "lock" | "layout";
+            /** Text */
+            text: string;
+            /** Title */
+            title: string;
+        };
         /** LaravelLimits */
         LaravelLimits: {
             /** Cpu Percent */
@@ -2597,14 +2634,32 @@ export interface components {
         PublicSiteView: {
             /** Brand Name */
             brand_name: string;
+            /** Contact Email */
+            contact_email: string | null;
             /** Csrf Token */
             csrf_token: string | null;
+            /** Faq */
+            faq: components["schemas"]["LandingFaq"][];
+            /** Featured Plan Slug */
+            featured_plan_slug: string | null;
+            /** Features */
+            features: components["schemas"]["LandingFeature"][];
+            /** Hero Headline */
+            hero_headline: string;
+            /** Hero Subheadline */
+            hero_subheadline: string;
             /** Logo Url */
             logo_url: string | null;
             /** Panel Url */
             panel_url: string | null;
+            /** Privacy Url */
+            privacy_url: string | null;
+            /** Promo Text */
+            promo_text: string | null;
             /** Signups Open */
             signups_open: boolean;
+            /** Terms Url */
+            terms_url: string | null;
         };
         /** RebuildPlan */
         RebuildPlan: {
@@ -2725,12 +2780,30 @@ export interface components {
         SiteSettingsInput: {
             /** Brand Name */
             brand_name?: string;
+            /** Contact Email */
+            contact_email?: string | null;
+            /** Faq */
+            faq?: components["schemas"]["LandingFaq"][] | null;
+            /** Featured Plan Slug */
+            featured_plan_slug?: string | null;
+            /** Features */
+            features?: components["schemas"]["LandingFeature"][] | null;
+            /** Hero Headline */
+            hero_headline?: string | null;
+            /** Hero Subheadline */
+            hero_subheadline?: string | null;
             /** Logo Url */
             logo_url?: string | null;
+            /** Privacy Url */
+            privacy_url?: string | null;
+            /** Promo Text */
+            promo_text?: string | null;
             /** Revision */
             revision: number;
             /** Signups Open */
             signups_open?: boolean;
+            /** Terms Url */
+            terms_url?: string | null;
         };
         /** SiteView */
         SiteView: {

@@ -5,14 +5,19 @@ import { fileURLToPath } from 'node:url'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [
-    vue(),
+    vue({
+      template: {
+        // The component tests use a renderer without an HTML parser for static nodes.
+        compilerOptions: { hoistStatic: mode !== 'test' },
+      },
+    }),
     {
-      name: 'lpanel-panel-public-assets',
+      name: 'lpanel-public-assets',
       apply({ root }) {
         const app = root && basename(root)
-        return app === 'admin' || app === 'panel'
+        return app === 'admin' || app === 'panel' || app === 'landing'
       },
       config() {
         return { publicDir: fileURLToPath(new URL('./src/shared/public/', import.meta.url)) }
@@ -34,4 +39,4 @@ export default defineConfig({
       'vitest-environment-vue-renderer': fileURLToPath(new URL('./tests/vue-renderer-environment.ts', import.meta.url)),
     },
   },
-})
+}))

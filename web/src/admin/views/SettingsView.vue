@@ -7,6 +7,8 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
+import LandingContentFields from './LandingContentFields.vue'
+import { landingDraft, type LandingDraft } from './landing-settings'
 import QuickAppSettings from './QuickAppSettings.vue'
 
 const api = useAdminApi()
@@ -16,6 +18,7 @@ const save = useAction()
 const brandName = ref('')
 const logoUrl = ref('')
 const signupsOpen = ref(false)
+const landing = ref<LandingDraft>()
 const stale = ref(false)
 const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
   const current = settings.value
@@ -25,6 +28,11 @@ const update = computed<AdminSchema['SiteSettingsInput'] | null>(() => {
   const logo = logoUrl.value || null
   if (logo !== current.logo_url) changes.logo_url = logo
   if (signupsOpen.value !== current.signups_open) changes.signups_open = signupsOpen.value
+  for (const [key, draft] of Object.entries(landing.value ?? {})) {
+    const field = key as keyof LandingDraft
+    const value = draft === '' ? null : draft
+    if (JSON.stringify(value) !== JSON.stringify(current[field])) Object.assign(changes, { [field]: value })
+  }
   return Object.keys(changes).length > 1 ? changes : null
 })
 
@@ -33,6 +41,7 @@ watch(settings, (current) => {
   brandName.value = current.brand_name
   logoUrl.value = current.logo_url ?? ''
   signupsOpen.value = current.signups_open
+  landing.value = landingDraft(current)
 })
 
 function saveSettings() {
@@ -60,32 +69,34 @@ async function reloadSettings() {
 <template>
   <section>
     <PageHeader title="Settings" description="Configure branding, signups, email, and quick apps." />
-    <div class="dashboard-grid">
-      <section id="branding" class="admin-surface">
-        <h3>Landing site</h3>
-        <ResourceState :pending="pending" :error="error" @retry="refresh">
-          <form v-if="settings" method="post" @submit.prevent="saveSettings">
-            <fieldset :disabled="save.busy.value || stale">
+    <ResourceState :pending="pending" :error="error" @retry="refresh">
+      <form v-if="settings && landing" class="admin-form" method="post" @submit.prevent="saveSettings">
+        <fieldset class="settings-fields" :disabled="save.busy.value || stale">
+          <section id="branding" class="admin-surface">
+            <h3>Branding and signups</h3>
+            <div class="form-grid">
               <label class="field">Brand name
                 <input v-model.trim="brandName" required maxlength="100">
               </label>
               <label class="field">Logo URL
-                <input v-model.trim="logoUrl" type="url">
+                <input v-model.trim="logoUrl" type="url" maxlength="2083">
+                <small>The public storefront displays logos hosted on its own domain.</small>
               </label>
-              <label class="actions">
-                <input v-model="signupsOpen" type="checkbox" role="switch">
-                Open signups to clients
-              </label>
-              <div class="form-actions">
-                <button class="primary" type="submit" :disabled="save.busy.value || stale || !update">
-                  {{ save.busy.value ? 'Saving…' : 'Save settings' }}
-                </button>
-              </div>
-            </fieldset>
-          </form>
-          <button v-if="stale && !pending" type="button" @click="reloadSettings">Reload settings</button>
-        </ResourceState>
-      </section>
+            </div>
+            <label class="actions">
+              <input v-model="signupsOpen" type="checkbox" role="switch">
+              Open signups to clients
+            </label>
+          </section>
+          <LandingContentFields v-model="landing" />
+          <button class="primary" type="submit" :disabled="save.busy.value || stale || !update">
+            {{ save.busy.value ? 'Saving…' : 'Save settings' }}
+          </button>
+        </fieldset>
+        <button v-if="stale && !pending" type="button" @click="reloadSettings">Reload settings</button>
+      </form>
+    </ResourceState>
+    <div class="dashboard-grid">
       <section v-if="settings" id="smtp" tabindex="-1" class="admin-surface">
         <h3>SMTP sender</h3>
         <p>{{ settings.smtp_sender ?? 'No sender configured.' }}</p>
@@ -95,3 +106,15 @@ async function reloadSettings() {
     </div>
   </section>
 </template>
+
+<style scoped>
+.settings-fields {
+  display: grid;
+  justify-items: start;
+  gap: 1rem;
+  padding: 0;
+  border: 0;
+}
+
+.settings-fields > section { width: 100%; }
+</style>

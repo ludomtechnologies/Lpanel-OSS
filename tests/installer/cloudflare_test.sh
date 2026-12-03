@@ -648,6 +648,12 @@ done
 grep -Fxq 'Environment=LPANEL_API_PROXY_SOCKET=/run/lpanel-api/proxy.sock' \
   "$ROOT/packaging/systemd/panel/lpanel-api.service"
 grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' "$NGINX_DIR/lpanel-landing.conf"
+landing_conf="$NGINX_DIR/lpanel-landing.conf"
+grep -Fq "script-src 'self'; style-src 'self'" "$landing_conf"
+grep -Fxq '    location = / { rewrite ^ /api/public/storefront last; }' "$landing_conf"
+storefront_location="$(sed -n '\|^    location = /api/public/storefront {|,\|^    }|p' "$landing_conf")"
+grep -Fxq '        internal;' <<<"$storefront_location"
+grep -Fxq '        error_page 404 500 502 503 504 = /index.html;' <<<"$storefront_location"
 printf 'hosted customer config\n' >"$NGINX_DIR/customer.conf"
 printf '# previous panel config\n' >>"$NGINX_DIR/lpanel-panel.conf"
 cp "$NGINX_DIR/lpanel-panel.conf" "$test_tmp/good-panel"
