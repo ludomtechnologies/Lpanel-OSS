@@ -540,7 +540,8 @@ Added in M12–M17:
 Owner decisions (2026-12-03): the author back-office moves out of the account portal into the private repo
 ludomtechnologies/LPanel-Author at its own domain (e.g. author.ludomhost.net). NO IP allow-list, no Cloudflare
 Authenticated Origin Pulls: exact-host vhost + the existing validated Cloudflare real-IP handling; the app enforces
-password + mandatory TOTP + lockout. Design: Lpanel-Account docs/AUTHOR_SPLIT.md (§8). Interface: LPanel-Author ships
+password + mandatory TOTP + lockout. Rules for every task in this milestone: do not run docker containers, nginx, PHP, MariaDB or download server binaries on this dev server (test compose/nginx/systemd changes with static checks, renderer tests and stubs; local PostgreSQL for tests is fine); no Co-Authored-By or Claude-Session trailers in commit messages.
+Design: Lpanel-Account docs/AUTHOR_SPLIT.md (§8). Interface: LPanel-Author ships
 deploy/cohost/{install,update,author}.sh and serves /run/lpanel-author/{api,web}.sock; the portal moves its PostgreSQL to
 /run/lpanel-pg (Lpanel-Account T8.2).
 
