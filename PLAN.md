@@ -613,19 +613,19 @@ Each task takes the open items under "## Follow-ups" (not marked resolved, verif
   Scope: `install.sh`, `uninstall.sh`, `scripts/`, `packaging/`, nginx/PHP templates, `tests/e2e/`.
   *Done when:* every open follow-up in this scope is resolved with an installer test or deferred with a reason; full checks pass, including `shellcheck -S warning` over `tests/installer/*.sh`.
 
-## M15 — OpenLiteSpeed (v1.1)
+## MOL — OpenLiteSpeed (v1.1)
 
-- [ ] **T15.1 Own the OpenLiteSpeed config**
+- [ ] **OL1 Own the OpenLiteSpeed config**
   The installer has already installed `openlitespeed` and `lsphp83*` from the LiteSpeed repo and left `lshttpd` **disabled** (its stock config listens on 8088, which Lpanel reserves, and has WebAdmin on 7080). `lpanel stack ensure` (agent op `stack.ensure`) must:
   - write `/usr/local/lsws/conf/httpd_config.conf` with a single listener on **127.0.0.1:8081**, WebAdmin on **127.0.0.1:7080** only (random admin password, root-only file), no example vhost, `useIpInProxyHeader` trusting 127.0.0.1, and a vhost include directory
   - enable and start `lshttpd`
 
   Call it from `lpanel-activate` (panel role, when `LPANEL_WEB_STACK=ols`) after the services start. Research and use OpenLiteSpeed's own config-test or graceful-restart behaviour so a bad vhost never takes the server down (fall back to restore-and-restart).
 
-- [ ] **T15.2 Sites on OpenLiteSpeed**
+- [ ] **OL2 Sites on OpenLiteSpeed**
   Per-site vhost templates (minijinja, with insta snapshots): docroot, `.htaccess` rewrite enabled (`autoLoadHtaccess`), an lsphp external app **per hosting account** running as that account's user (suEXEC-style), access/error logs in `/var/log/lsws/domains/`. The nginx vhost for the site proxies everything to `127.0.0.1:8081` with `Host` and `X-Forwarded-*` headers, and keeps ACME and HTTPS at nginx. `site.set_php` maps to `lsphp<NN>` packages (install more versions on demand: `lsphp82`, `lsphp84`, …).
 
-- [ ] **T15.3 Additional PHP web servers on OpenLiteSpeed**
+- [ ] **OL3 Additional PHP web servers on OpenLiteSpeed**
   Web-type nodes whose join response says `web_stack: ols` get the same config through `lpanel-node`.
 
 ## M16 — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
