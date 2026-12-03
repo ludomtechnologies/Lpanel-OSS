@@ -535,7 +535,19 @@ Added in M12–M17:
 ## MH — Hardening before release (follow-ups)
 
 - [x] **H1 Agent follow-up hardening**
-  Resolve the open P2/P3 items under "## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
+  Resolve the open P2/P3 items under "## M15 — Author back-office host (LPanel-Author)
+
+Owner decisions (2026-12-03): the author back-office moves out of the account portal into the private repo
+ludomtechnologies/LPanel-Author at its own domain (e.g. author.ludomhost.net). NO IP allow-list, no Cloudflare
+Authenticated Origin Pulls: exact-host vhost + the existing validated Cloudflare real-IP handling; the app enforces
+password + mandatory TOTP + lockout. Design: Lpanel-Account docs/AUTHOR_SPLIT.md (§8). Interface: LPanel-Author ships
+deploy/cohost/{install,update,author}.sh and serves /run/lpanel-author/{api,web}.sock; the portal moves its PostgreSQL to
+/run/lpanel-pg (Lpanel-Account T8.2).
+
+- [ ] **T15.1 Author site ingress, install and update**: `install.sh --with-author --author-domain DOMAIN` (requires a co-hosted account portal, installed now or earlier; works on an existing author server without re-running panel bootstrap), hidden prompt / LPANEL_AUTHOR_GITHUB_TOKEN for a read-only token stored 0600 in /etc/lpanel-author/github.token (never in URLs, logs or backups), clone to /opt/lpanel-author/src and run its deploy/cohost/install.sh. `lpanel-system` renders /etc/nginx/conf.d/lpanel-author.conf: exact Host + SNI, default-server rejection, /api/ and /health to api.sock, everything else to web.sock, overwritten forwarded headers with one verified client IP, login location rate limit; DNS-01 certificate (Cloudflare token) or HTTP-01 when DNS-only. `lpanel-author-update [--check]` mirrors lpanel-account-update (fetch, ff-only, rollback on failure, shared deployment lock). `lpanel doctor` checks author DNS, certificate, sockets (ownership/modes, no TCP listener), API/web health and schema compatibility. Docs: README + docs for the author site. Done when: shellcheck and tests/installer pass, vhost tests cover Host/SNI mismatch and forged forwarded headers, and the update/rollback path is tested with stubs.
+- [ ] **T15.2 Portal host provisioning and contract updates** *(after Lpanel-Account T8.5)*: The installer uses `account license provision-host` when the portal supports it and falls back to `issue-author` for older portals; author-account creation moves to `lpanel-author author create`; mirror the updated licensing contract/docs (docs/LICENSING.md, contract fixtures byte-identical with Lpanel-Account). Done when: both portal generations are handled in tests and the contract fixtures match.
+
+## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
   *Done when:* every agent follow-up is resolved with a test or explicitly deferred with a reason; full checks pass.
 
 - (from admin merge, for H2b/H3a) P3: atomic bulk plan reorder endpoint (the admin view now saves order with individual PATCHes; a partial failure leaves some changes saved).
