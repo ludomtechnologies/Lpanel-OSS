@@ -286,7 +286,6 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     setresuid(uid, uid, uid)?;
     prctl::set_dumpable(false)?;
     umask(Mode::from_bits_truncate(0o077));
-    let private_filesystem = has_private_filesystem(&home).unwrap_or(false);
     confine(&home)?;
     let memory_limit = 192 * 1024 * 1024;
     setrlimit(Resource::RLIMIT_AS, memory_limit, memory_limit)?;
@@ -305,7 +304,7 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
         signals.add(Signal::SIGIO);
         signals.thread_block()?;
     }
-    let result = execute_work(&home, work, &mut input, private_filesystem);
+    let result = execute_work(&home, work, &mut input);
     serde_json::to_writer(io::stdout().lock(), &result)?;
     Ok(())
 }
@@ -314,7 +313,6 @@ fn execute_work(
     home: &File,
     work: Work,
     input: &mut impl Read,
-    private_filesystem: bool,
 ) -> Result<WorkResult, ResponseError> {
     match work {
         Work::Request(action) => {
@@ -325,19 +323,6 @@ fn execute_work(
                     Ok(WorkResult {
                         value: json!({}),
                         cleanup: Some(cleanup),
-                    })
-                }
-                Action::Chmod { path, mode } => {
-                    if !private_filesystem {
-                        return Err(ResponseError::new(
-                            ErrorCode::Conflict,
-                            "Permissions can only be changed on a dedicated account filesystem.",
-                        ));
-                    }
-                    tree::chmod(home, &path, mode).map_err(io_error)?;
-                    Ok(WorkResult {
-                        value: json!({}),
-                        cleanup: None,
                     })
                 }
                 action => Ok(WorkResult {

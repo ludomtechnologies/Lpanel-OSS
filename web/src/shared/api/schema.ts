@@ -2403,6 +2403,8 @@ export interface components {
         };
         /** FileEntryView */
         FileEntryView: {
+            /** Can Chmod */
+            can_chmod: boolean;
             /**
              * Kind
              * @enum {string}
@@ -3969,6 +3971,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Download capacity exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -5804,6 +5813,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+            /** @description Download capacity exceeded */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

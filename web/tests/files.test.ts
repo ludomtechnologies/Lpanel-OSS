@@ -32,12 +32,12 @@ test.each(['client', 'admin'] as const)('the %s file manager browses and perform
       const after = url.searchParams.get('after')
       listings.push({ account, path, after })
       if (path === '') return Response.json({
-        entries: [{ name: 'web', kind: 'directory', mode: 448, size: 0 }], next: null,
+        entries: [{ name: 'web', kind: 'directory', mode: 448, size: 0, can_chmod: true }], next: null,
       })
       return Response.json(after ? {
-        entries: [{ name: '.more', kind: 'file', mode: 384, size: 0 }], next: null,
+        entries: [{ name: '.more', kind: 'file', mode: 384, size: 0, can_chmod: false }], next: null,
       } : {
-        entries: [{ name: 'read mé.txt', kind: 'file', mode: 416, size: 8 }], next: 'read mé.txt',
+        entries: [{ name: 'read mé.txt', kind: 'file', mode: 416, size: 8, can_chmod: true }], next: 'read mé.txt',
       })
     }
     if (endpoint === `${base}/${id}/text`) {
@@ -78,6 +78,7 @@ test.each(['client', 'admin'] as const)('the %s file manager browses and perform
   root.button('Load more').click()
   await vi.waitFor(() => expect(root.content).toContain('.more'))
   expect(listings.at(-1)?.after).toBe('read mé.txt')
+  expect(root.findAll('button').filter((button) => button.content === 'Permissions')).toHaveLength(1)
 
   for (const [button, value, body] of [
     ['New file', 'draft', { action: 'create', path: 'web/draft', directory: false }],

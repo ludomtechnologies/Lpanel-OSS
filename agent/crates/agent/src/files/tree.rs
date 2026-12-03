@@ -43,7 +43,7 @@ pub(super) const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const STAGED: &str = "data";
 const ORIGINAL: &str = "original";
 const ACCESS_ACL: &str = "system.posix_acl_access";
-const DELETE_PREFIX: &str = ".lpanel-files-delete-";
+const DELETE_PREFIX: &str = "lpanel-file-recovery-";
 const EDIT_PREFIX: &str = ".lpanel-files-edit-";
 
 pub(super) fn execute(
@@ -88,14 +88,17 @@ fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> 
             stage.publish(name)
         }
         Action::Create { path, directory } => {
-            let (parent, name) = parent(home, &path)?;
+            let (parent, target) = parent(home, &path)?;
+            let stage = Stage::new(&parent)?;
+            let name = OsStr::new(STAGED);
             if directory {
-                mkdirat(&parent, name, Mode::from_bits_truncate(0o700))?;
+                create_public_directory(&stage.dir, name)?;
             } else {
-                create_file(&parent, name)?;
+                create_file(&stage.dir, name)?.set_permissions(Permissions::from_mode(0o644))?;
             }
-            Ok(())
+            stage.publish(target)
         }
+        Action::Chmod { path, mode } => chmod(home, &path, mode),
         Action::Move { path, destination } => {
             let (from, name) = parent(home, &path)?;
             let (to, target) = parent(home, &destination)?;
@@ -128,8 +131,7 @@ fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> 
                 return Err(invalid("compressed archive exceeds 16 MiB"));
             }
             let stage = Stage::new(&to)?;
-            mkdirat(&stage.dir, STAGED, Mode::from_bits_truncate(0o700))?;
-            let contents = directory(&stage.dir, OsStr::new(STAGED))?;
+            let contents = create_public_directory(&stage.dir, OsStr::new(STAGED))?;
             archive::extract(file, &contents, format)?;
             stage.publish(target)
         }
@@ -149,16 +151,20 @@ fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> 
     }
 }
 
-// The worker checks that the account occupies a dedicated filesystem before
-// calling this. Landlock does not mediate chmod, and openat2 cannot pin ancestry.
-pub(super) fn chmod(home: &File, path: &str, mode: u32) -> io::Result<()> {
+fn can_chmod(metadata: &Metadata) -> bool {
+    metadata.uid() == geteuid().as_raw()
+        && (metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1))
+}
+
+fn chmod(home: &File, path: &str, mode: u32) -> io::Result<()> {
     let handle = open_file(home, OsStr::new(path), OFlag::O_PATH, 0)?;
-    let metadata = handle.metadata()?;
-    if !metadata.is_dir() && (!metadata.is_file() || metadata.nlink() != 1) {
+    if !can_chmod(&handle.metadata()?) {
         return Err(invalid(
-            "permissions can only be changed on directories and single-link regular files",
+            "permissions can only be changed on account-owned directories and single-link regular files",
         ));
     }
+    // Landlock does not mediate chmod. Use the pinned inode, enforce account
+    // ownership, and let the kernel recheck ownership under the worker UID.
     // An O_PATH handle also works when the old mode is 000.
     fs::set_permissions(
         crate::fs_root::directory_path(&handle),
@@ -206,7 +212,10 @@ fn browse(home: &File, path: &str, after: Option<&str>) -> io::Result<Value> {
         } else {
             "other"
         };
-        entries.push(json!({"name": name, "kind": kind, "size": metadata.len(), "mode": metadata.mode() & 0o777}));
+        entries.push(json!({
+            "name": name, "kind": kind, "size": metadata.len(),
+            "mode": metadata.mode() & 0o777, "can_chmod": can_chmod(&metadata),
+        }));
     }
     Ok(json!({"entries": entries, "next": next}))
 }
@@ -496,6 +505,14 @@ pub(super) fn create_file(parent: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
+pub(super) fn create_public_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    mkdirat(parent, name, Mode::from_bits_truncate(0o700))?;
+    let dir = directory(parent, name)?;
+    // Set the final mode on the descriptor, stripping inherited setgid.
+    dir.set_permissions(Permissions::from_mode(0o755))?;
+    Ok(dir)
+}
+
 fn open_file(parent: &File, path: &OsStr, flags: OFlag, mode: u32) -> io::Result<File> {
     Ok(File::from(openat2(
         parent,
@@ -620,13 +637,34 @@ pub(super) struct PendingDelete {
     device: u64,
     inode: u64,
     entry_inode: u64,
+    entry_type: u32,
 }
 
 pub(super) fn detach(home: &File, path: String) -> Result<PendingDelete, ResponseError> {
+    detach_with(home, path, |from, name, to| {
+        Ok(renameat2(
+            from,
+            name,
+            to,
+            name,
+            RenameFlags::RENAME_NOREPLACE,
+        )?)
+    })
+}
+
+fn detach_with(
+    home: &File,
+    path: String,
+    rename: impl FnOnce(&File, &OsStr, &File) -> io::Result<()>,
+) -> Result<PendingDelete, ResponseError> {
     let (parent, name) = parent(home, &path).map_err(io_error)?;
-    let source = inspect(&parent, name).map_err(io_error)?;
+    let handle = open_file(&parent, name, OFlag::O_PATH, 0).map_err(io_error)?;
+    let source = handle.metadata().map_err(io_error)?;
     walk(&parent, name, 0, &mut Budget::default(), false).map_err(io_error)?;
-    let mut stage = Stage::with_prefix(&parent, DELETE_PREFIX).map_err(io_error)?;
+    let home = directory(home, OsStr::new(".")).map_err(io_error)?;
+    // Stage at the account root under a browseable name. If a concurrent
+    // change blocks restoration, the entry is already in its recovery folder.
+    let mut stage = Stage::with_prefix(&home, DELETE_PREFIX).map_err(io_error)?;
     let metadata = stage.dir.metadata().map_err(io_error)?;
     if !same_file(&source, &inspect(&parent, name).map_err(io_error)?) {
         return Err(ResponseError::new(
@@ -634,24 +672,50 @@ pub(super) fn detach(home: &File, path: String) -> Result<PendingDelete, Respons
             "Deletion target changed.",
         ));
     }
-    renameat2(
-        &parent,
-        name,
-        &stage.dir,
-        name,
-        RenameFlags::RENAME_NOREPLACE,
-    )
-    .map_err(io::Error::from)
-    .map_err(io_error)?;
-    // The renamed entry and its original basename are the cleanup record.
-    // Only the independent cleanup worker may remove it after this point.
+    rename(&parent, name, &stage.dir).map_err(io_error)?;
+    // Keep the checked inode pinned through rename so its inode number cannot
+    // be reused. Never schedule cleanup until the displaced entry is verified.
     stage.retained = true;
+    let verified = (|| {
+        let detached = inspect(&stage.dir, name).map_err(io_error)?;
+        if !same_file(&source, &detached) || source.file_type() != detached.file_type() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "Deletion target changed.",
+            ));
+        }
+        stage.dir.sync_all().map_err(io_error)?;
+        parent.sync_all().map_err(io_error)?;
+        home.sync_all().map_err(io_error)
+    })();
+    if let Err(error) = verified {
+        if renameat2(
+            &stage.dir,
+            name,
+            &parent,
+            name,
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .is_ok()
+        {
+            stage.retained = false;
+            return Err(error);
+        }
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Deletion could not restore the moved entry. Recovery folder: /{}.",
+                stage.name
+            ),
+        ));
+    }
     Ok(PendingDelete {
         path,
         record: stage.name.clone(),
         device: metadata.dev(),
         inode: metadata.ino(),
         entry_inode: source.ino(),
+        entry_type: source.mode() & libc::S_IFMT,
     })
 }
 
@@ -669,7 +733,8 @@ impl PendingDelete {
     }
 
     fn remove(&self, home: &File) -> io::Result<()> {
-        let (parent, name) = parent(home, &self.path)?;
+        let name = OsStr::new(self.path.rsplit('/').next().unwrap_or(&self.path));
+        let parent = directory(home, OsStr::new("."))?;
         let record = OsStr::new(&self.record);
         let dir = directory(&parent, record)?;
         let metadata = dir.metadata()?;
@@ -677,12 +742,11 @@ impl PendingDelete {
             return Err(invalid("file deletion record changed"));
         }
         let entry = inspect(&dir, name)?;
-        if (entry.dev(), entry.ino()) != (self.device, self.entry_inode) {
+        if (entry.dev(), entry.ino(), entry.mode() & libc::S_IFMT)
+            != (self.device, self.entry_inode, self.entry_type)
+        {
             return Err(invalid("detached entry changed"));
         }
-        // Persist both sides of the rename before removing detached data.
-        dir.sync_all()?;
-        parent.sync_all()?;
         walk(&dir, name, 0, &mut Budget::default(), true)?;
         if !same_file(&metadata, &inspect(&parent, record)?) {
             return Err(invalid("file deletion record changed"));
@@ -753,6 +817,7 @@ impl<'a> Stage<'a> {
     fn write(&self, input: &mut impl Read, limit: u64) -> io::Result<u64> {
         let mut file = create_file(&self.dir, OsStr::new(STAGED))?;
         let bytes = limited_copy(input, &mut file, limit)?;
+        file.set_permissions(Permissions::from_mode(0o644))?;
         file.sync_all()?;
         Ok(bytes)
     }
@@ -795,6 +860,59 @@ impl Drop for Stage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_swap_returns_conflict_and_restores_or_exposes_the_displaced_entry() {
+        for reoccupy in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            fs::create_dir(root.join("site")).unwrap();
+            let live = root.join("site/data");
+            fs::write(&live, "original").unwrap();
+            let handle = File::open(root).unwrap();
+            let result = detach_with(&handle, "site/data".into(), |parent, name, stage| {
+                fs::rename(&live, root.join("original"))?;
+                if reoccupy {
+                    fs::create_dir(&live)?;
+                    fs::write(live.join("new"), "replacement")?;
+                } else {
+                    fs::write(&live, "replacement")?;
+                }
+                renameat2(parent, name, stage, name, RenameFlags::RENAME_NOREPLACE)?;
+                if reoccupy {
+                    fs::write(&live, "latest")?;
+                }
+                Ok(())
+            });
+            let error = result.err().unwrap();
+            assert!(matches!(error.code, ErrorCode::Conflict));
+            assert_eq!(
+                fs::read_to_string(root.join("original")).unwrap(),
+                "original"
+            );
+            let page = browse(&handle, "", None).unwrap();
+            let recovery = page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|entry| {
+                    entry["name"]
+                        .as_str()
+                        .filter(|name| name.starts_with(DELETE_PREFIX))
+                });
+            if reoccupy {
+                assert_eq!(fs::read_to_string(&live).unwrap(), "latest");
+                let recovery = recovery.unwrap();
+                assert!(error.message.contains(recovery));
+                let recovered = format!("{recovery}/data/new");
+                files::relative_path(&recovered).unwrap();
+                assert_eq!(read(&handle, &recovered, 32).unwrap(), b"replacement");
+            } else {
+                assert!(recovery.is_none());
+                assert_eq!(fs::read_to_string(&live).unwrap(), "replacement");
+            }
+        }
+    }
 
     #[test]
     fn text_publication_preserves_the_actual_entry_and_refuses_to_clobber_a_new_name() {

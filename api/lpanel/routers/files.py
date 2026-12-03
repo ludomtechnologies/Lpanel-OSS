@@ -1,12 +1,29 @@
 from base64 import b64decode
 from binascii import Error as Base64Error
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Annotated, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, HTTPException, Path, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from fastapi.responses import StreamingResponse
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_validator,
+)
 from starlette.requests import ClientDisconnect
 
 from lpanel.routers.account_errors import account_errors
@@ -43,6 +60,7 @@ class FileEntryView(BaseModel):
     kind: Literal["directory", "file", "symlink", "other"]
     size: int
     mode: int
+    can_chmod: bool
 
 
 class FilePage(BaseModel):
@@ -78,6 +96,13 @@ class FileDelete(FileMutation):
 class FileChmod(FileMutation):
     action: Literal["chmod"]
     mode: int = Field(ge=0, le=0o777, strict=True)
+
+    @field_validator("mode")
+    @classmethod
+    def allowed_mode(cls, mode: int) -> int:
+        if mode & 0o022:
+            raise ValueError("Group and other write permissions are not allowed.")
+        return mode
 
 
 class FileArchive(FileMutation):
@@ -162,8 +187,49 @@ def read_file_text(
     return text
 
 
+def download_reservation(
+    account_id: AccountFileId, current: Authenticated, db: Db
+) -> Iterator[files.DownloadReservation]:
+    user = current[1]
+    with account_errors(), db.begin():
+        files.require_active_account(
+            db, account_id, user.id if user.role == "client" else None
+        )
+    try:
+        with files.reserve_download(account_id) as reservation:
+            yield reservation
+    except files.DownloadsBusy:
+        raise HTTPException(
+            429, "Download capacity is busy. Try again shortly."
+        ) from None
+
+
+async def download_chunks(content: bytes) -> AsyncIterator[memoryview]:
+    view = memoryview(content)
+    for offset in range(0, len(view), 64 * 1024):
+        yield view[offset : offset + 64 * 1024]
+
+
+def decode_download(result: dict[str, JsonValue]) -> bytes:
+    encoded = result.get("data")
+    try:
+        if (
+            not isinstance(encoded, str)
+            or len(encoded) > ((files.TRANSFER_LIMIT + 2) // 3) * 4
+        ):
+            raise ValueError
+        content = b64decode(encoded, validate=True)
+        if len(content) > files.TRANSFER_LIMIT:
+            raise ValueError
+        return content
+    except (Base64Error, ValueError) as error:
+        raise files.invalid_response(error) from None
+
+
 @router.get(
-    "/{account_id}/download", response_class=Response, responses={200: TRANSFER_QUERY}
+    "/{account_id}/download",
+    response_class=StreamingResponse,
+    responses={200: TRANSFER_QUERY, 429: {"description": "Download capacity exceeded"}},
 )
 def download_file(
     account_id: AccountFileId,
@@ -172,37 +238,33 @@ def download_file(
     db: Db,
     agent: Agent,
     database_path: DatabasePath,
+    reservation: Annotated[
+        files.DownloadReservation, Depends(download_reservation, scope="request")
+    ],
     path: Annotated[str, Query(min_length=1, max_length=2048)],
 ) -> Response:
     with account_errors():
-        result = files.execute(
-            db,
-            agent,
-            database_path,
-            account_id,
-            current[1],
-            client_ip(request),
-            {"action": "download", "path": path},
+        content = decode_download(
+            files.execute(
+                db,
+                agent,
+                database_path,
+                account_id,
+                current[1],
+                client_ip(request),
+                {"action": "download", "path": path},
+            )
         )
-        encoded = result.get("data")
-        try:
-            if (
-                not isinstance(encoded, str)
-                or len(encoded) > ((files.TRANSFER_LIMIT + 2) // 3) * 4
-            ):
-                raise ValueError
-            content = b64decode(encoded, validate=True)
-            if len(content) > files.TRANSFER_LIMIT:
-                raise ValueError
-        except (Base64Error, ValueError) as error:
-            raise files.invalid_response(error) from None
+    reservation.set_size(len(content))
     name = quote(path.rsplit("/", 1)[-1], safe="")
-    return Response(
-        content,
+    return StreamingResponse(
+        download_chunks(content),
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+            "Content-Length": str(len(content)),
             "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
             "X-Content-Type-Options": "nosniff",
         },
     )

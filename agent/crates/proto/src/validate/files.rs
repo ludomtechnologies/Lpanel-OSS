@@ -9,6 +9,7 @@ pub const TEXT_LIMIT: usize = 64 * 1024;
 pub const PATH_LIMIT: usize = 2048;
 pub const PATH_DEPTH: usize = 32;
 pub const STAGING_PREFIX: &str = ".lpanel-files-";
+pub const PERMISSION_BITS: u32 = 0o755;
 pub const WORKER_HEADER_LIMIT: usize = TEXT_LIMIT * 6 + 8192;
 
 #[derive(Deserialize, Serialize)]
@@ -122,8 +123,10 @@ impl Action {
             }
             Self::Chmod { path, mode } => {
                 relative_path(path)?;
-                if *mode > 0o777 {
-                    return Err(invalid("permissions must be between 000 and 777"));
+                if *mode & !PERMISSION_BITS != 0 {
+                    return Err(invalid(
+                        "special permissions and group or other write are not allowed",
+                    ));
                 }
             }
             Self::Move { path, destination }
@@ -216,6 +219,8 @@ mod tests {
         for value in [
             serde_json::json!({"action": "chmod", "path": "x", "mode": 0o4755}),
             serde_json::json!({"action": "chmod", "path": "x", "mode": 0o2755}),
+            serde_json::json!({"action": "chmod", "path": "x", "mode": 0o0666}),
+            serde_json::json!({"action": "chmod", "path": "x", "mode": 0o0777}),
             serde_json::json!({"action": "chmod", "path": "x", "mode": 0o755, "owner": "root"}),
             serde_json::json!({"action": "upload", "path": "x", "size": TRANSFER_LIMIT + 1}),
             serde_json::json!({"action": "copy", "path": "x", "destination": "x/child"}),

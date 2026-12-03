@@ -1,5 +1,8 @@
-from collections.abc import AsyncIterable
+from collections import Counter
+from collections.abc import AsyncIterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 from anyio import from_thread
 from pydantic import JsonValue, ValidationError
@@ -14,6 +17,63 @@ from lpanel.services.audit import audit
 
 TRANSFER_LIMIT = 16 * 1024 * 1024
 TEXT_LIMIT = 64 * 1024
+DOWNLOAD_ACCOUNT_LIMIT = 2
+DOWNLOAD_LIMIT = 8
+DOWNLOAD_BYTE_LIMIT = 64 * 1024 * 1024
+_download_lock = Lock()
+_account_downloads: Counter[int] = Counter()
+_download_count = 0
+_download_bytes = 0
+
+
+class DownloadsBusy(Exception):
+    pass
+
+
+class DownloadReservation:
+    def __init__(self) -> None:
+        self.bytes = TRANSFER_LIMIT
+
+    def set_size(self, size: int) -> None:
+        global _download_bytes
+        with _download_lock:
+            _download_bytes -= self.bytes - size
+            self.bytes = size
+
+
+@contextmanager
+def reserve_download(account_id: int) -> Iterator[DownloadReservation]:
+    global _download_count, _download_bytes
+    # Reserve the full decoded transfer cap before asking the agent for data.
+    # Once decoded, only the actual response size stays charged.
+    reservation = DownloadReservation()
+    with _download_lock:
+        if (
+            _account_downloads[account_id] >= DOWNLOAD_ACCOUNT_LIMIT
+            or _download_count >= DOWNLOAD_LIMIT
+            or _download_bytes + reservation.bytes > DOWNLOAD_BYTE_LIMIT
+        ):
+            raise DownloadsBusy
+        _account_downloads[account_id] += 1
+        _download_count += 1
+        _download_bytes += reservation.bytes
+    try:
+        yield reservation
+    finally:
+        with _download_lock:
+            _download_count -= 1
+            _download_bytes -= reservation.bytes
+            _account_downloads[account_id] -= 1
+            if not _account_downloads[account_id]:
+                del _account_downloads[account_id]
+
+
+def require_active_account(db: Session, account_id: int, owner: int | None) -> Account:
+    account = accounts.get(db, account_id, owner_user_id=owner)
+    accounts.require_available(account)
+    if account.status != "active":
+        raise accounts.AccountConflict("Hosting account is suspended.")
+    return account
 
 
 def list_accounts(db: Session, user: User) -> list[Account]:
@@ -40,10 +100,7 @@ def execute(
     owner = user.id if user.role == "client" else None
     with accounts.lock_existing(db, database_path, account_id, owner_user_id=owner):
         with write_transaction(db) if mutate else db.begin():
-            account = accounts.get(db, account_id, owner_user_id=owner)
-            accounts.require_available(account)
-            if account.status != "active":
-                raise accounts.AccountConflict("Hosting account is suspended.")
+            account = require_active_account(db, account_id, owner)
             if mutate:
                 # Record dispatch intent even if the connection drops after the
                 # agent applies the mutation. File paths and contents stay out.

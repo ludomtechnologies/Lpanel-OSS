@@ -7,10 +7,12 @@ from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.types import Message, Scope
 from test_client_api import app as client_app
 from test_client_api import headers
 
 from lpanel.models import Account, AuditLog
+from lpanel.services import files
 from lpanel.services.files import TRANSFER_LIMIT
 
 CLIENT_ORIGIN = "https://panel.example.test"
@@ -47,7 +49,15 @@ def test_file_operations(
                 else [{"id": "1", "username": "alice"}]
             )
             page = {
-                "entries": [{"name": "a.txt", "kind": "file", "size": 5, "mode": 384}],
+                "entries": [
+                    {
+                        "name": "a.txt",
+                        "kind": "file",
+                        "size": 5,
+                        "mode": 384,
+                        "can_chmod": True,
+                    }
+                ],
                 "next": "a.txt",
             }
             fake_agent.queue_result(page)
@@ -73,6 +83,7 @@ def test_file_operations(
             )
             assert response.content == b"Hello"
             assert response.headers["cache-control"] == "no-store"
+            assert response.headers["x-accel-buffering"] == "no"
             assert (
                 response.headers["content-disposition"]
                 == "attachment; filename*=UTF-8''caf%C3%A9.txt"
@@ -153,6 +164,152 @@ def test_file_operations(
         assert all("secret contents" not in str(entry.details) for entry in entries)
 
 
+class StalledDownload:
+    def __init__(
+        self, account: int, token: str, *, on_final_body: bool = False
+    ) -> None:
+        self.account = account
+        self.token = token
+        self.on_final_body = on_final_body
+        self.stalled = asyncio.Event()
+        self.complete = asyncio.Event()
+        self.disconnect = asyncio.Event()
+        self.request_sent = False
+
+    async def run(self, app: FastAPI) -> None:
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "method": "GET",
+            "scheme": "https",
+            "path": f"/api/client/files/{self.account}/download",
+            "query_string": b"path=a",
+            "headers": [
+                (b"host", b"panel.example.test"),
+                *(
+                    (name.lower().encode(), value.encode())
+                    for name, value in headers(self.token).items()
+                ),
+            ],
+        }
+
+        async def receive() -> Message:
+            if not self.request_sent:
+                self.request_sent = True
+                return {"type": "http.request", "body": b""}
+            await self.disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                assert message["status"] == 200
+            elif message.get("more_body", False) != self.on_final_body:
+                self.stalled.set()
+                await self.complete.wait()
+
+        await app(scope, receive, send)
+
+
+def test_download_holds_account_slots_until_completion_or_disconnect(
+    file_app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    async def exercise() -> None:
+        async with (
+            asyncio.timeout(10),
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=file_app), base_url=CLIENT_ORIGIN
+            ) as browser,
+            asyncio.TaskGroup() as tasks,
+        ):
+
+            async def download(account: int, token: str, expected_status: int) -> None:
+                response = await browser.get(
+                    f"/api/client/files/{account}/download",
+                    params={"path": "a"},
+                    headers=headers(token),
+                )
+                assert response.status_code == expected_status, response.text
+
+            first = StalledDownload(1, "alice")
+            second = StalledDownload(1, "alice", on_final_body=True)
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            first_task = tasks.create_task(first.run(file_app))
+            await first.stalled.wait()
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            second_task = tasks.create_task(second.run(file_app))
+            await second.stalled.wait()
+
+            await download(1, "alice", 429)
+            await download(1, "bob", 404)
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            await download(2, "bob", 200)
+
+            first.disconnect.set()
+            await first_task
+            fake_agent.queue_result({"data": "!"})
+            await download(1, "alice", 502)
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            third = StalledDownload(1, "alice")
+            third_task = tasks.create_task(third.run(file_app))
+            await third.stalled.wait()
+            await download(1, "alice", 429)
+
+            second.complete.set()
+            await second_task
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            await download(1, "alice", 200)
+            third.complete.set()
+            await third_task
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_download_global_budget(
+    file_app: FastAPI,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    if limit == "count":
+        monkeypatch.setattr(files, "DOWNLOAD_LIMIT", 2)
+    else:
+        monkeypatch.setattr(files, "DOWNLOAD_BYTE_LIMIT", TRANSFER_LIMIT + 9)
+
+    async def exercise() -> None:
+        async with (
+            asyncio.timeout(10),
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=file_app),
+                base_url=CLIENT_ORIGIN,
+                headers=headers(),
+            ) as browser,
+            asyncio.TaskGroup() as tasks,
+        ):
+            first = StalledDownload(1, "alice")
+            second = StalledDownload(2, "bob")
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            first_task = tasks.create_task(first.run(file_app))
+            await first.stalled.wait()
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            second_task = tasks.create_task(second.run(file_app))
+            await second.stalled.wait()
+
+            endpoint = "/api/client/files/1/download?path=a"
+            assert (await browser.get(endpoint)).status_code == 429
+            assert len(fake_agent.calls) == 2
+            second.disconnect.set()
+            await second_task
+            fake_agent.queue_result({"data": "SGVsbG8="})
+            assert (await browser.get(endpoint)).content == b"Hello"
+            first.complete.set()
+            await first_task
+
+    asyncio.run(exercise())
+
+
 def test_access_checks_and_limits(file_app: FastAPI, fake_agent: FakeAgent) -> None:
     async def exercise() -> None:
         async with (
@@ -209,12 +366,13 @@ def test_access_checks_and_limits(file_app: FastAPI, fake_agent: FakeAgent) -> N
                     headers={**BINARY, "X-CSRF-Token": "wrong"},
                 )
             ).status_code == 403
-            assert (
-                await browser.post(
-                    base + "/changes",
-                    json={"action": "chmod", "path": "a", "mode": 0o4755},
-                )
-            ).status_code == 422
+            for mode in [0o4755, 0o666, 0o777]:
+                assert (
+                    await browser.post(
+                        base + "/changes",
+                        json={"action": "chmod", "path": "a", "mode": mode},
+                    )
+                ).status_code == 422
             assert (
                 await browser.post(base + "/changes", json={**delete, "user": "bob"})
             ).status_code == 422

@@ -164,8 +164,8 @@ function submit() {
     error.value = 'Enter a single file or folder name.'
     return
   }
-  if (selected.action === 'chmod' && !/^[0-7]{3}$/.test(mode.value)) {
-    error.value = 'Enter three octal permission digits.'
+  if (selected.action === 'chmod' && !/^[0-7][0145]{2}$/.test(mode.value)) {
+    error.value = 'Enter three octal digits with write access limited to the owner.'
     return
   }
   if (selected.action === 'upload') {
@@ -239,7 +239,7 @@ function submit() {
               </select>
             </label>
             <label v-if="editor.action === 'chmod'" class="field">Permissions (octal)
-              <input v-model="mode" required pattern="[0-7]{3}" maxlength="3" :disabled="busy">
+              <input v-model="mode" required pattern="[0-7][0145]{2}" maxlength="3" :disabled="busy">
             </label>
             <label v-if="editor.action === 'write_text'" class="field">Contents of {{ editor.entry.name }}
               <textarea v-model="text" rows="12" maxlength="65536" :disabled="busy" spellcheck="false" />
@@ -274,7 +274,7 @@ function submit() {
                       <AppButton :disabled="busy" @click="openEditor({ action: 'rename', entry })">Rename</AppButton>
                       <AppButton :disabled="busy" @click="openEditor({ action: 'move', entry })">Move</AppButton>
                       <AppButton :disabled="busy" @click="openEditor({ action: 'copy', entry })">Copy</AppButton>
-                      <AppButton :disabled="busy" @click="openEditor({ action: 'chmod', entry })">Permissions</AppButton>
+                      <AppButton v-if="entry.can_chmod" :disabled="busy" @click="openEditor({ action: 'chmod', entry })">Permissions</AppButton>
                       <AppButton :disabled="busy" @click="openEditor({ action: 'compress', entry })">Compress</AppButton>
                     </template>
                     <template v-if="entry.kind === 'file'">

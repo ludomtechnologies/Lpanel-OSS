@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, Cursor, Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
 };
 
@@ -17,20 +17,9 @@ use super::{
 };
 
 #[test]
-fn chmod_requires_a_whole_local_filesystem_without_mount_aliases() {
+fn account_mount_must_be_a_whole_local_filesystem_without_mount_aliases() {
     let home = tempfile::tempdir().unwrap();
     assert!(!has_private_filesystem(&File::open(home.path()).unwrap()).unwrap());
-    fs::write(home.path().join("file"), "original").unwrap();
-    let mode = fs::metadata(home.path().join("file")).unwrap().mode();
-    let error = execute(
-        home.path(),
-        json!({"action": "chmod", "path": "file", "mode": 0}),
-        b"",
-    )
-    .unwrap_err();
-    assert!(error.contains("dedicated account filesystem"));
-    assert_eq!(fs::metadata(home.path().join("file")).unwrap().mode(), mode);
-
     let dedicated = "40 30 0:68 / /home/alice rw - tmpfs tmpfs rw";
     let subtree = "40 30 0:68 /users/alice /home/alice rw - tmpfs tmpfs rw";
     let alias = "41 30 0:68 / /srv/alias rw - tmpfs tmpfs rw";
@@ -48,7 +37,7 @@ fn chmod_requires_a_whole_local_filesystem_without_mount_aliases() {
 fn execute(path: &Path, action: Value, bytes: &[u8]) -> Result<Value, String> {
     let root = File::open(path).unwrap();
     let action = serde_json::from_value::<Action>(action).unwrap();
-    let result = execute_work(&root, Work::Request(action), &mut Cursor::new(bytes), false)
+    let result = execute_work(&root, Work::Request(action), &mut Cursor::new(bytes))
         .map_err(|error| error.message)?;
     if let Some(pending) = result.cleanup {
         pending.cleanup(&root).map_err(|error| error.message)?;
@@ -164,7 +153,6 @@ fn text_saves_require_the_revision_that_was_read() {
             &File::open(root).unwrap(),
             Work::Request(action),
             &mut io::empty(),
-            false,
         )
     };
 
@@ -216,10 +204,8 @@ fn deletion_detaches_before_cleanup_and_retains_failed_cleanup_record() {
         fs::read_to_string(record.join("site/original")).unwrap(),
         "original"
     );
-    assert_eq!(
-        execute(root, json!({"action": "browse", "path": ""}), b"").unwrap()["entries"],
-        json!([])
-    );
+    let listing = execute(root, json!({"action": "browse", "path": ""}), b"").unwrap();
+    assert_eq!(listing["entries"][0]["name"], pending.record);
 
     fs::create_dir(root.join("site")).unwrap();
     fs::write(root.join("site/original"), "new site").unwrap();
@@ -265,7 +251,7 @@ fn refuses_symlinks_hardlinks_and_copy_publication_on_failure() {
         json!({"action": "browse", "path": "link"}),
         json!({"action": "read_text", "path": "filelink"}),
         json!({"action": "download", "path": "hardlink"}),
-        json!({"action": "chmod", "path": "hardlink", "mode": 0o777}),
+        json!({"action": "chmod", "path": "hardlink", "mode": 0o755}),
         json!({"action": "create", "path": "link/new", "directory": false}),
         json!({"action": "move", "path": "link/secret", "destination": "x"}),
     ] {

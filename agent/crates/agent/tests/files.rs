@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{Cursor, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink},
     path::{Path, PathBuf},
     process::Stdio,
@@ -18,6 +19,7 @@ use tokio::{
     process::Command,
     time::{sleep, timeout},
 };
+use zip::{ZipWriter, write::SimpleFileOptions};
 
 const OWNER: u32 = 54321;
 const OTHER: u32 = 54322;
@@ -166,7 +168,7 @@ async fn agent_activates_only_complete_transfers_and_uses_account_credentials() 
             attributes.gid(),
             attributes.mode() & 0o777
         ),
-        (OWNER, OWNER, 0o600)
+        (OWNER, OWNER, 0o644)
     );
 
     for action in [
@@ -174,7 +176,7 @@ async fn agent_activates_only_complete_transfers_and_uses_account_credentials() 
         json!({"action": "download", "path": "../bob/secret"}),
         json!({"action": "download", "path": "root-owned"}),
         json!({"action": "write_text", "path": "root-owned", "text": "change", "revision": "0".repeat(64)}),
-        json!({"action": "chmod", "path": "root-owned", "mode": 0o777}),
+        json!({"action": "chmod", "path": "root-owned", "mode": 0o755}),
         json!({"action": "chmod", "path": "owned.txt", "mode": 0o4777}),
     ] {
         let reply = operation(&socket, action, b"\x01\x01").await;
@@ -183,17 +185,6 @@ async fn agent_activates_only_complete_transfers_and_uses_account_credentials() 
     assert_eq!(fs::read(bob).unwrap(), b"other account");
     assert_eq!(fs::read(protected).unwrap(), b"root-only");
 
-    let refused = operation(
-        &socket,
-        json!({"action": "chmod", "path": "owned.txt", "mode": 0}),
-        b"\x01\x01",
-    )
-    .await;
-    assert_eq!(refused["error"]["code"], "conflict", "{refused}");
-    assert_eq!(
-        fs::metadata(home.join("owned.txt")).unwrap().mode() & 0o777,
-        0o600
-    );
     let reply = operation(
         &socket,
         json!({"action": "read_text", "path": "owned.txt"}),
@@ -271,13 +262,103 @@ async fn agent_activates_only_complete_transfers_and_uses_account_credentials() 
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
-                .starts_with(".lpanel-files-delete-")
+                .starts_with("lpanel-file-recovery-")
         }) {
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_manager_publishes_files_with_site_modes_on_a_default_account() {
+    if !geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/run").unwrap();
+    let socket = dir.path().join("agent.sock");
+    let mut server = spawn_agent(dir.path(), &socket, &[("alice", OWNER)]).await;
+    let home = dir.path().join("home/alice");
+    for (path, gid, mode) in [
+        ("web", OTHER, 0o750),
+        ("web/example.test", OWNER, 0o755),
+        ("web/example.test/public_html", OWNER, 0o755),
+    ] {
+        let path = home.join(path);
+        fs::create_dir(&path).unwrap();
+        chown(&path, Some(OWNER), Some(gid)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let root = "web/example.test/public_html";
+    let contents = |path: &str| format!("{root}/{path}");
+    let assert_mode = |path: &str, mode: u32| {
+        let metadata = fs::metadata(home.join(contents(path))).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (OWNER, OWNER), "{path}");
+        assert_eq!(metadata.mode() & 0o7777, mode, "{path}");
+    };
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().unix_permissions(0o777);
+    zip.start_file("nested/index.html", options).unwrap();
+    zip.write_all(b"site content").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let mut transfer = vec![1];
+    transfer.extend_from_slice(&bytes);
+    transfer.push(1);
+    let result = operation(
+        &socket,
+        json!({"action": "upload", "path": contents("site.zip"), "size": bytes.len()}),
+        &transfer,
+    )
+    .await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_mode("site.zip", 0o644);
+
+    for (action, path, mode) in [
+        (
+            json!({"action": "create", "path": contents("index.html"), "directory": false}),
+            "index.html",
+            0o644,
+        ),
+        (
+            json!({"action": "create", "path": contents("assets"), "directory": true}),
+            "assets",
+            0o755,
+        ),
+        (
+            json!({"action": "extract", "path": contents("site.zip"), "destination": contents("site"), "format": "zip"}),
+            "site",
+            0o755,
+        ),
+        (
+            json!({"action": "chmod", "path": contents("index.html"), "mode": 0o640}),
+            "index.html",
+            0o640,
+        ),
+        (
+            json!({"action": "chmod", "path": contents("index.html"), "mode": 0o755}),
+            "index.html",
+            0o755,
+        ),
+    ] {
+        let result = operation(&socket, action, b"\x01\x01").await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_mode(path, mode);
+    }
+    assert_mode("site/nested", 0o755);
+    assert_mode("site/nested/index.html", 0o644);
+    for mode in [0o4755, 0o666, 0o777] {
+        let result = operation(
+            &socket,
+            json!({"action": "chmod", "path": contents("index.html"), "mode": mode}),
+            b"\x01\x01",
+        )
+        .await;
+        assert_eq!(result["error"]["code"], "validation", "{result}");
+    }
+    assert_mode("index.html", 0o755);
     server.kill().await.unwrap();
 }
 
@@ -392,7 +473,7 @@ async fn chmod_works_inside_a_dedicated_account_mount_and_rejects_links() {
     for path in ["symlink", "hardlink"] {
         let reply = operation(
             &socket,
-            json!({"action": "chmod", "path": path, "mode": 0o777}),
+            json!({"action": "chmod", "path": path, "mode": 0o755}),
             b"\x01\x01",
         )
         .await;

@@ -5,10 +5,12 @@ from re import compile as regex_compile
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from lpanel.routers.dependencies import has_host
 from lpanel.services import site_settings
 
 API_BODY_LIMIT = 64 * 1024
@@ -40,6 +42,44 @@ def require_signups_open(engine: Engine) -> JSONResponse | None:
         status_code=403,
         headers={"Cache-Control": "no-store"},
     )
+
+
+class PanelApiHeaders:
+    def __init__(self, app: ASGIApp, admin_domain: str) -> None:
+        self.app = app
+        self.admin_domain = admin_domain
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        if (path == "/api/admin" or path.startswith("/api/admin/")) and not has_host(
+            Request(scope), self.admin_domain
+        ):
+            await JSONResponse(
+                {"detail": "Administrator host required."}, status_code=403
+            )(scope, receive, send)
+            return
+        if path.startswith(
+            (
+                "/api/auth/",
+                "/api/admin/",
+                "/api/client/",
+                "/api/public/",
+                "/api/internal/phpmyadmin/",
+            )
+        ):
+            # Forward body sends directly so response-scoped dependencies
+            # stay live while the transport is backpressured.
+            async def send_with_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                await send(message)
+
+            await self.app(scope, receive, send_with_headers)
+        else:
+            await self.app(scope, receive, send)
 
 
 class PanelIngress:

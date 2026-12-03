@@ -1,23 +1,20 @@
 use std::{
     ffi::OsStr,
-    fs::File,
+    fs::{File, Permissions},
     io::{self, Cursor, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
 };
 
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use lpanel_proto::validate::files::{self, ArchiveFormat, PATH_LIMIT, TRANSFER_LIMIT};
-use nix::{
-    errno::Errno,
-    sys::stat::{Mode, mkdirat},
-};
 use rustix::fs::Dir;
 use tar::{Archive, Builder, EntryType, Header};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use super::tree::{
-    Budget, MAX_ENTRIES, MAX_EXPANDED, create_file, directory, inspect, invalid, limited_copy,
-    open_regular,
+    Budget, MAX_ENTRIES, MAX_EXPANDED, create_file, create_public_directory, directory, inspect,
+    invalid, limited_copy, open_regular,
 };
 
 const MAX_TAR_STREAM: u64 = MAX_EXPANDED + 8 * 1024 * 1024;
@@ -154,18 +151,24 @@ impl Extractor<'_> {
         while let Some(part) = parts.next() {
             depth += 1;
             if parts.peek().is_some() || is_dir {
-                match mkdirat(&dir, part, Mode::from_bits_truncate(0o700)) {
-                    Ok(()) => self.budget.entry(depth)?,
-                    Err(Errno::EEXIST) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                dir = directory(&dir, OsStr::new(part))?;
+                let name = OsStr::new(part);
+                dir = match create_public_directory(&dir, name) {
+                    Ok(child) => {
+                        self.budget.entry(depth)?;
+                        child
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        directory(&dir, name)?
+                    }
+                    Err(error) => return Err(error),
+                };
             } else {
                 self.budget.entry(depth)?;
                 let mut file = create_file(&dir, OsStr::new(part))?;
                 if self.budget.write(input, &mut file)? != size {
                     return Err(invalid("archive entry size does not match its contents"));
                 }
+                file.set_permissions(Permissions::from_mode(0o644))?;
                 file.sync_all()?;
             }
         }
