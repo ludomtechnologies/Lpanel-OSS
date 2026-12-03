@@ -7,6 +7,7 @@ mod database;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
+pub mod files;
 pub mod fs_root;
 mod license;
 mod operations;
@@ -263,6 +264,12 @@ async fn serve_connection_with_context(
                 match parse_request(&line) {
                     Ok(request) if request.op == "appinstall.run" => {
                         return serve_appinstall(request, &mut reader, &mut write, &ops, deadline)
+                            .await;
+                    }
+                    Ok(request)
+                        if matches!(request.op.as_str(), "files.manage" | "files.upload") =>
+                    {
+                        return files::serve(request, &mut reader, &mut write, &ops, deadline)
                             .await;
                     }
                     Ok(request) => (dispatch_request(request, deadline, &ops).await, false),

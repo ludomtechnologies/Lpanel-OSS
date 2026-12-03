@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 from sqlalchemy import select
 
 from lpanel.models import Account, Certificate, Database, Job, Plan, Site
-from lpanel.routers.admin.accounts import AccountId, ReferenceId, account_errors
+from lpanel.routers.account_errors import account_errors
+from lpanel.routers.admin.accounts import AccountId, ReferenceId
 from lpanel.routers.admin.databases import DatabaseId, database_errors
 from lpanel.routers.admin.sites import SiteId, SitePhp, site_errors
 from lpanel.routers.dependencies import (

@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Never, cast
 from uuid import uuid4
@@ -115,9 +115,13 @@ class AgentClient:
         response_timeout: float | None = None,
         stdin: str | None = None,
         on_progress: Callable[[int, str], Awaitable[None]] | None = None,
+        file_chunks: AsyncIterable[bytes] | None = None,
     ) -> JsonValue:
         """Call the agent. After a transport failure, the operation may have run."""
         streaming = op == "appinstall.run"
+        file_operation = op in {"files.manage", "files.upload"}
+        if (op == "files.upload") != (file_chunks is not None):
+            raise AgentValidationError("Only files.upload accepts file data.")
         password = _appinstall_password(stdin) if streaming else b""
         if not streaming and (stdin is not None or on_progress is not None):
             raise AgentValidationError("This agent operation accepts only JSON.")
@@ -170,6 +174,22 @@ class AgentClient:
                     if streaming:
                         writer.write(password + b"\n")
                     await writer.drain()
+                    if file_operation:
+                        ready = _decode_response(
+                            _decode_frame(await reader.readuntil(b"\n"), request_id)
+                        )
+                        if ready != {"ready": True}:
+                            raise AgentProtocolError(
+                                "Agent did not accept the file operation."
+                            )
+                        writer.write(b"\x01")
+                        if file_chunks is not None:
+                            async for chunk in file_chunks:
+                                writer.write(chunk)
+                                await writer.drain()
+                        writer.write(b"\x01")
+                        await writer.drain()
+                        writer.write_eof()
                     for _ in range(_MAX_APP_PROGRESS + 1):
                         line = await reader.readuntil(b"\n")
                         response = _decode_frame(line, request_id)

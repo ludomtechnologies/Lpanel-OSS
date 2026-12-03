@@ -1,0 +1,848 @@
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::{self, File, Metadata, OpenOptions, Permissions},
+    io::{self, Read, Seek, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+};
+
+use data_encoding::{BASE64, HEXLOWER};
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::files::{self, Action, PATH_DEPTH, TEXT_LIMIT, TRANSFER_LIMIT},
+};
+use nix::{
+    errno::Errno,
+    fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2},
+    libc,
+    sys::stat::{Mode, mkdirat},
+    unistd::{UnlinkatFlags, geteuid, unlinkat},
+};
+use ring::{
+    digest::{Context, SHA256},
+    rand::{SecureRandom, SystemRandom},
+};
+use rustix::{
+    fs::{
+        Access, AtFlags, CWD, Dir, XattrFlags, accessat, fgetxattr, fremovexattr, fsetxattr, linkat,
+    },
+    io::Errno as FsErrno,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{archive, io_error, validation};
+
+const PAGE_SIZE: usize = 256;
+pub(super) const MAX_ENTRIES: usize = 2048;
+pub(super) const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
+const STAGED: &str = "data";
+const ORIGINAL: &str = "original";
+const ACCESS_ACL: &str = "system.posix_acl_access";
+const DELETE_PREFIX: &str = ".lpanel-files-delete-";
+const EDIT_PREFIX: &str = ".lpanel-files-edit-";
+
+pub(super) fn execute(
+    home: &File,
+    action: Action,
+    input: &mut impl Read,
+) -> Result<Value, ResponseError> {
+    match action {
+        Action::Browse { path, after } => browse(home, &path, after.as_deref()).map_err(io_error),
+        Action::Download { path } => {
+            let data = read(home, &path, TRANSFER_LIMIT).map_err(io_error)?;
+            Ok(json!({"data": BASE64.encode(&data)}))
+        }
+        Action::ReadText { path } => {
+            let (mut file, metadata) = open_regular(home, OsStr::new(&path)).map_err(io_error)?;
+            let (text, revision) = read_revision(&mut file, &metadata)?;
+            Ok(json!({"text": text, "revision": revision}))
+        }
+        Action::WriteText {
+            path,
+            text,
+            revision,
+        } => {
+            write_text(home, &path, &text, &revision)?;
+            Ok(json!({}))
+        }
+        action => {
+            mutate(home, action, input).map_err(io_error)?;
+            Ok(json!({}))
+        }
+    }
+}
+
+fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> {
+    match action {
+        Action::Upload { path, size } => {
+            let (parent, name) = parent(home, &path)?;
+            let stage = Stage::new(&parent)?;
+            if stage.write(input, size as u64)? != size as u64 {
+                return Err(invalid("upload does not match its declared size"));
+            }
+            stage.publish(name)
+        }
+        Action::Create { path, directory } => {
+            let (parent, name) = parent(home, &path)?;
+            if directory {
+                mkdirat(&parent, name, Mode::from_bits_truncate(0o700))?;
+            } else {
+                create_file(&parent, name)?;
+            }
+            Ok(())
+        }
+        Action::Move { path, destination } => {
+            let (from, name) = parent(home, &path)?;
+            let (to, target) = parent(home, &destination)?;
+            inspect(&from, name)?;
+            renameat2(&from, name, &to, target, RenameFlags::RENAME_NOREPLACE)?;
+            Ok(())
+        }
+        Action::Copy { path, destination } => {
+            let (from, name) = parent(home, &path)?;
+            let (to, target) = parent(home, &destination)?;
+            let stage = Stage::new(&to)?;
+            copy(
+                &from,
+                name,
+                &stage.dir,
+                OsStr::new(STAGED),
+                &mut Budget::default(),
+                1,
+            )?;
+            stage.publish(target)
+        }
+        Action::Extract {
+            path,
+            destination,
+            format,
+        } => {
+            let (to, target) = parent(home, &destination)?;
+            let (file, metadata) = open_regular(home, OsStr::new(&path))?;
+            if metadata.len() > TRANSFER_LIMIT as u64 {
+                return Err(invalid("compressed archive exceeds 16 MiB"));
+            }
+            let stage = Stage::new(&to)?;
+            mkdirat(&stage.dir, STAGED, Mode::from_bits_truncate(0o700))?;
+            let contents = directory(&stage.dir, OsStr::new(STAGED))?;
+            archive::extract(file, &contents, format)?;
+            stage.publish(target)
+        }
+        Action::Compress {
+            path,
+            destination,
+            format,
+        } => {
+            let (source, name) = parent(home, &path)?;
+            let (to, target) = parent(home, &destination)?;
+            let stage = Stage::new(&to)?;
+            let output = create_file(&stage.dir, OsStr::new(STAGED))?;
+            archive::compress(&source, name, output, format)?;
+            stage.publish(target)
+        }
+        _ => Err(invalid("invalid file mutation")),
+    }
+}
+
+// The worker checks that the account occupies a dedicated filesystem before
+// calling this. Landlock does not mediate chmod, and openat2 cannot pin ancestry.
+pub(super) fn chmod(home: &File, path: &str, mode: u32) -> io::Result<()> {
+    let handle = open_file(home, OsStr::new(path), OFlag::O_PATH, 0)?;
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() && (!metadata.is_file() || metadata.nlink() != 1) {
+        return Err(invalid(
+            "permissions can only be changed on directories and single-link regular files",
+        ));
+    }
+    // An O_PATH handle also works when the old mode is 000.
+    fs::set_permissions(
+        crate::fs_root::directory_path(&handle),
+        Permissions::from_mode(mode),
+    )
+}
+
+fn browse(home: &File, path: &str, after: Option<&str>) -> io::Result<Value> {
+    let directory = directory(home, OsStr::new(if path.is_empty() { "." } else { path }))?;
+    let mut names = BTreeSet::new();
+    let mut more = false;
+    for entry in Dir::read_from(&directory)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if files::component(name).is_err() || after.is_some_and(|after| name <= after) {
+            continue;
+        }
+        names.insert(name.to_owned());
+        if names.len() > PAGE_SIZE {
+            names.pop_last();
+            more = true;
+        }
+    }
+    let next = if more { names.last().cloned() } else { None };
+    let mut entries = Vec::new();
+    for name in names {
+        let metadata = match inspect(&directory, OsStr::new(&name)) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(Errno::EXDEV as i32) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let kind = if metadata.is_dir() {
+            "directory"
+        } else if metadata.is_file() && metadata.nlink() == 1 {
+            "file"
+        } else if metadata.is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        entries.push(json!({"name": name, "kind": kind, "size": metadata.len(), "mode": metadata.mode() & 0o777}));
+    }
+    Ok(json!({"entries": entries, "next": next}))
+}
+
+fn read(home: &File, path: &str, maximum: usize) -> io::Result<Vec<u8>> {
+    let (file, _) = open_regular(home, OsStr::new(path))?;
+    let mut data = Vec::new();
+    limited_copy(&mut &file, &mut data, maximum as u64)?;
+    Ok(data)
+}
+
+fn read_revision(file: &mut File, metadata: &Metadata) -> Result<(String, String), ResponseError> {
+    let text = check_text(file)?;
+    if !same_revision(metadata, &file.metadata().map_err(io_error)?) {
+        return Err(edit_conflict());
+    }
+    let mut hash = Context::new(&SHA256);
+    for attribute in [
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime() as u64,
+        metadata.ctime_nsec() as u64,
+        metadata.mtime() as u64,
+        metadata.mtime_nsec() as u64,
+    ] {
+        hash.update(&attribute.to_le_bytes());
+    }
+    hash.update(text.as_bytes());
+    Ok((text, HEXLOWER.encode(hash.finish().as_ref())))
+}
+
+fn write_text(home: &File, path: &str, text: &str, revision: &str) -> Result<(), ResponseError> {
+    let (parent, name) = parent(home, path).map_err(io_error)?;
+    let (mut file, metadata) = open_regular(&parent, name).map_err(io_error)?;
+    let (original, current_revision) = read_revision(&mut file, &metadata)?;
+    if revision != current_revision {
+        return Err(edit_conflict());
+    }
+    if metadata.mode() & 0o7000 != 0 {
+        return Err(validation("cannot replace a file with special permissions"));
+    }
+    // Check write access on the pinned inode without reopening the tenant-controlled name.
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(crate::fs_root::directory_path(&file))
+        .map_err(io_error)?;
+    let stage = Stage::with_prefix(&parent, EDIT_PREFIX).map_err(io_error)?;
+    // Set metadata while the new inode has no name a tenant could move or link.
+    let mut replacement = open_file(
+        &stage.dir,
+        OsStr::new("."),
+        OFlag::O_TMPFILE | OFlag::O_WRONLY,
+        0o600,
+    )
+    .map_err(io_error)?;
+    let replacement_metadata = replacement.metadata().map_err(io_error)?;
+    if (metadata.uid(), metadata.gid()) != (replacement_metadata.uid(), replacement_metadata.gid())
+    {
+        return Err(validation("editing would change file ownership"));
+    }
+    replacement.write_all(text.as_bytes()).map_err(io_error)?;
+    replacement
+        .set_permissions(Permissions::from_mode(metadata.mode() & 0o777))
+        .map_err(io_error)?;
+    let acl = access_acl(&file).map_err(io_error)?;
+    set_access_acl(&replacement, acl.as_deref()).map_err(io_error)?;
+    replacement.sync_all().map_err(io_error)?;
+    linkat(
+        CWD,
+        crate::fs_root::directory_path(&replacement),
+        &stage.dir,
+        STAGED,
+        AtFlags::SYMLINK_FOLLOW,
+    )
+    .map_err(io::Error::from)
+    .map_err(io_error)?;
+    let snapshot = TextSnapshot {
+        metadata,
+        original,
+        acl,
+    };
+    publish_edit(&stage, name, &mut file, &snapshot)
+}
+
+struct TextSnapshot {
+    metadata: Metadata,
+    original: String,
+    acl: Option<Vec<u8>>,
+}
+
+fn publish_edit(
+    stage: &Stage<'_>,
+    name: &OsStr,
+    file: &mut File,
+    snapshot: &TextSnapshot,
+) -> Result<(), ResponseError> {
+    acquire_read_lease(file)?;
+    if !same_revision(
+        &snapshot.metadata,
+        &inspect(stage.parent, name).map_err(io_error)?,
+    ) {
+        return Err(edit_conflict());
+    }
+    // Take the actual directory entry. A concurrent rename can change which
+    // inode this moves. Verify the displaced entry before publishing anything.
+    renameat2(
+        stage.parent,
+        name,
+        &stage.dir,
+        ORIGINAL,
+        RenameFlags::RENAME_NOREPLACE,
+    )
+    .map_err(io::Error::from)
+    .map_err(io_error)?;
+    finish_edit(stage, name, file, snapshot)
+}
+
+fn finish_edit(
+    stage: &Stage<'_>,
+    name: &OsStr,
+    file: &mut File,
+    snapshot: &TextSnapshot,
+) -> Result<(), ResponseError> {
+    let result = (|| {
+        stage.dir.sync_all().map_err(io_error)?;
+        stage.parent.sync_all().map_err(io_error)?;
+        let detached = inspect(&stage.dir, OsStr::new(ORIGINAL)).map_err(io_error)?;
+        let expected = &snapshot.metadata;
+        // Rename updates ctime. Recheck identity, content and the attributes
+        // carried over to the replacement while the old entry is detached.
+        file.rewind().map_err(io_error)?;
+        if !same_file(expected, &detached)
+            || detached.nlink() != 1
+            || detached.mode() != expected.mode()
+            || detached.uid() != expected.uid()
+            || detached.gid() != expected.gid()
+            || detached.len() != expected.len()
+            || (detached.mtime(), detached.mtime_nsec())
+                != (expected.mtime(), expected.mtime_nsec())
+            || check_text(file).map_err(|_| edit_conflict())? != snapshot.original
+            || access_acl(file).map_err(io_error)? != snapshot.acl
+            || !same_revision(&detached, &file.metadata().map_err(io_error)?)
+        {
+            return Err(edit_conflict());
+        }
+        if !has_read_lease(file) {
+            return Err(edit_conflict());
+        }
+        stage.publish(name).map_err(io_error)
+    })();
+    if let Err(error) = result {
+        if renameat2(
+            &stage.dir,
+            ORIGINAL,
+            stage.parent,
+            name,
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .is_err()
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "The original file could not be restored to its name. Recovery location in this folder: {}/{}.",
+                    stage.name, ORIGINAL
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    // Once published, keep the detached file if a writer requested a lease
+    // break, or if the directory changes could not be synced. Stage cleanup
+    // never removes a retained original.
+    if stage.parent.sync_all().is_ok() && stage.dir.sync_all().is_ok() && has_read_lease(file) {
+        let _ = unlinkat(&stage.dir, ORIGINAL, UnlinkatFlags::NoRemoveDir);
+    }
+    Ok(())
+}
+
+fn acquire_read_lease(file: &File) -> Result<(), ResponseError> {
+    // A read lease refuses existing writers and delays new write opens and
+    // truncations while held. The worker blocks SIGIO notifications.
+    // SAFETY: file is open for reading and F_SETLEASE takes an integer argument.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == -1 {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "The file is in use or its filesystem does not support safe editing.",
+        ));
+    }
+    Ok(())
+}
+
+fn has_read_lease(file: &File) -> bool {
+    // SAFETY: file remains open and F_GETLEASE takes no additional argument.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) == libc::F_RDLCK }
+}
+
+fn same_revision(left: &Metadata, right: &Metadata) -> bool {
+    same_file(left, right)
+        && right.nlink() == 1
+        && left.len() == right.len()
+        && (left.ctime(), left.ctime_nsec()) == (right.ctime(), right.ctime_nsec())
+        && (left.mtime(), left.mtime_nsec()) == (right.mtime(), right.mtime_nsec())
+}
+
+fn edit_conflict() -> ResponseError {
+    ResponseError::new(
+        ErrorCode::Conflict,
+        "File changed since it was opened. Reopen it before saving.",
+    )
+}
+
+fn access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    let mut acl = vec![0; 64 * 1024];
+    match fgetxattr(file, ACCESS_ACL, acl.as_mut_slice()) {
+        Ok(size) => {
+            acl.truncate(size);
+            Ok(Some(acl))
+        }
+        Err(FsErrno::NODATA | FsErrno::NOTSUP) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn set_access_acl(file: &File, acl: Option<&[u8]>) -> io::Result<()> {
+    match acl {
+        Some(acl) => fsetxattr(file, ACCESS_ACL, acl, XattrFlags::empty())?,
+        None => match fremovexattr(file, ACCESS_ACL) {
+            Ok(()) | Err(FsErrno::NODATA | FsErrno::NOTSUP) => (),
+            Err(error) => return Err(error.into()),
+        },
+    }
+    Ok(())
+}
+
+fn check_text(file: &mut File) -> Result<String, ResponseError> {
+    let mut data = Vec::new();
+    limited_copy(file, &mut data, TEXT_LIMIT as u64).map_err(io_error)?;
+    let text = String::from_utf8(data).map_err(|_| validation("file is not UTF-8 text"))?;
+    files::text_content(&text)?;
+    Ok(text)
+}
+
+pub(super) fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+fn parent<'a>(home: &File, path: &'a str) -> io::Result<(File, &'a OsStr)> {
+    let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+    Ok((directory(home, OsStr::new(parent))?, OsStr::new(name)))
+}
+
+pub(super) fn directory(parent: &File, path: &OsStr) -> io::Result<File> {
+    open_file(parent, path, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0)
+}
+
+pub(super) fn inspect(parent: &File, path: &OsStr) -> io::Result<Metadata> {
+    open_file(parent, path, OFlag::O_PATH, 0)?.metadata()
+}
+
+pub(super) fn open_regular(parent: &File, path: &OsStr) -> io::Result<(File, Metadata)> {
+    let handle = open_file(parent, path, OFlag::O_PATH, 0)?;
+    let expected = handle.metadata()?;
+    if !expected.is_file() || expected.nlink() != 1 {
+        return Err(invalid("expected a single-link regular file"));
+    }
+    // Reopen the pinned inode. This never opens a FIFO or device swapped in by a tenant.
+    let file = File::open(crate::fs_root::directory_path(&handle))?;
+    let metadata = file.metadata()?;
+    if metadata.nlink() != 1 {
+        return Err(invalid("hard-linked files are not supported"));
+    }
+    Ok((file, metadata))
+}
+
+pub(super) fn create_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_file(
+        parent,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+        0o600,
+    )
+}
+
+fn open_file(parent: &File, path: &OsStr, flags: OFlag, mode: u32) -> io::Result<File> {
+    Ok(File::from(openat2(
+        parent,
+        path,
+        OpenHow::new()
+            .flags(flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .mode(Mode::from_bits_truncate(mode))
+            .resolve(
+                ResolveFlag::RESOLVE_BENEATH
+                    | ResolveFlag::RESOLVE_NO_SYMLINKS
+                    | ResolveFlag::RESOLVE_NO_XDEV,
+            ),
+    )?))
+}
+
+pub(super) fn limited_copy(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    limit: u64,
+) -> io::Result<u64> {
+    let copied = io::copy(&mut input.take(limit), output)?;
+    if input.read(&mut [0])? != 0 {
+        return Err(invalid("file or archive exceeds its byte limit"));
+    }
+    Ok(copied)
+}
+
+#[derive(Default)]
+pub(super) struct Budget {
+    entries: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    pub(super) fn entry(&mut self, depth: usize) -> io::Result<()> {
+        self.entries += 1;
+        if self.entries > MAX_ENTRIES || depth > PATH_DEPTH {
+            return Err(invalid("tree exceeds the entry or depth limit"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn write(
+        &mut self,
+        input: &mut impl Read,
+        output: &mut impl Write,
+    ) -> io::Result<u64> {
+        let copied = limited_copy(input, output, MAX_EXPANDED - self.bytes)?;
+        self.bytes += copied;
+        Ok(copied)
+    }
+
+    pub(super) fn account_bytes(&mut self, bytes: u64) {
+        self.bytes += bytes;
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        MAX_EXPANDED - self.bytes
+    }
+}
+
+fn walk(
+    parent: &File,
+    name: &OsStr,
+    depth: usize,
+    budget: &mut Budget,
+    remove: bool,
+) -> io::Result<()> {
+    // The limit counts the children of a directory in addition to its root.
+    if depth != 0 {
+        budget.entry(depth)?;
+    }
+    let metadata = inspect(parent, name)?;
+    if !remove {
+        check_removal(parent, &metadata)?;
+    }
+    if metadata.is_dir() {
+        let child = directory(parent, name)?;
+        for entry in Dir::read_from(&child)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                walk(&child, OsStr::from_bytes(name), depth + 1, budget, remove)?;
+            }
+        }
+    }
+    if remove {
+        let flags = if metadata.is_dir() {
+            UnlinkatFlags::RemoveDir
+        } else {
+            UnlinkatFlags::NoRemoveDir
+        };
+        unlinkat(parent, name, flags)?;
+    }
+    Ok(())
+}
+
+fn check_removal(parent: &File, entry: &Metadata) -> io::Result<()> {
+    accessat(
+        parent,
+        ".",
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )?;
+    let parent = parent.metadata()?;
+    let uid = geteuid();
+    if parent.mode() & 0o1000 != 0
+        && !uid.is_root()
+        && uid.as_raw() != parent.uid()
+        && uid.as_raw() != entry.uid()
+    {
+        return Err(Errno::EPERM.into());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingDelete {
+    pub(super) path: String,
+    pub(super) record: String,
+    device: u64,
+    inode: u64,
+    entry_inode: u64,
+}
+
+pub(super) fn detach(home: &File, path: String) -> Result<PendingDelete, ResponseError> {
+    let (parent, name) = parent(home, &path).map_err(io_error)?;
+    let source = inspect(&parent, name).map_err(io_error)?;
+    walk(&parent, name, 0, &mut Budget::default(), false).map_err(io_error)?;
+    let mut stage = Stage::with_prefix(&parent, DELETE_PREFIX).map_err(io_error)?;
+    let metadata = stage.dir.metadata().map_err(io_error)?;
+    if !same_file(&source, &inspect(&parent, name).map_err(io_error)?) {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Deletion target changed.",
+        ));
+    }
+    renameat2(
+        &parent,
+        name,
+        &stage.dir,
+        name,
+        RenameFlags::RENAME_NOREPLACE,
+    )
+    .map_err(io::Error::from)
+    .map_err(io_error)?;
+    // The renamed entry and its original basename are the cleanup record.
+    // Only the independent cleanup worker may remove it after this point.
+    stage.retained = true;
+    Ok(PendingDelete {
+        path,
+        record: stage.name.clone(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        entry_inode: source.ino(),
+    })
+}
+
+impl PendingDelete {
+    pub(super) fn cleanup(self, home: &File) -> Result<(), ResponseError> {
+        files::relative_path(&self.path)?;
+        if !self
+            .record
+            .strip_prefix(DELETE_PREFIX)
+            .is_some_and(|suffix| suffix.len() == 32 && HEXLOWER.decode(suffix.as_bytes()).is_ok())
+        {
+            return Err(validation("invalid file deletion record"));
+        }
+        self.remove(home).map_err(io_error)
+    }
+
+    fn remove(&self, home: &File) -> io::Result<()> {
+        let (parent, name) = parent(home, &self.path)?;
+        let record = OsStr::new(&self.record);
+        let dir = directory(&parent, record)?;
+        let metadata = dir.metadata()?;
+        if (metadata.dev(), metadata.ino()) != (self.device, self.inode) {
+            return Err(invalid("file deletion record changed"));
+        }
+        let entry = inspect(&dir, name)?;
+        if (entry.dev(), entry.ino()) != (self.device, self.entry_inode) {
+            return Err(invalid("detached entry changed"));
+        }
+        // Persist both sides of the rename before removing detached data.
+        dir.sync_all()?;
+        parent.sync_all()?;
+        walk(&dir, name, 0, &mut Budget::default(), true)?;
+        if !same_file(&metadata, &inspect(&parent, record)?) {
+            return Err(invalid("file deletion record changed"));
+        }
+        unlinkat(&parent, record, UnlinkatFlags::RemoveDir)?;
+        Ok(())
+    }
+}
+
+fn copy(
+    from: &File,
+    name: &OsStr,
+    to: &File,
+    target: &OsStr,
+    budget: &mut Budget,
+    depth: usize,
+) -> io::Result<()> {
+    budget.entry(depth)?;
+    if inspect(from, name)?.is_dir() {
+        mkdirat(to, target, Mode::from_bits_truncate(0o700))?;
+        let from = directory(from, name)?;
+        let to = directory(to, target)?;
+        for entry in Dir::read_from(&from)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                let name = OsStr::from_bytes(name);
+                copy(&from, name, &to, name, budget, depth + 1)?;
+            }
+        }
+    } else {
+        let (mut file, _) = open_regular(from, name)?;
+        let mut target = create_file(to, target)?;
+        budget.write(&mut file, &mut target)?;
+        target.sync_all()?;
+    }
+    Ok(())
+}
+
+struct Stage<'a> {
+    parent: &'a File,
+    name: String,
+    dir: File,
+    retained: bool,
+}
+
+impl<'a> Stage<'a> {
+    fn new(parent: &'a File) -> io::Result<Self> {
+        Self::with_prefix(parent, files::STAGING_PREFIX)
+    }
+
+    fn with_prefix(parent: &'a File, prefix: &str) -> io::Result<Self> {
+        let mut random = [0; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("random source unavailable"))?;
+        let name = format!("{prefix}{}", HEXLOWER.encode(&random));
+        mkdirat(parent, name.as_str(), Mode::from_bits_truncate(0o700))?;
+        let dir = directory(parent, OsStr::new(&name))?;
+        Ok(Self {
+            parent,
+            name,
+            dir,
+            retained: false,
+        })
+    }
+
+    fn write(&self, input: &mut impl Read, limit: u64) -> io::Result<u64> {
+        let mut file = create_file(&self.dir, OsStr::new(STAGED))?;
+        let bytes = limited_copy(input, &mut file, limit)?;
+        file.sync_all()?;
+        Ok(bytes)
+    }
+
+    fn publish(&self, destination: &OsStr) -> io::Result<()> {
+        Ok(renameat2(
+            &self.dir,
+            STAGED,
+            self.parent,
+            destination,
+            RenameFlags::RENAME_NOREPLACE,
+        )?)
+    }
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
+        let _ = walk(
+            &self.dir,
+            OsStr::new(STAGED),
+            0,
+            &mut Budget::default(),
+            true,
+        );
+        if self
+            .dir
+            .metadata()
+            .ok()
+            .zip(inspect(self.parent, OsStr::new(&self.name)).ok())
+            .is_some_and(|(opened, named)| same_file(&opened, &named))
+        {
+            let _ = unlinkat(self.parent, self.name.as_str(), UnlinkatFlags::RemoveDir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_publication_preserves_the_actual_entry_and_refuses_to_clobber_a_new_name() {
+        for replace_before_detach in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let live = home.path().join("file");
+            fs::write(&live, "original").unwrap();
+            let parent = File::open(home.path()).unwrap();
+            let name = OsStr::new("file");
+            let (mut file, metadata) = open_regular(&parent, name).unwrap();
+            let (original, _) = read_revision(&mut file, &metadata).unwrap();
+            let acl = access_acl(&file).unwrap();
+            let snapshot = TextSnapshot {
+                metadata,
+                original,
+                acl,
+            };
+            let stage = Stage::with_prefix(&parent, EDIT_PREFIX).unwrap();
+            stage.write(&mut &b"panel edit"[..], 20).unwrap();
+            acquire_read_lease(&file).unwrap();
+
+            if replace_before_detach {
+                let newer = home.path().join("new-version");
+                fs::write(&newer, "newest edit").unwrap();
+                fs::rename(newer, &live).unwrap();
+            }
+            renameat2(
+                &parent,
+                name,
+                &stage.dir,
+                ORIGINAL,
+                RenameFlags::RENAME_NOREPLACE,
+            )
+            .unwrap();
+            if !replace_before_detach {
+                fs::write(&live, "newest edit").unwrap();
+            }
+
+            let conflict = finish_edit(&stage, name, &mut file, &snapshot).unwrap_err();
+            assert!(matches!(conflict.code, ErrorCode::Conflict));
+            assert_eq!(fs::read_to_string(&live).unwrap(), "newest edit");
+            let recovery = home.path().join(&stage.name).join(ORIGINAL);
+            drop(stage);
+            if replace_before_detach {
+                assert!(!recovery.exists());
+            } else {
+                assert_eq!(fs::read_to_string(recovery).unwrap(), "original");
+            }
+        }
+    }
+}

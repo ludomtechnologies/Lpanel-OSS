@@ -1,5 +1,6 @@
 from ipaddress import ip_address
 from pathlib import Path
+from re import compile as regex_compile
 
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
@@ -18,6 +19,8 @@ PLAN_BODY_LIMIT = 16 * 1024
 PLAN_ORDER_BODY_LIMIT = 256 * 1024
 PLAN_REORDER_BODY_LIMIT = 1024 * 1024
 REBUILD_BODY_LIMIT = 1024
+FILE_CHANGES_BODY_LIMIT = 400 * 1024
+FILE_ROUTE = regex_compile(r"/api/(?:admin|client)/files/[^/]+/(upload|changes)")
 PLANS_PATH = "/api/admin/plans"
 PLAN_ORDER_PATH = f"{PLANS_PATH}/order"
 PLAN_REORDER_PATH = f"{PLANS_PATH}/reorder"
@@ -107,6 +110,12 @@ class PanelIngress:
             )
             return
         route_path = path.removesuffix("/")
+        file_route = FILE_ROUTE.fullmatch(route_path)
+        if method == "PUT" and file_route and file_route[1] == "upload":
+            # The upload route authenticates first and checks the declared
+            # size and each streamed chunk before committing the transfer.
+            await self.app(scope, receive, send)
+            return
         if method == "POST" and route_path == SIGNUP_PATH:
             rejection = await run_in_threadpool(require_signups_open, self.engine)
             if rejection is not None:
@@ -139,6 +148,8 @@ class PanelIngress:
             limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
+        elif method == "POST" and file_route and file_route[1] == "changes":
+            limit, too_large = FILE_CHANGES_BODY_LIMIT, "File change request too large."
         elif method == "PUT" and route_path == PLAN_ORDER_PATH:
             limit, too_large = PLAN_ORDER_BODY_LIMIT, "Content Too Large"
         elif method == "PUT" and route_path == PLAN_REORDER_PATH:

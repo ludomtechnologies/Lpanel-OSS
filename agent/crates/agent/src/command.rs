@@ -3,6 +3,7 @@ use std::{
     fs::File,
     future::Future,
     io,
+    path::PathBuf,
     pin::Pin,
     process::{ExitStatus, Output, Stdio},
     sync::Arc,
@@ -32,6 +33,7 @@ pub struct Command {
     input_file: Option<CommandFile>,
     output_file: Option<CommandFile>,
     clear_environment: bool,
+    working_directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -65,6 +67,7 @@ impl Command {
             input_file: None,
             output_file: None,
             clear_environment: false,
+            working_directory: None,
         }
     }
 
@@ -80,6 +83,11 @@ impl Command {
 
     pub(crate) fn clear_environment(mut self) -> Self {
         self.clear_environment = true;
+        self
+    }
+
+    pub(crate) fn working_directory(mut self, path: PathBuf) -> Self {
+        self.working_directory = Some(path);
         self
     }
 
@@ -134,6 +142,9 @@ impl CommandRunner for RealRunner {
             let mut process = process::Command::new(&command.program);
             if command.clear_environment {
                 process.env_clear();
+            }
+            if let Some(directory) = &command.working_directory {
+                process.current_dir(directory);
             }
             let stdout = match &command.output_file {
                 Some(file) => Stdio::from(file.0.try_clone()?),

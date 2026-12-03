@@ -639,6 +639,12 @@ for vhost in admin panel; do
   grep -Fxq '        proxy_set_header X-Real-IP $remote_addr;' <<<"$auth_location"
   grep -Fxq '        client_max_body_size 16k;' <<<"$auth_location"
   grep -Fxq '    client_max_body_size 256m;' "$NGINX_DIR/lpanel-$vhost.conf"
+  upload_location="$(sed -n '/^    location ~ .*\/files\/.*\/upload/,/^    }/p' "$NGINX_DIR/lpanel-$vhost.conf")"
+  grep -Fxq '    location ~ ^/api/(admin|client)/files/[^/]+/upload/?$ {' <<<"$upload_location"
+  grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$upload_location"
+  grep -Fxq '        proxy_http_version 1.1;' <<<"$upload_location"
+  grep -Fxq '        proxy_request_buffering off;' <<<"$upload_location"
+  grep -Fxq '        client_max_body_size 16m;' <<<"$upload_location"
 done
 for path in /api/admin/system/rebuild /api/admin/system/rebuild/; do
   rebuild_location="$(sed -n "\\|^    location = $path {|,\\|^    }|p" "$NGINX_DIR/lpanel-admin.conf")"

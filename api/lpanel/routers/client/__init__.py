@@ -1,8 +1,9 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
+from lpanel.routers import files
 from lpanel.routers.auth import (
     NewPassword,
     UserView,
@@ -10,7 +11,13 @@ from lpanel.routers.auth import (
     too_many_attempts,
 )
 from lpanel.routers.client import appinstall, apps, orders, resources, wordpress
-from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
+from lpanel.routers.dependencies import (
+    Authenticated,
+    Client,
+    Db,
+    client_ip,
+    require_client,
+)
 from lpanel.routers.jobs import JobId, JobView
 from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
@@ -22,6 +29,7 @@ router.include_router(orders.router)
 router.include_router(wordpress.router)
 router.include_router(appinstall.router)
 router.include_router(apps.router)
+router.include_router(files.router, dependencies=[Depends(require_client)])
 
 
 class ClientProfileView(BaseModel):

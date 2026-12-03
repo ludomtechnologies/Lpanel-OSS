@@ -105,6 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     match env::args_os().nth(1).as_deref() {
+        Some(action) if action == "files-worker" => {
+            lpanel_agent::files::worker(env::args().skip(2))?;
+            return Ok(());
+        }
         Some(action) if action == "prepare-phpmyadmin-storage" => {
             lpanel_agent::prepare_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());
