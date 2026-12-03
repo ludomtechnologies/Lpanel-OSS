@@ -72,6 +72,20 @@ pub enum ErrorCode {
     Internal,
 }
 
+impl ErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::AccountDeleteRefused => "account_delete_refused",
+            Self::ConfigTestFailed => "config_test_failed",
+            Self::CommandFailed => "command_failed",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Progress<'a> {

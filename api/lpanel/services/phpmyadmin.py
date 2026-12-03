@@ -305,14 +305,14 @@ async def run_install(agent: AgentClient, engine: Engine, job: Job) -> JobOutcom
         ):
             raise AgentProtocolError(INSTALL_UNCONFIRMED)
     except AgentError as exc:
-        if not exc.before_dispatch and exc.code in {
-            "connection",
-            "timeout",
-            "protocol",
-            "internal",
-        }:
-            return JobOutcome(error=INSTALL_UNCONFIRMED, reconcile=True)
-        return JobOutcome(error="The agent could not install the phpMyAdmin release.")
+        if not exc.before_dispatch:
+            if exc.code in {"connection", "timeout", "protocol"}:
+                return JobOutcome(error=INSTALL_UNCONFIRMED, reconcile=True)
+            if exc.code == "internal":
+                # The transaction may still require recovery. Keep the agent's
+                # diagnostic in case status confirms that it did not install.
+                return JobOutcome(error=exc.message, reconcile=True)
+        return JobOutcome(error=exc.message)
     return JobOutcome(result={"version": version})
 
 
@@ -337,7 +337,7 @@ async def recover_install(agent: AgentClient, job: Job) -> JobOutcome | None:
                 return None
             if current == version:
                 return JobOutcome(result={"version": version})
-            return JobOutcome(error=INSTALL_UNCONFIRMED)
+            return JobOutcome(error=job.error or INSTALL_UNCONFIRMED)
     except (AgentError, ValueError):
         # The install or journal recovery may still be running.
         pass

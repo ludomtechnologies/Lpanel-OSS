@@ -537,7 +537,11 @@ test('a stale order decision refreshes the details and requires a new review', a
   expect(await decision.json()).toEqual({ revision: 1, admin_note: null })
 })
 
-test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %s)', async (resumed) => {
+test.each([
+  { resumed: false, error: null },
+  { resumed: true, error: null },
+  { resumed: false, error: 'phpMyAdmin release signing fingerprint mismatch' },
+])('Tools shows the phpMyAdmin job outcome (resumed: $resumed, error: $error)', async ({ resumed, error }) => {
   vi.useFakeTimers()
   const status: AdminSchema['PhpMyAdminStatus'] = {
     installed_version: '5.2.9', latest_version: '5.2.10', update_available: true,
@@ -555,9 +559,12 @@ test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %
   }
   fetchMock
     .mockResolvedValueOnce(Response.json(job))
-    .mockResolvedValueOnce(Response.json({ ...job, status: 'ok', result: { version: '5.2.10' } }))
     .mockResolvedValueOnce(Response.json({
-      ...status, installed_version: '5.2.10', update_available: false, pending_job_id: null,
+      ...job, status: error ? 'failed' : 'ok', result: error ? null : { version: '5.2.10' }, error,
+    }))
+    .mockResolvedValueOnce(Response.json({
+      ...status, installed_version: error ? status.installed_version : '5.2.10',
+      update_available: Boolean(error), pending_job_id: null,
     }))
 
   const app = renderer.createApp(ToolsView)
@@ -572,8 +579,8 @@ test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %
   expect(root.button('Updating…').props.disabled).toBe(true)
 
   await vi.advanceTimersByTimeAsync(1_000)
-  expect(root.content).toContain('Completed')
-  expect(root.findAll('dd')[0].content).toBe('5.2.10')
+  expect(root.content).toContain(error ?? 'Completed')
+  expect(root.findAll('dd')[0].content).toBe(error ? status.installed_version : '5.2.10')
   expect(root.findAll('progress')).toHaveLength(0)
   expect(root.button('Check now').props.disabled).toBe(false)
   const requests = fetchMock.mock.calls.map(([request]) => request as Request)

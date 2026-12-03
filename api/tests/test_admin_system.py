@@ -194,7 +194,9 @@ def pma_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return current
 
 
-@pytest.mark.parametrize("outcome", ["installed", "rejected", "unconfirmed"])
+@pytest.mark.parametrize(
+    "outcome", ["installed", "rejected", "internal", "unconfirmed"]
+)
 def test_phpmyadmin_tools_update_from_feed(
     settings: Settings,
     fake_agent: FakeAgent,
@@ -225,8 +227,10 @@ def test_phpmyadmin_tools_update_from_feed(
         assert params["dispatch_deadline_ns"] > now_ns()
         started.set()
         await finish.wait()
-        result = await call(self, op, params, response_timeout=response_timeout)
-        dispatch_expired = True
+        try:
+            result = await call(self, op, params, response_timeout=response_timeout)
+        finally:
+            dispatch_expired = True
         if outcome == "installed":
             release = pma_current.parent / params["version"]
             release.mkdir()
@@ -244,7 +248,14 @@ def test_phpmyadmin_tools_update_from_feed(
     if outcome == "installed":
         fake_agent.queue_result({"installed": True, "version": "6.0.0"})
     elif outcome == "rejected":
-        fake_agent.queue_error("config_test_failed", "internal path")
+        fake_agent.queue_error(
+            "command_failed", "phpMyAdmin release signing fingerprint mismatch"
+        )
+    elif outcome == "internal":
+        fake_agent.queue_error(
+            "internal", "cannot prepare phpMyAdmin installation files"
+        )
+        fake_agent.queue_result({"version": "5.2.9"})
     else:
         fake_agent.queue_result({"installed": True, "version": "5.2.10"})
         fake_agent.queue_result({"version": "5.2.9"})
@@ -324,10 +335,13 @@ def test_phpmyadmin_tools_update_from_feed(
             else:
                 assert status["installed_version"] == "5.2.9"
                 assert job["status"] == "failed" and job["result"] is None
-                assert job["error"] == (
-                    "The agent could not install the phpMyAdmin release."
-                    if outcome == "rejected"
-                    else "The agent did not confirm the phpMyAdmin installation."
+                assert (
+                    job["error"]
+                    == {
+                        "rejected": "phpMyAdmin release signing fingerprint mismatch",
+                        "internal": "cannot prepare phpMyAdmin installation files",
+                        "unconfirmed": phpmyadmin.INSTALL_UNCONFIRMED,
+                    }[outcome]
                 )
             assert (
                 await api.patch(f"{PHPMYADMIN}/settings", json={"auto_update": False})
@@ -336,7 +350,7 @@ def test_phpmyadmin_tools_update_from_feed(
     asyncio.run(exercise())
     assert fake_agent.calls[0]["params"]["version"] == "6.0.0"
     assert [item["op"] for item in fake_agent.calls] == [phpmyadmin.INSTALL] + (
-        [phpmyadmin.STATUS] if outcome == "unconfirmed" else []
+        [phpmyadmin.STATUS] if outcome in {"internal", "unconfirmed"} else []
     )
     with TestClient(
         create_app(settings), base_url=f"https://{settings.admin_domain}"

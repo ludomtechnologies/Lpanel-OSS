@@ -892,6 +892,10 @@ fn acme_error(error: &AcmeError) -> ResponseError {
         AcmeError::Timeout => return timed_out(),
         AcmeError::Directory | AcmeError::Io(_) | AcmeError::Csr(_) => ErrorCode::Internal,
         AcmeError::Names(_) => ErrorCode::Validation,
+        // ACME problem details can include arbitrary text from the issuer.
+        AcmeError::Protocol(_) => {
+            return ResponseError::new(ErrorCode::CommandFailed, "ACME request failed");
+        }
         _ => ErrorCode::CommandFailed,
     };
     ResponseError::new(code, error.to_string())

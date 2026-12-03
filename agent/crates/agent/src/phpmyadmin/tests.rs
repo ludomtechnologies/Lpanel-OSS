@@ -19,7 +19,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    command::{Command, CommandRunner, test_support::FakeRunner},
+    command::{Command, CommandRunner, RealRunner, test_support::FakeRunner},
     config_txn::RecoveryHealth,
     dispatch_with_context,
 };
@@ -28,6 +28,7 @@ const VERSION: &str = "5.2.3";
 const FILENAME: &str = "phpMyAdmin-5.2.3-all-languages.tar.gz";
 const ARCHIVE: &[u8] = b"fake vendor archive";
 const ACTIVE: &str = "Job=\nActiveState=active\nType=notify\nNotifyAccess=main\n";
+static INSTALL_RPC_TEST: Mutex<()> = Mutex::const_new(());
 
 fn root(runner: Arc<dyn CommandRunner>) -> (tempfile::TempDir, Operations) {
     let root = tempfile::tempdir().unwrap();
@@ -63,22 +64,24 @@ fn output(status: i32, stdout: impl Into<Vec<u8>>) -> Output {
 }
 
 struct Vendor {
+    archive: Vec<u8>,
     checksum: String,
     fingerprint: &'static str,
     commands: StdMutex<Vec<Command>>,
 }
 
 impl Vendor {
-    fn new(sha256: &[u8]) -> Arc<Self> {
+    fn new(sha256: &[u8]) -> Self {
         Self::with_fingerprint(sha256, RELEASE_FINGERPRINT)
     }
 
-    fn with_fingerprint(sha256: &[u8], fingerprint: &'static str) -> Arc<Self> {
-        Arc::new(Self {
+    fn with_fingerprint(sha256: &[u8], fingerprint: &'static str) -> Self {
+        Self {
+            archive: ARCHIVE.to_vec(),
             checksum: format!("{}  {FILENAME}\n", HEXLOWER.encode(sha256)),
             fingerprint,
             commands: StdMutex::default(),
-        })
+        }
     }
 
     fn programs(&self) -> Vec<String> {
@@ -100,6 +103,16 @@ impl CommandRunner for Vendor {
             self.commands.lock().unwrap().push(command.clone());
             let args = &command.args;
             let stdout = match command.program.to_str().unwrap() {
+                "/usr/bin/getent" => match args[2].to_str().unwrap() {
+                    "passwd" => format!(
+                        "{PMA_USER}:x:{}:{}::/nonexistent:/usr/sbin/nologin\n",
+                        worker().uid,
+                        worker().gid,
+                    )
+                    .into_bytes(),
+                    "group" => format!("{PMA_USER}:x:{}:\n", worker().gid).into_bytes(),
+                    database => panic!("unexpected getent database {database}"),
+                },
                 "/usr/bin/prlimit" => {
                     assert_eq!(args[1..3], ["--", "/usr/bin/curl"]);
                     let limit = if args.last().unwrap().to_str().unwrap().ends_with(".sha256") {
@@ -123,7 +136,7 @@ impl CommandRunner for Vendor {
                         Vec::new()
                     } else {
                         assert_eq!(args.last().unwrap(), url.as_str());
-                        fs::write(&args[output], ARCHIVE)?;
+                        fs::write(&args[output], &self.archive)?;
                         Vec::new()
                     }
                 }
@@ -137,10 +150,10 @@ impl CommandRunner for Vendor {
                 }
                 "/usr/bin/tar" => {
                     assert!(args.iter().any(|arg| arg == "--no-same-owner"));
-                    let package = Path::new(&args[3]).join(args.last().unwrap());
-                    fs::create_dir(&package)?;
-                    fs::write(package.join("index.php"), b"<?php // fixture")?;
-                    Vec::new()
+                    assert!(args.iter().any(|arg| arg == "--keep-old-files"));
+                    // Use the actual tar CLI on synthetic data to catch
+                    // incompatible flags. All vendor and PHP calls are stubbed.
+                    return RealRunner.run(command).await;
                 }
                 "/usr/bin/php" => {
                     assert_eq!(args[..2], ["-n", "-l"]);
@@ -186,7 +199,7 @@ fn reclaims_abandoned_stages_without_touching_live_or_unrelated_paths() {
 
 #[tokio::test]
 async fn bad_checksum_leaves_the_active_release_and_skips_extraction() {
-    let vendor = Vendor::new(&[0; 32]);
+    let vendor = Arc::new(Vendor::new(&[0; 32]));
     let (root, ops) = root(vendor.clone());
     let store = ops.fs.phpmyadmin_store().unwrap();
     let tools = root.path().join(PMA_ROOT.trim_start_matches('/'));
@@ -205,11 +218,48 @@ async fn bad_checksum_leaves_the_active_release_and_skips_extraction() {
 }
 
 #[tokio::test]
+async fn download_failures_identify_the_artifact_and_size_limit() {
+    let mut killed = output(0, "");
+    killed.status = ExitStatus::from_raw(Signal::SIGXFSZ as i32);
+    let runner = Arc::new(FakeRunner::new([
+        Ok(output(22, "")),
+        Ok(output(63, "")),
+        Ok(killed),
+        Ok(output(0, vec![b'x'; 1025])),
+    ]));
+    let (_root, ops) = root(runner);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for expected in [
+        "download phpMyAdmin checksum failed with exit status: 22",
+        "phpMyAdmin checksum download exceeds the size limit",
+        "phpMyAdmin checksum download exceeds the size limit",
+        "phpMyAdmin checksum download exceeds the size limit",
+    ] {
+        let error = curl(
+            &ops,
+            "checksum",
+            "https://files.phpmyadmin.net/test.sha256",
+            1024,
+            "-".as_ref(),
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::CommandFailed));
+        assert_eq!(error.message, expected);
+    }
+    assert_eq!(
+        published_hash(b"invalid", FILENAME).unwrap_err().message,
+        "invalid phpMyAdmin published SHA-256"
+    );
+}
+
+#[tokio::test]
 async fn mismatched_pgp_fingerprint_prevents_extraction() {
-    let vendor = Vendor::with_fingerprint(
+    let vendor = Arc::new(Vendor::with_fingerprint(
         digest(&SHA256, ARCHIVE).as_ref(),
         "0000000000000000000000000000000000000000",
-    );
+    ));
     let (_root, ops) = root(vendor.clone());
     let store = ops.fs.phpmyadmin_store().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -229,8 +279,139 @@ async fn mismatched_pgp_fingerprint_prevents_extraction() {
 }
 
 #[tokio::test]
+async fn verifies_primary_and_subkey_signatures_and_reports_safe_gpg_failures() {
+    let subkey = "1234567890123456789012345678901234567890";
+    let status = format!("[GNUPG:] VALIDSIG {subkey} 2025-10-07 1759869786 0 4 0 1 10 00");
+    let cases = [
+        (0, format!("{status} {RELEASE_FINGERPRINT}\n"), None),
+        (0, status.replace(subkey, RELEASE_FINGERPRINT), None),
+        (
+            0,
+            format!("{status} {subkey}\n"),
+            Some("phpMyAdmin release signing fingerprint mismatch"),
+        ),
+        (
+            0,
+            status.clone(),
+            Some("phpMyAdmin release signing fingerprint mismatch"),
+        ),
+        (
+            0,
+            format!("[GNUPG:] VALIDSIG {RELEASE_FINGERPRINT}"),
+            Some("phpMyAdmin release signing fingerprint mismatch"),
+        ),
+        (
+            2,
+            format!("{status} {RELEASE_FINGERPRINT}\n[GNUPG:] NO_PUBKEY {subkey}"),
+            Some("phpMyAdmin release signing key is missing from the pinned keyring"),
+        ),
+        (
+            1,
+            "[GNUPG:] BADSIG untrusted key identifier and user ID".into(),
+            Some("phpMyAdmin release signature is invalid"),
+        ),
+        (
+            2,
+            "[GNUPG:] NODATA 1".into(),
+            Some("phpMyAdmin release signature could not be read"),
+        ),
+    ];
+    let (_root, ops) = root(Arc::new(FakeRunner::new(cases.iter().map(
+        |(code, status, _)| {
+            let mut output = output(*code, status.as_bytes());
+            output.stderr = b"untrusted gpgv diagnostics".to_vec();
+            Ok(output)
+        },
+    ))));
+    let home = Path::new("/staged");
+    for (_, _, expected) in cases {
+        let result = verify_release_signature(
+            &ops,
+            home,
+            &home.join("release.gpg"),
+            &home.join("archive.asc"),
+            &home.join(FILENAME),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        match expected {
+            Some(expected) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error.code, ErrorCode::CommandFailed));
+                assert_eq!(error.message, expected);
+            }
+            None => result.unwrap(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_extraction_reaches_the_rpc_and_journal_without_logging_command_output() {
+    let _install_test = INSTALL_RPC_TEST.lock().await;
+    let vendor = Arc::new(Vendor::new(digest(&SHA256, ARCHIVE).as_ref()));
+    let (root, ops) = root(vendor);
+    let log_path = root.path().join("agent.log");
+    let log = fs::File::create(&log_path).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || log.try_clone().unwrap())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let request =
+        br#"{"id":"private-request-id","op":"tools.phpmyadmin.install","params":{"version":"5.2.3"}}"#;
+    // Use the same dispatcher as the Unix socket.
+    let response =
+        dispatch_with_context(request, Instant::now() + Duration::from_secs(5), &ops).await;
+    let error = response.error.unwrap();
+    assert!(matches!(error.code, ErrorCode::CommandFailed));
+    assert_eq!(
+        error.message,
+        "extract phpMyAdmin release archive failed with exit status: 2"
+    );
+    let rebuild = br#"{"id":"rebuild","op":"system.rebuild","params":{"accounts":[{"user":"alice","suspended":"private-rebuild-value"}],"sites":[]}}"#;
+    let response =
+        dispatch_with_context(rebuild, Instant::now() + Duration::from_secs(5), &ops).await;
+    assert!(matches!(
+        response.error.unwrap().code,
+        ErrorCode::Validation
+    ));
+    let log = fs::read_to_string(log_path).unwrap();
+    assert!(log.contains("operation=\"tools.phpmyadmin.install\""));
+    assert!(log.contains("code=\"command_failed\""));
+    assert!(log.contains(&error.message));
+    assert!(log.contains("operation=\"system.rebuild\" code=\"validation\""));
+    assert!(log.contains("accounts: invalid rebuild entry"));
+    assert!(!log.contains("private-request-id"));
+    assert!(!log.contains("private-rebuild-value"));
+    assert!(!log.contains("tar:"));
+}
+
+#[tokio::test]
 async fn verified_release_is_staged_with_a_private_config_then_activated() {
-    let vendor = Vendor::new(digest(&SHA256, ARCHIVE).as_ref());
+    let fixture = tempfile::tempdir().unwrap();
+    let name = "phpMyAdmin-5.2.3-all-languages";
+    let package = fixture.path().join(name);
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("index.php"), b"<?php // fixture").unwrap();
+    let archive = fixture.path().join(FILENAME);
+    let command = Command::new("/usr/bin/tar", Duration::from_secs(5)).args([
+        "-czf".as_ref(),
+        archive.as_os_str(),
+        "-C".as_ref(),
+        fixture.path().as_os_str(),
+        name.as_ref(),
+    ]);
+    assert!(RealRunner.run(&command).await.unwrap().status.success());
+    let archive = fs::read(archive).unwrap();
+    let vendor = Arc::new(Vendor {
+        checksum: format!(
+            "{}  {FILENAME}\n",
+            HEXLOWER.encode(digest(&SHA256, &archive).as_ref())
+        ),
+        archive,
+        ..Vendor::new(&[0; 32])
+    });
     let (root, ops) = root(vendor.clone());
     let store = ops.fs.phpmyadmin_store().unwrap();
     let tools = root.path().join(PMA_ROOT.trim_start_matches('/'));
@@ -321,6 +502,10 @@ async fn unsuccessful_pool_validation_preserves_acl_and_restores_previous_pool()
         .map_err(config_error)
         .unwrap_err();
     assert!(matches!(err.code, ErrorCode::ConfigTestFailed));
+    assert_eq!(
+        err.message,
+        "config test command \"/usr/sbin/php-fpm8.3\" failed with exit status: 1"
+    );
     assert_eq!(fs::read(path).unwrap(), previous_pool);
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o777, 0o700);
     assert_eq!(
@@ -345,7 +530,7 @@ async fn migrates_an_uninstalled_pool_and_verifies_the_replacement_over_fastcgi(
             1,
             "Job=\nActiveState=inactive\nLoadState=not-found\n",
         )),
-        Ok(output(0, "8.3")),
+        Ok(output(0, "8.5\n")),
         Ok(output(0, ACTIVE)),
         Ok(output(0, "")),
         Ok(output(0, "")),
@@ -355,6 +540,8 @@ async fn migrates_an_uninstalled_pool_and_verifies_the_replacement_over_fastcgi(
         Ok(output(0, ACTIVE)),
     ]));
     let (root, ops) = root(runner.clone());
+    fs::remove_dir_all(root.path().join("etc/php/8.3")).unwrap();
+    fs::remove_file(root.path().join("usr/sbin/php-fpm8.3")).unwrap();
     fs::create_dir_all(root.path().join("etc/php/8.5/fpm/pool.d")).unwrap();
     fs::write(root.path().join("usr/sbin/php-fpm8.5"), b"").unwrap();
     let old_pool = root.path().join("etc/php/8.2/fpm/pool.d/lpanel-pma.conf");
@@ -372,14 +559,49 @@ async fn migrates_an_uninstalled_pool_and_verifies_the_replacement_over_fastcgi(
     assert_eq!(store.current().unwrap().as_deref(), Some(VERSION));
     assert!(!old_pool.exists());
     assert_eq!(
-        fs::read_to_string(root.path().join("etc/php/8.3/fpm/pool.d/lpanel-pma.conf")).unwrap(),
+        fs::read_to_string(root.path().join("etc/php/8.5/fpm/pool.d/lpanel-pma.conf")).unwrap(),
         POOL
     );
     let calls = runner.calls();
     assert_eq!(calls[0].args.last().unwrap(), "php8.2-fpm.service");
     assert_eq!(calls[1].program, "/usr/bin/php");
     assert_eq!(calls[5].args, ["start", STORAGE_UNIT]);
-    assert_eq!(calls[7].args, ["reload", "--", "php8.3-fpm.service"]);
+    assert_eq!(calls[4].program, "/usr/sbin/php-fpm8.5");
+    assert_eq!(calls[7].args, ["reload", "--", "php8.5-fpm.service"]);
+}
+
+#[tokio::test]
+async fn reports_unavailable_default_php_fpm_and_an_unsettled_unit() {
+    let runner = Arc::new(FakeRunner::new([
+        Ok(output(0, "8.5")),
+        Ok(output(0, "8.5")),
+        Ok(output(0, ACTIVE.replace("Job=", "Job=42"))),
+    ]));
+    let (root, ops) = root(runner);
+    fs::create_dir_all(root.path().join("etc/php/8.5/fpm/pool.d")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = default_fpm_version(&ops, deadline).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::NotFound));
+    assert_eq!(
+        error.message,
+        "PHP-FPM binary for the default PHP 8.5 is missing"
+    );
+
+    fs::write(root.path().join("usr/sbin/php-fpm8.5"), b"").unwrap();
+    let Err(error) = pool_transaction(&ops, deadline).await else {
+        panic!("an unsettled systemd unit must not be modified");
+    };
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert_eq!(
+        error.message,
+        "could not confirm settled state for php8.5-fpm.service"
+    );
+    assert!(
+        !root
+            .path()
+            .join("etc/php/8.5/fpm/pool.d/lpanel-pma.conf")
+            .exists()
+    );
 }
 
 fn capture(fs: &FsRoot, store: &PhpMyAdminStore) -> Activation {
@@ -511,6 +733,7 @@ async fn agent_dispatch_rejects_untrusted_install_parameters() {
 
 #[tokio::test]
 async fn status_only_reports_the_committed_version_after_installation_settles() {
+    let _install_test = INSTALL_RPC_TEST.lock().await;
     let runner = Arc::new(FakeRunner::new([Ok(output(0, ""))]));
     let (_root, ops) = root(runner.clone());
     let deadline = || Instant::now() + Duration::from_secs(5);

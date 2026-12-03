@@ -169,8 +169,13 @@ fn rebuild_entries<'a, T: Deserialize<'a>>(
                 format!("{key}: expected an array of objects"),
             )
         })?;
-    Vec::deserialize(entries)
-        .map_err(|error| ResponseError::new(ErrorCode::Validation, format!("{key}: {error}")))
+    // Serde's error can contain values and field names from the request.
+    Vec::deserialize(entries).map_err(|_| {
+        ResponseError::new(
+            ErrorCode::Validation,
+            format!("{key}: invalid rebuild entry"),
+        )
+    })
 }
 
 pub fn update_check_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
