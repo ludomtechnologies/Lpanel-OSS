@@ -29,6 +29,7 @@ from lpanel.services import (
 )
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.monitoring import metrics, uptime
 from lpanel.services.phpmyadmin import LaunchLimiter
 
 JOB_SHUTDOWN_GRACE = 5.0
@@ -106,6 +107,10 @@ def create_app(
         quota_worker = asyncio.create_task(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
+        metrics_worker = asyncio.create_task(
+            metrics.run(engine, recovery_agent, settings, stop)
+        )
+        uptime_worker = asyncio.create_task(uptime.run(engine, recovery_agent, stop))
         try:
             yield
         finally:
@@ -128,6 +133,8 @@ def create_app(
                     app_password_cleanup,
                     phpmyadmin_schedule,
                     quota_worker,
+                    metrics_worker,
+                    uptime_worker,
                 )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)

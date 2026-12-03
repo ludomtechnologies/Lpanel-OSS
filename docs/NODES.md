@@ -91,6 +91,7 @@ Private networking between VPSes at different providers works too. Put them on a
 - The panel calls `GET /v1/heartbeat` on every node every **15 s** over mTLS.
 - A node goes **online → degraded** after 1 missed beat and **→ offline** after 3 (about 45 s). Admins get an email when a node goes offline and when it recovers.
 - Each heartbeat reports the agent version, uptime, load, CPU count, memory, disk, installed Node.js runtimes, app count and status, and nginx status. The panel stores the latest values plus a 24 h history for charts.
+- For R8.1 charts, the heartbeat can carry a `monitoring` object with `at` (Unix seconds) and `values` (the metric map returned by the panel agent's `monitoring.sample` RPC). After authenticating the peer against the enrolled certificate pin, T10.3 can validate this object as a `Sample` and pass it to `record_server_sample` in its write transaction. Use `node:<enrolled ID>` and the enrolled display name for the server identity.
 - **Version skew:** nodes follow the panel's version. After the panel updates, it tells every online node to update right away, and each node's daily `lpanel-update` timer also catches up. The panel shows a warning for any node whose version differs.
 
 ## Join API (panel side — implemented in M10)

@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, phpmyadmin, pki, rebuild, site,
+    license, monitoring, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -48,6 +48,7 @@ pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) metrics: monitoring::Latest,
     pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
@@ -78,6 +79,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("system.info", |ops, params, deadline| {
         Box::pin(ops.system_info(params, deadline))
+    }),
+    ("monitoring.sample", |ops, params, _| {
+        Box::pin(async move {
+            validate::monitoring_sample_params(params)?;
+            Ok(json!(&*ops.metrics.read().await))
+        })
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
@@ -271,6 +278,7 @@ impl Operations {
             fs,
             runner,
             recovery,
+            metrics: Arc::default(),
             acme,
             issuance_reservations: Arc::default(),
             rebuild_sessions: Arc::default(),

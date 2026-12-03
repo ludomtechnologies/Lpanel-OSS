@@ -32,6 +32,10 @@ pub fn system_info_params(params: &Map<String, Value>) -> Result<(), ResponseErr
     empty_params(params, "system.info requires an empty params object")
 }
 
+pub fn monitoring_sample_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "monitoring.sample requires an empty params object")
+}
+
 #[derive(Default, Serialize)]
 pub struct RebuildState {
     pub accounts: Vec<RebuildAccount>,

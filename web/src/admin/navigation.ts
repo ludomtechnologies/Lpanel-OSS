@@ -8,6 +8,7 @@ import { adminSections } from './routes'
 
 const icons = {
   home: LayoutDashboard,
+  monitoring: Activity,
   clients: Users,
   orders: ClipboardList,
   plans: Package,
@@ -36,7 +37,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 export const groups = [
   group('Workspace', ['home', 'clients', 'accounts', 'sites', 'databases']),
   group('Commerce', ['orders', 'plans', 'license']),
-  group('Operations', ['tools', 'updates', 'settings', 'audit-log', 'jobs']),
+  group('Operations', ['monitoring', 'tools', 'updates', 'settings', 'audit-log', 'jobs']),
 ]
 
 export const actions: Command[] = [

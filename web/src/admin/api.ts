@@ -44,6 +44,24 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
     },
+    async monitoringServers(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/servers', { signal }))
+    },
+    async metricHistory(server: string, window: '1h' | '24h' | '7d' | '30d', metric: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/servers/{server}', {
+        params: { path: { server }, query: { window, metric } }, signal,
+      }))
+    },
+    async uptimeReport(month: string, before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/uptime', {
+        params: { query: { month, before_id: before } }, signal,
+      }))
+    },
+    async uptimeIncidents(target: string, before: number | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/uptime/{target}/incidents', {
+        params: { path: { target }, query: { before } }, signal,
+      }))
+    },
     async serviceStatus(service: string, signal: AbortSignal) {
       try {
         return responseData(await api.GET('/api/admin/system/services/{service}', { params: { path: { service } }, signal }))

@@ -42,4 +42,7 @@ const clientAuthRoutes = [
   },
 ] satisfies RouteRecordRaw[]
 
-export const clientPanelRoutes = [...clientRoutes, ...clientAuthRoutes]
+export const clientPanelRoutes: RouteRecordRaw[] = [
+  ...clientRoutes, ...clientAuthRoutes,
+  { path: '/sites/uptime', name: 'site-uptime', component: () => import('./views/UptimeView.vue'), meta: { label: 'Site uptime' } },
+]

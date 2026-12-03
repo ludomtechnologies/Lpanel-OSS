@@ -55,6 +55,7 @@ SUBJECTS = {
     "order_rejected": "Your Lpanel order was rejected",
     "disk_quota_exceeded": "Lpanel account over disk quota",
     "disk_quota_recovered": "Lpanel account back within disk quota",
+    "monitoring_threshold": "Lpanel server resource alert",
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
 SIGNUP_QUEUE_LIMIT = 100

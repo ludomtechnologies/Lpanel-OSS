@@ -47,7 +47,7 @@ fn distro_name(release: &str) -> Option<&str> {
     Some(value.trim_matches(['"', '\'']))
 }
 
-fn load_averages(load: &str) -> Option<[f64; 3]> {
+pub(crate) fn load_averages(load: &str) -> Option<[f64; 3]> {
     let mut values = load.split_whitespace();
     Some([
         values.next()?.parse().ok()?,
@@ -57,15 +57,19 @@ fn load_averages(load: &str) -> Option<[f64; 3]> {
 }
 
 fn memory_usage(memory: &str) -> Option<Value> {
-    let bytes = |field| {
-        let line = memory.lines().find_map(|line| line.strip_prefix(field))?;
-        line.split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(1024)
-    };
-    Some(capacity(bytes("MemTotal:")?, bytes("MemAvailable:")?))
+    Some(capacity(
+        memory_bytes(memory, "MemTotal:")?,
+        memory_bytes(memory, "MemAvailable:")?,
+    ))
+}
+
+pub(crate) fn memory_bytes(memory: &str, field: &str) -> Option<u64> {
+    let line = memory.lines().find_map(|line| line.strip_prefix(field))?;
+    line.split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
 }
 
 fn capacity(total: u64, available: u64) -> Value {

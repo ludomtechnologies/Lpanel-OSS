@@ -9,6 +9,7 @@ pub use database::{
 };
 pub mod fs_root;
 mod license;
+mod monitoring;
 mod operations;
 mod phpmyadmin;
 mod pki;
@@ -69,6 +70,7 @@ pub async fn serve_with_recovery(
     let installs = tokio::spawn(async move { appinstall::retry_pending(&installs).await });
     let workers = ops.clone();
     let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
+    let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -78,6 +80,7 @@ pub async fn serve_with_recovery(
     retry.abort();
     installs.abort();
     workers.abort();
+    metrics.abort();
     result
 }
 

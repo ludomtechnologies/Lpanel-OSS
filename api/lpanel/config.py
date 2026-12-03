@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_BRAND_NAME = "Lpanel Hosting"
@@ -41,3 +41,4 @@ class Settings(BaseSettings):
     license_token_file: Path = Path("/etc/lpanel/license.token")
     license_dev: str = "0"
     node_pki: Path = Path("/etc/lpanel/pki")
+    monitoring_alert_percent: int = Field(default=90, ge=5, le=100)

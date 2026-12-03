@@ -266,19 +266,51 @@ impl FsRoot {
     }
 
     pub(crate) fn root_disk_space(&self) -> io::Result<(u64, u64)> {
-        let stats = fstatvfs(self.root.as_ref())?;
-        Ok((
+        let [total, available, _, _] = self.mount_usage("/")?;
+        Ok((total, available))
+    }
+
+    pub(crate) fn mount_usage(&self, mount: &str) -> io::Result<[u64; 4]> {
+        let stats = if mount == "/" {
+            fstatvfs(self.root.as_ref())?
+        } else {
+            let path = Path::new(mount)
+                .strip_prefix("/")
+                .map_err(io::Error::other)?;
+            let how = OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+            let directory = openat2(self.root.as_ref(), path, how)?;
+            fstatvfs(&directory)?
+        };
+        Ok([
             stats.blocks().saturating_mul(stats.fragment_size()),
             stats
                 .blocks_available()
                 .saturating_mul(stats.fragment_size()),
-        ))
+            stats.files(),
+            stats.files_available(),
+        ])
     }
 
     pub(crate) fn open_trusted_file(&self, path: &Path, forbidden_mode: u32) -> io::Result<File> {
         let path = file_path(path)?;
-        let target = self.target(&path)?;
-        Self::open_trusted_file_at(&target.directory, &target.name, forbidden_mode)
+        let parent = path.parent().ok_or_else(not_regular)?;
+        let name = path.file_name().ok_or_else(not_regular)?;
+        // Resolve the whole parent at once. A rebuild can inspect certificates
+        // and app manifests for tens of thousands of sites under the same root.
+        let how = OpenHow::new()
+            .flags(DIRECTORY)
+            .resolve(ResolveFlag::RESOLVE_IN_ROOT | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let directory = match openat2(self.root.as_ref(), parent, how) {
+            Ok(directory) => File::from(directory),
+            // Keep the component walk for older kernels, long paths, and
+            // callers that rely on its error for a symlinked parent.
+            Err(Errno::ENOSYS | Errno::ENAMETOOLONG | Errno::ELOOP) => self.directory(parent)?,
+            Err(error) => return Err(error.into()),
+        };
+        check_directory(&directory, 0o022)?;
+        Self::open_trusted_file_at(&directory, name, forbidden_mode)
     }
 
     /// Open a file in an already verified directory, without resolving its parents again.
