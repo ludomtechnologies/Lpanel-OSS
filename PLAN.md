@@ -342,6 +342,7 @@ Added in M12–M17:
 
 - [x] **T8.6 Redesign the admin and client panels**
   Apply a shared accessible design system, responsive navigation, theming and updated dashboards using existing API routes. Preserve the public landing app and verify the builds with the installed CSP.
+  - [x] Polish the dashboard and client overview, add keyboard-accessible theme controls and persistent table density, and align the sidebar and page headers.
 
 ## M9 — Release and install hardening
 

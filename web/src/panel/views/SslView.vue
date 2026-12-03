@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -42,17 +43,16 @@ function issue(site: ClientSchema['SiteView']) {
 
 <template>
   <section aria-labelledby="ssl-title">
-    <div class="client-heading">
-      <h2 id="ssl-title">SSL</h2>
-      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader title="SSL" description="Review and issue certificates for your domains." heading-id="ssl-title">
+      <button class="primary" type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+    </PageHeader>
     <p v-if="data && error" class="error" role="alert">{{ error }}</p>
     <ResourceState :pending="pending && !data" :error="data ? '' : error" @retry="refresh">
       <DataTable v-if="data?.length" label="Site certificates">
         <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">SSL status</th><th role="columnheader" scope="col">Certificate expires</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in data" :key="site.id">
-            <th role="rowheader" scope="row">{{ site.domain }}</th>
+            <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th>
             <td role="cell" data-label="SSL status"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
             <td role="cell" data-label="Certificate expires">{{ formatDate(site.certificate_expires_at) }}</td>
             <td role="cell" data-label="Actions">

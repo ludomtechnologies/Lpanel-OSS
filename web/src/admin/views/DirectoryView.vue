@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -15,12 +16,13 @@ const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
-  clients: { title: 'Clients', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
-  accounts: { title: 'Accounts', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified'] },
-  'audit-log': { title: 'Audit log', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
-  jobs: { title: 'Jobs', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
+  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
+  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified'] },
+  'audit-log': { title: 'Audit log', description: 'Review changes recorded across the panel.', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
+  jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
+const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'User ID', 'Job', 'IP address', 'Target'])
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const databaseStatus = {
   unknown: 'Awaiting complete check',
@@ -103,10 +105,9 @@ function goTo(next: string | null) {
 
 <template>
   <section>
-    <div class="section-heading">
-      <h2>{{ directory.title }}</h2>
-      <button type="button" :disabled="pending" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader :title="directory.title" :description="directory.description">
+      <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+    </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.rows.length" :label="directory.title">
         <thead role="rowgroup">
@@ -114,7 +115,7 @@ function goTo(next: string | null) {
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="row in data.rows" :key="row.id">
-            <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="directory.columns[index]">
+            <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="directory.columns[index]" :class="{ mono: monoColumns.has(directory.columns[index]) }">
               <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
                 {{ cell }}
               </RouterLink>

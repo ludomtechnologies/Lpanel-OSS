@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -99,13 +100,10 @@ function remove(database: AdminSchema['DatabaseView']) {
 
 <template>
   <section>
-    <div id="new-database" class="section-heading" tabindex="-1">
-      <h2>Databases</h2>
-      <div class="actions">
-        <button type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
-        <button class="primary" type="button" :disabled="locked || creating || !data" @click="creating = true">New database</button>
-      </div>
-    </div>
+    <PageHeader id="new-database" tabindex="-1" title="Databases" description="Store and manage databases for hosting accounts.">
+      <button type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
+      <button class="primary" type="button" :disabled="locked || creating || !data" @click="creating = true">New database</button>
+    </PageHeader>
 
     <DatabaseCredential v-if="credential" v-bind="credential" class="admin-surface admin-form"
       @copy="copyPassword" @done="credential = null" />
@@ -141,7 +139,7 @@ function remove(database: AdminSchema['DatabaseView']) {
             <th role="rowheader" scope="row">
               {{ database.name }}
               <Badge v-if="database.pending_action === 'appinstall'" tone="warning">App installation pending</Badge>
-            </th><td role="cell" data-label="User">{{ database.db_user }}</td><td role="cell" data-label="Account ID">{{ database.account_id }}</td>
+            </th><td class="mono" role="cell" data-label="User">{{ database.db_user }}</td><td class="mono" role="cell" data-label="Account ID">{{ database.account_id }}</td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${database.name}`">
                 <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"

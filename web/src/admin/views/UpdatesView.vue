@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { computed, ref, watch } from 'vue'
@@ -127,10 +128,9 @@ function resume() {
 
 <template>
   <section>
-    <div class="section-heading">
-      <h2>Updates</h2>
-      <button type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader title="Updates" description="Review available releases and update status.">
+      <button class="primary" type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
+    </PageHeader>
 
     <div v-if="progress" class="admin-banner update-progress" role="status">
       <span>{{ progress }}</span>

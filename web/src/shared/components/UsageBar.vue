@@ -1,20 +1,13 @@
 <script setup lang="ts">
-defineProps<{ label: string; used: number; limit: number; unit?: string }>()
+import { computed } from 'vue'
+
+import UsageMeter from './UsageMeter.vue'
+
+const props = defineProps<{ label: string; used: number; limit: number; unit?: string }>()
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+const detail = computed(() => `${number.format(props.used)} of ${number.format(props.limit)}${props.unit ? ` ${props.unit}` : ''} used`)
 </script>
 
 <template>
-  <div>
-    <div class="account-usage-label">
-      <strong>{{ label }}</strong><small>{{ number.format(used) }} of {{ number.format(limit) }}{{ unit ? ` ${unit}` : '' }} used</small>
-    </div>
-    <progress
-      v-if="limit > 0"
-      :value="Math.min(used, limit)"
-      :max="limit"
-      :class="{ 'over-limit': used > limit }"
-      :aria-label="`${label} usage`"
-      :aria-valuetext="`${number.format(used)} of ${number.format(limit)}${unit ? ` ${unit}` : ''} used`"
-    />
-  </div>
+  <UsageMeter :label="label" :percent="limit > 0 ? used * 100 / limit : null" :detail="detail" />
 </template>

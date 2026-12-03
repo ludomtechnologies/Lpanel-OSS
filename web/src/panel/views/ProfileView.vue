@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
@@ -99,7 +100,7 @@ function savePassword() {
 
 <template>
   <section aria-labelledby="profile-title">
-    <div class="client-heading"><h2 id="profile-title">Profile</h2></div>
+    <PageHeader title="Profile" description="Manage your personal details and password." heading-id="profile-title" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <div v-if="profile" class="client-grid">
         <form class="client-surface" @submit.prevent="saveProfile">

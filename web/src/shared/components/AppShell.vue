@@ -12,6 +12,7 @@ import AppDialog from './AppDialog.vue'
 import BrandMark from './BrandMark.vue'
 import CommandPalette from './CommandPalette.vue'
 import SidebarNav from './SidebarNav.vue'
+import SidebarWorkspace from './SidebarWorkspace.vue'
 import ThemeControl from './ThemeControl.vue'
 import ToastRegion from './ToastRegion.vue'
 import TopBar from './TopBar.vue'
@@ -31,6 +32,7 @@ const loggedIn = computed(() => Boolean(session.user))
 const authPage = computed(() => !loggedIn.value || route.name === 'login' || route.meta.public === true)
 const title = computed(() => String(route.meta.label ?? (route.name === 'job' ? 'Job progress' : route.name === 'login' ? 'Sign in' : props.title)))
 const area = computed(() => api.role === 'admin' ? 'Administration' : 'Client panel')
+const roleLabel = computed(() => api.role === 'admin' ? 'Administrator' : 'Client')
 const userName = computed(() => session.user?.name || session.user?.email || '')
 const { collapsed, toggleSidebar } = useSidebarPreference(() => session.user ? `${api.role}.${session.user.id}` : null)
 const commands = computed(() => [...props.groups.flatMap(({ items }) => items), ...props.actions])
@@ -117,8 +119,9 @@ async function signOut() {
       >
         <PanelLeftOpen v-if="collapsed" :size="18" aria-hidden="true" />
         <PanelLeftClose v-else :size="18" aria-hidden="true" />
-        <span v-if="!collapsed">Collapse sidebar</span>
+        <span class="collapse-label">Collapse sidebar</span>
       </button>
+      <SidebarWorkspace :name="userName" :role="roleLabel" />
     </aside>
 
     <TopBar
@@ -151,6 +154,7 @@ async function signOut() {
         <BrandMark /><span class="brand-copy"><strong>Lpanel</strong><small>{{ area }}</small></span>
       </RouterLink>
       <SidebarNav :groups="groups" @navigate="drawerOpen = false" />
+      <SidebarWorkspace :name="userName" :role="roleLabel" />
     </AppDialog>
 
     <CommandPalette v-if="commandOpen" :commands="commands" @select="runCommand" @close="commandOpen = false" />

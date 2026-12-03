@@ -3,6 +3,9 @@ import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
 type ThemePreference = 'light' | 'dark' | 'system'
 const themeKey = 'lpanel.theme'
 const darkQuery = '(prefers-color-scheme: dark)'
+type TableDensity = 'comfortable' | 'compact'
+const densityKey = 'lpanel.table-density'
+const tableDensity = ref<TableDensity>()
 
 function readPreference(key: string) {
   if (!globalThis.document) return null
@@ -79,4 +82,15 @@ export function useSidebarPreference(userKey: () => string | null) {
   }
 
   return { collapsed, toggleSidebar }
+}
+
+export function useTableDensity() {
+  tableDensity.value ??= readPreference(densityKey) === 'compact' ? 'compact' : 'comfortable'
+  return computed({
+    get: () => tableDensity.value ?? 'comfortable',
+    set(value: TableDensity) {
+      tableDensity.value = value
+      writePreference(densityKey, value)
+    },
+  })
 }

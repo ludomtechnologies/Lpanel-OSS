@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
@@ -41,12 +42,11 @@ function copyKey() {
 
 <template>
   <section>
-    <div class="section-heading">
-      <h2>License</h2>
+    <PageHeader title="License" description="Review this server’s license status and check for changes.">
       <button class="primary" type="button" :disabled="check.busy.value" @click="checkNow">
         {{ check.busy.value ? 'Checking…' : 'Check now' }}
       </button>
-    </div>
+    </PageHeader>
     <div class="admin-surface">
       <ResourceState :pending="pending && !license" :error="license ? '' : error" @retry="refresh">
         <template v-if="license">

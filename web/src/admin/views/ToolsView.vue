@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
@@ -59,7 +60,7 @@ function changeAutoUpdate(event: globalThis.Event) {
 
 <template>
   <section>
-    <div class="section-heading"><h2>Tools</h2></div>
+    <PageHeader title="Tools" description="Install and maintain the tools available to hosting clients." />
     <section class="admin-surface" aria-labelledby="phpmyadmin-heading">
       <h3 id="phpmyadmin-heading">phpMyAdmin</h3>
       <ResourceState :pending="pending" :error="error" @retry="refresh">

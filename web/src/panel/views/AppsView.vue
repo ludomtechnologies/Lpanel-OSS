@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref } from 'vue'
 
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -21,7 +22,7 @@ const active = computed(() => data.value?.accounts.some(
 
 <template>
   <section aria-labelledby="apps-title">
-    <div class="client-heading"><h2 id="apps-title">Installed apps</h2></div>
+    <PageHeader title="Installed apps" description="View and manage apps installed on your sites." heading-id="apps-title" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="selected">
         <div class="client-surface client-form site-picker">

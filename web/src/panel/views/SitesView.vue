@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -96,10 +97,9 @@ function remove(site: ClientSchema['SiteView']) {
 
 <template>
   <section aria-labelledby="sites-title">
-    <div class="client-heading">
-      <h2 id="sites-title">Sites</h2>
-      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
+      <button class="primary" type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+    </PageHeader>
     <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form v-if="available.length" id="add-site" class="client-surface client-form" tabindex="-1" @submit.prevent="create">
@@ -132,15 +132,16 @@ function remove(site: ClientSchema['SiteView']) {
         </fieldset>
       </form>
       <DataTable v-if="data?.sites.length" label="Sites">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in data.sites" :key="site.id">
             <th role="rowheader" scope="row">
-              {{ site.domain }}
+              <span class="mono">{{ site.domain }}</span>
               <Badge v-if="site.pending_action" tone="warning">{{ pendingLabels[site.pending_action] }}</Badge>
             </th>
             <td role="cell" data-label="Account">{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
-            <td role="cell" data-label="PHP">{{ site.php_version }}</td><td role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <td role="cell" data-label="PHP">{{ site.php_version }}</td><td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <td role="cell" data-label="SSL"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
             <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${site.domain}`">
               <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
                 type="button" :disabled="busy" :aria-label="`Change PHP for ${site.domain}`" @click="editPhp(site)">Change PHP</button>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
@@ -58,7 +59,7 @@ async function reloadSettings() {
 
 <template>
   <section>
-    <div class="section-heading"><h2>Settings</h2></div>
+    <PageHeader title="Settings" description="Configure branding, signups, email, and quick apps." />
     <div class="dashboard-grid">
       <section id="branding" class="admin-surface">
         <h3>Landing site</h3>

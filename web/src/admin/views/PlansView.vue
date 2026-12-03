@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -173,13 +174,10 @@ function saveOrder() {
 
 <template>
   <section>
-    <div id="new-plan" class="section-heading" tabindex="-1">
-      <h2>Plans</h2>
-      <div class="actions">
-        <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
-        <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">New plan</button>
-      </div>
-    </div>
+    <PageHeader id="new-plan" tabindex="-1" title="Plans" description="Manage plan limits, pricing, and public availability.">
+      <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
+      <button class="primary" type="button" :disabled="locked || !data || pending || dirty" @click="edit()">New plan</button>
+    </PageHeader>
 
     <form v-if="editing" class="admin-surface admin-form" @submit.prevent="save">
       <h3>{{ editing.original ? 'Edit plan' : 'New plan' }}</h3>

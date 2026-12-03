@@ -61,8 +61,11 @@ export function useAction() {
   return { busy, run }
 }
 
-export function formatDate(value: string | null) {
-  if (!value) return '—'
+export function panelDate(value: string) {
   // The panel database stores UTC. Its older rows carry no timezone suffix.
-  return new Date(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : `${value}Z`).toLocaleString()
+  return new Date(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : `${value}Z`)
+}
+
+export function formatDate(value: string | null) {
+  return value ? panelDate(value).toLocaleString() : '—'
 }

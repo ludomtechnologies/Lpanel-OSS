@@ -12,13 +12,52 @@
 }
 .client-details dt { color: var(--muted); }
 .client-details dd { margin: 0; overflow-wrap: anywhere; }
-.account-usage { display: grid; gap: var(--space-3); }
-.account-usage > div { display: grid; gap: var(--space-1); }
-.account-usage-label { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 var(--space-3); }
-.account-usage small { color: var(--muted); }
+.overview-accounts { display: grid; gap: var(--space-5); }
+.overview-account { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; gap: var(--space-4); }
+.account-usage { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4) var(--space-5); }
 .account-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-2); margin-bottom: var(--space-4); }
 .account-card-header p { margin: var(--space-1) 0 0; color: var(--muted); }
-.overview-actions { margin-bottom: var(--space-5); }
+.account-usage-card .client-details {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-4);
+  margin-block: var(--space-5) 0;
+  font-size: var(--text-sm);
+}
+.overview-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin-bottom: var(--space-5); }
+.quick-action {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-3);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  font-weight: 640;
+  text-decoration: none;
+  transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+.quick-action > svg { margin-inline-start: auto; color: var(--link); flex: none; }
+.quick-action:hover { background: var(--subtle); border-color: color-mix(in srgb, var(--link) 30%, var(--border)); transform: translateY(-2px); }
+.hosting-plan-card { background: radial-gradient(ellipse at top right, var(--accent-bg), transparent 70%), var(--surface); }
+.hosting-plan-card .account-card-header { align-items: center; }
+.hosting-plan-name { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-bottom: var(--space-2); }
+.hosting-plan-name > strong { font-size: 1.65rem; line-height: 1.15; letter-spacing: -.04em; overflow-wrap: anywhere; }
+.hosting-plan-card p { color: var(--muted); }
+.hosting-plan-card .hosting-plan-name:last-child { margin-bottom: 0; }
+
+@media (max-width: 700px) {
+  .overview-account { grid-template-columns: minmax(0, 1fr); }
+  .quick-action { align-items: flex-start; flex-direction: column; gap: var(--space-2); font-size: var(--text-sm); line-height: 1.3; }
+  .quick-action > svg { display: none; }
+  .account-usage { gap: var(--space-3); }
+}
+
+@media (max-width: 359px) {
+  .account-usage { grid-template-columns: minmax(0, 1fr); }
+}
 .client-surface .client-heading { margin-bottom: var(--space-3); }
 .client-surface .client-heading h3 { margin: 0; }
 .client-surface .client-heading p { margin: 0; }

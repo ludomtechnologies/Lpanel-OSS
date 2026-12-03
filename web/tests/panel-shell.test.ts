@@ -91,24 +91,23 @@ afterEach(() => vi.unstubAllGlobals())
 test('theme selection persists and System responds to OS changes', async () => {
   const { prefs, media, document } = browser()
   const { root } = await mount()
-  const [select] = root.findAll('select')
-
-  async function setTheme(value: string) {
-    for (const option of select.options) option.selected = option.props.value === value
-    select.dispatchEvent(new Event('change'))
+  async function setTheme(label: string) {
+    button(root, label).click()
     await nextTick()
+    expect(button(root, label).props['aria-pressed']).toBe(true)
   }
 
   expect(document.documentElement.dataset.theme).toBe('dark')
-  await setTheme('light')
+  expect(button(root, 'System').props['aria-pressed']).toBe(true)
+  await setTheme('Light')
   expect(prefs.get('lpanel.theme')).toBe('light')
   expect(document.documentElement.dataset.theme).toBe('light')
   media.dispatchEvent(new Event('change'))
   expect(document.documentElement.dataset.theme).toBe('light')
 
-  await setTheme('dark')
+  await setTheme('Dark')
   expect(document.documentElement.dataset.theme).toBe('dark')
-  await setTheme('system')
+  await setTheme('System')
   expect(prefs.get('lpanel.theme')).toBe('system')
   media.matches = false
   media.dispatchEvent(new Event('change'))
@@ -116,10 +115,10 @@ test('theme selection persists and System responds to OS changes', async () => {
   media.matches = true
   media.dispatchEvent(new Event('change'))
   expect(document.documentElement.dataset.theme).toBe('dark')
-  await setTheme('light')
+  await setTheme('Light')
   const reloaded = await mount()
-  const [reloadedSelect] = reloaded.root.findAll('select')
-  expect(reloadedSelect.options[reloadedSelect.selectedIndex]?.props.value).toBe('light')
+  expect(button(reloaded.root, 'Light').props['aria-pressed']).toBe(true)
+  expect(button(reloaded.root, 'System').props['aria-pressed']).toBe(false)
 })
 
 test('the early theme script applies stored and system preferences without waiting for Vue', () => {

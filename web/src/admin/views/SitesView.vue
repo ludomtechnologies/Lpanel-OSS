@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { RefreshCw } from '@lucide/vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
@@ -60,10 +62,9 @@ function issue(site: AdminSchema['AdminSiteView']) {
 
 <template>
   <section>
-    <div class="section-heading">
-      <h2>Sites</h2>
-      <button type="button" :disabled="busy || pending || !!editing" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader title="Sites" description="Manage hosted domains, PHP versions, and SSL certificates.">
+      <button class="primary" type="button" :disabled="busy || pending || !!editing" @click="refresh"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+    </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
       SSL issuance queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
     </p>
@@ -93,8 +94,8 @@ function issue(site: AdminSchema['AdminSiteView']) {
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in data" :key="site.id">
-            <th role="rowheader" scope="row">{{ site.domain }}</th><td role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
-            <td role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th><td class="mono" role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
+            <td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
             <td role="cell" data-label="SSL">
               <Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge>
               <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>

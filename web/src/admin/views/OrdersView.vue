@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
@@ -86,10 +87,9 @@ function submit() {
 
 <template>
   <section>
-    <div class="section-heading">
-      <h2>Orders</h2>
-      <button type="button" :disabled="busy || pending || !!decision" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader title="Orders" description="Review and process hosting orders and plan upgrades.">
+      <button class="primary" type="button" :disabled="busy || pending || !!decision" @click="refresh">Refresh</button>
+    </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
       {{ job.message }} <RouterLink :to="{ name: 'job', params: { id: job.id } }">View job #{{ job.id }}</RouterLink>
     </p>
@@ -121,8 +121,8 @@ function submit() {
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="order in data.items" :key="order.id">
-            <th role="rowheader" scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
-            <td role="cell" data-label="Client ID">{{ order.user_id }}</td>
+            <th role="rowheader" scope="row"><span class="mono">{{ target(order) }}</span> <span v-if="order.upgrade_account_id">(upgrade)</span></th>
+            <td class="mono" role="cell" data-label="Client ID">{{ order.user_id }}</td>
             <td role="cell" data-label="Plan">{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
             <td role="cell" data-label="Received">{{ formatDate(order.created_at) }}</td>
             <td role="cell" data-label="Status">

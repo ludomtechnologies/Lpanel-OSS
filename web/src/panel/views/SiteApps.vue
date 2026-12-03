@@ -68,7 +68,7 @@ function login(app: ClientSchema['InstalledApp']) {
       <tbody role="rowgroup">
         <tr role="row" v-for="app in data" :key="app.path">
           <th role="rowheader" scope="row">{{ appLabels[app.app] }}</th>
-          <td role="cell" data-label="Path">{{ app.path }}</td>
+          <td class="mono" role="cell" data-label="Path">{{ app.path }}</td>
           <td role="cell" data-label="Version">{{ app.version ?? 'Unknown' }}</td>
           <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${appLabels[app.app]}`">
             <button type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
@@ -61,10 +62,9 @@ function submit() {
 
 <template>
   <section aria-labelledby="upgrade-title">
-    <div class="client-heading">
-      <h2 id="upgrade-title">{{ replacement ? 'Hosting order' : 'Upgrade plan' }}</h2>
-      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
-    </div>
+    <PageHeader :title="replacement ? 'Hosting order' : 'Upgrade plan'" :description="replacement ? 'Choose a plan and domain for your hosting order.' : 'Compare available plans and request an upgrade.'" heading-id="upgrade-title">
+      <button class="primary" type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+    </PageHeader>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <form v-if="data?.accounts.length || replacement" class="client-surface client-form" @submit.prevent="submit">
         <fieldset :disabled="busy">

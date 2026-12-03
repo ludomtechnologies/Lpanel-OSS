@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PageHeader from '../../shared/components/PageHeader.vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import Badge from '../../shared/components/StatusPill.vue'
@@ -115,10 +116,9 @@ function refreshDatabases() {
 
 <template>
   <section aria-labelledby="databases-title">
-    <div class="client-heading">
-      <h2 id="databases-title">Databases</h2>
-      <button type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
-    </div>
+    <PageHeader title="Databases" description="Create and manage databases for your hosting accounts." heading-id="databases-title">
+      <button class="primary" type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
+    </PageHeader>
     <DatabaseCredential v-if="credential" v-bind="credential" class="client-surface client-form"
       @copy="copyPassword" @done="credential = null" />
     <ResourceState v-if="!credential" :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
@@ -151,8 +151,8 @@ function refreshDatabases() {
               {{ database.name }}
               <Badge v-if="database.pending_action" tone="warning">{{ pendingLabels[database.pending_action] }}</Badge>
               <Badge v-if="database.password_reset_required && !database.pending_action" tone="warning">Password reset required</Badge>
-            </th><td role="cell" data-label="User">{{ database.db_user }}</td>
-            <td role="cell" data-label="Account">{{ database.account_username }}</td>
+            </th><td class="mono" role="cell" data-label="User">{{ database.db_user }}</td>
+            <td class="mono" role="cell" data-label="Account">{{ database.account_username }}</td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${database.name}`">
                 <button type="button" :disabled="locked || !database.phpmyadmin_available"
