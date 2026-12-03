@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
+from lpanel.routers import guard
 from lpanel.routers.auth import (
     NewPassword,
     UserView,
@@ -22,6 +23,7 @@ router.include_router(orders.router)
 router.include_router(wordpress.router)
 router.include_router(appinstall.router)
 router.include_router(apps.router)
+router.include_router(guard.client_router)
 
 
 class ClientProfileView(BaseModel):

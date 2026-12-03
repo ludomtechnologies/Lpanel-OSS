@@ -1,0 +1,534 @@
+import asyncio
+from collections.abc import Iterator
+from contextlib import AsyncExitStack, contextmanager
+from datetime import timedelta
+from threading import get_ident
+
+from conftest import FakeAgent
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient
+from pytest import MonkeyPatch
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_client_api import ORIGIN, headers
+from test_client_api import app as client_app
+
+from lpanel.agent import AgentClient
+from lpanel.db import write_transaction
+from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail
+from lpanel.routers import guard as guard_routes
+from lpanel.routers.dependencies import CSRF_HEADER
+from lpanel.services import guard, mailer
+from lpanel.services.auth import utcnow
+
+app = client_app
+
+ADMIN = "https://admin.example.test"
+FINDING_ID = "a" * 32
+FINDING_PATH = "/home/alice/public/inert<&>.php"
+
+
+def page() -> dict:
+    return {
+        "items": [
+            {
+                "id": FINDING_ID,
+                "account": "alice",
+                "path": FINDING_PATH,
+                "uid": 1011,
+                "gid": 1011,
+                "mode": "0644",
+                "size": 64,
+                "sha256": "b" * 64,
+                "detections": [{"rule": "yara:inert_test", "severity": "high"}],
+                "severity": "high",
+                "detected_at": 1234567890,
+                "status": "quarantined",
+            }
+        ],
+        "next_before": None,
+        "allow_list": [],
+    }
+
+
+def test_guard_rejects_wrong_host_role_csrf_and_cross_account(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    alice = TestClient(app, base_url=ORIGIN, headers=headers())
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    assert alice.get("/api/admin/guard/accounts").status_code == 403
+    assert admin.get("/api/client/guard/accounts").status_code == 403
+    assert alice.get("/api/client/guard/accounts").json()["items"] == [
+        {"id": "1", "username": "alice"}
+    ]
+    assert admin.get("/api/admin/guard/accounts").json()["items"] == [
+        {"id": "1", "username": "alice"},
+        {"id": "2", "username": "bob"},
+    ]
+    assert alice.get("/api/client/guard/accounts/2/findings").status_code == 404
+    assert alice.post("/api/client/guard/accounts/2/scan").status_code == 404
+    assert (
+        alice.post(
+            "/api/client/guard/accounts/2/actions",
+            json={"id": FINDING_ID, "action": "restore"},
+        ).status_code
+        == 404
+    )
+    assert (
+        alice.post(
+            "/api/client/guard/accounts/1/scan", headers={CSRF_HEADER: "wrong"}
+        ).status_code
+        == 403
+    )
+    assert not fake_agent.calls
+    with Session(app.state.db) as db:
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action.like("guard.%"))) is None
+        )
+
+
+def test_guard_lists_own_findings_and_audits_restore(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    async def exercise() -> None:
+        transport = ASGITransport(app=app)
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers()
+            ) as client,
+        ):
+            fake_agent.queue_result(page())
+            response = await client.get("/api/client/guard/accounts/1/findings")
+            assert response.status_code == 200, response.text
+            assert response.json()["items"][0]["path"] == FINDING_PATH
+            assert response.headers["cache-control"] == "no-store"
+            fake_agent.queue_error("conflict", "The re-scan found a match.")
+            action = {"id": FINDING_ID, "action": "restore"}
+            response = await client.post(
+                "/api/client/guard/accounts/1/actions", json=action
+            )
+            assert response.status_code == 409
+            fake_agent.queue_result({**page()["items"][0], "status": "restored"})
+            response = await client.post(
+                "/api/client/guard/accounts/1/actions", json=action
+            )
+            assert response.status_code == 204
+            response = await client.post(
+                "/api/client/guard/accounts/1/actions",
+                json={**action, "path": "/home/bob"},
+            )
+            assert response.status_code == 422
+
+    asyncio.run(exercise())
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("guard.list", {"user": "alice", "account_id": 1, "before": None}),
+        ("guard.restore", {"user": "alice", "account_id": 1, "id": FINDING_ID}),
+        ("guard.restore", {"user": "alice", "account_id": 1, "id": FINDING_ID}),
+    ]
+    with Session(app.state.db) as db:
+        entries = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action.like("guard.restore%"))
+            .order_by(AuditLog.id)
+        ).all()
+        assert [row.action for row in entries] == [
+            "guard.restore.requested",
+            "guard.restore.requested",
+            "guard.restore",
+        ]
+        assert all(row.user_id == 1 for row in entries)
+        assert [row.details for row in entries] == [
+            {"account_id": 1},
+            {"account_id": 1},
+            {"account_id": 1, "path": FINDING_PATH, "status": "restored"},
+        ]
+
+
+def test_guard_http_limits_isolate_clients_and_reserve_admin_remediation(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Account(id=3, owner_user_id=1, plan_id=1, username="alice2"))
+
+    async def exercise() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_page() -> dict:
+            entered.set()
+            await release.wait()
+            return {"ok": True, "result": page()}
+
+        url = "/api/client/guard/accounts/1"
+        action = {"id": FINDING_ID, "action": "restore"}
+        transport = ASGITransport(app=app)
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers()
+            ) as alice,
+            AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers("bob")
+            ) as bob,
+            AsyncClient(
+                transport=transport, base_url=ADMIN, headers=headers("admin")
+            ) as admin,
+        ):
+            fake_agent.queue_response(delayed_page())
+            pending = asyncio.create_task(alice.get(f"{url}/findings"))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                response = await alice.get(f"{url}/findings")
+                assert response.status_code == 503
+                assert response.headers["retry-after"] == "1"
+                assert (
+                    await alice.post(f"{url}/actions", json=action)
+                ).status_code == 503
+                assert (
+                    await alice.get("/api/client/guard/accounts/3/findings")
+                ).status_code == 503
+                assert len(fake_agent.calls) == 1
+                fake_agent.queue_result({**page(), "items": []})
+                assert (
+                    await bob.get("/api/client/guard/accounts/2/findings")
+                ).status_code == 200
+                async with AsyncExitStack() as stack:
+                    limits = app.state.guard_request_limits
+                    for tenant in range(100, 100 + guard.HTTP_RPC_LIMIT - 1):
+                        await stack.enter_async_context(limits.slot(tenant))
+                    assert (
+                        await bob.get("/api/client/guard/accounts/2/findings")
+                    ).status_code == 503
+                    fake_agent.queue_result(
+                        {**page()["items"][0], "status": "restored"}
+                    )
+                    response = await admin.post(
+                        "/api/admin/guard/accounts/1/actions", json=action
+                    )
+                    assert response.status_code == 204, response.text
+            finally:
+                release.set()
+                response = await pending
+            assert response.status_code == 200
+            fake_agent.queue_result(page())
+            assert (await alice.get(f"{url}/findings")).status_code == 200
+
+    asyncio.run(exercise())
+
+
+def test_guard_recovery_is_admin_only_and_audits_the_recovered_path(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    recovered = (
+        "/home/alice/.lpanel-guard-recovery-0123456789abcdef0123456789abcdef/entry"
+    )
+
+    async def exercise() -> None:
+        transport = ASGITransport(app=app)
+        action = {"id": FINDING_ID, "action": "recover"}
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=transport, base_url=ORIGIN, headers=headers()
+            ) as alice,
+            AsyncClient(
+                transport=transport, base_url=ADMIN, headers=headers("admin")
+            ) as admin,
+        ):
+            response = await alice.post(
+                "/api/client/guard/accounts/1/actions", json=action
+            )
+            assert response.status_code == 403
+            assert not fake_agent.calls
+            fake_agent.queue_result(
+                {
+                    **page()["items"][0],
+                    "status": "recovered",
+                    "recovered_path": recovered,
+                }
+            )
+            response = await admin.post(
+                "/api/admin/guard/accounts/1/actions", json=action
+            )
+            assert response.status_code == 204, response.text
+            assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+                ("guard.recover", {"user": "alice", "account_id": 1, "id": FINDING_ID})
+            ]
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        rows = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action.like("guard.recover%"))
+            .order_by(AuditLog.id)
+        ).all()
+        assert [(row.action, row.user_id) for row in rows] == [
+            ("guard.recover.requested", 3),
+            ("guard.recover", 3),
+        ]
+        assert rows[1].details["recovered_path"] == recovered
+
+
+def test_guard_action_keeps_health_responsive_during_both_audit_writes(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch
+) -> None:
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        write_started: asyncio.Queue[None] = asyncio.Queue()
+        agent_entered = asyncio.Event()
+        reply = asyncio.Event()
+
+        @contextmanager
+        def observe_write(db: Session) -> Iterator[None]:
+            assert get_ident() != loop_thread
+            loop.call_soon_threadsafe(write_started.put_nowait, None)
+            with write_transaction(db):
+                yield
+
+        async def restore() -> dict:
+            agent_entered.set()
+            await reply.wait()
+            return {"ok": True, "result": {**page()["items"][0], "status": "restored"}}
+
+        monkeypatch.setattr(guard_routes, "write_transaction", observe_write)
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as client,
+        ):
+            fake_agent.queue_response(restore())
+
+            async def assert_responsive() -> None:
+                await asyncio.wait_for(write_started.get(), 5)
+                assert not pending.done()
+                assert (
+                    await asyncio.wait_for(client.get("/api/health"), 2)
+                ).status_code == 200
+                assert not pending.done()
+
+            with Session(app.state.db) as writer, write_transaction(writer):
+                pending = asyncio.create_task(
+                    client.post(
+                        "/api/client/guard/accounts/1/actions",
+                        json={"id": FINDING_ID, "action": "restore"},
+                    )
+                )
+                await assert_responsive()
+
+            await asyncio.wait_for(agent_entered.wait(), 5)
+            with Session(app.state.db) as writer, write_transaction(writer):
+                reply.set()
+                await assert_responsive()
+
+            assert (await asyncio.wait_for(pending, 5)).status_code == 204
+
+    asyncio.run(exercise())
+
+
+def test_guard_scan_job_deduplicates_path_alerts(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    path = "/api/client/guard/accounts/1/scan"
+    first = client.post(path)
+    assert first.status_code == 202
+    assert client.post(path).json()["id"] == first.json()["id"]
+
+    async def exercise() -> None:
+        with Session(app.state.db) as db:
+            job = db.get(Job, int(first.json()["id"]))
+            assert job is not None
+            db.expunge(job)
+        async with fake_agent.serve():
+            agent = AgentClient(fake_agent.socket_path)
+            for _ in range(2):
+                fake_agent.queue_result(
+                    {
+                        "complete": False,
+                        "scanned": 5,
+                        "skipped": 1,
+                        "errors": 0,
+                        "clamav": "unavailable",
+                    }
+                )
+                fake_agent.queue_result(
+                    {
+                        "complete": True,
+                        "scanned": 7,
+                        "skipped": 1,
+                        "errors": 0,
+                        "clamav": "unavailable",
+                    }
+                )
+                fake_agent.queue_result(page())
+                result = await guard.run_scan(
+                    app.state.db, agent, "operator@example.test", job
+                )
+                assert result.error is None
+                assert result.result == {
+                    "scanned": 7,
+                    "skipped": 1,
+                    "errors": 0,
+                    "clamav": "unavailable",
+                }
+        assert (
+            fake_agent.calls[0]["params"]["scan_id"]
+            == fake_agent.calls[1]["params"]["scan_id"]
+        )
+        assert fake_agent.calls[0]["params"]["quarantine"] == ["high"]
+        assert fake_agent.calls[0]["params"]["start"] is True
+        assert fake_agent.calls[1]["params"]["start"] is False
+        assert all(call["params"]["account_id"] == 1 for call in fake_agent.calls)
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db, db.begin():
+        job = db.get(Job, int(first.json()["id"]))
+        assert job is not None
+        job.status = "ok"
+        emails = db.scalars(
+            select(OutboxEmail).where(OutboxEmail.template == "guard_findings")
+        ).all()
+        assert {email.to for email in emails} == {
+            "alice@example.test",
+            "operator@example.test",
+        }
+        assert len(emails) == 2
+        assert db.get(GuardAlert, FINDING_ID) is not None
+        message = mailer._render(
+            app.state.settings,
+            emails[0],
+            mailer.mailbox_address("test@example.test", "Sender"),
+        )
+        text = message.get_body(preferencelist=("plain",))
+        html = message.get_body(preferencelist=("html",))
+        assert text is not None and FINDING_PATH in text.get_content()
+        assert (
+            html is not None
+            and "/home/alice/public/inert&lt;&amp;&gt;.php" in html.get_content()
+        )
+    assert client.post(path).status_code == 429
+
+
+def test_guard_scan_time_slice_resumes_same_job_and_reports_later_findings(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guard, "SCAN_SLICE_SECONDS", 0)
+    response = TestClient(app, base_url=ORIGIN, headers=headers()).post(
+        "/api/client/guard/accounts/1/scan"
+    )
+    assert response.status_code == 202
+    job_id = int(response.json()["id"])
+
+    async def exercise() -> None:
+        with Session(app.state.db) as db:
+            job = db.get(Job, job_id)
+            assert job is not None
+            db.expunge(job)
+        partial = {
+            "complete": False,
+            "scanned": 256,
+            "skipped": 1,
+            "errors": 0,
+            "clamav": "active",
+        }
+        async with fake_agent.serve():
+            agent = AgentClient(fake_agent.socket_path)
+            fake_agent.queue_result(partial)
+            fake_agent.queue_result(
+                {"items": [], "next_before": None, "allow_list": []}
+            )
+            first = await guard.run_scan(
+                app.state.db, agent, "operator@example.test", job
+            )
+            assert first.reconcile and first.error is None
+            fake_agent.queue_result({**partial, "scanned": 520})
+            fake_agent.queue_result(
+                {"items": [], "next_before": None, "allow_list": []}
+            )
+            assert (
+                await guard.resume_scan(
+                    app.state.db, agent, "operator@example.test", job
+                )
+                is None
+            )
+            fake_agent.queue_result({**partial, "complete": True, "scanned": 600})
+            fake_agent.queue_result(page())
+            final = await guard.resume_scan(
+                app.state.db, agent, "operator@example.test", job
+            )
+            assert (
+                final is not None and final.error is None and final.result is not None
+            )
+            assert final.result["scanned"] == 600
+        scans = [
+            call["params"] for call in fake_agent.calls if call["op"] == guard.SCAN
+        ]
+        assert [call["start"] for call in scans] == [True, False, False]
+        assert len({call["scan_id"] for call in scans}) == 1
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.get(GuardAlert, FINDING_ID) is not None
+
+
+def test_guard_scheduler_retries_failed_scans_before_next_day(app: FastAPI) -> None:
+    guard.queue_scheduled(app.state.db)
+    now = utcnow()
+    with Session(app.state.db) as db, db.begin():
+        alice, bob = db.scalars(
+            select(Job).where(Job.kind == guard.SCAN).order_by(Job.account_id)
+        ).all()
+        alice.status = "failed"
+        alice.finished_at = now
+        bob.status = "ok"
+        bob.finished_at = now - timedelta(hours=2)
+    guard.queue_scheduled(app.state.db)
+    with Session(app.state.db) as db, db.begin():
+        jobs = db.scalars(
+            select(Job).where(Job.kind == guard.SCAN).order_by(Job.id)
+        ).all()
+        assert len(jobs) == 2
+        jobs[0].finished_at = now - timedelta(hours=2)
+    guard.queue_scheduled(app.state.db)
+    with Session(app.state.db) as db:
+        queued = db.scalars(
+            select(Job).where(Job.kind == guard.SCAN, Job.status == "queued")
+        ).all()
+        assert [job.account_id for job in queued] == [1]
+
+
+def test_guard_schedules_each_due_account_and_saves_policy(app: FastAPI) -> None:
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    url = "/api/admin/guard/policy"
+    assert admin.get(url).json() == {
+        "scheduled": True,
+        "quarantine": ["high"],
+        "retention_days": 30,
+    }
+    guard.queue_scheduled(app.state.db)
+    guard.queue_scheduled(app.state.db)
+    with Session(app.state.db) as db, db.begin():
+        jobs = db.scalars(select(Job).where(Job.kind == guard.SCAN)).all()
+        assert [job.account_id for job in jobs] == [1, 2]
+        for job in jobs:
+            job.status = "ok"
+            job.created_at = utcnow() - timedelta(days=2)
+    assert (
+        admin.put(
+            url,
+            json={"scheduled": False, "quarantine": ["medium"], "retention_days": 2},
+        ).status_code
+        == 200
+    )
+    saved = guard.queue_scheduled(app.state.db)
+    assert saved.quarantine == ["medium"] and saved.retention_days == 2
+    with Session(app.state.db) as db:
+        assert len(db.scalars(select(Job).where(Job.kind == guard.SCAN)).all()) == 2
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "guard.policy"))
+            is not None
+        )

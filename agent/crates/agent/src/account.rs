@@ -249,6 +249,7 @@ impl AccountOperation<'_> {
             {
                 return Err(conflict("username or account home already exists"));
             }
+            crate::guard::forget_account(fs, user).map_err(fs_error)?;
             Account {
                 disk_mb,
                 state: State::Creating,
@@ -671,6 +672,7 @@ async fn finish_deletion(
     let (sql, home) = tokio::join!(sql, home);
     sql?;
     home?;
+    crate::guard::forget_account(&ops.fs, user).map_err(fs_error)?;
     ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
 }
@@ -721,6 +723,15 @@ impl Account {
 
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
     decode_account(fs.open_trusted_file(path, 0o7077))
+}
+
+pub(crate) fn guard_owner(fs: &FsRoot, user: &str) -> Result<Owner, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    match account.state {
+        State::Ready { owner, .. } if !account.deletion_pending() => Ok(owner),
+        _ => Err(account_not_found()),
+    }
 }
 
 fn decode_account(file: io::Result<File>) -> Result<Option<Account>, ResponseError> {

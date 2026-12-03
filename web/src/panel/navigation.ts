@@ -9,6 +9,7 @@ const icons = {
   apps: Boxes,
   databases: Database,
   ssl: ShieldCheck,
+  guard: ShieldCheck,
   profile: UserRound,
   upgrade: ArrowUpCircle,
 }
@@ -16,11 +17,11 @@ const icons = {
 export const groups: NavigationGroup[] = [
   {
     label: 'Workspace',
-    items: clientRoutes.slice(0, 5).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.slice(0, 6).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
   {
     label: 'Account',
-    items: clientRoutes.slice(5).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.slice(6).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
 ]
 

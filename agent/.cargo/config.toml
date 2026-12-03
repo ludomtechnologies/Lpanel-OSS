@@ -1,0 +1,6 @@
+[env]
+# Guard's rules do not import any crypto modules. Keep the musl build static.
+YARA_CRYPTO_LIB = { value = "disable", force = true }
+# YARA ships x86_64 bindings. Generate the arm64 musl bindings against
+# the headers from musl-dev on the native release runner.
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl = "-isystem /usr/include/aarch64-linux-musl"

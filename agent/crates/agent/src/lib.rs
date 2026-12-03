@@ -8,6 +8,7 @@ pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
 pub mod fs_root;
+mod guard;
 mod license;
 mod operations;
 mod phpmyadmin;

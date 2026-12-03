@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, phpmyadmin, pki, rebuild, site,
+    guard, license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -54,6 +54,8 @@ pub(crate) struct Operations {
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
+    pub(crate) guard: Arc<Mutex<guard::Scanner>>,
+    pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -167,6 +169,78 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("account.delete", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Delete, params, deadline))
     }),
+    ("guard.scan", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Scan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.list", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::List,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.quarantine", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Quarantine,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.restore", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Restore,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.recover", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Recover,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.delete", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.allow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Allow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.unallow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Unallow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.prune", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Prune,
+            params,
+            deadline,
+        ))
+    }),
     ("site.create", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
     }),
@@ -277,6 +351,8 @@ impl Operations {
             database_service: Arc::default(),
             license_refresh: Arc::default(),
             joomla_checksums: Arc::default(),
+            guard: Arc::default(),
+            guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

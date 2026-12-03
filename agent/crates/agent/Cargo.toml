@@ -30,6 +30,12 @@ x509-parser = "0.18"
 zeroize = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+yara = { version = "0.32.0", default-features = false, features = ["bundled-4_5_5", "ndebug", "vendored", "yara-static"] }
+
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+yara = { version = "0.32.0", default-features = false, features = ["bindgen", "ndebug", "vendored", "yara-static"] }
+
 [dev-dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
