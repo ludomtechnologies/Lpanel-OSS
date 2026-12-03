@@ -5,7 +5,8 @@ import { createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { createPanelApi, panelApiKey, type PanelRole } from './api/panel'
 import { createPanelRouter } from './router'
 import { useSessionStore } from './session'
-import './styles.css'
+import './panel.css'
+import './shell.css'
 
 export function mountPanel(root: Component, login: Component, role: PanelRole, sections?: RouteRecordRaw[], jobView?: Component) {
   const app = createApp(root)

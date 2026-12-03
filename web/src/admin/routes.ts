@@ -14,7 +14,7 @@ export const adminSections = [
   { path: '/settings', name: 'settings', meta: { label: 'Settings' }, component: () => import('./views/SettingsView.vue') },
   { path: '/audit-log', name: 'audit-log', meta: { label: 'Audit log' }, props: { section: 'audit-log' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/jobs', name: 'jobs', meta: { label: 'Jobs' }, props: { section: 'jobs' }, component: () => import('./views/DirectoryView.vue') },
-] satisfies RouteRecordRaw[]
+] as const satisfies readonly RouteRecordRaw[]
 
 export const adminRoutes = [
   ...adminSections,

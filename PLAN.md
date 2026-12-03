@@ -340,6 +340,9 @@ Added in M12–M17:
   The landing confirmation and client verification pages link to the client panel form for requesting a fresh verification email.
   *Done when:* landing API calls are typed from the generated client, no landing generation-only declarations remain, and an API contract test fails if a route the web uses disappears.
 
+- [x] **T8.6 Redesign the admin and client panels**
+  Apply a shared accessible design system, responsive navigation, theming and updated dashboards using existing API routes. Preserve the public landing app and verify the builds with the installed CSP.
+
 ## M9 — Release and install hardening
 
 - [x] **T9.1 First green release**

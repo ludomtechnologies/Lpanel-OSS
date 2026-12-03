@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Card from '../../shared/components/PanelCard.vue'
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
@@ -82,7 +83,7 @@ async function submit() {
 </script>
 
 <template>
-  <section class="card" aria-labelledby="email-link-title">
+  <Card aria-labelledby="email-link-title">
     <h2 id="email-link-title">{{ title }}</h2>
     <p v-if="sent" role="status">If the address belongs to an administrator, a reset link will be sent.</p>
     <form v-else-if="requesting || token" method="post" @submit.prevent="submit">
@@ -100,5 +101,5 @@ async function submit() {
     <p v-else role="alert">Open the link from your email to continue.</p>
     <p v-if="resetting"><RouterLink :to="{ name: 'forgot-password' }" replace>Request a new reset link</RouterLink></p>
     <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
-  </section>
+  </Card>
 </template>

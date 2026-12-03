@@ -1,19 +1,11 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router'
-
-import PanelShell from '../shared/components/PanelShell.vue'
-import { clientRoutes } from './routes'
+import AppShell from '../shared/components/AppShell.vue'
+import { actions, groups } from './navigation'
 import './styles.css'
 </script>
 
 <template>
   <div class="client-panel">
-    <PanelShell title="Lpanel Client Panel">
-      <template #navigation>
-        <RouterLink v-for="{ name, meta } in clientRoutes" :key="name" :to="{ name }">
-          {{ meta.label }}
-        </RouterLink>
-      </template>
-    </PanelShell>
+    <AppShell title="Lpanel Client Panel" :groups="groups" :actions="actions" />
   </div>
 </template>

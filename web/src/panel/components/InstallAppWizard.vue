@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
+import Card from '../../shared/components/PanelCard.vue'
 import JobProgress from '../../shared/components/JobProgress.vue'
 import { usePasswordCredential } from '../../shared/databaseCredential'
 import { appLabels } from '../../shared/quick-apps'
@@ -66,7 +67,7 @@ function submit() {
 </script>
 
 <template>
-  <section class="client-surface client-form" aria-labelledby="install-app-title">
+  <Card class="client-form" aria-labelledby="install-app-title">
     <h3 id="install-app-title" ref="title" tabindex="-1">Install app on {{ site.domain }}</h3>
 
     <div v-if="!jobId && !app">
@@ -136,5 +137,5 @@ function submit() {
         <button type="button" @click="emit('close')">Close</button>
       </div>
     </template>
-  </section>
+  </Card>
 </template>

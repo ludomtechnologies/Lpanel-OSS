@@ -1,8 +1,14 @@
 <script setup lang="ts">
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
+import { useConfirmation } from '../../shared/confirmation'
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref } from 'vue'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
 import { usePhpMyAdmin } from '../../shared/phpmyadmin'
 import { useAction, useResource } from '../../shared/resource'
@@ -16,6 +22,7 @@ const pendingLabels: Record<NonNullable<Database['pending_action']>, string> = {
   delete: 'Deletion pending',
   set_password: 'Password reset pending',
 }
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useClientApi()
 const session = useSessionStore()
 const toast = useToasts()
@@ -58,9 +65,18 @@ function canResetPassword(database: Database) {
     && accounts.data.value?.some(({ id, status }) => id === database.account_id && status === 'active')
 }
 
+function requestResetPassword(database: Database) {
+  if (pending.value || locked.value || !canResetPassword(database)) return
+  confirmation.value = {
+    title: 'Reset password',
+    message: `Reset the password for ${database.db_user}? Applications using the current password will need the new one.`,
+    action: 'Reset password',
+    run: () => resetPassword(database),
+  }
+}
+
 function resetPassword(database: Database) {
-  if (pending.value || locked.value || !canResetPassword(database)
-    || !globalThis.confirm(`Reset the password for ${database.db_user}? Applications using the current password will need the new one.`)) return
+  if (pending.value || locked.value || !canResetPassword(database)) return
   void runGenerate(async (signal) => {
     const { password } = await api.resetDatabasePassword(database.id, signal)
     if (signal.aborted) return
@@ -69,8 +85,19 @@ function resetPassword(database: Database) {
   }, 'Could not reset the database password.', false)
 }
 
+function requestRemove(database: Database) {
+  if (pending.value || locked.value || database.pending_action === 'appinstall') return
+  confirmation.value = {
+    title: 'Delete database',
+    message: `Permanently delete ${database.name} and its data?`,
+    action: 'Delete database',
+    danger: true,
+    run: () => remove(database),
+  }
+}
+
 function remove(database: Database) {
-  if (pending.value || locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Permanently delete ${database.name} and its data?`)) return
+  if (pending.value || locked.value || database.pending_action === 'appinstall') return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id, signal)
     if (signal.aborted) return
@@ -95,7 +122,7 @@ function refreshDatabases() {
     <DatabaseCredential v-if="credential" v-bind="credential" class="client-surface client-form"
       @copy="copyPassword" @done="credential = null" />
     <ResourceState v-if="!credential" :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
-      <form v-if="available.length" class="client-surface client-form" @submit.prevent="create">
+      <form v-if="available.length" id="add-database" class="client-surface client-form" tabindex="-1" @submit.prevent="create">
         <h3>Add a database</h3>
         <fieldset :disabled="locked">
           <label class="field">Account
@@ -112,35 +139,42 @@ function refreshDatabases() {
           <button class="primary" type="submit" :disabled="!account">Create database</button>
         </fieldset>
       </form>
-      <p v-else class="client-surface">No active account has room for another database.</p>
+      <EmptyState v-else title="No active account has room for another database." />
     </ResourceState>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.length" class="client-table">
-        <table aria-label="Databases">
-          <thead><tr><th scope="col">Database</th><th scope="col">User</th><th scope="col">Account</th><th scope="col">Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="database in data" :key="database.id">
-              <th scope="row">
-                {{ database.name }}
-                <small v-if="database.pending_action">{{ pendingLabels[database.pending_action] }}</small>
-                <small v-if="database.password_reset_required && !database.pending_action">Password reset required</small>
-              </th><td>{{ database.db_user }}</td>
-              <td>{{ database.account_username }}</td>
-              <td>
-                <div class="actions">
-                  <button type="button" :disabled="locked || !database.phpmyadmin_available"
-                    :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
-                  <button type="button" :disabled="locked || !canResetPassword(database)"
-                    :aria-label="`Reset password for ${database.name}`" @click="resetPassword(database)">Reset password</button>
-                  <button type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="remove(database)">Delete</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="client-surface">You have no databases yet.</p>
+      <DataTable v-if="data?.length" label="Databases">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Database</th><th role="columnheader" scope="col">User</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="database in data" :key="database.id">
+            <th role="rowheader" scope="row">
+              {{ database.name }}
+              <Badge v-if="database.pending_action" tone="warning">{{ pendingLabels[database.pending_action] }}</Badge>
+              <Badge v-if="database.password_reset_required && !database.pending_action" tone="warning">Password reset required</Badge>
+            </th><td role="cell" data-label="User">{{ database.db_user }}</td>
+            <td role="cell" data-label="Account">{{ database.account_username }}</td>
+            <td role="cell" data-label="Actions">
+              <RowActions :label="`Actions for ${database.name}`">
+                <button type="button" :disabled="locked || !database.phpmyadmin_available"
+                  :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
+                <button type="button" :disabled="locked || !canResetPassword(database)"
+                  :aria-label="`Reset password for ${database.name}`" @click="requestResetPassword(database)">Reset password</button>
+                <button type="button" :disabled="locked || database.pending_action === 'appinstall'" :aria-label="`Delete ${database.name}`" @click="requestRemove(database)">Delete</button>
+              </RowActions>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="You have no databases yet." />
     </ResourceState>
+    <ConfirmDialog
+      v-if="confirmation"
+      :title="confirmation.title"
+      :message="confirmation.message"
+      :action="confirmation.action"
+      :danger="confirmation.danger"
+      @close="closeConfirmation"
+      @confirm="confirmAction"
+    />
   </section>
 </template>

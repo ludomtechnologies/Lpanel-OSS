@@ -9,7 +9,7 @@ import LoginView from '../src/admin/LoginView.vue'
 import DatabasesView from '../src/admin/views/DatabasesView.vue'
 import ClientDatabasesView from '../src/panel/views/DatabasesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
-import PanelShell from '../src/shared/components/PanelShell.vue'
+import AppShell from '../src/shared/components/AppShell.vue'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -31,7 +31,7 @@ test.each(['admin', 'client'] as const)('the %s database list disables controls 
     }
     throw new Error(`Unexpected request: ${request.method} ${path}`)
   })
-  const app = renderer.createApp({ render: () => h(PanelShell, { title: 'Lpanel' }) })
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
   const pinia = createPinia()
   const api = createPanelApi(role, `https://${role}.example.test`)
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
@@ -54,7 +54,6 @@ test.each([
 ])('database password %s blocks navigation and sign-out until acknowledged', async (action, endpoint) => {
   const windowEvents = new EventTarget()
   vi.stubGlobal('window', windowEvents)
-  vi.stubGlobal('confirm', () => true)
   const unload = () => {
     const event = new Event('beforeunload', { cancelable: true })
     Object.defineProperty(event, 'returnValue', { writable: true })
@@ -81,7 +80,7 @@ test.each([
     throw new Error(`Unexpected request: ${request.method} ${path}`)
   })
 
-  const app = renderer.createApp({ render: () => h(PanelShell, { title: 'Lpanel Admin' }) })
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel Admin' }) })
   const pinia = createPinia()
   const api = createPanelApi('admin', 'https://admin.example.test')
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
@@ -100,7 +99,7 @@ test.each([
   if (action === 'creation') {
     root.button('New database').click()
     await nextTick()
-    const [select] = root.findAll('select')
+    const [select] = root.findAll('form')[0].findAll('select')
     select.options[1].selected = true
     select.dispatchEvent(new Event('change'))
     for (const input of root.findAll('input')) {
@@ -117,6 +116,8 @@ test.each([
     navigation = router.push('/')
     await vi.waitFor(() => expect(requests.filter(({ url }) => url.endsWith('/api/admin/me'))).toHaveLength(2))
     root.button('Reset password').click()
+    await nextTick()
+    root.findAll('dialog')[0].button('Reset password').click()
   }
 
   const mutation = () => requests.find(({ method, url }) => method === 'POST' && url.endsWith(endpoint))

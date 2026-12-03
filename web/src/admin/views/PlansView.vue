@@ -1,16 +1,23 @@
 <script setup lang="ts">
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
+import { useConfirmation } from '../../shared/confirmation'
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { splitLines, useAction, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
 type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
 
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.plans, 'Could not load plans.')
@@ -91,8 +98,19 @@ function save() {
   }, 'Could not save the plan.')
 }
 
+function requestRemove(plan: Plan) {
+  if (locked.value || dirty.value) return
+  confirmation.value = {
+    title: 'Delete plan',
+    message: `Delete the plan "${plan.name}"?`,
+    action: 'Delete plan',
+    danger: true,
+    run: () => remove(plan),
+  }
+}
+
 function remove(plan: Plan) {
-  if (!globalThis.confirm(`Delete the plan "${plan.name}"?`)) return
+  if (locked.value || dirty.value) return
   void run(async (signal) => {
     await api.deletePlan(plan.id)
     if (signal.aborted) return
@@ -155,7 +173,7 @@ function saveOrder() {
 
 <template>
   <section>
-    <div class="section-heading">
+    <div id="new-plan" class="section-heading" tabindex="-1">
       <h2>Plans</h2>
       <div class="actions">
         <button type="button" :disabled="locked || pending || dirty" @click="refresh">Refresh</button>
@@ -210,46 +228,53 @@ function saveOrder() {
     </div>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="plans.length" class="table-scroll">
-        <table aria-label="Plans">
-          <thead>
-            <tr>
-              <th scope="col">Order</th><th scope="col">Plan</th><th scope="col">Price</th>
-              <th scope="col">Visibility</th><th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(plan, index) in plans" :key="plan.id" :class="{ dragging: dragging === plan.id }"
-              @dragover="dragging !== null && $event.preventDefault()" @drop.prevent="drop(index)">
-              <td>
-                <div class="actions reorder">
-                  <span
-                    v-if="plans.length > 1"
-                    :draggable="!locked"
-                    class="drag-handle"
-                    title="Drag to reorder"
-                    aria-hidden="true"
-                    @dragstart="startDrag($event, plan.id)"
-                    @dragend="dragging = null"
-                  >⠿</span>
-                  <button type="button" :disabled="locked || index === 0" :aria-label="`Move ${plan.name} up`" @click="move(index, index - 1)">↑</button>
-                  <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="`Move ${plan.name} down`" @click="move(index, index + 1)">↓</button>
-                </div>
-              </td>
-              <th scope="row">{{ plan.name }} <small>{{ plan.slug }}</small></th>
-              <td>{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</td>
-              <td>{{ plan.is_public ? 'Published' : 'Private' }}</td>
-              <td>
-                <div class="actions">
-                  <button type="button" :disabled="locked || dirty" @click="edit(plan)">Edit</button>
-                  <button type="button" :disabled="locked || dirty" @click="remove(plan)">Delete</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="admin-empty">No plans.</p>
+      <DataTable v-if="plans.length" label="Plans">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Order</th><th role="columnheader" scope="col">Plan</th><th role="columnheader" scope="col">Price</th>
+            <th role="columnheader" scope="col">Visibility</th><th role="columnheader" scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="(plan, index) in plans" :key="plan.id" :class="{ dragging: dragging === plan.id }"
+            @dragover="dragging !== null && $event.preventDefault()" @drop.prevent="drop(index)">
+            <td role="cell" data-label="Order">
+              <div class="actions reorder">
+                <span
+                  v-if="plans.length > 1"
+                  :draggable="!locked"
+                  class="drag-handle"
+                  title="Drag to reorder"
+                  aria-hidden="true"
+                  @dragstart="startDrag($event, plan.id)"
+                  @dragend="dragging = null"
+                >⠿</span>
+                <button type="button" :disabled="locked || index === 0" :aria-label="`Move ${plan.name} up`" @click="move(index, index - 1)">↑</button>
+                <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="`Move ${plan.name} down`" @click="move(index, index + 1)">↓</button>
+              </div>
+            </td>
+            <th role="rowheader" scope="row">{{ plan.name }} <small>{{ plan.slug }}</small></th>
+            <td role="cell" data-label="Price">{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</td>
+            <td role="cell" data-label="Visibility"><Badge :tone="plan.is_public ? 'success' : undefined">{{ plan.is_public ? 'Published' : 'Private' }}</Badge></td>
+            <td role="cell" data-label="Actions">
+              <RowActions :label="`Actions for ${plan.name}`">
+                <button type="button" :disabled="locked || dirty" @click="edit(plan)">Edit</button>
+                <button type="button" :disabled="locked || dirty" @click="requestRemove(plan)">Delete</button>
+              </RowActions>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="No plans." />
     </ResourceState>
+    <ConfirmDialog
+      v-if="confirmation"
+      :title="confirmation.title"
+      :message="confirmation.message"
+      :action="confirmation.action"
+      :danger="confirmation.danger"
+      @close="closeConfirmation"
+      @confirm="confirmAction"
+    />
   </section>
 </template>

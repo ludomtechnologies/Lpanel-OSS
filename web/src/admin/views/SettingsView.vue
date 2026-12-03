@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
@@ -69,7 +69,7 @@ async function reloadSettings() {
                 <input v-model.trim="brandName" required maxlength="100">
               </label>
               <label class="field">Logo URL
-                <input v-model.trim="logoUrl" type="url" placeholder="https://">
+                <input v-model.trim="logoUrl" type="url">
               </label>
               <label class="actions">
                 <input v-model="signupsOpen" type="checkbox" role="switch">
@@ -85,7 +85,7 @@ async function reloadSettings() {
           <button v-if="stale && !pending" type="button" @click="reloadSettings">Reload settings</button>
         </ResourceState>
       </section>
-      <section v-if="settings" id="smtp" class="admin-surface">
+      <section v-if="settings" id="smtp" tabindex="-1" class="admin-surface">
         <h3>SMTP sender</h3>
         <p>{{ settings.smtp_sender ?? 'No sender configured.' }}</p>
         <p>Set <code>LPANEL_SMTP_FROM</code> in <code>/etc/lpanel/lpanel.conf</code> and restart <code>lpanel-api</code> to change the sender.</p>

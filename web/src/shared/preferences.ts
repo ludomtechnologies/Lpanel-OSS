@@ -1,0 +1,82 @@
+import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+
+type ThemePreference = 'light' | 'dark' | 'system'
+const themeKey = 'lpanel.theme'
+const darkQuery = '(prefers-color-scheme: dark)'
+
+function readPreference(key: string) {
+  if (!globalThis.document) return null
+  try {
+    return globalThis.localStorage?.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writePreference(key: string, value: string) {
+  try {
+    globalThis.localStorage?.setItem(key, value)
+  } catch {
+    // Preferences still work for this visit when storage is unavailable.
+  }
+}
+
+function themePreference(value: string | null | undefined): ThemePreference {
+  return value === 'light' || value === 'dark' ? value : 'system'
+}
+
+export function useTheme() {
+  const preference = ref(themePreference(readPreference(themeKey)))
+  const media = globalThis.matchMedia?.(darkQuery)
+  const root = globalThis.document?.documentElement
+
+  function applyTheme() {
+    if (!root) return
+    root.dataset.theme = preference.value === 'system'
+      ? (media?.matches ? 'dark' : 'light')
+      : preference.value
+  }
+
+  function syncTheme(event: StorageEvent) {
+    if (event.key === themeKey || event.key === null) {
+      preference.value = themePreference(readPreference(themeKey))
+    }
+  }
+
+  watch(preference, applyTheme)
+  onMounted(() => {
+    applyTheme()
+    media?.addEventListener('change', applyTheme)
+    globalThis.addEventListener?.('storage', syncTheme)
+  })
+  onScopeDispose(() => {
+    media?.removeEventListener('change', applyTheme)
+    globalThis.removeEventListener?.('storage', syncTheme)
+  })
+  return computed({
+    get: () => preference.value,
+    set(value: ThemePreference) {
+      preference.value = value
+      writePreference(themeKey, value)
+    },
+  })
+}
+
+export function useSidebarPreference(userKey: () => string | null) {
+  const collapsed = ref(false)
+  const storageKey = () => {
+    const user = userKey()
+    return user === null ? null : `lpanel.sidebar.${user}`
+  }
+  watch(storageKey, (key) => {
+    collapsed.value = key !== null && readPreference(key) === 'collapsed'
+  }, { immediate: true })
+
+  function toggleSidebar() {
+    collapsed.value = !collapsed.value
+    const key = storageKey()
+    if (key !== null) writePreference(key, collapsed.value ? 'collapsed' : 'expanded')
+  }
+
+  return { collapsed, toggleSidebar }
+}

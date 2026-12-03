@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { ref } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
 import JobProgress from '../../shared/components/JobProgress.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { appLabels } from '../../shared/quick-apps'
 import { useAction, useResource } from '../../shared/resource'
 import { useClientApi, type ClientSchema } from '../api'
@@ -60,23 +63,21 @@ function login(app: ClientSchema['InstalledApp']) {
     <button type="button" :disabled="pending || busy" @click="refresh">Refresh apps</button>
   </div>
   <ResourceState :pending="pending" :error="error" @retry="refresh">
-    <div v-if="data?.length" class="client-table">
-      <table aria-label="Installed apps">
-        <thead><tr><th scope="col">App</th><th scope="col">Path</th><th scope="col">Version</th><th scope="col">Actions</th></tr></thead>
-        <tbody>
-          <tr v-for="app in data" :key="app.path">
-            <th scope="row">{{ appLabels[app.app] }}</th>
-            <td>{{ app.path }}</td>
-            <td>{{ app.version ?? 'Unknown' }}</td>
-            <td><div class="actions">
-              <button type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>
-              <button type="button" :disabled="busy || !active || !site.ssl_enabled" @click="login(app)">Log in as admin</button>
-            </div></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p v-else class="client-surface">This site has no installed apps.</p>
+    <DataTable v-if="data?.length" label="Installed apps">
+      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Path</th><th role="columnheader" scope="col">Version</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row" v-for="app in data" :key="app.path">
+          <th role="rowheader" scope="row">{{ appLabels[app.app] }}</th>
+          <td role="cell" data-label="Path">{{ app.path }}</td>
+          <td role="cell" data-label="Version">{{ app.version ?? 'Unknown' }}</td>
+          <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${appLabels[app.app]}`">
+            <button type="button" :disabled="busy || updating || !active" @click="update(app)">Update</button>
+            <button type="button" :disabled="busy || !active || !site.ssl_enabled" @click="login(app)">Log in as admin</button>
+          </RowActions></td>
+        </tr>
+      </tbody>
+    </DataTable>
+    <EmptyState v-else title="This site has no installed apps." />
   </ResourceState>
   <p v-if="loginFallback" role="status">
     {{ loginFallback.note }} <a :href="loginFallback.url">Open site</a>

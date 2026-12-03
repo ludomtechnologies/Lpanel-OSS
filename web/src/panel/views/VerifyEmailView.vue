@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Card from '../../shared/components/PanelCard.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
@@ -114,7 +115,7 @@ async function verify() {
 </script>
 
 <template>
-  <section class="card" aria-labelledby="verify-email-title">
+  <Card aria-labelledby="verify-email-title">
     <h2 id="verify-email-title">{{ orderOnly ? 'Confirm your hosting order' : 'Verify your email' }}</h2>
     <p v-if="orderOnly && confirmed" role="status">Your order was confirmed and is awaiting review.</p>
     <p v-else-if="reviewing" role="status">Loading signup details…</p>
@@ -142,5 +143,5 @@ async function verify() {
       <RouterLink :to="{ name: 'request-verification' }" replace>Request a verification email</RouterLink>
     </p>
     <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
-  </section>
+  </Card>
 </template>

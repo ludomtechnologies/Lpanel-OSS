@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi } from '../api'
 import { formatDate, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()
@@ -23,6 +26,15 @@ const databaseStatus = {
   unknown: 'Awaiting complete check',
   within_quota: 'Within quota',
   over_quota: 'Over quota',
+}
+
+function statusTone(value: string | number | null) {
+  switch (value) {
+    case 'active': case 'ok': case 'Within quota': return 'success'
+    case 'disabled': case 'suspended': case 'failed': case 'Over quota': return 'danger'
+    case 'deleting': case 'queued': case 'Awaiting check': case 'Awaiting complete check': return 'warning'
+    case 'running': return 'info'
+  }
 }
 
 const { data, pending, error, refresh } = useResource(async (signal) => {
@@ -96,24 +108,26 @@ function goTo(next: string | null) {
       <button type="button" :disabled="pending" @click="refresh">Refresh</button>
     </div>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.rows.length" class="table-scroll">
-        <table :aria-label="directory.title">
-          <thead>
-            <tr><th v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in data.rows" :key="row.id">
-              <td v-for="(cell, index) in row.cells" :key="index">
-                <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
-                  {{ cell }}
-                </RouterLink>
-                <template v-else>{{ cell ?? '—' }}</template>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="admin-empty">No results.</p>
+      <DataTable v-if="data?.rows.length" :label="directory.title">
+        <thead role="rowgroup">
+          <tr role="row"><th role="columnheader" v-for="column in directory.columns" :key="column" scope="col">{{ column }}</th></tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="row in data.rows" :key="row.id">
+            <td role="cell" v-for="(cell, index) in row.cells" :key="index" :data-label="directory.columns[index]">
+              <RouterLink v-if="section === 'jobs' && index === 0" :to="{ name: 'job', params: { id: row.id } }">
+                {{ cell }}
+              </RouterLink>
+              <Badge
+                v-else-if="directory.columns[index] === 'Status' || directory.columns[index] === 'Quota status'"
+                :tone="statusTone(cell)"
+              >{{ cell ?? '—' }}</Badge>
+              <template v-else>{{ cell ?? '—' }}</template>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="No results." />
     </ResourceState>
     <nav v-if="pages.length > 1 || data?.next != null" class="actions pagination" aria-label="List pages">
       <button type="button" :disabled="pending || pages.length === 1" @click="goTo(null)">Previous</button>

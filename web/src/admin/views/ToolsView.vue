@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 import { usePanelApi } from '../../shared/api/panel'
 import JobProgress from '../../shared/components/JobProgress.vue'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAdminApi } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
 
@@ -72,7 +72,7 @@ function changeAutoUpdate(event: globalThis.Event) {
           <p v-if="data.check_failed" role="status">The phpMyAdmin version feed could not be checked.</p>
           <p>
             <label>
-              <input type="checkbox" :checked="data.auto_update" :disabled="controlsDisabled" @change="changeAutoUpdate">
+              <input type="checkbox" role="switch" :checked="data.auto_update" :disabled="controlsDisabled" @change="changeAutoUpdate">
               Auto-update phpMyAdmin (patch releases only)
             </label>
           </p>

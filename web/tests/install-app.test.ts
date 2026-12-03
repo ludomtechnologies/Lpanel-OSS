@@ -9,7 +9,7 @@ import LoginView from '../src/panel/LoginView.vue'
 import JobView from '../src/panel/views/JobView.vue'
 import SitesView from '../src/panel/views/SitesView.vue'
 import { createPanelApi, panelApiKey, type Job } from '../src/shared/api/panel'
-import PanelShell from '../src/shared/components/PanelShell.vue'
+import AppShell from '../src/shared/components/AppShell.vue'
 import { createPanelRouter } from '../src/shared/router'
 import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
@@ -55,7 +55,7 @@ async function mountSites(password: string | null) {
     { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
     { path: '/sites', name: 'sites', component: SitesView },
   ])
-  const app = renderer.createApp({ render: () => h(PanelShell, { title: 'Lpanel' }) })
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push('/sites')
   const root = new TestNode('root')
@@ -104,7 +104,7 @@ test('the client can recover the password from the installation job details', as
   const pinia = createPinia()
   const api = createPanelApi('client', 'https://panel.example.test')
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), undefined, JobView)
-  const app = renderer.createApp({ render: () => h(PanelShell, { title: 'Lpanel' }) })
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
   app.provide(panelApiKey, api).use(pinia).use(router)
   await router.push('/jobs/42')
   const root = new TestNode('root')
@@ -171,7 +171,7 @@ test('shows Laravel rollback while running and the failure after cleanup', async
     .mockResolvedValueOnce(job('failed', 'rollback_complete', 0, 'The app installation could not be completed.'))
   vi.useFakeTimers()
 
-  const [select] = root.findAll('select')
+  const [select] = root.findAll('main')[0].findAll('select')
   expect(select.options.map((option) => option.content)).toEqual(['WordPress', 'Laravel'])
   const laravel = select.options.find((option) => option.content === 'Laravel')
   expect(laravel).toBeDefined()

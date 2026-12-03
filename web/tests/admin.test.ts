@@ -665,7 +665,6 @@ test.each([
   const attemptId = 'a'.repeat(32)
   const status = { ...baseline, state, message: 'Restored release could not be verified.' }
   const result = { current_version: baseline.current, status, manual_status: { ...status, attempt_id: attemptId } }
-  vi.stubGlobal('confirm', () => true)
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json({ current_version: baseline.current, status: baseline, manual_status: null }))
     .mockResolvedValueOnce(Response.json({ status: 'ok', version: baseline.current }))
@@ -682,6 +681,8 @@ test.each([
   await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
 
   root.button('Update now').click()
+  await nextTick()
+  root.findAll('dialog')[0].button('Confirm update').click()
 
   await vi.waitFor(() => expect(root.content).toContain(expected))
   expect(root.findAll('progress')).toHaveLength(0)
@@ -717,7 +718,6 @@ test('a stopped manual update without a result leaves Check now and Reconnect av
   const attemptId = 'a'.repeat(32)
   const initial = { current_version: baseline.current, status: baseline, manual_status: null, updater_running: false }
   const interrupted = { ...initial, status: updating }
-  vi.stubGlobal('confirm', () => true)
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json(initial))
     .mockResolvedValueOnce(Response.json({ status: 'ok', version: baseline.current }))
@@ -733,6 +733,8 @@ test('a stopped manual update without a result leaves Check now and Reconnect av
 
   await vi.waitFor(() => expect(root.button('Update now').props.disabled).toBe(false))
   root.button('Update now').click()
+  await nextTick()
+  root.findAll('dialog')[0].button('Confirm update').click()
   await vi.waitFor(() => expect(root.button('Reconnect').props.disabled).toBe(false))
   expect(root.content).toContain('The update result could not be confirmed yet.')
   expect(root.button('Check now').props.disabled).toBe(false)

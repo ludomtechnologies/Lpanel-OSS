@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
+import { useConfirmation } from '../../shared/confirmation'
 import { computed, ref, watch } from 'vue'
 
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { boundedRequest, waitForUpdate } from '../update'
 
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource((signal) => boundedRequest(signal, api.updates), 'Could not load update status.')
@@ -76,9 +79,19 @@ async function reconnect(signal: globalThis.AbortSignal) {
   await refresh()
 }
 
+function requestApply() {
+  if (!canApply.value) return
+  confirmation.value = {
+    title: 'Update Lpanel',
+    message: 'Update Lpanel now? The panel may be briefly unavailable.',
+    action: 'Confirm update',
+    run: () => apply(),
+  }
+}
+
 function apply() {
   const baseline = data.value
-  if (!baseline || !canApply.value || !globalThis.confirm('Update Lpanel now? The panel may be briefly unavailable.')) return
+  if (!baseline || !canApply.value) return
 
   void run(async (signal) => {
     watching.value = true
@@ -136,12 +149,21 @@ function resume() {
             <dt>Status</dt><dd>{{ interrupted ? 'The updater stopped before reporting a result. Check again for updates.' : status?.message || status?.state || 'Update status is unavailable.' }}</dd>
           </dl>
           <div class="actions">
-            <button type="button" :disabled="busy || pending || updateInProgress" @click="check">Check now</button>
-            <button class="primary" type="button" :disabled="busy || pending || !canApply" @click="apply">Update now</button>
+            <button id="check-updates" type="button" :disabled="busy || pending || updateInProgress" @click="check">Check now</button>
+            <button class="primary" type="button" :disabled="busy || pending || !canApply" @click="requestApply">Update now</button>
           </div>
         </template>
       </ResourceState>
       <button v-if="watchAttempt && !watching" type="button" class="form-actions" :disabled="busy" @click="resume">Reconnect</button>
     </section>
+    <ConfirmDialog
+      v-if="confirmation"
+      :title="confirmation.title"
+      :message="confirmation.message"
+      :action="confirmation.action"
+      :danger="confirmation.danger"
+      @close="closeConfirmation"
+      @confirm="confirmAction"
+    />
   </section>
 </template>

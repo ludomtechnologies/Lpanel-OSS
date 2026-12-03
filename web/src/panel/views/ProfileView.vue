@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import { ApiError } from '../../shared/api/panel'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
@@ -114,7 +114,7 @@ function savePassword() {
           </fieldset>
         </form>
         <form class="client-surface" method="post" @submit.prevent="savePassword">
-          <h3>Change password</h3>
+          <h3 id="change-password" tabindex="-1">Change password</h3>
           <fieldset :disabled="busy">
             <label class="field">Current password
               <input id="current-password" v-model="currentPassword" type="password" required autocomplete="current-password">

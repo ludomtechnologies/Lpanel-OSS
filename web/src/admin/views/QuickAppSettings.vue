@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { appLabels } from '../../shared/quick-apps'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
@@ -28,23 +28,25 @@ function save(app: AdminSchema['AppSettings']) {
 
 <template>
   <section class="admin-surface" aria-labelledby="app-settings-title">
-    <h3 id="app-settings-title">Quick apps</h3>
+    <h3 id="app-settings-title" tabindex="-1">Quick apps</h3>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <form v-for="app in drafts" :key="app.app" method="post" @submit.prevent="save(app)">
-        <fieldset :disabled="busy">
-          <legend>{{ appLabels[app.app] }}</legend>
-          <label class="actions">
-            <input v-model="app.enabled" type="checkbox" role="switch">
-            Offer {{ appLabels[app.app] }} for new installs
-          </label>
-          <label class="field">Default version
-            <input v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
-          </label>
-          <div class="form-actions">
-            <button class="primary" type="submit">Save {{ appLabels[app.app] }} settings</button>
-          </div>
-        </fieldset>
-      </form>
+      <div class="form-grid quick-app-grid">
+        <form v-for="app in drafts" :key="app.app" method="post" @submit.prevent="save(app)">
+          <fieldset :disabled="busy">
+            <legend>{{ appLabels[app.app] }}</legend>
+            <label class="actions">
+              <input v-model="app.enabled" type="checkbox" role="switch">
+              Offer {{ appLabels[app.app] }} for new installs
+            </label>
+            <label class="field">Default version
+              <input v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
+            </label>
+            <div class="form-actions">
+              <button class="primary" type="submit">Save {{ appLabels[app.app] }} settings</button>
+            </div>
+          </fieldset>
+        </form>
+      </div>
     </ResourceState>
   </section>
 </template>

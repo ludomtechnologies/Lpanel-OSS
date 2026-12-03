@@ -1,0 +1,22 @@
+import { shallowRef } from 'vue'
+
+interface Confirmation {
+  title: string
+  message: string
+  action: string
+  danger?: boolean
+  run: () => void
+}
+
+export function useConfirmation() {
+  const confirmation = shallowRef<Confirmation | null>(null)
+  function closeConfirmation() {
+    confirmation.value = null
+  }
+  function confirmAction() {
+    const pending = confirmation.value
+    closeConfirmation()
+    pending?.run()
+  }
+  return { confirmation, closeConfirmation, confirmAction }
+}

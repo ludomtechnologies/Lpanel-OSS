@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
@@ -6,8 +10,11 @@ import { ApiError } from '../../shared/api/panel'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { formatDate, useAction, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
+const orderTone = {
+  pending: 'warning', approved: 'info', rejected: 'danger', provisioned: 'success', failed: 'danger',
+} as const
 const api = useAdminApi()
 const toast = useToasts()
 const pages = ref<(string | undefined)[]>([undefined])
@@ -105,43 +112,41 @@ function submit() {
       </div>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.items.length" class="table-scroll">
-        <table aria-label="Orders">
-          <thead>
-            <tr>
-              <th scope="col">Domain or account</th><th scope="col">Client ID</th><th scope="col">Plan</th>
-              <th scope="col">Received</th><th scope="col">Status</th><th scope="col">Admin note</th><th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="order in data.items" :key="order.id">
-              <th scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
-              <td>{{ order.user_id }}</td>
-              <td>{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
-              <td>{{ formatDate(order.created_at) }}</td>
-              <td>
-                {{ order.status }}
-                <p v-if="order.status === 'pending' && !order.confirmed_at">Awaiting order confirmation</p>
-                <p v-if="order.provision_error">{{ order.provision_error }}</p>
-              </td>
-              <td>{{ order.admin_note || '—' }}</td>
-              <td>
-                <div v-if="order.status === 'pending'" class="actions">
-                  <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Approve</button>
-                  <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
-                </div>
-                <div v-else-if="order.retry_mode" class="actions">
-                  <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">
-                    {{ order.retry_mode === 'edit' ? 'Edit and retry' : 'Retry provisioning' }}
-                  </button>
-                  <button v-if="order.retry_mode === 'edit'" type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="admin-empty">No orders.</p>
+      <DataTable v-if="data?.items.length" label="Orders">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Domain or account</th><th role="columnheader" scope="col">Client ID</th><th role="columnheader" scope="col">Plan</th>
+            <th role="columnheader" scope="col">Received</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Admin note</th><th role="columnheader" scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="order in data.items" :key="order.id">
+            <th role="rowheader" scope="row">{{ target(order) }} <span v-if="order.upgrade_account_id">(upgrade)</span></th>
+            <td role="cell" data-label="Client ID">{{ order.user_id }}</td>
+            <td role="cell" data-label="Plan">{{ order.plan_snapshot.name }} <span v-if="order.plan_id === null">(deleted)</span></td>
+            <td role="cell" data-label="Received">{{ formatDate(order.created_at) }}</td>
+            <td role="cell" data-label="Status">
+              <Badge :tone="orderTone[order.status]">{{ order.status }}</Badge>
+              <p v-if="order.status === 'pending' && !order.confirmed_at">Awaiting order confirmation</p>
+              <p v-if="order.provision_error">{{ order.provision_error }}</p>
+            </td>
+            <td role="cell" data-label="Admin note">{{ order.admin_note || '—' }}</td>
+            <td role="cell" data-label="Actions">
+              <RowActions v-if="order.status === 'pending'" :label="`Actions for ${target(order)}`">
+                <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">Approve</button>
+                <button type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
+              </RowActions>
+              <RowActions v-else-if="order.retry_mode" :label="`Actions for ${target(order)}`">
+                <button type="button" :disabled="busy || !!decision || !order.confirmed_at" @click="choose(order, true)">
+                  {{ order.retry_mode === 'edit' ? 'Edit and retry' : 'Retry provisioning' }}
+                </button>
+                <button v-if="order.retry_mode === 'edit'" type="button" :disabled="busy || !!decision" @click="choose(order, false)">Reject</button>
+              </RowActions>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="No orders." />
     </ResourceState>
     <nav v-if="pages.length > 1 || data?.next_before_id != null" class="actions pagination" aria-label="Order pages">
       <button type="button" :disabled="busy || pending || !!decision || pages.length === 1" @click="goTo(null)">Previous</button>

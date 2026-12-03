@@ -7,6 +7,8 @@ import { loginDestination } from '../router'
 import { useSessionStore } from '../session'
 import { useToasts } from '../toasts'
 import { validateLogin } from '../validation'
+import Button from './AppButton.vue'
+import Card from './PanelCard.vue'
 
 defineProps<{ title: string; identifierLabel: string }>()
 
@@ -44,7 +46,7 @@ async function signIn() {
 </script>
 
 <template>
-  <section class="card" aria-labelledby="login-title">
+  <Card class="login-card" aria-labelledby="login-title">
     <h2 id="login-title">{{ title }}</h2>
     <form method="post" novalidate @submit.prevent="signIn">
       <div class="field">
@@ -80,11 +82,11 @@ async function signIn() {
       <p v-if="errorMessage || session.restoreError" class="error" role="alert">
         {{ errorMessage || session.restoreError }}
       </p>
-      <button class="primary" type="submit" :disabled="submitting">
+      <Button variant="primary" type="submit" :loading="submitting">
         {{ submitting ? 'Signing in…' : 'Sign in' }}
-      </button>
+      </Button>
     </form>
     <slot />
     <slot name="help" />
-  </section>
+  </Card>
 </template>

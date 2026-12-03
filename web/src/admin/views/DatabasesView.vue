@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
+import { useConfirmation } from '../../shared/confirmation'
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref } from 'vue'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
@@ -8,8 +14,9 @@ import { useSessionStore } from '../../shared/session'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { useAction, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
+const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
 const session = useSessionStore()
 const toast = useToasts()
@@ -48,8 +55,18 @@ function create() {
   }, 'Could not create the database. Refresh the list before trying again.', false)
 }
 
+function requestReset(database: AdminSchema['DatabaseView']) {
+  if (locked.value || database.pending_action === 'appinstall') return
+  confirmation.value = {
+    title: 'Reset password',
+    message: `Reset the password for "${database.db_user}"? Update any applications using this database.`,
+    action: 'Reset password',
+    run: () => reset(database),
+  }
+}
+
 function reset(database: AdminSchema['DatabaseView']) {
-  if (locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Reset the password for "${database.db_user}"? Update any applications using this database.`)) return
+  if (locked.value || database.pending_action === 'appinstall') return
   void runWithPassword(async (signal) => {
     const { password } = await api.resetDatabasePassword(database.id, signal)
     if (signal.aborted) return
@@ -58,8 +75,19 @@ function reset(database: AdminSchema['DatabaseView']) {
   }, 'Could not confirm the password reset.', false)
 }
 
+function requestRemove(database: AdminSchema['DatabaseView']) {
+  if (locked.value || database.pending_action === 'appinstall') return
+  confirmation.value = {
+    title: 'Delete database',
+    message: `Permanently delete the database "${database.name}" and its data?`,
+    action: 'Delete database',
+    danger: true,
+    run: () => remove(database),
+  }
+}
+
 function remove(database: AdminSchema['DatabaseView']) {
-  if (locked.value || database.pending_action === 'appinstall' || !globalThis.confirm(`Permanently delete the database "${database.name}" and its data?`)) return
+  if (locked.value || database.pending_action === 'appinstall') return
   void runDelete(async (signal) => {
     await api.deleteDatabase(database.id)
     if (signal.aborted) return
@@ -71,7 +99,7 @@ function remove(database: AdminSchema['DatabaseView']) {
 
 <template>
   <section>
-    <div class="section-heading">
+    <div id="new-database" class="section-heading" tabindex="-1">
       <h2>Databases</h2>
       <div class="actions">
         <button type="button" :disabled="busy || pending" @click="refresh">Refresh</button>
@@ -104,30 +132,37 @@ function remove(database: AdminSchema['DatabaseView']) {
       <button type="button" class="form-actions" :disabled="busy" @click="creating = false">Cancel</button>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.length" class="table-scroll">
-        <table aria-label="Databases">
-          <thead>
-            <tr><th scope="col">Database</th><th scope="col">User</th><th scope="col">Account ID</th><th scope="col">Actions</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="database in data" :key="database.id">
-              <th scope="row">
-                {{ database.name }}
-                <small v-if="database.pending_action === 'appinstall'">App installation pending</small>
-              </th><td>{{ database.db_user }}</td><td>{{ database.account_id }}</td>
-              <td>
-                <div class="actions">
-                  <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"
-                    :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
-                  <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="reset(database)">Reset password</button>
-                  <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="remove(database)">Delete</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="admin-empty">No databases.</p>
+      <DataTable v-if="data?.length" label="Databases">
+        <thead role="rowgroup">
+          <tr role="row"><th role="columnheader" scope="col">Database</th><th role="columnheader" scope="col">User</th><th role="columnheader" scope="col">Account ID</th><th role="columnheader" scope="col">Actions</th></tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="database in data" :key="database.id">
+            <th role="rowheader" scope="row">
+              {{ database.name }}
+              <Badge v-if="database.pending_action === 'appinstall'" tone="warning">App installation pending</Badge>
+            </th><td role="cell" data-label="User">{{ database.db_user }}</td><td role="cell" data-label="Account ID">{{ database.account_id }}</td>
+            <td role="cell" data-label="Actions">
+              <RowActions :label="`Actions for ${database.name}`">
+                <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"
+                  :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
+                <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestReset(database)">Reset password</button>
+                <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestRemove(database)">Delete</button>
+              </RowActions>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="No databases." />
     </ResourceState>
+    <ConfirmDialog
+      v-if="confirmation"
+      :title="confirmation.title"
+      :message="confirmation.message"
+      :action="confirmation.action"
+      :danger="confirmation.danger"
+      @close="closeConfirmation"
+      @confirm="confirmAction"
+    />
   </section>
 </template>

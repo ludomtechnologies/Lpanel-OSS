@@ -1,10 +1,34 @@
+import { readFileSync } from 'node:fs'
+import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    {
+      name: 'lpanel-panel-public-assets',
+      apply({ root }) {
+        const app = root && basename(root)
+        return app === 'admin' || app === 'panel'
+      },
+      config() {
+        return { publicDir: fileURLToPath(new URL('./src/shared/public/', import.meta.url)) }
+      },
+      generateBundle() {
+        const licenses = { Inter: '@fontsource-variable/inter', Lucide: '@lucide/vue' }
+        for (const [name, dependency] of Object.entries(licenses)) {
+          this.emitFile({
+            type: 'asset',
+            fileName: `licenses/${name}.txt`,
+            source: readFileSync(new URL(`./node_modules/${dependency}/LICENSE`, import.meta.url)),
+          })
+        }
+      },
+    },
+  ],
   resolve: {
     alias: {
       'vitest-environment-vue-renderer': fileURLToPath(new URL('./tests/vue-renderer-environment.ts', import.meta.url)),

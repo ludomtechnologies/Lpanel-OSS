@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Card from '../../shared/components/PanelCard.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
@@ -76,7 +77,7 @@ async function reset() {
 </script>
 
 <template>
-  <section class="card" aria-labelledby="reset-password-title">
+  <Card aria-labelledby="reset-password-title">
     <h2 id="reset-password-title">Reset your password</h2>
     <form v-if="token && !expired" method="post" @submit.prevent="reset">
       <fieldset :disabled="pending">
@@ -95,5 +96,5 @@ async function reset() {
       <RouterLink :to="{ name: 'forgot-password' }" replace>Request a password reset email</RouterLink>
     </p>
     <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
-  </section>
+  </Card>
 </template>

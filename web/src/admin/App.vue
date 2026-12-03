@@ -2,12 +2,12 @@
 import { computed, onMounted, onScopeDispose, provide, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
-import PanelShell from '../shared/components/PanelShell.vue'
+import AppShell from '../shared/components/AppShell.vue'
 import { useSessionStore } from '../shared/session'
 import { useAdminApi } from './api'
 import { licenseKey, licenseStateLabel } from './license'
 import { useResource } from './resource'
-import { adminSections } from './routes'
+import { actions, groups } from './navigation'
 import './styles.css'
 
 const api = useAdminApi()
@@ -44,12 +44,7 @@ onScopeDispose(() => globalThis.clearInterval(poll))
 
 <template>
   <div class="admin">
-    <PanelShell title="Lpanel Admin">
-      <template #navigation>
-        <RouterLink v-for="{ name, meta } in adminSections" :key="name" :to="{ name }">
-          {{ meta.label }}
-        </RouterLink>
-      </template>
+    <AppShell title="Lpanel Admin" :groups="groups" :actions="actions">
       <template #banner>
         <aside
           v-if="authenticated && data && data.state !== 'active'"
@@ -68,6 +63,6 @@ onScopeDispose(() => globalThis.clearInterval(poll))
           <RouterLink :to="{ name: 'accounts' }">View accounts</RouterLink>
         </aside>
       </template>
-    </PanelShell>
+    </AppShell>
   </div>
 </template>

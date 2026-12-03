@@ -8,7 +8,7 @@ export const clientRoutes = [
   { path: '/ssl', name: 'ssl', meta: { label: 'SSL' }, component: () => import('./views/SslView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
-] satisfies RouteRecordRaw[]
+] as const satisfies readonly RouteRecordRaw[]
 
 const verifyEmailRoute = {
   path: '/verify-email',

@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { formatDate, useAction, useResource } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { useClientApi, type ClientSchema } from '../api'
@@ -45,26 +48,24 @@ function issue(site: ClientSchema['SiteView']) {
     </div>
     <p v-if="data && error" class="error" role="alert">{{ error }}</p>
     <ResourceState :pending="pending && !data" :error="data ? '' : error" @retry="refresh">
-      <div v-if="data?.length" class="client-table">
-        <table aria-label="Site certificates">
-          <thead><tr><th scope="col">Domain</th><th scope="col">SSL status</th><th scope="col">Certificate expires</th><th scope="col">Actions</th></tr></thead>
-          <tbody>
-            <tr v-for="site in data" :key="site.id">
-              <th scope="row">{{ site.domain }}</th>
-              <td>{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</td>
-              <td>{{ formatDate(site.certificate_expires_at) }}</td>
-              <td>
-                <div class="actions">
-                  <button type="button" :disabled="busy || pending || issuancePending(site)" @click="issue(site)">{{ site.ssl_enabled ? 'Reissue SSL' : 'Issue SSL' }}</button>
-                  <RouterLink v-if="site.ssl_job" :to="{ name: 'job', params: { id: site.ssl_job.id } }">View SSL job</RouterLink>
-                  <span v-if="issuancePending(site)">SSL issuance in progress.</span>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="client-surface">Add a site before issuing an SSL certificate.</p>
+      <DataTable v-if="data?.length" label="Site certificates">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">SSL status</th><th role="columnheader" scope="col">Certificate expires</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="site in data" :key="site.id">
+            <th role="rowheader" scope="row">{{ site.domain }}</th>
+            <td role="cell" data-label="SSL status"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
+            <td role="cell" data-label="Certificate expires">{{ formatDate(site.certificate_expires_at) }}</td>
+            <td role="cell" data-label="Actions">
+              <div class="actions">
+                <button type="button" :disabled="busy || pending || issuancePending(site)" @click="issue(site)">{{ site.ssl_enabled ? 'Reissue SSL' : 'Issue SSL' }}</button>
+                <RouterLink v-if="site.ssl_job" :to="{ name: 'job', params: { id: site.ssl_job.id } }">View SSL job</RouterLink>
+                <span v-if="issuancePending(site)">SSL issuance in progress.</span>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="Add a site before issuing an SSL certificate." />
     </ResourceState>
   </section>
 </template>

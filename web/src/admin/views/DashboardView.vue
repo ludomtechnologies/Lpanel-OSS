@@ -1,12 +1,44 @@
 <script setup lang="ts">
+import { Activity, ArrowUpRight, ClipboardList, Database, Globe, KeyRound, Server } from '@lucide/vue'
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi, type AdminSchema } from '../api'
-import { useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import { formatDate, useResource } from '../resource'
+import { licenseStateLabel, useLicense } from '../license'
+import Badge from '../../shared/components/StatusPill.vue'
+import Card from '../../shared/components/PanelCard.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
+import StatTile from '../../shared/components/StatTile.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const api = useAdminApi()
+const license = useLicense()
+const accounts = useResource(api.accounts, 'Could not load account totals.')
+const sites = useResource(api.sites, 'Could not load site totals.')
+const databases = useResource(api.databases, 'Could not load database totals.')
+const orders = useResource((signal) => api.orders(undefined, signal), 'Could not load pending orders.')
+const activity = useResource(async (signal) => (await api.auditLog(undefined, signal)).items.slice(0, 5), 'Could not load recent activity.')
+const pendingOrders = computed(() => orders.data.value?.items.filter(({ status }) => status === 'pending').length)
+
+const tiles = computed(() => {
+  const orderPage = orders.data.value
+  const pending = pendingOrders.value
+  const state = license.data.value?.state
+
+  return [
+    { label: 'Accounts', value: accounts.data.value?.length, resource: accounts, icon: Server, to: 'accounts' },
+    { label: 'Sites', value: sites.data.value?.length, resource: sites, icon: Globe, to: 'sites' },
+    { label: 'Databases', value: databases.data.value?.length, resource: databases, icon: Database, to: 'databases' },
+    {
+      label: 'Pending orders',
+      value: pending != null && orderPage?.next_before_id && pending > 0 ? `${pending}+` : pending,
+      hint: orderPage?.next_before_id ? 'Latest page only' : undefined,
+      resource: orders, icon: ClipboardList, to: 'orders',
+    },
+    { label: 'License', value: state && licenseStateLabel[state], resource: license, icon: KeyRound, to: 'license' },
+  ]
+})
 const system = useResource(api.system, 'Could not load system information.')
 const services = useResource(async (signal) => {
   const { php_versions } = system.data.value ?? await api.system(signal)
@@ -42,13 +74,29 @@ function uptime(seconds: number | null) {
   <section>
     <div class="section-heading">
       <h2>Dashboard</h2>
-      <RouterLink :to="{ name: 'updates' }">Updates</RouterLink>
+      <RouterLink class="button-link" :to="{ name: 'updates' }">Updates <ArrowUpRight :size="15" aria-hidden="true" /></RouterLink>
     </div>
 
     <div v-if="updates.data.value?.status?.state === 'available'" class="admin-banner">
-      <span>Lpanel {{ updates.data.value.status.latest }} is available.</span>
+      <span class="actions"><ArrowUpRight :size="18" aria-hidden="true" /> Lpanel {{ updates.data.value.status.latest }} is available.</span>
       <RouterLink :to="{ name: 'updates' }">View update</RouterLink>
     </div>
+
+    <section aria-label="Workspace summary" class="stat-grid">
+      <StatTile
+        v-for="tile in tiles"
+        :key="tile.label"
+        :label="tile.label"
+        :value="tile.value ?? '—'"
+        :hint="tile.resource.pending.value ? 'Loading…' : tile.hint"
+        :icon="tile.icon"
+      >
+        <button v-if="tile.resource.error.value" class="ghost tile-retry" type="button" :aria-label="`Retry ${tile.label.toLowerCase()}`" @click="tile.resource.refresh">
+          Retry
+        </button>
+        <RouterLink v-else class="tile-link" :to="{ name: tile.to }">View {{ tile.label.toLowerCase() }} <ArrowUpRight :size="13" aria-hidden="true" /></RouterLink>
+      </StatTile>
+    </section>
 
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <section v-if="checklist.some(({ done }) => !done)" class="admin-surface setup-checklist">
@@ -56,7 +104,7 @@ function uptime(seconds: number | null) {
         <ul>
           <li v-for="item in checklist" :key="item.label">
             <RouterLink :to="item.to">{{ item.label }}</RouterLink>
-            <span class="status" :class="{ healthy: item.done }">{{ item.done ? 'Complete' : 'To do' }}</span>
+            <Badge :tone="item.done ? 'success' : 'warning'">{{ item.done ? 'Complete' : 'To do' }}</Badge>
           </li>
         </ul>
       </section>
@@ -92,12 +140,28 @@ function uptime(seconds: number | null) {
           <dl v-if="services.data.value?.length" class="admin-details">
             <template v-for="service in services.data.value" :key="service.service">
               <dt>{{ service.service }}</dt>
-              <dd><span class="status" :class="{ healthy: service.status === 'active' }">{{ service.status }}</span></dd>
+              <dd><Badge :tone="service.status === 'active' ? 'success' : 'warning'">{{ service.status }}</Badge></dd>
             </template>
           </dl>
           <p v-else>No services reported.</p>
         </ResourceState>
       </section>
     </div>
+
+    <Card class="activity-card" aria-labelledby="recent-activity-title">
+      <div class="section-heading">
+        <h3 id="recent-activity-title" class="actions"><Activity :size="17" aria-hidden="true" /> Recent activity</h3>
+        <RouterLink :to="{ name: 'audit-log' }">View audit log</RouterLink>
+      </div>
+      <ResourceState :pending="activity.pending.value" :error="activity.error.value" @retry="activity.refresh">
+        <ul v-if="activity.data.value?.length" class="activity-list">
+          <li v-for="entry in activity.data.value" :key="entry.id">
+            <span><strong>{{ entry.action }}</strong> <span v-if="entry.target" class="activity-target">{{ entry.target }}</span></span>
+            <small>{{ formatDate(entry.created_at) }}</small>
+          </li>
+        </ul>
+        <EmptyState v-else title="No recent activity." />
+      </ResourceState>
+    </Card>
   </section>
 </template>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import ResourceState from '../../shared/components/ResourceState.vue'
+import Badge from '../../shared/components/StatusPill.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi } from '../api'
 import { licenseStateLabel, useLicense } from '../license'
@@ -57,7 +58,8 @@ function copyKey() {
               <button v-if="license.masked_key" type="button" :disabled="copy.busy.value" @click="copyKey">Copy key</button>
             </dd>
             <dt>Plan</dt><dd>{{ license.plan ?? '—' }}</dd>
-            <dt>Status</dt><dd>{{ licenseStateLabel[license.state] }}</dd>
+            <dt>Status</dt>
+            <dd><Badge :tone="license.state === 'active' ? 'success' : license.state === 'grace' ? 'warning' : 'danger'">{{ licenseStateLabel[license.state] }}</Badge></dd>
             <dt>Subscription ends</dt><dd>{{ license.plan && !license.expires_at ? 'No subscription expiry' : formatDate(license.expires_at ?? null) }}</dd>
             <dt>Offline cutoff (token expiry)</dt><dd>{{ formatDate(license.token_expires_at ?? null) }}</dd>
             <dt>Last check</dt><dd>{{ formatDate(license.checked_at ?? null) }}</dd>

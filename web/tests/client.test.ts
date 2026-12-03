@@ -304,7 +304,7 @@ test('an overview upgrade link selects the owned account and posts one order for
   await vi.waitFor(() => expect(root.content).toContain('Current plan Starter'))
   expect(root.content).toContain('Provisioned disk allowance 512 MB')
   expect(root.content).toContain('Upgrades keep the existing filesystem quota.')
-  const [, plans] = root.findAll('select')
+  const [, plans] = root.findAll('form')[0].findAll('select')
   selectOption(plans, 'Plus')
   await nextTick()
   expect(root.content).toContain('USD 15.00 / month')
@@ -336,14 +336,14 @@ test('a client without an account can request a replacement for the rejected ord
     }
   })
   await vi.waitFor(() => expect(root.content).toContain('No plans are available for a replacement order.'))
-  expect(root.findAll('select')).toHaveLength(0)
+  expect(root.findAll('main')[0].findAll('select')).toHaveLength(0)
   expect(root.findAll('button').some(({ content }) => content === 'Submit replacement order')).toBe(false)
 
   plans = [terms]
   root.button('Refresh').click()
   await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('old.example.test'))
   fillInput(root.findAll('input')[0], 'replacement.example.test')
-  selectOption(root.findAll('select')[0], 'Starter')
+  selectOption(root.findAll('form')[0].findAll('select')[0], 'Starter')
   await nextTick()
   expect(root.content).toContain('USD 12.00 / year')
   submit(root.findAll('form')[0])
@@ -432,7 +432,7 @@ test('database creation only offers accounts with quota and protects the returne
   })
 
   await vi.waitFor(() => expect(root.content).toContain('Add a database'))
-  const [select] = root.findAll('select')
+  const [select] = root.findAll('form')[0].findAll('select')
   expect(select.options.map(({ content }) => content)).toEqual(['Select an account', 'alice'])
   selectOption(select, 'alice')
   for (const input of root.findAll('input')) {
@@ -499,7 +499,6 @@ test('sites display pending operations from the API', async () => {
 })
 
 test('client database password reset preserves adjacent wide IDs and protects the credential', async () => {
-  vi.stubGlobal('confirm', () => true)
   const first = { id: 2 ** 53, id_exact: '9007199254740992', account_id: account.id, account_username: account.username,
     db_user: 'alice_first', name: 'alice_first', pending_action: null }
   const second = { ...first, id_exact: '9007199254740993', db_user: 'alice_second', name: 'alice_second' }
@@ -518,6 +517,8 @@ test('client database password reset preserves adjacent wide IDs and protects th
   await vi.waitFor(() => expect(secondReset()?.props.disabled).toBe(false))
   expect(root.content).toContain('Password reset pending')
   secondReset()!.click()
+  await nextTick()
+  root.findAll('dialog')[0].button('Reset password').click()
   await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('new-database-password'))
   expect(root.content).toContain(`Copy the password for ${second.db_user}`)
   const post = requests.find(({ method }) => method === 'POST')
@@ -534,7 +535,6 @@ test('client database password reset preserves adjacent wide IDs and protects th
 })
 
 test('a numeric database ID remains actionable alongside unexpected rows', async () => {
-  vi.stubGlobal('confirm', () => true)
   const database = { id: 42, account_id: account.id, account_username: account.username,
     db_user: 'alice_app', name: 'alice_app', pending_action: null }
   const { root, requests } = await mountPanel('/databases', (request) => {
@@ -555,6 +555,8 @@ test('a numeric database ID remains actionable alongside unexpected rows', async
   expect(root.content).toContain(database.name)
   expect(root.content).not.toContain('exact ID')
   reset()[0]!.click()
+  await nextTick()
+  root.findAll('dialog')[0].button('Reset password').click()
   await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('new-database-password'))
   expect(requests.find(({ method }) => method === 'POST')?.url)
     .toBe(`${origin}/api/client/databases/42/reset-password`)

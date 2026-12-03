@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Badge from './StatusPill.vue'
+import Card from './PanelCard.vue'
 import { computed, ref, watch } from 'vue'
 
 import { apiErrorMessage, type Job, type PanelApi } from '../api/panel'
@@ -16,6 +18,7 @@ const labels: Record<Job['status'], string> = {
   ok: 'Completed',
   failed: 'Failed',
 }
+const statusTone = { queued: 'warning', running: 'info', ok: 'success', failed: 'danger' } as const
 const installPhases = new Map([
   ['prepare', 'Preparing the installation'],
   ['tools', 'Preparing installation tools'],
@@ -78,11 +81,14 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
 </script>
 
 <template>
-  <section class="card" aria-labelledby="job-title">
+  <Card class="job-card" aria-labelledby="job-title">
     <h2 id="job-title">{{ validId ? `Job #${jobId}` : 'Job progress' }}</h2>
     <p v-if="!validId" class="error" role="alert">Invalid job ID.</p>
     <template v-else>
-      <p role="status">{{ job ? labels[job.status] : loadError ? 'Status unavailable' : 'Loading status…' }}</p>
+      <p role="status">
+        <Badge v-if="job" :tone="statusTone[job.status]">{{ labels[job.status] }}</Badge>
+        <template v-else>{{ loadError ? 'Status unavailable' : 'Loading status…' }}</template>
+      </p>
       <p v-if="installProgress" role="status">{{ installProgress }}</p>
       <progress v-if="pending && !loadError" aria-label="Job progress" />
       <p v-if="job?.status === 'failed'" class="error">{{ job.error || 'Job execution failed.' }}</p>
@@ -90,5 +96,5 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
       <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
       <button v-if="loadError" type="button" @click="retry++">Retry</button>
     </template>
-  </section>
+  </Card>
 </template>

@@ -1,11 +1,15 @@
 <script setup lang="ts">
+import Badge from '../../shared/components/StatusPill.vue'
+import DataTable from '../../shared/components/DataTable.vue'
+import RowActions from '../../shared/components/RowActions.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useToasts } from '../../shared/toasts'
 import { useAdminApi, type AdminSchema } from '../api'
 import { formatDate, splitLines, useAction, useResource } from '../resource'
-import ResourceState from '../../shared/components/ResourceState.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -80,33 +84,31 @@ function issue(site: AdminSchema['AdminSiteView']) {
       </fieldset>
     </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
-      <div v-if="data?.length" class="table-scroll">
-        <table aria-label="Sites">
-          <thead>
-            <tr>
-              <th scope="col">Domain</th><th scope="col">Account ID</th><th scope="col">PHP</th>
-              <th scope="col">Aliases</th><th scope="col">SSL</th><th scope="col">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="site in data" :key="site.id">
-              <th scope="row">{{ site.domain }}</th><td>{{ site.account_id }}</td><td>{{ site.php_version }}</td>
-              <td>{{ site.aliases.join(', ') || '—' }}</td>
-              <td>
-                {{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}
-                <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>
-              </td>
-              <td>
-                <div class="actions">
-                  <button type="button" :disabled="busy || !!editing" @click="edit(site)">Edit</button>
-                  <button type="button" :disabled="busy || !!editing" @click="issue(site)">Issue SSL</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="admin-empty">No sites.</p>
+      <DataTable v-if="data?.length" label="Sites">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account ID</th><th role="columnheader" scope="col">PHP</th>
+            <th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          <tr role="row" v-for="site in data" :key="site.id">
+            <th role="rowheader" scope="row">{{ site.domain }}</th><td role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
+            <td role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <td role="cell" data-label="SSL">
+              <Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge>
+              <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>
+            </td>
+            <td role="cell" data-label="Actions">
+              <RowActions :label="`Actions for ${site.domain}`">
+                <button type="button" :disabled="busy || !!editing" @click="edit(site)">Edit</button>
+                <button type="button" :disabled="busy || !!editing" @click="issue(site)">Issue SSL</button>
+              </RowActions>
+            </td>
+          </tr>
+        </tbody>
+      </DataTable>
+      <EmptyState v-else title="No sites." />
     </ResourceState>
   </section>
 </template>

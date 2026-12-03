@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Card from '../../shared/components/PanelCard.vue'
 import { ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
@@ -43,7 +44,7 @@ async function submit() {
 </script>
 
 <template>
-  <section class="card" aria-labelledby="request-email-title">
+  <Card aria-labelledby="request-email-title">
     <h2 id="request-email-title">{{ verification ? 'Request a verification email' : 'Forgot your password?' }}</h2>
     <p v-if="sent" role="status">
       If an account is eligible, we’ll send {{ verification ? 'a verification link' : 'a password reset link' }} to that address.
@@ -58,5 +59,5 @@ async function submit() {
       </fieldset>
     </form>
     <p><RouterLink :to="{ name: 'login' }" replace>Back to sign-in</RouterLink></p>
-  </section>
+  </Card>
 </template>

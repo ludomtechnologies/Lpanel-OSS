@@ -1,0 +1,49 @@
+import {
+  Activity, ArrowUpCircle, ClipboardList, Database, Globe, KeyRound, LayoutDashboard,
+  ListChecks, Package, Server, Settings, Users, Wrench,
+} from '@lucide/vue'
+
+import type { Command, NavigationGroup } from '../shared/navigation'
+import { adminSections } from './routes'
+
+const icons = {
+  home: LayoutDashboard,
+  clients: Users,
+  orders: ClipboardList,
+  plans: Package,
+  accounts: Server,
+  sites: Globe,
+  databases: Database,
+  tools: Wrench,
+  updates: ArrowUpCircle,
+  license: KeyRound,
+  settings: Settings,
+  'audit-log': Activity,
+  jobs: ListChecks,
+}
+
+function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
+  return {
+    label,
+    items: names.map((name) => ({
+      label: adminSections.find((section) => section.name === name)?.meta.label ?? name,
+      to: { name },
+      icon: icons[name],
+    })),
+  }
+}
+
+export const groups = [
+  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'databases']),
+  group('Commerce', ['orders', 'plans', 'license']),
+  group('Operations', ['tools', 'updates', 'settings', 'audit-log', 'jobs']),
+]
+
+export const actions: Command[] = [
+  { label: 'Review hosting orders', to: { name: 'orders' }, icon: ClipboardList, action: true },
+  { label: 'Create a hosting plan', to: { name: 'plans', hash: '#new-plan' }, icon: Package, action: true },
+  { label: 'Create a database', to: { name: 'databases', hash: '#new-database' }, icon: Database, action: true },
+  { label: 'Check for panel updates', to: { name: 'updates', hash: '#check-updates' }, icon: ArrowUpCircle, action: true },
+  { label: 'Manage quick app settings', to: { name: 'settings', hash: '#app-settings-title' }, icon: Wrench, action: true },
+  { label: 'Configure SMTP', to: { name: 'settings', hash: '#smtp' }, icon: Settings, action: true },
+]

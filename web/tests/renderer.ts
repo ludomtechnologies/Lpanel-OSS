@@ -9,6 +9,7 @@ export class TestNode extends EventTarget {
   value = ''
   _value: unknown
   selected = false
+  selectedIndex = -1
 
   constructor(readonly tag: string) { super() }
 
