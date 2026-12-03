@@ -3,11 +3,10 @@ import json
 import os
 import re
 import socket
-import ssl
 import stat
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from http.client import HTTPException, HTTPResponse
@@ -27,7 +26,8 @@ from cryptography import x509
 from lpanel import db
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
-from lpanel.services import system
+from lpanel.services import author_host, system
+from lpanel.services.author_host import origin_tls as _origin_tls
 from lpanel.site_names import domain_key
 
 _TIMEOUT = 5
@@ -201,20 +201,6 @@ def _dns(domain: str, public_ip: str, *, allow_cloudflare: bool) -> str:
     raise ValueError(f"Unexpected DNS addresses {wrong}. Expected {expected}.")
 
 
-@contextmanager
-def _origin_tls(domain: str) -> Iterator[ssl.SSLSocket]:
-    # Inspect the local nginx certificate even for Cloudflare-proxied domains
-    # using a private origin CA, and for expired certificates.
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    with (
-        socket.create_connection(("127.0.0.1", 443), timeout=_TIMEOUT) as tcp,
-        context.wrap_socket(tcp, server_hostname=domain) as tls,
-    ):
-        yield tls
-
-
 def _certificate(domain: str) -> str:
     name = domain_key(domain)
     with _origin_tls(name) as tls:
@@ -267,6 +253,20 @@ def _account_portal(domain: str, path: Literal["/", "/api/health"]) -> str:
             return "Portal returned HTTP 200."
 
 
+def _author_site(domain: str, path: Literal["/", "/health"]) -> str:
+    with _origin_tls(domain_key(domain)) as tls:
+        return author_host.response(tls, domain, path)
+
+
+def author_checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
+    domain = settings.author_domain
+    if not domain:
+        return
+    yield from author_host.checks(domain)
+    yield _check("Author web through nginx", partial(_author_site, domain, "/"))
+    yield _check("Author API through nginx", partial(_author_site, domain, "/health"))
+
+
 def _disk_space(path: Path) -> str:
     stats = os.statvfs(path)
     if not stats.f_bavail:
@@ -316,6 +316,8 @@ def _checks(settings: Settings) -> Iterator[tuple[str, Callable[[], str]]]:
     }
     if settings.account_portal_domain:
         domains["account portal"] = settings.account_portal_domain
+    if settings.author_domain:
+        domains["author"] = settings.author_domain
     for role, domain in domains.items():
         label = f"{role} ({domain})" if domain else role
         yield (

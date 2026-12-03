@@ -175,6 +175,7 @@ fn system_domain_env(key: &str) -> Result<String, env::VarError> {
         ("LPANEL_MAIL_HOST", "mail.example.org"),
         ("LPANEL_LANDING_DOMAIN", "Bücher.example"),
         ("LPANEL_ACCOUNT_PORTAL_DOMAIN", "account.example.org"),
+        ("LPANEL_AUTHOR_DOMAIN", "author.example.net"),
     ];
     system_domains
         .iter()
@@ -190,6 +191,7 @@ fn domains_reserve_configured_system_names_and_their_subdomains() {
         "panel.example.org",
         "mail.example.org",
         "account.example.org",
+        "author.example.net",
         "xn--bcher-kva.example",
         "WWW。BÜCHER.EXAMPLE",
         "www.xn--bcher-kva.example",
@@ -198,6 +200,7 @@ fn domains_reserve_configured_system_names_and_their_subdomains() {
         "www.mail.example.org",
         "shop.xn--bcher-kva.example",
         "shop.account.example.org",
+        "shop.author.example.net",
     ] {
         assert_invalid(domain_with_env(value, system_domain_env), value);
     }
@@ -239,6 +242,7 @@ fn domains_allow_missing_or_empty_optional_settings() {
     for (optional, candidate) in [
         ("LPANEL_ADMIN_DOMAIN", "admin.example.org"),
         ("LPANEL_ACCOUNT_PORTAL_DOMAIN", "account.example.org"),
+        ("LPANEL_AUTHOR_DOMAIN", "author.example.net"),
     ] {
         for empty in [false, true] {
             let name = domain_with_env(candidate, |key| {

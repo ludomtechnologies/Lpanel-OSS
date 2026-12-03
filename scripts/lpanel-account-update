@@ -10,6 +10,7 @@ set -Eeuo pipefail
 
 SRC=/opt/lpanel-account/src
 ETC=/etc/lpanel-account
+AUTHOR_ETC=/etc/lpanel-author
 LOG=/var/log/lpanel/account-update.log
 PANEL_CONF=/etc/lpanel/lpanel.conf
 WEB_SOCKET=/run/lpanel-account/web.sock
@@ -20,8 +21,19 @@ log() { printf '[lpanel-account-update] %s\n' "$*" | tee -a "$LOG"; }
 [[ -d "$SRC/.git" ]] || die "no account portal installed on this server"
 [[ -s "$ETC/github.token" ]] || die "missing $ETC/github.token (read-only token for the private repo)"
 
-exec 6>"$ETC/.lpanel-update.lock"
-flock -n 6 || die "another portal update is running"
+script_dir="$(dirname -- "$(readlink -f -- "$0")")"
+# shellcheck source=scripts/lpanel-update-lock
+. "$script_dir/lpanel-update-lock"
+lock_cohost_deployment "$ETC" || die "co-host deployment is locked or its lock directory is untrusted"
+
+if [[ -e "$AUTHOR_ETC" || -L "$AUTHOR_ETC" ]]; then
+  [[ -d "$AUTHOR_ETC" ]] && private_state_dir "$AUTHOR_ETC" || die "untrusted author deployment directory"
+  if author_rollback_pending "$AUTHOR_ETC"; then
+    die "author rollback is pending; run lpanel-author-update before updating the portal"
+  fi
+  # Make an earlier journal retirement durable before changing the schema.
+  sync -- "$AUTHOR_ETC" || die "could not verify durable author update state"
+fi
 
 token="$(tr -d '[:space:]' <"$ETC/github.token")"
 hdr="Authorization: Basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
@@ -44,8 +56,6 @@ fi
 
 # Move nginx off the legacy TCP listener before redeploying its web service.
 if ! grep -Fxq "$socket_setting" "$PANEL_CONF"; then
-  # shellcheck source=scripts/lpanel-update-lock
-  . "$(dirname -- "$(readlink -f -- "$0")")/lpanel-update-lock"
   config_lock=acquire
   if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then config_lock=inherited; fi
   (

@@ -147,6 +147,8 @@ done
 cp -a "$ROOT/scripts" "$STAGE/scripts"
 rm -f "$STAGE/scripts/build-release.sh"
 chmod 0755 "$STAGE/scripts/"lpanel-*
+[[ -x "$STAGE/scripts/lpanel-author-install" && -x "$STAGE/scripts/lpanel-author-update" &&
+   -s "$STAGE/scripts/lpanel-author-common" ]]
 cp -a "$ROOT/packaging" "$STAGE/packaging"
 cp "$ROOT/install.sh" "$ROOT/uninstall.sh" "$STAGE/"
 [[ -f "$ROOT/LICENSE" ]] && cp "$ROOT/LICENSE" "$STAGE/"

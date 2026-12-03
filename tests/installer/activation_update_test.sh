@@ -1104,7 +1104,32 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("INSERT INTO version VALUES ('before cross-version rollback')")
 PY
 printf '2\n' >"$new/SCHEMA"
+# Keep an enabled author vhost with unreachable upstreams through a panel
+# activation and both lpanel-update release switches. No author stack is started.
+cp "$test_root/etc/lpanel.conf" "$test_root/pre-author.conf"
+cat >>"$test_root/etc/lpanel.conf" <<'EOF'
+LPANEL_ACCOUNT_PORTAL_DOMAIN=account.example.test
+LPANEL_ACCOUNT_PORTAL_UPSTREAM_WEB=unix:/run/lpanel-account/web.sock
+LPANEL_AUTHOR_DOMAIN=author.example.test
+EOF
+author_cert="$test_root/letsencrypt/live/author.example.test"
+mkdir -p "$author_cert"
+printf 'fixture\n' >"$author_cert/fullchain.pem"
+printf 'fixture\n' >"$author_cert/privkey.pem"
+author_vhost="$test_root/etc/nginx/conf.d/lpanel-author.conf"
+author_route='    location = /health { proxy_pass http://unix:/run/lpanel-author/api.sock:; }'
+printf '%s\n' "$author_route" >"$author_vhost"
+for release in "$old" "$new"; do
+  install -m 0755 /bin/false "$release/scripts/lpanel-author-install"
+  cat >"$release/venv/bin/python" <<'STUB'
+#!/usr/bin/env bash
+printf 'author health probe during panel activation\n' >>"$ACTIVATION_TEST_ROOT/author-probe"
+exit 1
+STUB
+  chmod +x "$release/venv/bin/python"
+done
 activate "$new"
+grep -Fxq "$author_route" "$author_vhost"
 if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
 grep -Fq 'the database schema changed' "$test_root/schema-output"
 update --rollback --restore-db
@@ -1115,7 +1140,9 @@ grep -Fq 'the database schema changed' "$test_root/schema-output"
 update --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
 [[ "$(LPANEL_DB_URL="sqlite:///$db" "$new/venv/bin/lpanel" db current)" == 2 ]]
-[[ ! -e "$prefix/releases/.pending-update" ]]
+[[ ! -e "$prefix/releases/.pending-update" && ! -e "$test_root/author-probe" ]]
+grep -Fxq "$author_route" "$author_vhost"
+mv "$test_root/pre-author.conf" "$test_root/etc/lpanel.conf"
 
 # A -> B has succeeded. A failed health check on B -> C must leave B active
 # and preserve A as both the rollback target and the owner of the backup.

@@ -16,6 +16,52 @@ private_state_dir() {
   [[ ! -L "$dir" && -d "$dir" && "$(stat -c '%u:%a' -- "$dir")" == "$EUID:700" ]]
 }
 
+# Keep the account updater's existing lock inode so older releases also serialize.
+lock_cohost_deployment() {
+  local account_config="$1" lock="$1/.lpanel-update.lock" mode="${2:-}"
+  [[ -d "$account_config" ]] && private_state_dir "$account_config" && [[ ! -L "$lock" ]] || return 1
+  if [[ "$mode" != inherit || ! /proc/self/fd/6 -ef "$lock" ]]; then
+    (umask 077; : >>"$lock") && exec 6<>"$lock" || return 1
+  fi
+  if [[ "$mode" == wait ]]; then flock -x 6; else flock -xn 6; fi
+}
+
+# Release switch records are published by a same-directory, fsynced rename.
+write_release_marker() {
+  local directory="$1" name="$2" marker
+  marker="$(mktemp "$directory/.$name.XXXXXX")" || return 1
+  if ! cat >"$marker" || ! sync -- "$marker" ||
+     ! mv -fT -- "$marker" "$directory/$name"; then
+    rm -f -- "$marker"
+    return 1
+  fi
+  sync -- "$directory"
+}
+
+# The rollback data stays in place while the decision is published. Both
+# decision inodes were fsynced during prepare, so recovery can undo a failed
+# directory sync without allocating space.
+commit_release_decision() {
+  local journal="$1"
+  mv -fT -- "$journal/commit-ready" "$journal/decision" || return 1
+  if ! sync -- "$journal"; then
+    mv -fT -- "$journal/rollback-ready" "$journal/decision" && sync -- "$journal"
+    return 1
+  fi
+}
+
+author_update_committed() {
+  local journal="$1"
+  [[ -d "$journal" && ! -L "$journal" &&
+     -f "$journal/decision" && ! -L "$journal/decision" ]] &&
+    [[ "$(cat -- "$journal/decision")" == 1 ]]
+}
+
+author_rollback_pending() {
+  local journal="$1/.pending-update"
+  [[ -e "$journal" || -L "$journal" ]] && ! author_update_committed "$journal"
+}
+
 lock_panel_config() {
   local mode="$1" recover="${2:-}" journal="$AGENT_STATE/transactions" entry
   private_state_dir "$AGENT_STATE" && private_state_dir "$journal" || {

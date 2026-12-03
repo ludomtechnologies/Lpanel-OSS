@@ -1210,6 +1210,33 @@ impl FsRoot {
         Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error.into())
     }
 
+    pub(crate) fn author_agent_start_requested(&self) -> io::Result<bool> {
+        let directory = self.journal_directory()?;
+        let journal = File::from(openat(
+            &directory,
+            "system-nginx.restart",
+            DIRECTORY,
+            Mode::empty(),
+        )?);
+        check_directory(&journal, 0o077)?;
+        let Some((marker, metadata)) =
+            open_existing_at(&journal, OsStr::new("author-agent-start"))?
+        else {
+            return Ok(false);
+        };
+        if metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted author agent start marker",
+            ));
+        }
+        match Flock::lock(marker, FlockArg::LockSharedNonblock) {
+            Ok(_) => Ok(false),
+            Err((_, Errno::EWOULDBLOCK)) => Ok(true),
+            Err((_, error)) => Err(error.into()),
+        }
+    }
+
     /// A planner can hold the configuration lock without creating or replaying journals.
     pub(crate) fn lock_configuration_for_read(&self) -> io::Result<Option<Flock<File>>> {
         self.lock_configuration_for_inspection(|_| false)

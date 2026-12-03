@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Shared by the author installer and updater.
+# shellcheck disable=SC2034
+
+AUTHOR_ROOT=/opt/lpanel-author
+AUTHOR_SRC="$AUTHOR_ROOT/src"
+AUTHOR_ETC=/etc/lpanel-author
+AUTHOR_TOKEN="$AUTHOR_ETC/github.token"
+AUTHOR_SIGNERS="$AUTHOR_ETC/allowed_signers"
+ACCOUNT_ETC=/etc/lpanel-account
+PANEL_CONF=/etc/lpanel/lpanel.conf
+AUTHOR_REPO=https://github.com/ludomtechnologies/LPanel-Author.git
+AUTHOR_LOG=/var/log/lpanel/author-deploy.log
+PANEL_PYTHON=/opt/lpanel/current/venv/bin/python
+PANEL_SYSTEM=/usr/local/sbin/lpanel-system
+
+author_token_valid() {
+  [[ ${#1} -le 256 && "$1" =~ ^[A-Za-z0-9_]+$ ]]
+}
+
+author_git() {
+  GIT_NO_REPLACE_OBJECTS=1 git -c core.hooksPath=/dev/null "$@"
+}
+
+author_trust_config() {
+  [[ -x /usr/bin/ssh-keygen ]] || die "openssh-client is required to verify author releases"
+  [[ -s "$AUTHOR_SIGNERS" && -f "$AUTHOR_SIGNERS" && ! -L "$AUTHOR_SIGNERS" &&
+     "$(stat -c '%u:%a' -- "$AUTHOR_SIGNERS")" == "$EUID:600" ]] ||
+    die "provision a trusted SSH allowed-signers file at $AUTHOR_SIGNERS (root-owned, mode 0600)"
+}
+
+author_verify_revision() {
+  local source="$1" revision="$2"
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 1
+  author_git -C "$source" -c gpg.minTrustLevel=fully \
+    -c gpg.openpgp.program=/bin/false -c gpg.x509.program=/bin/false \
+    -c gpg.ssh.program=/usr/bin/ssh-keygen -c "gpg.ssh.allowedSignersFile=$AUTHOR_SIGNERS" \
+    verify-commit "$revision" >>"$AUTHOR_LOG" 2>&1
+}
+
+author_clean_checkout() {
+  local changes
+  changes="$(author_git -C "$AUTHOR_SRC" status --porcelain --untracked-files=all --ignored)" &&
+    [[ -z "$changes" ]]
+}
+
+author_auth_git() (
+  set +x
+  local token_file="$1" token header trace
+  shift
+  [[ -f "$token_file" && ! -L "$token_file" && "$(stat -c '%u:%a' -- "$token_file")" == "$EUID:600" ]] || return 1
+  IFS= read -r token <"$token_file" && author_token_valid "$token" || return 1
+  header="Authorization: Basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
+  while IFS= read -r trace; do unset "$trace"; done < <(compgen -A variable GIT_TRACE)
+  unset GIT_CURL_VERBOSE GIT_CONFIG_PARAMETERS GIT_SSL_NO_VERIFY
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="$header" \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    author_git -c http.followRedirects=false -c credential.helper= "$@" >/dev/null 2>&1
+)
+
+author_fetch_main() {
+  author_auth_git "$1" -C "$AUTHOR_SRC" fetch --quiet --no-tags origin \
+    refs/heads/main:refs/remotes/origin/main
+}
+
+author_health() {
+  "$PANEL_PYTHON" -Im lpanel.services.author_host "$1"
+}
+
+author_ingress_health() {
+  "$PANEL_SYSTEM" check-author-ingress "$@"
+}
+
+author_deploy_context() {
+  lock_cohost_deployment "$ACCOUNT_ETC" "${1:-}" ||
+    die "co-host deployment is locked or its lock directory is untrusted"
+  unset LPANEL_ROLE LPANEL_AUTHOR_DOMAIN LPANEL_ACCOUNT_PORTAL_DOMAIN
+  # shellcheck disable=SC1090
+  . "$PANEL_CONF"
+  [[ "${LPANEL_ROLE:-panel}" == panel && -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]] ||
+    die "a co-hosted account portal is required"
+  umask 077
+  [[ ! -L "$AUTHOR_LOG" ]] || die "untrusted deployment log"
+  touch -- "$AUTHOR_LOG" && chmod 0600 -- "$AUTHOR_LOG" || die "could not protect the deployment log"
+}

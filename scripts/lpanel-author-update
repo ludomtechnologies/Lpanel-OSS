@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Update the co-hosted author back-office from its private GitHub repository.
+set +x
+set -Eeuo pipefail
+
+die() { printf '[lpanel-author-update] ERROR: %s\n' "$*" >&2; exit 1; }
+log() { printf '[lpanel-author-update] %s\n' "$*" | tee -a "$AUTHOR_LOG"; }
+[[ $EUID -eq 0 ]] || die "must run as root"
+[[ $# -eq 0 || ( $# -eq 1 && "$1" == --check ) ]] || die "usage: lpanel-author-update [--check]"
+script_dir="$(dirname -- "$(readlink -f -- "$0")")"
+# shellcheck source=scripts/lpanel-update-lock
+. "$script_dir/lpanel-update-lock"
+# shellcheck source=scripts/lpanel-author-common
+. "$script_dir/lpanel-author-common"
+
+author_deploy_context
+domain="${LPANEL_AUTHOR_DOMAIN:-}"
+[[ -n "$domain" && -d "$AUTHOR_SRC/.git" ]] || die "no author site installed"
+private_state_dir "$AUTHOR_ETC" && private_state_dir "$AUTHOR_ROOT" &&
+  private_state_dir "$AUTHOR_SRC" && private_state_dir "$AUTHOR_SRC/.git" || die "untrusted author checkout"
+author_trust_config
+[[ "$(author_git -C "$AUTHOR_SRC" symbolic-ref -q HEAD)" == refs/heads/main &&
+   "$(author_git -C "$AUTHOR_SRC" remote get-url origin)" == "$AUTHOR_REPO" ]] || die "unexpected author checkout"
+
+deploy() {
+  "$AUTHOR_SRC/deploy/cohost/update.sh" --config-dir "$AUTHOR_ETC" </dev/null >>"$AUTHOR_LOG" 2>&1
+}
+
+verify_deployment() {
+  author_health "$domain" >>"$AUTHOR_LOG" 2>&1 &&
+    author_ingress_health >>"$AUTHOR_LOG" 2>&1
+}
+
+pending="$AUTHOR_ETC/.pending-update"
+done_journal="$pending.done"
+
+cleanup_retired_journal() {
+  [[ -e "$done_journal" || -L "$done_journal" ]] || return 0
+  sync -- "$AUTHOR_ETC" && rm -rf -- "$done_journal" && sync -- "$AUTHOR_ETC"
+}
+
+retire_journal() {
+  # After a commit or a verified rollback, retire the whole journal at once.
+  # A crash during cleanup can only leave a complete journal or retired data.
+  mv -T -- "$pending" "$done_journal" && cleanup_retired_journal
+}
+
+rollback() {
+  local revision="" record="$pending"
+  [[ ! -L "$pending" ]] || return 1
+  if [[ -d "$pending" ]]; then
+    private_state_dir "$pending" || return 1
+    record="$pending/previous"
+  fi
+  # The previous layout used the rollback revision as the only record.
+  [[ -f "$record" && ! -L "$record" && "$(stat -c '%u:%a' -- "$record")" == "$EUID:600" ]] &&
+    IFS= read -r revision <"$record" && author_verify_revision "$AUTHOR_SRC" "$revision" || return 1
+  log "restoring ${revision:0:7}"
+  # The deployment lock excludes other wrapper runs. A killed Git process
+  # can leave lock files and new working-tree files from the interrupted reset.
+  rm -f -- "$AUTHOR_SRC/.git/"{index.lock,HEAD.lock,ORIG_HEAD.lock,refs/heads/main.lock} &&
+    author_git -C "$AUTHOR_SRC" reset -q --hard "$revision" &&
+    author_git -C "$AUTHOR_SRC" clean -ffdx >>"$AUTHOR_LOG" 2>&1 &&
+    deploy && verify_deployment && sync -f -- "$AUTHOR_SRC" "$AUTHOR_ETC" &&
+    retire_journal
+}
+
+# Resolve the previous switch before fetching or changing the checkout.
+sync -- "$AUTHOR_ETC" || die "could not verify durable author update state"
+cleanup_retired_journal || die "could not clean up the retired author update journal"
+if [[ -e "$pending" || -L "$pending" ]]; then
+  if author_update_committed "$pending"; then
+    sync -- "$pending" && retire_journal || die "could not clean up the committed author update journal"
+    log "cleaned up the committed author update"
+  else
+    [[ $# -eq 0 ]] || die "an interrupted update requires recovery; run lpanel-author-update"
+    rollback || die "rollback redeploy failed; recovery is pending (see $AUTHOR_LOG)"
+    log "recovered the previous author deployment"
+    exit 0
+  fi
+fi
+
+author_clean_checkout || die "the LPanel-Author checkout has local changes"
+local_rev="$(author_git -C "$AUTHOR_SRC" rev-parse HEAD)"
+author_verify_revision "$AUTHOR_SRC" "$local_rev" ||
+  die "the installed LPanel-Author revision has no trusted signature (see $AUTHOR_LOG)"
+author_fetch_main "$AUTHOR_TOKEN" || die "fetch failed; check the read-only GitHub token"
+remote_rev="$(author_git -C "$AUTHOR_SRC" rev-parse refs/remotes/origin/main)"
+author_git -C "$AUTHOR_SRC" merge-base --is-ancestor "$local_rev" "$remote_rev" || die "no fast-forward update is available"
+if [[ "$local_rev" == "$remote_rev" ]]; then log "up to date (${local_rev:0:7})"; exit 0; fi
+author_verify_revision "$AUTHOR_SRC" "$remote_rev" ||
+  die "the LPanel-Author update has no trusted signature (see $AUTHOR_LOG)"
+if [[ "${1:-}" == --check ]]; then log "update available: ${local_rev:0:7} -> ${remote_rev:0:7}"; exit 10; fi
+
+author_ingress_health || die "author ingress is not ready; configure the origin certificate and verify that both author routes are healthy before updating"
+author_health "$domain" >>"$AUTHOR_LOG" 2>&1 ||
+  die "the current author deployment failed its local health checks (see $AUTHOR_LOG)"
+log "updating ${local_rev:0:7} -> ${remote_rev:0:7}"
+stage="$(mktemp -d "$AUTHOR_ETC/.update.XXXXXX")"
+deployment_attempted=0
+committed=0
+finish_update() {
+  local status=$?
+  trap '' HUP INT TERM
+  if [[ $status -ne 0 && $committed -eq 0 && -d "$pending" ]]; then
+    if [[ $deployment_attempted -eq 0 ]]; then
+      retire_journal || die "could not clear the unused author update journal"
+    elif rollback; then
+      log "update failed and was rolled back (see $AUTHOR_LOG)"
+    else
+      die "rollback redeploy failed; recovery is pending (see $AUTHOR_LOG)"
+    fi
+  fi
+  rm -rf -- "$stage"
+}
+trap finish_update EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Prepared: keep the previous revision and both decision inodes durable
+# before changing the checkout or running the companion deployment.
+printf '%s\n' "$local_rev" >"$stage/previous"
+printf 1 >"$stage/commit-ready"
+touch -- "$stage/decision" "$stage/rollback-ready"
+sync -- "$stage/"{previous,commit-ready,decision,rollback-ready} "$stage" &&
+  mv -T -- "$stage" "$pending" && sync -- "$AUTHOR_ETC" "${AUTHOR_ETC%/*}" ||
+  die "could not persist the prepared author update"
+deployment_attempted=1
+author_git -C "$AUTHOR_SRC" reset -q --hard "$remote_rev" && deploy ||
+  die "could not deploy the author update (see $AUTHOR_LOG)"
+
+# Deployed: record the service change before verifying what is serving.
+printf 1 | write_release_marker "$pending" service || die "could not persist the deployed author update"
+verify_deployment || die "could not verify the author update (see $AUTHOR_LOG)"
+
+# Verified: advance past the service marker while retaining rollback data.
+printf 1 | write_release_marker "$pending" verified &&
+  rm -- "$pending/service" && sync -- "$pending" &&
+  sync -f -- "$AUTHOR_SRC" "$AUTHOR_ETC" ||
+  die "could not persist the verified author update"
+# Keep a catchable interruption from cutting the decision short between
+# the rename, directory sync and restoration of the pending decision.
+trap '' HUP INT TERM
+commit_release_decision "$pending" || die "could not commit the author update"
+committed=1
+retire_journal || log "committed author update journal needs cleanup"
+log "author site updated to ${remote_rev:0:7}"

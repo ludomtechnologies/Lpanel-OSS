@@ -81,6 +81,8 @@ Before tagging the Lpanel release, commit the Ed25519 signing key's **public key
 
 Use `sudo lpanel-account-update --check` to check for portal updates and `sudo lpanel-account-update` to apply them. See [Author server](docs/LICENSING.md#author-server) for bootstrap details and the signing-key risk of hosting customer sites and the portal together.
 
+The private author back-office can run on the same server at its own domain. Add `--with-author --author-domain author.domain.com` to a new co-host install, or run `sudo bash install.sh --with-author --author-domain author.domain.com` on an existing co-host. The back-office has its own repository token and updater. [Author back-office setup](docs/AUTHOR-SITE.md)
+
 ## Additional servers
 
 Add VMs as **Node.js app servers**, **PHP web servers** (so busy sites can be load balanced) or **load balancers**. See [docs/NODES.md](docs/NODES.md) and [docs/LOAD-BALANCING.md](docs/LOAD-BALANCING.md).

@@ -303,6 +303,48 @@ def test_database_commands(
         )
 
 
+@pytest.mark.parametrize(
+    ("domain", "aliases", "pending"),
+    [
+        ("author.example.test", [], None),
+        ("Hosted.Author.Example.Test", [], None),
+        ("tenant.example.test", ["alias.author.example.test"], None),
+        (
+            "tenant.example.test",
+            ["current.example.test"],
+            {"action": "set_aliases", "aliases": ["pending.author.example.test"]},
+        ),
+        ("tenant.example.test", ["*.deeper.author.example.test"], None),
+    ],
+)
+def test_author_reservation_cli_checks_existing_names(
+    account: None,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    domain: str,
+    aliases: list[str],
+    pending: dict[str, object] | None,
+) -> None:
+    with Session(engine) as session, session.begin():
+        session.get_one(Account, 1).status = "suspended"
+        session.add(
+            Site(
+                account_id=1,
+                domain=domain,
+                aliases=aliases,
+                pending_operation=pending,
+                php_version="8.3",
+            )
+        )
+    cmd = ["site", "check-author-domain"]
+    conflict = runner.invoke(cli.app, [*cmd, "author.example.test"])
+    assert conflict.exit_code == 1, conflict.output
+    assert f"existing name on hosted site {domain}" in conflict.stderr
+    available = runner.invoke(cli.app, [*cmd, "unrelated.example.test"])
+    assert available.exit_code == 0, available.output
+    assert fake_agent.calls == []
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("installed", [False, True])
 def test_rebuild_uses_panel_state(

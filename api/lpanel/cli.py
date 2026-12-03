@@ -450,6 +450,13 @@ def account_delete(account_id: ResourceId) -> None:
     typer.echo(f"Account {account_id} deleted.")
 
 
+@site_app.command("check-author-domain", hidden=True)
+def site_check_author_domain(domain: str) -> None:
+    """Verify the author reservation against the hosted-site namespace."""
+    with _panel_session(read_only=True) as panel:
+        sites.check_author_domain_available(panel.session, domain)
+
+
 @site_app.command("add")
 def site_add(
     account_id: ReferenceId,
@@ -708,6 +715,11 @@ def doctor() -> None:
     name, healthy, detail = diagnostics.nginx_check()
     outcome = "OK" if healthy else "check failed"
     typer.echo(f"{name} {outcome}. {detail}")
+
+    for name, passed, detail in diagnostics.author_checks(settings):
+        outcome = "OK" if passed else "check failed"
+        typer.echo(f"{name} {outcome}. {detail}")
+        healthy &= passed
 
     # nginx -t can require root to read TLS keys. Check SQLite and the agent
     # socket with the same privileges as the API.

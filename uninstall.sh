@@ -249,7 +249,7 @@ load_paths() {
   done
   for unit in "${guarded_units[@]}"; do mount_paths+=("$(guard_path "$unit")"); done
   if [[ "$role" == panel ]]; then
-    mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,uninstall-probe}.conf
+    mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,author,uninstall-probe}.conf
       "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock"
       "$ROOT/etc/letsencrypt/renewal-hooks/deploy/50-lpanel-render")
     if [[ "$purge" == 1 ]]; then
@@ -812,7 +812,7 @@ main() {
         lpanel-phpmyadmin-update.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
-      links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update)
+      links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update sbin/lpanel-author-update)
       if [[ "$resume" == 0 ]]; then
         for unit in lpanel-system lpanel-update-lock; do
           [[ -r "$PREFIX/current/scripts/$unit" ]] || die "the installed $unit helper is required"
@@ -835,7 +835,7 @@ main() {
     # Installer directories, activator/system runtime state, and generated nginx logs.
     purge_paths=("$AGENT_STATE" "$ROOT/var/lib/lpanel-acme" "$ROOT/var/cache/lpanel" "$ROOT/var/log/lpanel"
       "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
-      "$ROOT/var/log/nginx/"lpanel-{account,panel,admin,landing}.{access,error}.log*)
+      "$ROOT/var/log/nginx/"lpanel-{account,author,panel,admin,landing}.{access,error}.log*)
     if [[ "$role" == panel ]]; then
       purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains")
     else

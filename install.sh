@@ -22,6 +22,7 @@
 #
 # Run `bash install.sh --help` for all options.
 set -Eeuo pipefail
+set +x  # Installer inputs can contain credentials.
 
 # ---------------------------------------------------------------------------
 # The release workflow embeds the trusted key from packaging/release.pub.
@@ -88,6 +89,9 @@ Author install (Lpanel author only; also installs the account/licensing portal):
   --author-email EMAIL      Your login on the account portal (also used as admin email)
   --account-repo OWNER/NAME Private account portal repo (default: ludomtechnologies/Lpanel-Account)
   (GitHub token: env LPANEL_ACCOUNT_GITHUB_TOKEN, read-only access to that repo; asked if unset)
+  --with-author             Install the private author back-office with the portal, or add it to an existing portal
+  --author-domain DOMAIN    Dedicated hostname for the author back-office (required with --with-author)
+  (GitHub token: env LPANEL_AUTHOR_GITHUB_TOKEN, read-only access to LPanel-Author; prompted if needed)
 
 Additional server options (Node.js app server, PHP web server, load balancer):
   --server-types LIST       Comma-separated: app (Node.js apps), web (PHP web server for load
@@ -125,6 +129,8 @@ ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
 ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_SOCKET=/run/lpanel-account/web.sock; AUTHOR_PASS=""
+WITH_AUTHOR=0; AUTHOR_DOMAIN=""; AUTHOR_GH_TOKEN="${LPANEL_AUTHOR_GITHUB_TOKEN:-}"
+unset LPANEL_AUTHOR_GITHUB_TOKEN
 CHANNEL="stable"; WANT_VERSION=""; LOCAL_RELEASE=""; ALLOW_UNSIGNED=0; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
 SKIP_SSL=0; FORCE=0; ASSUME_YES=0
 CLOUDFLARE_TOKEN="${LPANEL_CLOUDFLARE_TOKEN:-}"
@@ -153,6 +159,10 @@ while [[ $# -gt 0 ]]; do
     --panel-domain)   PANEL_DOMAIN="${2:-}"; shift 2 ;;
     --admin-domain)   ADMIN_DOMAIN="${2:-}"; shift 2 ;;
     --with-account-portal) WITH_ACCOUNT=1; ROLE=panel; shift ;;
+    --with-author) WITH_AUTHOR=1; shift ;;
+    --author-domain)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "--author-domain requires a domain"
+      AUTHOR_DOMAIN="${2,,}"; shift 2 ;;
     --account-domain) ACCOUNT_DOMAIN="${2:-}"; shift 2 ;;
     --signing-key)    SIGNING_KEY_FILE="${2:-}"; shift 2 ;;
     --author-email)   AUTHOR_EMAIL="${2:-}"; shift 2 ;;
@@ -534,8 +544,12 @@ ask_questions() {
 
   local all=("$PANEL_DOMAIN" "$ADMIN_DOMAIN" "$MAIL_HOST" "$LANDING_DOMAIN")
   [[ $WITH_ACCOUNT -eq 1 ]] && all+=("$ACCOUNT_DOMAIN")
+  if [[ $WITH_AUTHOR -eq 1 ]]; then
+    [[ "$AUTHOR_DOMAIN" != "www.$LANDING_DOMAIN" ]] || die "the author domain must differ from the landing page alias"
+    all+=("$AUTHOR_DOMAIN")
+  fi
   if [[ $(printf '%s\n' "${all[@]}" | sort -u | wc -l) -ne ${#all[@]} ]]; then
-    die "every domain must be different (client panel, admin panel, mail host, landing page${ACCOUNT_DOMAIN:+, account portal})"
+    die "every system domain must be different"
   fi
 }
 
@@ -712,6 +726,7 @@ check_dns() {
   fi
   local names=("$ADMIN_DOMAIN" "$PANEL_DOMAIN" "$LANDING_DOMAIN" "www.$LANDING_DOMAIN" "$MAIL_HOST")
   [[ $WITH_ACCOUNT -eq 1 ]] && names+=("$ACCOUNT_DOMAIN")
+  [[ $WITH_AUTHOR -eq 1 ]] && names+=("$AUTHOR_DOMAIN")
   for d in "${names[@]}"; do
     if cloudflare_proxied "$d"; then
       DNS_STATUS+=("$d|cloudflare")
@@ -761,6 +776,7 @@ print_summary_and_confirm() {
   else
     printf '  License key          …%s   (checked with %s next)\n' "${LICENSE_KEY: -5}" "$ACCOUNT_URL"
   fi
+  if [[ $WITH_AUTHOR -eq 1 ]]; then printf '  Author back-office  https://%s\n' "$AUTHOR_DOMAIN"; fi
   if [[ "$WEB_STACK" == ols ]]; then
     printf '  PHP web server       OpenLiteSpeed + LSPHP 8.3 (behind nginx)\n'
   else
@@ -974,6 +990,17 @@ account_portal_install() {
     AUTHOR_PASS="(unchanged — author account already existed)"
   fi
   ok "account portal running (https://$ACCOUNT_DOMAIN once its certificate is issued)"
+}
+
+install_author_site() {
+  local helper="$PREFIX/current/scripts/lpanel-author-install"
+  local options=()
+  [[ -x "$helper" ]] || die "install a panel release that supports the author back-office first"
+  [[ $ASSUME_YES -eq 0 ]] || options+=(--yes)
+  [[ $SKIP_SSL -eq 1 ]] || options+=(--ssl)
+  printf '%s\n' "$AUTHOR_GH_TOKEN" "$CLOUDFLARE_TOKEN" | "$helper" "$AUTHOR_DOMAIN" "${options[@]}"
+  unset AUTHOR_GH_TOKEN
+  ok "author back-office configured at https://$AUTHOR_DOMAIN"
 }
 
 author_license_issue() {
@@ -1551,6 +1578,7 @@ panel_main() {
 
   systemctl enable --now lpanel-update.timer >/dev/null 2>&1
   print_done
+  if [[ $WITH_AUTHOR -eq 1 ]]; then install_author_site; fi
 }
 
 # ===========================================================================
@@ -2011,6 +2039,18 @@ node_main() {
 
 main() {
   trap cleanup_release EXIT
+  if [[ $WITH_AUTHOR -eq 1 ]]; then
+    [[ $EUID -eq 0 ]] || die "run as root (sudo bash install.sh)"
+    [[ "$ROLE" != node ]] || die "--with-author is only available on panel servers"
+    valid_domain "$AUTHOR_DOMAIN" || die "--with-author requires a valid --author-domain"
+    if [[ -e "$PREFIX/current" ]]; then
+      install_author_site
+      return
+    fi
+    [[ $WITH_ACCOUNT -eq 1 ]] || die "--with-author requires a co-hosted account portal or --with-account-portal"
+  elif [[ -n "$AUTHOR_DOMAIN" ]]; then
+    die "--author-domain requires --with-author"
+  fi
   preflight
   choose_role
   if [[ -n "$LOCAL_RELEASE" ]]; then

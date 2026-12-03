@@ -20,6 +20,7 @@ mkdir -p "$repo/packaging/license-keys"
 openssl genpkey -algorithm ED25519 -out "$fixture/license-key.pem"
 openssl pkey -in "$fixture/license-key.pem" -pubout -out "$repo/packaging/license-keys/test.pem"
 cp "$ROOT/scripts/build-release.sh" "$repo/scripts/"
+cp "$ROOT/scripts/"lpanel-author-{common,install,update} "$repo/scripts/"
 touch "$repo/install.sh" "$repo/packaging/systemd/panel/"lpanel-cloudflare-ips.{service,timer}
 cp "$ROOT/uninstall.sh" "$repo/"
 touch "$repo/scripts/lpanel-test"

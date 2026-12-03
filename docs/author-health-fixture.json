@@ -1,0 +1,9 @@
+{
+  "author_revision": "0006",
+  "portal_revision": "0013",
+  "operations_revision": "0013",
+  "protocol_version": 1,
+  "mode": "split",
+  "writes_enabled": true,
+  "code": null
+}

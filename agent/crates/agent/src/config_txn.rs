@@ -165,9 +165,16 @@ impl RecoveryHealth {
         loop {
             match prepare_configuration(fs, runner, &health).await {
                 Ok(_) => break,
-                // Activation holds the lock through its health check and any
-                // rollback. Leave the old layout intact until it finishes.
-                Err(ConfigError::ActivationInProgress) => sleep(Duration::from_millis(100)).await,
+                Err(ConfigError::ActivationInProgress) => {
+                    // An author render can ask for a socket probe while it holds
+                    // the config lock. Leave recovery and mutations behind that
+                    // lock, and retry startup recovery once the render releases it.
+                    if fs.author_agent_start_requested().is_ok_and(|held| held) {
+                        health.0.retry.notify_one();
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
                 Err(error) => {
                     health.record_issue("lpanel-agent", error.to_string()).await;
                     break;

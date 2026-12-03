@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     account_portal_domain: str = ""
     account_portal_upstream_api: str = "unix:/run/lpanel-account/api.sock"
     account_portal_upstream_web: str = "unix:/run/lpanel-account/web.sock"
+    author_domain: str = ""
     account_url: str = ""
     server_fingerprint: str = ""
     license_key: SecretStr = SecretStr("")

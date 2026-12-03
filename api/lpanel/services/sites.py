@@ -108,6 +108,7 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
             settings.mail_host,
             settings.landing_domain,
             settings.account_portal_domain,
+            settings.author_domain,
         )
         if domain
     }
@@ -117,6 +118,30 @@ def _check_system_names(names: set[str], settings: Settings) -> None:
         for system in reserved
     ):
         raise SiteNameReserved("Domain or alias is reserved for the panel.")
+
+
+def check_author_domain_available(db: Session, domain: str) -> None:
+    name = _domain(domain)
+    wildcards = set(wildcard_keys(name, list(proper_suffixes(name))))
+    # The namespace index contains primary names, current aliases, and
+    # pending alias changes, including names on suspended sites.
+    conflict = db.scalar(
+        select(Site.domain)
+        .join(SiteName)
+        .where(
+            ((SiteName.name == name) & SiteName.kind.in_(("name", "descendant")))
+            | _indexed_names("wildcard", wildcards)
+            | (
+                (SiteName.kind == "wildcard")
+                & SiteName.name.endswith("." + name, autoescape=True)
+            )
+        )
+        .limit(1)
+    )
+    if conflict is not None:
+        raise SiteConflict(
+            f"Author domain overlaps an existing name on hosted site {conflict}."
+        )
 
 
 def set_domain_assignment(

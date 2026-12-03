@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Called by install.sh after the panel and account portal are available.
+set +x
+set -Eeuo pipefail
+
+die() { printf '[lpanel-author-install] ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "must run as root"
+[[ $# -ge 1 ]] || die "usage: lpanel-author-install DOMAIN [--yes] [--ssl]"
+domain="$1"
+shift
+assume_yes=0
+setup_ssl=0
+for option; do
+  case "$option" in
+    --yes) assume_yes=1 ;;
+    --ssl) setup_ssl=1 ;;
+    *) die "usage: lpanel-author-install DOMAIN [--yes] [--ssl]" ;;
+  esac
+done
+script_dir="$(dirname -- "$(readlink -f -- "$0")")"
+# shellcheck source=scripts/lpanel-update-lock
+. "$script_dir/lpanel-update-lock"
+# shellcheck source=scripts/lpanel-author-common
+. "$script_dir/lpanel-author-common"
+
+author_deploy_context wait
+[[ -z "${LPANEL_AUTHOR_DOMAIN:-}" || "$LPANEL_AUTHOR_DOMAIN" == "$domain" ]] ||
+  die "the author site is already configured as $LPANEL_AUTHOR_DOMAIN"
+"$PANEL_SYSTEM" check-author-domain "$domain"
+[[ -S /run/lpanel-account/api.sock ]] || die "the co-hosted account portal API socket is unavailable"
+
+private_state_dir "$AUTHOR_ETC" && private_state_dir "$AUTHOR_ROOT" || die "untrusted author deployment directory"
+author_trust_config
+if author_rollback_pending "$AUTHOR_ETC"; then
+  die "an interrupted update requires recovery; run lpanel-author-update"
+fi
+
+stage="$(mktemp -d "$AUTHOR_ETC/.install.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+token=""
+IFS= read -r token || [[ -z "$token" ]] || die "incomplete GitHub token"
+cloudflare_token=""
+if [[ $setup_ssl -eq 1 ]]; then
+  IFS= read -r cloudflare_token || [[ -z "$cloudflare_token" ]] || die "incomplete Cloudflare token"
+  [[ -z "$cloudflare_token" || ( ${#cloudflare_token} -le 256 && "$cloudflare_token" =~ ^[A-Za-z0-9_-]+$ ) ]] ||
+    die "invalid Cloudflare token"
+fi
+if [[ -z "$token" && ! -s "$AUTHOR_TOKEN" && $assume_yes -eq 0 ]] && { exec 5<>/dev/tty; } 2>/dev/null; then
+  printf 'Author GitHub token (read-only Contents access to LPanel-Author, hidden): ' >&5
+  IFS= read -rs token <&5 || die "could not read the GitHub token"
+  printf '\n' >&5
+  exec 5>&-
+fi
+auth_file="$AUTHOR_TOKEN"
+if [[ -n "$token" ]]; then
+  author_token_valid "$token" || die "invalid GitHub token"
+  printf '%s\n' "$token" >"$stage/github.token"
+  auth_file="$stage/github.token"
+fi
+unset token
+
+require_deploy_helpers() {
+  local helper
+  for helper in install update author; do
+    [[ -x "$1/deploy/cohost/$helper.sh" ]] || die "LPanel-Author is missing deploy/cohost/$helper.sh"
+  done
+}
+
+if [[ ! -d "$AUTHOR_SRC/.git" ]]; then
+  [[ ! -e "$AUTHOR_SRC" && ! -L "$AUTHOR_SRC" ]] || die "unexpected author source directory"
+  clone="$(mktemp -d "$AUTHOR_ROOT/.clone.XXXXXX")"
+  trap 'rm -rf -- "$stage" "$clone"' EXIT
+  if ! author_auth_git "$auth_file" clone --quiet --no-checkout --single-branch --branch main --no-tags "$AUTHOR_REPO" "$clone"; then
+    die "could not clone LPanel-Author with the read-only token"
+  fi
+  revision="$(author_git -C "$clone" rev-parse refs/heads/main)" &&
+    author_verify_revision "$clone" "$revision" ||
+    die "the LPanel-Author main revision has no trusted signature (see $AUTHOR_LOG)"
+  author_git -C "$clone" reset --quiet --hard "$revision" || die "could not prepare the verified author checkout"
+  require_deploy_helpers "$clone"
+  mv -T -- "$clone" "$AUTHOR_SRC" || die "could not install the verified author checkout"
+else
+  private_state_dir "$AUTHOR_SRC" && private_state_dir "$AUTHOR_SRC/.git" || die "untrusted author checkout"
+  [[ "$(author_git -C "$AUTHOR_SRC" symbolic-ref -q HEAD)" == refs/heads/main &&
+     "$(author_git -C "$AUTHOR_SRC" remote get-url origin)" == "$AUTHOR_REPO" ]] || die "unexpected author checkout"
+  revision="$(author_git -C "$AUTHOR_SRC" rev-parse HEAD)" &&
+    author_verify_revision "$AUTHOR_SRC" "$revision" ||
+    die "the installed LPanel-Author revision has no trusted signature (see $AUTHOR_LOG)"
+  author_clean_checkout || die "the LPanel-Author checkout has local changes"
+  if [[ -z "${LPANEL_AUTHOR_DOMAIN:-}" ]]; then
+    # A failed deployment may have left a signed checkout before enablement.
+    # The updater is unavailable until then, so retry from the current main.
+    author_fetch_main "$auth_file" || die "fetch failed; check the read-only GitHub token"
+    candidate="$(author_git -C "$AUTHOR_SRC" rev-parse refs/remotes/origin/main)"
+    author_git -C "$AUTHOR_SRC" merge-base --is-ancestor "$revision" "$candidate" || die "no fast-forward update is available"
+    author_verify_revision "$AUTHOR_SRC" "$candidate" || die "the LPanel-Author update has no trusted signature (see $AUTHOR_LOG)"
+    author_git -C "$AUTHOR_SRC" reset --quiet --hard "$candidate" || die "could not install the verified author checkout"
+  elif [[ "$auth_file" != "$AUTHOR_TOKEN" ]]; then
+    author_auth_git "$auth_file" ls-remote --exit-code "$AUTHOR_REPO" HEAD || die "the token cannot read LPanel-Author"
+  fi
+  require_deploy_helpers "$AUTHOR_SRC"
+fi
+if [[ "$auth_file" != "$AUTHOR_TOKEN" ]]; then
+  sync -- "$auth_file" && mv -fT -- "$auth_file" "$AUTHOR_TOKEN" && sync -- "$AUTHOR_ETC" ||
+    die "could not save the author GitHub token"
+fi
+
+if [[ -z "${LPANEL_AUTHOR_DOMAIN:-}" ]]; then
+  "$AUTHOR_SRC/deploy/cohost/install.sh" --domain "$domain" --config-dir "$AUTHOR_ETC" \
+    --api-socket /run/lpanel-author/api.sock --web-socket /run/lpanel-author/web.sock \
+    </dev/null >>"$AUTHOR_LOG" 2>&1 || die "author deployment failed (see $AUTHOR_LOG)"
+fi
+author_health "$domain" >>"$AUTHOR_LOG" 2>&1 || die "author deployment health check failed (see $AUTHOR_LOG)"
+"$PANEL_SYSTEM" enable-author "$domain"
+if [[ $setup_ssl -eq 1 ]]; then
+  if [[ -n "$cloudflare_token" ]] &&
+      ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -Fxq 'install ok installed'; then
+    apt-get update -qq >>"$AUTHOR_LOG" 2>&1 &&
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        python3-certbot-dns-cloudflare >>"$AUTHOR_LOG" 2>&1 || die "could not install the Certbot Cloudflare plugin"
+  fi
+  printf '%s\n' "$cloudflare_token" | "$PANEL_SYSTEM" ssl-author "$domain" ||
+    die "author certificate setup is pending; run 'lpanel-system ssl $domain' once DNS and certificate credentials are ready"
+fi

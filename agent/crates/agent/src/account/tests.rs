@@ -669,6 +669,63 @@ async fn startup_converts_legacy_suspension_after_activation_releases_the_lock()
 }
 
 #[tokio::test]
+async fn author_start_handoff_defers_suspension_recovery_until_the_render_releases_its_lock() {
+    use nix::fcntl::{Flock, FlockArg};
+    use tokio::time::{sleep, timeout};
+
+    let mut fixture = Fixture::new([0; 20]);
+    fixture.create().await;
+    fixture.legacy_suspension();
+    let configuration = fixture.ops.fs.lock_configuration().unwrap();
+    let journal = fixture.path("/var/lib/lpanel-agent/transactions/system-nginx.restart");
+    fs::create_dir(&journal).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = journal.join("author-agent-start");
+    fs::write(&marker, b"").unwrap();
+    let fs = fixture.ops.fs.clone();
+    let runner = fixture.runner.clone();
+    let mut startup =
+        tokio::spawn(async move { RecoveryHealth::recover_at_startup(&fs, runner.as_ref()).await });
+    assert!(
+        timeout(Duration::from_millis(30), &mut startup)
+            .await
+            .is_err()
+    );
+
+    let handoff = Flock::lock(fs::File::open(&marker).unwrap(), FlockArg::LockExclusive).unwrap();
+    fixture.ops.recovery = timeout(Duration::from_secs(3), startup)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!fixture.ops.recovery.is_degraded().await);
+    let ping = fixture.call("system.ping", json!({})).await;
+    assert_eq!(ping["result"]["pong"], true);
+    let write = fixture
+        .call("account.unsuspend", json!({"user": "alice"}))
+        .await;
+    assert_eq!(write["ok"], false, "{write}");
+    assert!(!fixture.path(SITE).exists());
+    assert!(fixture.path(POOL_SOCKET).exists());
+
+    drop(handoff);
+    fs::remove_dir_all(journal).unwrap();
+    drop(configuration);
+    let recovery = fixture.ops.recovery.clone();
+    let fs = fixture.ops.fs.clone();
+    let runner = fixture.runner.clone();
+    let retry = tokio::spawn(async move { recovery.retry_services(&fs, runner.as_ref()).await });
+    timeout(Duration::from_secs(5), async {
+        while !fixture.path(SAVED_POOL).exists() || fixture.path(POOL_SOCKET).exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_suspended_vhost(&fixture.path(SITE), "example.com");
+    retry.abort();
+}
+
+#[tokio::test]
 async fn failed_startup_conversion_rolls_back_and_other_accounts_can_write() {
     // Account creation, nginx baseline, failed candidate validation, then successful rollback.
     let mut fixture = Fixture::new([0, 0, 1].into_iter().chain([0; 20]));

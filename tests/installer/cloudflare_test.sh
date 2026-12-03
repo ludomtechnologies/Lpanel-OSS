@@ -188,6 +188,7 @@ sed -n '/^# Keep these helpers/,/^cert_for()/ { /^cert_for()/!p; }' \
 cmp "$test_tmp/installer-helpers" "$test_tmp/system-helpers"
 # shellcheck disable=SC1090
 source <(sed -n '/^# Keep these helpers/,/^case / { /^case /!p; }' "$ROOT/scripts/lpanel-system")
+load_system_config() { :; } # Tests supply the configuration globals directly.
 # shellcheck source=scripts/lpanel-update-lock
 source "$ROOT/scripts/lpanel-update-lock"
 AGENT_STATE="$test_tmp/agent-state"
@@ -302,8 +303,18 @@ test_nginx_candidate() {
 systemctl() {
   assert_config_locked || return 1
   printf 'systemctl %s\n' "$*" >>"$test_tmp/services"
+  if [[ "$*" == 'restart lpanel-agent lpanel-api' ]]; then
+    if [[ -f "$test_tmp/reject-author-panel-restart" ]] && grep -q '^LPANEL_AUTHOR_DOMAIN=' "$ETC/lpanel.conf"; then
+      return 1
+    fi
+    return 0
+  fi
   case "$1" in
     show)
+      if [[ "$*" == 'show --property=MainPID --value lpanel-agent' ]]; then
+        printf '1234\n'
+        return
+      fi
       [[ "$*" == 'show --property=ActiveState --value nginx' ]] || return 1
       printf '%s\n' "${NGINX_SERVICE_STATE:-active}"
       ;;
@@ -785,8 +796,7 @@ phase = failure.read_text().strip()
 def fail_sync(fd):
     path = Path(os.readlink(f"/proc/self/fd/{fd}"))
     if failure.exists() and path == journal and (
-        phase == "commit" and (journal / "decision").stat().st_size
-        or phase == "apply" and (journal / "service").stat().st_size
+        phase == "apply" and (journal / "service").stat().st_size
     ):
         failure.unlink()
         raise OSError(errno.EIO, f"injected nginx {phase} fsync failure")
@@ -855,6 +865,16 @@ python3() {
   else
     command python3 "$@"
   fi
+}
+
+sync() {
+  if [[ "$*" == "-- $nginx_journal" && -s "$nginx_journal/decision" &&
+        -f "$test_tmp/fail-journal-sync" && "$(<"$test_tmp/fail-journal-sync")" == commit ]]; then
+    rm "$test_tmp/fail-journal-sync"
+    printf 'injected nginx commit fsync failure\n' >&2
+    return 1
+  fi
+  command sync "$@"
 }
 
 # Every new allocation fails once the journal has been prepared. Restoring
@@ -1229,6 +1249,211 @@ else
 fi
 cmp "$test_tmp/original-custom" "$renewals/custom.conf"
 cmp "$test_tmp/original-broken" "$renewals/broken.conf"
+
+# Author ingress and its domain reservation are committed together. A panel
+# restart failure must restore the previous file and remove the new vhost.
+(
+  load_system_config() {
+    unset LPANEL_AUTHOR_DOMAIN
+    # shellcheck disable=SC1091
+    source "$ETC/lpanel.conf"
+    AUTHOR="${LPANEL_AUTHOR_DOMAIN:-}"
+  }
+  verify_panel_api() {
+    [[ "$1" == 1.2.3 ]] || return 1
+    printf '%s\n' "${2:-through-nginx}" >>"$test_tmp/author-panel-api-probes"
+  }
+  LPANEL_AGENT_SOCKET="$test_tmp/agent.sock"
+  python3() {
+    if [[ "$*" != "-I - $LPANEL_AGENT_SOCKET 1234" ]]; then command python3 "$@"; return; fi
+    assert_config_locked &&
+      ! flock -sn "$nginx_journal/author-agent-start" true &&
+      [[ ! -s "$nginx_journal/decision" ]] || return 1
+    if grep -q '^LPANEL_AUTHOR_DOMAIN=' "$ETC/lpanel.conf"; then
+      printf 'candidate\n' >>"$test_tmp/author-agent-probes"
+      [[ "${author_agent_failure:-0}" == 0 ]]
+    else
+      printf 'rollback\n' >>"$test_tmp/author-agent-probes"
+      [[ "${rollback_agent_failure:-0}" == 0 ]]
+    fi
+  }
+  check_hosted_author_names() {
+    assert_config_locked && [[ "$1" == author.example.test ]] || return 1
+    case "${author_conflict:-}" in
+      existing) return 1 ;;
+      in-flight) ! grep -Fq 'LPANEL_AUTHOR_DOMAIN=' "$ETC/lpanel.conf" ;;
+    esac
+  }
+  verify_author_ingress() {
+    assert_config_locked &&
+      [[ "$1" == "${author_expected_cert:-$LE/author.example.test/fullchain.pem}" &&
+         -s "$nginx_journal/service" && ! -s "$nginx_journal/decision" ]] &&
+      grep -Fxq "    127.0.0.1 $2;" "$NGINX_DIR/lpanel-author.conf" &&
+      grep -Fq 'proxy_pass http://unix:/run/lpanel-author/api.sock:;' "$NGINX_DIR/lpanel-author.conf" || return 1
+    printf '%s\n' "$1" >>"$test_tmp/author-ingress-probes"
+    [[ "${author_ingress_failure:-0}" == 0 ]]
+  }
+  mkdir -p "$PREFIX/current"
+  printf '1.2.3\n' >"$PREFIX/current/VERSION"
+  printf '# panel configuration\n' >"$ETC/lpanel.conf"
+  cp "$ETC/lpanel.conf" "$test_tmp/original-panel-conf"
+  for author_conflict in existing in-flight; do
+    if cmd_render '' '' author.example.test; then exit 1; fi
+    cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
+    [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
+  done
+  unset author_conflict
+  touch "$test_tmp/reject-author-panel-restart"
+  if cmd_render '' '' author.example.test; then exit 1; fi
+  cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
+  [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
+  rm "$test_tmp/reject-author-panel-restart"
+
+  : >"$test_tmp/author-agent-probes"
+  if author_agent_failure=1 cmd_render '' '' author.example.test; then exit 1; fi
+  printf 'candidate\nrollback\n' | cmp - "$test_tmp/author-agent-probes"
+  cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
+  [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
+
+  if author_agent_failure=1 rollback_agent_failure=1 cmd_render '' '' author.example.test; then exit 1; fi
+  cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
+  [[ ! -e "$NGINX_DIR/lpanel-author.conf" && -d "$nginx_journal" && ! -s "$nginx_journal/decision" ]]
+  if rollback_agent_failure=1 cmd_recover_nginx_boot; then exit 1; fi
+  [[ -d "$nginx_journal" ]]
+  cmd_recover_nginx_boot
+  [[ ! -e "$nginx_journal" ]]
+  [[ "$(tail -n 1 "$test_tmp/author-panel-api-probes")" == --direct ]]
+
+  cmd_render '' '' author.example.test
+  grep -Fxq 'LPANEL_AUTHOR_DOMAIN="author.example.test"' "$ETC/lpanel.conf"
+  grep -Fxq '    server_name author.example.test;' "$NGINX_DIR/lpanel-author.conf"
+  [[ ! -e "$test_tmp/author-ingress-probes" ]]
+  load_system_config
+
+  ACCOUNT_ETC="$test_tmp/author-portal"
+  AUTHOR_ETC="$test_tmp/author-etc"
+  mkdir -m 0700 "$ACCOUNT_ETC"
+  cloudflare_proxied() { [[ "$1" == "$AUTHOR" && "${author_proxied:-1}" == 1 ]]; }
+  points_here() { [[ "$*" == "$AUTHOR 203.0.113.10" ]]; }
+  store_cloudflare_token
+  author_pending() {
+    grep -Fxq '    return 503;' "$NGINX_DIR/lpanel-author.conf" &&
+      grep -Fxq "    ssl_certificate     $SNAKE_CERT;" "$NGINX_DIR/lpanel-author.conf" &&
+      ! grep -q 'proxy_pass' "$NGINX_DIR/lpanel-author.conf"
+  }
+  write_author_cert() {
+    mkdir -p "$LE/$AUTHOR"
+    printf 'author cert\n' >"$LE/$AUTHOR/fullchain.pem"
+    printf 'author key\n' >"$LE/$AUTHOR/privkey.pem"
+  }
+  certbot() {
+    printf '%s\n' "$*" >>"$test_tmp/certbot" || return 1
+    if [[ "$*" != *"--cert-name $AUTHOR -d $AUTHOR"* ]]; then return 0; fi
+    if [[ "${reject_shared_credentials:-0}" == 1 &&
+          "$*" == *"--dns-cloudflare-credentials $ETC/cloudflare.ini "* ]]; then
+      return 1
+    fi
+    if [[ "$*" == *"--dns-cloudflare-credentials $AUTHOR_ETC/"* ]]; then
+      local credentials
+      while [[ "$1" != --dns-cloudflare-credentials ]]; do shift; done
+      credentials="$2"
+      [[ "$(stat -c '%u:%a' "$credentials")" == "$EUID:600" ]] &&
+        grep -Fxq 'dns_cloudflare_api_token = author-fallback-token' "$credentials" || return 1
+      [[ "${reject_author_credentials:-0}" == 0 ]] || return 1
+      printf '[renewalparams]\ndns_cloudflare_credentials = %s\n' "$credentials" >"$renewals/$AUTHOR.conf" || return 1
+    fi
+    if [[ "${issue_author_cert:-0}" == 1 ]]; then write_author_cert || return 1; fi
+    author_pending || return 1
+    # Certbot 3.2+ runs the installed deploy hook during certonly.
+    grep -Fxq 'exec /usr/local/sbin/lpanel-system render' "${LE%/*}/renewal-hooks/deploy/50-lpanel-render" &&
+      cmd_render && author_pending &&
+      cp "$NGINX_DIR/lpanel-author.conf" "$test_tmp/author-acme-only" &&
+      printf 'closed\n' >>"$test_tmp/author-certbot-hook"
+  }
+
+  # A failed attempt at both credentials leaves the shared token and all
+  # existing renewal profiles untouched, even with a legacy hook to migrate.
+  cp "$ETC/cloudflare.ini" "$test_tmp/shared-cloudflare.ini"
+  cp "$test_tmp/original-exact" "$renewals/exact.conf"
+  cp -a "$renewals" "$test_tmp/before-author-issuance"
+  : >"$test_tmp/certbot"
+  if reject_shared_credentials=1 reject_author_credentials=1 cmd_author_ssl "$AUTHOR" author-fallback-token; then exit 1; fi
+  grep -Fq -- "--dns-cloudflare-credentials $ETC/cloudflare.ini" "$test_tmp/certbot"
+  grep -Fq -- "--dns-cloudflare-credentials $AUTHOR_ETC/cloudflare-" "$test_tmp/certbot"
+  [[ $(wc -l <"$test_tmp/certbot") -eq 2 ]]
+  if compgen -G "$AUTHOR_ETC/cloudflare-*.ini"; then exit 1; fi
+  cmp "$test_tmp/shared-cloudflare.ini" "$ETC/cloudflare.ini"
+  diff -r "$test_tmp/before-author-issuance" "$renewals"
+  author_pending
+
+  # An already installed cert must not let the ACME bootstrap render commit
+  # the routes. A newly issued cert must not let the deploy hook commit them.
+  : >"$test_tmp/certbot"
+  write_author_cert
+  if author_ingress_failure=1 cmd_ssl "$AUTHOR"; then exit 1; fi
+  [[ $(wc -l <"$test_tmp/certbot") -eq 1 ]]
+  grep -Fq -- "--dns-cloudflare --dns-cloudflare-credentials $ETC/cloudflare.ini --cert-name $AUTHOR -d $AUTHOR" "$test_tmp/certbot"
+  cmp "$test_tmp/author-acme-only" "$NGINX_DIR/lpanel-author.conf"
+  [[ ! -e "$nginx_journal" && $(wc -l <"$test_tmp/author-ingress-probes") -eq 2 ]]
+
+  rm "$LE/$AUTHOR/"{fullchain,privkey}.pem
+  : >"$test_tmp/certbot"
+  if issue_author_cert=1 author_ingress_failure=1 author_proxied=0 cmd_ssl "$AUTHOR"; then exit 1; fi
+  [[ $(wc -l <"$test_tmp/certbot") -eq 1 ]]
+  grep -Fq -- "--webroot -w $ACME_ROOT --cert-name $AUTHOR -d $AUTHOR" "$test_tmp/certbot"
+  cmp "$test_tmp/author-acme-only" "$NGINX_DIR/lpanel-author.conf"
+  printf 'closed\nclosed\n' | cmp - "$test_tmp/author-certbot-hook"
+  [[ ! -e "$nginx_journal" && $(wc -l <"$test_tmp/author-ingress-probes") -eq 4 ]]
+
+  # An unrelated panel certificate request or a release render leaves a
+  # pending author vhost closed, independently of the companion's health.
+  : >"$test_tmp/author-ingress-probes"
+  (
+    lock_panel_config acquire
+    author_ingress_failure=1 cmd_render 1.2.3 --defer-commit
+    [[ -d "$nginx_journal" && ! -s "$nginx_journal/decision" ]]
+    nginx_render_journal commit-deferred
+    recover_nginx_render
+  )
+  points_here() { [[ "$*" == "$PANEL 203.0.113.10" ]]; }
+  author_ingress_failure=1 cmd_ssl "$PANEL"
+  author_pending
+  [[ ! -s "$test_tmp/author-ingress-probes" ]]
+
+  reject_shared_credentials=1 cmd_author_ssl "$AUTHOR" author-fallback-token
+  cert_credentials="$(sed -n 's/^dns_cloudflare_credentials = //p' "$renewals/$AUTHOR.conf")"
+  [[ "$cert_credentials" == "$AUTHOR_ETC"/cloudflare-*.ini && "$(stat -c %a "$cert_credentials")" == 600 ]]
+  cmp "$test_tmp/shared-cloudflare.ini" "$ETC/cloudflare.ini"
+  [[ ! -e "$nginx_journal" && $(wc -l <"$test_tmp/author-ingress-probes") -eq 1 ]]
+  grep -Fxq '    default $remote_addr;' "$NGINX_DIR/lpanel-author.conf"
+  grep -Fxq '    proxy_set_header X-Real-IP $lpanel_author_client_addr;' "$NGINX_DIR/lpanel-author.conf"
+  grep '^limit_req_zone ' "$NGINX_DIR/lpanel-author.conf" >"$test_tmp/author-zone"
+  (
+    lock_panel_config acquire
+    author_ingress_failure=1 cmd_render 1.2.3 --defer-commit
+    nginx_render_journal commit-deferred
+    recover_nginx_render
+  )
+  # The Certbot deploy hook's render leaves enabled routes in place during
+  # an author outage and does not attempt an author health probe.
+  author_ingress_failure=1 author_proxied=0 cmd_render
+  grep -Fxq '    default $realip_remote_addr;' "$NGINX_DIR/lpanel-author.conf"
+  grep -Fxq '    proxy_set_header X-Real-IP $lpanel_author_client_addr;' "$NGINX_DIR/lpanel-author.conf"
+  grep '^limit_req_zone ' "$NGINX_DIR/lpanel-author.conf" | cmp - "$test_tmp/author-zone"
+  [[ $(wc -l <"$test_tmp/author-ingress-probes") -eq 1 ]]
+
+  # A manually provisioned Cloudflare Origin Certificate can enable ingress
+  # when there are no usable DNS-01 credentials.
+  mv "$ETC/cloudflare.ini" "$test_tmp/shared-cloudflare.saved"
+  mv "$cert_credentials" "$test_tmp/author-cloudflare.saved"
+  manual_author_cert="$SYSTEM_SSL/$AUTHOR"
+  mkdir -p "$manual_author_cert"
+  mv "$LE/$AUTHOR/"{fullchain,privkey}.pem "$manual_author_cert/"
+  author_expected_cert="$manual_author_cert/fullchain.pem" cmd_ssl "$AUTHOR"
+  [[ $(wc -l <"$test_tmp/author-ingress-probes") -eq 2 ]]
+  mv "$test_tmp/shared-cloudflare.saved" "$ETC/cloudflare.ini"
+  mv "$test_tmp/author-cloudflare.saved" "$cert_credentials"
+)
 
 # Parse environment/CLI input and reject credentials that could inject INI settings.
 LPANEL_CLOUDFLARE_TOKEN=test_CF-token-123 bash "$0" --cf-input

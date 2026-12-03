@@ -151,6 +151,9 @@ if [[ "$ROLE" == panel ]]; then
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
   lock_panel_config "$UPDATE_LOCK" || die "panel configuration cannot be changed"
+  # The installer can enable the author site between the first read and the lock.
+  unset LPANEL_AUTHOR_DOMAIN
+  load_env
   # shellcheck source=scripts/lpanel-update-license
   . "$script_dir/lpanel-update-license"
   BACKUP_DIR="$AGENT_STATE/update-backups"
@@ -477,18 +480,6 @@ finally:
     if not keep_stage:
         shutil.rmtree(stage, ignore_errors=True)
 ' "$DB_FILE" "${backup:+yes}" <"$input"
-}
-
-write_backup_marker() {
-  local name="$1"
-  local marker
-  marker="$(mktemp "$BACKUP_DIR/.$name.XXXXXX")" || return 1
-  if ! cat >"$marker" || ! sync -- "$marker" ||
-     ! mv -fT -- "$marker" "$BACKUP_DIR/$name"; then
-    rm -f -- "$marker"
-    return 1
-  fi
-  sync -- "$BACKUP_DIR"
 }
 
 api_guard_loaded() {
@@ -844,6 +835,9 @@ install_links() {
     if [[ -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]]; then
       ln -sfn "$driver_link/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update || return 1
     fi
+    if [[ -x "$driver/scripts/lpanel-author-update" ]]; then
+      ln -sfn "$driver_link/scripts/lpanel-author-update" /usr/local/sbin/lpanel-author-update || return 1
+    fi
   else
     ln -sfn "$PREFIX/current/bin/lpanel-node"                /usr/local/bin/lpanel-node || return 1
     ln -sfn "$PREFIX/current/scripts/lpanel-node-firewall"   /usr/local/sbin/lpanel-node-firewall
@@ -951,9 +945,15 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate"; then driver="$new"; fi
   if [[ "$ROLE" == panel ]]; then
     compat_dropin="$API_LEGACY_DROPIN"
+    if [[ -n "${LPANEL_AUTHOR_DOMAIN:-}" && ! -x "$new/scripts/lpanel-author-install" ]]; then
+      die "release switch would remove support for the configured author back-office"
+    fi
     installed_links+=(/usr/local/sbin/lpanel-system /usr/local/bin/lpanel)
     if [[ -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]]; then
       installed_links+=(/usr/local/sbin/lpanel-account-update)
+    fi
+    if [[ -x "$driver/scripts/lpanel-author-update" ]]; then
+      installed_links+=(/usr/local/sbin/lpanel-author-update)
     fi
   else
     compat_dropin="$NODE_LEGACY_DROPIN"
@@ -1122,7 +1122,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       local saved_marker_name
       for saved_marker_name in "${backup_markers[@]}"; do
         if [[ -f "$unit_backup/$saved_marker_name" ]]; then
-          write_backup_marker "$saved_marker_name" <"$unit_backup/$saved_marker_name" ||
+          write_release_marker "$BACKUP_DIR" "$saved_marker_name" <"$unit_backup/$saved_marker_name" ||
             die "could not restore the previous $saved_marker_name marker"
         else
           rm -f -- "$BACKUP_DIR/$saved_marker_name" && sync -- "$BACKUP_DIR" ||
@@ -1276,8 +1276,8 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   if [[ "$ROLE" == panel ]]; then
     marker_attempted=1
     # Older activators use the entire legacy marker as a filename.
-    if ! printf '%s\n' "$dbbak" | write_backup_marker last-switch-db ||
-       ! printf '%s\n' "$dbbak" "$new" "$old" | write_backup_marker last-switch-db-releases; then
+    if ! printf '%s\n' "$dbbak" | write_release_marker "$BACKUP_DIR" last-switch-db ||
+       ! printf '%s\n' "$dbbak" "$new" "$old" | write_release_marker "$BACKUP_DIR" last-switch-db-releases; then
       rollback_now
       return 1
     fi

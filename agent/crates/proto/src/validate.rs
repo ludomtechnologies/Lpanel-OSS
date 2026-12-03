@@ -16,12 +16,13 @@ const RESERVED_USERS: &[&str] = &[
 ];
 const LANDING_DOMAIN: &str = "LPANEL_LANDING_DOMAIN";
 // Older installs serve admin on the panel domain. Only author installs have an account portal.
-const SYSTEM_DOMAIN_VARS: [(&str, bool); 5] = [
+const SYSTEM_DOMAIN_VARS: [(&str, bool); 6] = [
     ("LPANEL_PANEL_DOMAIN", true),
     ("LPANEL_MAIL_HOST", true),
     (LANDING_DOMAIN, true),
     ("LPANEL_ADMIN_DOMAIN", false),
     ("LPANEL_ACCOUNT_PORTAL_DOMAIN", false),
+    ("LPANEL_AUTHOR_DOMAIN", false),
 ];
 
 pub fn ping_params(params: &Map<String, Value>) -> Result<(), ResponseError> {

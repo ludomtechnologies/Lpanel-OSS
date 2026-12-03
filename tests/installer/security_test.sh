@@ -22,6 +22,7 @@ NODE_NAME=fixture; NODE_NETWORK=private; NODE_ADDRESS=192.0.2.2
 NODE_INGRESS=via-panel; NODE_PUBLIC_IP=192.0.2.2; SERVER_TYPES=app
 ETC="$fixture/etc"
 mkdir -p "$ETC/pki" "$fixture/portal/deploy/cohost" "$fixture/portal/.git" "$fixture/account" "$fixture/bin"
+chmod 0700 "$fixture/account"
 printf '%s\n' "$ACCOUNT_TOKEN" >"$fixture/account/github.token"
 chmod 0600 "$fixture/account/github.token"
 ACCOUNT_CONFIG="$fixture/panel.conf"
@@ -91,16 +92,18 @@ check_account_repo_access
 node_join
 node_wait_online
 
-# Exercise the author updater's old-config migration and token transport with
+# Exercise the portal updater's old-config migration and token transport with
 # a stubbed checkout, deployment command and renderer.
 sed -e "s|^SRC=.*|SRC=$fixture/portal|" \
     -e "s|^ETC=.*|ETC=$fixture/account|" \
+    -e "s|^AUTHOR_ETC=.*|AUTHOR_ETC=$fixture/author-etc|" \
     -e "s|^LOG=.*|LOG=$fixture/account-update.log|" \
     -e "s|^PANEL_CONF=.*|PANEL_CONF=$ACCOUNT_CONFIG|" \
     -e "s|/usr/local/sbin/lpanel-system|$fixture/bin/render|" \
     -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
     "$ROOT/scripts/lpanel-account-update" >"$fixture/account-update"
-cat >"$fixture/lpanel-update-lock" <<'STUB'
+cp "$ROOT/scripts/lpanel-update-lock" "$fixture/lpanel-update-lock"
+cat >>"$fixture/lpanel-update-lock" <<'STUB'
 AGENT_STATE="$fixture/state"
 lock_panel_config() { [[ "$*" == acquire ]]; }
 STUB
@@ -111,7 +114,8 @@ reject_secret_args "$@"
 case "$3" in
   fetch)
     [[ "$GIT_CONFIG_COUNT:$GIT_CONFIG_KEY_0" == 1:http.extraHeader ]]
-    [[ "$GIT_CONFIG_VALUE_0" == "Authorization: Basic $(printf 'x-access-token:%s' "$ACCOUNT_TOKEN" | base64 -w0)" ]] ;;
+    [[ "$GIT_CONFIG_VALUE_0" == "Authorization: Basic $(printf 'x-access-token:%s' "$ACCOUNT_TOKEN" | base64 -w0)" ]]
+    touch "$fixture/portal-fetch" ;;
   rev-parse) printf '0123456789abcdef\n' ;;
   merge) : ;;
   *) exit 1 ;;
@@ -131,8 +135,30 @@ set -euo pipefail
 [[ -f "$fixture/socket-config-rendered" ]]
 touch "$fixture/portal-deployed"
 STUB
-chmod +x "$fixture/bin/git" "$fixture/bin/render" "$fixture/portal/deploy/cohost/update.sh"
+cat >"$fixture/bin/sync" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == "-- $fixture/author-etc" && -e "$fixture/deny-author-sync" ]]; then exit 1; fi
+exec /usr/bin/sync "$@"
+STUB
+chmod +x "$fixture/bin/git" "$fixture/bin/render" "$fixture/bin/sync" "$fixture/portal/deploy/cohost/update.sh"
+mkdir -m 0700 "$fixture/author-etc"
+pending="$fixture/author-etc/.pending-update"
+printf '0123456789abcdef0123456789abcdef01234567\n' >"$pending"
+if PATH="$fixture/bin:$PATH" bash "$fixture/account-update" >"$fixture/pending-author" 2>&1; then exit 1; fi
+grep -Fq 'author rollback is pending; run lpanel-author-update' "$fixture/pending-author"
+[[ ! -e "$fixture/portal-fetch" && ! -e "$fixture/portal-deployed" && ! -e "$fixture/socket-config-rendered" ]]
+rm "$pending"
+ln -s "$fixture/missing" "$pending"
+if PATH="$fixture/bin:$PATH" bash "$fixture/account-update" >"$fixture/pending-author" 2>&1; then exit 1; fi
+grep -Fq 'author rollback is pending' "$fixture/pending-author"
+[[ ! -e "$fixture/portal-fetch" && ! -e "$fixture/portal-deployed" ]]
+rm "$pending"
+touch "$fixture/deny-author-sync"
+if PATH="$fixture/bin:$PATH" bash "$fixture/account-update" >"$fixture/uncertain-author" 2>&1; then exit 1; fi
+grep -Fq 'could not verify durable author update state' "$fixture/uncertain-author"
+[[ ! -e "$fixture/portal-fetch" && ! -e "$fixture/portal-deployed" ]]
+rm "$fixture/deny-author-sync"
 PATH="$fixture/bin:$PATH" bash "$fixture/account-update"
-[[ -f "$fixture/portal-deployed" ]]
+[[ -f "$fixture/portal-fetch" && -f "$fixture/portal-deployed" ]]
 
 printf 'Installer token transport and portal web socket migration passed\n'
