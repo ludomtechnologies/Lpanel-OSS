@@ -138,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| io::Error::other(error.message))?;
             return Ok(());
         }
+        Some(action) if action == "cron-exec" => return Ok(lpanel_agent::launch_cron_job()?),
         Some(action) if action == "appinstall-cron" => {
             lpanel_agent::run_appinstall_cron(lpanel_agent::fs_root::FsRoot::from_env()?).await?;
             return Ok(());

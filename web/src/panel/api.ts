@@ -28,6 +28,18 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },
+    async cronJobs(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, signal }))
+    },
+    async saveCronJobs(id: number, body: ClientSchema['CronSettings'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, body, signal }))
+    },
+    async siteTools(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/tools', { params: { path: { id } }, signal }))
+    },
+    async saveSiteTools(id: number, body: ClientSchema['SiteToolsUpdate'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/sites/{id}/tools', { params: { path: { id } }, body, cache: 'no-store', signal }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

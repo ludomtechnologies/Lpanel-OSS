@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use crate::{ErrorCode, ResponseError};
 
 pub mod files;
+pub mod hosting_tools;
 
 const RESERVED_USERS: &[&str] = &[
     "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",
@@ -56,6 +57,10 @@ pub struct RebuildSite {
     pub php: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_tools: Option<hosting_tools::SiteRules>,
 }
 
 pub enum RebuildInput<'a> {
@@ -148,9 +153,13 @@ fn is_hex_id(id: &str) -> bool {
 }
 
 fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseError> {
+    let sites: Vec<RebuildSite> = rebuild_entries(params, "sites")?;
+    for site in &sites {
+        hosting_tools::rebuild_protected_paths(&site.protected_paths)?;
+    }
     Ok(RebuildState {
         accounts: rebuild_entries(params, "accounts")?,
-        sites: rebuild_entries(params, "sites")?,
+        sites,
     })
 }
 

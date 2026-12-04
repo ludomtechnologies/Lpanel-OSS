@@ -363,7 +363,7 @@ minisign() {
 runuser() {
   [[ "$1" == -u && "$2" == lpanel && "$3" == -- ]] || return 98
   shift 3
-  if [[ "${TEST_FAIL_BACKUP:-0}" == 1 && "$1" == /usr/bin/python3 && "$3" == - ]]; then
+  if [[ "${TEST_FAIL_BACKUP:-0}" == 1 && "$#" == 4 && "$1" == /usr/bin/python3 && "$3" == - ]]; then
     [[ ! -L "$TEST_RELEASE_PREFIX/releases/.pending-update" ]] || touch "$fixture/early-pending"
     return 17
   fi

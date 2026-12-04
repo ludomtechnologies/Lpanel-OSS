@@ -128,7 +128,7 @@ unit_paths() {
       dropin_dir="$directory/$unit.d"
       if [[ "$unit" != nginx.service ]] && exists "$dropin_dir"; then dropin_dirs+=("$dropin_dir"); fi
       [[ -d "$dropin_dir" && ! -L "$dropin_dir" ]] || continue
-      guard="$(guard_path "$unit")" || return 1
+      guard_path "$unit" guard
       local dropins=("$dropin_dir/"[0-9][0-9]-lpanel-*.conf)
       if [[ "$purge" == 1 && "$unit" != nginx.service ]]; then dropins=("$dropin_dir/"*.conf); fi
       for path in "${dropins[@]}"; do
@@ -186,13 +186,23 @@ account_records() {
 }
 
 check_mounts() {
-  local policy="$1" mounts target source filesystem path dir
+  local policy="$1" mounts target source filesystem path index
   shift
-  local paths=("$@")
+  local paths=("$@") parents=() resolved_parents=()
   for path in "$@"; do
-    dir="$(realpath -m -- "${path%/*}")"
-    paths+=("${dir%/}/${path##*/}")
+    parents+=("${path%/*}")
   done
+  if (( $# )); then
+    # The final empty record is emitted only if every parent resolves.
+    mapfile -d '' -t resolved_parents < <(
+      printf '%s\0' "${parents[@]}" | xargs -0 realpath -mz -- && printf '\0'
+    )
+    (( ${#resolved_parents[@]} == $# + 1 )) || die "could not resolve uninstall path parents"
+    for index in "${!parents[@]}"; do
+      path="${paths[index]}"
+      paths+=("${resolved_parents[index]%/}/${path##*/}")
+    done
+  fi
   managed_pma_mount=0
   mounts="$(findmnt --noheadings --output TARGET,SOURCE,FSTYPE --raw)" && [[ -n "$mounts" ]] ||
     die "could not check mounts under the uninstall paths"
@@ -247,7 +257,10 @@ load_paths() {
     path="$ROOT/usr/local/$path"
     if managed_link "$path"; then mount_paths+=("$path"); fi
   done
-  for unit in "${guarded_units[@]}"; do mount_paths+=("$(guard_path "$unit")"); done
+  for unit in "${guarded_units[@]}"; do
+    guard_path "$unit" path
+    mount_paths+=("$path")
+  done
   if [[ "$role" == panel ]]; then
     mount_paths+=("$PMA_TMP" "$PMA_SOCKET" "$NGINX_DIR/conf.d/"lpanel-{00-default,00-realip,panel,landing,mail,admin,account,author,uninstall-probe}.conf
       "$NGINX_DIR/lpanel/nginx-probe.conf" "$ROOT/run/lpanel-nginx/probe.sock"
@@ -320,9 +333,9 @@ preflight() {
 
 guard_path() {
   if [[ "$1" == lpanel-api.service ]]; then
-    printf '%s/lpanel-api.service.d/50-lpanel-purge.conf\n' "$SYSTEMD_DIR"
+    printf -v "$2" '%s/lpanel-api.service.d/50-lpanel-purge.conf' "$SYSTEMD_DIR"
   else
-    printf '%s/%s.d/50-lpanel-uninstall.conf\n' "$SYSTEMD_DIR" "$1"
+    printf -v "$2" '%s/%s.d/50-lpanel-uninstall.conf' "$SYSTEMD_DIR" "$1"
   fi
 }
 
@@ -344,22 +357,47 @@ stop_units() {
 }
 
 maintenance() {
-  local unit path dir temporary condition failed=0
+  local unit path condition failed=0
+  local guards=()
   for unit in "${guarded_units[@]}"; do
-    path="$(guard_path "$unit")"
-    dir="${path%/*}"
-    mkdir -p -- "$dir"
-    [[ ! -L "$dir" && "$(stat -c %u -- "$dir")" == "$EUID" ]] ||
-      die "untrusted systemd drop-in directory: $dir"
+    guard_path "$unit" path
     condition="$path"
     if [[ "$unit" == lpanel-agent.service ]]; then condition="$STATE/accounts.done"; fi
-    temporary="$(mktemp "$dir/.lpanel-uninstall.XXXXXX")"
-    printf '[Unit]\nConditionPathExists=!%s\n' "$condition" >"$temporary"
-    sync -- "$temporary"
-    mv -fT -- "$temporary" "$path"
-    sync -- "$dir"
+    guards+=("$path" "$condition")
   done
-  sync -- "$SYSTEMD_DIR"
+  python3 -I - "$SYSTEMD_DIR" "${guards[@]}" <<'PY' || return 1
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+systemd_dir, *guards = sys.argv[1:]
+entries = iter(guards)
+for filename, condition in zip(entries, entries, strict=True):
+    path = Path(filename)
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        sys.exit(f"Untrusted systemd drop-in directory: {directory}")
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".lpanel-uninstall.", delete=False) as temporary:
+        temporary.write(b"[Unit]\nConditionPathExists=!" + os.fsencode(condition) + b"\n")
+        temporary.flush()
+        os.fsync(temporary.fileno())
+    os.replace(temporary.name, path)
+    sync_directory(directory)
+sync_directory(systemd_dir)
+PY
   systemctl daemon-reload || failed=1
   stop_units "${timers[@]}" "${services[@]}" || failed=1
   (( failed == 0 ))
@@ -682,7 +720,7 @@ remove_data() {
     fi
   done
   for unit in "${guarded_units[@]}"; do
-    path="$(guard_path "$unit")"
+    guard_path "$unit" path
     if exists "$path"; then remove_files "$path"; fi
   done
   for path in "${dropin_dirs[@]}" "${NGINX_DROPIN%/*}"; do

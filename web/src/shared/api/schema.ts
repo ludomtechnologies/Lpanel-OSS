@@ -1089,6 +1089,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/accounts/{id}/cron-jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cron Jobs */
+        get: operations["cron_jobs_api_client_accounts__id__cron_jobs_get"];
+        /** Save Cron Jobs */
+        put: operations["save_cron_jobs_api_client_accounts__id__cron_jobs_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/accounts/{id}/database-quota/refresh": {
         parameters: {
             query?: never;
@@ -1551,6 +1569,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Tools */
+        get: operations["site_tools_api_client_sites__id__tools_get"];
+        /** Save Site Tools */
+        put: operations["save_site_tools_api_client_sites__id__tools_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{site_id}/wordpress/schedule": {
         parameters: {
             query?: never;
@@ -1752,6 +1788,8 @@ export interface components {
             /** Is Public */
             is_public: boolean;
             laravel_limits: components["schemas"]["LaravelLimits"] | null;
+            /** Max Cron Jobs */
+            max_cron_jobs: number;
             /** Max Databases */
             max_databases: number;
             /** Max Db User Connections */
@@ -2188,6 +2226,50 @@ export interface components {
             /** Username */
             username: string | null;
         };
+        /** CronJob */
+        CronJob: {
+            /** Args */
+            args: string[];
+            /** Id */
+            id: string;
+            /** Kind */
+            kind: components["schemas"]["PhpCronJob"] | components["schemas"]["ScriptCronJob"];
+            /** Mail Output */
+            mail_output: boolean;
+            /** Schedule */
+            schedule: string;
+        };
+        /** CronSettings */
+        CronSettings: {
+            /** Jobs */
+            jobs: components["schemas"]["CronJob"][];
+            /** Revision */
+            revision: number;
+        };
+        /** CronSettingsView */
+        CronSettingsView: {
+            /** Jobs */
+            jobs: components["schemas"]["CronJob"][];
+            /** Legacy Jobs */
+            legacy_jobs: number;
+            /** Limit */
+            limit: number;
+            /** Php Versions */
+            php_versions: string[];
+            /** Revision */
+            revision: number;
+            /** Stats */
+            stats: {
+                [key: string]: components["schemas"]["CronStatus"];
+            };
+        };
+        /** CronStatus */
+        CronStatus: {
+            /** Last Run */
+            last_run: number | null;
+            /** Missed Runs */
+            missed_runs: number;
+        };
         /** CsrfResponse */
         CsrfResponse: {
             /** Csrf Token */
@@ -2310,6 +2392,22 @@ export interface components {
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
         };
+        /** DirectoryChange */
+        DirectoryChange: {
+            /** Password */
+            password?: string | null;
+            /** Path */
+            path: string;
+            /** Username */
+            username: string;
+        };
+        /** DirectoryRule */
+        DirectoryRule: {
+            /** Path */
+            path: string;
+            /** Username */
+            username: string;
+        };
         /** DiskQuotaSummary */
         DiskQuotaSummary: {
             /** Over Quota Accounts */
@@ -2328,6 +2426,13 @@ export interface components {
         EmailRequest: {
             /** Email */
             email: string;
+        };
+        /** ErrorPageRule */
+        ErrorPageRule: {
+            /** Path */
+            path: string;
+            /** Status */
+            status: number;
         };
         /** FileAccountView */
         FileAccountView: {
@@ -2727,6 +2832,18 @@ export interface components {
              */
             token: string;
         };
+        /** PhpCronJob */
+        PhpCronJob: {
+            /** Php Version */
+            php_version: string;
+            /** Script */
+            script: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "php";
+        };
         /** PhpMyAdminLaunch */
         PhpMyAdminLaunch: {
             /** Token */
@@ -2787,6 +2904,11 @@ export interface components {
              */
             is_public?: boolean;
             laravel_limits?: components["schemas"]["LaravelLimits"] | null;
+            /**
+             * Max Cron Jobs
+             * @default 5
+             */
+            max_cron_jobs?: number;
             /** Max Databases */
             max_databases: number;
             /**
@@ -2868,6 +2990,8 @@ export interface components {
             /** Is Public */
             is_public?: boolean;
             laravel_limits?: components["schemas"]["LaravelLimits"] | null;
+            /** Max Cron Jobs */
+            max_cron_jobs?: number;
             /** Max Databases */
             max_databases?: number;
             /** Max Db User Connections */
@@ -2998,6 +3122,33 @@ export interface components {
              */
             dry_run?: boolean;
         };
+        /** RedirectRule */
+        RedirectRule: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "exact" | "prefix";
+            /** Path */
+            path: string;
+            /**
+             * Status
+             * @enum {integer}
+             */
+            status: 301 | 302;
+            /** Target */
+            target: string;
+        };
+        /** ScriptCronJob */
+        ScriptCronJob: {
+            /** Path */
+            path: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            type: "script";
+        };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
             /** Message */
@@ -3122,6 +3273,28 @@ export interface components {
             signups_open?: boolean;
             /** Terms Url */
             terms_url?: string | null;
+        };
+        /** SiteToolsUpdate */
+        SiteToolsUpdate: {
+            /** Errors */
+            errors: components["schemas"]["ErrorPageRule"][];
+            /** Protection */
+            protection: components["schemas"]["DirectoryChange"][];
+            /** Redirects */
+            redirects: components["schemas"]["RedirectRule"][];
+            /** Revision */
+            revision: number;
+        };
+        /** SiteToolsView */
+        SiteToolsView: {
+            /** Errors */
+            errors: components["schemas"]["ErrorPageRule"][];
+            /** Protection */
+            protection: components["schemas"]["DirectoryRule"][];
+            /** Redirects */
+            redirects: components["schemas"]["RedirectRule"][];
+            /** Revision */
+            revision: number;
         };
         /** SiteView */
         SiteView: {
@@ -5518,6 +5691,72 @@ export interface operations {
             };
         };
     };
+    cron_jobs_api_client_accounts__id__cron_jobs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_cron_jobs_api_client_accounts__id__cron_jobs_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CronSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CronSettingsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     refresh_database_quota_api_client_accounts__id__database_quota_refresh_post: {
         parameters: {
             query?: never;
@@ -6553,6 +6792,72 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    site_tools_api_client_sites__id__tools_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteToolsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_site_tools_api_client_sites__id__tools_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SiteToolsUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteToolsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

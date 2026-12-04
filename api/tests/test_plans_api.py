@@ -174,6 +174,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "created_at": plan["created_at"],
             "is_public": False,
             "sort_order": 0,
+            "max_cron_jobs": 5,
             "max_db_user_connections": 20,
             "laravel_limits": None,
             "revision": 0,
@@ -183,7 +184,12 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         assert browser.get(path, headers=ADMIN).json() == plan
         assert landing.get(f"{PUBLIC_PLANS}/starter").status_code == 404
 
-        changes = {"name": "Starter Plus", "is_public": True, "sort_order": -1}
+        changes = {
+            "name": "Starter Plus",
+            "is_public": True,
+            "sort_order": -1,
+            "max_cron_jobs": 0,
+        }
         response = browser.patch(path, headers=ADMIN, json={**changes, "revision": 0})
         assert response.status_code == 200
         assert response.json() == {**plan, **changes, "revision": 1}
@@ -870,6 +876,9 @@ def test_plan_writes_reject_invalid_values_and_internal_fields(
         {"price_cents": -1},
         {"sort_order": 2**63},
         {"max_sites": True},
+        {"max_cron_jobs": -1},
+        {"max_cron_jobs": 21},
+        {"max_cron_jobs": True},
         {"features": [1]},
         {"is_public": None},
         {"laravel_limits": {"memory_mb": 512, "cpu_percent": 75}},
@@ -1140,6 +1149,7 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
         existing = db.get_one(Plan, 1)
         assert existing.laravel_limits is None
         assert existing.revision == 0
+        assert existing.max_cron_jobs == 5
         assert db.scalars(select(Account.plan_id)).one() == 1
         assert db.scalars(select(Order.plan_id)).one() == 1
         assert db.scalars(select(AuditLog.target)).one() == "plan:5"

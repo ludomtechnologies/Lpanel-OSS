@@ -10,7 +10,14 @@ from lpanel.routers.auth import (
     password_hash_busy,
     too_many_attempts,
 )
-from lpanel.routers.client import appinstall, apps, orders, resources, wordpress
+from lpanel.routers.client import (
+    appinstall,
+    apps,
+    hosting_tools,
+    orders,
+    resources,
+    wordpress,
+)
 from lpanel.routers.dependencies import (
     Authenticated,
     Client,
@@ -30,6 +37,7 @@ router.include_router(wordpress.router)
 router.include_router(appinstall.router)
 router.include_router(apps.router)
 router.include_router(files.router, dependencies=[Depends(require_client)])
+router.include_router(hosting_tools.router)
 
 
 class ClientProfileView(BaseModel):

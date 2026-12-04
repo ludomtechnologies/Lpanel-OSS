@@ -10,7 +10,11 @@ use lpanel_proto::{ErrorCode, ResponseError, validate};
 use minijinja::{Environment, UndefinedBehavior, context};
 use ring::digest::{SHA256, digest};
 
-use crate::{fs_root::FsRoot, system_info::PHP_ROOT};
+use crate::{
+    fs_root::FsRoot,
+    site::hosting_tools::{self, Rules},
+    system_info::PHP_ROOT,
+};
 
 pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
 pub(crate) const SUSPENDED_MARKER: &str = "# lpanel-suspended";
@@ -99,6 +103,7 @@ impl<'a> SiteTemplates<'a> {
 
     pub(crate) fn render_active_vhost(&self, root: &str) -> Result<RenderedConfig, ResponseError> {
         render_vhost_with_root(
+            self.fs,
             self.user,
             &self.domain,
             &self.aliases,
@@ -156,21 +161,67 @@ pub(crate) fn render_vhost_with_tls(
     suspended: bool,
     has_tls: bool,
 ) -> Result<RenderedConfig, ResponseError> {
-    let root = if suspended {
-        docroot(user, domain)
+    let root = hosted_docroot(fs, user, domain, suspended)?;
+    render_vhost_with_root(fs, user, domain, aliases, suspended, has_tls, &root)
+}
+
+pub(crate) fn render_vhost_with_saved_rules(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    rules: Option<&Rules>,
+) -> Result<RenderedConfig, ResponseError> {
+    let root = hosted_docroot(fs, user, domain, suspended)?;
+    let tls = hosted_tls(fs, domain)?;
+    render_vhost_with_root_and_rules(user, domain, aliases, suspended, tls, &root, rules)
+}
+
+fn hosted_docroot(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    suspended: bool,
+) -> Result<String, ResponseError> {
+    if suspended {
+        Ok(docroot(user, domain))
     } else {
-        crate::appinstall::docroot(fs, user, domain)?
-    };
-    render_vhost_with_root(user, domain, aliases, suspended, has_tls, &root)
+        crate::appinstall::docroot(fs, user, domain)
+    }
 }
 
 pub(crate) fn render_vhost_with_root(
+    fs: &FsRoot,
     user: &str,
     domain: &str,
     aliases: &[String],
     suspended: bool,
     has_tls: bool,
     root: &str,
+) -> Result<RenderedConfig, ResponseError> {
+    let rules = (!suspended)
+        .then(|| hosting_tools::read(fs, user, domain))
+        .transpose()?;
+    render_vhost_with_root_and_rules(
+        user,
+        domain,
+        aliases,
+        suspended,
+        has_tls,
+        root,
+        rules.as_ref(),
+    )
+}
+
+pub(crate) fn render_vhost_with_root_and_rules(
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    has_tls: bool,
+    root: &str,
+    rules: Option<&Rules>,
 ) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
@@ -183,6 +234,7 @@ pub(crate) fn render_vhost_with_root(
         // The recipe's public entrypoint is preserved across vhost renders.
         front_controller => root.ends_with("/public"),
         socket => php_socket(user),
+        tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };

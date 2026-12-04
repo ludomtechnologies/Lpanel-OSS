@@ -142,6 +142,7 @@ class Plan(Base):
     bandwidth_gb: Mapped[int]
     max_sites: Mapped[int]
     max_databases: Mapped[int]
+    max_cron_jobs: Mapped[int] = mapped_column(server_default="5")
     max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
     laravel_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
@@ -267,6 +268,13 @@ class Site(Base):
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    pending_site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True), active_history=True
     )

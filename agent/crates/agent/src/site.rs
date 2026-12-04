@@ -30,6 +30,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod hosting_tools;
 pub(crate) mod ssl;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -377,7 +378,7 @@ async fn active_php_version(
     }))
 }
 
-fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
+pub(crate) fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
     if let Some(cutoff) = cutoff {
         let now =
             clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
@@ -532,6 +533,7 @@ fn prepare_delete(
         paths.push(page.path.clone());
     }
     ssl::stage_removal(fs, &mut txn, domain, &mut paths)?;
+    hosting_tools::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     crate::appinstall::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;

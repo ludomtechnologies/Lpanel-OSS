@@ -297,6 +297,19 @@ account_uploads() {
 EOF
 }
 
+directory_auth_limits() {
+  cat <<'EOF'
+# Keep the legacy zone available until all older vhosts have been rendered again.
+map $server_name $lpanel_directory_auth_site { default ""; }
+limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;
+# Hosted vhosts populate these keys only for protected requests.
+map $server_name $lpanel_directory_auth_site_key { default ""; }
+map $server_name $lpanel_directory_auth_source { default ""; }
+limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;
+limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;
+EOF
+}
+
 render_default() {  # [include_hash_bucket] [probe config]
   local probe_config="${2:-$NGINX_PROBE_CONFIG}"
   local hash_bucket=""
@@ -323,6 +336,7 @@ limit_req_zone \$binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;
 limit_req_zone \$binary_remote_addr zone=lpanel_pma_denied_rate:1m rate=1r/s;
 limit_req_zone \$lpanel_pma_service zone=lpanel_pma_rate:1m rate=20r/s;
 limit_req_zone \$lpanel_pma_user zone=lpanel_pma_user_rate:1m rate=2r/s;
+$(directory_auth_limits)
 limit_conn_zone \$binary_remote_addr zone=lpanel_pma_ip_conn:1m;
 limit_conn_zone \$lpanel_pma_service zone=lpanel_pma_conn:1m;
 limit_conn_zone \$lpanel_pma_user zone=lpanel_pma_user_conn:1m;
@@ -1782,6 +1796,7 @@ cmd_remove_vhosts() (
       if [[ -f "$default" ]] && grep -Fxq 'server_names_hash_bucket_size 512;' "$default"; then
         printf 'server_names_hash_bucket_size 512;\n'
       fi
+      directory_auth_limits
       cat <<'EOF'
 server {
     listen 80 default_server;

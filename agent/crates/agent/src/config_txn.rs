@@ -127,7 +127,8 @@ impl RecoveryHealth {
         let mut current = self.0.report.lock().await;
         for error in &current.service_errors {
             if (error.service == ACCOUNT_PRIVILEGES_NOTICE
-                || error.service.starts_with(SUSPENSION_RECOVERY))
+                || error.service.starts_with(SUSPENSION_RECOVERY)
+                || error.service.starts_with("site tools"))
                 && !report
                     .service_errors
                     .iter()
@@ -146,7 +147,11 @@ impl RecoveryHealth {
     }
 
     pub(crate) async fn clear_suspension_error(&self, user: &str) {
-        let service = format!("{SUSPENSION_RECOVERY}: {user}");
+        self.clear_issue(&format!("{SUSPENSION_RECOVERY}: {user}"))
+            .await;
+    }
+
+    pub(crate) async fn clear_issue(&self, service: &str) {
         self.0
             .report
             .lock()
@@ -639,6 +644,12 @@ struct Journal {
         skip_serializing_if = "std::ops::Not::not"
     )]
     nginx_alias_update: bool,
+    #[serde(
+        default,
+        alias = "nginx_graceful_only",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    site_tools_update: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rebuild: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -680,6 +691,7 @@ impl Journal {
                     [file] => {
                         is_disabled_vhost(file.path())
                             || appinstall::is_install_manifest(file.path())
+                            || crate::cron::is_schedule_state(file.path())
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
@@ -872,7 +884,8 @@ impl Journal {
             || self.rebuild
                 && (self.version != JOURNAL_VERSION
                     || self.php_pool_switch
-                    || self.nginx_alias_update)
+                    || self.nginx_alias_update
+                    || self.site_tools_update)
             || has_expiry
                 != matches!(
                     self.version,
@@ -1075,6 +1088,7 @@ impl Journal {
                 || self.rebuild
                 || self.php_pool_switch
                 || self.nginx_alias_update
+                || self.site_tools_update
             {
                 return Err(io::Error::other("invalid phpMyAdmin transaction"));
             }
@@ -1145,7 +1159,7 @@ impl Journal {
                 return Err(io::Error::other("invalid PHP-FPM pool switch"));
             }
         }
-        if self.nginx_alias_update
+        if (self.nginx_alias_update || self.site_tools_update)
             && (!self.has_nginx_probe()
                 || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
                     if command.is_reload() && service.is_nginx()))
@@ -1203,6 +1217,7 @@ pub struct ConfigTxn {
     php_destinations: BTreeSet<String>,
     php_pool_switch: bool,
     nginx_alias_update: bool,
+    site_tools_update: bool,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
 }
@@ -1253,6 +1268,7 @@ impl ConfigTxn {
             php_destinations: BTreeSet::new(),
             php_pool_switch: false,
             nginx_alias_update: false,
+            site_tools_update: false,
             rebuild: false,
             queue_workers: Vec::new(),
         }
@@ -1364,6 +1380,10 @@ impl ConfigTxn {
 
     pub(crate) fn nginx_alias_update(&mut self) {
         self.nginx_alias_update = true;
+    }
+
+    pub(crate) fn site_tools_update(&mut self) {
+        self.site_tools_update = true;
     }
 
     pub(crate) fn set_login_expiry(&mut self, expiry: LoginExpiry) {
@@ -1530,8 +1550,10 @@ impl ConfigTxn {
             || self.disabled_php_switch().is_some()
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
-                && matches!(self.files.as_slice(), [manifest]
-                    if manifest.content.is_some() && appinstall::is_install_manifest(&manifest.path)))
+                && matches!(self.files.as_slice(), [file]
+                    if file.content.is_some()
+                        && (appinstall::is_install_manifest(&file.path)
+                            || crate::cron::is_schedule_state(&file.path))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
                 && !self.uninstalled_php_pools.is_empty()
@@ -1731,6 +1753,7 @@ impl ConfigTxn {
             php_destinations,
             php_pool_switch,
             nginx_alias_update,
+            site_tools_update,
             rebuild,
             mut queue_workers,
         } = self;
@@ -1768,6 +1791,7 @@ impl ConfigTxn {
             )?;
             journal.php_pool_switch = php_pool_switch;
             journal.nginx_alias_update = nginx_alias_update;
+            journal.site_tools_update = site_tools_update;
             if site_docroot.is_some() {
                 journal.version = SITE_DOCROOT_JOURNAL_VERSION;
                 journal.site_docroot = site_docroot;
@@ -2507,6 +2531,7 @@ fn plan_journal(
         phpmyadmin,
         php_pool_switch: false,
         nginx_alias_update: false,
+        site_tools_update: false,
         rebuild,
         rebuild_progress,
         queue_workers,
@@ -2717,7 +2742,7 @@ fn restore(
                 path: probe.path().to_owned(),
                 source,
             };
-            if !journal.rebuild {
+            if !journal.rebuild && !journal.site_tools_update {
                 return Err(error);
             }
             failures.push(error);
@@ -3235,6 +3260,11 @@ async fn prepare_configuration(
     recover_locked_configuration(fs, runner, health).await?;
     if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
         recover_suspensions(fs, &lock, runner, health).await?;
+        if let Err(error) = crate::site::hosting_tools::recover_credentials(fs) {
+            health
+                .record_issue("site tools credential recovery", error.message)
+                .await;
+        }
         health
             .0
             .startup_suspensions_pending
@@ -4023,6 +4053,13 @@ error_log stderr;
 events {}
 http {
     access_log off;
+    # The standalone check supplies the zone normally defined by lpanel-system.
+    map $server_name $lpanel_directory_auth_site { default \"\"; }
+    limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;
+map $server_name $lpanel_directory_auth_site_key { default \"\"; }
+map $server_name $lpanel_directory_auth_source { default \"\"; }
+limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;
+limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;
     client_body_temp_path client_body;
     fastcgi_temp_path fastcgi;
     proxy_temp_path proxy;
@@ -4276,9 +4313,12 @@ async fn reapply_verified_services(
         // no validator, and the restored configuration may have zero pools.
         let keep_inactive =
             (starts_pool || journal.phpmyadmin.is_some()) && service.was_active == Some(false);
-        if commands().next().is_none()
-            || !keep_inactive && commands().any(|command| !journal.can_reload(command, failures))
-        {
+        if commands().next().is_none() {
+            continue;
+        }
+        let files_restored =
+            failures.is_empty() || commands().all(|command| journal.can_reload(command, failures));
+        if !keep_inactive && !files_restored && !journal.site_tools_update {
             continue;
         }
         if unsuspend
@@ -4291,23 +4331,40 @@ async fn reapply_verified_services(
         }
         let deadline = Instant::now() + service.timeout;
         let result = if service.is_nginx() && journal.has_nginx_probe() {
-            service
-                .restore_nginx(
-                    fs,
-                    runner,
-                    startup,
-                    journal.nginx_alias_update,
-                    journal.account_deletion.is_none()
-                        && commands().any(|command| {
-                            command.is_restart()
-                                && command
-                                    .paths
-                                    .iter()
-                                    .flatten()
-                                    .any(|path| is_disabled_vhost(path))
-                        }),
-                )
-                .await
+            let restored = if files_restored {
+                service
+                    .restore_nginx(
+                        fs,
+                        runner,
+                        startup,
+                        journal.nginx_alias_update || journal.site_tools_update,
+                        journal.account_deletion.is_none()
+                            && commands().any(|command| {
+                                command.is_restart()
+                                    && command
+                                        .paths
+                                        .iter()
+                                        .flatten()
+                                        .any(|path| is_disabled_vhost(path))
+                            }),
+                    )
+                    .await
+            } else {
+                Err(ConfigError::NginxValidation(
+                    "site tools configuration was not restored",
+                ))
+            };
+            match restored {
+                Err(error) if journal.site_tools_update => {
+                    // Either verified restoration or verified shutdown prevents
+                    // a candidate with weaker rules from remaining live.
+                    let stopped = service
+                        .stop_nginx(runner, Instant::now() + service.timeout)
+                        .await;
+                    Err(with_rollback(error, stopped.err().into_iter().collect()))
+                }
+                result => result,
+            }
         } else if let Some(pool) =
             commands().find_map(|command| journal.site_php_reload_pool(command, service))
         {

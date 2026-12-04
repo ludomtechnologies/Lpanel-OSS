@@ -35,6 +35,7 @@ ORDER_REVISION_RESPONSE = {
 class AdminPlanView(PublicPlanView):
     id: int
     max_db_user_connections: int
+    max_cron_jobs: int
     is_public: bool
     sort_order: int
     created_at: datetime

@@ -1017,6 +1017,74 @@ async fn alias_commit_failure_restarts_nginx_when_the_restored_generation_does_n
 }
 
 #[tokio::test]
+async fn site_tools_commit_failure_restarts_nginx_with_the_protected_generation() {
+    let fixture = Fixture::new();
+    let protected = b"auth_basic private;\n";
+    fs::write(fixture.path(HOSTED_SITE), protected).unwrap();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage(HOSTED_SITE, b"auth_basic off;\n", 0o644, fixture.owner)
+        .unwrap();
+    txn.site_tools_update();
+    txn.test(command("/usr/sbin/nginx", &["-t"]));
+    txn.reload_for(
+        Command::new("/usr/bin/systemctl", Duration::from_secs(1))
+            .args(["reload", "nginx.service"]),
+        [HOSTED_SITE],
+    )
+    .unwrap();
+    let active = || Output {
+        stdout: b"ActiveState=active\nJob=\n".to_vec(),
+        ..output(0)
+    };
+    let runner = Arc::new(HostedRunner::new(
+        fixture.dir.path(),
+        [
+            output(0),
+            output(0),
+            output(0),
+            active(),
+            output(0),
+            active(),
+            output(0),
+            active(),
+            output(1),
+            active(),
+            output(0),
+            active(),
+        ],
+    ));
+    let old_generation = nginx_generation(&fixture.fs).unwrap();
+    let commit_runner = runner.clone();
+    let previous_generation = old_generation.clone();
+    let health = RecoveryHealth::default();
+    let error = txn
+        .apply_inner(runner.as_ref(), deadline(), &health, move |fs, path| {
+            let candidate = nginx_generation(fs)?;
+            assert_ne!(candidate, previous_generation);
+            assert_eq!(
+                commit_runner.services.served_generations().last(),
+                Some(&candidate)
+            );
+            Err(journal_error(
+                path,
+                io::Error::other("injected commit failure"),
+            ))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(!matches!(error, ConfigError::Rollback { .. }), "{error}");
+    assert_eq!(fs::read(fixture.path(HOSTED_SITE)).unwrap(), protected);
+    assert_eq!(runner.calls()[8].args, ["reload", "nginx.service"]);
+    assert_eq!(runner.calls()[10].args, ["restart", "nginx.service"]);
+    assert_eq!(
+        runner.services.served_generations().last(),
+        Some(&old_generation)
+    );
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn rejects_missing_validation_or_reload_before_making_changes() {
     for (with_test, with_reload, missing) in [
         (false, false, "config test"),

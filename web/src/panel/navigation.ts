@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Database, Folder, Globe, LayoutDashboard, ShieldCheck, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, LayoutDashboard, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -10,6 +10,8 @@ const icons = {
   apps: Boxes,
   databases: Database,
   ssl: ShieldCheck,
+  'cron-jobs': Clock,
+  'site-tools': Settings2,
   profile: UserRound,
   upgrade: ArrowUpCircle,
 }
@@ -17,11 +19,11 @@ const icons = {
 export const groups: NavigationGroup[] = [
   {
     label: 'Workspace',
-    items: clientRoutes.slice(0, 6).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => name !== 'profile' && name !== 'upgrade').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
   {
     label: 'Account',
-    items: clientRoutes.slice(6).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => name === 'profile' || name === 'upgrade').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
 ]
 

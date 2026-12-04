@@ -973,6 +973,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   if [[ "$ROLE" == panel ]]; then
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
     license_version="$old_ver"
