@@ -16,6 +16,7 @@ from lpanel.routers.client import (
     hosting_tools,
     orders,
     resources,
+    runtime,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -39,6 +40,7 @@ router.include_router(appinstall.router)
 router.include_router(apps.router)
 router.include_router(files.router, dependencies=[Depends(require_client)])
 router.include_router(hosting_tools.router)
+router.include_router(runtime.router)
 
 
 class ClientProfileView(BaseModel):

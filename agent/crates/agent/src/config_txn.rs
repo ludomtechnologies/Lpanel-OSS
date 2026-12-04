@@ -128,7 +128,8 @@ impl RecoveryHealth {
         for error in &current.service_errors {
             if (error.service == ACCOUNT_PRIVILEGES_NOTICE
                 || error.service.starts_with(SUSPENSION_RECOVERY)
-                || error.service.starts_with("site tools"))
+                || error.service.starts_with("site tools")
+                || crate::hosted_runtime::valid_unit(&error.service))
                 && !report
                     .service_errors
                     .iter()
@@ -144,6 +145,15 @@ impl RecoveryHealth {
         let mut report = RecoveryReport::default();
         record_service_error(&mut report, service, message);
         self.record(report).await;
+    }
+
+    async fn clear_hosted_worker_errors(&self, workers: &[queue::Worker]) {
+        if !workers.is_empty() {
+            self.0.report.lock().await.service_errors.retain(|error| {
+                !crate::hosted_runtime::valid_unit(&error.service)
+                    || !workers.iter().any(|worker| worker.unit == error.service)
+            });
+        }
     }
 
     pub(crate) async fn clear_suspension_error(&self, user: &str) {
@@ -259,6 +269,10 @@ pub enum ConfigError {
     ServiceJobPending(String),
     #[error("service {0} is inactive during recovery")]
     ServiceInactive(String),
+    #[error("nginx.service is inactive; start nginx before changing its configuration")]
+    NginxInactive,
+    #[error("hosted app {0} did not confirm HTTP readiness")]
+    HostedAppNotReady(String),
     #[error("PHP-FPM destination {0} must be persistently enabled at boot")]
     PhpDestinationDisabled(String),
     #[error("PHP-FPM unit {0} does not have the managed stop policy")]
@@ -1215,6 +1229,7 @@ pub struct ConfigTxn {
     staged_app: Option<StagedApp>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     require_active_services: bool,
+    require_active_nginx: bool,
     existing_php_pool: Option<String>,
     uninstalled_php_pools: Vec<(String, String)>,
     uninstalled_php_versions: BTreeSet<String>,
@@ -1266,6 +1281,7 @@ impl ConfigTxn {
             staged_app: None,
             phpmyadmin: None,
             require_active_services: false,
+            require_active_nginx: false,
             existing_php_pool: None,
             uninstalled_php_pools: Vec::new(),
             uninstalled_php_versions: BTreeSet::new(),
@@ -1446,6 +1462,10 @@ impl ConfigTxn {
     /// Require an active unit after applying config, including units inactive at staging.
     pub(crate) fn require_active_services(&mut self) {
         self.require_active_services = true;
+    }
+
+    pub(crate) fn require_active_nginx(&mut self) {
+        self.require_active_nginx = true;
     }
 
     pub(crate) fn set_phpmyadmin_activation(&mut self, activation: PhpMyAdminActivation) {
@@ -1751,6 +1771,7 @@ impl ConfigTxn {
             staged_app,
             phpmyadmin,
             require_active_services,
+            require_active_nginx,
             existing_php_pool,
             uninstalled_php_pools,
             uninstalled_php_versions,
@@ -2079,7 +2100,7 @@ impl ConfigTxn {
                                 &apply_runner,
                                 generation,
                                 command.is_restart(),
-                                require_active_services,
+                                require_active_services || require_active_nginx,
                                 deadline,
                             )
                             .await?;
@@ -2117,7 +2138,7 @@ impl ConfigTxn {
                     }
                 }
             }
-            queue::apply(runner, &journal.queue_workers, false, deadline).await?;
+            queue::apply(&fs, runner, &journal.queue_workers, deadline).await?;
             if let Some(app) = &staged_app {
                 let app = app.clone();
                 let fs = fs.clone();
@@ -2291,6 +2312,9 @@ impl ConfigTxn {
             let completion =
                 account_deletion_complete(&fs, &path, &journal, runner, deadline).await;
             if matches!(completion, Ok(true)) {
+                health
+                    .clear_hosted_worker_errors(&journal.queue_workers)
+                    .await;
                 if let Err(error) = record_commit(&fs, &path, journal, finish_commit).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
@@ -2370,6 +2394,9 @@ impl ConfigTxn {
         .await;
         let (journal, cause) = match result {
             Ok((journal, Ok(()))) => {
+                health
+                    .clear_hosted_worker_errors(&journal.queue_workers)
+                    .await;
                 if let Err(error) = record_commit(&fs, &guard_path, journal, remove_journal).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
@@ -2997,16 +3024,20 @@ async fn restore_workers(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     journal: &Journal,
+    report: &mut RecoveryReport,
 ) -> Result<(), ConfigError> {
     if !journal.queue_workers_touched {
         return Ok(());
     }
-    let deadline = Instant::now() + queue::LIFECYCLE_TIMEOUT;
-    if !journal.backups_ready {
-        return queue::restore_before_write(runner, &journal.queue_workers, deadline).await;
-    }
-    queue::validate(fs, runner, &journal.queue_workers, true, deadline).await?;
-    queue::apply(runner, &journal.queue_workers, true, deadline).await
+    queue::restore(
+        fs,
+        runner,
+        &journal.queue_workers,
+        !journal.backups_ready,
+        Instant::now() + queue::LIFECYCLE_TIMEOUT,
+        report,
+    )
+    .await
 }
 
 async fn rollback_loaded(
@@ -3020,7 +3051,7 @@ async fn rollback_loaded(
 ) -> Vec<ConfigError> {
     if let Err(error) = stop_rollback_workers(runner, &journal).await {
         health
-            .record_issue("Laravel queue rollback", error.to_string())
+            .record_issue("managed unit rollback", error.to_string())
             .await;
         return vec![error];
     }
@@ -3154,12 +3185,14 @@ async fn rollback_loaded(
         }
     }
     failures.extend(reload_failures);
-    if failures.is_empty()
-        && let Err(error) = restore_workers(fs, runner, &journal).await
-    {
-        restoration_errors.push(error.to_string());
-        failures.push(error);
-        health.0.retry.notify_one();
+    if failures.is_empty() {
+        let mut report = RecoveryReport::default();
+        if let Err(error) = restore_workers(fs, runner, &journal, &mut report).await {
+            restoration_errors.push(error.to_string());
+            failures.push(error);
+            health.0.retry.notify_one();
+        }
+        health.record(report).await;
     }
     let stop_errors = stop_started_services(runner, &journal, attempted).await;
     restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
@@ -3431,7 +3464,7 @@ async fn recover_inner(
         }
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
         if let Err(error) = stop_rollback_workers(runner, &journal).await {
-            record_service_error(report, "Laravel queue rollback", error.to_string());
+            record_service_error(report, "managed unit rollback", error.to_string());
             return Err(ConfigError::ServiceRecoveryPending(path.clone()));
         }
         let restore_fs = fs.clone();
@@ -3473,9 +3506,9 @@ async fn recover_inner(
             failures.extend(service_failures);
         }
         if failures.is_empty()
-            && let Err(error) = restore_workers(fs, runner, &journal).await
+            && let Err(error) = restore_workers(fs, runner, &journal, report).await
         {
-            record_service_error(report, "Laravel queue rollback", error.to_string());
+            record_service_error(report, "managed unit rollback", error.to_string());
             failures.push(error);
         }
         if !failures.is_empty() {
@@ -3847,6 +3880,9 @@ impl JournalService {
     ) -> Result<(), ConfigError> {
         let state = restart_state(runner, &self.unit, deadline).await?;
         if state != ServiceState::Active {
+            if require_active && matches!(state, ServiceState::Inactive | ServiceState::Failed) {
+                return Err(ConfigError::NginxInactive);
+            }
             if require_active || self.was_active != Some(false) {
                 return Err(ConfigError::ServiceUnsettled(self.unit.clone()));
             }

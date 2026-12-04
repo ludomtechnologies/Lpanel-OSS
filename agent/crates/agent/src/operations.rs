@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database, dns,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, phpmyadmin, pki, rebuild, site,
+    hosted_runtime, license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -55,6 +55,7 @@ pub(crate) struct Operations {
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
+    pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -103,6 +104,11 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("license.store_token", |ops, params, deadline| {
         Box::pin(license::store_token(ops, params, deadline))
+    }),
+    ("runtime.manage", |ops, params, deadline| {
+        Box::pin(hosted_runtime::dispatch(ops, params, deadline, |key| {
+            std::env::var(key)
+        }))
     }),
     ("appinstall.set_queue_worker", |ops, params, deadline| {
         Box::pin(appinstall::set_worker(ops, params, deadline))
@@ -312,6 +318,7 @@ impl Operations {
             database_service: Arc::default(),
             license_refresh: Arc::default(),
             joomla_checksums: Arc::default(),
+            runtime_inventory: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

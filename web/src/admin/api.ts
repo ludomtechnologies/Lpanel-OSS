@@ -38,6 +38,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
     },
+    async redisSettings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/runtime/redis', { signal }))
+    },
+    async saveRedisSettings(enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/runtime/redis', { body: { enabled }, signal }))
+    },
     async appSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/apps', { signal }))
     },

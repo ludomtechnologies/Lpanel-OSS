@@ -77,6 +77,14 @@ class LaravelLimits(BaseModel):
     tasks_max: ResourceLimit
 
 
+class RuntimeLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_mb: int = Field(ge=64, le=65536)
+    cpu_percent: int = Field(ge=1, le=6400)
+    tasks_max: int = Field(ge=1, le=4096)
+
+
 class PlanTerms(BaseModel):
     model_config = ConfigDict(from_attributes=True, strict=True)
 
@@ -115,6 +123,7 @@ class PlanCreate(BaseModel):
     max_cron_jobs: CronJobLimit = 5
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
+    runtime_limits: RuntimeLimits | None = None
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -136,6 +145,7 @@ class PlanUpdate(BaseModel):
     max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
+    runtime_limits: RuntimeLimits | None = None
     revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None
@@ -144,7 +154,10 @@ class PlanUpdate(BaseModel):
     @field_validator("*", mode="before")
     @classmethod
     def require_value(cls, value: object, info: ValidationInfo) -> object:
-        if value is None and info.field_name != "laravel_limits":
+        if value is None and info.field_name not in {
+            "laravel_limits",
+            "runtime_limits",
+        }:
             raise ValueError("Omit the field to keep its current value.")
         return value
 

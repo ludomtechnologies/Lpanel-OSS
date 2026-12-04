@@ -40,6 +40,7 @@ class AdminPlanView(PublicPlanView):
     sort_order: int
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
+    runtime_limits: plans.RuntimeLimits | None = None
     revision: int
 
     @field_serializer("id", when_used="json")

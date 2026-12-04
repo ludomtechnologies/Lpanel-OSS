@@ -2731,3 +2731,236 @@ def test_site_tools_settles_lost_removal_reply(
             assert result.json() == removed
 
     asyncio.run(exercise())
+
+
+def test_hosted_runtime_ownership_controls_and_plan_limits(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+        plan = db.get(Plan, 1)
+        assert plan is not None
+        plan.runtime_limits = {"memory_mb": 192, "cpu_percent": 60, "tasks_max": 50}
+    data = {
+        "kind": "python",
+        "version": "3.12.0",
+        "path": "/app",
+        "name": "demo",
+        "args": ["serve.py"],
+        "env": {"APP_SECRET": "secret for the app"},
+    }
+    app_id = "a" * 32
+    view = {
+        key: value for key, value in data.items() if key not in {"args", "env", "name"}
+    }
+    view.update(id=app_id, status="running", root="apps/demo")
+    own = f"{BASE}/sites/1/runtime"
+    other = f"{BASE}/sites/2/runtime"
+
+    async def test() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (await client.get(other, headers=headers())).status_code == 404
+            assert (
+                await client.get(f"{other}/apps/{app_id}/logs", headers=headers())
+            ).status_code == 404
+            assert (
+                await client.post(f"{other}/apps", headers=headers(), json=data)
+            ).status_code == 404
+            assert (
+                await client.post(
+                    f"{other}/apps/{app_id}",
+                    headers=headers(),
+                    json={"operation": "stop"},
+                )
+            ).status_code == 404
+            assert (
+                await client.post(
+                    f"{own}/apps", headers={"Cookie": headers()["Cookie"]}, json=data
+                )
+            ).status_code == 403
+            for invalid in (
+                {"limits": {}},
+                {"root": "apps/demo"},
+                {"name": "apps/demo"},
+                {"name": ".."},
+            ):
+                assert (
+                    await client.post(
+                        f"{own}/apps", headers=headers(), json={**data, **invalid}
+                    )
+                ).status_code == 422
+            assert not fake_agent.calls
+            fake_agent.queue_result(view)
+            result = await client.post(f"{own}/apps", headers=headers(), json=data)
+            assert result.status_code == 201, result.text
+            assert result.json() == view
+            assert fake_agent.calls[-1]["params"]["name"] == "demo"
+            assert fake_agent.calls[-1]["params"]["app"] == {
+                **{key: value for key, value in data.items() if key != "name"},
+                "limits": {"memory_mb": 192, "cpu_percent": 60, "tasks_max": 50},
+            }
+            fake_agent.queue_result([view])
+            fake_agent.queue_result(None)
+            result = await client.get(own, headers=headers())
+            assert result.json() == {
+                "apps": [view],
+                "redis_enabled": False,
+                "redis": None,
+            }
+            for operation in ("stop", "start", "restart", "delete"):
+                fake_agent.queue_result(view)
+                result = await client.post(
+                    f"{own}/apps/{app_id}",
+                    headers=headers(),
+                    json={"operation": operation},
+                )
+                assert result.status_code == 200
+                assert fake_agent.calls[-1]["params"]["operation"] == operation
+            fake_agent.queue_result({"text": "started"})
+            logs = await client.get(f"{own}/apps/{app_id}/logs", headers=headers())
+            assert logs.json() == {"text": "started"}
+            assert logs.headers["Cache-Control"] == "no-store"
+
+    asyncio.run(test())
+    with Session(app.state.db) as db:
+        entries = list(
+            db.scalars(select(AuditLog).where(AuditLog.action.like("runtime.%")))
+        )
+        assert len(entries) == 10
+        assert all("secret for the app" not in str(entry.details) for entry in entries)
+
+
+def test_runtime_status_budget_is_shared_across_sites_in_an_account(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(client_budgets.LIMITS, "runtime_status", ((60, 1),))
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=3, account_id=1, domain="other.example.test", php_version="8.3"
+                ),
+            ]
+        )
+
+    async def test() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            fake_agent.queue_result([])
+            fake_agent.queue_result(None)
+            alice = await client.get(f"{BASE}/sites/1/runtime", headers=headers())
+            assert alice.status_code == 200
+
+            limited = await client.get(f"{BASE}/sites/3/runtime", headers=headers())
+            assert limited.status_code == 429
+            assert 0 < int(limited.headers["Retry-After"]) <= 60
+            assert len(fake_agent.calls) == 2
+
+            fake_agent.queue_result([])
+            fake_agent.queue_result(None)
+            bob = await client.get(f"{BASE}/sites/2/runtime", headers=headers("bob"))
+            assert bob.status_code == 200
+            assert fake_agent.calls[-1]["params"]["user"] == "bob"
+
+    asyncio.run(test())
+
+
+def test_redis_settings_admin_host_and_private_account_credentials(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    settings = "/api/admin/runtime/redis"
+    site = f"{BASE}/sites/1/runtime"
+    credentials = {
+        "socket": "/run/lpanel-cache-alice/redis.sock",
+        "username": "cache",
+        "password": "redis test secret",
+        "memory_mb": 128,
+    }
+    admin_url = f"https://admin.example.test{settings}"
+
+    async def test() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (
+                await client.get(settings, headers=headers("admin"))
+            ).status_code == 403
+            assert (await client.get(admin_url, headers=headers())).status_code == 401
+            assert (
+                await client.post(f"{site}/redis", headers=headers())
+            ).status_code == 409
+            assert (
+                await client.post(f"{site}/redis", headers=headers("bob"))
+            ).status_code == 404
+            assert (
+                await client.delete(f"{site}/redis", headers=headers("bob"))
+            ).status_code == 404
+            assert not fake_agent.calls
+            fake_agent.queue_result({"runtimes": [], "redis_available": False})
+            assert (
+                await client.put(
+                    admin_url, headers=headers("admin"), json={"enabled": True}
+                )
+            ).status_code == 409
+            fake_agent.queue_result(
+                {
+                    "runtimes": [{"kind": "node", "version": "22.5.1"}],
+                    "redis_available": True,
+                }
+            )
+            status = await client.get(f"{BASE}/runtimes", headers=headers())
+            assert status.json()["runtimes"] == [{"kind": "node", "version": "22.5.1"}]
+            fake_agent.queue_result({"runtimes": [], "redis_available": True})
+            assert (
+                await client.put(
+                    admin_url, headers=headers("admin"), json={"enabled": True}
+                )
+            ).json() == {"enabled": True, "available": True}
+            fake_agent.queue_result(credentials)
+            reply = await client.post(f"{site}/redis", headers=headers())
+            assert reply.status_code == 201 and reply.json() == credentials
+            assert reply.headers["Cache-Control"] == "no-store"
+            assert fake_agent.calls[-1]["params"]["user"] == "alice"
+            assert fake_agent.calls[-1]["params"]["limits"] == {
+                "memory_mb": 256,
+                "cpu_percent": 100,
+                "tasks_max": 64,
+            }
+            fake_agent.queue_result({"runtimes": [], "redis_available": True})
+            assert (
+                await client.put(
+                    admin_url, headers=headers("admin"), json={"enabled": False}
+                )
+            ).json()["enabled"] is False
+            fake_agent.queue_result([])
+            fake_agent.queue_result(credentials)
+            reply = await client.get(site, headers=headers())
+            assert reply.json() == {
+                "apps": [],
+                "redis_enabled": False,
+                "redis": credentials,
+            }
+            assert (await client.get(site, headers=headers("bob"))).status_code == 404
+            fake_agent.queue_result(None)
+            assert (
+                await client.delete(f"{site}/redis", headers=headers())
+            ).status_code == 204
+
+    asyncio.run(test())
+    with Session(app.state.db) as db:
+        entries = list(
+            db.scalars(select(AuditLog).where(AuditLog.action.like("runtime.%")))
+        )
+        assert len(entries) == 6
+        assert all("redis test secret" not in str(entry.details) for entry in entries)

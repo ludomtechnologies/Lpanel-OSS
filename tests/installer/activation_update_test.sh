@@ -62,6 +62,7 @@ for release in "$old" "$new"; do
   sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
       -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
       -e "s|/etc/php|$test_root/etc/php|" \
+      -e "s|/etc/systemd/system|$test_root/systemd|" \
       "$ROOT/scripts/lpanel-update-lock" >"$release/scripts/lpanel-update-lock"
   sed -e 's/time.time(), dev)/float(os.environ["ACTIVATION_TEST_TIME"]) + int(Path(token).with_name("clock-step").exists()) * 7200, dev)/' \
     "$ROOT/scripts/lpanel-update-license" >"$release/scripts/lpanel-update-license"
@@ -115,7 +116,7 @@ done
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
-cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1} "$new/packaging/"
+cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1} "$new/packaging/"
 ln -s "$old" "$prefix/current"
 cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
 touch "$test_root/active/"lpanel-{agent,api}.service "$test_root/enabled/lpanel-agent.service"
@@ -835,6 +836,22 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("DROP TABLE sites")
 PY
 touch "$test_root/nginx-lua-enabled"
+
+hosted_unit="$test_root/systemd/lpanel-hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.service"
+touch "$hosted_unit"
+assert_rollback_blocked 'target release is incompatible with hosted runtimes'
+if output="$(update --rollback --restore-db 2>&1)"; then
+  echo 'updater rolled back to a release without the hosted app launcher' >&2
+  exit 1
+fi
+[[ "$output" == *'target release is incompatible with hosted runtimes'* ]]
+cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+rm "$hosted_unit"
+mkdir -m 0700 "$state/hosted-runtime"
+hosted_record="$state/hosted-runtime/alice-app-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+touch "$hosted_record"
+assert_rollback_blocked 'target release is incompatible with hosted runtimes'
+rm "$hosted_record"
 
 mv "$marker" "$marker.save"
 if activate --rollback --restore-db; then

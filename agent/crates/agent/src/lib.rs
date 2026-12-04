@@ -11,6 +11,8 @@ pub use database::{
 };
 pub mod files;
 pub mod fs_root;
+mod hosted_runtime;
+pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
 mod operations;
 mod phpmyadmin;
@@ -73,6 +75,8 @@ pub async fn serve_with_recovery(
     let workers = ops.clone();
     let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
     let schedules = tokio::spawn(cron::run(ops.clone()));
+    let hosted = ops.clone();
+    let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -83,6 +87,7 @@ pub async fn serve_with_recovery(
     installs.abort();
     workers.abort();
     schedules.abort();
+    hosted.abort();
     result
 }
 
@@ -202,7 +207,8 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "account.delete"
         | "site.delete"
         | "site.set_php"
-        | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        | "appinstall.set_queue_worker"
+        | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request
                 .params

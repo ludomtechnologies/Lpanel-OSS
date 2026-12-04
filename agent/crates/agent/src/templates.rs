@@ -235,6 +235,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
         front_controller => root.ends_with("/public"),
         socket => php_socket(user),
         tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
+        hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };

@@ -187,9 +187,18 @@ async fn dispatch_with_quota(
         match action {
             Action::Create => operation.create(account, disk_mb).await,
             Action::Suspend | Action::Unsuspend => {
-                operation
-                    .set_suspended(require_account(account)?, matches!(action, Action::Suspend))
-                    .await
+                let suspended = matches!(action, Action::Suspend);
+                let result = operation
+                    .set_suspended(require_account(account)?, suspended)
+                    .await?;
+                drop(guard);
+                if !suspended {
+                    // The account commit is independent of tenant service readiness.
+                    tokio::spawn(
+                        async move { crate::hosted_runtime::restore(&ops, Some(&user)).await },
+                    );
+                }
+                Ok(result)
             }
             Action::Delete => {
                 let lock = operation
@@ -506,6 +515,7 @@ impl AccountOperation<'_> {
             self.user,
             &mut dependencies,
         )?;
+        crate::hosted_runtime::stage_account_removal(fs, &mut txn, self.user, &mut dependencies)?;
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
@@ -517,6 +527,8 @@ impl AccountOperation<'_> {
                 &mut dependencies,
                 self.deadline,
             )?;
+        }
+        if !dependencies.is_empty() {
             prepare_nginx(&mut txn, &dependencies)?;
         }
         remove_pools(fs, self.user, &mut txn).map_err(classify_refusal)?;
@@ -1058,6 +1070,7 @@ fn quota_error(error: io::Error) -> ResponseError {
 pub(crate) fn config_error(error: ConfigError) -> ResponseError {
     let code = match error {
         ConfigError::ActivationInProgress
+        | ConfigError::NginxInactive
         | ConfigError::RestartPending(_)
         | ConfigError::ServiceRecoveryPending(_)
         | ConfigError::PhpUninstalledRunning(_) => ErrorCode::Conflict,

@@ -94,6 +94,9 @@ server {
 {% for rule in tools.errors %}
     error_page {{ rule.status }} {{ rule.path }};
 {% endfor %}
+{% if tools.errors %}
+    proxy_intercept_errors on;
+{% endif %}
 {% endif %}
 
     location ^~ /.well-known/acme-challenge/ {
@@ -124,6 +127,8 @@ server {
     location ~ {{ dot_guard }} {
         deny all;
     }
+
+    {{ hosted_apps_include }}
 
     location / {
 {% if front_controller %}

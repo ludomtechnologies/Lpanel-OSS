@@ -2870,6 +2870,7 @@ async fn hosting_rules_commit_sha512_and_rebuild_from_the_database_snapshot() {
     assert!(exact.contains(r#"php[0-9]+)[.~][^/]*$) { return 404; }"#));
     assert!(exact.contains("try_files $uri =404;"));
     assert!(config.contains("fastcgi_intercept_errors on;"));
+    assert!(config.contains("proxy_intercept_errors on;"));
     assert!(!config.contains(password));
     assert!(!config.contains("reader:"));
     let credentials = fs::read_dir(fixture.path("etc/nginx/lpanel/htpasswd"))

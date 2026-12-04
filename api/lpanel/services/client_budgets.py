@@ -7,7 +7,15 @@ from sqlalchemy.orm import Session
 from lpanel.models import ClientOperationBudget
 
 Operation = Literal[
-    "sites", "databases", "php", "database_quota", "app_login", "site_tools", "dns"
+    "sites",
+    "databases",
+    "php",
+    "database_quota",
+    "app_login",
+    "runtime",
+    "runtime_status",
+    "site_tools",
+    "dns",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -18,6 +26,8 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "app_login": ((60, 6), (3600, 30)),
     "site_tools": ((60, 4), (3600, 20)),
     "dns": ((60, 10), (3600, 60)),
+    "runtime": ((60, 8), (3600, 40)),
+    "runtime_status": ((60, 30),),
 }
 
 

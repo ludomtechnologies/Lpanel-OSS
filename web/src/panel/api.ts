@@ -49,6 +49,27 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async saveSiteTools(id: number, body: ClientSchema['SiteToolsUpdate'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/client/sites/{id}/tools', { params: { path: { id } }, body, cache: 'no-store', signal }))
     },
+    async runtimeInventory(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/runtimes', { signal }))
+    },
+    async siteRuntime(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/runtime', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
+    async createRuntimeApp(id: number, body: ClientSchema['AppInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/apps', { params: { path: { id } }, body, signal }))
+    },
+    async controlRuntimeApp(id: number, app_id: string, body: ClientSchema['AppControl'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/apps/{app_id}', { params: { path: { id, app_id } }, body, signal }))
+    },
+    async runtimeLogs(id: number, app_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/runtime/apps/{app_id}/logs', { params: { path: { id, app_id } }, cache: 'no-store', signal }))
+    },
+    async enableSiteRedis(id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/redis', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
+    async disableSiteRedis(id: number, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/sites/{id}/runtime/redis', { params: { path: { id } }, signal }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

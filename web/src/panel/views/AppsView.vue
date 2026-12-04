@@ -7,6 +7,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { useResource } from '../../shared/resource'
 import { useClientApi } from '../api'
 import SiteApps from './SiteApps.vue'
+import SiteRuntime from './SiteRuntime.vue'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(async (signal) => {
@@ -22,7 +23,7 @@ const active = computed(() => data.value?.accounts.some(
 
 <template>
   <section aria-labelledby="apps-title">
-    <PageHeader title="Installed apps" description="View and manage apps installed on your sites." heading-id="apps-title" />
+    <PageHeader title="Installed apps" description="Manage installed apps, hosted runtimes, and Redis on your sites." heading-id="apps-title" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <template v-if="selected">
         <div class="client-surface client-form site-picker">
@@ -32,6 +33,7 @@ const active = computed(() => data.value?.accounts.some(
             </select>
           </label>
         </div>
+        <SiteRuntime :key="`runtime-${selected.id}`" :site-id="selected.id" :active="active" />
         <SiteApps :key="selected.id" :site="selected" :active="active" />
       </template>
       <EmptyState v-else title="You have no sites yet.">

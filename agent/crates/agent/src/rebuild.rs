@@ -492,6 +492,7 @@ impl Plan {
                 nginx_paths.insert(vhost_path(&site.domain));
             }
         }
+        crate::hosted_runtime::stage_pruned(fs, &mut txn, &pruned_vhosts, &mut nginx)?;
         let mut php = BTreeMap::<String, (Vec<PathBuf>, bool)>::new();
         let mut live_removals = HashSet::new();
         for path in &self.delete {
