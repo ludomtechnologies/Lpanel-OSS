@@ -28,6 +28,7 @@ from lpanel.routers.dependencies import (
     require_client,
 )
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.routers.mail import client_router as mail_router
 from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
 from lpanel.services.jobs import find_job
@@ -44,6 +45,7 @@ router.include_router(hosting_tools.router)
 router.include_router(runtime.router)
 router.include_router(guard.client_router)
 router.include_router(monitoring.router)
+router.include_router(mail_router)
 
 
 class ClientProfileView(BaseModel):

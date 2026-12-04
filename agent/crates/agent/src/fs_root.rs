@@ -815,6 +815,32 @@ impl FsRoot {
         directory.sync_all()
     }
 
+    /// Publish an already synced, validated candidate in the target directory.
+    pub(crate) fn publish_staged(&self, staged: &Path, backup: &Backup) -> io::Result<()> {
+        let target = self.backup_target(backup)?;
+        let name = staged.file_name().ok_or_else(not_regular)?;
+        if staged.parent() != backup.path().parent() || !exists_regular_at(&target.directory, name)?
+        {
+            return Err(not_regular());
+        }
+        self.open_trusted_file(staged, 0o022)?;
+        target.exists_regular()?;
+        renameat(
+            &target.directory,
+            name,
+            &target.directory,
+            target.name.as_os_str(),
+        )?;
+        self.sync_published(backup)
+    }
+
+    pub(crate) fn sync_published(&self, backup: &Backup) -> io::Result<()> {
+        self.backup_target(backup)?.directory.sync_all()?;
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncFile)?;
+        Ok(())
+    }
+
     pub(crate) fn quarantine_file(&self, path: &Path, suffix: &str) -> io::Result<()> {
         let directory = self.trusted_directory(path.parent().ok_or_else(not_regular)?)?;
         let name = path.file_name().ok_or_else(not_regular)?;

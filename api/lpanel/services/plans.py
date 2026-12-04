@@ -107,6 +107,9 @@ class PlanSnapshot(PlanTerms):
         return digest(secret.encode(), message.encode(), "sha256").hex()
 
 
+MailQuotaMb = Annotated[int, Field(ge=0, le=1_048_576)]
+
+
 class PlanCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -117,6 +120,7 @@ class PlanCreate(BaseModel):
     currency: Currency
     period: PlanPeriod
     disk_mb: Amount
+    mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount
     max_sites: Amount
     max_databases: Amount
@@ -139,6 +143,7 @@ class PlanUpdate(BaseModel):
     currency: Currency | SkipJsonSchema[None] = None
     period: PlanPeriod | SkipJsonSchema[None] = None
     disk_mb: Amount | SkipJsonSchema[None] = None
+    mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
@@ -157,6 +162,7 @@ class PlanUpdate(BaseModel):
         if value is None and info.field_name not in {
             "laravel_limits",
             "runtime_limits",
+            "mail_quota_mb",
         }:
             raise ValueError("Omit the field to keep its current value.")
         return value

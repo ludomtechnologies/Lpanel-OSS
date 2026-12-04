@@ -48,7 +48,9 @@ use crate::{
 };
 
 mod app_tree;
+mod mail;
 pub(crate) use app_tree::AppTree;
+pub use mail::recover_mail_on_start;
 mod php_switch;
 mod php_unit;
 pub(crate) mod queue;
@@ -281,6 +283,16 @@ pub enum ConfigError {
     PhpReloadUnconfirmed(String),
     #[error("nginx did not serve the expected generation before the deadline")]
     NginxGenerationUnconfirmed,
+    #[error("Postfix did not return the expected live routing tables")]
+    PostfixRoutesUnconfirmed,
+    #[error("Dovecot did not return the expected live mailbox records")]
+    DovecotUsersUnconfirmed,
+    #[error("Dovecot still accepts login lookups for a mailbox being revoked")]
+    DovecotCredentialsUnconfirmed,
+    #[error("mail transaction startup guard is missing from {0}")]
+    MailStartupGuardMissing(String),
+    #[error("Dovecot session revocation failed: {0}")]
+    MailRevocation(Box<ConfigError>),
     #[error("PHP {0} is uninstalled but still running")]
     PhpUninstalledRunning(String),
     #[error("PHP-FPM socket {path:?} did not become {expected} before the apply deadline")]
@@ -676,6 +688,8 @@ struct Journal {
     queue_workers: Vec<queue::Worker>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     queue_workers_touched: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mail_services_touched: bool,
 }
 
 impl Journal {
@@ -898,6 +912,11 @@ impl Journal {
         let has_deletion = self.account_deletion.is_some();
         let has_site = self.site_docroot.is_some();
         let started = self.started();
+        if self.mail_services_touched {
+            return Err(io::Error::other(
+                "finish preview mail recovery with the previous agent",
+            ));
+        }
         if !valid_version
             || self.rebuild
                 && (self.version != JOURNAL_VERSION
@@ -2571,6 +2590,7 @@ fn plan_journal(
         rebuild_progress,
         queue_workers,
         queue_workers_touched: false,
+        mail_services_touched: false,
     };
     // Check the full command and backup record before copying snapshots or
     // writing live files. Operation-specific records are checked on publish.
@@ -3435,6 +3455,13 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(mail::JOURNAL) {
+            if let Err(error) = mail::recover_locked(fs, runner).await {
+                record_service_error(report, "mail publication", error.to_string());
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         let journal = load_journal(fs, path).await?;
         if matches!(journal.phase, Phase::Committed | Phase::RolledBack) {
             record_account_rollback_notice(&journal, report);
@@ -3825,6 +3852,12 @@ impl JournalService {
                     } else {
                         ConfigError::ServiceUnsettled(self.unit.clone())
                     });
+                }
+                if expect_active
+                    && matches!(self.unit.as_str(), "postfix.service" | "postfix@-.service")
+                {
+                    let probe = Command::new("/usr/sbin/postfix", self.timeout).args(["status"]);
+                    run_before_deadline(runner, &probe, "Postfix status", deadline).await?;
                 }
                 let mut sockets = HashSet::new();
                 for &(pool, user) in pools {

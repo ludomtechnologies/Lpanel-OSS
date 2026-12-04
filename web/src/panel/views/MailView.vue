@@ -1,0 +1,49 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+
+import EmptyState from '../../shared/components/EmptyState.vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
+import ResourceState from '../../shared/components/ResourceState.vue'
+import { useResource } from '../../shared/resource'
+import MailEditor from '../components/MailEditor.vue'
+import { useClientApi } from '../api'
+
+const api = useClientApi()
+const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
+const selection = ref<number>()
+const domain = computed(() => data.value?.domains.find(({ site_id }) => site_id === selection.value) ?? data.value?.domains[0])
+
+watch(
+  () => [domain.value?.state, pending.value, error.value] as const,
+  ([state, loading, failure], _previous, cleanup) => {
+    if (state !== 'pending' || loading || failure) return
+    const timer = globalThis.setTimeout(() => void refresh(), 2000)
+    cleanup(() => globalThis.clearTimeout(timer))
+  },
+)
+</script>
+
+<template>
+  <section aria-labelledby="mail-title">
+    <PageHeader title="Mail" description="Manage mailboxes and forwarding for your sites." heading-id="mail-title">
+      <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
+    </PageHeader>
+    <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
+      <EmptyState v-if="!data?.enabled" title="Mail hosting is disabled on this server." />
+      <EmptyState v-else-if="!domain" title="Add a site to manage mail for its domain." />
+      <template v-else>
+        <div class="client-surface client-form">
+          <label class="field">Domain
+            <select :value="domain.site_id" @change="selection = Number(($event.target as HTMLSelectElement).value)">
+              <option v-for="item in data.domains" :key="item.site_id" :value="item.site_id">{{ item.domain }}</option>
+            </select>
+          </label>
+          <p>Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+        </div>
+        <MailEditor v-if="domain.authorized" :key="`${domain.site_id}:${domain.revision}`"
+          :domain="domain" @saved="refresh" />
+        <EmptyState v-else title="An administrator must authorize mail hosting for this domain." />
+      </template>
+    </ResourceState>
+  </section>
+</template>

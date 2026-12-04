@@ -457,6 +457,7 @@ impl AccountOperation<'_> {
             }
             error
         };
+        crate::mail::require_empty(fs, self.user, None).map_err(classify_refusal)?;
         // Refuse even a bind mount on the same device before changing anything.
         fs.check_account_mounts(self.user)
             .map_err(mount_error)
@@ -835,6 +836,14 @@ pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), Re
     )?;
     identity::verify(fs, user, owner)?;
     Ok((owner, suspended))
+}
+
+pub(crate) fn mail_allocation(fs: &FsRoot, user: &str) -> Result<(u32, u64), ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    let disk_mb = account.disk_mb;
+    let (owner, _) = ready_record(Some(account))?;
+    Ok((owner.uid, u64::from(disk_mb.unwrap_or(0))))
 }
 
 fn ready_record(account: Option<Account>) -> Result<(Owner, bool), ResponseError> {

@@ -14,6 +14,8 @@ from lpanel.routers.dependencies import has_host
 from lpanel.services import site_settings
 
 API_BODY_LIMIT = 64 * 1024
+# JSON may escape each byte of the configured maximum-length vacation text.
+MAIL_BODY_LIMIT = 640 * 1024
 AUTH_BODY_LIMIT = 16 * 1024
 ACCOUNT_BODY_LIMIT = 16 * 1024
 DATABASE_BODY_LIMIT = 16 * 1024
@@ -203,6 +205,8 @@ class PanelIngress:
             limit, too_large = API_BODY_LIMIT, "Site request too large."
         elif path == "/api/admin/databases" or path.startswith("/api/admin/databases/"):
             limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
+        elif method == "PUT" and route_path.rpartition("/")[0] == "/api/client/mail":
+            limit, too_large = MAIL_BODY_LIMIT, "Mail settings request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
         elif method == "POST" and file_route and file_route[1] == "changes":

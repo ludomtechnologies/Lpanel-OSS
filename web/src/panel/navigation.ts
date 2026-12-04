@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, LayoutDashboard, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -14,6 +14,7 @@ const icons = {
   'cron-jobs': Clock,
   'site-tools': Settings2,
   guard: ShieldCheck,
+  mail: Mail,
   profile: UserRound,
   upgrade: ArrowUpCircle,
 }

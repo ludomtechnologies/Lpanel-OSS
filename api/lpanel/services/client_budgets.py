@@ -16,6 +16,8 @@ Operation = Literal[
     "runtime_status",
     "site_tools",
     "dns",
+    "mail",
+    "mail_usage",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -28,6 +30,8 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "dns": ((60, 10), (3600, 60)),
     "runtime": ((60, 8), (3600, 40)),
     "runtime_status": ((60, 30),),
+    "mail": ((60, 4), (3600, 20)),
+    "mail_usage": ((60, 30), (3600, 120)),
 }
 
 

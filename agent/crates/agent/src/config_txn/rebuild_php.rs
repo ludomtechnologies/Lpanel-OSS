@@ -42,7 +42,7 @@ impl Progress {
     }
 }
 
-fn valid_boot_id(id: &str) -> bool {
+pub(super) fn valid_boot_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -50,7 +50,7 @@ fn valid_boot_id(id: &str) -> bool {
         })
 }
 
-fn boot_id(fs: &FsRoot) -> Result<String, ConfigError> {
+pub(super) fn boot_id(fs: &FsRoot) -> Result<String, ConfigError> {
     let path = Path::new(BOOT_ID_PATH);
     let id = fs::read_to_string(fs.system_path(BOOT_ID_PATH))
         .map_err(|source| journal_error(path, source))?;

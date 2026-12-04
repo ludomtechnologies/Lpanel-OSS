@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     admin_domain: str = ""
     panel_domain: str = ""
     mail_host: str = ""
+    mail_hosting: bool = False
     landing_domain: str = ""
     brand_name: str = DEFAULT_BRAND_NAME
     admin_email: str = ""

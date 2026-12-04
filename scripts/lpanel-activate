@@ -50,6 +50,72 @@ die() {
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 
+# The API is held and the config lock excludes mail publication before any
+# database replacement. Never detach existing routes from their source of truth.
+mail_release_compatible() {
+  local source="$1" target="$2" backup="${3:-}"
+  local capability=packaging/mail-publication-v1
+  local published="$AGENT_STATE/mail.json"
+  local result
+  if [[ -f "$target/$capability" && $RESTORE_DB -eq 0 ]]; then return 0; fi
+  if [[ ! -f "$source/$capability" && ! -f "$target/$capability" && ! -e "$published" && ! -L "$published" ]]; then return 0; fi
+  if [[ -e "$published" || -L "$published" ]]; then
+    result="$(/usr/bin/python3 -I - "$published" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+state = json.loads(Path(sys.argv[1]).read_text())
+print("in-use" if any(
+    entry.get("retired") or entry.get("credentials_pending")
+    or any(entry["settings"][key] for key in ("mailboxes", "forwarders", "catch_all"))
+    for entry in state.values()
+) else "empty")
+PY
+)" || return 1
+    if [[ "$result" != empty ]]; then return 1; fi
+  fi
+  mail_db_empty live "$DB_FILE" || return 1
+  if [[ -n "$backup" ]]; then mail_db_empty backup "$backup" || return 1; fi
+}
+
+mail_db_empty() {
+  local kind="$1" path="$2" result
+  local -a mail_python=(/usr/bin/python3 -I -)
+  if [[ "$kind" == live ]]; then mail_python=(as_service_user "${mail_python[@]}"); fi
+  result="$("${mail_python[@]}" "$path" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+path = Path(sys.argv[1])
+if not path.exists():
+    print("empty")
+    sys.exit(0)
+with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "mail_domain_authorizations" in tables and db.execute(
+        "SELECT 1 FROM mail_domain_authorizations LIMIT 1"
+    ).fetchone():
+        print("in-use")
+    elif "mail_settings" in tables and any(
+        revision != applied or any(
+            value.get(key) for value in (json.loads(draft), json.loads(current))
+            for key in ("mailboxes", "forwarders", "catch_all")
+        )
+        for revision, applied, draft, current in db.execute(
+            "SELECT revision, applied_revision, config, applied_config FROM mail_settings"
+        )
+    ):
+        print("in-use")
+    else:
+        print("empty")
+PY
+)" || return 1
+  [[ "$result" == empty ]]
+}
+
 check_layout() {
   local role="$1" r="$2" f
   local -a files
@@ -1064,6 +1130,8 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     die "the previous release path is not a link"
   fi
   if [[ "$ROLE" == panel ]]; then
+    mail_release_compatible "$old" "$new" ||
+      die "release switch would detach hosted mail from its database; clear mail for all affected sites first"
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
@@ -1314,6 +1382,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     hold_api || { rollback_now; return 1; }
+    if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
+      log "release switch would detach hosted mail from its database; clear mail for all affected sites first"
+      rollback_now
+      return 1
+    fi
     if phpmyadmin_revocation_required "$old" "$new" && ! revoke_phpmyadmin_logins "$old"; then
       log "could not revoke phpMyAdmin logins before activation"
       rollback_now

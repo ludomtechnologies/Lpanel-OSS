@@ -516,6 +516,7 @@ fn prepare_delete(
 ) -> Result<(ConfigTxn, Value), ResponseError> {
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
+    crate::mail::require_empty(fs, user, Some(domain))?;
     let pool = if pool_changes == PoolChanges::Preserve {
         None
     } else {
@@ -724,6 +725,17 @@ fn unique_names<'a>(
         }
     }
     Ok(requested)
+}
+
+pub(crate) fn require_mail_owner(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    managed_vhost(&vhosts, user, domain)?;
+    Ok(())
 }
 
 fn managed_vhost<'a>(

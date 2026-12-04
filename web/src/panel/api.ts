@@ -80,6 +80,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id: target.slice('site:'.length) }, query: { before } }, signal,
       }))
     },
+    async mail(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail', { signal }))
+    },
+    async saveMail(site_id: number, body: ClientSchema['MailEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/mail/{site_id}', { params: { path: { site_id } }, body, signal }))
+    },
+    async mailUsage(site_id: number, local: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

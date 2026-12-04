@@ -18,6 +18,8 @@ pub mod files;
 mod firewall;
 pub mod hosting_tools;
 pub use firewall::*;
+mod mail;
+pub use mail::*;
 
 const RESERVED_USERS: &[&str] = &[
     "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",

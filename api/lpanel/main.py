@@ -23,6 +23,7 @@ from lpanel.services import (
     database_quota,
     dns,
     guard,
+    mail,
     mailer,
     orders,
     phpmyadmin,
@@ -59,6 +60,7 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         guard.SCAN: guard_scan,
@@ -88,6 +90,7 @@ def create_app(
                     wordpress.UPDATE: 4,
                     appinstall.INSTALL: 1,
                     guard.SCAN: 1,
+                    mail.APPLY: 1,
                 },
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
@@ -99,6 +102,7 @@ def create_app(
                     guard.SCAN: partial(
                         guard.resume_scan, engine, agent, settings.admin_email
                     ),
+                    mail.APPLY: partial(mail.recover, engine, agent),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),

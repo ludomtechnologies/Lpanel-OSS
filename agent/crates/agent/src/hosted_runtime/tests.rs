@@ -553,13 +553,15 @@ async fn app_uses_an_isolated_socket_and_limits_and_survives_stop_restart_and_re
         fixture.runner.services.served_generations().last(),
         Some(&removed_generation)
     );
-    assert_eq!(
-        fixture
-            .call("alice", json!({"action":"list"}))
-            .await
-            .unwrap(),
-        json!([])
-    );
+    // Other fixtures share CONFIG_LOCK. Keep their scheduling delays from
+    // consuming the list deadline, with a real-time deadlock bound.
+    tokio::time::pause();
+    let (finish, wait) = mpsc::channel();
+    let clock = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(60)));
+    let listed = fixture.call("alice", json!({"action":"list"})).await;
+    finish.send(()).unwrap();
+    clock.await.unwrap().unwrap();
+    assert_eq!(listed.unwrap(), json!([]));
 }
 
 #[tokio::test]

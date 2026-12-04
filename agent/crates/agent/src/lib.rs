@@ -16,6 +16,7 @@ mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
+mod mail;
 mod monitoring;
 mod operations;
 mod phpmyadmin;
@@ -215,6 +216,8 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "account.delete"
         | "site.delete"
         | "site.set_php"
+        | "mail.apply"
+        | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
