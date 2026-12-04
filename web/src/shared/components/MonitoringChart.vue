@@ -1,0 +1,92 @@
+<script setup lang="ts">
+import { computed, ref, watchEffect } from 'vue'
+
+import type { components } from '../api/schema'
+import { contiguousPoints, describeMetric, formatMetric } from '../monitoring'
+
+const props = defineProps<{ history: components['schemas']['MetricHistory'] }>()
+const chart = ref<InstanceType<typeof globalThis.HTMLCanvasElement>>()
+const selectedMetric = computed(() => props.history.metric ?? '')
+const description = computed(() => describeMetric(selectedMetric.value))
+const last = computed(() => props.history.points.at(-1)?.value)
+const maximum = computed(() => {
+  if (selectedMetric.value.startsWith('cpu.') || selectedMetric.value.endsWith('.percent')) return 100
+  return Math.max(1, ...props.history.points.map(({ value }) => value))
+})
+const clock = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+function label(at: number) {
+  return clock.format(at * 1000)
+}
+
+watchEffect(() => {
+  const canvas = chart.value
+  const history = props.history
+  const scale = maximum.value
+  if (typeof canvas?.getContext !== 'function') return
+  const context = canvas.getContext('2d')
+  if (!context) return
+  const width = canvas.width
+  const height = canvas.height
+  const inset = 6
+  const top = globalThis.getComputedStyle(canvas)
+  const y = (value: number) => height - inset - (height - 2 * inset) * value / scale
+  const x = (at: number) => inset + (width - 2 * inset) * (at - history.start) / Math.max(1, history.end - history.start)
+
+  context.clearRect(0, 0, width, height)
+  context.strokeStyle = top.getPropertyValue('--chart-grid').trim()
+  for (const value of [0, scale / 2, scale]) {
+    context.beginPath()
+    context.moveTo(0, y(value))
+    context.lineTo(width, y(value))
+    context.stroke()
+  }
+
+  context.strokeStyle = context.fillStyle = top.color
+  context.lineWidth = 2
+  for (const run of contiguousPoints(history.points, history.step)) {
+    context.beginPath()
+    if (run.length === 1) {
+      context.arc(x(run[0].at), y(run[0].value), 3, 0, 2 * Math.PI)
+      context.fill()
+    } else {
+      run.forEach(({ at, value }, i) => {
+        if (i === 0) context.moveTo(x(at), y(value))
+        else context.lineTo(x(at), y(value))
+      })
+      context.stroke()
+    }
+  }
+}, { flush: 'post' })
+</script>
+
+<template>
+  <figure v-if="history.points.length" class="metric-figure">
+    <figcaption>
+      <strong>{{ description }}</strong>
+      <span v-if="last !== undefined">{{ formatMetric(selectedMetric, last) }} in latest bucket</span>
+    </figcaption>
+    <div class="metric-plot">
+      <div class="metric-scale" aria-hidden="true">
+        <span>{{ formatMetric(selectedMetric, maximum) }}</span>
+        <span>{{ formatMetric(selectedMetric, maximum / 2) }}</span>
+        <span>{{ formatMetric(selectedMetric, 0) }}</span>
+      </div>
+      <canvas ref="chart" width="920" height="260" role="img" :aria-label="`${description} from ${label(history.start)} to ${label(history.end)}`" />
+      <div class="metric-time" aria-hidden="true">
+        <time :datetime="new Date(history.start * 1000).toISOString()">{{ label(history.start) }}</time>
+        <time :datetime="new Date(history.end * 1000).toISOString()">{{ label(history.end) }}</time>
+      </div>
+    </div>
+  </figure>
+  <p v-else>No samples for the selected period.</p>
+</template>
+
+<style scoped>
+.metric-figure { margin: 1rem 0 0; }
+figcaption, .metric-time { display: flex; gap: 0.5rem; justify-content: space-between; }
+.metric-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.5rem; margin-top: 1rem; }
+.metric-scale { display: flex; flex-direction: column; justify-content: space-between; text-align: right; }
+canvas { width: 100%; height: clamp(10rem, 25vw, 16rem); color: var(--accent, #5271ca); --chart-grid: #929baf55; }
+.metric-time { grid-column: 2; }
+.metric-scale, .metric-time, figcaption span { font-size: 0.875rem; }
+</style>

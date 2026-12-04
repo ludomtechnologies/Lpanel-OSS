@@ -313,6 +313,66 @@ class Site(Base):
         return (self.pending_operation or {}).get("action")
 
 
+class MonitoringServer(Base):
+    __tablename__ = "monitoring_servers"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    label: Mapped[str]
+    sampled_at: Mapped[int] = mapped_column(index=True)
+    alerts: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    latest: Mapped[dict[str, float]] = mapped_column(JSON)
+
+
+class MetricBucket(Base):
+    __tablename__ = "monitoring_buckets"
+    __table_args__ = (Index("ix_monitoring_buckets_retention", "step", "start"),)
+
+    server: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_servers.key", ondelete="CASCADE"), primary_key=True
+    )
+    step: Mapped[int] = mapped_column(primary_key=True)
+    start: Mapped[int] = mapped_column(primary_key=True)
+    values: Mapped[dict[str, list[float]]] = mapped_column(JSON)
+
+
+class MonitorTarget(Base):
+    __tablename__ = "monitoring_targets"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    site_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), unique=True
+    )
+    checked_at: Mapped[int]
+    up: Mapped[bool | None]
+    reason: Mapped[str]
+    incident_start: Mapped[int | None]
+
+
+class UptimeMonth(Base):
+    __tablename__ = "monitoring_months"
+    __table_args__ = (Index("ix_monitoring_months_month", "month"),)
+
+    target: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_targets.key", ondelete="CASCADE"), primary_key=True
+    )
+    month: Mapped[str] = mapped_column(primary_key=True)
+    up_seconds: Mapped[int]
+    observed_seconds: Mapped[int]
+
+
+class MonitorIncident(Base):
+    __tablename__ = "monitoring_incidents"
+    __table_args__ = (Index("ix_monitoring_incidents_end", "ended_at"),)
+
+    target: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_targets.key", ondelete="CASCADE"), primary_key=True
+    )
+    started_at: Mapped[int] = mapped_column(primary_key=True)
+    ended_at: Mapped[int | None]
+    recovery_observed: Mapped[bool | None]
+    reason: Mapped[str]
+
+
 class SiteName(Base):
     __tablename__ = "site_names"
     __table_args__ = (

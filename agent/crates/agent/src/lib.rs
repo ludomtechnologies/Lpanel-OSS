@@ -16,6 +16,7 @@ mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
+mod monitoring;
 mod operations;
 mod phpmyadmin;
 mod pki;
@@ -81,6 +82,7 @@ pub async fn serve_with_recovery(
     let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
     let firewall = ops.clone();
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
+    let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -93,6 +95,7 @@ pub async fn serve_with_recovery(
     schedules.abort();
     hosted.abort();
     firewall.abort();
+    metrics.abort();
     result
 }
 

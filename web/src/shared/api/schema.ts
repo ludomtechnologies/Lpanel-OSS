@@ -675,6 +675,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/monitoring/servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Servers */
+        get: operations["list_servers_api_admin_monitoring_servers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/monitoring/servers/{server}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Metric History */
+        get: operations["metric_history_api_admin_monitoring_servers__server__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/monitoring/uptime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Uptime Report */
+        get: operations["uptime_report_api_admin_monitoring_uptime_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/monitoring/uptime/{target}/incidents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Incident Log */
+        get: operations["incident_log_api_admin_monitoring_uptime__target__incidents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/orders": {
         parameters: {
             query?: never;
@@ -2018,6 +2086,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/uptime/incidents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Incidents */
+        get: operations["site_incidents_api_client_sites__id__uptime_incidents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/{site_id}/wordpress/schedule": {
         parameters: {
             query?: never;
@@ -2046,6 +2131,23 @@ export interface paths {
         put?: never;
         /** Update */
         post: operations["update_api_client_sites__site_id__wordpress_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/uptime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Uptime */
+        get: operations["site_uptime_api_client_sites_uptime_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3338,6 +3440,24 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** IncidentPage */
+        IncidentPage: {
+            /** Items */
+            items: components["schemas"]["IncidentView"][];
+            /** Next Before */
+            next_before: number | null;
+        };
+        /** IncidentView */
+        IncidentView: {
+            /** Ended At */
+            ended_at: number | null;
+            /** Reason */
+            reason: string;
+            /** Recovery Observed */
+            recovery_observed: boolean | null;
+            /** Started At */
+            started_at: number;
+        };
         /** InstalledApp */
         InstalledApp: {
             /**
@@ -3513,6 +3633,30 @@ export interface components {
              * @enum {string}
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed" | "needs_attention";
+        };
+        /** MetricHistory */
+        MetricHistory: {
+            /** End */
+            end: number;
+            /** Latest */
+            latest: {
+                [key: string]: number;
+            };
+            /** Metric */
+            metric: string | null;
+            /** Points */
+            points: components["schemas"]["MetricPoint"][];
+            /** Start */
+            start: number;
+            /** Step */
+            step: number;
+        };
+        /** MetricPoint */
+        MetricPoint: {
+            /** At */
+            at: number;
+            /** Value */
+            value: number;
         };
         /** OrderApproval */
         OrderApproval: {
@@ -3986,6 +4130,19 @@ export interface components {
              */
             type: "script";
         };
+        /** ServerView */
+        ServerView: {
+            /** Alerts */
+            alerts: string[];
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Live */
+            live: boolean;
+            /** Sampled At */
+            sampled_at: number | null;
+        };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
             /** Message */
@@ -4264,6 +4421,39 @@ export interface components {
              * @default /
              */
             path?: string;
+        };
+        /** UptimeReport */
+        UptimeReport: {
+            /** Month */
+            month: string;
+            /** Next Before Id */
+            next_before_id: string | null;
+            /** Services */
+            services: components["schemas"]["UptimeRow"][];
+            /** Sites */
+            sites: components["schemas"]["UptimeRow"][];
+        };
+        /** UptimeRow */
+        UptimeRow: {
+            /** Checked At */
+            checked_at: number | null;
+            /** Downtime Seconds */
+            downtime_seconds: number;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Observed Seconds */
+            observed_seconds: number;
+            /** Reason */
+            reason: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "up" | "down" | "unknown";
+            /** Uptime Percent */
+            uptime_percent: number | null;
         };
         /** UserView */
         UserView: {
@@ -5708,6 +5898,125 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserView"];
+                };
+            };
+        };
+    };
+    list_servers_api_admin_monitoring_servers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerView"][];
+                };
+            };
+        };
+    };
+    metric_history_api_admin_monitoring_servers__server__get: {
+        parameters: {
+            query?: {
+                metric?: string | null;
+                window?: "1h" | "24h" | "7d" | "30d";
+            };
+            header?: never;
+            path: {
+                server: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetricHistory"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    uptime_report_api_admin_monitoring_uptime_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+                month?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UptimeReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    incident_log_api_admin_monitoring_uptime__target__incidents_get: {
+        parameters: {
+            query?: {
+                before?: (number | string) | null;
+            };
+            header?: never;
+            path: {
+                target: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IncidentPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -8669,6 +8978,39 @@ export interface operations {
             };
         };
     };
+    site_incidents_api_client_sites__id__uptime_incidents_get: {
+        parameters: {
+            query?: {
+                before?: (number | string) | null;
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IncidentPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     schedule_api_client_sites__site_id__wordpress_schedule_put: {
         parameters: {
             query?: never;
@@ -8726,6 +9068,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["JobView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    site_uptime_api_client_sites_uptime_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+                month?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UptimeReport"];
                 };
             };
             /** @description Validation Error */

@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    guard, hosted_runtime, license, phpmyadmin, pki, rebuild, site,
+    guard, hosted_runtime, license, monitoring, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -48,6 +48,7 @@ pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) metrics: monitoring::Latest,
     pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
     pub(crate) cron_status: Arc<crate::cron::Status>,
@@ -84,6 +85,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("system.info", |ops, params, deadline| {
         Box::pin(ops.system_info(params, deadline))
+    }),
+    ("monitoring.sample", |ops, params, _| {
+        Box::pin(async move {
+            validate::monitoring_sample_params(params)?;
+            Ok(json!(&*ops.metrics.read().await))
+        })
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
@@ -428,6 +435,7 @@ impl Operations {
             fs,
             runner,
             recovery,
+            metrics: Arc::default(),
             acme,
             issuance_reservations: Arc::default(),
             cron_status: Arc::default(),
@@ -526,6 +534,23 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
         let unit = format!("{service}.service");
+        let (status, exited) = self.read_unit_status(&unit, deadline).await?;
+        let status = if service == "postfix" && status == "active" && exited {
+            // Older Postfix packages use an active/exited wrapper for all instances.
+            self.read_unit_status("postfix@-.service", deadline)
+                .await?
+                .0
+        } else {
+            status
+        };
+        Ok(json!({"service": service, "status": status}))
+    }
+
+    async fn read_unit_status(
+        &self,
+        unit: &str,
+        deadline: Instant,
+    ) -> Result<(String, bool), ResponseError> {
         let output = self
             .run(
                 SYSTEMCTL,
@@ -533,8 +558,9 @@ impl Operations {
                     "show",
                     "--property=LoadState",
                     "--property=ActiveState",
+                    "--property=SubState",
                     "--",
-                    &unit,
+                    unit,
                 ],
                 deadline,
             )
@@ -548,7 +574,7 @@ impl Operations {
             && property("LoadState=").is_some_and(|state| !state.is_empty())
             && let Some(status) = property("ActiveState=").filter(|state| !state.is_empty())
         {
-            return Ok(json!({"service": service, "status": status}));
+            return Ok((status.to_owned(), property("SubState=") == Some("exited")));
         }
         Err(command_failed("systemctl show", &output))
     }

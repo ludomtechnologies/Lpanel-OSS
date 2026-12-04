@@ -70,6 +70,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async disableSiteRedis(id: number, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/sites/{id}/runtime/redis', { params: { path: { id } }, signal }))
     },
+    async uptimeReport(month: string, before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/uptime', {
+        params: { query: { month, before_id: before } }, signal,
+      }))
+    },
+    async uptimeIncidents(target: string, before: number | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/uptime/incidents', {
+        params: { path: { id: target.slice('site:'.length) }, query: { before } }, signal,
+      }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

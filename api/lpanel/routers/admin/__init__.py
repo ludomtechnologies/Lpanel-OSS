@@ -13,6 +13,7 @@ from lpanel.routers.admin import (
     databases,
     firewall,
     license,
+    monitoring,
     orders,
     plans,
     runtime,
@@ -40,6 +41,7 @@ router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)
 router.include_router(license.router)
+router.include_router(monitoring.router)
 router.include_router(settings.router)
 router.include_router(runtime.router)
 router.include_router(tools.router)

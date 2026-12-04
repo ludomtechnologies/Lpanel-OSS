@@ -14,6 +14,7 @@ from lpanel.routers.client import (
     appinstall,
     apps,
     hosting_tools,
+    monitoring,
     orders,
     resources,
     runtime,
@@ -42,6 +43,7 @@ router.include_router(files.router, dependencies=[Depends(require_client)])
 router.include_router(hosting_tools.router)
 router.include_router(runtime.router)
 router.include_router(guard.client_router)
+router.include_router(monitoring.router)
 
 
 class ClientProfileView(BaseModel):
