@@ -52,6 +52,16 @@ fn probe_contents(version: &str, graceful: bool) -> String {
     )
 }
 
+pub(crate) fn managed_php_probe(fs: &FsRoot, version: &str) -> io::Result<bool> {
+    let mut contents = Vec::new();
+    fs.open_trusted_file(&probe_config_path(version), 0o022)?
+        .take(4096)
+        .read_to_end(&mut contents)?;
+    Ok([false, true]
+        .into_iter()
+        .any(|graceful| contents == probe_contents(version, graceful).as_bytes()))
+}
+
 fn probe_owner() -> Owner {
     Owner {
         uid: nix::unistd::geteuid().as_raw(),

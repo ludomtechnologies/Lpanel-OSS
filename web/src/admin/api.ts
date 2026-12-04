@@ -52,6 +52,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         throw error
       }
     },
+    async servers(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/nodes', { signal }))
+    },
+    async createServerToken(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/nodes/tokens', { cache: 'no-store', signal }))
+    },
+    async removeServer(nodeId: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/admin/nodes/{node_id}', { params: { path: { node_id: nodeId } }, signal }))
+    },
     async updates(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/updates', { cache: 'no-store', signal }))
     },
@@ -66,6 +75,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     },
     async phpMyAdmin(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/tools/phpmyadmin', { signal }))
+    },
+    async phpVersions(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/php-versions', { signal }))
+    },
+    async managePhpVersion(body: AdminSchema['PhpChangeRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/tools/php-versions', { body, signal }))
     },
     async checkPhpMyAdmin(signal: AbortSignal) {
       checkResponse(await api.POST('/api/admin/tools/phpmyadmin/check', { signal }))

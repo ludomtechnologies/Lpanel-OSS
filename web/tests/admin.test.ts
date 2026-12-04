@@ -13,6 +13,8 @@ import { boundedRequest, waitForUpdate } from '../src/admin/update'
 import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
+import PhpVersions from '../src/admin/views/PhpVersions.vue'
+import SitesView from '../src/admin/views/SitesView.vue'
 import ToolsView from '../src/admin/views/ToolsView.vue'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
 import { createPanelApi, panelApiKey } from '../src/shared/api/panel'
@@ -38,6 +40,87 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('Servers lists nodes, shows a new token only until dismissed, and confirms removal', async () => {
+  const id = `nd_${'a'.repeat(32)}`
+  const server: AdminSchema['NodeView'] = {
+    id, name: 'web-01', types: ['app', 'web'], network: 'private',
+    address: '10.0.0.5', port: 7443, version: '1.2.3', status: 'online',
+    last_seen_at: '2026-12-04T10:00:00Z',
+  }
+  const token = `LPN1.${'A'.repeat(43)}.${'B'.repeat(43)}`
+  const command = 'curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh && sudo bash install.sh --role node --panel-url https://panel.example.test'
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  let registered = true
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/me':
+        return Response.json({ id: 1, role: 'admin' })
+      case '/api/admin/license':
+        return Response.json({ state: 'active' })
+      case '/api/admin/accounts/disk-quota-summary':
+        return Response.json({ over_quota_accounts: 0 })
+      case '/api/auth/csrf':
+        return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/nodes':
+        return Response.json({
+          items: registered ? [server] : [],
+          documentation_url: 'https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md',
+        })
+      case '/api/admin/nodes/tokens':
+        expect(request.method).toBe('POST')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        expect(request.cache).toBe('no-store')
+        return Response.json({ token, expires_at: '2026-12-04T11:00:00Z', install_command: command })
+      case `/api/admin/nodes/${id}`:
+        expect(request.method).toBe('DELETE')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        registered = false
+        return new Response(null, { status: 204 })
+      default:
+        throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  await router.push('/servers')
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('web-01'))
+  for (const value of ['Node.js app, PHP web', '10.0.0.5:7443', '1.2.3', 'Online', 'Last seen']) {
+    expect(root.content).toContain(value)
+  }
+  expect(root.findAll('a').some(({ props }) => props.href === '/servers')).toBe(true)
+  expect(root.findAll('a').some(({ props }) => String(props.href).endsWith('/docs/NODES.md'))).toBe(true)
+
+  root.button('Add server').click()
+  await vi.waitFor(() => expect(root.findAll('textarea').map((entry) => entry.value)).toEqual([command, token]))
+  root.button('Copy command').click()
+  root.button('Copy token').click()
+  expect(writeText.mock.calls).toEqual([[command], [token]])
+  root.button('Done').click()
+  await vi.waitFor(() => expect(root.findAll('textarea')).toHaveLength(0))
+  expect(fetchMock.mock.calls.filter(([input]) => (input as Request).url.endsWith('/nodes/tokens'))).toHaveLength(1)
+
+  root.button('Remove').click()
+  await nextTick()
+  expect(root.content).toContain('Remove web-01?')
+  root.button('Cancel').click()
+  await nextTick()
+  expect(registered).toBe(true)
+  root.button('Remove').click()
+  await nextTick()
+  root.button('Remove server').click()
+  await vi.waitFor(() => expect(root.content).toContain('No servers have joined yet.'))
+  expect(registered).toBe(false)
 })
 
 test.each(['verify-email', 'reset-password', 'forgot-password'] as const)('admin /%s uses the auth API with CSRF', async (page) => {
@@ -537,7 +620,11 @@ test('a stale order decision refreshes the details and requires a new review', a
   expect(await decision.json()).toEqual({ revision: 1, admin_note: null })
 })
 
-test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %s)', async (resumed) => {
+test.each([
+  { resumed: false, error: null },
+  { resumed: true, error: null },
+  { resumed: false, error: 'phpMyAdmin release signing fingerprint mismatch' },
+])('Tools shows the phpMyAdmin job outcome (resumed: $resumed, error: $error)', async ({ resumed, error }) => {
   vi.useFakeTimers()
   const status: AdminSchema['PhpMyAdminStatus'] = {
     installed_version: '5.2.9', latest_version: '5.2.10', update_available: true,
@@ -547,18 +634,29 @@ test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %
     id: 42, kind: 'tools.phpmyadmin.install', status: 'running', result: null, error: null,
     created_at: '2026-12-01T10:00:00Z', finished_at: null,
   }
-  const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(status))
-  if (!resumed) {
-    fetchMock
-      .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
-      .mockResolvedValueOnce(Response.json({ job_id: '42' }, { status: 202 }))
-  }
-  fetchMock
-    .mockResolvedValueOnce(Response.json(job))
-    .mockResolvedValueOnce(Response.json({ ...job, status: 'ok', result: { version: '5.2.10' } }))
-    .mockResolvedValueOnce(Response.json({
-      ...status, installed_version: '5.2.10', update_available: false, pending_job_id: null,
-    }))
+  let firstJob = true
+  let firstStatus = true
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    switch (new URL((input as Request).url).pathname) {
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/tools/phpmyadmin/update': return Response.json({ job_id: '42' }, { status: 202 })
+      case '/api/admin/tools/php-versions': return Response.json(phpCatalog)
+      case '/api/admin/jobs/42': {
+        const result = firstJob ? job : { ...job, status: error ? 'failed' : 'ok', error }
+        firstJob = false
+        return Response.json(result)
+      }
+      case '/api/admin/tools/phpmyadmin': {
+        const result = firstStatus ? status : {
+          ...status, installed_version: error ? status.installed_version : '5.2.10',
+          update_available: Boolean(error), pending_job_id: null,
+        }
+        firstStatus = false
+        return Response.json(result)
+      }
+      default: throw new Error('Unexpected request')
+    }
+  })
 
   const app = renderer.createApp(ToolsView)
   app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
@@ -572,8 +670,8 @@ test.each([false, true])('Tools polls a phpMyAdmin job to completion (resumed: %
   expect(root.button('Updating…').props.disabled).toBe(true)
 
   await vi.advanceTimersByTimeAsync(1_000)
-  expect(root.content).toContain('Completed')
-  expect(root.findAll('dd')[0].content).toBe('5.2.10')
+  expect(root.content).toContain(error ?? 'Completed')
+  expect(root.findAll('dd')[0].content).toBe(error ? status.installed_version : '5.2.10')
   expect(root.findAll('progress')).toHaveLength(0)
   expect(root.button('Check now').props.disabled).toBe(false)
   const requests = fetchMock.mock.calls.map(([request]) => request as Request)
@@ -814,4 +912,79 @@ test('admin can disable a quick app and set its default version', async () => {
   const put = fetchMock.mock.calls.map(([input]) => input as Request).find(({ method }) => method === 'PUT')
   expect(put?.headers.get('X-CSRF-Token')).toBe('admin-token')
   expect(await put?.json()).toEqual({ enabled: false, default_version: '7.0.1' })
+})
+
+const phpCatalog: AdminSchema['PhpVersionsView'] = {
+  os: 'Ubuntu (resolute)', default_version: '8.5', third_party_enabled: true, pending_job_id: null,
+  versions: [
+    { version: '8.3', installed: false, distribution: false, third_party: true },
+    { version: '8.4', installed: true, distribution: false, third_party: true },
+    { version: '8.5', installed: true, distribution: true, third_party: true },
+  ],
+}
+
+test.each([
+  { button: 'Enable third-party repository', change: { action: 'enable_source' } },
+  { button: 'Install', change: { action: 'install', version: '8.3' } },
+  { button: 'Set default', change: { action: 'set_default', version: '8.4' } },
+  { button: 'Remove', change: { action: 'remove', version: '8.4' } },
+] as const)('Tools submits the $button PHP action and shows its job outcome', async ({ button, change }) => {
+  const catalog = { ...phpCatalog, third_party_enabled: button !== 'Enable third-party repository' }
+  const failure = change.action === 'remove' ? 'PHP-FPM is in use by phpMyAdmin.' : null
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/tools/php-versions':
+        return request.method === 'POST' ? Response.json({ job_id: '42' }, { status: 202 }) : Response.json(catalog)
+      case '/api/admin/jobs/42':
+        return Response.json({ id: 42, kind: 'php.manage', status: failure ? 'failed' : 'ok', error: failure })
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const app = renderer.createApp(PhpVersions)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('Ubuntu (resolute)'))
+  expect(root.content).toContain('Distribution')
+  expect(root.content).toContain('Third-party repository')
+  expect(root.findAll('button').some(({ props }) => props['aria-label'] === 'Remove PHP 8.5')).toBe(false)
+  const actionButton = root.findAll('button').find((node) => node.content.trim() === button)
+  expect(actionButton).toBeDefined()
+  actionButton!.click()
+  if (change.action === 'remove') {
+    await nextTick()
+    expect(root.content).toContain('Remove PHP 8.4')
+    const [dialog] = root.findAll('dialog')
+    dialog.button('Remove').click()
+  }
+  await vi.waitFor(() => expect(root.content).toContain(failure ?? 'Completed'))
+  const submitted = fetchMock.mock.calls.map(([input]) => input as Request).find(({ method }) => method === 'POST')
+  expect(submitted?.headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await submitted?.json()).toEqual({ change })
+})
+
+test('the admin site editor offers installed versions and marks the server default', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/system/info': return Response.json({ php_versions: ['8.3', '8.4', '8.5'], php_default: '8.4' })
+      case '/api/admin/sites': return Response.json([
+        { id: 1, account_id: 2, domain: 'example.test', php_version: '8.3', aliases: [], ssl_enabled: false },
+      ])
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const app = renderer.createApp(SitesView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.button('Edit')).toBeDefined())
+  root.button('Edit').click()
+  await nextTick()
+  expect(root.findAll('select')[0].options.map(({ content }) => content.trim())).toEqual(['8.3', '8.4 (default)', '8.5'])
 })

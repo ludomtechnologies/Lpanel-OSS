@@ -59,6 +59,7 @@ class SystemInfo(BaseModel):
     memory: Capacity | None
     disk: Capacity | None
     php_versions: list[str] | None
+    php_default: str | None = None
     version: str | None
     health: SystemHealth
 

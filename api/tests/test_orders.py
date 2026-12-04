@@ -1115,7 +1115,7 @@ def test_cli_lists_and_decides_reviewed_orders(
         job_id, username = job.id, request.username
         assert f"job {job_id} queued" in decided.stdout
 
-    fake_agent.queue_result(SYSTEM_INFO)
+    fake_agent.queue_result({**SYSTEM_INFO, "php_default": "8.9"})
     fake_agent.queue_result({"user": username})
     fake_agent.queue_result({"docroot": f"/home/{username}/web/{DOMAIN}/public_html"})
 
@@ -1129,6 +1129,7 @@ def test_cli_lists_and_decides_reviewed_orders(
         "account.create",
         "site.create",
     ]
+    assert fake_agent.calls[-1]["params"]["php"] == "8.9"
     with Session(engine) as db:
         assert db.get(Order, order_id).status == "provisioned"
         assert (

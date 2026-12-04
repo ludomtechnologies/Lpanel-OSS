@@ -306,6 +306,8 @@ async fn system_info_adds_host_metrics_to_the_socket_response() {
     ] {
         fs::create_dir_all(root.path().join(path)).unwrap();
     }
+    write(&root, "usr/sbin/php-fpm8.2", "");
+    write(&root, "usr/sbin/php-fpm8.4", "");
     symlink("../usr/lib/os-release", root.path().join("etc/os-release")).unwrap();
     symlink(
         root.path().join("opt/lpanel/releases/test"),
@@ -342,6 +344,7 @@ async fn system_info_adds_host_metrics_to_the_socket_response() {
             "load": [0.10, 0.20, 0.30],
             "memory": {"total_bytes": 8_388_608, "available_bytes": 4_194_304},
             "php_versions": ["8.2", "8.4"],
+            "php_default": "8.4",
             "version": "1.5.0-beta.1",
             "health": {"status": "ok", "recovery_errors": []},
         }})

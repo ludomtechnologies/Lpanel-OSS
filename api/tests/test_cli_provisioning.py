@@ -199,12 +199,20 @@ def test_account_commands(
         assert all(record.user_id is None and record.ip is None for record in records)
 
 
+@pytest.mark.parametrize("explicit_php", [True, False])
 def test_site_and_ssl_issue_commands(
     account: None,
     engine: Engine,
     fake_agent: FakeAgent,
     monkeypatch: pytest.MonkeyPatch,
+    explicit_php: bool,
 ) -> None:
+    version = "8.3" if explicit_php else "8.4"
+    args = SITE_ADD.copy()
+    if not explicit_php:
+        option = args.index("--php-version")
+        del args[option : option + 2]
+        fake_agent.queue_result({"php": version})
     fake_agent.queue_result(
         {"docroot": "/home/tenant/web/xn--bcher-kva.example/public_html"}
     )
@@ -214,11 +222,11 @@ def test_site_and_ssl_issue_commands(
 
     async def run() -> None:
         async with fake_agent.serve():
-            created = await asyncio.to_thread(runner.invoke, cli.app, SITE_ADD)
+            created = await asyncio.to_thread(runner.invoke, cli.app, args)
             assert created.exit_code == 0, created.output
             listed = await asyncio.to_thread(runner.invoke, cli.app, ["site", "list"])
             assert listed.exit_code == 0, listed.output
-            assert listed.stdout == "1\txn--bcher-kva.example\t1\t8.3\n"
+            assert listed.stdout == f"1\txn--bcher-kva.example\t1\t{version}\n"
             for _ in range(2):
                 queued = await asyncio.to_thread(
                     runner.invoke, cli.app, ["ssl", "issue", "1"]
@@ -240,12 +248,17 @@ def test_site_and_ssl_issue_commands(
 
     asyncio.run(run())
     assert [call["op"] for call in fake_agent.calls] == [
+        *([] if explicit_php else ["site.php_pool"]),
         "site.create",
         "ssl.prepare_issue",
         "ssl.issue",
         "site.delete",
     ]
-    assert fake_agent.calls[0]["params"]["aliases"] == ["www.xn--bcher-kva.example"]
+    created = next(
+        call["params"] for call in fake_agent.calls if call["op"] == "site.create"
+    )
+    assert created["aliases"] == ["www.xn--bcher-kva.example"]
+    assert created["php"] == version
     with Session(engine) as session:
         assert session.get(Site, 1) is None
         assert (

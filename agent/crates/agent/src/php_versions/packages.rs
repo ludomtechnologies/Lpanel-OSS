@@ -1,0 +1,792 @@
+use std::{collections::BTreeSet, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
+const APT_MARK: &str = "/usr/bin/apt-mark";
+const ARCHIVES: &str = "/var/cache/apt/lpanel-php";
+const ARCHIVE_OPTION: &str = "Dir::Cache::archives=/var/cache/apt/lpanel-php";
+const INVENTORY_FORMAT: &str =
+    "--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n";
+const UNSAFE_PLAN: &str = "APT would change packages outside the reversible PHP package plan.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    version: String,
+    status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackageState {
+    packages: BTreeMap<String, Package>,
+    automatic: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PackageChange {
+    Install(InstallPlan),
+    Remove(RemovePlan),
+}
+
+impl PackageChange {
+    pub(super) fn validate(&self, before: &PackageState) -> io::Result<()> {
+        let valid_key = |key: &str| {
+            key.split_once(':')
+                .is_some_and(|(name, arch)| valid_package_name(name) && valid_arch(arch))
+        };
+        let (keys, archives): (Vec<&str>, _) = match self {
+            Self::Install(plan) => {
+                if plan
+                    .changes
+                    .values()
+                    .any(|version| !valid_package_version(version))
+                {
+                    return Err(io::Error::other("invalid journaled APT revision"));
+                }
+                (
+                    plan.changes.keys().map(String::as_str).collect(),
+                    &plan.archives,
+                )
+            }
+            Self::Remove(plan) => (
+                plan.keys.iter().map(String::as_str).collect(),
+                &plan.archives,
+            ),
+        };
+        if keys.is_empty()
+            || keys.iter().any(|key| !valid_key(key))
+            || before.packages.iter().any(|(key, package)| {
+                !valid_key(key)
+                    || !valid_package_version(&package.version)
+                    || package.status.len() != 3
+            })
+            || archives.iter().any(|(key, path)| {
+                !valid_key(key)
+                    || before
+                        .packages
+                        .get(key)
+                        .is_none_or(|pkg| archive_path(key, &pkg.version).as_ref() != Some(path))
+            })
+            || matches!(self, Self::Remove(_))
+                && keys.iter().any(|key| !archives.contains_key(*key))
+        {
+            return Err(io::Error::other("invalid PHP package recovery plan"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn rollback(
+        &self,
+        host: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        match self {
+            Self::Install(plan) => rollback_install(host, before, plan, deadline).await,
+            Self::Remove(plan) => plan.rollback(host, before, deadline).await,
+        }
+    }
+}
+
+impl PackageState {
+    pub(super) async fn read(ops: &PhpHost<'_>, deadline: Instant) -> Result<Self, ResponseError> {
+        let inventory = inventory_output(
+            ops,
+            DPKG_QUERY,
+            &["--show", INVENTORY_FORMAT],
+            deadline,
+            "Read the installed package inventory",
+        )
+        .await?;
+        let mut packages = BTreeMap::new();
+        for line in inventory.lines() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [name, arch, version, status] = fields.as_slice() else {
+                return Err(interrupted());
+            };
+            if matches!(*status, "un " | "pn ") {
+                continue;
+            }
+            if !valid_package_name(name) || !valid_arch(arch) || !valid_package_version(version) {
+                return Err(interrupted());
+            }
+            let key = format!("{name}:{arch}");
+            let previous = packages.insert(
+                key,
+                Package {
+                    version: (*version).to_owned(),
+                    status: (*status).to_owned(),
+                },
+            );
+            if status.len() != 3 || previous.is_some() {
+                return Err(interrupted());
+            }
+        }
+        let automatic = inventory_output(
+            ops,
+            APT_MARK,
+            &["showauto"],
+            deadline,
+            "Read automatic package selections",
+        )
+        .await?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        Ok(Self {
+            packages,
+            automatic,
+        })
+    }
+
+    fn changes_only(&self, after: &Self, allowed: impl Fn(&str) -> bool) -> bool {
+        self.packages
+            .iter()
+            .chain(&after.packages)
+            .all(|(key, _)| allowed(key) || self.packages.get(key) == after.packages.get(key))
+            && self
+                .automatic
+                .symmetric_difference(&after.automatic)
+                .all(|name| {
+                    self.packages
+                        .keys()
+                        .chain(after.packages.keys())
+                        .any(|key| name_matches(name, key) && allowed(key))
+                })
+    }
+
+    pub(super) async fn verify_restored(
+        &self,
+        ops: &PhpHost<'_>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        if Self::read(ops, deadline).await? != *self {
+            return Err(interrupted());
+        }
+        check_package_database(ops, deadline).await
+    }
+
+    async fn restore_selections(
+        &self,
+        ops: &PhpHost<'_>,
+        keys: &[String],
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let after = Self::read(ops, deadline).await?;
+        for key in keys {
+            if self.is_automatic(key) != after.is_automatic(key) {
+                let selection = if self.is_automatic(key) {
+                    "auto"
+                } else {
+                    "manual"
+                };
+                apt_output(
+                    ops,
+                    APT_MARK,
+                    &[selection, key],
+                    deadline,
+                    "Restore the PHP package selection",
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_automatic(&self, key: &str) -> bool {
+        self.automatic.iter().any(|name| name_matches(name, key))
+    }
+}
+
+fn package_name(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(name, _)| name)
+}
+
+fn valid_package_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
+}
+
+fn valid_arch(arch: &str) -> bool {
+    !arch.is_empty()
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn name_matches(name: &str, key: &str) -> bool {
+    name == key || name == package_name(key)
+}
+
+async fn verify_sources(
+    ops: &PhpHost<'_>,
+    changes: &BTreeMap<String, String>,
+    deadline: Instant,
+    allowed: impl Fn(&str, &str) -> bool,
+) -> Result<(), ResponseError> {
+    let args: Vec<_> = std::iter::once("madison")
+        .chain(changes.keys().map(String::as_str))
+        .collect();
+    let output = apt_output(
+        ops,
+        APT_CACHE,
+        &args,
+        deadline,
+        "Verify the PHP package sources",
+    )
+    .await?;
+    for (key, version) in changes {
+        let mut indexes = package_offers(&output)
+            .filter_map(|(name, available, index)| {
+                (name_matches(name, key) && available == version && !index.ends_with(" Sources"))
+                    .then_some(index)
+            })
+            .peekable();
+        if indexes.peek().is_none() || !indexes.all(|index| allowed(package_name(key), index)) {
+            return Err(conflict(
+                "An exact PHP package revision is missing from the selected sources or is also offered by another repository.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InstallPlan {
+    pub(super) requests: Vec<String>,
+    changes: BTreeMap<String, String>,
+    archives: BTreeMap<String, PathBuf>,
+}
+
+impl InstallPlan {
+    pub(super) async fn verify_sources(
+        &self,
+        ops: &PhpHost<'_>,
+        deadline: Instant,
+        allowed: impl Fn(&str, &str) -> bool,
+    ) -> Result<(), ResponseError> {
+        // APT pinning selects a version, and every source publishing that
+        // version can supply the archive. Check the exact binary versions
+        // in the simulated transaction, including automatically added packages.
+        verify_sources(ops, &self.changes, deadline, allowed).await
+    }
+
+    pub(super) async fn cache_rollback(
+        &mut self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        // A reinstallation can also lose an rc record at the same revision.
+        // Keep its archive so recovery can recreate the record and remove it.
+        let keys: Vec<_> = self
+            .changes
+            .keys()
+            .filter(|key| before.packages.contains_key(*key))
+            .cloned()
+            .collect();
+        self.archives = cache_archives(ops, before, &keys, deadline).await?;
+        Ok(())
+    }
+
+    pub(super) async fn verify(
+        &self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let retained: Vec<_> = self
+            .changes
+            .keys()
+            .filter(|key| {
+                before
+                    .packages
+                    .get(*key)
+                    .is_some_and(|pkg| pkg.status == "ii ")
+            })
+            .cloned()
+            .collect();
+        if !retained.is_empty() {
+            before.restore_selections(ops, &retained, deadline).await?;
+        }
+        let after = PackageState::read(ops, deadline).await?;
+        let expected = before.changes_only(&after, |key| self.changes.contains_key(key))
+            && retained
+                .iter()
+                .all(|key| before.is_automatic(key) == after.is_automatic(key))
+            && self.changes.iter().all(|(key, version)| {
+                after
+                    .packages
+                    .get(key)
+                    .is_some_and(|pkg| pkg.version == *version && pkg.status == "ii ")
+            });
+        if !expected {
+            return Err(package_failed("Verify the PHP installation plan"));
+        }
+        check_package_database(ops, deadline)
+            .await
+            .map_err(|_| package_failed("Verify the PHP installation package database"))
+    }
+}
+
+pub(super) fn install_args(requests: &[String]) -> Vec<&str> {
+    [
+        "--yes",
+        "--no-install-recommends",
+        "--no-remove",
+        "install",
+        "--",
+    ]
+    .into_iter()
+    .chain(requests.iter().map(String::as_str))
+    .collect()
+}
+
+pub(super) async fn plan_install(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    branch: &str,
+    candidate: &str,
+    deadline: Instant,
+) -> Result<InstallPlan, ResponseError> {
+    let mut requests = Vec::new();
+    for suffix in BASE_PACKAGES {
+        let name = format!("{branch}{suffix}");
+        let installed = before.packages.iter().find(|(key, pkg)| {
+            package_name(key) == name && matches!(pkg.status.as_str(), "ii " | "hi ")
+        });
+        match installed {
+            // Passing an existing dependency to apt install could mark it manual.
+            Some((_, pkg)) if suffix != &"fpm" && pkg.version == candidate => (),
+            Some(_) if suffix == &"fpm" => return Err(conflict(UNSAFE_PLAN)),
+            _ => requests.push(format!("{name}={candidate}")),
+        }
+    }
+    let plan = simulate(ops, &install_args(&requests), deadline).await?;
+    let mut changes = BTreeMap::new();
+    for (action, name, details) in plan_actions(&plan) {
+        let key = install_key(name, details).ok_or_else(|| conflict(UNSAFE_PLAN))?;
+        match action {
+            "Inst" => {
+                let version = install_version(details).ok_or_else(|| conflict(UNSAFE_PLAN))?;
+                let previous = before.packages.get(&key);
+                let allowed = match previous {
+                    None => details.starts_with('('),
+                    Some(pkg) if package_name(&key).starts_with(branch) && version == candidate => {
+                        match pkg.status.as_str() {
+                            "rc " => details.starts_with('('),
+                            "ii " => {
+                                pkg.version != version
+                                    && details
+                                        .strip_prefix('[')
+                                        .and_then(|details| details.split_once("] "))
+                                        .is_some_and(|(revision, _)| revision == pkg.version)
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if !allowed || changes.insert(key, version.to_owned()).is_some() {
+                    return Err(conflict(UNSAFE_PLAN));
+                }
+            }
+            "Conf"
+                if changes
+                    .get(&key)
+                    .is_some_and(|version| install_version(details) == Some(version)) => {}
+            _ => return Err(conflict(UNSAFE_PLAN)),
+        }
+    }
+    if requests.iter().any(|request| {
+        !changes.iter().any(|(key, version)| {
+            request.split_once('=') == Some((package_name(key), version.as_str()))
+        })
+    }) {
+        return Err(conflict(UNSAFE_PLAN));
+    }
+    Ok(InstallPlan {
+        requests,
+        changes,
+        archives: BTreeMap::new(),
+    })
+}
+
+pub(super) async fn rollback_install(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    plan: &InstallPlan,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let current = PackageState::read(ops, deadline).await?;
+    if !before.changes_only(&current, |key| plan.changes.contains_key(key)) {
+        return Err(interrupted());
+    }
+    let (mut remove, mut purge, mut reinstall) = (Vec::new(), Vec::new(), Vec::new());
+    for key in plan.changes.keys() {
+        let previous = before.packages.get(key);
+        let observed = current.packages.get(key);
+        if previous == observed {
+            continue;
+        }
+        match previous {
+            Some(pkg) if pkg.status == "rc " => {
+                remove.push(key.as_str());
+                if observed.is_none_or(|observed| observed.version != pkg.version) {
+                    reinstall.push(key.clone());
+                }
+            }
+            Some(_) => reinstall.push(key.clone()),
+            None => purge.push(key.as_str()),
+        }
+    }
+    if !reinstall.is_empty() {
+        // The newly installed packages may depend on the very revisions we
+        // need to roll back. Remove them in the same APT solve as the downgrade.
+        restore_archives(ops, before, &plan.archives, &reinstall, &purge, deadline).await?;
+    } else if !remove.is_empty() {
+        // Remove interdependent packages together before purging only the ones
+        // that had no conffiles before installation.
+        remove.extend(&purge);
+    }
+    if !remove.is_empty() {
+        remove_packages(ops, "remove", &remove, deadline).await?;
+    }
+    remove_packages(ops, "purge", &purge, deadline).await?;
+    let keys: Vec<_> = plan.changes.keys().cloned().collect();
+    before.restore_selections(ops, &keys, deadline).await
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemovePlan {
+    keys: Vec<String>,
+    archives: BTreeMap<String, PathBuf>,
+}
+
+impl RemovePlan {
+    pub(super) fn args(&self) -> Vec<&str> {
+        remove_args("remove", self.keys.iter().map(String::as_str))
+    }
+
+    pub(super) async fn verify(
+        &self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let after = PackageState::read(ops, deadline).await?;
+        if !before.changes_only(&after, |key| self.contains(key))
+            || self.keys.iter().any(|key| {
+                after.packages.get(key).is_some_and(|pkg| {
+                    pkg.status != "rc " || pkg.version != before.packages[key].version
+                })
+            })
+        {
+            return Err(package_failed("Verify the PHP removal plan"));
+        }
+        check_package_database(ops, deadline)
+            .await
+            .map_err(|_| package_failed("Verify the PHP removal package database"))
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.keys.iter().any(|candidate| candidate == key)
+    }
+
+    pub(super) async fn rollback(
+        &self,
+        ops: &PhpHost<'_>,
+        before: &PackageState,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let current = PackageState::read(ops, deadline).await?;
+        if !before.changes_only(&current, |key| self.contains(key)) {
+            return Err(interrupted());
+        }
+        let restore: Vec<_> = self
+            .keys
+            .iter()
+            .filter(|key| before.packages.get(*key) != current.packages.get(*key))
+            .cloned()
+            .collect();
+        if !restore.is_empty() {
+            restore_archives(ops, before, &self.archives, &restore, &[], deadline).await?;
+        }
+        before.restore_selections(ops, &self.keys, deadline).await
+    }
+}
+
+pub(super) async fn plan_remove(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    version: &str,
+    deadline: Instant,
+) -> Result<RemovePlan, ResponseError> {
+    let fpm = format!("php{version}-fpm");
+    let eligible: Vec<_> = before
+        .packages
+        .iter()
+        .filter_map(|(key, pkg)| {
+            ((package_name(key) == fpm || package_name(key) == "php-fpm") && pkg.status == "ii ")
+                .then_some(key.as_str())
+        })
+        .collect();
+    let target = eligible
+        .iter()
+        .find(|key| package_name(key) == fpm)
+        .copied()
+        .ok_or_else(|| conflict(UNSAFE_PLAN))?;
+    let plan = simulate(ops, &remove_args("remove", [target]), deadline).await?;
+    if !only_removes(&plan, "remove", &eligible) {
+        return Err(conflict(UNSAFE_PLAN));
+    }
+    let keys: Vec<_> = eligible
+        .into_iter()
+        .filter(|key| plan_actions(&plan).any(|(_, name, _)| name_matches(name, key)))
+        .map(str::to_owned)
+        .collect();
+    if !keys.iter().any(|key| key == target) {
+        return Err(conflict(UNSAFE_PLAN));
+    }
+    // Keep the branch's rollback archives across removal. A later reinstall
+    // might need to upgrade the companions after the old revision disappears.
+    let branch = format!("php{version}-");
+    let companions = before
+        .packages
+        .iter()
+        .filter(|(key, pkg)| {
+            package_name(key).starts_with(&branch)
+                && pkg.status == "ii "
+                && pkg.version == before.packages[target].version
+                && !keys.contains(key)
+        })
+        .map(|(key, _)| key.clone());
+    let cache_keys: Vec<_> = keys.iter().cloned().chain(companions).collect();
+    let archives = cache_archives(ops, before, &cache_keys, deadline).await?;
+    Ok(RemovePlan { keys, archives })
+}
+
+async fn cache_archives(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    keys: &[String],
+    deadline: Instant,
+) -> Result<BTreeMap<String, PathBuf>, ResponseError> {
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    ops.fs
+        .ensure_public_directory(Path::new(ARCHIVES))
+        .map_err(fs_error)?;
+    let mut archives = BTreeMap::new();
+    for key in keys {
+        let archive = archive_path(key, &before.packages[key].version).ok_or_else(interrupted)?;
+        archives.insert(key.clone(), archive);
+    }
+    let missing: Vec<_> = keys
+        .iter()
+        .filter(|key| !cached_archive(ops.fs, &archives[*key]))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        let pinned: Vec<_> = missing
+            .iter()
+            .map(|key| format!("{key}={}", before.packages[key].version))
+            .collect();
+        let mut args = vec!["-o", ARCHIVE_OPTION, "--reinstall", "--allow-downgrades"];
+        args.extend(install_args(&pinned));
+        let reinstall = simulate(ops, &args, deadline).await?;
+        if !exact_install_plan(&reinstall, before, &missing) {
+            return Err(conflict(
+                "The previous PHP packages cannot be cached safely for rollback.",
+            ));
+        }
+        args.insert(0, "--download-only");
+        apt_output(
+            ops,
+            APT_GET,
+            &args,
+            deadline,
+            "Cache the previous PHP packages for rollback",
+        )
+        .await?;
+    }
+
+    if archives
+        .values()
+        .any(|archive| !cached_archive(ops.fs, archive))
+    {
+        return Err(conflict(
+            "A previous PHP package could not be cached for rollback.",
+        ));
+    }
+    ops.fs
+        .trusted_directory(Path::new(ARCHIVES))
+        .and_then(|directory| directory.sync_all())
+        .map_err(fs_error)?;
+    Ok(archives)
+}
+
+fn archive_path(key: &str, version: &str) -> Option<PathBuf> {
+    let (name, arch) = key.split_once(':')?;
+    let version = version.replace(':', "%3a");
+    Some(Path::new(ARCHIVES).join(format!("{name}_{version}_{arch}.deb")))
+}
+
+fn cached_archive(fs: &FsRoot, archive: &Path) -> bool {
+    fs.open_trusted_file(archive, 0o022)
+        .and_then(|file| {
+            file.sync_all()?;
+            Ok(file.metadata()?.len() > 0)
+        })
+        .unwrap_or(false)
+}
+
+async fn restore_archives(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    archives: &BTreeMap<String, PathBuf>,
+    install: &[String],
+    remove: &[&str],
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let mut requests = Vec::new();
+    let directory = ops
+        .fs
+        .ensure_public_directory(Path::new(ARCHIVES))
+        .map_err(fs_error)?;
+    for key in install {
+        let archive = archives
+            .get(key)
+            .filter(|path| cached_archive(ops.fs, path))
+            .ok_or_else(interrupted)?;
+        requests.push(
+            directory
+                .join(archive.file_name().ok_or_else(interrupted)?)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| interrupted())?,
+        );
+    }
+    requests.extend(remove.iter().map(|key| format!("{key}-")));
+    // Resolve entirely from the authenticated local copies and dpkg's state.
+    let mut args = vec![
+        "-o",
+        "Dir::Etc::sourcelist=/dev/null",
+        "-o",
+        "Dir::Etc::sourceparts=-",
+        "--no-download",
+        "--fix-broken",
+        "--allow-downgrades",
+        "--yes",
+        "--no-auto-remove",
+        "--no-install-recommends",
+        "install",
+        "--",
+    ];
+    args.extend(requests.iter().map(String::as_str));
+    let plan = simulate(ops, &args, deadline).await?;
+    if !plan_actions(&plan).all(|(action, name, details)| match action {
+        "Inst" | "Conf" => expected_install(name, details, before, install),
+        "Remv" => remove.iter().any(|key| name_matches(name, key)),
+        _ => false,
+    }) {
+        return Err(interrupted());
+    }
+    package_run(ops, &args, deadline, "Restore the previous PHP packages").await
+}
+
+fn exact_install_plan(plan: &str, before: &PackageState, keys: &[String]) -> bool {
+    plan_actions(plan).all(|(action, name, details)| {
+        matches!(action, "Inst" | "Conf") && expected_install(name, details, before, keys)
+    })
+}
+
+fn expected_install(name: &str, details: &str, before: &PackageState, keys: &[String]) -> bool {
+    install_key(name, details).is_some_and(|key| {
+        keys.contains(&key)
+            && install_version(details) == Some(before.packages[&key].version.as_str())
+    })
+}
+
+fn remove_args<'a>(action: &'a str, keys: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    ["--yes", "--no-auto-remove", action, "--"]
+        .into_iter()
+        .chain(keys)
+        .collect()
+}
+
+async fn remove_packages(
+    ops: &PhpHost<'_>,
+    action: &str,
+    keys: &[&str],
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut args = remove_args(action, keys.iter().copied());
+    args.insert(0, "--fix-broken");
+    let plan = simulate(ops, &args, deadline).await?;
+    if !only_removes(&plan, action, keys) {
+        return Err(interrupted());
+    }
+    package_run(ops, &args, deadline, "Roll back the PHP installation").await
+}
+
+async fn simulate(
+    ops: &PhpHost<'_>,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<String, ResponseError> {
+    let args: Vec<_> = std::iter::once("--simulate")
+        .chain(args.iter().copied())
+        .collect();
+    apt_output(ops, APT_GET, &args, deadline, "Check the APT package plan").await
+}
+
+fn plan_actions(plan: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    plan.lines().filter_map(|line| {
+        let (action, fields) = line.split_once(' ')?;
+        if !matches!(action, "Inst" | "Conf" | "Remv" | "Purg") {
+            return None;
+        }
+        let (name, details) = fields.split_once(' ').unwrap_or((fields, ""));
+        Some((action, name, details))
+    })
+}
+
+fn only_removes(plan: &str, action: &str, keys: &[&str]) -> bool {
+    let expected = if action == "purge" { "Purg" } else { "Remv" };
+    plan_actions(plan).all(|(action, name, _)| {
+        action == expected && keys.iter().any(|key| name_matches(name, key))
+    })
+}
+
+fn install_version(details: &str) -> Option<&str> {
+    let version = details.split_once('(')?.1.split_whitespace().next()?;
+    valid_package_version(version).then_some(version)
+}
+
+fn install_key(name: &str, details: &str) -> Option<String> {
+    let arch = details
+        .split_once('(')?
+        .1
+        .split_once(')')?
+        .0
+        .rsplit_once('[')?
+        .1
+        .split_once(']')?
+        .0;
+    let package = package_name(name);
+    (valid_package_name(package) && valid_arch(arch)).then(|| format!("{package}:{arch}"))
+}

@@ -36,8 +36,8 @@ use crate::{
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
     fs_root::{
         Backup, COMMIT_GUARD_EXTENSION, CONFIG_BACKUPS, FsRoot, JOURNAL_DIR, LEGACY_BACKUP_PARENT,
-        MAX_JOURNAL_BYTES, MAX_REBUILD_JOURNAL_BYTES, Owner, REBUILD_SNAPSHOT_PREFIX,
-        RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
+        MAX_JOURNAL_BYTES, MAX_REBUILD_JOURNAL_BYTES, Owner, PHP_PACKAGE_GUARD_EXTENSION,
+        REBUILD_SNAPSHOT_PREFIX, RESTART_GUARD_EXTENSION, SiteDocroot, SitePublication,
         appinstall::{AppPublication, StagedApp},
         file_path,
     },
@@ -49,7 +49,9 @@ use crate::{
 
 mod app_tree;
 pub(crate) use app_tree::AppTree;
+pub(crate) mod php_host;
 mod php_switch;
+pub(crate) use php_switch::managed_php_probe;
 mod php_unit;
 pub(crate) mod queue;
 mod rebuild_php;
@@ -246,6 +248,10 @@ pub enum ConfigError {
         "service restart outcome is uncertain at {0:?}; confirm the unit has finished restarting before clearing the guard"
     )]
     RestartPending(PathBuf),
+    #[error(
+        "PHP package change is uncertain at {0:?}; verify the package database and PHP-FPM service before clearing the guard"
+    )]
+    PhpPackageChangePending(PathBuf),
     #[error("config transaction requires a {0} command")]
     MissingCommand(&'static str),
     #[error("service {0} has no confirmed restart completion")]
@@ -631,6 +637,8 @@ struct Journal {
     app_publication_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phpmyadmin: Option<PhpMyAdminActivation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    php_host: Option<Box<crate::php_versions::Snapshot>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     php_pool_switch: bool,
     #[serde(
@@ -680,10 +688,12 @@ impl Journal {
                     [file] => {
                         is_disabled_vhost(file.path())
                             || appinstall::is_install_manifest(file.path())
+                            || file.path() == Path::new(crate::php_versions::DEFAULT_PATH)
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
                             || is_php_pool_disable(destination.path(), source.path())
+                            || is_php_repository_configuration(destination.path(), source.path())
                     }
                     _ => false,
                 })
@@ -833,6 +843,9 @@ impl Journal {
     }
 
     fn validate(&self, fs: &FsRoot) -> io::Result<()> {
+        if let Some(snapshot) = &self.php_host {
+            return php_host::validate_journal(self, fs, snapshot);
+        }
         let valid_version = match self.version {
             5 => {
                 return Err(io::Error::other(
@@ -1531,13 +1544,22 @@ impl ConfigTxn {
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
                 && matches!(self.files.as_slice(), [manifest]
-                    if manifest.content.is_some() && appinstall::is_install_manifest(&manifest.path)))
+                    if manifest.content.is_some() && (appinstall::is_install_manifest(&manifest.path)
+                        || manifest.path == Path::new(crate::php_versions::DEFAULT_PATH))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
                 && !self.uninstalled_php_pools.is_empty()
                 && matches!(self.files.as_slice(), [saved, live]
                     if saved.content.is_some() && live.content.is_none()
                         && is_php_pool_disable(&saved.path, &live.path)))
+        {
+            return Ok(());
+        }
+        if self.tests.len() == 1
+            && self.reloads.is_empty()
+            && matches!(self.files.as_slice(), [preferences, source]
+                if preferences.content.is_some() && source.content.is_some()
+                    && is_php_repository_configuration(&preferences.path, &source.path))
         {
             return Ok(());
         }
@@ -1763,6 +1785,7 @@ impl ConfigTxn {
                     phpmyadmin,
                     rebuild,
                     queue_workers,
+                    php_host: None,
                 },
                 deadline,
             )?;
@@ -2380,6 +2403,11 @@ impl ConfigTxn {
     }
 }
 
+fn is_php_repository_configuration(preferences: &Path, source: &Path) -> bool {
+    preferences == Path::new(crate::php_versions::PREFERENCES_PATH)
+        && source == Path::new(crate::php_versions::SOURCE_PATH)
+}
+
 fn commit_guarded(
     deadline: Instant,
     store_guard: impl FnOnce() -> Result<(), ConfigError>,
@@ -2404,6 +2432,7 @@ struct JournalEffects {
     phpmyadmin: Option<PhpMyAdminActivation>,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
+    php_host: Option<crate::php_versions::Snapshot>,
 }
 
 fn plan_journal(
@@ -2420,6 +2449,7 @@ fn plan_journal(
         phpmyadmin,
         rebuild,
         queue_workers,
+        php_host,
     } = effects;
     let directory = Path::new(JOURNAL_DIR);
     let snapshot_group = if rebuild {
@@ -2445,6 +2475,7 @@ fn plan_journal(
         }
         backups.push(
             match (&snapshot_group, file.is_symlink()) {
+                (None, false) if php_host.is_some() => fs.plan_php_host_backup(&file.path),
                 (Some(group), false) => fs.plan_rebuild_backup(&file.path, group, index),
                 (None, true) => fs.plan_symlink_backup(&file.path),
                 (None, false) => fs.plan_backup(&file.path),
@@ -2505,6 +2536,7 @@ fn plan_journal(
         app_publication: None,
         app_publication_started: false,
         phpmyadmin,
+        php_host: php_host.map(Box::new),
         php_pool_switch: false,
         nginx_alias_update: false,
         rebuild,
@@ -3326,6 +3358,12 @@ async fn recover_inner(
     .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
     if let Some(guard) = paths.iter().find(|path| {
         path.extension()
+            .is_some_and(|ext| ext == PHP_PACKAGE_GUARD_EXTENSION)
+    }) {
+        return Err(ConfigError::PhpPackageChangePending(guard.clone()));
+    }
+    if let Some(guard) = paths.iter().find(|path| {
+        path.extension()
             .is_some_and(|ext| ext == RESTART_GUARD_EXTENSION)
     }) {
         return Err(ConfigError::RestartPending(guard.clone()));
@@ -3337,6 +3375,10 @@ async fn recover_inner(
     for guard in &guards {
         if paths.binary_search(&guard.with_extension("json")).is_err() {
             let journal = load_journal(fs, guard).await?;
+            if journal.php_host.is_some() {
+                Box::pin(php_host::recover(fs, runner, guard, &journal, report)).await?;
+                continue;
+            }
             if journal.phase == Phase::Committed {
                 let cleanup_fs = fs.clone();
                 let guard = guard.clone();
@@ -3358,6 +3400,10 @@ async fn recover_inner(
     let mut service_recovery_pending = None;
     for path in &paths {
         let journal = load_journal(fs, path).await?;
+        if journal.php_host.is_some() {
+            Box::pin(php_host::recover(fs, runner, path, &journal, report)).await?;
+            continue;
+        }
         if matches!(journal.phase, Phase::Committed | Phase::RolledBack) {
             record_account_rollback_notice(&journal, report);
             let cleanup_fs = fs.clone();

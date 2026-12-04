@@ -8,24 +8,18 @@ The main (panel) server hosts PHP sites, databases and the panels. **Additional 
 
 All types link the same way (join token, mutual TLS, heartbeat), as described below. Load balancing itself is described in [LOAD-BALANCING.md](LOAD-BALANCING.md). Internally these are all "nodes": role `node`, agent `lpanel-node`, with `LPANEL_NODE_TYPES` listing the types.
 
-Status: **the installer, linking, firewall and update parts exist.** The node agent (`lpanel-node`), the panel's Servers page, heartbeat monitoring and app hosting are built by Codex in milestones M10–M11 of `PLAN.md`.
+Use **Admin → Servers** to enroll nodes and check heartbeat status. The installer configures the node and its firewall. App hosting, detailed server metrics and load balancing are tracked in `PLAN.md`.
 
 ## Adding a node
 
-1. In the panel: **Admin → Servers → Add server**. The panel shows a one-time **join token** (valid 1 hour) and the command to run.
-2. On the new VM (fresh Debian 12/13 or Ubuntu 24.04/26.04):
-   ```bash
-   curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh
-   sudo bash install.sh            # choose "Additional server"
-   ```
-   It asks for:
+1. In the panel: **Admin → Servers → Add server**. Copy the install command and the one-time **join token** (valid 1 hour). The token is shown only when created.
+2. Install `curl` and `minisign` on the new VM (fresh Debian 12/13 or Ubuntu 24.04/26.04). Run the command shown in the panel. It verifies the signed release checksum manifest and the installer's SHA-256 before starting the installer with `sudo`. The installer asks for:
    - **What the server does**: Node.js app server, PHP web server, load balancer (one or more)
-   - **Panel URL**, e.g. `https://panel.domain.com`
    - **Join token**
    - **Server name**
-   - **How the panel connects to this server.** Pick one of the detected private IPs (same LAN, VPC or VPN), the public IP, or type another address.
+   - **How the panel connects to this server.** Pick a detected private IP (same LAN, VPC or VPN), the public IP, or type another address. For a forwarded address, the installer binds to the node's local IPv4. If the node has several local IPv4 addresses, choose the forwarding destination when prompted or pass `--node-bind-address IP`.
    - **How website visitors reach the apps:** through the panel server, or directly to this server's public IP.
-3. The installer checks it can reach the panel and installs the **same Lpanel version as the panel**. It then links to the panel, locks down the firewall, and waits until the panel's heartbeat reaches it.
+3. The installer checks it can reach the panel and installs the **same Lpanel version as the panel**. It then links to the panel, locks down the firewall, and waits until the panel's heartbeat reaches it. If the install is interrupted before activation, rerun it on the same server with the same token and enrollment settings before the token expires. The installer keeps the original key and CSR locally for that retry.
 
 For non-interactive installation, put the token in a mode-0600 file and redirect it to the installer’s stdin.
 ```bash
@@ -69,6 +63,7 @@ sudo bash install.sh --role node --panel-url https://panel.domain.com --join-tok
 ```
 
 - **Network:** `public`. The panel connects to `198.51.100.7:7443` over the internet, authenticated both ways with mutual TLS. Only the panel's IPs pass the node firewall.
+- If a gateway forwards port 7443, advertise its IP with `--node-address`. The node listens on the forwarding destination. Use `--force` when the node shares the panel's public IP and port 7443 is forwarded to the node.
 - **Ingress:** `direct` (default) or `via-panel`. With `direct`, app domains point at the node's own IP, and the node gets Let's Encrypt certificates itself. Choose `via-panel` if you want every domain to point at the panel.
 - Mixed fleets are fine: some nodes private, some public.
 
@@ -84,16 +79,16 @@ Private networking between VPSes at different providers works too. Put them on a
 | Panel → node | HTTPS with mutual TLS on port 7443. The node accepts only client certs signed by the panel CA with CN `lpanel-panel`. The panel accepts only the pinned node cert. |
 | Firewall | `lpanel-node-firewall` loads an nftables table `inet lpanel_node`. Port 7443 (agent) accepts only the panel's IPs (`LPANEL_PANEL_SOURCE_IPS`). Port 8088 (app/web proxy) accepts the panel plus the current load balancers (`LPANEL_PROXY_SOURCE_IPS`). Both lists come from the panel at join and are updated by `node.set_trusted_ips`. Other rules (SSH, ufw) are untouched. |
 | App isolation | Each client account is a Linux user on the node. Each app runs as its own systemd unit with that user, `MemoryMax`, `CPUQuota`, `TasksMax`, `ProtectSystem=strict`, and write access to its own directory only. |
-| Removing a node | Revoking it in the panel deletes its pinned fingerprint, so the panel stops trusting it. On the node, `systemctl disable --now lpanel-node lpanel-node-firewall`. |
+| Removing a node | **Admin → Servers → Remove** deletes the registration and its pinned fingerprint. To retire the node locally, run `systemctl disable --now lpanel-node lpanel-node-firewall` on the node. |
 
 ## Heartbeat monitoring
 
 - The panel calls `GET /v1/heartbeat` on every node every **15 s** over mTLS.
-- A node goes **online → degraded** after 1 missed beat and **→ offline** after 3 (about 45 s). Admins get an email when a node goes offline and when it recovers.
-- Each heartbeat reports the agent version, uptime, load, CPU count, memory, disk, installed Node.js runtimes, app count and status, and nginx status. The panel stores the latest values plus a 24 h history for charts.
-- **Version skew:** nodes follow the panel's version. After the panel updates, it tells every online node to update right away, and each node's daily `lpanel-update` timer also catches up. The panel shows a warning for any node whose version differs.
+- A node goes **online → degraded** after 1 missed beat and **→ offline** after 3 (about 45 s). A verified heartbeat brings the node online.
+- The Servers page shows the reported agent version and the time of the last verified heartbeat.
+- Each node's daily `lpanel-update` timer follows the panel's version.
 
-## Join API (panel side — implemented in M10)
+## Join API (panel side)
 
 `POST /api/nodes/join` (public, rate-limited; the token is the authentication)
 
@@ -120,6 +115,8 @@ Private networking between VPSes at different providers works too. Put them on a
 ```
 
 `GET /api/nodes/join/status` with `Authorization: Bearer <install_secret>` (valid 1 h) returns `{"status":"pending|online|unreachable","last_error":"…"}`. The installer polls this until the first heartbeat succeeds.
+
+While the join token is still valid, resubmitting the same token, CSR, and enrollment settings returns the original node ID, certificate, and install secret. The panel counts the registration once and rejects attempts to enroll a different identity with the same token.
 
 ## Node agent API (node side — implemented in M10/M11)
 

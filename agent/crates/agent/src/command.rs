@@ -32,6 +32,7 @@ pub struct Command {
     input_file: Option<CommandFile>,
     output_file: Option<CommandFile>,
     clear_environment: bool,
+    stdout_limit: usize,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -65,6 +66,7 @@ impl Command {
             input_file: None,
             output_file: None,
             clear_environment: false,
+            stdout_limit: MAX_CAPTURE_BYTES,
         }
     }
 
@@ -78,8 +80,18 @@ impl Command {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_stdout_limit(&self) -> usize {
+        self.stdout_limit
+    }
+
     pub(crate) fn clear_environment(mut self) -> Self {
         self.clear_environment = true;
+        self
+    }
+
+    pub(crate) fn stdout_limit(mut self, limit: usize) -> Self {
+        self.stdout_limit = limit;
         self
     }
 
@@ -168,12 +180,12 @@ impl CommandRunner for RealRunner {
                 };
                 let read_output = async {
                     match stdout {
-                        Some(stdout) => capture(stdout).await,
+                        Some(stdout) => capture(stdout, command.stdout_limit).await,
                         None => Ok(Vec::new()),
                     }
                 };
                 let (stdout, stderr, ()) =
-                    tokio::try_join!(read_output, capture(stderr), write_input)?;
+                    tokio::try_join!(read_output, capture(stderr, MAX_CAPTURE_BYTES), write_input)?;
                 // Reap only after the pipes close. A descendant may still
                 // hold them open after the original process has exited.
                 let status = child.wait().await?;
@@ -211,7 +223,7 @@ impl CommandRunner for RealRunner {
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
     let mut captured = Vec::new();
     let mut buffer = [0; 8192];
     loop {
@@ -219,7 +231,7 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
         if read == 0 {
             return Ok(captured);
         }
-        let keep = read.min(MAX_CAPTURE_BYTES - captured.len());
+        let keep = read.min(limit - captured.len());
         captured.extend_from_slice(&buffer[..keep]);
     }
 }

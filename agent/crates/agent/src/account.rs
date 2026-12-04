@@ -1052,6 +1052,7 @@ pub(crate) fn config_error(error: ConfigError) -> ResponseError {
     let code = match error {
         ConfigError::ActivationInProgress
         | ConfigError::RestartPending(_)
+        | ConfigError::PhpPackageChangePending(_)
         | ConfigError::ServiceRecoveryPending(_)
         | ConfigError::PhpUninstalledRunning(_) => ErrorCode::Conflict,
         ConfigError::File { ref source, .. }

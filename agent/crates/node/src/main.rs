@@ -1,8 +1,10 @@
-use std::{env, fs, io, net::SocketAddr, path::Path};
+use std::{env, fs, future::IntoFuture, io, net::SocketAddr, path::Path, path::PathBuf};
 
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use tokio::net::TcpListener;
+
+mod heartbeat;
 
 const VERSION_FILE: &str = "/opt/lpanel/current/VERSION";
 const HEALTH_LISTEN: &str = "127.0.0.1:743";
@@ -54,10 +56,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let version = read_version(Path::new(VERSION_FILE))?;
-    let app = Router::new()
+    let local = Router::new()
         .route("/health", get(health))
-        .with_state(version);
+        .with_state(version.clone());
     let listener = TcpListener::bind(listen).await?;
-    axum::serve(listener, app).await?;
+    match env::var("LPANEL_NODE_LISTEN") {
+        Ok(address) => {
+            let pki = env::var_os("LPANEL_NODE_PKI")
+                .map_or_else(|| PathBuf::from("/etc/lpanel/pki"), PathBuf::from);
+            let tls = heartbeat::load_tls(&pki)?;
+            let remote = TcpListener::bind(address.parse::<SocketAddr>()?).await?;
+            tokio::try_join!(
+                axum::serve(listener, local).into_future(),
+                heartbeat::serve(remote, tls, version),
+            )?;
+        }
+        Err(env::VarError::NotPresent) => axum::serve(listener, local).await?,
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }

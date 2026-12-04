@@ -1,6 +1,7 @@
 use std::{
     ffi::OsStr,
     io::{self, Read},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Output,
     time::Duration,
@@ -8,6 +9,7 @@ use std::{
 
 use data_encoding::HEXLOWER;
 use lpanel_proto::{ErrorCode, ResponseError, validate};
+use nix::sys::signal::Signal;
 use nix::time::{ClockId, clock_gettime};
 use nix::unistd::{User, getegid, geteuid};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -41,6 +43,7 @@ const SOCKET: &str = "/run/php/lpanel-pma.sock";
 const STORAGE_UNIT: &str = "lpanel-phpmyadmin-storage.service";
 const UNMOUNT_UNIT: &str = "lpanel-phpmyadmin-storage-rollback.service";
 const POOL_MARKER: &[u8] = b"; Managed by Lpanel (phpMyAdmin)\n";
+const MINIMUM_PHP: (u32, u32) = (7, 2);
 pub(crate) const POOL: &str = include_str!("../templates/phpmyadmin-pool.conf");
 const CONFIG: &str = include_str!("../templates/phpmyadmin-config.php");
 // phpMyAdmin's published release-manager key, separate from the download host.
@@ -130,6 +133,7 @@ pub(crate) async fn status(
 async fn verify_ingress(ops: &Operations, deadline: Instant) -> Result<(), ResponseError> {
     checked(
         ops,
+        "nginx phpMyAdmin readiness check",
         "/usr/local/sbin/lpanel-system",
         ["check-phpmyadmin"],
         deadline,
@@ -529,8 +533,22 @@ async fn worker_identity(ops: &Operations, deadline: Instant) -> Result<Owner, R
             return Err(command_failed("getent group", &group));
         }
         args.extend(["--", PMA_USER]);
-        checked(ops, "/usr/sbin/useradd", args, deadline).await?;
-        checked(ops, "/usr/bin/getent", passwd, deadline).await?
+        checked(
+            ops,
+            "create phpMyAdmin worker",
+            "/usr/sbin/useradd",
+            args,
+            deadline,
+        )
+        .await?;
+        checked(
+            ops,
+            "look up phpMyAdmin worker",
+            "/usr/bin/getent",
+            passwd,
+            deadline,
+        )
+        .await?
     } else if user.status.success() {
         user
     } else {
@@ -538,6 +556,7 @@ async fn worker_identity(ops: &Operations, deadline: Instant) -> Result<Owner, R
     };
     let group = checked(
         ops,
+        "look up phpMyAdmin worker group",
         "/usr/bin/getent",
         ["-s", "files", "group", PMA_USER],
         deadline,
@@ -585,15 +604,35 @@ async fn stage_release(
     let name = format!("phpMyAdmin-{version}-all-languages");
     let filename = format!("{name}.tar.gz");
     let url = format!("https://files.phpmyadmin.net/phpMyAdmin/{version}/{filename}");
-    let work = store.stage().map_err(fs_error)?;
-    let hash = curl(ops, &format!("{url}.sha256"), 1024, "-".as_ref(), deadline).await?;
+    let work = store
+        .stage()
+        .map_err(fs_error)
+        .map_err(|error| command_context("create phpMyAdmin download staging directory", error))?;
+    let hash = curl(
+        ops,
+        "checksum",
+        &format!("{url}.sha256"),
+        1024,
+        "-".as_ref(),
+        deadline,
+    )
+    .await?;
     let expected = published_hash(&hash.stdout, &filename)?;
 
     let archive = work.path().join(&filename);
-    curl(ops, &url, MAX_ARCHIVE_SIZE, archive.as_os_str(), deadline).await?;
+    curl(
+        ops,
+        "archive",
+        &url,
+        MAX_ARCHIVE_SIZE,
+        archive.as_os_str(),
+        deadline,
+    )
+    .await?;
     let archive_to_verify = archive.clone();
-    let digest =
-        blocking(move || phpmyadmin_archive_hash(&archive_to_verify, MAX_ARCHIVE_SIZE)).await?;
+    let digest = blocking(move || phpmyadmin_archive_hash(&archive_to_verify, MAX_ARCHIVE_SIZE))
+        .await
+        .map_err(|error| command_context("hash phpMyAdmin release archive", error))?;
     if digest != expected {
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
@@ -604,6 +643,7 @@ async fn stage_release(
     let keyring = work.path().join("release.gpg");
     curl(
         ops,
+        "signature",
         &format!("{url}.asc"),
         16 * 1024,
         signature.as_os_str(),
@@ -611,43 +651,13 @@ async fn stage_release(
     )
     .await?;
     let staged_keyring = keyring.clone();
-    blocking(move || std::fs::write(staged_keyring, RELEASE_KEY)).await?;
-    let verification = checked(
-        ops,
-        "/usr/bin/gpgv",
-        [
-            "--homedir".as_ref(),
-            work.path().as_os_str(),
-            "--keyring".as_ref(),
-            keyring.as_os_str(),
-            "--status-fd".as_ref(),
-            "1".as_ref(),
-            "--".as_ref(),
-            signature.as_os_str(),
-            archive.as_os_str(),
-        ],
-        deadline,
-    )
-    .await?;
-    if !String::from_utf8_lossy(&verification.stdout)
-        .lines()
-        .any(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next() != Some("[GNUPG:]") || fields.next() != Some("VALIDSIG") {
-                return false;
-            }
-            let signer = fields.next().unwrap_or_default();
-            // GnuPG appends the primary fingerprint for signatures by a subkey.
-            fields.nth(7).is_some() && fields.next().unwrap_or(signer) == RELEASE_FINGERPRINT
-        })
-    {
-        return Err(ResponseError::new(
-            ErrorCode::CommandFailed,
-            "phpMyAdmin release signing fingerprint mismatch",
-        ));
-    }
+    blocking(move || std::fs::write(staged_keyring, RELEASE_KEY))
+        .await
+        .map_err(|error| command_context("stage phpMyAdmin release keyring", error))?;
+    verify_release_signature(ops, work.path(), &keyring, &signature, &archive, deadline).await?;
     checked(
         ops,
+        "extract phpMyAdmin release archive",
         "/usr/bin/tar",
         [
             "-xzf".as_ref(),
@@ -656,8 +666,8 @@ async fn stage_release(
             work.path().as_os_str(),
             "--no-same-owner".as_ref(),
             "--no-same-permissions".as_ref(),
+            // GNU tar treats this and --no-overwrite-dir as mutually exclusive.
             "--keep-old-files".as_ref(),
-            "--no-overwrite-dir".as_ref(),
             "--".as_ref(),
             name.as_ref(),
         ],
@@ -699,12 +709,81 @@ async fn stage_release(
     .await?;
     checked(
         ops,
+        "check phpMyAdmin configuration syntax",
         "/usr/bin/php",
         ["-n".as_ref(), "-l".as_ref(), config.as_os_str()],
         deadline,
     )
     .await?;
     Ok((work, package))
+}
+
+async fn verify_release_signature(
+    ops: &Operations,
+    home: &Path,
+    keyring: &Path,
+    signature: &Path,
+    archive: &Path,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    const ACTION: &str = "verify phpMyAdmin release signature";
+    let verification = ops
+        .run(
+            "/usr/bin/gpgv",
+            [
+                "--homedir".as_ref(),
+                home.as_os_str(),
+                "--keyring".as_ref(),
+                keyring.as_os_str(),
+                "--status-fd".as_ref(),
+                "1".as_ref(),
+                "--".as_ref(),
+                signature.as_os_str(),
+                archive.as_os_str(),
+            ],
+            deadline,
+        )
+        .await
+        .map_err(|error| command_context(ACTION, error))?;
+    let status = String::from_utf8_lossy(&verification.stdout);
+    let records = || {
+        status
+            .lines()
+            .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+    };
+    if !verification.status.success() {
+        let message = records().find_map(|record| match record.split_ascii_whitespace().next() {
+            Some("NO_PUBKEY") => {
+                Some("phpMyAdmin release signing key is missing from the pinned keyring")
+            }
+            Some("BADSIG") => Some("phpMyAdmin release signature is invalid"),
+            Some("NODATA") => Some("phpMyAdmin release signature could not be read"),
+            _ => None,
+        });
+        return Err(message.map_or_else(
+            || command_failed(ACTION, &verification),
+            |message| ResponseError::new(ErrorCode::CommandFailed, message),
+        ));
+    }
+    if records().any(|record| {
+        let mut fields = record.split_ascii_whitespace();
+        if fields.next() != Some("VALIDSIG") {
+            return false;
+        }
+        let Some(signer) = fields.next() else {
+            return false;
+        };
+        // Eight signature fields follow the signing fingerprint. GnuPG then
+        // reports the primary fingerprint when it has one.
+        fields.nth(7).is_some() && fields.next().unwrap_or(signer) == RELEASE_FINGERPRINT
+    }) {
+        Ok(())
+    } else {
+        Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "phpMyAdmin release signing fingerprint mismatch",
+        ))
+    }
 }
 
 fn published_hash(body: &[u8], filename: &str) -> Result<[u8; 32], ResponseError> {
@@ -787,7 +866,7 @@ async fn pool_transaction(ops: &Operations, deadline: Instant) -> Result<ConfigT
         _ => {
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
-                "PHP-FPM service has not settled",
+                format!("could not confirm settled state for {unit}"),
             ));
         }
     };
@@ -865,8 +944,20 @@ fn configured_pool(fs: &FsRoot) -> Result<Option<(String, PoolConfig)>, Response
 }
 
 async fn default_fpm_version(ops: &Operations, deadline: Instant) -> Result<String, ResponseError> {
+    let compatible = |version: &str| crate::php_versions::version_key(version) >= MINIMUM_PHP;
+    let versions = crate::php_versions::installed(&ops.fs)?;
+    let fallback = versions.iter().rev().find(|version| compatible(version));
+    if let Some(version) = crate::php_versions::configured_default(&ops.fs)? {
+        if compatible(&version) && versions.contains(&version) {
+            return Ok(version);
+        }
+        if let Some(version) = fallback {
+            return Ok(version.clone());
+        }
+    }
     let output = checked(
         ops,
+        "detect the default PHP CLI version",
         "/usr/bin/php",
         [
             "-n",
@@ -877,13 +968,28 @@ async fn default_fpm_version(ops: &Operations, deadline: Instant) -> Result<Stri
     )
     .await?;
     let version = std::str::from_utf8(&output.stdout)
-        .map_err(io::Error::other)
-        .map_err(fs_error)?;
-    validate::php_version_at(version, &ops.fs.system_path(PHP_ROOT))?;
+        .map_err(|_| {
+            ResponseError::new(ErrorCode::CommandFailed, "invalid PHP CLI version output")
+        })?
+        .trim_ascii();
+    validate::php_version_name(version)?;
+    if compatible(version) && versions.iter().any(|installed| installed == version) {
+        return Ok(version.to_owned());
+    }
+    if !compatible(version) {
+        return fallback.cloned().ok_or_else(|| {
+            ResponseError::new(
+                ErrorCode::NotFound,
+                "phpMyAdmin requires an installed PHP-FPM version of 7.2 or newer",
+            )
+        });
+    }
+    validate::php_version_at(version, &ops.fs.system_path(PHP_ROOT))
+        .map_err(|error| command_context("locate PHP-FPM for the default PHP CLI", error))?;
     if !php_binary_exists(&ops.fs, version)? {
         return Err(ResponseError::new(
             ErrorCode::NotFound,
-            "default PHP-FPM binary not installed",
+            format!("PHP-FPM binary for the default PHP {version} is missing"),
         ));
     }
     Ok(version.to_owned())
@@ -891,6 +997,7 @@ async fn default_fpm_version(ops: &Operations, deadline: Instant) -> Result<Stri
 
 async fn curl(
     ops: &Operations,
+    artifact: &str,
     url: &str,
     limit: u64,
     output: &OsStr,
@@ -899,35 +1006,47 @@ async fn curl(
     // curl on Debian 12 only enforces --max-filesize with a known length.
     let limit_arg = limit.to_string();
     let fsize = format!("--fsize={limit}:{limit}");
-    let response = checked(
-        ops,
-        "/usr/bin/prlimit",
-        [
-            fsize.as_ref(),
-            "--".as_ref(),
-            "/usr/bin/curl".as_ref(),
-            "--disable".as_ref(),
-            "--proto".as_ref(),
-            "=https".as_ref(),
-            "--fail".as_ref(),
-            "--silent".as_ref(),
-            "--show-error".as_ref(),
-            "--connect-timeout".as_ref(),
-            "15".as_ref(),
-            "--max-filesize".as_ref(),
-            limit_arg.as_ref(),
-            "--output".as_ref(),
-            output,
-            "--".as_ref(),
-            url.as_ref(),
-        ],
-        deadline,
-    )
-    .await?;
-    if output == "-" && response.stdout.len() as u64 > limit {
+    let response = ops
+        .run(
+            "/usr/bin/prlimit",
+            [
+                fsize.as_ref(),
+                "--".as_ref(),
+                "/usr/bin/curl".as_ref(),
+                "--disable".as_ref(),
+                "--proto".as_ref(),
+                "=https".as_ref(),
+                "--fail".as_ref(),
+                "--silent".as_ref(),
+                "--show-error".as_ref(),
+                "--connect-timeout".as_ref(),
+                "15".as_ref(),
+                "--max-filesize".as_ref(),
+                limit_arg.as_ref(),
+                "--output".as_ref(),
+                output,
+                "--".as_ref(),
+                url.as_ref(),
+            ],
+            deadline,
+        )
+        .await
+        .map_err(|error| command_context(&format!("download phpMyAdmin {artifact}"), error))?;
+    // curl exits 63 on its own size check. The kernel can also stop a
+    // file download that exceeds RLIMIT_FSIZE.
+    if response.status.code() == Some(63)
+        || response.status.signal() == Some(Signal::SIGXFSZ as i32)
+        || (output == "-" && response.stdout.len() as u64 > limit)
+    {
         return Err(ResponseError::new(
             ErrorCode::CommandFailed,
-            "phpMyAdmin download exceeds the size limit",
+            format!("phpMyAdmin {artifact} download exceeds the size limit"),
+        ));
+    }
+    if !response.status.success() {
+        return Err(command_failed(
+            &format!("download phpMyAdmin {artifact}"),
+            &response,
         ));
     }
     Ok(response)
@@ -935,16 +1054,24 @@ async fn curl(
 
 async fn checked(
     ops: &Operations,
+    action: &str,
     program: &str,
     args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
     deadline: Instant,
 ) -> Result<Output, ResponseError> {
-    let output = ops.run(program, args, deadline).await?;
+    let output = ops
+        .run(program, args, deadline)
+        .await
+        .map_err(|error| command_context(action, error))?;
     if output.status.success() {
         Ok(output)
     } else {
-        Err(command_failed(program, &output))
+        Err(command_failed(action, &output))
     }
+}
+
+fn command_context(action: &str, error: ResponseError) -> ResponseError {
+    ResponseError::new(error.code, format!("{action}: {}", error.message))
 }
 
 async fn blocking<T: Send + 'static>(

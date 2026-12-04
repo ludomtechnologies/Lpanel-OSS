@@ -611,6 +611,15 @@ if activate "$new"; then
   exit 1
 fi
 rm "$state/transactions/nginx.service.restart"
+for php_guard in php8.5.php-package .pending-php.json .pending-php.commit; do
+  touch "$state/transactions/$php_guard"
+  if output="$(activate "$new" 2>&1)"; then
+    echo "activation accepted a retained PHP host transaction" >&2
+    exit 1
+  fi
+  [[ "$output" == *"configuration recovery is pending: $state/transactions/$php_guard"* ]]
+  rm "$state/transactions/$php_guard"
+done
 (
   flock -n 7
   if output="$(activate "$new" 7<&- 2>&1)"; then

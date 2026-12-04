@@ -13,8 +13,8 @@ Milestone numbers are IDs, not order. Work through them in this order:
 | Release | Milestones (in order) | Theme |
 |---|---|---|
 | **v1** | M0 → M1 → M2 → M3 → M4 → M5 → M6 → **M12** → M7 → M8 → **M13** → **M14** → M9 | Core panel, **licensing**, phpMyAdmin, quick app installer (WordPress/Laravel/Joomla) |
-| **v1.1** | M10 → **M15** | Additional servers (link, heartbeat) and **OpenLiteSpeed** |
-| **v1.2** | M11 → **M16** | Node.js apps and **load balancing** (PHP sites and Node.js apps) |
+| **v1.1** | M10 → **MOL** | Additional servers (link, heartbeat) and **OpenLiteSpeed** |
+| **v1.2** | M11 → **MLB** | Node.js apps and **load balancing** (PHP sites and Node.js apps) |
 | **v1.3** | **M17** | Mail hosting and **customized Roundcube** webmail |
 
 The **account portal** (`account.sampleLpanel.com`, where admins get license keys and the author manages subscriptions) is a separate private repo, **Lpanel-Account**, with its own `AGENTS.md`/`PLAN.md`. Its v1 must be live before Lpanel v1 ships, because the installer needs it to activate a key.
@@ -34,7 +34,7 @@ The **account portal** (`account.sampleLpanel.com`, where admins get license key
 
   Author installs (`--with-account-portal`) also ask for a distinct **Account Portal Domain** (`account.example.com`); see `docs/LICENSING.md` → "Author server".
 
-- **Stack managed for customers:** nginx, PHP-FPM (one pool per hosting account), MariaDB, Let's Encrypt (HTTP-01). OpenLiteSpeed as an install-time alternative arrives in v1.1 (M15). The installer already installs it and records `LPANEL_WEB_STACK=ols`.
+- **Stack managed for customers:** nginx, PHP-FPM (one pool per hosting account), MariaDB, Let's Encrypt (HTTP-01). OpenLiteSpeed as an install-time alternative arrives in v1.1 (MOL). The installer already installs it and records `LPANEL_WEB_STACK=ols`.
 - **Licensing (SaaS):** every panel server activates a license key (one key per server, same key on renewal, monthly/yearly/lifetime, free for now) against the author's account portal. See `docs/LICENSING.md` and M12.
 - **Tools in v1:** phpMyAdmin with single sign-on from the panel (M13), and the quick app installer for WordPress, Laravel and Joomla (M14).
 - **Users:** admins and clients. Clients sign up on the landing page, order a plan, and an admin approves the order, which provisions the hosting account.
@@ -535,20 +535,7 @@ Added in M12–M17:
 ## MH — Hardening before release (follow-ups)
 
 - [x] **H1 Agent follow-up hardening**
-  Resolve the open P2/P3 items under "## M15 — Author back-office host (LPanel-Author)
-
-Owner decisions (2026-12-03): the author back-office moves out of the account portal into the private repo
-ludomtechnologies/LPanel-Author at its own domain (e.g. author.ludomhost.net). NO IP allow-list, no Cloudflare
-Authenticated Origin Pulls: exact-host vhost + the existing validated Cloudflare real-IP handling; the app enforces
-password + mandatory TOTP + lockout. Rules for every task in this milestone: do not run docker containers, nginx, PHP, MariaDB or download server binaries on this dev server (test compose/nginx/systemd changes with static checks, renderer tests and stubs; local PostgreSQL for tests is fine); no Co-Authored-By or Claude-Session trailers in commit messages.
-Design: Lpanel-Account docs/AUTHOR_SPLIT.md (§8). Interface: LPanel-Author ships
-deploy/cohost/{install,update,author}.sh and serves /run/lpanel-author/{api,web}.sock; the portal moves its PostgreSQL to
-/run/lpanel-pg (Lpanel-Account T8.2).
-
-- [x] **T15.1 Author site ingress, install and update**: `install.sh --with-author --author-domain DOMAIN` (requires a co-hosted account portal, installed now or earlier; works on an existing author server without re-running panel bootstrap), hidden prompt / LPANEL_AUTHOR_GITHUB_TOKEN for a read-only token stored 0600 in /etc/lpanel-author/github.token (never in URLs, logs or backups), clone to /opt/lpanel-author/src and run its deploy/cohost/install.sh. `lpanel-system` renders /etc/nginx/conf.d/lpanel-author.conf: exact Host + SNI, default-server rejection, /api/ and /health to api.sock, everything else to web.sock, overwritten forwarded headers with one verified client IP, login location rate limit; DNS-01 certificate (Cloudflare token) or HTTP-01 when DNS-only. `lpanel-author-update [--check]` uses a signed fast-forward and requires healthy ingress before switching. It journals prepare, deploy, verification and commit under the shared deployment lock. The portal updater fences migrations while author rollback is pending. Author DNS-01 falls back to a separate root-only credential when the shared credential cannot issue for the author zone. `lpanel doctor` checks author DNS, certificate, sockets (ownership/modes, no TCP listener), API/web health and schema compatibility. Docs: README + docs for the author site. Done when: shellcheck and tests/installer pass, vhost tests cover Host/SNI mismatch and forged forwarded headers, and the update/rollback path is tested with stubs.
-- [x] **T15.2 Portal host provisioning and contract updates** *(after Lpanel-Account T8.5)*: The installer uses `account license provision-host` when the portal supports it and falls back to `issue-author` for older portals; author-account creation moves to `lpanel-author author create`; mirror the updated licensing contract/docs (docs/LICENSING.md, contract fixtures byte-identical with Lpanel-Account). The panel owns the dedicated nginx worker switch and its journaled proxy group grant. Author deployment requires that worker and recovers from its own journal. Done when: both portal generations are handled in tests, the contract fixtures match, and stubbed tests cover worker commit, nginx recovery with failed group revocation, and read-only author status checks.
-
-## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
+  Resolve the open P2/P3 items under "## Follow-ups" that live in `agent/` (except anything owned by an unfinished task). Mark each resolved line "(resolved in H1)". Leave a line open with a reason if it needs a design decision.
   *Done when:* every agent follow-up is resolved with a test or explicitly deferred with a reason; full checks pass.
 
 - (from admin merge, for H2b/H3a) P3: atomic bulk plan reorder endpoint (the admin view now saves order with individual PATCHes; a partial failure leaves some changes saved).
@@ -613,6 +600,28 @@ Each task takes the open items under "## Follow-ups" (not marked resolved, verif
   Scope: `install.sh`, `uninstall.sh`, `scripts/`, `packaging/`, nginx/PHP templates, `tests/e2e/`.
   *Done when:* every open follow-up in this scope is resolved with an installer test or deferred with a reason; full checks pass, including `shellcheck -S warning` over `tests/installer/*.sh`.
 
+## M15 — Author back-office host (LPanel-Author)
+
+Owner decisions (2026-12-03): the author back-office moves out of the account portal into the private repo
+ludomtechnologies/LPanel-Author at its own domain (e.g. author.ludomhost.net). NO IP allow-list, no Cloudflare
+Authenticated Origin Pulls: exact-host vhost + the existing validated Cloudflare real-IP handling; the app enforces
+password + mandatory TOTP + lockout. Rules for every task in this milestone: do not run docker containers, nginx, PHP, MariaDB or download server binaries on this dev server (test compose/nginx/systemd changes with static checks, renderer tests and stubs; local PostgreSQL for tests is fine); no Co-Authored-By or Claude-Session trailers in commit messages.
+Design: Lpanel-Account docs/AUTHOR_SPLIT.md (§8). Interface: LPanel-Author ships
+deploy/cohost/{install,update,author}.sh and serves /run/lpanel-author/{api,web}.sock; the portal moves its PostgreSQL to
+/run/lpanel-pg (Lpanel-Account T8.2).
+
+- [x] **T15.1 Author site ingress, install and update**: `install.sh --with-author --author-domain DOMAIN` (requires a co-hosted account portal, installed now or earlier; works on an existing author server without re-running panel bootstrap), hidden prompt / LPANEL_AUTHOR_GITHUB_TOKEN for a read-only token stored 0600 in /etc/lpanel-author/github.token (never in URLs, logs or backups), clone to /opt/lpanel-author/src and run its deploy/cohost/install.sh. `lpanel-system` renders /etc/nginx/conf.d/lpanel-author.conf: exact Host + SNI, default-server rejection, /api/ and /health to api.sock, everything else to web.sock, overwritten forwarded headers with one verified client IP, login location rate limit; DNS-01 certificate (Cloudflare token) or HTTP-01 when DNS-only. `lpanel-author-update [--check]` uses a signed fast-forward and requires healthy ingress before switching. It journals prepare, deploy, verification and commit under the shared deployment lock. The portal updater fences migrations while author rollback is pending. Author DNS-01 falls back to a separate root-only credential when the shared credential cannot issue for the author zone. `lpanel doctor` checks author DNS, certificate, sockets (ownership/modes, no TCP listener), API/web health and schema compatibility. Docs: README + docs for the author site. Done when: shellcheck and tests/installer pass, vhost tests cover Host/SNI mismatch and forged forwarded headers, and the update/rollback path is tested with stubs.
+- [x] **T15.2 Portal host provisioning and contract updates** *(after Lpanel-Account T8.5)*: The installer uses `account license provision-host` when the portal supports it and falls back to `issue-author` for older portals; author-account creation moves to `lpanel-author author create`; mirror the updated licensing contract/docs (docs/LICENSING.md, contract fixtures byte-identical with Lpanel-Account). The panel owns the dedicated nginx worker switch and its journaled proxy group grant. Author deployment requires that worker and recovers from its own journal. Done when: both portal generations are handled in tests, the contract fixtures match, and stubbed tests cover worker commit, nginx recovery with failed group revocation, and read-only author status checks.
+
+## M16 — Live server fixes (reported by the owner on 2026-12-03)
+
+Rules: do not install or run PHP, nginx, MariaDB or download server binaries on this dev server; never connect to the
+production server; test with stubs/fakes and renderer tests. No Co-Authored-By or Claude-Session trailers.
+
+- [x] **T16.1 phpMyAdmin install fails**: On the production server (Ubuntu 26.04 "resolute", PHP 8.5 only, php-fpm8.5, gpg/gpgv/curl present) Tools -> phpMyAdmin -> install 5.2.3 fails within ~1 s with only "The agent could not install the phpMyAdmin release." (jobs tools.phpmyadmin.install, status failed) and the agent journal logs nothing. Find every failure point in agent/crates/agent/src/phpmyadmin.rs (download, size limit, SHA-256, gpgv fingerprint check vs RELEASE_FINGERPRINT/RELEASE_KEY, tar, pool config, default PHP-FPM detection via /usr/bin/php -n, service state) and api/lpanel/services/phpmyadmin.py and determine the likely cause on that environment (check e.g. whether the pinned phpMyAdmin release key/fingerprint still matches the current signing subkey for 5.2.3, gpgv status-fd parsing with subkeys, PHP 8.5 compatibility of the pool/ini, Ubuntu 26.04 paths). Fix the root cause(s). Also: the agent logs every failed operation with its error code and safe message to the journal, and the job's error in the admin UI shows the agent's safe reason (e.g. "release signature fingerprint mismatch"), not only the generic text. Done when: tests reproduce each identified failure cause and the fix, failure reasons reach the journal and the job error, and fullcheck passes.
+- [x] **T16.2 PHP versions manager (admin)**: Admin -> Settings (or Tools) -> PHP versions: list installed PHP-FPM versions, install/remove additional versions and set the server default. Packages come from the distribution when available, otherwise from an opt-in, signed third-party repository (e.g. packages.sury.org for Debian, the ondrej PPA for Ubuntu) added with a pinned keyring by the agent; show which versions each source offers for the running OS; refuse removing a version still used by a site or by phpMyAdmin; installing creates the FPM base config the agent expects. The per-site PHP selector (admin + client Sites views) lists every installed version and marks the default; new sites use the default. Done when: agent/API/web tests cover list/install/remove/default with stubbed apt, removal guard, and the selector; fullcheck passes.
+- [x] **T16.3 Servers (nodes) page in the admin panel**: Admin -> Servers: list joined nodes (role/server types, address, version, health, last seen), "Add server" creates a one-time join token and shows the exact install command for a new server (per docs/NODES.md), revoke/remove a node, and docs link. Uses the existing nodes API; add missing API endpoints only where needed. Done when: web + API tests cover listing, token creation (token shown once), removal, and fullcheck passes.
+
 ## MOL — OpenLiteSpeed (v1.1)
 
 - [ ] **OL1 Own the OpenLiteSpeed config**
@@ -628,42 +637,42 @@ Each task takes the open items under "## Follow-ups" (not marked resolved, verif
 - [ ] **OL3 Additional PHP web servers on OpenLiteSpeed**
   Web-type nodes whose join response says `web_stack: ols` get the same config through `lpanel-node`.
 
-## M16 — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
+## MLB — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
 
-- [ ] **T16.1 Pools (API and data)**
+- [ ] **LB1 Pools (API and data)**
   CRUD for pools, members and per-site/per-app load-balancing settings, following the data model. Validation: web pools only contain the main server and `web` nodes, all with the same `LPANEL_WEB_STACK` and PHP versions; app pools only contain `app` nodes. A plan can allow or deny load balancing and set the maximum instances.
 
-- [ ] **T16.2 File sync (primary → replicas)**
+- [ ] **LB2 File sync (primary → replicas)**
   - Agent op `sync.authorize`: on each web node, install an SSH key for root restricted with `from="<panel IPs>"`, `command="rrsync /home"` and `restrict`.
   - Panel agent: an inotify watcher per load-balanced site with a 2 s debounce. Pushes use `rsync -aHAX --delete --exclude-from=<site excludes>`, plus a full sync every 10 minutes and on demand.
   - Lag and errors show per replica, and a replica more than 60 s behind is taken out of rotation.
 
-- [ ] **T16.3 Database and Redis for replicas**
+- [ ] **LB3 Database and Redis for replicas**
   - On the main server, MariaDB listens on its private IP too, with TLS using the panel CA. Database users for load-balanced sites get `@'<web node IP>'` grants.
   - Redis is installed when the first web pool is created, bound to the private IP, with a password from `secrets.env`.
   - The main server's firewall opens 3306 and 6379 to pool members only (nftables table `inet lpanel_main`, managed by the agent).
   - Site PHP config gets `session.save_handler=redis`.
 
-- [ ] **T16.4 Load balancer rendering**
+- [ ] **LB4 Load balancer rendering**
   - Upstreams per pool, using `https://<member>:8088` with `proxy_ssl_verify` against the panel CA, the algorithm and weights, and `max_fails=3 fail_timeout=10s`.
   - Server blocks per load-balanced domain, with write-routing locations that send to the primary.
   - Rendered on the main server (agent) or on `lb` nodes (`proxy.render_lb`).
   - Heartbeat-driven removal and re-adding of members within one cycle, and drain mode.
   - `node.set_trusted_ips` updates `LPANEL_PROXY_SOURCE_IPS` on every member when load balancers change.
 
-- [ ] **T16.5 Certificates for load-balanced domains**
+- [ ] **LB5 Certificates for load-balanced domains**
   Every load balancer forwards `/.well-known/acme-challenge/` to the panel. The panel issues and renews the certificates and pushes them to all load balancers (`tls.install`, key 0600). Reload only after `nginx -t`.
 
-- [ ] **T16.6 Write routing and shared storage**
+- [ ] **LB6 Write routing and shared storage**
   Presets for WordPress, Joomla and Laravel, plus custom paths and methods. Optional NFS shared storage: the main server exports the site's writable directories only to pool members (NFSv4, `root_squash`), and members mount them via systemd mount units.
 
-- [ ] **T16.7 Node.js app instances**
+- [ ] **LB7 Node.js app instances**
   `apps.instances` count across allowed app nodes. Rolling deploys go one instance at a time with health gates, and a failure stops the rollout. The UI warns that apps must be stateless when instances > 1.
 
-- [ ] **T16.8 UI**
+- [ ] **LB8 UI**
   Admin → Load balancing: pools, members (with state, requests and latency), drain and enable. Site and app settings get a "Load balancing" tab: pool, write routing, shared storage, instances.
 
-- [ ] **T16.9 E2E**
+- [ ] **LB9 E2E**
   Main server plus 2 web nodes plus 1 lb node, with a WordPress site load-balanced. Cover:
   - an admin edit on the primary appears on the replicas within 5 s
   - logins persist across servers (Redis sessions)
@@ -728,6 +737,10 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+- (from T16.3 review) P3: Slow nodes can stretch a fleet heartbeat sweep beyond 15 seconds. Preserve the monitoring cadence as the number of unreachable nodes grows.
+- (from T16.3 review) P3: Hide interactive join tokens with the existing secret prompt. (resolved in T16.3)
+- (from T16.3 review) P3: Separate invalid enrollment quotas from issued-token quotas to protect installers behind shared NAT. (resolved in T16.3)
+- (from T16.3 review) P3: Replace the copyable `curl | sudo bash` command with a snippet that verifies the signed checksum manifest and installer SHA-256 before running the installer. (already resolved in T16.3)
 - (from T9.4 VM run) P3: `uninstall.sh --purge --purge-config` leaves /root/lpanel-credentials.txt (admin credentials written by the installer); a full purge should delete it, and the default uninstall should mention it. (resolved in T9.3)
 - (from final integration) P3: an intermittent Rust test failure was seen twice during merges (passed on rerun, test not named in the log). H6a passed the full suite in standard, serial, and shuffled runs. (deferred: diagnosis requires a run or log that identifies the failing test)
 - (from T14.6b review) P3: Laravel update staging copied unrelated uploads under a 256 MiB per-file limit. The update now stages only its dependencies, cache and PHP entrypoints. (resolved in T14.6b)
@@ -964,7 +977,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T14.2 review, resolved in T14.2) P3 — Scheduled jobs log failures when collected during the batch and at its end.
 - (from T14.2 review, resolved in T14.2) P3 — Forced account deletion removes the account’s app manifests.
 - (from T14.2 review) P3 — When `site.create` reuses a retained quick-app tree with a narrowed document root, return the resolved root used by the nginx vhost. Creation and idempotent replay report the root used to render the vhost. (resolved in H6a) (resolved in H6b)
-- (from T14.3 review, for T16.3) P3 — Verify a fresh load-balanced WordPress install against the private MariaDB listener and node-specific grants. (deferred: T16.3 owns the listener and grants)
+- (from T14.3 review, for LB3) P3 — Verify a fresh load-balanced WordPress install against the private MariaDB listener and node-specific grants. (deferred: LB3 owns the listener and grants)
 - (from T14.3 review) P3 — Rolling back to an agent with the previous strict manifest decoder can block account deletion because it rejects the WordPress manifest field. (deferred: choose supported rollback targets and whether to migrate deployed manifests or reject incompatible downgrades before activation)
 - (from T14.5 review) P3 — Repeated fresh Joomla installs share GitHub's unauthenticated API quota for release metadata. Fetch metadata and archives under the isolated vendor-download identity, cache the exact asset's SHA-256 after verification, and check every downloaded archive against it. (resolved in H6b)
 - (from T14.5 review) **P3 — Deletion after a panel rollback can orphan Joomla receipts.** An older agent deletes the JSON manifest and skips the `.joomla` sidecar. Startup now reclaims those sidecars after checking under the configuration lock that their manifests are absent. (resolved in H6b)
@@ -1013,3 +1026,7 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - (from T15.1 author site review) P3 — An unrelated container removal between listing and inspection can make `lpanel doctor` fail the author isolation check. (deferred to a diagnostics follow-up)
 - (from T15.2 review) P3 — Support an nginx `user` directive in a top-level include during the dedicated worker switch. The main-file rewrite can introduce a duplicate, which nginx validation rejects before the switch can commit.
 - (from T15.2 review) P3 — Restrict committed author schema finalization to update runs. Status checks leave the journal and schema maintenance fence in place. (resolved in T15.2)
+- (from T16.2 PHP versions manager review) P3 — After an API restart, reconcile interrupted PHP jobs against the host outcome. A detached agent operation can finish successfully after its API job has been marked failed.
+- (from T16.2 PHP versions manager review) P3 — With no saved default, align the catalog's displayed default with the active PHP-FPM version selected for the first site.
+- (from T16.2 PHP versions manager review) P3 — Let PHP package operations verify the dpkg inventory on hosts where it exceeds the command output limit. (Resolved in T16.2 with a larger inventory-specific capture limit and a stubbed large-host test.)
+- (from T16.2 PHP versions manager review) P3 — With no saved Lpanel default, phpMyAdmin discovery can select a compatible CLI-only PHP version after its FPM package is removed. Consider another compatible installed FPM version in this case.

@@ -27,6 +27,7 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
   const [accounts, sites] = await Promise.all([api.accounts(signal), api.sites(signal)])
   return { accounts, sites }
 }, 'Could not load your sites.')
+const php = useResource(api.sitePhpVersions, 'Could not load installed PHP versions.')
 const available = computed(() => data.value?.accounts.filter(
   (account) => account.status === 'active' && account.site_count < account.plan.max_sites,
 ) ?? [])
@@ -36,6 +37,15 @@ const domain = ref('')
 const editing = ref<ClientSchema['SiteView'] | null>(null)
 const installing = ref<ClientSchema['SiteView'] | null>(null)
 const phpVersion = ref('')
+const phpOptions = computed(() => {
+  if (!editing.value) return []
+  return [...new Set([editing.value.php_version, ...(php.data.value?.versions ?? [])])]
+})
+
+function refreshSites() {
+  void refresh()
+  void php.refresh()
+}
 
 function closeInstaller() {
   installing.value = null
@@ -98,7 +108,7 @@ function remove(site: ClientSchema['SiteView']) {
 <template>
   <section aria-labelledby="sites-title">
     <PageHeader title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
-      <button class="primary" type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+      <button class="primary" type="button" :disabled="pending || busy" @click="refreshSites">Refresh</button>
     </PageHeader>
     <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">
@@ -123,10 +133,17 @@ function remove(site: ClientSchema['SiteView']) {
         <p>This changes the PHP-FPM version for every site on the account.</p>
         <fieldset :disabled="busy">
           <label class="field">Installed PHP version
-            <input v-model.trim="phpVersion" required pattern="[0-9]+\.[0-9]+" maxlength="255" placeholder="8.3">
+            <select v-model="phpVersion" :disabled="php.pending.value || !!php.error.value" required>
+              <option v-for="version in phpOptions" :key="version" :value="version">
+                {{ version }}{{ version === php.data.value?.default_version ? ' (default)' : '' }}
+              </option>
+            </select>
           </label>
+          <small v-if="php.error.value">{{ php.error.value }}
+            <button type="button" @click="php.refresh">Retry</button>
+          </small>
           <div class="actions">
-            <button class="primary" type="submit" :disabled="phpVersion === editing.php_version">Save PHP version</button>
+            <button class="primary" type="submit" :disabled="php.pending.value || !!php.error.value || phpVersion === editing.php_version">Save PHP version</button>
             <button type="button" @click="editing = null">Cancel</button>
           </div>
         </fieldset>

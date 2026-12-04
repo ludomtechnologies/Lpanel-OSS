@@ -41,7 +41,7 @@ def record_request(
         audit(db, action, target, user_id=actor_id, ip=ip, details=details)
 
 
-@router.get("/system/info")
+@router.get("/system/info", response_model_exclude_unset=True)
 async def system_info(agent: Agent) -> system.SystemInfo:
     return await system.call_agent(agent, "system.info", system.SystemInfo)
 

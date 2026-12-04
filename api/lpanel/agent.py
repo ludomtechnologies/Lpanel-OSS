@@ -23,6 +23,9 @@ _OPERATION_TIMEOUTS = {
     "account.delete": 180.0,
     "site.delete": 180.0,
     "site.set_php": 180.0,
+    "php.enable_source": 610.0,
+    "php.install": 610.0,
+    "php.remove": 610.0,
 }
 _LARAVEL_INSTALL_TIMEOUT = 515.0
 _LARAVEL_UPDATE_TIMEOUT = 620.0

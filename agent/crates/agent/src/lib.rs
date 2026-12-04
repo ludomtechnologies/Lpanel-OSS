@@ -10,6 +10,7 @@ pub use database::{
 pub mod fs_root;
 mod license;
 mod operations;
+mod php_versions;
 mod phpmyadmin;
 mod pki;
 mod rebuild;
@@ -198,6 +199,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "site.delete"
         | "site.set_php"
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
         "system.rebuild"
             if request
                 .params
@@ -210,7 +212,8 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         _ => REQUEST_TIMEOUT,
     };
     let deadline = deadline + (timeout - REQUEST_TIMEOUT);
-    let result = match OPERATIONS.iter().find(|(name, _)| *name == request.op) {
+    let operation = OPERATIONS.iter().find(|(name, _)| *name == request.op);
+    let result = match operation {
         Some(_) if expired => Err(ResponseError::new(ErrorCode::Internal, "request timed out")),
         // Operations enforce their deadline and finish any required rollback
         // before returning. Dropping the operation here could race that rollback.
@@ -220,8 +223,49 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
 
     match result {
         Ok(value) => Response::success(request.id, value),
-        Err(error) => Response::failure(Some(request.id), error),
+        Err(error) => operation_failed(
+            operation.map_or("unknown", |(name, _)| name),
+            request.id,
+            error,
+        ),
     }
+}
+
+fn log_operation_failure(operation: &str, error: &ResponseError) {
+    const MESSAGE: &str = "agent operation failed";
+    static CALLSITE: tracing::callsite::DefaultCallsite =
+        tracing::callsite::DefaultCallsite::new(&METADATA);
+    static METADATA: tracing::Metadata<'static> = tracing::metadata! {
+        name: MESSAGE,
+        target: module_path!(),
+        level: tracing::Level::WARN,
+        fields: &["message", "operation", "code", "reason"],
+        callsite: &CALLSITE,
+        kind: tracing::metadata::Kind::EVENT,
+    };
+
+    if tracing::Level::WARN > tracing::level_filters::STATIC_MAX_LEVEL {
+        return;
+    }
+    CALLSITE.register();
+    // Check the active dispatcher directly. Registration on a thread without
+    // a subscriber can cache disabled interest for other threads.
+    tracing::dispatcher::get_default(|dispatcher| {
+        if dispatcher.enabled(&METADATA) {
+            // Request fields and subprocess output can contain credentials.
+            let code = error.code.as_str();
+            let reason = tracing::field::debug(&error.message);
+            let values: &[Option<&dyn tracing::Value>] =
+                &[Some(&MESSAGE), Some(&operation), Some(&code), Some(&reason)];
+            let fields = METADATA.fields().value_set_all(values);
+            dispatcher.event(&tracing::Event::new(&METADATA, &fields));
+        }
+    });
+}
+
+fn operation_failed(operation: &str, id: String, error: ResponseError) -> Response {
+    log_operation_failure(operation, &error);
+    Response::failure(Some(id), error)
 }
 
 #[cfg(test)]
@@ -313,13 +357,14 @@ async fn serve_appinstall(
     ops: &Operations,
     deadline: Instant,
 ) -> io::Result<()> {
+    const OPERATION: &str = "appinstall.run";
     let Request { id, params, .. } = request;
     let input = validate::appinstall_params(params, &ops.fs.system_path("/etc/passwd"), |name| {
         std::env::var(name)
     });
     let input = match input {
         Ok(input) => input,
-        Err(error) => return write_frame(write, &Response::failure(Some(id), error)).await,
+        Err(error) => return write_frame(write, &operation_failed(OPERATION, id, error)).await,
     };
     // A separate bounded stdin frame keeps the password out of the JSON.
     let mut bytes = Zeroizing::new(Vec::new());
@@ -343,19 +388,22 @@ async fn serve_appinstall(
     };
     let password = match password {
         Ok(password) => password,
-        Err(error) => return write_frame(write, &Response::failure(Some(id), error)).await,
+        Err(error) => return write_frame(write, &operation_failed(OPERATION, id, error)).await,
     };
     drop(bytes);
 
     let (events, mut incoming) = mpsc::unbounded_channel();
-    let worker = tokio::spawn(appinstall::run(
-        ops.clone(),
-        input,
-        password,
-        move |step, kind| {
+    let ops = ops.clone();
+    let worker = tokio::spawn(async move {
+        let result = appinstall::run(ops, input, password, move |step, kind| {
             let _ = events.send((step, kind));
-        },
-    ));
+        })
+        .await;
+        if let Err(error) = &result {
+            log_operation_failure(OPERATION, error);
+        }
+        result
+    });
     // Dropping the socket's waiter leaves the install worker running.
     while let Some((step, kind)) = incoming.recv().await {
         write_frame(
@@ -372,8 +420,9 @@ async fn serve_appinstall(
     let response = match worker.await {
         Ok(Ok(result)) => Response::success(id, result),
         Ok(Err(error)) => Response::failure(Some(id), error),
-        Err(_) => Response::failure(
-            Some(id),
+        Err(_) => operation_failed(
+            OPERATION,
+            id,
             ResponseError::new(ErrorCode::Internal, "quick app install interrupted"),
         ),
     };

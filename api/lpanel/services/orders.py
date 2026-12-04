@@ -1099,7 +1099,7 @@ def _provision(
                 )
                 if not info.php_versions:
                     raise OrderConflict("No PHP-FPM version is installed.")
-                php = max(
+                php = info.php_default or max(
                     info.php_versions,
                     key=lambda version: tuple(map(int, version.split("."))),
                 )

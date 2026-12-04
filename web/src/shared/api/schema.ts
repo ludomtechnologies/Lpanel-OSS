@@ -366,6 +366,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Servers */
+        get: operations["list_servers_api_admin_nodes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/nodes/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Server */
+        delete: operations["remove_server_api_admin_nodes__node_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/nodes/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Token */
+        post: operations["create_token_api_admin_nodes_tokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/orders": {
         parameters: {
             query?: never;
@@ -692,6 +743,24 @@ export interface paths {
         put?: never;
         /** Restart Service */
         post: operations["restart_service_api_admin_system_services__service__restart_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/php-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Php Versions */
+        get: operations["get_php_versions_api_admin_tools_php_versions_get"];
+        put?: never;
+        /** Manage Php Version */
+        post: operations["manage_php_version_api_admin_tools_php_versions_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1381,6 +1450,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/php-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Php Versions */
+        get: operations["site_php_versions_api_client_sites_php_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/upgrade-options": {
         parameters: {
             query?: never;
@@ -1407,6 +1493,40 @@ export interface paths {
         };
         /** Health */
         get: operations["health_api_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/nodes/join": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Join */
+        post: operations["join_api_nodes_join_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/nodes/join/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Join Status */
+        get: operations["join_status_api_nodes_join_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2305,6 +2425,142 @@ export interface components {
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed" | "needs_attention";
         };
+        /** NodeDirectory */
+        NodeDirectory: {
+            /** Documentation Url */
+            documentation_url: string | null;
+            /** Items */
+            items: components["schemas"]["NodeView"][];
+        };
+        /** NodeJoined */
+        NodeJoined: {
+            /** Ca Cert Pem */
+            ca_cert_pem: string;
+            /** Heartbeat Interval */
+            heartbeat_interval: number;
+            /** Install Secret */
+            install_secret: string;
+            /** Node Cert Pem */
+            node_cert_pem: string;
+            /** Node Id */
+            node_id: string;
+            /** Panel Source Ips */
+            panel_source_ips: string[];
+            /** Proxy Source Ips */
+            proxy_source_ips: string[];
+            /**
+             * Web Stack
+             * @enum {string}
+             */
+            web_stack: "fpm" | "ols";
+        };
+        /** NodeJoinRequest */
+        NodeJoinRequest: {
+            /**
+             * Address
+             * Format: ipv4
+             */
+            address: string;
+            /**
+             * Arch
+             * @enum {string}
+             */
+            arch: "amd64" | "arm64";
+            /** Cpus */
+            cpus: number;
+            /** Csr Pem */
+            csr_pem: string;
+            /** Hostname */
+            hostname: string;
+            /**
+             * Ingress
+             * @enum {string}
+             */
+            ingress: "via-panel" | "direct";
+            /** Memory Mb */
+            memory_mb: number;
+            /** Name */
+            name: string;
+            /**
+             * Network
+             * @enum {string}
+             */
+            network: "private" | "public";
+            /** Os */
+            os: string;
+            /**
+             * Port
+             * @constant
+             */
+            port: 7443;
+            /** Private Ips */
+            private_ips: string[];
+            /**
+             * Proxy Port
+             * @constant
+             */
+            proxy_port: 8088;
+            /** Public Ip */
+            public_ip: string | "";
+            /**
+             * Token
+             * Format: password
+             */
+            token: string;
+            /** Types */
+            types: ("app" | "web" | "lb")[];
+            /** Version */
+            version: string;
+        };
+        /** NodeJoinStatus */
+        NodeJoinStatus: {
+            /** Last Error */
+            last_error: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "online" | "unreachable";
+        };
+        /** NodeTokenView */
+        NodeTokenView: {
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Install Command */
+            install_command: string;
+            /** Token */
+            token: string;
+        };
+        /** NodeView */
+        NodeView: {
+            /** Address */
+            address: string;
+            /** Id */
+            id: string;
+            /** Last Seen At */
+            last_seen_at: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Network
+             * @enum {string}
+             */
+            network: "private" | "public";
+            /** Port */
+            port: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "online" | "degraded" | "offline";
+            /** Types */
+            types: ("app" | "web" | "lb")[];
+            /** Version */
+            version: string;
+        };
         /** OrderApproval */
         OrderApproval: {
             /** Admin Note */
@@ -2409,6 +2665,16 @@ export interface components {
              */
             token: string;
         };
+        /** PhpChangeAccepted */
+        PhpChangeAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** PhpChangeRequest */
+        PhpChangeRequest: {
+            /** Change */
+            change: components["schemas"]["PhpRepositoryChange"] | components["schemas"]["PhpVersionChange"];
+        };
         /** PhpMyAdminLaunch */
         PhpMyAdminLaunch: {
             /** Token */
@@ -2447,6 +2713,48 @@ export interface components {
         PhpMyAdminUpdateRequest: {
             /** Version */
             version: string;
+        };
+        /** PhpRepositoryChange */
+        PhpRepositoryChange: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "enable_source";
+        };
+        /** PhpVersionChange */
+        PhpVersionChange: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "install" | "remove" | "set_default";
+            /** Version */
+            version: string;
+        };
+        /** PhpVersionOffer */
+        PhpVersionOffer: {
+            /** Distribution */
+            distribution: boolean;
+            /** Installed */
+            installed: boolean;
+            /** Third Party */
+            third_party: boolean;
+            /** Version */
+            version: string;
+        };
+        /** PhpVersionsView */
+        PhpVersionsView: {
+            /** Default Version */
+            default_version: string | null;
+            /** Os */
+            os: string | null;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Third Party Enabled */
+            third_party_enabled: boolean;
+            /** Versions */
+            versions: components["schemas"]["PhpVersionOffer"][];
         };
         /** PlanCreate */
         PlanCreate: {
@@ -2764,9 +3072,9 @@ export interface components {
             domain: string;
             /**
              * Php Version
-             * @description PHP-FPM version shared by every site on the account.
+             * @description Defaults to the account's pool or the server default.
              */
-            php_version: string;
+            php_version?: string | null;
         };
         /** SitePhp */
         SitePhp: {
@@ -2775,6 +3083,13 @@ export interface components {
              * @description PHP-FPM version shared by every site on the account.
              */
             php_version: string;
+        };
+        /** SitePhpVersions */
+        SitePhpVersions: {
+            /** Default Version */
+            default_version: string | null;
+            /** Versions */
+            versions: string[];
         };
         /** SiteSettingsInput */
         SiteSettingsInput: {
@@ -2856,6 +3171,8 @@ export interface components {
                 number
             ] | null;
             memory: components["schemas"]["Capacity"] | null;
+            /** Php Default */
+            php_default?: string | null;
             /** Php Versions */
             php_versions: string[] | null;
             /** Uptime Seconds */
@@ -3732,6 +4049,75 @@ export interface operations {
             };
         };
     };
+    list_servers_api_admin_nodes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeDirectory"];
+                };
+            };
+        };
+    };
+    remove_server_api_admin_nodes__node_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_token_api_admin_nodes_tokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeTokenView"];
+                };
+            };
+        };
+    };
     list_orders_api_admin_orders_get: {
         parameters: {
             query?: {
@@ -4546,6 +4932,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ServiceRestart"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_php_versions_api_admin_tools_php_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpVersionsView"];
+                };
+            };
+        };
+    };
+    manage_php_version_api_admin_tools_php_versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PhpChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpChangeAccepted"];
                 };
             };
             /** @description Validation Error */
@@ -5916,6 +6355,26 @@ export interface operations {
             };
         };
     };
+    site_php_versions_api_client_sites_php_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SitePhpVersions"];
+                };
+            };
+        };
+    };
     upgrade_options_api_client_upgrade_options_get: {
         parameters: {
             query?: never;
@@ -5954,6 +6413,59 @@ export interface operations {
                     "application/json": {
                         [key: string]: string;
                     };
+                };
+            };
+        };
+    };
+    join_api_nodes_join_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeJoinRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeJoined"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    join_status_api_nodes_join_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeJoinStatus"];
                 };
             };
         };

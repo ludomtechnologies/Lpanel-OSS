@@ -1,9 +1,8 @@
 use std::{fs, io};
 
-use lpanel_proto::validate;
 use serde_json::{Value, json};
 
-use crate::fs_root::FsRoot;
+use crate::{fs_root::FsRoot, php_versions};
 
 pub(crate) const PHP_ROOT: &str = "/etc/php";
 
@@ -16,7 +15,10 @@ pub(crate) fn collect(fs: &FsRoot) -> Value {
     let load = read(fs, "/proc/loadavg").ok();
     let memory = read(fs, "/proc/meminfo").ok();
     let disk = fs.root_disk_space().ok();
-    let php_versions = validate::installed_php_versions(&fs.system_path(PHP_ROOT)).ok();
+    let php_versions = php_versions::installed(fs).ok();
+    let php_default = php_versions
+        .as_ref()
+        .and_then(|versions| php_versions::default_version(fs, versions).ok().flatten());
     let version = match read(fs, "/opt/lpanel/current/VERSION") {
         Ok(version) => Some(version.trim_end_matches('\n').to_owned()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some("dev".to_owned()),
@@ -31,6 +33,7 @@ pub(crate) fn collect(fs: &FsRoot) -> Value {
         "memory": memory.as_deref().and_then(memory_usage),
         "disk": disk.map(|(total, available)| capacity(total, available)),
         "php_versions": php_versions,
+        "php_default": php_default,
         "version": version,
     })
 }

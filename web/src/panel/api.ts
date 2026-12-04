@@ -28,6 +28,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },
+    async sitePhpVersions(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/php-versions', { signal }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

@@ -15,20 +15,23 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelIngress
-from lpanel.routers import admin, auth, client, public
+from lpanel.routers import admin, auth, client, nodes, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import (
     appinstall,
     database_quota,
     mailer,
+    node_health,
     orders,
+    php_versions,
     phpmyadmin,
     ssl,
     wordpress,
 )
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.nodes import JoinAdmission
 from lpanel.services.phpmyadmin import LaunchLimiter
 
 JOB_SHUTDOWN_GRACE = 5.0
@@ -47,6 +50,7 @@ def create_app(
     agent = AgentClient(settings.agent_socket)
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
     licensing = LicenseService(settings, engine, agent)
+    node_joins = JoinAdmission()
     wordpress_job = partial(wordpress.run_job, engine, agent)
     handlers: dict[str, JobHandler] = {
         ssl.ISSUE: partial(ssl.issue, agent, engine),
@@ -55,6 +59,9 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        php_versions.MANAGE: partial(
+            php_versions.run_job, agent, engine, database_path
+        ),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         appinstall.INSTALL: partial(
@@ -72,6 +79,8 @@ def create_app(
         if settings.maintenance:
             yield
             return
+        if database_path.is_file():
+            await node_joins.load(engine)
         stop = asyncio.Event()
         worker = asyncio.create_task(
             run_worker(
@@ -79,7 +88,11 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
-                dedicated_workers={wordpress.UPDATE: 4, appinstall.INSTALL: 1},
+                dedicated_workers={
+                    wordpress.UPDATE: 4,
+                    appinstall.INSTALL: 1,
+                    php_versions.MANAGE: 1,
+                },
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
@@ -106,6 +119,7 @@ def create_app(
         quota_worker = asyncio.create_task(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
+        node_worker = asyncio.create_task(node_health.run(engine, settings, stop))
         try:
             yield
         finally:
@@ -128,6 +142,7 @@ def create_app(
                     app_password_cleanup,
                     phpmyadmin_schedule,
                     quota_worker,
+                    node_worker,
                 )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
@@ -135,11 +150,13 @@ def create_app(
     app.state.agent = agent
     app.state.db = engine
     app.state.license = licensing
+    app.state.node_joins = node_joins
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
     app.include_router(public.router)
+    app.include_router(nodes.router)
     app.include_router(phpmyadmin_routes.router)
 
     @app.middleware("http")
@@ -161,6 +178,7 @@ def create_app(
                 "/api/client/",
                 "/api/public/",
                 "/api/internal/phpmyadmin/",
+                "/api/nodes/",
             )
         ):
             response.headers["Cache-Control"] = "no-store"
