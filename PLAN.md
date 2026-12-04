@@ -624,42 +624,42 @@ Each task takes the open items under "## Follow-ups" (not marked resolved, verif
 - [ ] **T15.3 Additional PHP web servers on OpenLiteSpeed**
   Web-type nodes whose join response says `web_stack: ols` get the same config through `lpanel-node`.
 
-## M16 — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
+## MLB — Load balancing (v1.2) *(read `docs/LOAD-BALANCING.md`)*
 
-- [ ] **T16.1 Pools (API and data)**
+- [ ] **LB1 Pools (API and data)**
   CRUD for pools, members and per-site/per-app load-balancing settings, following the data model. Validation: web pools only contain the main server and `web` nodes, all with the same `LPANEL_WEB_STACK` and PHP versions; app pools only contain `app` nodes. A plan can allow or deny load balancing and set the maximum instances.
 
-- [x] **T16.2 File sync (primary → replicas)**
+- [ ] **LB2 File sync (primary → replicas)**
   - Agent op `sync.authorize`: on each web node, install an SSH key for root restricted with `from="<panel IPs>"`, `command="rrsync /home"` and `restrict`.
   - Panel agent: an inotify watcher per load-balanced site with a 2 s debounce. Pushes use `rsync -aHAX --delete --exclude-from=<site excludes>`, plus a full sync every 10 minutes and on demand.
   - Lag and errors show per replica, and a replica more than 60 s behind is taken out of rotation.
 
-- [ ] **T16.3 Database and Redis for replicas**
+- [ ] **LB3 Database and Redis for replicas**
   - On the main server, MariaDB listens on its private IP too, with TLS using the panel CA. Database users for load-balanced sites get `@'<web node IP>'` grants.
   - Redis is installed when the first web pool is created, bound to the private IP, with a password from `secrets.env`.
   - The main server's firewall opens 3306 and 6379 to pool members only (nftables table `inet lpanel_main`, managed by the agent).
   - Site PHP config gets `session.save_handler=redis`.
 
-- [ ] **T16.4 Load balancer rendering**
+- [ ] **LB4 Load balancer rendering**
   - Upstreams per pool, using `https://<member>:8088` with `proxy_ssl_verify` against the panel CA, the algorithm and weights, and `max_fails=3 fail_timeout=10s`.
   - Server blocks per load-balanced domain, with write-routing locations that send to the primary.
   - Rendered on the main server (agent) or on `lb` nodes (`proxy.render_lb`).
   - Heartbeat-driven removal and re-adding of members within one cycle, and drain mode.
   - `node.set_trusted_ips` updates `LPANEL_PROXY_SOURCE_IPS` on every member when load balancers change.
 
-- [ ] **T16.5 Certificates for load-balanced domains**
+- [ ] **LB5 Certificates for load-balanced domains**
   Every load balancer forwards `/.well-known/acme-challenge/` to the panel. The panel issues and renews the certificates and pushes them to all load balancers (`tls.install`, key 0600). Reload only after `nginx -t`.
 
-- [ ] **T16.6 Write routing and shared storage**
+- [ ] **LB6 Write routing and shared storage**
   Presets for WordPress, Joomla and Laravel, plus custom paths and methods. Optional NFS shared storage: the main server exports the site's writable directories only to pool members (NFSv4, `root_squash`), and members mount them via systemd mount units.
 
-- [ ] **T16.7 Node.js app instances**
+- [ ] **LB7 Node.js app instances**
   `apps.instances` count across allowed app nodes. Rolling deploys go one instance at a time with health gates, and a failure stops the rollout. The UI warns that apps must be stateless when instances > 1.
 
-- [ ] **T16.8 UI**
+- [ ] **LB8 UI**
   Admin → Load balancing: pools, members (with state, requests and latency), drain and enable. Site and app settings get a "Load balancing" tab: pool, write routing, shared storage, instances.
 
-- [ ] **T16.9 E2E**
+- [ ] **LB9 E2E**
   Main server plus 2 web nodes plus 1 lb node, with a WordPress site load-balanced. Cover:
   - an admin edit on the primary appears on the replicas within 5 s
   - logins persist across servers (Redis sessions)
