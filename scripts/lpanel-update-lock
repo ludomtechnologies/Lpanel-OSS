@@ -21,7 +21,11 @@ lock_cohost_deployment() {
   local account_config="$1" lock="$1/.lpanel-update.lock" mode="${2:-}"
   [[ -d "$account_config" ]] && private_state_dir "$account_config" && [[ ! -L "$lock" ]] || return 1
   if [[ "$mode" != inherit || ! /proc/self/fd/6 -ef "$lock" ]]; then
-    (umask 077; : >>"$lock") && exec 6<>"$lock" || return 1
+    if [[ "$mode" == read ]]; then
+      [[ -f "$lock" ]] && exec 6<"$lock" || return 1
+    else
+      (umask 077; : >>"$lock") && exec 6<>"$lock" || return 1
+    fi
   fi
   if [[ "$mode" == wait ]]; then flock -x 6; else flock -xn 6; fi
 }

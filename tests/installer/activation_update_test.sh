@@ -98,6 +98,7 @@ STUB
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/nginx/|$test_root/etc/nginx/|g" \
       -e "s|/run/lpanel-nginx|$test_root/run/lpanel-nginx|g" \
+      -e "s|^NGINX_ACCOUNT_DIR=.*|NGINX_ACCOUNT_DIR=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/var/log/nginx|$test_root/nginx-log|g" \
       -e "s|/var/lib/lpanel/|$test_root/var/lpanel/|g" \
@@ -199,6 +200,10 @@ STUB
 cat >"$test_root/bin/getent" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
+  '-s files passwd lpanel-nginx')
+    [[ -f "$ACTIVATION_TEST_ROOT/worker-created" ]] || exit 2
+    printf 'lpanel-nginx:x:1977:33::/nonexistent:/usr/sbin/nologin\n' ;;
+  'group www-data') printf 'www-data:x:33:\n' ;;
   'group lpanel-proxy') [[ -f "$ACTIVATION_TEST_ROOT/proxy-group" ]] ;;
   '-s files group lpanel-pma') [[ -f "$ACTIVATION_TEST_ROOT/pma-group" ]] ;;
   *) exit 1 ;;
@@ -218,19 +223,32 @@ STUB
 cat >"$test_root/bin/id" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '-nG www-data' ]]
+[[ "$*" == '-nG lpanel-nginx' ]]
 if [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]; then
   printf 'www-data lpanel-proxy\n'
 else
   printf 'www-data\n'
 fi
 STUB
+cat >"$test_root/bin/useradd" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '--system --no-create-home --gid www-data --home-dir /nonexistent --shell /usr/sbin/nologin lpanel-nginx' ]]
+touch "$ACTIVATION_TEST_ROOT/worker-created" "$ACTIVATION_TEST_ROOT/etc/group"
+STUB
 cat >"$test_root/bin/usermod" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == '-a -G lpanel-proxy www-data' && -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
-[[ ! -e "$ACTIVATION_TEST_ROOT/proxy-member" ]]
+[[ "$*" == '-a -G lpanel-proxy lpanel-nginx' && -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
+journal="$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions/system-nginx.restart"
+[[ ! -e "$ACTIVATION_TEST_ROOT/proxy-member" && "$(<"$journal/proxy-membership")" == absent ]]
 touch "$ACTIVATION_TEST_ROOT/proxy-member"
+STUB
+cat >"$test_root/bin/gpasswd" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == '-d lpanel-nginx lpanel-proxy' ]]
+rm "$ACTIVATION_TEST_ROOT/proxy-member"
 STUB
 cat >"$test_root/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
@@ -330,7 +348,7 @@ case "$*" in
               fi
             fi
             grep -Fxq 'SupplementaryGroups=lpanel-proxy' "$file"
-            [[ -f "$ACTIVATION_TEST_ROOT/proxy-member" ]]
+            [[ -f "$ACTIVATION_TEST_ROOT/proxy-group" ]]
             if grep -Fxq 'Sockets=lpanel-phpmyadmin-exchange.socket' "$file"; then
               [[ -f "$ACTIVATION_TEST_ROOT/pma-group" ]]
               [[ -f "$ACTIVATION_TEST_ROOT/systemd/lpanel-phpmyadmin-exchange.socket" ]]
@@ -759,6 +777,8 @@ grep -Fxq 'Wants=mariadb.service lpanel-phpmyadmin-storage.service' "$test_root/
   "$test_root/usr/local/sbin/lpanel-system" recover-nginx --boot 8<&-
 ) 8<"$state/transactions"
 grep -Fxq 'worker_shutdown_timeout 30s;' "$test_root/etc/nginx/nginx.conf"
+grep -Fxq 'user lpanel-nginx www-data;' "$test_root/etc/nginx/nginx.conf"
+[[ -f "$test_root/proxy-member" && ! -e "$state/transactions/system-nginx.restart" ]]
 cmp "$test_root/etc/nginx/lpanel/nginx-probe.conf" "$test_root/served-probe"
 
 sites="$test_root/etc/nginx/lpanel/sites"

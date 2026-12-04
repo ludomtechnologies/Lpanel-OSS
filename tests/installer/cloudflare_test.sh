@@ -197,6 +197,8 @@ NGINX_MAIN_CONFIG="$test_tmp/nginx.conf"
 NGINX_PROBE_CONFIG="$test_tmp/nginx-probe.conf"
 NGINX_PROBE_DIR="$test_tmp/run/lpanel-nginx"
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
+ensure_nginx_worker() { :; }
+nginx_worker_proxy_membership() { printf 'present\n'; }
 nginx_journal="$NGINX_RENDER_JOURNAL"
 ACME_ROOT="$test_tmp/acme-fs/var/lib/lpanel-acme"; LE="$test_tmp/letsencrypt/live"
 panel_state="${ACME_ROOT%/*}/lpanel"
@@ -330,6 +332,7 @@ systemctl() {
     start|restart)
       cmd_recover_nginx_boot 7<&- 8<&- || return 1
       NGINX_ACTIVE=1
+      cp "$NGINX_MAIN_CONFIG" "$test_tmp/served-main"
       if [[ -f "$NGINX_PROBE_CONFIG" ]]; then
         cp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe"
       else
@@ -1042,7 +1045,8 @@ if command -v setfacl >/dev/null; then
 fi
 main_metadata="$(stat -c '%u:%g:%a' "$NGINX_MAIN_CONFIG")"
 python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "user.lpanel-test", b"nginx metadata")' "$NGINX_MAIN_CONFIG"
-sed 's/^  60s;/  30s;/' "$NGINX_MAIN_CONFIG" >"$test_tmp/expected-nginx.conf"
+sed 's/^  60s;/  30s;/' "$NGINX_MAIN_CONFIG" |
+  nginx_config_tokens panel-worker >"$test_tmp/expected-nginx.conf"
 NAMESPACE_MODE=bind-denied
 : >"$test_tmp/services"
 cmd_render
@@ -1102,7 +1106,8 @@ for phase in apply commit; do
 done
 NAMESPACE_MODE=isolated
 # The isolated-candidate stub expects a single-line timeout directive.
-nginx_config_tokens shutdown-timeout <"$test_tmp/original-nginx.conf" >"$NGINX_MAIN_CONFIG"
+nginx_config_tokens shutdown-timeout <"$test_tmp/original-nginx.conf" |
+  nginx_config_tokens panel-worker >"$NGINX_MAIN_CONFIG"
 
 # An unexpected log-directory symlink blocks render before nginx and is left alone.
 mv "$NGINX_LOG_DIR/domains" "$NGINX_LOG_DIR/old-domains"
@@ -1250,9 +1255,102 @@ fi
 cmp "$test_tmp/original-custom" "$renewals/custom.conf"
 cmp "$test_tmp/original-broken" "$renewals/broken.conf"
 
-# Author ingress and its domain reservation are committed together. A panel
-# restart failure must restore the previous file and remove the new vhost.
+# The panel worker migration owns its group grant and rolls back without the
+# co-host lock or a healthy author deployment.
 (
+  NGINX_ACCOUNT_DIR="$test_tmp/accounts"
+  mkdir "$NGINX_ACCOUNT_DIR"
+  touch "$NGINX_ACCOUNT_DIR/"{group,gshadow}
+  getent() {
+    case "$*" in
+      '-s files passwd lpanel-nginx')
+        [[ -e "$test_tmp/worker-created" ]] || return 2
+        printf 'lpanel-nginx:x:1977:33::/nonexistent:/usr/sbin/nologin\n' ;;
+      'group www-data') printf 'www-data:x:33:\n' ;;
+      '-s files gshadow lpanel-proxy')
+        if [[ -e "$test_tmp/proxy-shadow-member" ]]; then
+          printf 'lpanel-proxy:!::lpanel-nginx\n'
+        else
+          printf 'lpanel-proxy:!::\n'
+        fi ;;
+      *) return 2 ;;
+    esac
+  }
+  # shellcheck disable=SC1090
+  source <(sed -n '/^ensure_nginx_worker() {/,/^}/p; /^nginx_worker_proxy_membership() {/,/^}/p' "$ROOT/scripts/lpanel-system")
+  id() {
+    [[ "$*" == '-nG lpanel-nginx' ]] || return 1
+    if [[ -e "$test_tmp/proxy-member" ]]; then printf 'www-data lpanel-proxy\n'
+    else printf 'www-data\n'; fi
+  }
+  useradd() {
+    [[ "$*" == '--system --no-create-home --gid www-data --home-dir /nonexistent --shell /usr/sbin/nologin lpanel-nginx' ]] &&
+      assert_config_locked && touch "$test_tmp/worker-created"
+  }
+  usermod() {
+    [[ "$*" == '-a -G lpanel-proxy lpanel-nginx' && "$(<"$nginx_journal/proxy-membership")" == absent ]] &&
+      assert_config_locked || return 1
+    touch "$test_tmp/proxy-shadow-member" || return 1
+    if [[ "${interrupt_proxy_grant:-0}" == 1 ]]; then kill -KILL "$BASHPID"; fi
+    touch "$test_tmp/proxy-member"
+  }
+  gpasswd() {
+    [[ "$*" == '-d lpanel-nginx lpanel-proxy' ]] && assert_config_locked || return 1
+    cmp "$test_tmp/legacy-nginx.conf" "$NGINX_MAIN_CONFIG" || return 1
+    if [[ -s "$nginx_journal/service" ]]; then
+      cmp "$test_tmp/legacy-nginx.conf" "$test_tmp/served-main" &&
+        [[ "$NGINX_ACTIVE" == 1 ]] || return 1
+    fi
+    printf 'revoked after restore\n' >>"$test_tmp/proxy-events"
+    if [[ "${proxy_revoke_failure:-0}" == 1 ]]; then
+      printf 'gpasswd: No space left on device\n' >&2
+      return 1
+    fi
+    rm -f "$test_tmp/proxy-"{member,shadow-member}
+  }
+  verify_panel_api() {
+    [[ "$1" == 1.2.3 && -e "$test_tmp/proxy-member" && "${worker_panel_502:-0}" == 0 ]]
+  }
+
+  mkdir -p "$PREFIX/current"
+  printf '1.2.3\n' >"$PREFIX/current/VERSION"
+  sed 's/user lpanel-nginx www-data;/user www-data;/' "$NGINX_MAIN_CONFIG" >"$test_tmp/legacy-nginx.conf"
+  cp "$test_tmp/legacy-nginx.conf" "$NGINX_MAIN_CONFIG"
+  if worker_panel_502=1 proxy_revoke_failure=1 cmd_render >"$test_tmp/worker-failed" 2>&1; then exit 1; fi
+  grep -Fxq 'revoked after restore' "$test_tmp/proxy-events"
+  grep -Fq 'WARNING: retained the lpanel-nginx proxy group grant' "$test_tmp/worker-failed"
+  [[ -s "$AGENT_STATE/nginx-proxy-group.warning" && -e "$test_tmp/proxy-member" && ! -e "$nginx_journal" ]]
+  cmp "$test_tmp/legacy-nginx.conf" "$test_tmp/served-main"
+
+  # A pre-existing grant survives rollback.
+  if worker_panel_502=1 cmd_render; then exit 1; fi
+  [[ -e "$test_tmp/proxy-member" && -e "$test_tmp/proxy-shadow-member" ]]
+  [[ $(wc -l <"$test_tmp/proxy-events") -eq 1 ]]
+  rm "$test_tmp/proxy-"{member,shadow-member}
+
+  # Boot recovers a grant interrupted before the render touched live files.
+  if interrupt_proxy_grant=1 cmd_render; then exit 1; fi
+  [[ "$(<"$nginx_journal/proxy-membership")" == absent && -e "$test_tmp/proxy-shadow-member" ]]
+  [[ ! -e "$test_tmp/proxy-member" && ! -s "$nginx_journal/service" ]]
+  cmd_recover_nginx_boot
+  [[ ! -e "$nginx_journal" && ! -e "$test_tmp/proxy-shadow-member" ]]
+
+  cmd_render
+  grep -Fxq 'user lpanel-nginx www-data;' "$test_tmp/served-main"
+  [[ -f "$test_tmp/worker-created" && -f "$test_tmp/proxy-member" &&
+     ! -e "$nginx_journal" && ! -e "$AGENT_STATE/nginx-proxy-group.warning" ]]
+  cmd_render
+  [[ $(wc -l <"$test_tmp/proxy-events") -eq 2 ]]
+)
+
+# The author install publishes only the author vhost and domain reservation.
+(
+  require_running_nginx_worker() {
+    grep -Fxq 'user lpanel-nginx www-data;' "$NGINX_MAIN_CONFIG"
+  }
+  verify_pending_author_ingress() {
+    assert_config_locked && grep -Fxq "    127.0.0.1 $1;" "$NGINX_DIR/lpanel-author.conf"
+  }
   load_system_config() {
     unset LPANEL_AUTHOR_DOMAIN
     # shellcheck disable=SC1091
@@ -1293,39 +1391,44 @@ cmp "$test_tmp/original-broken" "$renewals/broken.conf"
     printf '%s\n' "$1" >>"$test_tmp/author-ingress-probes"
     [[ "${author_ingress_failure:-0}" == 0 ]]
   }
-  mkdir -p "$PREFIX/current"
-  printf '1.2.3\n' >"$PREFIX/current/VERSION"
   printf '# panel configuration\n' >"$ETC/lpanel.conf"
   cp "$ETC/lpanel.conf" "$test_tmp/original-panel-conf"
+  cp "$NGINX_MAIN_CONFIG" "$test_tmp/before-author-worker.conf"
+  cp -a "$NGINX_DIR" "$test_tmp/before-author-vhosts"
+  cp "$NGINX_PROBE_CONFIG" "$test_tmp/before-author-probe"
   for author_conflict in existing in-flight; do
-    if cmd_render '' '' author.example.test; then exit 1; fi
+    if cmd_render_author author.example.test; then exit 1; fi
     cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
     [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
   done
   unset author_conflict
   touch "$test_tmp/reject-author-panel-restart"
-  if cmd_render '' '' author.example.test; then exit 1; fi
+  if cmd_render_author author.example.test; then exit 1; fi
   cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
+  cmp "$test_tmp/before-author-worker.conf" "$NGINX_MAIN_CONFIG"
   [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
   rm "$test_tmp/reject-author-panel-restart"
 
   : >"$test_tmp/author-agent-probes"
-  if author_agent_failure=1 cmd_render '' '' author.example.test; then exit 1; fi
+  if author_agent_failure=1 cmd_render_author author.example.test; then exit 1; fi
   printf 'candidate\nrollback\n' | cmp - "$test_tmp/author-agent-probes"
   cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
   [[ ! -e "$NGINX_DIR/lpanel-author.conf" && ! -e "$nginx_journal" ]]
 
-  if author_agent_failure=1 rollback_agent_failure=1 cmd_render '' '' author.example.test; then exit 1; fi
+  if author_agent_failure=1 rollback_agent_failure=1 cmd_render_author author.example.test; then exit 1; fi
   cmp "$test_tmp/original-panel-conf" "$ETC/lpanel.conf"
   [[ ! -e "$NGINX_DIR/lpanel-author.conf" && -d "$nginx_journal" && ! -s "$nginx_journal/decision" ]]
-  if rollback_agent_failure=1 cmd_recover_nginx_boot; then exit 1; fi
-  [[ -d "$nginx_journal" ]]
-  cmd_recover_nginx_boot
+  : >"$test_tmp/services"
+  rollback_agent_failure=1 cmd_recover_nginx_boot
   [[ ! -e "$nginx_journal" ]]
-  [[ "$(tail -n 1 "$test_tmp/author-panel-api-probes")" == --direct ]]
+  if grep -Fq 'systemctl restart lpanel-agent lpanel-api' "$test_tmp/services"; then exit 1; fi
 
-  cmd_render '' '' author.example.test
+  cmd_render_author author.example.test
+  cmp "$test_tmp/before-author-worker.conf" "$NGINX_MAIN_CONFIG"
+  cmp "$test_tmp/before-author-probe" "$NGINX_PROBE_CONFIG"
+  diff -r -x lpanel-author.conf "$test_tmp/before-author-vhosts" "$NGINX_DIR"
   grep -Fxq 'LPANEL_AUTHOR_DOMAIN="author.example.test"' "$ETC/lpanel.conf"
+  grep -Fxq 'user lpanel-nginx www-data;' "$NGINX_MAIN_CONFIG"
   grep -Fxq '    server_name author.example.test;' "$NGINX_DIR/lpanel-author.conf"
   [[ ! -e "$test_tmp/author-ingress-probes" ]]
   load_system_config
@@ -1364,11 +1467,9 @@ cmp "$test_tmp/original-broken" "$renewals/broken.conf"
     fi
     if [[ "${issue_author_cert:-0}" == 1 ]]; then write_author_cert || return 1; fi
     author_pending || return 1
-    # Certbot 3.2+ runs the installed deploy hook during certonly.
-    grep -Fxq 'exec /usr/local/sbin/lpanel-system render' "${LE%/*}/renewal-hooks/deploy/50-lpanel-render" &&
-      cmd_render && author_pending &&
-      cp "$NGINX_DIR/lpanel-author.conf" "$test_tmp/author-acme-only" &&
-      printf 'closed\n' >>"$test_tmp/author-certbot-hook"
+    # Targeted issuance leaves the panel render hook to ordinary renewals.
+    [[ " $* " == *' --no-directory-hooks '* ]] &&
+      author_pending && cp "$NGINX_DIR/lpanel-author.conf" "$test_tmp/author-acme-only"
   }
 
   # A failed attempt at both credentials leaves the shared token and all
@@ -1402,7 +1503,6 @@ cmp "$test_tmp/original-broken" "$renewals/broken.conf"
   [[ $(wc -l <"$test_tmp/certbot") -eq 1 ]]
   grep -Fq -- "--webroot -w $ACME_ROOT --cert-name $AUTHOR -d $AUTHOR" "$test_tmp/certbot"
   cmp "$test_tmp/author-acme-only" "$NGINX_DIR/lpanel-author.conf"
-  printf 'closed\nclosed\n' | cmp - "$test_tmp/author-certbot-hook"
   [[ ! -e "$nginx_journal" && $(wc -l <"$test_tmp/author-ingress-probes") -eq 4 ]]
 
   # An unrelated panel certificate request or a release render leaves a
@@ -1453,6 +1553,10 @@ cmp "$test_tmp/original-broken" "$renewals/broken.conf"
   [[ $(wc -l <"$test_tmp/author-ingress-probes") -eq 2 ]]
   mv "$test_tmp/shared-cloudflare.saved" "$ETC/cloudflare.ini"
   mv "$test_tmp/author-cloudflare.saved" "$cert_credentials"
+
+  # Author certificate setup leaves the panel worker and shared listener alone.
+  cmp "$test_tmp/before-author-worker.conf" "$NGINX_MAIN_CONFIG"
+
 )
 
 # Parse environment/CLI input and reject credentials that could inject INI settings.

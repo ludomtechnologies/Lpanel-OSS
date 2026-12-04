@@ -554,6 +554,13 @@ if ! grep -Fxq '# lpanel-maintenance-switch-v1' "$activator" &&
 fi
 
 if [[ "$ROLE" == panel ]]; then
+  # Keep the panel-owned nginx worker migration when selecting older media.
+  if ! grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$activator" &&
+      grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$script_dir/lpanel-activate" 2>/dev/null; then
+    activator="$script_dir/lpanel-activate"
+    candidate_activator=0
+    managed_pending=1
+  fi
   check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
   supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"
   license_allows_update "$CURRENT_VERSION" || deny_update_license

@@ -24,6 +24,7 @@ NGINX_MAIN_CONFIG=/etc/nginx/nginx.conf
 NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
 NGINX_PROBE_DIR=/run/lpanel-nginx
 NGINX_LOG_DIR=/var/log/nginx
+NGINX_ACCOUNT_DIR=/etc
 NGINX_SYSTEMD_DROPIN=/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf
 LE=/etc/letsencrypt/live
 SNAKE_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
@@ -61,7 +62,8 @@ load_system_config() {
     die "invalid account portal web socket"
   API="unix:${LPANEL_API_PROXY_SOCKET:-/run/lpanel-api/proxy.sock}"
 }
-if [[ "${1:-}" != recover-nginx && "${1:-}" != remove-vhosts && "${1:-}" != ssl-author ]]; then
+if [[ "${1:-}" != recover-nginx && "${1:-}" != remove-vhosts && "${1:-}" != ssl-author &&
+      "${1:-}" != check-nginx-worker ]]; then
   load_system_config
 fi
 
@@ -664,7 +666,7 @@ $(security_headers no-referrer)
     if (\$http_host !~* "^$host_pattern(:443)?\$") { return 421; }
 EOF
   if [[ "$c" == "$SNAKE_CERT" ]]; then
-    printf '    return 503;\n}\n'
+    printf '    add_header X-Lpanel-Author-Generation $lpanel_author_generation always;\n    return 503;\n}\n'
     return
   fi
   cat <<EOF
@@ -1071,7 +1073,7 @@ def clear_journal():
 if action == "prepare":
     cleanup_done()
     done.mkdir(mode=0o700)
-    active, runtime_created, *targets = sys.argv[3:]
+    active, runtime_created, proxy_membership, *targets = sys.argv[3:]
     entries = []
     directories = set()
     for name in targets:
@@ -1105,9 +1107,22 @@ if action == "prepare":
             write_marker(staged / name)
         for name in ("commit-ready", "apply-ready"):
             write_marker(staged / name, b"1")
-        for name, enabled in (("active", active), ("runtime-new", runtime_created)):
+        for name, enabled in (
+            ("active", active),
+            ("runtime-new", runtime_created),
+        ):
             if enabled == "1":
                 write_marker(staged / name)
+        if proxy_membership:
+            write_marker(staged / "proxy-membership", proxy_membership.encode("ascii"))
+        if proxy_membership == "absent":
+            # Reserve both inodes before granting access. Recovery can publish
+            # this warning even when the group database filesystem is full.
+            warning = journal.parent.parent / "nginx-proxy-group.warning"
+            if not warning.exists():
+                write_marker(warning)
+            write_marker(staged / "proxy-warning", b"Retained the lpanel-nginx proxy group grant after nginx rollback.\n")
+            sync_dir(warning.parent)
         sync_dir(staged)
         staged.rename(journal)
         sync_dir(journal.parent)
@@ -1140,7 +1155,18 @@ elif action == "restore":
 elif action == "apply":
     (journal / "apply-ready").replace(journal / "service")
     sync_dir(journal)
+elif action == "warn-proxy":
+    warning = journal.parent.parent / "nginx-proxy-group.warning"
+    prepared = journal / "proxy-warning"
+    if prepared.exists():
+        prepared.replace(warning)
+    sync_dir(warning.parent)
 elif action == "clear":
+    # Only a committed panel render makes a retained proxy grant intentional.
+    if (journal / "proxy-membership").is_file() and (journal / "decision").stat().st_size:
+        warning = journal.parent.parent / "nginx-proxy-group.warning"
+        warning.unlink(missing_ok=True)
+        sync_dir(warning.parent)
     clear_journal()
 else:
     sys.exit(f"Invalid nginx render journal action: {action}")
@@ -1164,7 +1190,7 @@ recover_nginx_render() {
 
 clear_nginx_render_journal() {
   nginx_render_journal clear && return 0
-  # The config is valid. On start, leave cleanup for the next recovery.
+  # Boot can proceed with valid configuration and retry journal cleanup later.
   [[ "$1" == boot ]]
 }
 
@@ -1177,7 +1203,7 @@ roll_back_nginx_render() {
   if [[ $settle_service -eq 1 ]]; then
     systemctl stop nginx || return 1
   fi
-  if [[ "$mode" != before-apply && -f "$journal/files" ]] &&
+  if [[ "$mode" == normal && -f "$journal/files" ]] &&
       grep -Fq -- "\"$ETC/lpanel.conf\"" "$journal/files"; then
     restore_panel=1
   fi
@@ -1204,7 +1230,7 @@ roll_back_nginx_render() {
   if [[ $restore_panel -eq 1 ]]; then
     [[ $panel_ready -eq 1 ]] || return 1
     version="$(cat "$PREFIX/current/VERSION")" || return 1
-    if [[ "$mode" == boot || ! -f "$journal/active" ]]; then
+    if [[ ! -f "$journal/active" ]]; then
       verify_panel_api "$version" --direct || return 1
     else
       verify_panel_api "$version" || return 1
@@ -1212,6 +1238,14 @@ roll_back_nginx_render() {
   fi
   if [[ "$mode" != boot && -f "$journal/runtime-new" && -z "$socket" && -d "$NGINX_PROBE_DIR" ]]; then
     rm -f -- "$NGINX_PROBE_DIR/probe.sock" && rmdir -- "$NGINX_PROBE_DIR" || return 1
+  fi
+  if [[ -f "$journal/proxy-membership" && "$(<"$journal/proxy-membership")" == absent ]]; then
+    # ExecStartPre cannot verify a restarted nginx. If a candidate start was
+    # attempted, retain the grant at boot until a panel render commits it.
+    if [[ "$mode" == boot && -s "$journal/service" ]] || ! revoke_nginx_worker_proxy; then
+      log "WARNING: retained the lpanel-nginx proxy group grant after nginx rollback"
+      nginx_render_journal warn-proxy || log "WARNING: could not persist the nginx proxy group warning"
+    fi
   fi
   clear_nginx_render_journal "$mode"
 }
@@ -1357,6 +1391,34 @@ if sys.argv[1] == "lua-module":
                 sys.exit(0)
     sys.exit(1)
 
+if sys.argv[1] == "panel-worker":
+    depth = 0
+    start = None
+    user_directives = []
+    for token in tokens:
+        value = token[0]
+        if value == b"{":
+            depth += 1
+            start = None
+        elif value == b"}":
+            depth -= 1
+        elif value == b";":
+            if start is not None and start[0].strip(quotes) == b"user":
+                user_directives.append((start.start(), token.end()))
+            start = None
+        elif depth == 0 and start is None:
+            start = token
+    if len(user_directives) > 1:
+        sys.exit("Multiple nginx worker user directives")
+    directive = b"user lpanel-nginx www-data;"
+    if user_directives:
+        begin, end = user_directives[0]
+        config = config[:begin] + directive + config[end:]
+    else:
+        config = directive + b"\n" + config
+    sys.stdout.buffer.write(config)
+    sys.exit(0)
+
 depth = 0
 for index, name in enumerate(tokens):
     if name[0] == b"{":
@@ -1497,9 +1559,76 @@ new_nginx_conflicts() {
 
 NGINX_SYSTEM_VHOSTS=(lpanel-00-default lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account lpanel-author)
 
+ensure_nginx_worker() {
+  local worker group uid gid www_gid home shell
+  if ! getent -s files passwd lpanel-nginx >/dev/null; then
+    useradd --system --no-create-home --gid www-data --home-dir /nonexistent \
+      --shell /usr/sbin/nologin lpanel-nginx || return 1
+  fi
+  worker="$(getent -s files passwd lpanel-nginx)" && group="$(getent group www-data)" || return 1
+  IFS=: read -r _ _ uid gid _ home shell <<<"$worker"
+  IFS=: read -r _ _ www_gid _ <<<"$group"
+  [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ && "$gid" == "$www_gid" &&
+     "$home" == /nonexistent && "$shell" == /usr/sbin/nologin ]]
+}
+
+nginx_worker_running() {
+  local uid master workers
+  uid="$(id -u lpanel-nginx)" && [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  master="$(systemctl show --property=MainPID --value nginx)" &&
+    [[ "$master" =~ ^[1-9][0-9]*$ ]] || return 1
+  workers="$(ps --ppid "$master" -o euid= -o args=)" || return 1
+  awk -v uid="$uid" '
+    $2 == "nginx:" && $3 == "worker" && $4 == "process" && $5 != "is" {
+      if ($1 != uid) wrong = 1
+      found = 1
+    }
+    END { exit (!found || wrong) }
+  ' <<<"$workers"
+}
+
+require_running_nginx_worker() {
+  nginx_worker_running || die "run lpanel-update first to move nginx to the dedicated worker"
+}
+
+nginx_worker_proxy_shadow() {
+  if [[ -e "$NGINX_ACCOUNT_DIR/gshadow" ]]; then getent -s files gshadow lpanel-proxy; fi
+}
+
+sync_nginx_worker_groups() {
+  if [[ -e "$NGINX_ACCOUNT_DIR/gshadow" ]]; then sync -- "$NGINX_ACCOUNT_DIR/gshadow" || return 1; fi
+  sync -- "$NGINX_ACCOUNT_DIR/group" "$NGINX_ACCOUNT_DIR"
+}
+
+nginx_worker_proxy_membership() {
+  local groups shadow
+  groups="$(id -nG lpanel-nginx)" && shadow="$(nginx_worker_proxy_shadow)" || return 1
+  if [[ " $groups " == *" lpanel-proxy "* ]]; then
+    printf 'present\n'
+  elif [[ ",${shadow##*:}," != *,lpanel-nginx,* ]]; then
+    printf 'absent\n'
+  else
+    return 1
+  fi
+}
+
+grant_nginx_worker_proxy() {
+  usermod -a -G lpanel-proxy lpanel-nginx &&
+    sync_nginx_worker_groups && [[ "$(nginx_worker_proxy_membership)" == present ]]
+}
+
+revoke_nginx_worker_proxy() {
+  local groups shadow
+  groups="$(id -nG lpanel-nginx)" && shadow="$(nginx_worker_proxy_shadow)" || return 1
+  # An interrupted account tool can leave the member in only one database.
+  if [[ " $groups " == *" lpanel-proxy "* || ",${shadow##*:}," == *,lpanel-nginx,* ]]; then
+    gpasswd -d lpanel-nginx lpanel-proxy || return 1
+  fi
+  [[ "$(nginx_worker_proxy_membership)" == absent ]] && sync_nginx_worker_groups
+}
+
 cmd_render() (
-  local expected_api_version="${1:-}" defer_commit="${2:-}" enable_author="${3:-}" author_ssl="${4:-}"
-  local verify_author="${enable_author:-$author_ssl}"
+  local expected_api_version="${1:-}" defer_commit="${2:-}" proxy_membership
   [[ -z "$defer_commit" || "$defer_commit" == --defer-commit && -n "$expected_api_version" ]] || return 1
   local fetched_ranges=""
   # Activation already holds the lock. On a cache miss, let the scheduled
@@ -1510,15 +1639,8 @@ cmd_render() (
   fi
   lock_system_config || return 1
   load_system_config || return 1
-  if [[ -n "$author_ssl" && "$author_ssl" != "$AUTHOR" ]]; then
-    die "the author domain changed during certificate setup"
-  fi
-  if [[ -n "$enable_author" ]]; then
-    valid_author_domain "$enable_author" || die "author domain must be distinct and requires the co-hosted account portal"
-    [[ -z "$AUTHOR" || "$AUTHOR" == "$enable_author" ]] || die "the author site is already configured as $AUTHOR"
-    check_hosted_author_names "$enable_author" || return 1
-    expected_api_version="$(cat "$PREFIX/current/VERSION")" || return 1
-  fi
+  ensure_nginx_worker || die "could not provision the panel nginx worker"
+  proxy_membership="$(nginx_worker_proxy_membership)" || die "could not read the nginx worker proxy group membership"
   prepare_acme_webroot || return 1
   secure_hosted_logs "$NGINX_LOG_DIR/domains" || return 1
   local names=("${NGINX_SYSTEM_VHOSTS[@]}")
@@ -1528,13 +1650,10 @@ cmd_render() (
   local author_cert="" author_key author_mode=dns-only
   stage="$(mktemp -d)" || return 1
   cleanup_render() {
-    local status=0
+    local status=0 recovery_mode=before-apply
     if [[ $committed -eq 0 ]]; then
-      if [[ $service_attempted -eq 1 ]]; then
-        recover_nginx_render || status=1
-      else
-        recover_nginx_render before-apply || status=1
-      fi
+      if [[ $service_attempted -eq 1 ]]; then recovery_mode=normal; fi
+      recover_nginx_render "$recovery_mode" || status=1
     fi
     rm -rf -- "$stage" || status=1
     return "$status"
@@ -1543,14 +1662,11 @@ cmd_render() (
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  if [[ -n "$enable_author" && -z "$AUTHOR" ]]; then
-    awk '!/^LPANEL_AUTHOR_DOMAIN=/' "$ETC/lpanel.conf" >"$stage/lpanel.conf" || return 1
-    printf 'LPANEL_AUTHOR_DOMAIN="%s"\n' "$enable_author" >>"$stage/lpanel.conf" || return 1
-    AUTHOR="$enable_author"
-  fi
   main_config="$(realpath -e -- "$NGINX_MAIN_CONFIG")" || return 1
   [[ -f "$main_config" ]] || die "nginx main config is not a regular file"
   nginx_config_tokens shutdown-timeout <"$main_config" >"$stage/nginx.conf" || return 1
+  nginx_config_tokens panel-worker <"$stage/nginx.conf" >"$stage/nginx-worker.conf" &&
+    mv -- "$stage/nginx-worker.conf" "$stage/nginx.conf" || return 1
   if ! cmp -s "$stage/nginx.conf" "$main_config"; then
     main_changed=1
   fi
@@ -1591,13 +1707,9 @@ cmd_render() (
   if [[ -n "${AUTHOR:-}" ]]; then
     valid_author_domain "$AUTHOR" || die "invalid configured author domain"
     read -r author_cert author_key <<<"$(cert_for "$AUTHOR")"
-    if [[ -n "$author_ssl" && "$author_cert" == "$SNAKE_CERT" ]]; then
-      die "author ingress is waiting for an origin certificate"
-    fi
     # The ACME bootstrap render and deploy hooks can run before SSL setup
     # verifies both routes. Ordinary renders keep a pending vhost closed.
-    if [[ -z "$verify_author" ]] &&
-        ! grep -sFxq '    location = /health { proxy_pass http://unix:/run/lpanel-author/api.sock:; }' \
+    if ! grep -sFxq '    location = /health { proxy_pass http://unix:/run/lpanel-author/api.sock:; }' \
           "$NGINX_DIR/lpanel-author.conf"; then
       author_cert="$SNAKE_CERT"; author_key="$SNAKE_KEY"
     fi
@@ -1638,8 +1750,7 @@ cmd_render() (
   for n in "${names[@]}"; do targets+=("$NGINX_DIR/$n.conf"); done
   targets+=("$NGINX_PROBE_CONFIG")
   if [[ $main_changed -eq 1 ]]; then targets+=("$main_config"); fi
-  if [[ -f "$stage/lpanel.conf" ]]; then targets+=("$ETC/lpanel.conf"); fi
-  nginx_render_journal prepare "$was_active" "$runtime_created" "${targets[@]}" || return 1
+  nginx_render_journal prepare "$was_active" "$runtime_created" "$proxy_membership" "${targets[@]}" || return 1
   # A start that passed ExecStartPre before the journal was published can
   # still be reading the old files. Let that job settle before any writes.
   service_state="$(systemctl show --property=ActiveState --value nginx)" || return 1
@@ -1647,6 +1758,9 @@ cmd_render() (
     active|inactive|failed) ;;
     *) die "nginx is changing state; retry the render after its current job settles" ;;
   esac
+  if [[ "$proxy_membership" == absent ]]; then
+    grant_nginx_worker_proxy || die "could not grant the nginx worker access to the panel API socket"
+  fi
   private_state_dir "$NGINX_PROBE_DIR" || return 1
   for n in "${names[@]}"; do
     if [[ -f "$stage/$n.conf" ]]; then
@@ -1684,7 +1798,7 @@ cmd_render() (
   fi
   # Workers from before the timeout was configured may have no drain limit.
   if [[ $was_active -eq 1 && ( "$previous_socket" != "$NGINX_PROBE_DIR/probe.sock" ||
-      $main_changed -eq 1 ) ]]; then
+      $main_changed -eq 1 || "$proxy_membership" == absent ) ]]; then
     action=restart
   fi
   nginx_render_journal apply || return 1
@@ -1694,25 +1808,15 @@ cmd_render() (
   if ! verify_nginx_probe "$generation" "$NGINX_PROBE_DIR/probe.sock"; then
     die "nginx did not serve the probe generation; restoring previous config"
   fi
-  if [[ -n "$verify_author" && "$author_cert" != "$SNAKE_CERT" ]]; then
-    if ! verify_author_ingress "$author_cert" "$generation"; then
-      # Old workers can still accept connections briefly during a reload.
-      sleep 0.2
-      verify_author_ingress "$author_cert" "$generation" ||
-        die "nginx did not serve healthy author ingress; restoring previous config"
-    fi
-  fi
-  if [[ -f "$stage/lpanel.conf" ]]; then
-    atomic_install "$stage/lpanel.conf" "$ETC/lpanel.conf" 0640 "$ETC/lpanel.conf" &&
-      restart_author_panel || return 1
-    # Recheck writes made by old API workers between preflight and restart.
-    check_hosted_author_names "$AUTHOR" || return 1
+  if [[ -z "$expected_api_version" && ( $main_changed -eq 1 || "$proxy_membership" == absent ) &&
+      -f "$PREFIX/current/VERSION" ]]; then
+    expected_api_version="$(cat "$PREFIX/current/VERSION")" || return 1
   fi
   if [[ -n "$expected_api_version" ]] && ! verify_panel_api "$expected_api_version"; then
     die "nginx did not serve the expected panel API; restoring previous config"
   fi
   if [[ "$defer_commit" == --defer-commit ]]; then
-    # Activation owns the journal from this point through its commit decision.
+    # Activation owns the journal through its commit decision.
     committed=1
     return 0
   fi
@@ -1820,7 +1924,7 @@ EOF
     inactive|failed) ;;
     *) die "nginx is changing state; retry after its current job settles" ;;
   esac
-  nginx_render_journal prepare "$active" "$runtime_created" "${targets[@]}" || return 1
+  nginx_render_journal prepare "$active" "$runtime_created" '' "${targets[@]}" || return 1
   for target in "${targets[@]}"; do
     if [[ $keep_default -eq 1 && "$target" == "$default" ]]; then
       atomic_install "$stage/default.conf" "$target" 0644 || return 1
@@ -1864,7 +1968,6 @@ install_certbot_hook() (
   trap 'rm -f -- "$work"' EXIT
   printf '#!/usr/bin/env bash\nexec /usr/local/sbin/lpanel-system render\n' >"$work" &&
     atomic_install "$work" "$directory/50-lpanel-render" 0755 || return 1
-  [[ "${1:-}" != --hook-only ]] || return 0
 
   python3 -I - "${LE%/*}/renewal" <<'PY' || log "review the Certbot renewal migration messages"
 import fcntl
@@ -2007,7 +2110,8 @@ issue_author_dns_certificate() {
   for credentials in "$ETC/cloudflare.ini" "$AUTHOR_ETC"/cloudflare-*.ini; do
     [[ -f "$credentials" && ! -L "$credentials" && -s "$credentials" &&
        "$(stat -c '%u:%a' -- "$credentials")" == "$EUID:600" ]] || continue
-    if issue_system_certificate "$AUTHOR" --dns-cloudflare --dns-cloudflare-credentials "$credentials" --cert-name "$AUTHOR" -d "$AUTHOR"; then
+    if issue_system_certificate "$AUTHOR" --dns-cloudflare --dns-cloudflare-credentials "$credentials" --cert-name "$AUTHOR" -d "$AUTHOR" \
+        --no-directory-hooks; then
       return 0
     fi
   done
@@ -2015,7 +2119,8 @@ issue_author_dns_certificate() {
   credentials="$(mktemp "$AUTHOR_ETC/cloudflare-XXXXXXXX.ini")" || return 1
   if printf 'dns_cloudflare_api_token = %s\n' "$token" >"$credentials" &&
       sync -- "$credentials" "$AUTHOR_ETC" "${AUTHOR_ETC%/*}" &&
-      issue_system_certificate "$AUTHOR" --dns-cloudflare --dns-cloudflare-credentials "$credentials" --cert-name "$AUTHOR" -d "$AUTHOR"; then
+      issue_system_certificate "$AUTHOR" --dns-cloudflare --dns-cloudflare-credentials "$credentials" --cert-name "$AUTHOR" -d "$AUTHOR" \
+        --no-directory-hooks; then
     return 0
   fi
   # Keep any file that Certbot already recorded before returning an error.
@@ -2025,6 +2130,88 @@ issue_author_dns_certificate() {
   return 1
 }
 
+verify_pending_author_ingress() {
+  local generation="$1" response i
+  for ((i=0; i<10; i++)); do
+    if response="$(curl -q -ksS --max-time 1 --noproxy '*' --resolve "$AUTHOR:443:127.0.0.1" \
+        --dump-header - --output /dev/null --write-out '%{http_code}' "https://$AUTHOR/" 2>/dev/null)" &&
+        [[ "${response##*$'\n'}" == 503 ]] &&
+        grep -Fxiq "X-Lpanel-Author-Generation: $generation"$'\r' <<<"$response"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+cmd_render_author() (
+  local domain="$1" tls="${2:-}" vhost="$NGINX_DIR/lpanel-author.conf"
+  local stage cert="$SNAKE_CERT" key="$SNAKE_KEY" author_mode=dns-only generation conflicts
+  local committed=0 service_attempted=0
+  local targets=("$vhost")
+  # Keep the author vhost transaction separate from the panel render.
+  lock_panel_config acquire || return 1
+  require_running_nginx_worker
+  load_system_config || return 1
+  valid_author_domain "$domain" || die "author domain must be distinct and requires the co-hosted account portal"
+  [[ -z "$AUTHOR" || "$AUTHOR" == "$domain" ]] || die "the author site is already configured as $AUTHOR"
+  if [[ -z "$tls" && "$AUTHOR" == "$domain" && -s "$vhost" ]]; then return 0; fi
+  stage="$(mktemp -d)" || return 1
+  cleanup_author_render() {
+    local failed=0 mode=before-apply
+    if [[ $committed -eq 0 ]]; then
+      if [[ $service_attempted -eq 1 ]]; then mode=normal; fi
+      recover_nginx_render "$mode" || failed=1
+    fi
+    rm -rf -- "$stage" || failed=1
+    return "$failed"
+  }
+  trap cleanup_author_render EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [[ -z "$AUTHOR" ]]; then
+    check_hosted_author_names "$domain" || return 1
+    awk '!/^LPANEL_AUTHOR_DOMAIN=/' "$ETC/lpanel.conf" >"$stage/lpanel.conf" || return 1
+    printf 'LPANEL_AUTHOR_DOMAIN="%s"\n' "$domain" >>"$stage/lpanel.conf" || return 1
+    targets+=("$ETC/lpanel.conf")
+  fi
+  AUTHOR="$domain"
+  if [[ "$tls" == --tls || -f "$stage/lpanel.conf" ]]; then
+    read -r cert key <<<"$(cert_for "$AUTHOR")"
+    [[ "$tls" != --tls || "$cert" != "$SNAKE_CERT" ]] ||
+      die "author ingress is waiting for an origin certificate"
+  fi
+  if cloudflare_proxied "$AUTHOR"; then author_mode=proxied; fi
+  generation="$(new_nginx_generation)" || return 1
+  render_author "$cert" "$key" "$author_mode" "$generation" >"$stage/vhost" || return 1
+  LC_ALL=C nginx -T -q >/dev/null 2>"$stage/nginx-before.log" || true
+  nginx_render_journal prepare 1 0 '' "${targets[@]}" || return 1
+  atomic_install "$stage/vhost" "$vhost" 0644 && sync -- "$NGINX_DIR" || return 1
+  if ! LC_ALL=C nginx -t -q 2>"$stage/nginx-test.log"; then
+    cat "$stage/nginx-test.log" >&2
+    die "nginx rejected the author vhost; restoring previous config"
+  fi
+  conflicts="$(new_nginx_conflicts "$stage/nginx-before.log" "$stage/nginx-test.log")" || return 1
+  [[ -z "$conflicts" ]] || die "author vhost introduces conflicting server names: $conflicts"
+  nginx_render_journal apply && nginx_with_valid_config apply_nginx_render reload || return 1
+  if [[ "$cert" != "$SNAKE_CERT" ]]; then
+    if ! verify_author_ingress "$cert" "$generation"; then
+      sleep 0.2
+      verify_author_ingress "$cert" "$generation" ||
+        die "nginx did not serve healthy author ingress; restoring previous config"
+    fi
+  else
+    verify_pending_author_ingress "$generation" || die "nginx did not serve the pending author vhost"
+  fi
+  if [[ -f "$stage/lpanel.conf" ]]; then
+    atomic_install "$stage/lpanel.conf" "$ETC/lpanel.conf" 0640 "$ETC/lpanel.conf" &&
+      restart_author_panel && check_hosted_author_names "$AUTHOR" || return 1
+  fi
+  nginx_render_journal commit || return 1
+  committed=1
+)
+
 cmd_author_ssl() (
   local domain="$1" token="${2:-}" ip certificate
   lock_cohost_deployment "$ACCOUNT_ETC" inherit ||
@@ -2033,10 +2220,9 @@ cmd_author_ssl() (
     die "not the configured author domain: $domain"
   [[ -z "$token" || ( ${#token} -le 256 && "$token" =~ ^[A-Za-z0-9_-]+$ ) ]] ||
     die "invalid author Cloudflare token"
-  # Leave every existing renewal profile to its owner. The bootstrap render
-  # and any deploy hooks preserve a pending author vhost.
-  install_certbot_hook --hook-only || return 1
-  [[ -s "$NGINX_DIR/lpanel-author.conf" ]] || cmd_render || return 1
+  # Apply the author certificate in its own render after issuance.
+  require_running_nginx_worker
+  [[ -s "$NGINX_DIR/lpanel-author.conf" ]] || cmd_render_author "$domain" || return 1
   ip="$(public_ip)"
   if cloudflare_proxied "$domain"; then
     if ! issue_author_dns_certificate "$token"; then
@@ -2048,12 +2234,13 @@ cmd_author_ssl() (
       log "using the installed Cloudflare origin certificate for $domain"
     fi
   elif [[ -n "$ip" ]] && points_here "$domain" "$ip"; then
-    issue_system_certificate "$domain" --webroot -w "$ACME_ROOT" --cert-name "$domain" -d "$domain" || return 1
+    issue_system_certificate "$domain" --webroot -w "$ACME_ROOT" --cert-name "$domain" -d "$domain" \
+      --no-directory-hooks || return 1
   else
     log "skipping $domain: DNS does not point to ${ip:-this server} yet"
     return 1
   fi
-  cmd_render '' '' '' "$domain"
+  cmd_render_author "$domain" --tls
 )
 
 cmd_ssl() {
@@ -2181,7 +2368,8 @@ case "${1:-}" in
     [[ "$author_cert" != "$SNAKE_CERT" ]] || die "author ingress is waiting for an origin certificate"
     verify_author_ingress "$author_cert"
     ;;
-  enable-author) [[ $# -eq 2 && -n "$2" ]] || die "usage: lpanel-system enable-author DOMAIN"; cmd_render '' '' "$2" ;;
+  check-nginx-worker) [[ $# -eq 1 ]] || exit 1; require_running_nginx_worker ;;
+  enable-author) [[ $# -eq 2 && -n "$2" ]] || die "usage: lpanel-system enable-author DOMAIN"; cmd_render_author "$2" ;;
   install-certbot-hook) install_certbot_hook ;;
   update-postfix-tls) update_postfix_tls ;;
   check-phpmyadmin) check_phpmyadmin ;;

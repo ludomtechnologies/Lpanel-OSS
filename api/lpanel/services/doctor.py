@@ -33,6 +33,7 @@ from lpanel.site_names import domain_key
 _TIMEOUT = 5
 _SERVICES = ("lpanel-agent", "lpanel-api", "nginx", "mariadb")
 _PHP_ROOT = Path("/etc/php")
+_NGINX_PROXY_WARNING = Path("/var/lib/lpanel-agent/nginx-proxy-group.warning")
 _CLOUDFLARE_CACHE = Path("/var/lib/lpanel/cloudflare-ips.txt")
 _CLOUDFLARE_CACHE_MAX_BYTES = 64 * 1024
 _CLOUDFLARE_CACHE_UID = 0
@@ -107,6 +108,14 @@ def _postfix() -> str:
 
 def _nginx() -> str:
     _run("/usr/sbin/nginx", "-t")
+    if os.geteuid() == 0:
+        try:
+            if _NGINX_PROXY_WARNING.stat().st_size:
+                raise ValueError(
+                    "nginx is valid. Rollback retained the lpanel-nginx proxy group grant."
+                )
+        except FileNotFoundError:
+            pass
     return "Configuration passes nginx -t."
 
 

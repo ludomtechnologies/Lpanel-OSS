@@ -24,6 +24,7 @@ script_dir="$(dirname -- "$(readlink -f -- "$0")")"
 . "$script_dir/lpanel-author-common"
 
 author_deploy_context wait
+author_require_nginx_worker
 [[ -z "${LPANEL_AUTHOR_DOMAIN:-}" || "$LPANEL_AUTHOR_DOMAIN" == "$domain" ]] ||
   die "the author site is already configured as $LPANEL_AUTHOR_DOMAIN"
 "$PANEL_SYSTEM" check-author-domain "$domain"

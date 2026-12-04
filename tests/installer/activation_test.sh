@@ -74,6 +74,7 @@ curl() {
     shift
   done
   [[ "$socket" == "$EXPECTED_SOCKET" ]] || return 1
+  [[ -z "${EXPECTED_KEY:-}" || "$LICENSE_KEY" == "$EXPECTED_KEY" ]] || return 1
   jq -e --argjson expected "$EXPECTED_IP" --arg key "$LICENSE_KEY" \
     '.public_ip == $expected and has("public_ip") and .key == $key' >/dev/null || return 1
   jq -e '.cases[0].response.body | .license_token = "aaa.bbb.ccc"' "$fixture" >"$response_file"
@@ -113,6 +114,107 @@ printf '%s\n' "$REL_VERSION" >"$PREFIX/current/VERSION"
 WITH_ACCOUNT=1
 ACCOUNT_DOMAIN="account.example.test"
 AUTHOR_EMAIL="author@example.test"
+
+(
+  TTY="$PREFIX/no-tty"
+  WEB_STACK=fpm
+  SIGNING_KEY_FILE="$PREFIX/signing.pem"
+  ACCOUNT_GH_TOKEN=fixture
+  ADMIN_EMAIL=admin@example.test
+  AUTHOR_EMAIL=""
+  valid_signing_key_file() { return 0; }
+  ask_questions
+  [[ "$AUTHOR_EMAIL" == "$ADMIN_EMAIL" && ! -e "$TTY" ]]
+)
+
+# Exercise both co-host CLI generations through the real Unix-socket activation path.
+export PORTAL_FIXTURE="$PREFIX/portal"
+export EXPECTED_KEY="$LICENSE_KEY" EXPECTED_FP="$SERVER_FP"
+LOG="$PREFIX/log"
+ACCOUNT_SRC="$PORTAL_FIXTURE/src"
+helpers="$ACCOUNT_SRC/deploy/cohost"
+mkdir -p "$LOG" "$helpers"
+cat >"$helpers/license.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+legacy_usage='Usage: license.sh issue-author --email EMAIL --fingerprint FP --label LABEL'
+if (( $# == 0 )); then
+  if [[ -f "$PORTAL_FIXTURE/legacy" ]]; then
+    printf '%s\n' "$legacy_usage" >&2
+  else
+    printf '%s\n' 'Usage: license.sh provision-host --fingerprint FP --label LABEL (legacy: issue-author --email EMAIL --fingerprint FP --label LABEL)' >&2
+  fi
+  exit 1
+fi
+printf '%s\n' "$1" >>"$PORTAL_FIXTURE/calls"
+case "$1" in
+  provision-host) [[ ! -f "$PORTAL_FIXTURE/legacy" ]]; shift ;;
+  issue-author) [[ "$2" == --email && "$3" == author@example.test ]]; shift 3 ;;
+  *) exit 1 ;;
+esac
+[[ $# == 4 && "$1" == --fingerprint && "$2" == "$EXPECTED_FP" &&
+   "$3" == --label && "$4" == 'admin.example.test (author server)' ]]
+if [[ -f "$PORTAL_FIXTURE/invalid-key" ]]; then printf 'invalid key\n'; exit 0; fi
+printf 'portal output\n%s\n' "$EXPECTED_KEY"
+if [[ -f "$PORTAL_FIXTURE/suspended" ]]; then
+  printf 'The existing license for this server is suspended\n' >&2
+  exit 1
+fi
+STUB
+chmod +x "$helpers/license.sh"
+
+author_license_issue >"$PORTAL_FIXTURE/installer-output"
+[[ "$LEGACY_PORTAL" == 0 && -z "$AUTHOR_PASS" ]]
+[[ "$(cat "$PORTAL_FIXTURE/calls")" == provision-host ]]
+if grep -Fq "$EXPECTED_KEY" "$PORTAL_FIXTURE/installer-output" "$LOG/install.log"; then exit 1; fi
+summary="$(account_done_lines)"
+[[ "$summary" == *"https://$ACCOUNT_DOMAIN/"* && "$summary" != *"/author"* ]]
+
+cat >"$helpers/author.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 3 && "$1" == create && "$2" == --email && "$3" == author@example.test ]]
+IFS= read -r password
+[[ "$password" =~ ^[a-f0-9]{32}$ ]]
+printf 'create\n' >>"$PORTAL_FIXTURE/calls"
+if [[ -s "$PORTAL_FIXTURE/author-error" ]]; then
+  cat "$PORTAL_FIXTURE/author-error" >&2
+  exit 1
+fi
+STUB
+chmod +x "$helpers/author.sh"
+
+# A failed modern command must never invoke the legacy path, even if it prints a valid key.
+for failure in suspended invalid-key; do
+  touch "$PORTAL_FIXTURE/$failure"
+  : >"$PORTAL_FIXTURE/calls"
+  if (author_license_issue) >"$PORTAL_FIXTURE/failed-output" 2>&1; then exit 1; fi
+  [[ "$(cat "$PORTAL_FIXTURE/calls")" == provision-host ]]
+  if grep -Fq 'license active' "$PORTAL_FIXTURE/failed-output"; then exit 1; fi
+  if grep -Fq "$EXPECTED_KEY" "$PORTAL_FIXTURE/failed-output" "$LOG/install.log"; then exit 1; fi
+  rm "$PORTAL_FIXTURE/$failure"
+done
+
+touch "$PORTAL_FIXTURE/legacy"
+: >"$PORTAL_FIXTURE/calls"
+author_license_issue >"$PORTAL_FIXTURE/installer-output"
+[[ "$LEGACY_PORTAL" == 1 && -n "$AUTHOR_PASS" ]]
+[[ "$(cat "$PORTAL_FIXTURE/calls")" == $'create\nissue-author' ]]
+if grep -Fq "$AUTHOR_PASS" "$PORTAL_FIXTURE/installer-output" "$LOG/install.log"; then exit 1; fi
+summary="$(account_done_lines)"
+[[ "$summary" == *"$ACCOUNT_DOMAIN/author"* && "$summary" == *"$AUTHOR_PASS"* ]]
+
+printf 'An author already exists\n' >"$PORTAL_FIXTURE/author-error"
+: >"$PORTAL_FIXTURE/calls"
+author_license_issue >"$PORTAL_FIXTURE/installer-output"
+[[ -z "$AUTHOR_PASS" && "$(cat "$PORTAL_FIXTURE/calls")" == $'create\nissue-author' ]]
+
+printf 'Could not create the author\n' >"$PORTAL_FIXTURE/author-error"
+: >"$PORTAL_FIXTURE/calls"
+if (author_license_issue) >"$PORTAL_FIXTURE/failed-output" 2>&1; then exit 1; fi
+[[ "$(cat "$PORTAL_FIXTURE/calls")" == create ]]
+grep -Fxq 'Could not create the author' "$LOG/install.log"
+
 ADMIN_USER="admin"
 ADMIN_PASS="test-password"
 summary="$(print_done)"

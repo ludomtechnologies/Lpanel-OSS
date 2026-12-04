@@ -28,7 +28,8 @@ sed -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
   "$ROOT/scripts/lpanel-account-update" >"$fixture/scripts/lpanel-account-update"
 portal_update="$fixture/scripts/lpanel-account-update"
 printf 'LPANEL_ROLE=panel\nLPANEL_ACCOUNT_PORTAL_DOMAIN=account.example.test\n' >"$fixture/etc/lpanel.conf"
-cp "$ROOT/scripts/lpanel-update-lock" "$fixture/scripts/"
+sed "s|^AGENT_STATE=.*|AGENT_STATE=$fixture/agent-state|" \
+  "$ROOT/scripts/lpanel-update-lock" >"$fixture/scripts/lpanel-update-lock"
 sed -e "s|^AUTHOR_ROOT=.*|AUTHOR_ROOT=$fixture/author|" \
   -e "s|^AUTHOR_ETC=.*|AUTHOR_ETC=$fixture/author-etc|" \
   -e "s|^ACCOUNT_ETC=.*|ACCOUNT_ETC=$fixture/portal|" \
@@ -55,10 +56,19 @@ cat >"$fixture/bin/panel-system" <<'STUB'
 set -euo pipefail
 if [[ "$*" == 'check-author-domain author.example.test' ]]; then exit 0; fi
 if [[ "$*" == check-author-ingress ]]; then
+  [[ ! -f "$fixture/nginx-starting" ]]
+  if [[ -f "$fixture/serving-author-uid" ]]; then
+    cmp -s "$fixture/serving-nginx-uid" "$fixture/serving-author-uid"
+  fi
   [[ -f "$fixture/healthy" && ! -f "$fixture/no-certificate" && ! -f "$fixture/ingress-pending" &&
      ! -f "$fixture/author/src/ingress-unhealthy" ]]
   exit
 fi
+if [[ "$*" == check-nginx-worker ]]; then
+  [[ "$(cat "$fixture/serving-nginx-uid")" == 1977 ]]
+  exit
+fi
+printf '%s\n' "$*" >>"$fixture/nginx-mutations"
 [[ "$*" == 'enable-author author.example.test' && -f "$fixture/healthy" ]]
 if ! grep -Fxq 'LPANEL_AUTHOR_DOMAIN=author.example.test' "$fixture/etc/lpanel.conf"; then
   printf 'LPANEL_AUTHOR_DOMAIN=author.example.test\n' >>"$fixture/etc/lpanel.conf"
@@ -72,7 +82,7 @@ if [[ -f "$fixture/interrupt-before-verify" && -s "$fixture/author-etc/.pending-
   kill -KILL "$PPID"
   exit 1
 fi
-[[ -f "$fixture/healthy" ]]
+[[ -f "$fixture/healthy" && ! -f "$fixture/fail-local-health" ]]
 STUB
 
 export real_git
@@ -104,10 +114,40 @@ STUB
 cat >"$fixture/source/deploy/cohost/update.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == "--config-dir $fixture/author-etc" && ! -v GIT_CONFIG_VALUE_0 ]]
+[[ "$1" == --config-dir && "$2" == "$fixture/author-etc" && ! -v GIT_CONFIG_VALUE_0 ]]
 revision="$(git -C "$fixture/author/src" rev-parse HEAD)"
+if [[ -n "${3:-}" ]]; then
+  [[ -f "$fixture/author/src/schema-upgrade" ]]
+  case "$3" in
+    --rollback-schema)
+      [[ ! -s "$2/.pending-update/decision" ]]
+      printf '0006\n' >"$fixture/database-schema"
+      ;;
+    --commit-schema)
+      [[ "$(cat "$2/.pending-update/decision")" == 1 ]]
+      [[ ! -f "$fixture/fail-schema-finalization" ]] || exit 1
+      ;;
+    *) exit 1 ;;
+  esac
+  printf '%s %s\n' "$3" "$revision" >>"$fixture/schema-recovery"
+  rm -- "$2/.schema-maintenance/fenced"
+  exit 0
+fi
+[[ "${LPANEL_AUTHOR_SCHEMA_RECOVERY:-}" == 1 ]]
+if [[ -f "$fixture/author/src/schema-upgrade" ]]; then
+  mkdir -p "$2/.schema-maintenance"
+  if [[ "$(cat "$fixture/database-schema")" == 0006 ]]; then
+    touch "$2/.schema-maintenance/fenced"
+    printf '0007\n' >"$fixture/database-schema"
+  fi
+elif [[ -f "$fixture/database-schema" ]]; then
+  [[ "$(cat "$fixture/database-schema")" == 0006 ]] || exit 1
+fi
 printf '%s\n' "$revision" >>"$fixture/deployments"
 printf '%s\n' "$revision" >"$fixture/serving"
+if [[ -f "$2/author.env" ]]; then
+  sed -n 's/^AUTHOR_NGINX_UID=//p' "$2/author.env" >"$fixture/serving-author-uid"
+fi
 if [[ -f "$fixture/author/src/deploy-fails" ]]; then exit 1; fi
 if [[ -f "$fixture/fail-rollback" ]]; then exit 1; fi
 if [[ -f "$fixture/author/src/unhealthy" ]]; then
@@ -189,21 +229,22 @@ chmod +x "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
 export GIT_TRACE_CURL="$fixture/unexpected-trace"
 setup="$fixture/scripts/lpanel-author-install"
+printf '1977\n' >"$fixture/serving-nginx-uid"
 update="$fixture/scripts/lpanel-author-update"
 
-if printf 'github_pat_fixture\n' | bash "$setup" author.example.test >"$fixture/missing-trust" 2>&1; then exit 1; fi
+if printf 'github_pat_fixture\n' | bash "$setup" author.example.test --yes >"$fixture/missing-trust" 2>&1; then exit 1; fi
 grep -Fq 'provision a trusted SSH allowed-signers file' "$fixture/missing-trust"
 printf 'fixture@example.test namespaces="git" %s\n' "$(cat "$fixture/trusted.pub")" >"$fixture/author-etc/allowed_signers"
 chmod 0600 "$fixture/author-etc/allowed_signers"
-if printf '\n' | bash "$setup" author.example.test >"$fixture/missing-token" 2>&1; then exit 1; fi
+if printf '\n' | bash "$setup" author.example.test --yes >"$fixture/missing-token" 2>&1; then exit 1; fi
 grep -Fq 'could not clone' "$fixture/missing-token"
-if printf 'github_pat_fixture\n' | bash "$setup" author.example.test >"$fixture/unsigned-install" 2>&1; then exit 1; fi
+if printf 'github_pat_fixture\n' | bash "$setup" author.example.test --yes >"$fixture/unsigned-install" 2>&1; then exit 1; fi
 grep -Fq 'main revision has no trusted signature' "$fixture/unsigned-install"
 [[ ! -e "$fixture/install-ran" && ! -e "$fixture/author/src" && ! -e "$fixture/author-etc/github.token" ]]
 git -C "$fixture/source" commit --amend -q -S --no-edit
 git -C "$fixture/source" mv deploy/cohost/author.sh deploy/cohost/misnamed.sh
 git -C "$fixture/source" commit -q -S -m 'Signed revision without the author helper'
-if printf 'github_pat_fixture\n' | bash "$setup" author.example.test >"$fixture/missing-helper" 2>&1; then exit 1; fi
+if printf 'github_pat_fixture\n' | bash "$setup" author.example.test --yes >"$fixture/missing-helper" 2>&1; then exit 1; fi
 grep -Fq 'missing deploy/cohost/author.sh' "$fixture/missing-helper"
 [[ ! -e "$fixture/install-ran" && ! -e "$fixture/author/src" ]]
 
@@ -212,27 +253,27 @@ touch "$fixture/source/unhealthy-install"
 git -C "$fixture/source" add unhealthy-install
 git -C "$fixture/source" commit -q -S -m 'Signed revision that fails initial health checks'
 failed_install="$(git -C "$fixture/source" rev-parse HEAD)"
-if printf 'github_pat_fixture\n' | bash "$setup" author.example.test >"$fixture/install-unhealthy" 2>&1; then exit 1; fi
+if printf 'github_pat_fixture\n' | bash "$setup" author.example.test --yes >"$fixture/install-unhealthy" 2>&1; then exit 1; fi
 grep -Fq 'author deployment health check failed' "$fixture/install-unhealthy"
 [[ -f "$fixture/install-ran" && "$(git -C "$fixture/author/src" rev-parse HEAD)" == "$failed_install" ]]
 if grep -q '^LPANEL_AUTHOR_DOMAIN=' "$fixture/etc/lpanel.conf"; then exit 1; fi
 
 git -C "$fixture/source" rm -q unhealthy-install
 git -C "$fixture/source" commit -q --no-gpg-sign -m 'Unsigned repair'
-if printf '\n' | bash "$setup" author.example.test >"$fixture/unsigned-retry" 2>&1; then exit 1; fi
+if printf '\n' | bash "$setup" author.example.test --yes >"$fixture/unsigned-retry" 2>&1; then exit 1; fi
 grep -Fq 'update has no trusted signature' "$fixture/unsigned-retry"
 [[ "$(git -C "$fixture/author/src" rev-parse HEAD)" == "$failed_install" ]]
 git -C "$fixture/source" commit -q -S --allow-empty -m 'Signed repair'
 first="$(git -C "$fixture/source" rev-parse HEAD)"
 touch "$fixture/pause-installer"
-bash -x "$setup" author.example.test <<<"" >"$fixture/install-output" 2>&1 &
+bash -x "$setup" author.example.test --yes <<<"" >"$fixture/install-output" 2>&1 &
 first_installer=$!
 for ((attempt=0; attempt<200; attempt++)); do
   [[ ! -f "$fixture/installer-paused" ]] || break
   sleep 0.02
 done
 [[ -f "$fixture/installer-paused" ]]
-bash "$setup" author.example.test <<<"" >"$fixture/concurrent-install" 2>&1 &
+bash "$setup" author.example.test --yes <<<"" >"$fixture/concurrent-install" 2>&1 &
 second_installer=$!
 for ((attempt=0; attempt<200; attempt++)); do
   [[ ! -f "$fixture/installer-waiting" ]] || break
@@ -262,8 +303,12 @@ grep -Fq 'update has no trusted signature' "$fixture/untrusted-update"
 git -C "$fixture/source" commit --allow-empty -q -S -m 'Successful release'
 second="$(git -C "$fixture/source" rev-parse HEAD)"
 status=0
+git -C "$fixture/author/src" show-ref >"$fixture/refs-before-check"
+cp "$fixture/log/author-deploy.log" "$fixture/log-before-check"
 bash "$update" --check || status=$?
 [[ $status -eq 10 && "$(git -C "$fixture/author/src" rev-parse HEAD)" == "$first" ]]
+git -C "$fixture/author/src" show-ref | cmp - "$fixture/refs-before-check"
+cmp "$fixture/log-before-check" "$fixture/log/author-deploy.log"
 for problem in no-certificate ingress-pending; do
   touch "$fixture/$problem"
   if bash "$update" >"$fixture/blocked-update" 2>&1; then exit 1; fi
@@ -392,6 +437,95 @@ bash "$update"
 [[ ! -e "$pending" && "$(cat "$fixture/serving")" == "$candidate" &&
    $(wc -l <"$fixture/deployments") -eq "$deployments" ]]
 
+# Schema-changing candidates must restore the checkpoint before redeploying
+# the old release, including recovery after an interrupted verification.
+printf '0006\n' >"$fixture/database-schema"
+stable="$(git -C "$fixture/author/src" rev-parse HEAD)"
+touch "$fixture/source/schema-upgrade" "$fixture/source/ingress-unhealthy"
+git -C "$fixture/source" add schema-upgrade ingress-unhealthy
+git -C "$fixture/source" commit -q -S -m 'Schema change with failed ingress probe'
+schema_candidate="$(git -C "$fixture/source" rev-parse HEAD)"
+if bash "$update" >"$fixture/schema-probe-failure" 2>&1; then exit 1; fi
+grep -Fq 'update failed and was rolled back' "$fixture/schema-probe-failure"
+grep -Fxq -- "--rollback-schema $schema_candidate" "$fixture/schema-recovery"
+[[ "$(cat "$fixture/database-schema")" == 0006 && "$(cat "$fixture/serving")" == "$stable" &&
+   ! -e "$pending" && ! -e "$fixture/author-etc/.schema-maintenance/fenced" ]]
+
+git -C "$fixture/source" rm -q ingress-unhealthy
+git -C "$fixture/source" commit -q -S -m 'Healthy schema-changing candidate'
+schema_candidate="$(git -C "$fixture/source" rev-parse HEAD)"
+touch "$fixture/interrupt-before-verify"
+if { bash "$update"; } >"$fixture/schema-interrupted" 2>&1; then exit 1; fi
+rm "$fixture/interrupt-before-verify"
+[[ "$(cat "$fixture/database-schema")" == 0007 && ! -s "$pending/decision" ]]
+bash "$update"
+grep -Fxq -- "--rollback-schema $schema_candidate" "$fixture/schema-recovery"
+[[ "$(cat "$fixture/database-schema")" == 0006 && "$(cat "$fixture/serving")" == "$stable" ]]
+
+touch "$fixture/fail-schema-finalization"
+if bash "$update" >"$fixture/schema-finalization-failure" 2>&1; then exit 1; fi
+grep -Fq 'schema finalization is pending' "$fixture/schema-finalization-failure"
+[[ "$(cat "$fixture/database-schema")" == 0007 && "$(cat "$pending/decision")" == 1 &&
+   -f "$fixture/author-etc/.schema-maintenance/fenced" ]]
+rm "$fixture/fail-schema-finalization"
+cp -a "$pending" "$fixture/committed-journal"
+cp "$fixture/schema-recovery" "$fixture/schema-recovery-before-check"
+mkdir "$pending.done"
+touch "$pending.done/retired"
+if bash "$update" --check >"$fixture/committed-check" 2>&1; then exit 1; fi
+grep -Fq 'a committed update requires finalization' "$fixture/committed-check"
+diff -r "$fixture/committed-journal" "$pending"
+cmp "$fixture/schema-recovery-before-check" "$fixture/schema-recovery"
+[[ -f "$pending.done/retired" && -f "$fixture/author-etc/.schema-maintenance/fenced" ]]
+bash "$update"
+grep -Fxq -- "--commit-schema $schema_candidate" "$fixture/schema-recovery"
+[[ "$(cat "$fixture/database-schema")" == 0007 && "$(cat "$fixture/serving")" == "$schema_candidate" &&
+   ! -e "$pending" && ! -e "$fixture/author-etc/.schema-maintenance/fenced" ]]
+
+# Both author entry points reject a legacy worker before deploying anything.
+printf '33\n' >"$fixture/serving-nginx-uid"
+printf 'user www-data;\n' >"$fixture/nginx.conf"
+cp "$fixture/nginx-mutations" "$fixture/prior-nginx-mutations"
+cp "$fixture/deployments" "$fixture/prior-deployments"
+git -C "$fixture/source" commit -q -S --allow-empty -m 'Release for the dedicated worker'
+if bash "$update" >"$fixture/legacy-update" 2>&1; then exit 1; fi
+if setsid bash "$setup" author.example.test --yes </dev/null >"$fixture/legacy-install" 2>&1; then exit 1; fi
+for output in "$fixture/legacy-update" "$fixture/legacy-install"; do
+  grep -Fq 'run lpanel-update first to move nginx to the dedicated worker' "$output"
+done
+cmp "$fixture/prior-nginx-mutations" "$fixture/nginx-mutations"
+cmp "$fixture/prior-deployments" "$fixture/deployments"
+grep -Fxq 'user www-data;' "$fixture/nginx.conf"
+[[ ! -e "$pending" ]]
+
+# The panel has already migrated. A killed author upgrade recovers its own
+# runtime files and signed revision while nginx keeps the same configuration.
+printf '1977\n' >"$fixture/serving-nginx-uid"
+printf 'user lpanel-nginx www-data;\n' >"$fixture/nginx.conf"
+cp "$fixture/nginx.conf" "$fixture/dedicated-nginx.conf"
+printf 'AUTHOR_NGINX_UID=1977\n' >"$fixture/serving-compatible.env"
+install -m 0600 "$fixture/serving-compatible.env" "$fixture/author-etc/author.env"
+touch "$fixture/interrupt-before-verify"
+if { bash "$update"; } >"$fixture/author-interrupted" 2>&1; then exit 1; fi
+rm "$fixture/interrupt-before-verify"
+[[ -s "$pending/service" && ! -s "$pending/decision" ]]
+printf 'incomplete environment\n' >"$fixture/author-etc/author.env"
+(
+  # Exercise the actual nginx boot entry point while author recovery is pending.
+  # shellcheck disable=SC1091
+  source "$fixture/scripts/lpanel-update-lock"
+  # shellcheck disable=SC1090
+  source <(sed -n '/^cmd_recover_nginx_boot() (/,/^)/p' "$ROOT/scripts/lpanel-system")
+  cmd_recover_nginx_boot
+  [[ -s "$pending/service" ]]
+)
+bash "$update"
+[[ "$(cat "$fixture/serving")" == "$schema_candidate" && ! -e "$pending" ]]
+cmp "$fixture/serving-compatible.env" "$fixture/author-etc/author.env"
+cmp "$fixture/dedicated-nginx.conf" "$fixture/nginx.conf"
+cmp "$fixture/prior-nginx-mutations" "$fixture/nginx-mutations"
+[[ "$(cat "$fixture/serving-nginx-uid")" == 1977 ]]
+
 # The standalone installer must branch before the preflight that normally
 # rejects already-installed panels. Supply just the author deployment helper.
 mkdir -p "$fixture/panel/current/scripts"
@@ -403,7 +537,11 @@ IFS= read -r token
 [[ "$token" == github_pat_fixture ]]
 touch "$fixture/existing-panel-used-helper"
 STUB
-chmod +x "$fixture/panel/current/scripts/lpanel-author-install"
+cat >"$fixture/panel/current/scripts/lpanel-system" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == check-nginx-worker && "$(cat "$fixture/serving-nginx-uid")" == 1977 ]]
+STUB
+chmod +x "$fixture/panel/current/scripts/"lpanel-{author-install,system}
 sed -e "s|^PREFIX=.*|PREFIX=$fixture/panel|" \
   -e '/^    \[\[ \$EUID -eq 0 \]\] || die "run as root/d' \
   "$ROOT/install.sh" >"$fixture/install.sh"
@@ -423,6 +561,33 @@ ADMIN=admin.example.test; LANDING=example.test; MAIL=mail.example.test
 ACME_ROOT="$fixture/acme"; SNAKE_CERT="$fixture/fallback.pem"; SNAKE_KEY="$fixture/fallback-key.pem"
 LE="$fixture/le"; SYSTEM_SSL="$fixture/system-ssl"; NGINX_PROBE_CONFIG="$fixture/probe.conf"
 generation=0123456789abcdef0123456789abcdef
+cat >"$fixture/nginx-before.conf" <<'NGINX'
+# user other;
+env user;
+user
+  www-data
+  www-data;
+events {}
+http { map $uri $test { default user; } }
+NGINX
+nginx_config_tokens panel-worker <"$fixture/nginx-before.conf" >"$fixture/nginx-worker.conf"
+grep -Fxq 'user lpanel-nginx www-data;' "$fixture/nginx-worker.conf"
+grep -Fxq 'env user;' "$fixture/nginx-worker.conf"
+grep -Fxq 'http { map $uri $test { default user; } }' "$fixture/nginx-worker.conf"
+[[ $(grep -c 'www-data' "$fixture/nginx-worker.conf") == 1 ]]
+nginx_config_tokens panel-worker <"$fixture/nginx-worker.conf" | cmp -s - "$fixture/nginx-worker.conf"
+if printf 'user www-data;\nuser nobody;\n' | nginx_config_tokens panel-worker; then exit 1; fi
+(
+  id() { [[ "$*" == '-u lpanel-nginx' ]] && printf '1977\n'; }
+  systemctl() { [[ "$*" == 'show --property=MainPID --value nginx' ]] && printf '11\n'; }
+  ps() { [[ "$*" == '--ppid 11 -o euid= -o args=' ]] && printf '%s\n' "$processes"; }
+  processes=$'33 nginx: worker process is shutting down\n1977 nginx: worker process'
+  nginx_worker_running
+  processes+=$'\n33 nginx: worker process'
+  if nginx_worker_running; then exit 1; fi
+  processes='33 nginx: worker process is shutting down'
+  if nginx_worker_running; then exit 1; fi
+)
 render_author "$SNAKE_CERT" "$SNAKE_KEY" dns-only "$generation" >"$fixture/author-before-cert.conf"
 grep -Fq 'return 503;' "$fixture/author-before-cert.conf"
 if grep -q 'proxy_pass' "$fixture/author-before-cert.conf"; then exit 1; fi

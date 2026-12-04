@@ -724,6 +724,22 @@ def test_admin_create_rejects_unsupported_recovery_addresses(
         assert connection.execute("SELECT count(*) FROM audit_log").fetchone() == (0,)
 
 
+def test_doctor_reports_retained_nginx_proxy_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warning = tmp_path / "nginx-proxy-group.warning"
+    monkeypatch.setattr(doctor, "_NGINX_PROXY_WARNING", warning)
+    monkeypatch.setattr(doctor.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(doctor, "_run", lambda *args: "")
+    assert doctor.nginx_check()[1]
+    warning.touch()
+    assert doctor.nginx_check()[1]
+    warning.write_text("Retained the proxy group grant.\n")
+    _, healthy, detail = doctor.nginx_check()
+    assert not healthy
+    assert "Rollback retained the lpanel-nginx proxy group grant" in detail
+
+
 def test_doctor_reports_broken_and_healthy_services(
     db_path: Path, monkeypatch: pytest.MonkeyPatch, fake_agent: FakeAgent
 ) -> None:

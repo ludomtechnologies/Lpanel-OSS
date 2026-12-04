@@ -86,7 +86,7 @@ Author install (Lpanel author only; also installs the account/licensing portal):
   --account-domain DOMAIN   Account portal domain (e.g. account.example.com)
   --signing-key FILE        Ed25519 license signing key (PEM). Its public key must already be
                             in packaging/license-keys/ of the Lpanel release being installed
-  --author-email EMAIL      Your login on the account portal (also used as admin email)
+  --author-email EMAIL      Legacy portal author email (also the default admin email)
   --account-repo OWNER/NAME Private account portal repo (default: ludomtechnologies/Lpanel-Account)
   (GitHub token: env LPANEL_ACCOUNT_GITHUB_TOKEN, read-only access to that repo; asked if unset)
   --with-author             Install the private author back-office with the portal, or add it to an existing portal
@@ -129,6 +129,7 @@ ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
 ACCOUNT_API_SOCKET=/run/lpanel-account/api.sock; ACCOUNT_WEB_SOCKET=/run/lpanel-account/web.sock; AUTHOR_PASS=""
+LEGACY_PORTAL=0
 WITH_AUTHOR=0; AUTHOR_DOMAIN=""; AUTHOR_GH_TOKEN="${LPANEL_AUTHOR_GITHUB_TOKEN:-}"
 unset LPANEL_AUTHOR_GITHUB_TOKEN
 CHANNEL="stable"; WANT_VERSION=""; LOCAL_RELEASE=""; ALLOW_UNSIGNED=0; AUTO_UPDATE="yes"; REPO="$LPANEL_REPO_DEFAULT"
@@ -443,6 +444,7 @@ ask_questions() {
   local need_prompt=0
   [[ -z "$PANEL_DOMAIN" || -z "$ADMIN_DOMAIN" || -z "$MAIL_HOST" || -z "$LANDING_DOMAIN" || -z "$WEB_STACK" ]] && need_prompt=1
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
+    AUTHOR_EMAIL="${AUTHOR_EMAIL:-$ADMIN_EMAIL}"
     [[ -z "$ACCOUNT_DOMAIN" || -z "$SIGNING_KEY_FILE" || -z "$AUTHOR_EMAIL" || -z "$ACCOUNT_GH_TOKEN" ]] && need_prompt=1
   else
     [[ -z "$LICENSE_KEY" ]] && need_prompt=1
@@ -452,13 +454,11 @@ ask_questions() {
   fi
 
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
-    printf '\n%sAuthor install%s — this server gets your Lpanel panel AND the account/licensing portal.\n' "$C_BOLD" "$C_RESET" >"$TTY"
-    printf 'The panel receives a lifetime author license from that portal automatically.\n' >"$TTY"
     if [[ -z "$AUTHOR_EMAIL" ]]; then
-      prompt_value AUTHOR_EMAIL "Your email" "Your author login on the account portal (also the Lpanel admin email)" \
-        "${ADMIN_EMAIL:-}" valid_email_input "Enter a valid email address"
+      prompt_value AUTHOR_EMAIL "Your email" "Lpanel admin email and legacy portal author email" \
+        "" valid_email_input "Enter a valid email address"
     fi
-    valid_email "$AUTHOR_EMAIL" || die "invalid --author-email"
+    valid_email "$AUTHOR_EMAIL" || die "invalid author email (from --author-email or --admin-email)"
     [[ -n "$ADMIN_EMAIL" ]] || ADMIN_EMAIL="$AUTHOR_EMAIL"
     if [[ -z "$SIGNING_KEY_FILE" ]]; then
       prompt_value SIGNING_KEY_FILE "License signing key" \
@@ -534,7 +534,7 @@ ask_questions() {
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     if [[ -z "$ACCOUNT_DOMAIN" ]]; then
       prompt_domain ACCOUNT_DOMAIN "Account Portal Domain" \
-        "Where your Lpanel customers (other hosting companies) manage licenses, and your author area (e.g. account.domain.com)" \
+        "Where your Lpanel customers manage licenses (e.g. account.domain.com)" \
         "${base:+account.$base}"
     fi
     ACCOUNT_DOMAIN="$(lower "$ACCOUNT_DOMAIN")"
@@ -771,7 +771,7 @@ print_summary_and_confirm() {
   printf '  Landing Page Domain  %s\n' "$LANDING_DOMAIN"
   [[ -n "$ADMIN_EMAIL" ]] && printf '  Admin email          %s\n' "$ADMIN_EMAIL"
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
-    printf '  Account Portal       https://%s   (author: %s)\n' "$ACCOUNT_DOMAIN" "$AUTHOR_EMAIL"
+    printf '  Account Portal       https://%s\n' "$ACCOUNT_DOMAIN"
     printf '  License              lifetime author license, issued by your account portal\n'
   else
     printf '  License key          …%s   (checked with %s next)\n' "${LICENSE_KEY: -5}" "$ACCOUNT_URL"
@@ -972,7 +972,7 @@ account_portal_install() {
       >>"$LOG/install.log" 2>&1 || die "git clone of $ACCOUNT_REPO failed"
   fi
   local s
-  for s in install.sh author.sh license.sh update.sh; do
+  for s in install.sh license.sh update.sh; do
     [[ -x "$ACCOUNT_SRC/deploy/cohost/$s" ]] \
       || die "$ACCOUNT_REPO has no deploy/cohost/$s yet — build Lpanel-Account task T0.2 (co-host mode) first"
   done
@@ -984,46 +984,63 @@ account_portal_install() {
       --config-dir "$ACCOUNT_ETC" --data-dir /var/lib/lpanel-account >>"$LOG/install.log" 2>&1 \
     || die "account portal setup failed (see $LOG/install.log)"
 
-  AUTHOR_PASS="$(head -c 32 /dev/urandom | base64 | tr -d '\n/+=' | head -c 20)"
-  if ! printf '%s\n' "$AUTHOR_PASS" | "$ACCOUNT_SRC/deploy/cohost/author.sh" create --email "$AUTHOR_EMAIL" \
-        >>"$LOG/install.log" 2>&1; then
-    AUTHOR_PASS="(unchanged — author account already existed)"
-  fi
   ok "account portal running (https://$ACCOUNT_DOMAIN once its certificate is issued)"
+}
+
+create_legacy_portal_author() {
+  local helper="$ACCOUNT_SRC/deploy/cohost/author.sh" output
+  [[ -x "$helper" ]] || die "the legacy account portal is missing deploy/cohost/author.sh"
+  AUTHOR_PASS="$(openssl rand -hex 16)"
+  if ! output="$(printf '%s\n' "$AUTHOR_PASS" | "$helper" create --email "$AUTHOR_EMAIL" 2>&1)"; then
+    AUTHOR_PASS=""
+    printf '%s\n' "$output" >>"$LOG/install.log"
+    grep -Fxq 'An author already exists' <<<"$output" ||
+      die "could not create the legacy portal author (see $LOG/install.log)"
+  fi
 }
 
 install_author_site() {
   local helper="$PREFIX/current/scripts/lpanel-author-install"
   local options=()
-  [[ -x "$helper" ]] || die "install a panel release that supports the author back-office first"
+  [[ -x "$helper" ]] && "$PREFIX/current/scripts/lpanel-system" check-nginx-worker >/dev/null 2>&1 ||
+    die "run lpanel-update first to move nginx to the dedicated worker"
   [[ $ASSUME_YES -eq 0 ]] || options+=(--yes)
   [[ $SKIP_SSL -eq 1 ]] || options+=(--ssl)
   printf '%s\n' "$AUTHOR_GH_TOKEN" "$CLOUDFLARE_TOKEN" | "$helper" "$AUTHOR_DOMAIN" "${options[@]}"
   unset AUTHOR_GH_TOKEN
   ok "author back-office configured at https://$AUTHOR_DOMAIN"
+  info "For account creation or migration, see docs/AUTHOR-SITE.md"
 }
 
 author_license_issue() {
-  info "Issuing this server's lifetime author license from your account portal"
-  SERVER_FP="$(server_fingerprint)"
-  local out
-  out="$("$ACCOUNT_SRC/deploy/cohost/license.sh" issue-author --email "$AUTHOR_EMAIL" \
-          --fingerprint "$SERVER_FP" --label "$ADMIN_DOMAIN (author server)" 2>>"$LOG/install.log" | tail -n1)"
-  LICENSE_KEY="$(normalize_license_key "$out")"
+  info "Provisioning this server's lifetime author license from your account portal"
+  local helper="$ACCOUNT_SRC/deploy/cohost/license.sh" usage out
+  local args=(provision-host)
+  # Both shipped wrappers print usage before touching the database on an empty invocation.
+  if ! usage="$("$helper" </dev/null 2>&1)" &&
+      [[ "$usage" == 'Usage: license.sh issue-author --email EMAIL --fingerprint FP --label LABEL' ]]; then
+    create_legacy_portal_author
+    LEGACY_PORTAL=1
+    args=(issue-author --email "$AUTHOR_EMAIL")
+  fi
+  args+=(--fingerprint "$SERVER_FP" --label "$ADMIN_DOMAIN (author server)")
+  out="$("$helper" "${args[@]}" </dev/null 2>>"$LOG/install.log")" ||
+    die "account portal host license provisioning failed (see $LOG/install.log)"
+  LICENSE_KEY="$(normalize_license_key "${out##*$'\n'}")"
   valid_license_key "$LICENSE_KEY" || die "the account portal did not return a valid license key (see $LOG/install.log)"
   # Activate against the local portal directly (its public certificate doesn't exist yet).
   license_activate "$ACCOUNT_API_SOCKET"
 }
 
-author_done_lines() {
+account_done_lines() {
   [[ $WITH_ACCOUNT -eq 1 ]] || return 0
-  cat <<EOF
-
-  Account portal https://$ACCOUNT_DOMAIN/   (author area: https://$ACCOUNT_DOMAIN/author)
-  Author login   $AUTHOR_EMAIL / $AUTHOR_PASS
-                 (you must set up 2-factor authentication at first login)
-  Portal updates lpanel-account-update
-EOF
+  printf '\n  Account portal https://%s/\n  Portal updates lpanel-account-update\n' "$ACCOUNT_DOMAIN"
+  if [[ $LEGACY_PORTAL -eq 1 ]]; then
+    printf '  Legacy author  https://%s/author (%s)\n' "$ACCOUNT_DOMAIN" "$AUTHOR_EMAIL"
+    if [[ -n "$AUTHOR_PASS" ]]; then
+      printf '  Author password %s (set up two-factor authentication at first login)\n' "$AUTHOR_PASS"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1468,10 +1485,10 @@ Lpanel admin login
   Password: $ADMIN_PASS
 Change this password after your first login, then delete this file.
 EOF
-  if [[ $WITH_ACCOUNT -eq 1 ]]; then
+  if [[ -n "$AUTHOR_PASS" ]]; then
     cat >>/root/lpanel-credentials.txt <<EOF
 
-Account portal (author)
+Legacy account portal (author)
   URL:      https://$ACCOUNT_DOMAIN/author
   Email:    $AUTHOR_EMAIL
   Password: $AUTHOR_PASS
@@ -1494,7 +1511,7 @@ ${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
 
   License        …${LICENSE_KEY: -5} — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
                  (manage it at $ACCOUNT_URL; renewing keeps the same key)
-$(author_done_lines)
+$(account_done_lines)
 $(cloudflare_guidance)
   Admin username $ADMIN_USER
   Admin password $ADMIN_PASS

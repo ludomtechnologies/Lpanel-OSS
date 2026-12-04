@@ -59,7 +59,7 @@ author_auth_git() (
 )
 
 author_fetch_main() {
-  author_auth_git "$1" -C "$AUTHOR_SRC" fetch --quiet --no-tags origin \
+  author_auth_git "$1" -C "${2:-$AUTHOR_SRC}" fetch --quiet --no-tags origin \
     refs/heads/main:refs/remotes/origin/main
 }
 
@@ -71,6 +71,11 @@ author_ingress_health() {
   "$PANEL_SYSTEM" check-author-ingress "$@"
 }
 
+author_require_nginx_worker() {
+  "$PANEL_SYSTEM" check-nginx-worker >/dev/null 2>&1 ||
+    die "run lpanel-update first to move nginx to the dedicated worker"
+}
+
 author_deploy_context() {
   lock_cohost_deployment "$ACCOUNT_ETC" "${1:-}" ||
     die "co-host deployment is locked or its lock directory is untrusted"
@@ -80,6 +85,10 @@ author_deploy_context() {
   [[ "${LPANEL_ROLE:-panel}" == panel && -n "${LPANEL_ACCOUNT_PORTAL_DOMAIN:-}" ]] ||
     die "a co-hosted account portal is required"
   umask 077
+  if [[ "${1:-}" == read ]]; then
+    AUTHOR_LOG=/dev/null
+    return 0
+  fi
   [[ ! -L "$AUTHOR_LOG" ]] || die "untrusted deployment log"
   touch -- "$AUTHOR_LOG" && chmod 0600 -- "$AUTHOR_LOG" || die "could not protect the deployment log"
 }

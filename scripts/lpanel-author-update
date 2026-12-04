@@ -13,17 +13,28 @@ script_dir="$(dirname -- "$(readlink -f -- "$0")")"
 # shellcheck source=scripts/lpanel-author-common
 . "$script_dir/lpanel-author-common"
 
-author_deploy_context
+check_only=0
+if [[ "${1:-}" == --check ]]; then
+  check_only=1
+  export GIT_OPTIONAL_LOCKS=0
+  author_deploy_context read
+else
+  author_deploy_context
+fi
 domain="${LPANEL_AUTHOR_DOMAIN:-}"
-[[ -n "$domain" && -d "$AUTHOR_SRC/.git" ]] || die "no author site installed"
-private_state_dir "$AUTHOR_ETC" && private_state_dir "$AUTHOR_ROOT" &&
-  private_state_dir "$AUTHOR_SRC" && private_state_dir "$AUTHOR_SRC/.git" || die "untrusted author checkout"
-author_trust_config
-[[ "$(author_git -C "$AUTHOR_SRC" symbolic-ref -q HEAD)" == refs/heads/main &&
-   "$(author_git -C "$AUTHOR_SRC" remote get-url origin)" == "$AUTHOR_REPO" ]] || die "unexpected author checkout"
+
+check_author_checkout() {
+  [[ -n "$domain" && -d "$AUTHOR_SRC/.git" ]] || die "no author site installed"
+  private_state_dir "$AUTHOR_ETC" && private_state_dir "$AUTHOR_ROOT" &&
+    private_state_dir "$AUTHOR_SRC" && private_state_dir "$AUTHOR_SRC/.git" || die "untrusted author checkout"
+  author_trust_config
+  [[ "$(author_git -C "$AUTHOR_SRC" symbolic-ref -q HEAD)" == refs/heads/main &&
+     "$(author_git -C "$AUTHOR_SRC" remote get-url origin)" == "$AUTHOR_REPO" ]] || die "unexpected author checkout"
+}
 
 deploy() {
-  "$AUTHOR_SRC/deploy/cohost/update.sh" --config-dir "$AUTHOR_ETC" </dev/null >>"$AUTHOR_LOG" 2>&1
+  LPANEL_AUTHOR_SCHEMA_RECOVERY=1 "$AUTHOR_SRC/deploy/cohost/update.sh" --config-dir "$AUTHOR_ETC" \
+    </dev/null >>"$AUTHOR_LOG" 2>&1
 }
 
 verify_deployment() {
@@ -33,6 +44,37 @@ verify_deployment() {
 
 pending="$AUTHOR_ETC/.pending-update"
 done_journal="$pending.done"
+runtime_files=(author.env maintenance.env)
+
+private_runtime_file() {
+  [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a' -- "$1")" == "$EUID:600" ]]
+}
+
+snapshot_author_runtime() {
+  local backup="$1" file
+  mkdir -m 0700 -- "$backup" || return 1
+  for file in "${runtime_files[@]}"; do
+    if [[ -e "$AUTHOR_ETC/$file" || -L "$AUTHOR_ETC/$file" ]]; then
+      private_runtime_file "$AUTHOR_ETC/$file" &&
+        cp -p -- "$AUTHOR_ETC/$file" "$backup/$file" &&
+        sync -- "$backup/$file" || return 1
+    fi
+  done
+  sync -- "$backup"
+}
+
+restore_author_runtime() {
+  local backup="$pending/runtime" file
+  [[ -e "$backup" || -L "$backup" ]] || return 0
+  [[ -d "$backup" ]] && private_state_dir "$backup" || return 1
+  for file in "${runtime_files[@]}"; do
+    if [[ -e "$backup/$file" || -L "$backup/$file" ]]; then
+      private_runtime_file "$backup/$file" && write_release_marker "$AUTHOR_ETC" "$file" <"$backup/$file" || return 1
+    else
+      rm -f -- "$AUTHOR_ETC/$file" && sync -- "$AUTHOR_ETC" || return 1
+    fi
+  done
+}
 
 cleanup_retired_journal() {
   [[ -e "$done_journal" || -L "$done_journal" ]] || return 0
@@ -45,6 +87,15 @@ retire_journal() {
   mv -T -- "$pending" "$done_journal" && cleanup_retired_journal
 }
 
+finish_author_schema() {
+  local action="$1" fence="$AUTHOR_ETC/.schema-maintenance/fenced" revision
+  [[ -e "$fence" || -L "$fence" ]] || return 0
+  revision="$(author_git -C "$AUTHOR_SRC" rev-parse HEAD)" &&
+    author_clean_checkout && author_verify_revision "$AUTHOR_SRC" "$revision" || return 1
+  "$AUTHOR_SRC/deploy/cohost/update.sh" --config-dir "$AUTHOR_ETC" "$action" \
+    </dev/null >>"$AUTHOR_LOG" 2>&1 && [[ ! -e "$fence" && ! -L "$fence" ]]
+}
+
 rollback() {
   local revision="" record="$pending"
   [[ ! -L "$pending" ]] || return 1
@@ -52,43 +103,70 @@ rollback() {
     private_state_dir "$pending" || return 1
     record="$pending/previous"
   fi
+  check_author_checkout
   # The previous layout used the rollback revision as the only record.
-  [[ -f "$record" && ! -L "$record" && "$(stat -c '%u:%a' -- "$record")" == "$EUID:600" ]] &&
+  private_runtime_file "$record" &&
     IFS= read -r revision <"$record" && author_verify_revision "$AUTHOR_SRC" "$revision" || return 1
+  # The candidate owns recovery of its schema checkpoint. Restore before
+  # resetting Git so an older migration graph never sees the newer schema.
+  finish_author_schema --rollback-schema && restore_author_runtime || return 1
   log "restoring ${revision:0:7}"
   # The deployment lock excludes other wrapper runs. A killed Git process
   # can leave lock files and new working-tree files from the interrupted reset.
   rm -f -- "$AUTHOR_SRC/.git/"{index.lock,HEAD.lock,ORIG_HEAD.lock,refs/heads/main.lock} &&
     author_git -C "$AUTHOR_SRC" reset -q --hard "$revision" &&
     author_git -C "$AUTHOR_SRC" clean -ffdx >>"$AUTHOR_LOG" 2>&1 &&
-    deploy && verify_deployment && sync -f -- "$AUTHOR_SRC" "$AUTHOR_ETC" &&
-    retire_journal
+    deploy && verify_deployment && sync -f -- "$AUTHOR_SRC" "$AUTHOR_ETC" && retire_journal
 }
 
-# Resolve the previous switch before fetching or changing the checkout.
-sync -- "$AUTHOR_ETC" || die "could not verify durable author update state"
-cleanup_retired_journal || die "could not clean up the retired author update journal"
-if [[ -e "$pending" || -L "$pending" ]]; then
-  if author_update_committed "$pending"; then
-    sync -- "$pending" && retire_journal || die "could not clean up the committed author update journal"
-    log "cleaned up the committed author update"
-  else
-    [[ $# -eq 0 ]] || die "an interrupted update requires recovery; run lpanel-author-update"
-    rollback || die "rollback redeploy failed; recovery is pending (see $AUTHOR_LOG)"
-    log "recovered the previous author deployment"
-    exit 0
+if [[ $check_only -eq 1 ]]; then
+  if [[ -e "$pending" || -L "$pending" ]]; then
+    if author_update_committed "$pending"; then
+      die "a committed update requires finalization; run lpanel-author-update"
+    fi
+    die "an interrupted update requires recovery; run lpanel-author-update"
+  fi
+else
+  author_require_nginx_worker
+  # Resolve the previous deployment before fetching or changing the checkout.
+  sync -- "$AUTHOR_ETC" || die "could not verify durable author update state"
+  cleanup_retired_journal || die "could not clean up the retired author update journal"
+  if [[ -e "$pending" || -L "$pending" ]]; then
+    if author_update_committed "$pending"; then
+      check_author_checkout
+      sync -- "$pending" && finish_author_schema --commit-schema && retire_journal ||
+        die "could not finalize the committed author update journal"
+      log "cleaned up the committed author update"
+    else
+      rollback || die "rollback redeploy failed; recovery is pending (see $AUTHOR_LOG)"
+      log "recovered the previous author deployment"
+      exit 0
+    fi
   fi
 fi
 
+check_author_checkout
 author_clean_checkout || die "the LPanel-Author checkout has local changes"
 local_rev="$(author_git -C "$AUTHOR_SRC" rev-parse HEAD)"
 author_verify_revision "$AUTHOR_SRC" "$local_rev" ||
   die "the installed LPanel-Author revision has no trusted signature (see $AUTHOR_LOG)"
-author_fetch_main "$AUTHOR_TOKEN" || die "fetch failed; check the read-only GitHub token"
-remote_rev="$(author_git -C "$AUTHOR_SRC" rev-parse refs/remotes/origin/main)"
-author_git -C "$AUTHOR_SRC" merge-base --is-ancestor "$local_rev" "$remote_rev" || die "no fast-forward update is available"
+fetch_repo="$AUTHOR_SRC"
+if [[ $check_only -eq 1 ]]; then
+  author_require_nginx_worker
+  # Fetch the signed candidate into a scratch repository. Status checks leave
+  # the installed checkout, deployment log and journals untouched.
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  author_git clone --quiet --shared --bare "$AUTHOR_SRC" "$stage" &&
+    author_git -C "$stage" remote set-url origin "$AUTHOR_REPO" ||
+    die "could not create a scratch repository for the update check"
+  fetch_repo="$stage"
+fi
+author_fetch_main "$AUTHOR_TOKEN" "$fetch_repo" || die "fetch failed; check the read-only GitHub token"
+remote_rev="$(author_git -C "$fetch_repo" rev-parse refs/remotes/origin/main)"
+author_git -C "$fetch_repo" merge-base --is-ancestor "$local_rev" "$remote_rev" || die "no fast-forward update is available"
 if [[ "$local_rev" == "$remote_rev" ]]; then log "up to date (${local_rev:0:7})"; exit 0; fi
-author_verify_revision "$AUTHOR_SRC" "$remote_rev" ||
+author_verify_revision "$fetch_repo" "$remote_rev" ||
   die "the LPanel-Author update has no trusted signature (see $AUTHOR_LOG)"
 if [[ "${1:-}" == --check ]]; then log "update available: ${local_rev:0:7} -> ${remote_rev:0:7}"; exit 10; fi
 
@@ -118,6 +196,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+snapshot_author_runtime "$stage/runtime" || die "could not back up the author runtime configuration"
+
 # Prepared: keep the previous revision and both decision inodes durable
 # before changing the checkout or running the companion deployment.
 printf '%s\n' "$local_rev" >"$stage/previous"
@@ -127,8 +207,9 @@ sync -- "$stage/"{previous,commit-ready,decision,rollback-ready} "$stage" &&
   mv -T -- "$stage" "$pending" && sync -- "$AUTHOR_ETC" "${AUTHOR_ETC%/*}" ||
   die "could not persist the prepared author update"
 deployment_attempted=1
-author_git -C "$AUTHOR_SRC" reset -q --hard "$remote_rev" && deploy ||
-  die "could not deploy the author update (see $AUTHOR_LOG)"
+author_git -C "$AUTHOR_SRC" reset -q --hard "$remote_rev" && sync -f -- "$AUTHOR_SRC" ||
+  die "could not switch to the signed author revision (see $AUTHOR_LOG)"
+deploy || die "could not deploy the author update (see $AUTHOR_LOG)"
 
 # Deployed: record the service change before verifying what is serving.
 printf 1 | write_release_marker "$pending" service || die "could not persist the deployed author update"
@@ -144,5 +225,7 @@ printf 1 | write_release_marker "$pending" verified &&
 trap '' HUP INT TERM
 commit_release_decision "$pending" || die "could not commit the author update"
 committed=1
+finish_author_schema --commit-schema ||
+  die "author update committed but schema finalization is pending (see $AUTHOR_LOG)"
 retire_journal || log "committed author update journal needs cleanup"
 log "author site updated to ${remote_rev:0:7}"

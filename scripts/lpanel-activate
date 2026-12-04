@@ -4,6 +4,7 @@
 # lpanel-pending-update-v1
 # lpanel-phpmyadmin-revoke-v1
 # lpanel-maintenance-switch-v1
+# lpanel-dedicated-nginx-worker-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -600,13 +601,10 @@ restore_nginx_probe_unit() {
 }
 
 setup_api_proxy_group() {
-  # Debian and Ubuntu nginx workers run as www-data and load supplementary
-  # groups when they start. The API gets this group through its systemd unit.
+  # The API starts before nginx renders. The render journal owns the
+  # dedicated worker's grant. Existing legacy grants support rollback.
   if ! getent group lpanel-proxy >/dev/null; then
     groupadd --system lpanel-proxy || return 1
-  fi
-  if ! id -nG www-data | tr ' ' '\n' | grep -Fxq lpanel-proxy; then
-    usermod -a -G lpanel-proxy www-data || return 1
   fi
 }
 
@@ -942,7 +940,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
-  if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate"; then driver="$new"; fi
+  # Keep the dedicated-worker renderer on a downgrade to an older release.
+  if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate" &&
+      { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$new/scripts/lpanel-activate"; }; then
+    driver="$new"
+  fi
   if [[ "$ROLE" == panel ]]; then
     compat_dropin="$API_LEGACY_DROPIN"
     if [[ -n "${LPANEL_AUTHOR_DOMAIN:-}" && ! -x "$new/scripts/lpanel-author-install" ]]; then
