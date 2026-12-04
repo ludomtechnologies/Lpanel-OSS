@@ -425,6 +425,14 @@ id() { [[ "$*" == '-nG www-data' ]] && printf 'www-data lpanel-proxy\n'; }
 apt-get() { printf 'Unexpected package manager call: apt-get %s\n' "$*" >&2; return 98; }
 groupadd() { touch "$fixture/unexpected-user-change"; return 98; }
 usermod() { touch "$fixture/unexpected-user-change"; return 98; }
+nft() {
+  printf '%s\n' "$*" >>"$fixture/nft.calls"
+  case "$*" in
+    '-n list table inet lpanel_node') return 1 ;;  # The fixture has no live node table.
+    'list tables inet') return 0 ;;
+    *) return 98 ;;
+  esac
+}
 systemctl() {
   local guard="$TEST_RELEASE_PREFIX/systemd/lpanel-api.service.d/50-lpanel-db-rollback.conf"
   if [[ "${TEST_FAIL_SNAPSHOT:-0}" == 1 && "$1" == list-unit-files && "${!#}" == lpanel-update.timer ]]; then
@@ -449,7 +457,7 @@ systemctl() {
       touch "$fixture/cloudflare-refresh-queued" ;;
   esac
 }
-export -f curl minisign runuser systemctl write_panel_config assert_release_permissions getent id apt-get groupadd usermod
+export -f curl minisign runuser systemctl nft write_panel_config assert_release_permissions getent id apt-get groupadd usermod
 export UV_CACHE_DIR="$fixture/activation-uv-cache" UV_PYTHON_INSTALL_DIR="$fixture/no-managed-python"
 export UV_PYTHON_INSTALL_MIRROR=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1
 unset NO_PROXY no_proxy
@@ -604,6 +612,7 @@ pack_media() {
   TEST_RELEASE_PREFIX="$node_root" bash "$fixture/update" --yes --allow-unsigned --local "$media/$asset"
   [[ "$(readlink -e "$node_root/current")" == "$node_root/releases/$version" ]]
   [[ "$(readlink -e "$node_root/previous")" == "$node_root/releases/$active_version" ]]
+  [[ "$(<"$fixture/nft.calls")" == $'-n list table inet lpanel_node\nlist tables inet' ]]
 
   cp "$fixture/original-config" "$fixture/etc/lpanel.conf"
   cp "$fixture/modern-activator" "$payload/scripts/lpanel-activate"
