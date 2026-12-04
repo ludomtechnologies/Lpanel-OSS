@@ -1,0 +1,17 @@
+# Hosted Node.js and Python apps
+
+Open **Installed apps** in the client panel and select a site. The runtime menu lists system Node.js and Python installations under `/usr/bin` and administrator-installed versions under `/opt/lpanel/runtimes/node/<version>/bin/node` and `/opt/lpanel/runtimes/python/<version>/bin/python3`. Use a complete `major.minor.patch` directory name for an administrator-installed runtime. Its binary and the directories containing it must be root-owned and writable only by root.
+
+Upload the application to `apps/<name>` in your home directory and install its dependencies as the hosting account user. Enter that name in **App name**. For example, `store` uses `apps/store`. A name starts with a lowercase letter or digit and can also contain underscores and hyphens. **Start arguments** takes a JSON array of arguments to the interpreter. For example, enter `["server.js"]` for Node.js or `["-m", "gunicorn", "--bind", "fd://3", "main:app"]` for a Python environment in which Gunicorn is installed. Put credentials in **Environment variables** as a JSON object with string values. [Gunicorn bind settings](https://docs.gunicorn.org/en/stable/settings.html#bind)
+
+The application must serve HTTP on the inherited listening socket at file descriptor 3. In Node.js, call `server.listen({ fd: 3 })` on the HTTP server. Choose `/` for the entire site or a path such as `/store` and have the app handle requests beginning with that path. nginx forwards the request URI to the application and handles the site's HTTPS certificate. Start, stop, restart, and view recent service logs from the same screen. [systemd socket activation](https://www.freedesktop.org/software/systemd/man/252/systemd.socket.html), [nginx proxy module](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+
+Each process runs as the hosting account user. New services take their CPU, memory, and task limits from the hosting plan. The defaults are 256 MiB, one CPU, and 64 tasks per service. Each account can configure up to eight hosted apps. Account suspension stops the apps and cache. After reactivation restores site and login access, the agent starts apps and the cache in the background. A failed startup appears on the affected app and in agent health. Removing an app keeps the application files in the home directory.
+
+Startup requires an HTTP 2xx, 3xx, or 4xx response to `HEAD /` with `Host: localhost` over the inherited socket. If the app fails the check, the panel rolls back its configuration change. A release switch to an older version without hosted runtime support is blocked while hosted app or cache configuration remains.
+
+## Redis cache
+
+The administrator enables Redis provisioning in **Settings** once a Redis server with ACL and systemd support is available at `/usr/bin/redis-server` on the panel host. The panel starts a separate instance for each participating account. Clients enable it from their selected site and get the Unix socket, ACL username, and password. The same connection works from the account's other sites. [Redis ACL documentation](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/)
+
+The cache allows only Unix socket connections. Its data is in memory and can be lost when the service stops or the host restarts. Redis uses at most half the service's memory budget for cached data, capped at 256 MiB. Administrators can turn off new provisioning while existing caches continue to run.

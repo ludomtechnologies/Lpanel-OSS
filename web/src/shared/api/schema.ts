@@ -488,6 +488,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/runtime/redis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Redis Settings */
+        get: operations["get_redis_settings_api_admin_runtime_redis_get"];
+        /** Update Redis Settings */
+        put: operations["update_redis_settings_api_admin_runtime_redis_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/settings": {
         parameters: {
             query?: never;
@@ -1210,6 +1228,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/runtimes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Installed Runtimes */
+        get: operations["installed_runtimes_api_client_runtimes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites": {
         parameters: {
             query?: never;
@@ -1328,6 +1363,92 @@ export interface paths {
         head?: never;
         /** Set Site Php */
         patch: operations["set_site_php_api_client_sites__id__php_patch"];
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Runtime */
+        get: operations["site_runtime_api_client_sites__id__runtime_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Runtime App */
+        post: operations["create_runtime_app_api_client_sites__id__runtime_apps_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime/apps/{app_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Control Runtime App */
+        post: operations["control_runtime_app_api_client_sites__id__runtime_apps__app_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime/apps/{app_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Runtime App Logs */
+        get: operations["runtime_app_logs_api_client_sites__id__runtime_apps__app_id__logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/runtime/redis": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable Site Redis */
+        post: operations["enable_site_redis_api_client_sites__id__runtime_redis_post"];
+        /** Disable Site Redis */
+        delete: operations["disable_site_redis_api_client_sites__id__runtime_redis_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/client/sites/{id}/ssl": {
@@ -1565,6 +1686,7 @@ export interface components {
             price_cents: number;
             /** Revision */
             revision: number;
+            runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
             /** Slug */
             slug: string;
             /** Sort Order */
@@ -1631,6 +1753,34 @@ export interface components {
             /** Ssl Enabled */
             ssl_enabled: boolean;
         };
+        /** AppControl */
+        AppControl: {
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "start" | "stop" | "restart" | "delete";
+        };
+        /** AppInput */
+        AppInput: {
+            /** Args */
+            args: string[];
+            /** Env */
+            env?: {
+                [key: string]: string;
+            };
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "node" | "python";
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+            /** Version */
+            version: string;
+        };
         /** AppInstallPassword */
         AppInstallPassword: {
             /** Password */
@@ -1669,6 +1819,11 @@ export interface components {
             /** Url */
             url: string;
         };
+        /** AppLogs */
+        AppLogs: {
+            /** Text */
+            text: string;
+        };
         /** AppSettings */
         AppSettings: {
             /**
@@ -1697,6 +1852,27 @@ export interface components {
         AppUpdateJob: {
             /** Id */
             id: string;
+        };
+        /** AppView */
+        AppView: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "node" | "python";
+            /** Path */
+            path: string;
+            /** Root */
+            root: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "starting" | "stopped" | "failed";
+            /** Version */
+            version: string;
         };
         /** AuditEntry */
         AuditEntry: {
@@ -2487,6 +2663,7 @@ export interface components {
             period: "monthly" | "yearly";
             /** Price Cents */
             price_cents: number;
+            runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
             /** Slug */
             slug: string;
             /**
@@ -2567,6 +2744,7 @@ export interface components {
             price_cents?: number;
             /** Revision */
             revision: number;
+            runtime_limits?: components["schemas"]["RuntimeLimits"] | null;
             /** Slug */
             slug?: string;
             /** Sort Order */
@@ -2680,6 +2858,55 @@ export interface components {
              */
             dry_run?: boolean;
         };
+        /** RedisConnection */
+        RedisConnection: {
+            /** Memory Mb */
+            memory_mb: number;
+            /** Password */
+            password: string;
+            /** Socket */
+            socket: string;
+            /** Username */
+            username: string;
+        };
+        /** RedisSetting */
+        RedisSetting: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** RedisSettings */
+        RedisSettings: {
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** RuntimeInventory */
+        RuntimeInventory: {
+            /** Redis Available */
+            redis_available: boolean;
+            /** Runtimes */
+            runtimes: components["schemas"]["RuntimeVersion"][];
+        };
+        /** RuntimeLimits */
+        RuntimeLimits: {
+            /** Cpu Percent */
+            cpu_percent: number;
+            /** Memory Mb */
+            memory_mb: number;
+            /** Tasks Max */
+            tasks_max: number;
+        };
+        /** RuntimeVersion */
+        RuntimeVersion: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "node" | "python";
+            /** Version */
+            version: string;
+        };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
             /** Message */
@@ -2775,6 +3002,14 @@ export interface components {
              * @description PHP-FPM version shared by every site on the account.
              */
             php_version: string;
+        };
+        /** SiteRuntime */
+        SiteRuntime: {
+            /** Apps */
+            apps: components["schemas"]["AppView"][];
+            redis: components["schemas"]["RedisConnection"] | null;
+            /** Redis Enabled */
+            redis_enabled: boolean;
         };
         /** SiteSettingsInput */
         SiteSettingsInput: {
@@ -4078,6 +4313,59 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_redis_settings_api_admin_runtime_redis_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RedisSettings"];
+                };
+            };
+        };
+    };
+    update_redis_settings_api_admin_runtime_redis_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RedisSetting"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RedisSettings"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -5500,6 +5788,26 @@ export interface operations {
             };
         };
     };
+    installed_runtimes_api_client_runtimes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeInventory"];
+                };
+            };
+        };
+    };
     list_sites_api_client_sites_get: {
         parameters: {
             query?: never;
@@ -5796,6 +6104,225 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    site_runtime_api_client_sites__id__runtime_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteRuntime"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    create_runtime_app_api_client_sites__id__runtime_apps_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    control_runtime_app_api_client_sites__id__runtime_apps__app_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app_id: string;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppControl"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    runtime_app_logs_api_client_sites__id__runtime_apps__app_id__logs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                app_id: string;
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppLogs"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    enable_site_redis_api_client_sites__id__runtime_redis_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RedisConnection"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disable_site_redis_api_client_sites__id__runtime_redis_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

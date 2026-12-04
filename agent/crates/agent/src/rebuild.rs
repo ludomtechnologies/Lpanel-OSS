@@ -434,6 +434,7 @@ impl Plan {
             .collect();
         crate::appinstall::stage_pruned_workers(fs, &mut txn, &pruned_vhosts, deadline)?;
         let mut nginx = Vec::new();
+        crate::hosted_runtime::stage_pruned(fs, &mut txn, &pruned_vhosts, &mut nginx)?;
         let mut php = BTreeMap::<String, (Vec<PathBuf>, bool)>::new();
         let mut live_removals = HashSet::new();
         for path in &self.delete {

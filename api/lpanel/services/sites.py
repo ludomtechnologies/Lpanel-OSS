@@ -267,7 +267,7 @@ def _require_no_pending(
 
 
 @contextmanager
-def _lock_site(
+def lock_site(
     db: Session, database_path: Path, site_id: int, *, owner_user_id: int | None = None
 ) -> Iterator[None]:
     with db.begin():
@@ -657,7 +657,7 @@ def delete(
 ) -> None:
     op = "site.delete"
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
+    with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
@@ -762,7 +762,7 @@ def _edit(
     op = f"site.{action}"
     agent_value: JsonValue = value if isinstance(value, str) else list(value)
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
+    with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
@@ -832,7 +832,7 @@ def reconcile(
     user_id: int,
     ip: str,
 ) -> Site | None:
-    with _lock_site(db, database_path, site_id):
+    with lock_site(db, database_path, site_id):
         with db.begin():
             site = get(db, site_id)
             pending = site.pending_operation

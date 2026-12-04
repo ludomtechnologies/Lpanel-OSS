@@ -176,6 +176,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "sort_order": 0,
             "max_db_user_connections": 20,
             "laravel_limits": None,
+            "runtime_limits": None,
             "revision": 0,
         }
         path = f"{ADMIN_PLANS}/{plan['id']}"
@@ -892,34 +893,36 @@ def test_plan_writes_reject_invalid_values_and_internal_fields(
     assert browser.get(ADMIN_PLANS, headers=ADMIN).json() == [created]
 
 
-def test_admin_can_configure_and_clear_laravel_limits(
+@pytest.mark.parametrize("field", ["laravel_limits", "runtime_limits"])
+def test_admin_can_configure_and_clear_service_limits(
     panel: tuple[FastAPI, TestClient],
+    field: str,
 ) -> None:
     app, browser = panel
     limits = {"memory_mb": 512, "cpu_percent": 75, "tasks_max": 20}
     response = browser.post(
         ADMIN_PLANS,
         headers=ADMIN,
-        json={**PLAN_FIELDS, "is_public": True, "laravel_limits": limits},
+        json={**PLAN_FIELDS, "is_public": True, field: limits},
     )
     assert response.status_code == 201, response.text
     created = response.json()
-    assert created["laravel_limits"] == limits
+    assert created[field] == limits
     path = f"{ADMIN_PLANS}/{created['id']}"
 
     with TestClient(app, base_url="https://example.test") as landing:
         public = landing.get(f"{PUBLIC_PLANS}/starter")
         assert public.status_code == 200
-        assert "laravel_limits" not in public.json()
+        assert field not in public.json()
         assert "revision" not in public.json()
     assert browser.get(path, headers=ADMIN).json() == created
     response = browser.patch(
         path,
         headers=ADMIN,
-        json={"laravel_limits": None, "revision": created["revision"]},
+        json={field: None, "revision": created["revision"]},
     )
     assert response.status_code == 200, response.text
-    assert response.json() == {**created, "laravel_limits": None, "revision": 1}
+    assert response.json() == {**created, field: None, "revision": 1}
 
 
 @pytest.mark.parametrize(

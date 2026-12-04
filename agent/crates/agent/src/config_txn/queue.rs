@@ -10,10 +10,11 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
-use super::{ConfigError, ConfigTxn, run_before_deadline};
+use super::{ConfigError, ConfigTxn, RecoveryReport, record_service_error, run_before_deadline};
 use crate::{
     command::{Command, CommandRunner},
     fs_root::FsRoot,
+    hosted_runtime,
     operations::{ServiceState, transient_service_state},
     site::agent_owner,
 };
@@ -27,7 +28,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Worker {
-    unit: String,
+    pub(super) unit: String,
     start: bool,
     was_running: bool,
 }
@@ -36,10 +37,14 @@ pub(crate) fn unit_path(unit: &str) -> PathBuf {
     PathBuf::from("/etc/systemd/system").join(unit)
 }
 
-fn valid_unit(unit: &str) -> bool {
+fn valid_queue_unit(unit: &str) -> bool {
     unit.strip_prefix("lpanel-queue-")
         .and_then(|name| name.strip_suffix(".service"))
         .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn valid_unit(unit: &str) -> bool {
+    valid_queue_unit(unit) || crate::hosted_runtime::valid_unit(unit)
 }
 
 impl ConfigTxn {
@@ -48,8 +53,19 @@ impl ConfigTxn {
         unit: String,
         contents: Option<String>,
     ) -> io::Result<()> {
-        if !valid_unit(&unit) {
+        if !valid_queue_unit(&unit) {
             return Err(io::Error::other("invalid Laravel queue unit"));
+        }
+        self.stage_managed_unit(unit, contents)
+    }
+
+    pub(crate) fn stage_managed_unit(
+        &mut self,
+        unit: String,
+        contents: Option<String>,
+    ) -> io::Result<()> {
+        if !valid_unit(&unit) {
+            return Err(io::Error::other("invalid managed unit"));
         }
         let path = unit_path(&unit);
         let start = contents.is_some();
@@ -129,23 +145,51 @@ fn lock_error(error: nix::errno::Errno) -> ConfigError {
     super::journal_error(Path::new(super::JOURNAL_DIR), error.into())
 }
 
-pub(super) async fn restore_before_write(
+pub(super) async fn restore(
+    fs: &FsRoot,
     runner: &dyn CommandRunner,
     workers: &[Worker],
+    before_write: bool,
     deadline: Instant,
+    report: &mut RecoveryReport,
 ) -> Result<(), ConfigError> {
+    if !before_write {
+        validate(fs, runner, workers, true, deadline).await?;
+        reload(runner, deadline).await?;
+    }
+    // Confirm shared state and required stops before attempting tenant startups.
     for worker in workers {
-        match state(runner, &worker.unit, deadline).await? {
-            ServiceState::Settling => {
-                return Err(ConfigError::ServiceUnsettled(worker.unit.clone()));
-            }
-            ServiceState::Active if !worker.was_running => {
-                return Err(ConfigError::ServiceUnsettled(worker.unit.clone()));
-            }
-            ServiceState::Inactive | ServiceState::Failed if worker.was_running => {
+        if worker.was_running {
+            if !hosted_runtime::valid_unit(&worker.unit) {
+                if before_write {
+                    match state(runner, &worker.unit, deadline).await? {
+                        ServiceState::Settling => {
+                            return Err(ConfigError::ServiceUnsettled(worker.unit.clone()));
+                        }
+                        ServiceState::Active => continue,
+                        _ => (),
+                    }
+                }
                 ensure_started(runner, &worker.unit, deadline).await?;
             }
-            _ => (),
+        } else {
+            ensure_stopped(runner, &worker.unit, deadline).await?;
+        }
+    }
+    for worker in workers
+        .iter()
+        .filter(|worker| worker.was_running && hosted_runtime::valid_unit(&worker.unit))
+    {
+        if let Err(error) = start_worker(fs, runner, &worker.unit, deadline).await {
+            if let Err(stop_error) = stop_hosted_worker(runner, &worker.unit, deadline).await {
+                record_service_error(
+                    report,
+                    &worker.unit,
+                    format!("{error}; could not stop restored unit: {stop_error}"),
+                );
+                return Err(stop_error);
+            }
+            record_service_error(report, &worker.unit, error.to_string());
         }
     }
     Ok(())
@@ -174,16 +218,26 @@ pub(crate) async fn stop_units(
         .args(units.iter().copied());
     // A missing unit or a worker that was already stopped can return an
     // error. The absence of a pending job and an inactive cgroup decide.
-    let _ = run_before_deadline(runner, &command, "stop Laravel queue workers", deadline).await;
+    let _ = run_before_deadline(runner, &command, "stop managed units", deadline).await;
     for &unit in units {
-        if !matches!(
-            state(runner, unit, deadline).await?,
-            ServiceState::Inactive | ServiceState::Failed
-        ) {
-            return Err(ConfigError::ServiceUnsettled(unit.to_owned()));
-        }
+        ensure_stopped(runner, unit, deadline).await?;
     }
     Ok(())
+}
+
+async fn ensure_stopped(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    if matches!(
+        state(runner, unit, deadline).await?,
+        ServiceState::Inactive | ServiceState::Failed
+    ) {
+        Ok(())
+    } else {
+        Err(ConfigError::ServiceUnsettled(unit.to_owned()))
+    }
 }
 
 pub(super) async fn validate(
@@ -202,7 +256,7 @@ pub(super) async fn validate(
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !worker.was_running => (),
                 Err(source) => {
                     return Err(ConfigError::File {
-                        action: "read restored Laravel queue unit",
+                        action: "read restored managed unit",
                         path,
                         source,
                     });
@@ -216,37 +270,70 @@ pub(super) async fn validate(
         let command = Command::new("/usr/bin/systemd-analyze", COMMAND_TIMEOUT)
             .args(["verify", "--"])
             .args(paths);
-        run_before_deadline(runner, &command, "validate Laravel queue units", deadline).await?;
+        run_before_deadline(runner, &command, "validate managed units", deadline).await?;
     }
     Ok(())
 }
 
 pub(super) async fn apply(
+    fs: &FsRoot,
     runner: &dyn CommandRunner,
     workers: &[Worker],
-    restored: bool,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     if workers.is_empty() {
         return Ok(());
     }
-    let reload = Command::new(SYSTEMCTL, COMMAND_TIMEOUT).args(["daemon-reload"]);
-    run_before_deadline(runner, &reload, "reload Laravel queue units", deadline).await?;
+    reload(runner, deadline).await?;
     for worker in workers {
-        if if restored {
-            worker.was_running
+        if worker.start {
+            start_worker(fs, runner, &worker.unit, deadline).await?;
         } else {
-            worker.start
-        } {
-            ensure_started(runner, &worker.unit, deadline).await?;
-        } else if !matches!(
-            state(runner, &worker.unit, deadline).await?,
-            ServiceState::Inactive | ServiceState::Failed
-        ) {
-            return Err(ConfigError::ServiceUnsettled(worker.unit.clone()));
+            ensure_stopped(runner, &worker.unit, deadline).await?;
         }
     }
     Ok(())
+}
+
+async fn reload(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
+    let reload = Command::new(SYSTEMCTL, COMMAND_TIMEOUT).args(["daemon-reload"]);
+    run_before_deadline(runner, &reload, "reload managed units", deadline).await?;
+    Ok(())
+}
+
+async fn start_worker(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    ensure_started(runner, unit, deadline).await?;
+    if let Some(id) = hosted_runtime::service_id(unit) {
+        if !hosted_runtime::wait_for_http(fs, id, deadline).await {
+            return Err(ConfigError::HostedAppNotReady(unit.to_owned()));
+        }
+        if state(runner, unit, deadline).await? != ServiceState::Active {
+            return Err(ConfigError::HostedAppNotReady(unit.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+async fn stop_hosted_worker(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    if let Some(id) = hosted_runtime::service_id(unit) {
+        stop_units(
+            runner,
+            &[&format!("lpanel-hosted-{id}.socket"), unit],
+            deadline,
+        )
+        .await
+    } else {
+        stop_units(runner, &[unit], deadline).await
+    }
 }
 
 pub(crate) async fn ensure_started(
@@ -256,7 +343,7 @@ pub(crate) async fn ensure_started(
 ) -> Result<(), ConfigError> {
     if state(runner, unit, deadline).await? != ServiceState::Active {
         let start = Command::new(SYSTEMCTL, COMMAND_TIMEOUT).args(["start", "--", unit]);
-        run_before_deadline(runner, &start, "start Laravel queue worker", deadline).await?;
+        run_before_deadline(runner, &start, "start managed unit", deadline).await?;
         if state(runner, unit, deadline).await? != ServiceState::Active {
             return Err(ConfigError::ServiceInactive(unit.to_owned()));
         }

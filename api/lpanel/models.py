@@ -146,6 +146,9 @@ class Plan(Base):
     laravel_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
+    runtime_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     revision: Mapped[int] = mapped_column(server_default="0")
     features: Mapped[list[str]] = mapped_column(JSON, default=list)
     is_public: Mapped[bool] = mapped_column(server_default="0")

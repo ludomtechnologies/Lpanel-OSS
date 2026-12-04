@@ -1,3 +1,5 @@
+pub mod hosted_runtime;
+
 use std::{
     cell::OnceCell,
     env, fs,

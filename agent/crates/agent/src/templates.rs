@@ -183,6 +183,7 @@ pub(crate) fn render_vhost_with_root(
         // The recipe's public entrypoint is preserved across vhost renders.
         front_controller => root.ends_with("/public"),
         socket => php_socket(user),
+        hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };

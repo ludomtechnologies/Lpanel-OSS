@@ -509,6 +509,18 @@ fi
 [[ "$output" == *'installed activator cannot verify the license at the release switch'* ]]
 [[ ! -e "$test_root/opt/releases/1.2.2" && ! -L "$test_root/opt/releases/.pending-update" ]]
 sed -i '2i# lpanel-license-switch-v1' "$test_root/opt/current/scripts/lpanel-activate"
+mkdir -m 0700 "$test_root/var/lpanel-agent/hosted-runtime"
+hosted_record="$test_root/var/lpanel-agent/hosted-runtime/alice-app-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+touch "$hosted_record"
+if output="$(UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --version 1.2.2 2>&1)"; then
+  echo 'updater accepted a downgrade without hosted runtime support' >&2
+  exit 1
+fi
+[[ "$output" == *'target release is incompatible with hosted runtimes'* ]]
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.4 ]]
+[[ ! -e "$test_root/opt/releases/1.2.2" && ! -L "$test_root/opt/releases/.pending-update" ]]
+[[ ! -e "$test_root/revocation-activator.called" && ! -e "$test_root/activation.called" ]]
+rm "$hosted_record"
 UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes --version 1.2.2
 [[ -f "$test_root/revocation-activator.called" && ! -e "$test_root/activation.called" ]]
 [[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.2 ]]
