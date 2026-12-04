@@ -315,7 +315,7 @@ systemctl() {
     show)
       if [[ "$*" == 'show --property=MainPID --value lpanel-agent' ]]; then
         printf '1234\n'
-        return
+        return "$?"
       fi
       [[ "$*" == 'show --property=ActiveState --value nginx' ]] || return 1
       printf '%s\n' "${NGINX_SERVICE_STATE:-active}"
@@ -970,8 +970,8 @@ mv -fT "$NGINX_DIR/backup-copy" "$backup"
 if cmd_recover_nginx_boot >"$test_tmp/corrupt-output" 2>&1; then exit 1; fi
 grep -Fq 'Corrupt nginx rollback backup' "$test_tmp/corrupt-output"
 [[ -d "$nginx_journal" && "$(stat -c %i "$default_conf")" != "$default_inode" ]]
-cp -p "$test_tmp/intact-backup" "$NGINX_DIR/backup-copy"
-mv -fT "$NGINX_DIR/backup-copy" "$backup"
+# Use the copy made while the original inode was still allocated.
+mv -fT "$test_tmp/intact-backup" "$backup"
 [[ "$(stat -c %i "$backup")" != "$default_inode" ]]
 
 # Replay after a second interruption that consumed some backup links.
@@ -1363,7 +1363,11 @@ cmp "$test_tmp/original-broken" "$renewals/broken.conf"
   }
   LPANEL_AGENT_SOCKET="$test_tmp/agent.sock"
   python3() {
-    if [[ "$*" != "-I - $LPANEL_AGENT_SOCKET 1234" ]]; then command python3 "$@"; return; fi
+    if [[ "$*" != "-I - $LPANEL_AGENT_SOCKET 1234" ]]; then
+      command python3 "$@"
+      # A bare return in a Bash 5.2 EXIT trap can reuse the trap's exit status.
+      return "$?"
+    fi
     assert_config_locked &&
       ! flock -sn "$nginx_journal/author-agent-start" true &&
       [[ ! -s "$nginx_journal/decision" ]] || return 1

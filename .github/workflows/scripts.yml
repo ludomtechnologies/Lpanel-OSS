@@ -18,7 +18,23 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck jq python3-configobj
       - name: Test installer
         run: |
-          for f in tests/installer/*.sh; do bash "$f"; done
+          logs=$(mktemp -d)
+          trap 'rm -rf -- "$logs"' EXIT
+          failed=0
+          for f in tests/installer/*.sh; do
+            name=${f##*/}
+            log="$logs/$name.log"
+            if ! bash "$f" >"$log" 2>&1; then
+              failed=1
+              cat "$log"
+              IFS= read -r -d '' message < <(tail -n 60 "$log") || true
+              message=${message//%/%25}
+              message=${message//$'\r'/%0D}
+              message=${message//$'\n'/%0A}
+              printf '\n::error title=%s::%s\n' "$name" "$message"
+            fi
+          done
+          exit "$failed"
       - run: |
           for f in install.sh uninstall.sh scripts/* tests/installer/*.sh; do bash -n "$f"; done
           shellcheck -S warning install.sh uninstall.sh scripts/* tests/installer/*.sh
