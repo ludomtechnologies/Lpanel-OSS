@@ -18,6 +18,11 @@ PLAN_BODY_LIMIT = 16 * 1024
 PLAN_ORDER_BODY_LIMIT = 256 * 1024
 PLAN_REORDER_BODY_LIMIT = 1024 * 1024
 REBUILD_BODY_LIMIT = 1024
+# Up to 100 records with a 253-character name and a 1020-character
+# value, allowing six-byte JSON escapes and room for fields and revision.
+DNS_BODY_LIMIT = 768 * 1024
+DNS_TEMPLATE_PATH = "/api/admin/dns/template"
+CLIENT_DNS_ZONES_PATH = "/api/client/dns/zones"
 PLANS_PATH = "/api/admin/plans"
 PLAN_ORDER_PATH = f"{PLANS_PATH}/order"
 PLAN_REORDER_PATH = f"{PLANS_PATH}/reorder"
@@ -143,6 +148,14 @@ class PanelIngress:
             limit, too_large = PLAN_ORDER_BODY_LIMIT, "Content Too Large"
         elif method == "PUT" and route_path == PLAN_REORDER_PATH:
             limit, too_large = PLAN_REORDER_BODY_LIMIT, "Plan order request too large."
+        elif method == "PUT" and (
+            route_path == DNS_TEMPLATE_PATH
+            or (
+                route_path.rpartition("/")[0] == CLIENT_DNS_ZONES_PATH
+                and not route_path.endswith("/")
+            )
+        ):
+            limit, too_large = DNS_BODY_LIMIT, "DNS request too large."
         elif (method == "POST" and route_path == PLANS_PATH) or (
             method == "PATCH" and route_path.rpartition("/")[0] == PLANS_PATH
         ):

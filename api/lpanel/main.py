@@ -21,6 +21,7 @@ from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import (
     appinstall,
     database_quota,
+    dns,
     mailer,
     orders,
     phpmyadmin,
@@ -106,10 +107,13 @@ def create_app(
         quota_worker = asyncio.create_task(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
+        dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
         try:
             yield
         finally:
             stop.set()
+            dns_worker.cancel()
+            await asyncio.gather(dns_worker, return_exceptions=True)
             # Give the current job time to finish. Cancellation closes the
             # active RPC and leaves the running job for startup reconciliation.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)

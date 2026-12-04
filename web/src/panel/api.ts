@@ -17,6 +17,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
 
   return {
+    async dnsZones(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/dns/zones', { signal }))
+    },
+    async dnsZone(domain: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/dns/zones/{domain}', { params: { path: { domain } }, signal }))
+    },
+    async saveDnsZone(domain: string, body: ClientSchema['DnsChange'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/dns/zones/{domain}', { params: { path: { domain } }, body, signal }))
+    },
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },

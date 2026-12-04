@@ -25,6 +25,7 @@ class FakeAgent:
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
         self.calls: list[AgentCall] = []
+        self.dns_authorizations: list[str] = []
         self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
     def queue_result(self, result: JsonValue) -> None:
@@ -82,6 +83,23 @@ class FakeAgent:
             if reply is None:
                 await reader.read()
                 return
+            if (
+                call["op"] == "dns.apply"
+                and isinstance(reply, dict)
+                and reply.get("ok")
+            ):
+                generation = call["params"]["ownership_generation"]
+                assert isinstance(generation, str)
+                event = {
+                    "id": call["id"],
+                    "event": "dns_authorize",
+                    "generation": generation,
+                }
+                writer.write(json.dumps(event).encode() + b"\n")
+                await writer.drain()
+                if await reader.readline() != json.dumps(generation).encode() + b"\n":
+                    return
+                self.dns_authorizations.append(generation)
             if isinstance(reply, dict):
                 reply = json.dumps({"id": call["id"], **reply}).encode() + b"\n"
             writer.write(reply)

@@ -186,13 +186,25 @@ account_records() {
 }
 
 check_mounts() {
-  local policy="$1" mounts target source filesystem path dir
+  local policy="$1" mounts target source filesystem path index
   shift
-  local paths=("$@")
+  local paths=("$@") parents=() canonical_parents=()
+  # Resolve parents in batches, leaving the final path component intact so
+  # that mounts at the original and parent-resolved paths are both checked.
   for path in "$@"; do
-    dir="$(realpath -m -- "${path%/*}")"
-    paths+=("${dir%/}/${path##*/}")
+    parents+=("${path%/*}")
   done
+  if (( ${#parents[@]} )); then
+    mapfile -d '' -t canonical_parents < <(
+      printf '%s\0' "${parents[@]}" | xargs -0 realpath -m -z --
+    )
+    wait "$!" && [[ "${#canonical_parents[@]}" == "${#parents[@]}" ]] ||
+      die "could not resolve the uninstall paths for mount checks"
+    for index in "${!canonical_parents[@]}"; do
+      path="${paths[index]}"
+      paths+=("${canonical_parents[index]%/}/${path##*/}")
+    done
+  fi
   managed_pma_mount=0
   mounts="$(findmnt --noheadings --output TARGET,SOURCE,FSTYPE --raw)" && [[ -n "$mounts" ]] ||
     die "could not check mounts under the uninstall paths"

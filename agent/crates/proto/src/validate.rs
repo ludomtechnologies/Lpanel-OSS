@@ -1,3 +1,5 @@
+pub mod dns;
+
 use std::{
     cell::OnceCell,
     env, fs,

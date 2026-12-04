@@ -5,6 +5,7 @@
 # lpanel-phpmyadmin-revoke-v1
 # lpanel-maintenance-switch-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
+# lpanel-dns-db-restore-v1
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
@@ -24,6 +25,7 @@ SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
 PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
+DNS_DIRECTORY=/etc/powerdns/lpanel
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 API_SWITCH_GUARD="$SYSTEMD_DIR/lpanel-api.service.d/50-lpanel-db-rollback.conf"
 API_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-api.service.d/40-lpanel-legacy-api.conf"
@@ -395,8 +397,47 @@ trusted_backup() {
   }
 }
 
+check_dns_db_restore() {
+  # The caller holds the agent configuration lock, which also rejects pending
+  # config recovery. DNS can still be serving when LPANEL_DNS_ENABLED is off.
+  /usr/bin/python3 -I - "$DNS_DIRECTORY" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+
+def trusted(path, kind):
+    info = path.lstat()
+    if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise OSError(f"untrusted PowerDNS path: {path}")
+
+def verify_empty(directory):
+    try:
+        trusted(directory.parent, stat.S_ISDIR)
+        trusted(directory, stat.S_ISDIR)
+    except FileNotFoundError:
+        return
+
+    registry = directory / "named.conf"
+    zones = directory / "zones"
+    trusted(registry, stat.S_ISREG)
+    trusted(zones, stat.S_ISDIR)
+    with registry.open("rb") as stream:
+        content = stream.read(4097)
+    if len(content) > 4096 or content.strip() not in (b"", b"// Managed by Lpanel"):
+        raise OSError("the managed PowerDNS registry is not empty")
+    if next(zones.iterdir(), None) is not None:
+        raise OSError("the managed PowerDNS zone directory is not empty")
+
+try:
+    verify_empty(Path(sys.argv[1]))
+except OSError as error:
+    sys.exit(str(error))
+PY
+}
+
 restore_activation_db() {
-  local backup="$1" input=/dev/null directory
+  local backup="$1" dns_storage="${2:-unchanged}" input=/dev/null directory
   if [[ -n "$backup" ]]; then
     trusted_backup "$backup" || return 1
     input="$backup"
@@ -407,14 +448,17 @@ restore_activation_db() {
   fi
   as_service_user /usr/bin/python3 -I -c '
 import os
+from contextlib import closing
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
 
 target = Path(sys.argv[1])
 install_backup = sys.argv[2] == "yes"
+dns_storage = sys.argv[3]
 paths = [target] + [target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
 stage = Path(tempfile.mkdtemp(prefix=".lpanel-restore-", dir=target.parent))
 directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -438,6 +482,19 @@ try:
             shutil.copyfileobj(sys.stdin.buffer, dest)
             dest.flush()
             os.fsync(dest.fileno())
+        if dns_storage == "empty":
+            # The activation lock keeps PowerDNS storage empty across this
+            # switch. The backup receipts describe a different point in time.
+            # Invalidate them in the staged database before it can go live.
+            with closing(sqlite3.connect(replacement)) as connection, connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+                                      ("table", "dns_zones")).fetchone():
+                    connection.execute("""UPDATE dns_zones
+                                  SET published_revision = 0, published = NULL,
+                                      boot_id = NULL, deadline_ns = 0,
+                                      failed = 0, retry_at = 0""")
+            with replacement.open("rb") as staged_db:
+                os.fsync(staged_db.fileno())
     # Persist the saved links and the staging directory before touching any
     # live name. The API guard keeps the files offline if recovery is interrupted.
     stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
@@ -457,7 +514,7 @@ try:
         target.unlink()
         changed.append(target)
     os.fsync(directory)
-except OSError as error:
+except (OSError, sqlite3.Error) as error:
     print(f"Could not restore the panel database: {error}", file=sys.stderr)
     try:
         for path in reversed(changed):
@@ -476,7 +533,7 @@ finally:
     os.close(directory)
     if not keep_stage:
         shutil.rmtree(stage, ignore_errors=True)
-' "$DB_FILE" "${backup:+yes}" <"$input"
+' "$DB_FILE" "${backup:+yes}" "$dns_storage" <"$input"
 }
 
 write_backup_marker() {
@@ -948,7 +1005,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
-  if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate"; then driver="$new"; fi
+  if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate" &&
+     { grep -Fxq '# lpanel-dns-db-restore-v1' "$new/scripts/lpanel-activate" ||
+       ! grep -Fxq '# lpanel-dns-db-restore-v1' "$driver/scripts/lpanel-activate"; }; then
+    driver="$new"
+  fi
   if [[ "$ROLE" == panel ]]; then
     compat_dropin="$API_LEGACY_DROPIN"
     installed_links+=(/usr/local/sbin/lpanel-system /usr/local/bin/lpanel)
@@ -1005,6 +1066,8 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     if [[ $ROLLBACK -eq 1 ]]; then
       if [[ $RESTORE_DB -eq 1 ]]; then
+        check_dns_db_restore ||
+          die "database restore blocked until managed DNS zones are withdrawn and PowerDNS storage is verified empty"
         [[ -f "$BACKUP_DIR/last-switch-db" && ! -L "$BACKUP_DIR/last-switch-db" ]] &&
           mapfile -t saved_marker <"$BACKUP_DIR/last-switch-db" && [[ ${#saved_marker[@]} -eq 1 ]] ||
           die "no trusted pre-update database backup is recorded"
@@ -1213,7 +1276,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       as_service_user "$new/venv/bin/lpanel" db migrate || { rollback_now; return 1; }
     elif [[ $RESTORE_DB -eq 1 ]]; then
       db_dirty=1
-      restore_activation_db "$rollback_backup" || restore_status=$?
+      restore_activation_db "$rollback_backup" empty || restore_status=$?
       if [[ $restore_status -ne 0 ]]; then
         if [[ $restore_status -ne 1 ]]; then
           recovering=1

@@ -377,7 +377,7 @@ async fn active_php_version(
     }))
 }
 
-fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
+pub(crate) fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
     if let Some(cutoff) = cutoff {
         let now =
             clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import AuditLog, Job, User
+from lpanel.routers import dns
 from lpanel.routers.admin import (
     accounts,
     apps,
@@ -28,6 +29,7 @@ router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
 )
 router.include_router(accounts.router)
+router.include_router(dns.admin_router)
 router.include_router(apps.router)
 router.include_router(databases.router)
 router.include_router(orders.router)

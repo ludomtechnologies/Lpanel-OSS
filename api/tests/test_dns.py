@@ -1,0 +1,687 @@
+import asyncio
+from collections.abc import AsyncIterator
+
+import pytest
+import test_sites
+from alembic import command
+from conftest import FakeAgent
+from pydantic import JsonValue
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
+from test_sites import ADMIN_HEADERS, CLIENT_HEADERS, SITES, browser
+
+from lpanel.agent import AgentClient, AgentConflictError
+from lpanel.config import Settings
+from lpanel.db import migrate, migration_config
+from lpanel.middleware import API_BODY_LIMIT, DNS_BODY_LIMIT
+from lpanel.models import Account, AuditLog, DnsZone, Site
+from lpanel.services import dns, sites
+
+settings = test_sites.settings
+engine = test_sites.engine
+
+CLIENT_ZONES = "/api/client/dns/zones"
+ADMIN_ZONES = "/api/admin/dns/zones"
+TEMPLATE = "/api/admin/dns/template"
+DOMAIN = "shop.customer.test"
+ALIAS = "shop.alias.test"
+OTHER = "other.tenant.test"
+RECORD = {"name": "www", "type": "AAAA", "ttl": 600, "value": "2001:db8::1"}
+
+
+def seed(settings: Settings, engine: Engine) -> None:
+    settings.dns_enabled = True
+    settings.dns_nameservers = "ns1.dns.example.net ns2.dns.example.net"
+    settings.public_ip = "192.0.2.2"
+    settings.dns_ipv6 = "2001:db8::2"
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain=DOMAIN,
+                    aliases=[ALIAS],
+                    php_version="8.3",
+                ),
+                Site(id=2, account_id=2, domain=OTHER, php_version="8.3"),
+            ]
+        )
+    dns.reconcile_inventory(engine, settings)
+
+
+def test_client_and_admin_dns_authorization_validation_and_audit(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    seed(settings, engine)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            headers = {**CLIENT_HEADERS, "Host": settings.panel_domain}
+            response = await client.get(CLIENT_ZONES, headers=headers)
+            assert response.status_code == 200
+            assert {row["domain"] for row in response.json()} == {DOMAIN, ALIAS}
+            assert (
+                await client.get(f"{CLIENT_ZONES}/{OTHER}", headers=headers)
+            ).status_code == 404
+            assert (
+                await client.put(
+                    f"{CLIENT_ZONES}/{OTHER}",
+                    headers=headers,
+                    json={"revision": 1, "records": [RECORD]},
+                )
+            ).status_code == 404
+            assert (await client.get(ADMIN_ZONES, headers=headers)).status_code == 403
+            assert (
+                await client.get(
+                    ADMIN_ZONES,
+                    headers={**ADMIN_HEADERS, "Host": settings.panel_domain},
+                )
+            ).status_code == 403
+            assert (
+                await client.put(TEMPLATE, headers=headers, json={"records": []})
+            ).status_code == 403
+            assert fake_agent.calls == []
+
+            response = await client.get(ADMIN_ZONES)
+            assert {row["domain"] for row in response.json()["items"]} == {
+                DOMAIN,
+                ALIAS,
+                OTHER,
+            }
+            original = (
+                await client.get(f"{CLIENT_ZONES}/{DOMAIN}", headers=headers)
+            ).json()
+            assert {record["type"] for record in original["records"]} == {
+                "A",
+                "AAAA",
+                "MX",
+                "TXT",
+                "CAA",
+            }
+            assert original["nameservers"] == [
+                "ns1.dns.example.net",
+                "ns2.dns.example.net",
+            ]
+            assert original["status"] == "pending"
+            url = f"{CLIENT_ZONES}/{DOMAIN}"
+            edit = {"revision": original["revision"], "records": [RECORD]}
+            missing_csrf = {**headers, "X-CSRF-Token": ""}
+            assert (
+                await client.put(url, headers=missing_csrf, json=edit)
+            ).status_code == 403
+            assert (
+                await client.put(
+                    url, headers=headers, json={**edit, "records": [RECORD] * 101}
+                )
+            ).status_code == 422
+            assert (
+                await client.put(
+                    url,
+                    headers=headers,
+                    json={**edit, "records": [{**RECORD, "type": "NS"}]},
+                )
+            ).status_code == 422
+            assert fake_agent.calls == []
+
+            fake_agent.queue_error("validation", "record 1: invalid record value")
+            response = await client.put(url, headers=headers, json=edit)
+            assert response.status_code == 422
+            assert response.json()["detail"] == "record 1: invalid record value"
+            assert (await client.get(url, headers=headers)).json() == original
+
+            fake_agent.queue_result({})
+            response = await client.put(url, headers=headers, json=edit)
+            assert response.status_code == 200
+            assert response.json()["records"] == [RECORD]
+            assert response.json()["status"] == "pending"
+            assert response.json()["revision"] == original["revision"] + 1
+            assert (
+                await client.put(url, headers=headers, json=edit)
+            ).status_code == 409
+
+            fake_agent.queue_result({})
+            assert (
+                await client.put(TEMPLATE, json={"records": [RECORD]})
+            ).status_code == 200
+            assert (await client.get(TEMPLATE)).json()["records"] == [RECORD]
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["dns.validate"] * 3
+    with Session(engine) as db, db.begin():
+        logs = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [(log.action, log.user_id) for log in logs] == [
+            ("dns.change", 2),
+            ("dns.template_change", 1),
+        ]
+        db.add(Site(id=3, account_id=2, domain="new.customer.test", php_version="8.3"))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        new = db.get(DnsZone, "new.customer.test")
+        assert new is not None and new.records == [RECORD]
+
+
+def test_worker_publishes_and_retries_an_uncertain_revision(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed(settings, engine)
+    cutoff = 100_000_000_000
+    monkeypatch.setattr(dns, "monotonic_ns", lambda: cutoff)
+    job = dns.claim(engine, settings)
+    assert job is not None and job.domain == OTHER
+    dns.finish(engine, job, None)
+    with Session(engine) as db, db.begin():
+        zone = db.get(DnsZone, OTHER)
+        assert zone is not None and zone.failed
+        zone.retry_at = 0
+        for name in (DOMAIN, ALIAS):
+            pending = db.get(DnsZone, name)
+            assert pending is not None
+            pending.published_revision = pending.revision
+    assert dns.claim(engine, settings) is None
+    cutoff += 20_000_000_000
+
+    async def exercise() -> None:
+        stop = asyncio.Event()
+
+        async def reply() -> dict[str, JsonValue]:
+            stop.set()
+            return {"ok": True, "result": {"serial": 1}}
+
+        fake_agent.queue_response(reply())
+        async with fake_agent.serve():
+            await asyncio.wait_for(
+                dns.run(engine, AgentClient(fake_agent.socket_path), settings, stop), 5
+            )
+
+    asyncio.run(exercise())
+    [call] = fake_agent.calls
+    assert call["op"] == "dns.apply"
+    assert call["params"]["domain"] == OTHER
+    assert fake_agent.dns_authorizations == [call["params"]["ownership_generation"]]
+    with Session(engine) as db:
+        zone = db.get(DnsZone, OTHER)
+        assert zone is not None and zone.published is not None
+        assert zone.published["serial"] == 1
+        assert dns.summarize(zone).status == "published"
+    dns.finish(engine, job, dns.DnsReceipt(serial=2))
+    with Session(engine) as db:
+        zone = db.get(DnsZone, OTHER)
+        assert zone is not None and zone.published is not None
+        assert zone.published["serial"] == 1
+
+
+@pytest.mark.parametrize("template", [False, True])
+def test_dns_writes_accept_large_record_sets_and_enforce_their_body_limit(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, template: bool
+) -> None:
+    seed(settings, engine)
+    records = [
+        {"name": f"txt{i}", "type": "TXT", "ttl": 300, "value": "\\" * 1020}
+        for i in range(dns.MAX_RECORDS)
+    ]
+    url = TEMPLATE if template else f"{CLIENT_ZONES}/{DOMAIN}"
+    headers = (
+        ADMIN_HEADERS if template else {**CLIENT_HEADERS, "Host": settings.panel_domain}
+    )
+    payload = {"records": records} if template else {"revision": 1, "records": records}
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b" " * DNS_BODY_LIMIT
+        yield b" "
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            fake_agent.queue_result({})
+            saved = await client.put(url, headers=headers, json=payload)
+            assert len(saved.request.content) > API_BODY_LIMIT
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["records"] == records
+
+            for oversized in (b" " * (DNS_BODY_LIMIT + 1), chunks()):
+                response = await client.put(url, headers=headers, content=oversized)
+                assert response.status_code == 413
+                assert response.json()["detail"] == "DNS request too large."
+            response = await client.post(url, headers=headers, json=payload)
+            assert response.status_code == 413
+            assert response.json()["detail"] == "API request too large."
+
+    asyncio.run(exercise())
+    [call] = fake_agent.calls
+    assert call["op"] == "dns.validate"
+    assert call["params"]["records"] == records
+
+
+def test_dns_expansion_checks_license_per_record_set(
+    settings: Settings, engine: Engine
+) -> None:
+    seed(settings, engine)
+
+    def deny_expansion() -> None:
+        raise PermissionError("license restricted")
+
+    with Session(engine) as db:
+        existing = dns.zone_view(dns.get_zone(db, DOMAIN, 2))
+        db.rollback()
+        # Overall record count drops, but the apex A record set gains a member.
+        addresses = [record for record in existing.records if record.type == "A"]
+        expanded = [*addresses, addresses[0].model_copy(update={"value": "192.0.2.8"})]
+        with pytest.raises(PermissionError, match="license restricted"):
+            dns.change_zone(
+                db,
+                DOMAIN,
+                dns.DnsChange(revision=existing.revision, records=expanded),
+                2,
+                None,
+                settings=settings,
+                authorize_add=deny_expansion,
+            )
+        changed = dns.change_zone(
+            db,
+            DOMAIN,
+            dns.DnsChange(revision=existing.revision, records=expanded[1:]),
+            2,
+            None,
+            settings=settings,
+            authorize_add=deny_expansion,
+        )
+        assert changed.records == expanded[1:]
+
+
+def test_withdraws_old_authority_before_publishing_a_different_tenants_child(
+    settings: Settings, engine: Engine
+) -> None:
+    seed(settings, engine)
+    child = f"other.{DOMAIN}"
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=3, account_id=2, domain=child, php_version="8.3"))
+        db.add(Site(id=4, account_id=2, domain="example.test", php_version="8.3"))
+        for zone in db.scalars(select(DnsZone)):
+            zone.published_revision = zone.revision
+    dns.reconcile_inventory(engine, settings)
+    withdrawal = dns.claim(engine, settings)
+    assert withdrawal is not None and withdrawal.domain == DOMAIN
+    assert withdrawal.params["records"] is None
+    assert dns.claim(engine, settings) is None
+    dns.finish(engine, withdrawal, dns.DnsReceipt(serial=None))
+    child_zone = dns.claim(engine, settings)
+    assert child_zone is not None and child_zone.domain == child
+    dns.finish(engine, child_zone, dns.DnsReceipt(serial=1))
+    assert dns.claim(engine, settings) is None
+
+    with Session(engine) as db, db.begin():
+        site = db.get(Site, 1)
+        assert site is not None
+        site.aliases = []
+    dns.reconcile_inventory(engine, settings)
+    withdrawal = dns.claim(engine, settings)
+    assert withdrawal is not None and withdrawal.domain == ALIAS
+    assert withdrawal.params["records"] is None
+    dns.finish(engine, withdrawal, dns.DnsReceipt(serial=None))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        assert db.get(DnsZone, ALIAS) is None
+        assert db.get(DnsZone, "example.test") is None
+
+
+def test_domain_reuse_starts_with_a_new_tenants_template(
+    settings: Settings, engine: Engine
+) -> None:
+    seed(settings, engine)
+    with Session(engine) as db, db.begin():
+        zone = db.get(DnsZone, DOMAIN)
+        assert zone is not None
+        zone.records = [
+            {"name": "@", "type": "TXT", "ttl": 300, "value": "old verification"}
+        ]
+        for entry in db.scalars(select(DnsZone)):
+            entry.published_revision = entry.revision
+        dns.enqueue(zone)
+        old = db.get(Site, 1)
+        assert old is not None
+        db.delete(old)
+        db.flush()
+        db.add(Site(id=5, account_id=2, domain=DOMAIN, php_version="8.3"))
+    # A pending revision from the prior owner is ineligible even if inventory
+    # reconciliation has not run since the reassignment.
+    assert dns.claim(engine, settings) is None
+    dns.reconcile_inventory(engine, settings)
+    for expected in sorted([DOMAIN, ALIAS]):
+        job = dns.claim(engine, settings)
+        assert (
+            job is not None and job.domain == expected and job.params["records"] is None
+        )
+        dns.finish(engine, job, dns.DnsReceipt(serial=None))
+    dns.reconcile_inventory(engine, settings)
+    dns.reconcile_inventory(engine, settings)
+    job = dns.claim(engine, settings)
+    assert job is not None and job.domain == DOMAIN
+    assert all("old verification" not in str(value) for value in job.params.values())
+
+
+@pytest.mark.parametrize("change", ["account", "wildcard", "canonical", "revision"])
+def test_agent_dispatch_rechecks_ownership_after_claim(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, change: str
+) -> None:
+    seed(settings, engine)
+    with Session(engine) as db, db.begin():
+        for zone in db.scalars(select(DnsZone).where(DnsZone.domain != DOMAIN)):
+            zone.published_revision = zone.revision
+    job = dns.claim(engine, settings)
+    assert job is not None and job.domain == DOMAIN
+
+    async def change_before_authorization() -> dict[str, JsonValue]:
+        with Session(engine) as db, db.begin():
+            if change == "account":
+                site = db.get(Site, 1)
+                assert site is not None
+                site.account_id = 2
+            elif change == "revision":
+                zone = db.get(DnsZone, DOMAIN)
+                assert zone is not None
+                dns.enqueue(zone)
+            else:
+                other = db.get(Site, 2)
+                assert other is not None
+                other.aliases = [
+                    f"*.{DOMAIN}"
+                    if change == "wildcard"
+                    else f"Legacy.{DOMAIN.upper()}."
+                ]
+        return {"ok": True, "result": {"serial": 1}}
+
+    async def exercise() -> None:
+        fake_agent.queue_response(change_before_authorization())
+        async with fake_agent.serve():
+            with pytest.raises(AgentConflictError, match="ownership changed"):
+                await asyncio.to_thread(
+                    dns.publish,
+                    engine,
+                    AgentClient(fake_agent.socket_path),
+                    settings,
+                    job,
+                )
+
+    asyncio.run(exercise())
+    assert len(fake_agent.calls) == 1
+    assert fake_agent.dns_authorizations == []
+    with Session(engine) as db:
+        zone = db.get(DnsZone, DOMAIN)
+        assert zone is not None and dns.summarize(zone).status == "pending"
+
+
+@pytest.mark.parametrize("source", ["legacy", "invalid", "pending", "mail", "account"])
+def test_edit_and_template_creation_use_the_complete_account_namespace(
+    settings: Settings, engine: Engine, source: str
+) -> None:
+    seed(settings, engine)
+    child = f"Legacy.{DOMAIN.upper()}."
+    with Session(engine) as db, db.begin():
+        if source == "mail":
+            db.execute(
+                text("CREATE TABLE mail_domains (domain TEXT, account_id INTEGER)")
+            )
+            db.execute(
+                text("INSERT INTO mail_domains VALUES (:domain, 2)"), {"domain": child}
+            )
+        elif source == "account":
+            # Different hosting accounts can have the same panel user.
+            account = db.get(Account, 2)
+            assert account is not None
+            account.owner_user_id = 2
+            site = db.get(Site, 2)
+            assert site is not None
+            site.aliases = [child]
+        else:
+            site = db.get(Site, 2)
+            assert site is not None
+            if source == "pending":
+                site.pending_operation = {"action": "set_aliases", "aliases": [child]}
+            else:
+                label = "Legacy" if source == "legacy" else "_historic"
+                site.aliases = [f"{label}。{DOMAIN.upper().replace('.', '。')}。"]
+
+    with Session(engine) as db:
+        edit = dns.DnsChange(revision=1, records=[])
+        with pytest.raises(dns.ZoneConflict, match="cannot currently publish"):
+            dns.validate_change(db, DOMAIN, edit, 2, settings)
+        with pytest.raises(dns.ZoneConflict, match="cannot currently publish"):
+            dns.change_zone(
+                db, DOMAIN, edit, 2, None, settings=settings, authorize_add=lambda: None
+            )
+        dns.change_template(
+            db, dns.DnsRecords(records=[]), dns.nameservers(settings), 1, None
+        )
+        with db.begin():
+            db.delete(dns.get_zone(db, DOMAIN))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        assert db.get(DnsZone, DOMAIN) is None
+
+
+def test_dns_migration_refreshes_existing_web_namespace(
+    settings: Settings, engine: Engine
+) -> None:
+    legacy = "*.CUSTOMER。TEST。"
+    with engine.begin() as connection:
+        config = migration_config()
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0030")
+        connection.execute(
+            text("""
+            INSERT INTO sites (id, account_id, domain, aliases, php_version)
+            VALUES (2, 2, 'other.test', json_array(:alias), '8.3')
+        """),
+            {"alias": legacy},
+        )
+        connection.execute(
+            text("""
+            INSERT INTO site_names (site_id, kind, name, owner_user_id)
+            VALUES (2, 'wildcard', :alias, 3)
+        """),
+            {"alias": legacy.lower()},
+        )
+    migrate(settings.db_url)
+    with (
+        Session(engine) as db,
+        db.begin(),
+        pytest.raises(sites.SiteConflict, match="hosted wildcard"),
+    ):
+        sites._check_names(db, 2, "child.customer.test", [], settings)
+
+
+@pytest.mark.parametrize("existing_is_parent", [True, False])
+def test_keeps_existing_zone_when_same_account_adds_an_overlapping_name(
+    settings: Settings, engine: Engine, existing_is_parent: bool
+) -> None:
+    seed(settings, engine)
+    other = f"child.{DOMAIN}" if existing_is_parent else "customer.test"
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=3, account_id=1, domain=other, php_version="8.3"))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        assert db.get(DnsZone, other) is None
+        assert not dns.get_zone(db, DOMAIN).retiring
+
+
+@pytest.mark.parametrize(
+    ("alias", "retiring"),
+    [
+        (f"*.{DOMAIN}", {DOMAIN}),
+        (f"*.nested.{DOMAIN.upper()}", {DOMAIN}),
+        ("*.customer.test", {DOMAIN}),
+        (f".{DOMAIN}", {DOMAIN}),
+        ("mail.*", {DOMAIN, ALIAS}),
+    ],
+)
+def test_legacy_wildcard_blocks_dispatch_and_withdraws_overlapping_authority(
+    settings: Settings, engine: Engine, alias: str, retiring: set[str]
+) -> None:
+    seed(settings, engine)
+    with Session(engine) as db, db.begin():
+        for zone in db.scalars(select(DnsZone)):
+            zone.published_revision = zone.revision
+            if zone.domain == DOMAIN:
+                dns.enqueue(zone)
+        other = db.get(Site, 2)
+        assert other is not None
+        other.aliases = [alias]
+
+    assert dns.claim(engine, settings) is None
+    dns.reconcile_inventory(engine, settings)
+    for expected in sorted(retiring):
+        withdrawal = dns.claim(engine, settings)
+        assert withdrawal is not None and withdrawal.domain == expected
+        assert withdrawal.params["records"] is None
+        dns.finish(engine, withdrawal, dns.DnsReceipt(serial=None))
+    dns.reconcile_inventory(engine, settings)
+    assert dns.claim(engine, settings) is None
+    with Session(engine) as db:
+        assert {zone.domain for zone in db.scalars(select(DnsZone))} == {
+            DOMAIN,
+            ALIAS,
+            OTHER,
+        }
+        assert {
+            zone.domain for zone in db.scalars(select(DnsZone)) if dns.withdrawn(zone)
+        } == retiring
+
+
+def test_legacy_wildcard_filters_new_zones_by_label_boundary_and_tenant(
+    settings: Settings, engine: Engine
+) -> None:
+    seed(settings, engine)
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                Site(id=3, account_id=1, domain="example.net", php_version="8.3"),
+                Site(
+                    id=4,
+                    account_id=1,
+                    domain="sibling.example.net",
+                    php_version="8.3",
+                ),
+                Site(
+                    id=5,
+                    account_id=2,
+                    domain="wildcards.example.org",
+                    aliases=["*.nested.example.net", "*.wildcards.example.org"],
+                    php_version="8.3",
+                ),
+            ]
+        )
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        assert db.get(DnsZone, "example.net") is None
+        assert db.get(DnsZone, "sibling.example.net") is not None
+        assert db.get(DnsZone, "wildcards.example.org") is not None
+        assert db.get(DnsZone, "*.nested.example.net") is None
+
+
+@pytest.mark.parametrize("alias_only", [False, True])
+def test_site_mutations_fence_dns_dispatch_and_reserve_names_until_withdrawal(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    alias_only: bool,
+) -> None:
+    seed(settings, engine)
+    name = ALIAS if alias_only else DOMAIN
+    cutoff = 100_000_000_000
+    monkeypatch.setattr(dns, "monotonic_ns", lambda: cutoff)
+    with Session(engine) as db, db.begin():
+        for zone in db.scalars(select(DnsZone).where(DnsZone.domain != name)):
+            zone.published_revision = zone.revision
+    publication = dns.claim(engine, settings)
+    assert publication is not None and publication.domain == name
+
+    def allow_retry() -> None:
+        with Session(engine) as db, db.begin():
+            zone = db.get(DnsZone, name)
+            assert zone is not None
+            zone.retry_at = 0
+
+    async def exercise() -> None:
+        nonlocal cutoff
+        async with fake_agent.serve(), browser(settings) as client:
+
+            async def release_name() -> int:
+                response = (
+                    await client.patch(f"{SITES}/1/aliases", json={"aliases": []})
+                    if alias_only
+                    else await client.delete(f"{SITES}/1")
+                )
+                return response.status_code
+
+            async def assert_provision(domain: str, status: int) -> None:
+                response = await client.post(
+                    SITES,
+                    json={"account_id": 2, "domain": domain, "php_version": "8.3"},
+                )
+                assert response.status_code == status, (domain, response.text)
+
+            async def adopt_alias() -> int:
+                response = await client.patch(
+                    f"{SITES}/2/aliases", json={"aliases": [name]}
+                )
+                return response.status_code
+
+            assert await release_name() == 409
+            assert fake_agent.calls == []
+            dns.finish(engine, publication, None)
+            allow_retry()
+            cutoff += dns.DISPATCH_SECONDS * 10**9
+
+            async def confirm_site_change() -> dict[str, JsonValue]:
+                # The old site still exists, and DNS must observe its pending
+                # removal even when an earlier dispatch lease has expired.
+                assert dns.claim(engine, settings) is None
+                result: JsonValue = {"aliases": []} if alias_only else {"deleted": True}
+                return {"ok": True, "result": result}
+
+            fake_agent.queue_response(confirm_site_change())
+            assert await release_name() == (200 if alias_only else 204)
+            assert dns.claim(engine, settings) is None
+            for candidate in (name, f"www.{name}", name.split(".", 1)[1]):
+                await assert_provision(candidate, 409)
+            assert await adopt_alias() == 409
+            assert len(fake_agent.calls) == 1
+
+            dns.reconcile_inventory(engine, settings)
+            if not alias_only:
+                retired_alias = dns.claim(engine, settings)
+                assert retired_alias is not None and retired_alias.domain == ALIAS
+                dns.finish(engine, retired_alias, dns.DnsReceipt(serial=None))
+            withdrawal = dns.claim(engine, settings)
+            assert withdrawal is not None and withdrawal.domain == name
+            assert withdrawal.params["records"] is None
+            dns.finish(engine, publication, dns.DnsReceipt(serial=1))
+            with pytest.raises(ValueError, match="does not match"):
+                dns.finish(engine, withdrawal, dns.DnsReceipt(serial=1))
+            dns.finish(engine, withdrawal, None)
+            await assert_provision(name, 409)
+            assert await adopt_alias() == 409
+            assert len(fake_agent.calls) == 1
+
+            allow_retry()
+            cutoff += dns.DISPATCH_SECONDS * 10**9
+            retry = dns.claim(engine, settings)
+            assert retry is not None and retry.domain == name
+            assert retry.params["records"] is None
+            dns.finish(engine, retry, dns.DnsReceipt(serial=None))
+
+            if alias_only:
+                fake_agent.queue_result({"aliases": [name]})
+                assert await adopt_alias() == 200
+            else:
+                fake_agent.queue_result(
+                    {"docroot": f"/home/other/web/{name}/public_html"}
+                )
+                await assert_provision(name, 201)
+            assert len(fake_agent.calls) == 2
+
+    asyncio.run(exercise())
