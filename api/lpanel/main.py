@@ -17,10 +17,12 @@ from lpanel.middleware import PanelApiHeaders, PanelIngress
 from lpanel.routers import admin, auth, client, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse
+from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     appinstall,
     database_quota,
     dns,
+    guard,
     mailer,
     orders,
     phpmyadmin,
@@ -48,6 +50,7 @@ def create_app(
     recovery_agent = AgentClient(settings.agent_socket, timeout=2.0)
     licensing = LicenseService(settings, engine, agent)
     wordpress_job = partial(wordpress.run_job, engine, agent)
+    guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
     handlers: dict[str, JobHandler] = {
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
@@ -57,6 +60,7 @@ def create_app(
         phpmyadmin.CHECK: phpmyadmin.run_check,
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
+        guard.SCAN: guard_scan,
         appinstall.INSTALL: partial(
             appinstall.run_job,
             engine,
@@ -79,7 +83,11 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
-                dedicated_workers={wordpress.UPDATE: 4, appinstall.INSTALL: 1},
+                dedicated_workers={
+                    wordpress.UPDATE: 4,
+                    appinstall.INSTALL: 1,
+                    guard.SCAN: 1,
+                },
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
@@ -87,6 +95,9 @@ def create_app(
                         phpmyadmin.recover_install, recovery_agent
                     ),
                     phpmyadmin.CHECK: phpmyadmin.run_check,
+                    guard.SCAN: partial(
+                        guard.resume_scan, engine, agent, settings.admin_email
+                    ),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),
@@ -107,6 +118,7 @@ def create_app(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
         dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
+        guard_schedule = asyncio.create_task(guard.run_schedule(engine, agent, stop))
         try:
             yield
         finally:
@@ -123,6 +135,7 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
+                guard_schedule.cancel()
                 await asyncio.gather(
                     mail_worker,
                     license_worker,
@@ -132,6 +145,7 @@ def create_app(
                     phpmyadmin_schedule,
                     quota_worker,
                 )
+                await asyncio.gather(guard_schedule, return_exceptions=True)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
@@ -139,6 +153,7 @@ def create_app(
     app.state.db = engine
     app.state.license = licensing
     app.state.phpmyadmin_launches = LaunchLimiter()
+    app.state.guard_request_limits = GuardRequestLimits()
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)

@@ -1515,7 +1515,7 @@ fn account_directory(parent: &File, name: &str) -> io::Result<File> {
     Ok(openat(parent, name, DIRECTORY, Mode::empty())?.into())
 }
 
-fn open_account_home(
+pub(crate) fn open_account_home(
     parent: &File,
     user: &str,
     owner: Owner,

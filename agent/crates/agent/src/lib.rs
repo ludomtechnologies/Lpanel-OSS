@@ -11,6 +11,7 @@ pub use database::{
 };
 pub mod files;
 pub mod fs_root;
+mod guard;
 mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
 mod license;

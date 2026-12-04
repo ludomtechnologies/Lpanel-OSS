@@ -17,7 +17,7 @@ use lpanel_proto::{
 };
 use nix::{
     errno::Errno,
-    fcntl::{OFlag, OpenHow, RenameFlags, ResolveFlag, openat2, renameat2},
+    fcntl::{OFlag, OpenHow, ResolveFlag, openat2},
     libc,
     sys::stat::{Mode, mkdirat},
     unistd::{UnlinkatFlags, geteuid, unlinkat},
@@ -28,7 +28,8 @@ use ring::{
 };
 use rustix::{
     fs::{
-        Access, AtFlags, CWD, Dir, XattrFlags, accessat, fgetxattr, fremovexattr, fsetxattr, linkat,
+        Access, AtFlags, CWD, Dir, RenameFlags, XattrFlags, accessat, fgetxattr, fremovexattr,
+        fsetxattr, linkat, renameat_with,
     },
     io::Errno as FsErrno,
 };
@@ -103,7 +104,7 @@ fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> 
             let (from, name) = parent(home, &path)?;
             let (to, target) = parent(home, &destination)?;
             inspect(&from, name)?;
-            renameat2(&from, name, &to, target, RenameFlags::RENAME_NOREPLACE)?;
+            renameat_with(&from, name, &to, target, RenameFlags::NOREPLACE)?;
             Ok(())
         }
         Action::Copy { path, destination } => {
@@ -322,12 +323,12 @@ fn publish_edit(
     }
     // Take the actual directory entry. A concurrent rename can change which
     // inode this moves. Verify the displaced entry before publishing anything.
-    renameat2(
+    renameat_with(
         stage.parent,
         name,
         &stage.dir,
         ORIGINAL,
-        RenameFlags::RENAME_NOREPLACE,
+        RenameFlags::NOREPLACE,
     )
     .map_err(io::Error::from)
     .map_err(io_error)?;
@@ -368,12 +369,12 @@ fn finish_edit(
         stage.publish(name).map_err(io_error)
     })();
     if let Err(error) = result {
-        if renameat2(
+        if renameat_with(
             &stage.dir,
             ORIGINAL,
             stage.parent,
             name,
-            RenameFlags::RENAME_NOREPLACE,
+            RenameFlags::NOREPLACE,
         )
         .is_err()
         {
@@ -642,13 +643,7 @@ pub(super) struct PendingDelete {
 
 pub(super) fn detach(home: &File, path: String) -> Result<PendingDelete, ResponseError> {
     detach_with(home, path, |from, name, to| {
-        Ok(renameat2(
-            from,
-            name,
-            to,
-            name,
-            RenameFlags::RENAME_NOREPLACE,
-        )?)
+        Ok(renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?)
     })
 }
 
@@ -689,15 +684,7 @@ fn detach_with(
         home.sync_all().map_err(io_error)
     })();
     if let Err(error) = verified {
-        if renameat2(
-            &stage.dir,
-            name,
-            &parent,
-            name,
-            RenameFlags::RENAME_NOREPLACE,
-        )
-        .is_ok()
-        {
+        if renameat_with(&stage.dir, name, &parent, name, RenameFlags::NOREPLACE).is_ok() {
             stage.retained = false;
             return Err(error);
         }
@@ -823,12 +810,12 @@ impl<'a> Stage<'a> {
     }
 
     fn publish(&self, destination: &OsStr) -> io::Result<()> {
-        Ok(renameat2(
+        Ok(renameat_with(
             &self.dir,
             STAGED,
             self.parent,
             destination,
-            RenameFlags::RENAME_NOREPLACE,
+            RenameFlags::NOREPLACE,
         )?)
     }
 }
@@ -878,7 +865,7 @@ mod tests {
                 } else {
                     fs::write(&live, "replacement")?;
                 }
-                renameat2(parent, name, stage, name, RenameFlags::RENAME_NOREPLACE)?;
+                renameat_with(parent, name, stage, name, RenameFlags::NOREPLACE)?;
                 if reoccupy {
                     fs::write(&live, "latest")?;
                 }
@@ -939,14 +926,7 @@ mod tests {
                 fs::write(&newer, "newest edit").unwrap();
                 fs::rename(newer, &live).unwrap();
             }
-            renameat2(
-                &parent,
-                name,
-                &stage.dir,
-                ORIGINAL,
-                RenameFlags::RENAME_NOREPLACE,
-            )
-            .unwrap();
+            renameat_with(&parent, name, &stage.dir, ORIGINAL, RenameFlags::NOREPLACE).unwrap();
             if !replace_before_detach {
                 fs::write(&live, "newest edit").unwrap();
             }

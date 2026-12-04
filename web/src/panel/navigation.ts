@@ -13,6 +13,7 @@ const icons = {
   ssl: ShieldCheck,
   'cron-jobs': Clock,
   'site-tools': Settings2,
+  guard: ShieldCheck,
   profile: UserRound,
   upgrade: ArrowUpCircle,
 }

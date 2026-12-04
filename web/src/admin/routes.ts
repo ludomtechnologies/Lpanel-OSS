@@ -10,6 +10,7 @@ export const adminSections = [
   { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/dns', name: 'dns', meta: { label: 'DNS' }, component: () => import('../shared/views/DnsView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
+  { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
   { path: '/tools', name: 'tools', meta: { label: 'Tools' }, component: () => import('./views/ToolsView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },
   { path: '/license', name: 'license', meta: { label: 'License' }, component: () => import('./views/LicenseView.vue') },

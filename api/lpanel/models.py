@@ -8,6 +8,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    String,
     delete,
     event,
     func,
@@ -446,6 +447,15 @@ class Job(Base):
         server_default=func.current_timestamp()
     )
     finished_at: Mapped[datetime | None]
+
+
+class GuardAlert(Base):
+    __tablename__ = "guard_alerts"
+
+    finding_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
 
 
 class OutboxEmail(Base):

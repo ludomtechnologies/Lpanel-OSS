@@ -4,6 +4,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::Duration,
 };
 
@@ -42,6 +43,9 @@ mod tests;
 use crate::templates::SiteTemplates;
 
 pub(crate) use session::Sessions;
+
+const MAX_RENDER_WORKERS: usize = 4;
+const CONFIGS_PER_RENDER_WORKER: usize = 1_024;
 
 pub(crate) async fn dispatch(
     ops: &Operations,
@@ -418,11 +422,7 @@ fn plan(
     }
     plan.create = desired.files;
     plan.rules = desired.rules;
-    // Check that each new config can render without holding all the rendered text.
-    for file in plan.create.values() {
-        check_deadline(deadline)?;
-        file.render(fs)?;
-    }
+    plan.validate_new_configs(fs, deadline)?;
     if (!desired.names.is_empty() && !plan.unmanaged_saved_vhosts.is_empty())
         || plan
             .delete
@@ -451,6 +451,58 @@ fn plan(
 }
 
 impl Plan {
+    fn validate_new_configs(&self, fs: &FsRoot, deadline: Instant) -> Result<(), ResponseError> {
+        fn render_all<'a>(
+            files: impl IntoIterator<Item = &'a DesiredFile>,
+            fs: &FsRoot,
+            deadline: Instant,
+        ) -> Result<(), ResponseError> {
+            for file in files {
+                check_deadline(deadline)?;
+                file.render(fs)?;
+            }
+            Ok(())
+        }
+
+        let worker_count = thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(MAX_RENDER_WORKERS)
+            .min(self.create.len().div_ceil(CONFIGS_PER_RENDER_WORKER));
+        if worker_count <= 1 {
+            return render_all(self.create.values(), fs, deadline);
+        }
+
+        // Each render is read-only. The caller holds the configuration locks
+        // until all workers finish, and the workers discard their rendered text.
+        let files: Vec<_> = self.create.values().collect();
+        let batch_size = files.len().div_ceil(worker_count);
+        let (first, rest) = files.split_at(batch_size);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let runtime = runtime.as_ref();
+        thread::scope(|scope| {
+            let workers = rest
+                .chunks(batch_size)
+                .map(|batch| {
+                    thread::Builder::new().spawn_scoped(scope, move || {
+                        let _runtime = runtime.map(tokio::runtime::Handle::enter);
+                        render_all(batch.iter().copied(), fs, deadline)
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(fs_error)?;
+            let mut result = render_all(first.iter().copied(), fs, deadline);
+            for worker in workers {
+                let rendered = worker.join().unwrap_or_else(|_| {
+                    Err(fs_error(io::Error::other(
+                        "configuration render worker failed",
+                    )))
+                });
+                result = result.and(rendered);
+            }
+            result
+        })
+    }
+
     fn response(&self) -> Value {
         json!({
             "create": self.create.keys().collect::<Vec<_>>(),

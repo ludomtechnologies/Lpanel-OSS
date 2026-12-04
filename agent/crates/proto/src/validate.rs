@@ -744,6 +744,149 @@ pub fn account_state_params<'a>(
     account_user_param(params, passwd_path)
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardSeverity {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardListKind {
+    Hash,
+    Path,
+}
+
+#[derive(Clone, Copy)]
+pub enum GuardAction {
+    Scan,
+    List,
+    Quarantine,
+    Restore,
+    Recover,
+    Delete,
+    Allow,
+    Unallow,
+    Prune,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuardParams {
+    Scan {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        scan_id: String,
+        start: bool,
+        quarantine: Vec<GuardSeverity>,
+    },
+    List {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        before: Option<String>,
+    },
+    Quarantine {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+    },
+    Restore {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+    },
+    Recover {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+    },
+    Delete {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+    },
+    Allow {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+        kind: GuardListKind,
+    },
+    Unallow {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        id: String,
+    },
+    Prune {
+        retention_days: u16,
+    },
+}
+
+pub fn guard_params(
+    action: GuardAction,
+    params: &Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<GuardParams, ResponseError> {
+    if params.contains_key("action") {
+        return Err(invalid("unexpected Guard parameter"));
+    }
+    let action = match action {
+        GuardAction::Scan => "scan",
+        GuardAction::List => "list",
+        GuardAction::Quarantine => "quarantine",
+        GuardAction::Restore => "restore",
+        GuardAction::Recover => "recover",
+        GuardAction::Delete => "delete",
+        GuardAction::Allow => "allow",
+        GuardAction::Unallow => "unallow",
+        GuardAction::Prune => "prune",
+    };
+    let mut params = params.clone();
+    params.insert("action".into(), Value::String(action.into()));
+    let decoded = serde_json::from_value(Value::Object(params))
+        .map_err(|_| invalid("invalid Guard parameters"))?;
+    let (user, id) = match &decoded {
+        GuardParams::Scan {
+            user,
+            scan_id,
+            quarantine,
+            ..
+        } => {
+            if quarantine.len() > 3 || !guard_id(scan_id) {
+                return Err(invalid("invalid Guard scan policy or ID"));
+            }
+            (user, None)
+        }
+        GuardParams::List { user, before, .. } => (user, before.as_deref()),
+        GuardParams::Quarantine { user, id, .. }
+        | GuardParams::Restore { user, id, .. }
+        | GuardParams::Recover { user, id, .. }
+        | GuardParams::Delete { user, id, .. }
+        | GuardParams::Allow { user, id, .. }
+        | GuardParams::Unallow { user, id, .. } => (user, Some(id.as_str())),
+        GuardParams::Prune { retention_days } => {
+            return if (1..=365).contains(retention_days) {
+                Ok(decoded)
+            } else {
+                Err(invalid("Guard retention must be between 1 and 365 days"))
+            };
+        }
+    };
+    username_at(user, passwd_path)?;
+    if id.is_some_and(|id| !guard_id(id)) {
+        return Err(invalid("invalid Guard finding, allow-list, or page ID"));
+    }
+    Ok(decoded)
+}
+
+pub fn guard_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 pub fn account_delete_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database, dns,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    hosted_runtime, license, phpmyadmin, pki, rebuild, site,
+    guard, hosted_runtime, license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -56,6 +56,8 @@ pub(crate) struct Operations {
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
     pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
+    pub(crate) guard: Arc<guard::Scanner>,
+    pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -179,6 +181,78 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("account.delete", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Delete, params, deadline))
+    }),
+    ("guard.scan", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Scan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.list", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::List,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.quarantine", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Quarantine,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.restore", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Restore,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.recover", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Recover,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.delete", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.allow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Allow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.unallow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Unallow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.prune", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Prune,
+            params,
+            deadline,
+        ))
     }),
     ("site.create", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
@@ -319,6 +393,8 @@ impl Operations {
             license_refresh: Arc::default(),
             joomla_checksums: Arc::default(),
             runtime_inventory: Arc::default(),
+            guard: Arc::default(),
+            guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
@@ -334,22 +410,31 @@ impl Operations {
         user: &str,
         deadline: Instant,
     ) -> Result<OwnedMutexGuard<()>, ResponseError> {
-        let lock = {
-            let mut locks = self.account_database_locks.lock().map_err(|_| {
-                ResponseError::new(ErrorCode::Internal, "database locks unavailable")
-            })?;
-            if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(user.to_owned(), Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let lock = self.account_database_lock(user)?;
         timeout_at(deadline, lock.lock_owned())
             .await
             .map_err(|_| timed_out())
+    }
+
+    pub(crate) fn try_lock_account_database(
+        &self,
+        user: &str,
+    ) -> Result<Option<OwnedMutexGuard<()>>, ResponseError> {
+        Ok(self.account_database_lock(user)?.try_lock_owned().ok())
+    }
+
+    fn account_database_lock(&self, user: &str) -> Result<Arc<Mutex<()>>, ResponseError> {
+        let mut locks = self
+            .account_database_locks
+            .lock()
+            .map_err(|_| ResponseError::new(ErrorCode::Internal, "database locks unavailable"))?;
+        if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(user.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     async fn run_pki(

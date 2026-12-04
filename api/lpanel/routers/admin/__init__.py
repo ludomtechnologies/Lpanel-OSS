@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers import dns, files
+from lpanel.routers import dns, files, guard
 from lpanel.routers.admin import (
     accounts,
     apps,
@@ -42,6 +42,7 @@ router.include_router(settings.router)
 router.include_router(runtime.router)
 router.include_router(tools.router)
 router.include_router(files.router)
+router.include_router(guard.admin_router)
 
 
 class ClientView(UserView):

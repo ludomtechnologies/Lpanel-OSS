@@ -10,6 +10,7 @@ export const clientRoutes = [
   { path: '/ssl', name: 'ssl', meta: { label: 'SSL' }, component: () => import('./views/SslView.vue') },
   { path: '/cron-jobs', name: 'cron-jobs', meta: { label: 'Cron jobs' }, component: () => import('./views/CronJobsView.vue') },
   { path: '/site-tools', name: 'site-tools', meta: { label: 'Site tools' }, component: () => import('./views/SiteToolsView.vue') },
+  { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
