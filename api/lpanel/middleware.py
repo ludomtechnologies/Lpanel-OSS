@@ -138,6 +138,18 @@ class PanelIngress:
                     await self.reject(scope, receive, send, 400, "Invalid proxy IP.")
                     return
                 scope = {**scope, "client": (str(address), 0), "scheme": "https"}
+                if path.startswith("/api/admin/firewall"):
+                    peers = headers.getlist("x-lpanel-ingress-ip")
+                    if len(peers) == 1 and "%" not in peers[0]:
+                        try:
+                            peer = str(ip_address(peers[0]))
+                        except ValueError:
+                            pass
+                        else:
+                            scope["state"] = {
+                                **scope.get("state", {}),
+                                "firewall_ingress_ip": peer,
+                            }
             elif path != "/api/health":
                 await self.reject(scope, receive, send, 403, "Panel proxy required.")
                 return

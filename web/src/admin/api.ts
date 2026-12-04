@@ -59,6 +59,19 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async jobs(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/jobs', { params: { query: { before_id: beforeId } }, signal }))
     },
+    async firewall(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/firewall', { cache: 'no-store', signal }))
+    },
+    async stageFirewall(body: AdminSchema['FirewallStage'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/firewall', { body, signal }))
+    },
+    async decideFirewall(keep: boolean, body: AdminSchema['FirewallDecision'], signal: AbortSignal) {
+      const path = keep ? '/api/admin/firewall/confirm' : '/api/admin/firewall/cancel'
+      return responseData(await api.POST(path, { body, signal }))
+    },
+    async unbanFirewallIp(ip: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/firewall/unban', { body: { ip }, signal }))
+    },
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
     },

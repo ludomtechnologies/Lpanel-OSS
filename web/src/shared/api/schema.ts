@@ -418,6 +418,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/firewall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Firewall Status */
+        get: operations["firewall_status_api_admin_firewall_get"];
+        /** Stage */
+        put: operations["stage_api_admin_firewall_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/firewall/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel */
+        post: operations["cancel_api_admin_firewall_cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/firewall/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm */
+        post: operations["confirm_api_admin_firewall_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/firewall/unban": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unban */
+        post: operations["unban_api_admin_firewall_unban_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/guard/accounts": {
         parameters: {
             query?: never;
@@ -3072,6 +3141,70 @@ export interface components {
             /** Path */
             path: string;
         };
+        /** FirewallBan */
+        FirewallBan: {
+            /** Expires At */
+            expires_at: number;
+            /** Ip */
+            ip: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "ssh" | "nginx" | "postfix" | "dovecot" | "panel";
+        };
+        /** FirewallDecision */
+        FirewallDecision: {
+            /** Revision */
+            revision: number;
+        };
+        /** FirewallPending */
+        FirewallPending: {
+            /** Expires At */
+            expires_at: number;
+            policy: components["schemas"]["FirewallPolicy"];
+            /** Protected Ip */
+            protected_ip: string | null;
+            /** Remaining Seconds */
+            remaining_seconds: number;
+        };
+        /** FirewallPolicy */
+        FirewallPolicy: {
+            /** Allow */
+            allow: string[];
+            /** Brute Force */
+            brute_force: boolean;
+            /** Default Drop */
+            default_drop: boolean;
+            /** Deny */
+            deny: string[];
+            /** Enabled */
+            enabled: boolean;
+            /** Tcp Ports */
+            tcp_ports: number[];
+        };
+        /** FirewallStage */
+        FirewallStage: {
+            policy: components["schemas"]["FirewallPolicy"];
+            /** Revision */
+            revision: number;
+        };
+        /** FirewallStatus */
+        FirewallStatus: {
+            /** Bans */
+            bans: components["schemas"]["FirewallBan"][];
+            pending: components["schemas"]["FirewallPending"] | null;
+            policy: components["schemas"]["FirewallPolicy"];
+            /** Protected Ip */
+            protected_ip: string | null;
+            /** Revision */
+            revision: number;
+        };
+        /** FirewallUnban */
+        FirewallUnban: {
+            /** Ip */
+            ip: string;
+        };
         /** GuardAccount */
         GuardAccount: {
             /** Id */
@@ -5100,6 +5233,158 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileAccountView"][];
+                };
+            };
+        };
+    };
+    firewall_status_api_admin_firewall_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FirewallStatus"];
+                };
+            };
+        };
+    };
+    stage_api_admin_firewall_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FirewallStage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FirewallStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_api_admin_firewall_cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FirewallDecision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FirewallStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_api_admin_firewall_confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FirewallDecision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FirewallStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unban_api_admin_firewall_unban_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FirewallUnban"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FirewallStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

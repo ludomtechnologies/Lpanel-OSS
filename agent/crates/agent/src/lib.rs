@@ -10,6 +10,7 @@ pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
 pub mod files;
+mod firewall;
 pub mod fs_root;
 mod guard;
 mod hosted_runtime;
@@ -78,6 +79,8 @@ pub async fn serve_with_recovery(
     let schedules = tokio::spawn(cron::run(ops.clone()));
     let hosted = ops.clone();
     let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
+    let firewall = ops.clone();
+    let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -89,6 +92,7 @@ pub async fn serve_with_recovery(
     workers.abort();
     schedules.abort();
     hosted.abort();
+    firewall.abort();
     result
 }
 
@@ -258,6 +262,7 @@ async fn serve_connection_with_context(
     mut stream: UnixStream,
     ops: Arc<Operations>,
 ) -> io::Result<()> {
+    let uid = stream.peer_cred()?.uid();
     let (read, mut write) = stream.split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
@@ -286,6 +291,18 @@ async fn serve_connection_with_context(
                     Ok(request) if request.op == "dns.apply" => {
                         return serve_dns_apply(request, &mut reader, &mut write, &ops, deadline)
                             .await;
+                    }
+                    Ok(request) if request.op == "firewall.refresh_proxies" => {
+                        let result = if uid == 0 {
+                            firewall::refresh_proxies(&ops, &request.params, deadline).await
+                        } else {
+                            Err(ResponseError::new(ErrorCode::NotFound, "unknown operation"))
+                        };
+                        let response = match result {
+                            Ok(value) => Response::success(request.id, value),
+                            Err(error) => Response::failure(Some(request.id), error),
+                        };
+                        (response, false)
                     }
                     Ok(request) => (dispatch_request(request, deadline, &ops).await, false),
                     Err(response) => (response, false),
@@ -442,6 +459,22 @@ async fn serve_appinstall(
         ),
     };
     write_frame(write, &response).await
+}
+
+pub async fn remove_firewall(fs: &FsRoot) -> io::Result<()> {
+    let _state_lock = fs.lock_agent_state()?;
+    firewall::remove(fs, &RealRunner, true).await
+}
+
+// Activation calls this after selecting and syncing a release whose agent
+// never modifies the panel firewall. It holds the configuration lock.
+pub async fn retire_firewall(fs: &FsRoot) -> io::Result<()> {
+    firewall::remove(fs, &RealRunner, false).await
+}
+
+pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
+    let _state_lock = fs.lock_agent_state()?;
+    firewall::restore_at_boot(fs, &RealRunner, firewall::unix_time()).await
 }
 
 pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {

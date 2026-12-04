@@ -783,7 +783,7 @@ main() {
   local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
   local services=(lpanel-update.service lpanel-update-manual.service)
-  local agent_unit=() storage_rollback=()
+  local agent_unit=() storage_rollback=() firewall_unit=()
   local links=(sbin/lpanel-update sbin/lpanel-activate)
   while (( $# )); do
     case "$1" in
@@ -851,6 +851,7 @@ main() {
         lpanel-phpmyadmin-update.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
+      firewall_unit=(lpanel-panel-firewall.service)
       links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update sbin/lpanel-author-update)
       if [[ "$resume" == 0 ]]; then
         for unit in lpanel-system lpanel-update-lock; do
@@ -867,7 +868,7 @@ main() {
       ;;
     *) die "unknown Lpanel role: $role" ;;
   esac
-  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${storage_rollback[@]}")
+  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
   guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
   if [[ "$purge" == 1 ]]; then
     data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")
@@ -940,6 +941,19 @@ main() {
   fi
   if [[ "$role" == panel && ! -f "$STATE/units.done" ]]; then
     stop_units "${agent_unit[@]}"
+    if grep -Fxq '# lpanel-panel-firewall-v1' "$PREFIX/current/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null; then
+      for entry in "$AGENT_STATE/firewall/"{generation-0,generation-1,state,rollback,commit-guard}.json; do
+        [[ -f "$entry" ]] || continue
+        LPANEL_ROOT="${ROOT:-/}" "$PREFIX/current/bin/lpanel-agent" remove-firewall ||
+          die "could not remove the panel firewall table"
+        break
+      done
+    fi
+    if [[ -f "$SYSTEMD_DIR/${firewall_unit[0]}" ]]; then
+      systemctl disable --runtime --no-reload "${firewall_unit[@]}"
+      systemctl disable "${firewall_unit[@]}"
+      stop_units "${firewall_unit[@]}"
+    fi
     if [[ ! -f "$STATE/pma-logins.done" ]]; then
       revoke_pma_logins
       mark_phase pma-logins

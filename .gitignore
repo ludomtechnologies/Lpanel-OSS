@@ -1,5 +1,5 @@
 dist/
-agent/target/
+/agent/target
 web/node_modules/
 web/dist/
 api/.venv/

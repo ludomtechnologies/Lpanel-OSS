@@ -26,8 +26,8 @@ use crate::{
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     appinstall,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
-    database, dns,
+    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     guard, hosted_runtime, license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
@@ -54,6 +54,8 @@ pub(crate) struct Operations {
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
+    pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
+    firewall_boot_issue: Option<ServiceRecoveryError>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
     pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
     pub(crate) guard: Arc<guard::Scanner>,
@@ -114,6 +116,46 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("appinstall.set_queue_worker", |ops, params, deadline| {
         Box::pin(appinstall::set_worker(ops, params, deadline))
+    }),
+    ("firewall.status", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Status,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.stage", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Stage,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.confirm", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Confirm,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.cancel", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Cancel,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.unban", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Unban,
+            params,
+            deadline,
+        ))
     }),
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
@@ -382,6 +424,7 @@ impl Operations {
             .map(|issuer| Arc::new(issuer) as Arc<dyn AcmeIssuer>)
             .map_err(Arc::new);
         Self {
+            firewall_boot_issue: firewall::boot_restore_issue(&fs),
             fs,
             runner,
             recovery,
@@ -391,6 +434,7 @@ impl Operations {
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
             license_refresh: Arc::default(),
+            firewall: Arc::default(),
             joomla_checksums: Arc::default(),
             runtime_inventory: Arc::default(),
             guard: Arc::default(),
@@ -468,13 +512,10 @@ impl Operations {
             .await
             .map_err(|_| timed_out())?
             .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
-        let recovery = self.recovery.report().await;
-        let status = if recovery.service_errors.is_empty() {
-            "ok"
-        } else {
-            "degraded"
-        };
-        info["health"] = json!({"status": status, "recovery_errors": recovery.service_errors});
+        let mut errors = self.recovery.report().await.service_errors;
+        errors.extend(self.firewall_boot_issue.clone());
+        let status = if errors.is_empty() { "ok" } else { "degraded" };
+        info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)
     }
 

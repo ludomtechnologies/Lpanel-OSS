@@ -15,7 +15,9 @@ use serde_json::{Map, Value};
 use crate::{ErrorCode, ResponseError};
 
 pub mod files;
+mod firewall;
 pub mod hosting_tools;
+pub use firewall::*;
 
 const RESERVED_USERS: &[&str] = &[
     "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",

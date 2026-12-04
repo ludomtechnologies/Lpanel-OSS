@@ -4,6 +4,73 @@
 AGENT_STATE=/var/lib/lpanel-agent
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
 
+FIREWALL_ROLLBACK_JOURNAL="$AGENT_STATE/firewall-activation"
+PANEL_FIREWALL_UNIT=lpanel-panel-firewall.service
+
+supports_panel_firewall() {
+  [[ -n "$1" ]] &&
+    grep -Fxq '# lpanel-panel-firewall-v1' "$1/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null
+}
+
+panel_firewall_has_state() {
+  local file
+  for file in "$AGENT_STATE/firewall/"{generation-0,generation-1,state,rollback,commit-guard}.json; do
+    if [[ -f "$file" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Only called after the unsupported release is durably selected. The table
+# is verified absent before touching the persistent boot entry.
+retire_panel_firewall() {
+  local source="$1" mode="$2" unit="$PANEL_FIREWALL_UNIT" directory="${SYSTEMD_DIR:-/etc/systemd/system}"
+  supports_panel_firewall "$source" && "$source/bin/lpanel-agent" retire-firewall || return 1
+  if [[ -f "$directory/$unit" ]]; then
+    systemctl disable --runtime --no-reload -- "$unit" &&
+      systemctl disable --no-reload -- "$unit" || return 1
+    if [[ "$mode" != boot ]]; then
+      systemctl stop -- "$unit" || return 1
+    fi
+    rm -f -- "$directory/$unit" || return 1
+  fi
+  sync -f -- "$directory" || return 1
+  if [[ "$mode" != boot ]]; then systemctl daemon-reload || return 1; fi
+}
+
+record_firewall_rollback() (
+  local work
+  umask 077
+  work="$(mktemp "$AGENT_STATE/.firewall-activation.XXXXXX")" || return 1
+  trap 'rm -f -- "$work"' EXIT
+  printf '%s\n' "$1" "$2" >"$work" &&
+    sync -- "$work" && mv -fT -- "$work" "$FIREWALL_ROLLBACK_JOURNAL" &&
+    sync -- "$AGENT_STATE"
+)
+
+recover_firewall_rollback() {
+  local mode="$1" selected
+  local -a switch
+  [[ -f "$FIREWALL_ROLLBACK_JOURNAL" ]] || return 0
+  mapfile -t switch <"$FIREWALL_ROLLBACK_JOURNAL" && [[ ${#switch[@]} -eq 2 ]] || return 1
+  selected="$(readlink -e "$PREFIX/current" 2>/dev/null || true)"
+  if [[ "$selected" == "${switch[1]}" ]]; then
+    sync -- "$PREFIX" && retire_panel_firewall "${switch[0]}" "$mode" || return 1
+  elif [[ "$selected" != "${switch[0]}" ]]; then
+    return 1
+  fi
+  rm -f -- "$FIREWALL_ROLLBACK_JOURNAL" && sync -- "$AGENT_STATE"
+}
+
+lock_panel_activation() {
+  if [[ -f "$NGINX_RENDER_JOURNAL/firewall-retirement" && -s "$NGINX_RENDER_JOURNAL/decision" ]]; then
+    lock_panel_config "$1" system-nginx &&
+      "$PREFIX/firewall-boot/scripts/lpanel-system" recover-nginx || return 1
+  else
+    lock_panel_config "$1" || return 1
+  fi
+  recover_firewall_rollback normal
+}
+
 nginx_render_pending() {
   [[ -e "$NGINX_RENDER_JOURNAL" || -L "$NGINX_RENDER_JOURNAL" ]]
 }

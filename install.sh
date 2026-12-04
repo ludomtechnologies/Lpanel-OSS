@@ -819,7 +819,7 @@ install_packages() {
   apt-get update -qq
   local pkgs=(
     ca-certificates curl jq tar gzip unzip coreutils acl sqlite3 ssl-cert python3 git
-    nginx libnginx-mod-http-lua certbot gpgv
+    nginx libnginx-mod-http-lua certbot gpgv nftables
     mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix
@@ -1401,6 +1401,17 @@ download_and_verify() {
 # installed driver. A first installation needs to bring its own driver.
 select_activation_driver() {
   ACTIVATE_INSTALLED=0
+  if [[ -L "$PREFIX/current" ]] && {
+    { grep -Fxq '# lpanel-panel-firewall-v1' "$PREFIX/current/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null &&
+        ! grep -Fxq '# lpanel-panel-firewall-v1' "$UNPACKED/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null; } ||
+    [[ -f "$PREFIX/current/packaging/systemd/panel/lpanel-panel-firewall.service" &&
+        ! -f "$UNPACKED/packaging/systemd/panel/lpanel-panel-firewall.service" ]];
+  }; then
+    [[ -x /usr/local/sbin/lpanel-activate ]] && grep -Fxq '# lpanel-panel-firewall-v1' /usr/local/sbin/lpanel-activate ||
+      die "installed activator cannot retire the panel firewall before the downgrade"
+    ACTIVATE_INSTALLED=1
+    return 0
+  fi
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$UNPACKED/scripts/lpanel-activate" 2>/dev/null; then
     return 0
   fi
