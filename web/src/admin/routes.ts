@@ -7,6 +7,7 @@ export const adminSections = [
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/sites', name: 'sites', meta: { label: 'Sites' }, component: () => import('./views/SitesView.vue') },
+  { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
   { path: '/tools', name: 'tools', meta: { label: 'Tools' }, component: () => import('./views/ToolsView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },

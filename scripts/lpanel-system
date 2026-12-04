@@ -283,6 +283,12 @@ auth_proxy() {
   proxy_block /api/auth/ "$API" '        client_max_body_size 16k;'
 }
 
+file_upload_proxy() {
+  # Stream over HTTP/1.1 so the API can reject unauthenticated or invalid
+  # uploads from their headers, including when the client sends chunks.
+  proxy_block '~ ^/api/(admin|client)/files/[^/]+/upload/?$' "$API" $'        proxy_request_buffering off;\n        client_max_body_size 16m;\n        client_body_timeout 15s;'
+}
+
 account_uploads() {
   cat <<'EOF'
         # Let the API charge the IP and enforce its deadline before the body arrives.
@@ -390,6 +396,7 @@ $(security_headers '$lpanel_panel_referrer_policy')
     error_log  /var/log/nginx/lpanel-panel.error.log;
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
+$(file_upload_proxy)
 $(proxy_block /api/)
 $(phpmyadmin_locations "$1" "$2")
     location / { try_files \$uri \$uri/ /index.html; }
@@ -577,6 +584,7 @@ $(security_headers)
     # Optional: restrict the admin panel to your IPs in /etc/nginx/lpanel/admin-allow.conf
     include /etc/nginx/lpanel/admin-allow*.conf;
 $(auth_proxy)
+$(file_upload_proxy)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)

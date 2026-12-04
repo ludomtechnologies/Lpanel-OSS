@@ -1,13 +1,16 @@
 from ipaddress import ip_address
 from pathlib import Path
+from re import compile as regex_compile
 
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from lpanel.routers.dependencies import has_host
 from lpanel.services import site_settings
 
 API_BODY_LIMIT = 64 * 1024
@@ -18,6 +21,8 @@ PLAN_BODY_LIMIT = 16 * 1024
 PLAN_ORDER_BODY_LIMIT = 256 * 1024
 PLAN_REORDER_BODY_LIMIT = 1024 * 1024
 REBUILD_BODY_LIMIT = 1024
+FILE_CHANGES_BODY_LIMIT = 400 * 1024
+FILE_ROUTE = regex_compile(r"/api/(?:admin|client)/files/[^/]+/(upload|changes)")
 PLANS_PATH = "/api/admin/plans"
 PLAN_ORDER_PATH = f"{PLANS_PATH}/order"
 PLAN_REORDER_PATH = f"{PLANS_PATH}/reorder"
@@ -37,6 +42,44 @@ def require_signups_open(engine: Engine) -> JSONResponse | None:
         status_code=403,
         headers={"Cache-Control": "no-store"},
     )
+
+
+class PanelApiHeaders:
+    def __init__(self, app: ASGIApp, admin_domain: str) -> None:
+        self.app = app
+        self.admin_domain = admin_domain
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        if (path == "/api/admin" or path.startswith("/api/admin/")) and not has_host(
+            Request(scope), self.admin_domain
+        ):
+            await JSONResponse(
+                {"detail": "Administrator host required."}, status_code=403
+            )(scope, receive, send)
+            return
+        if path.startswith(
+            (
+                "/api/auth/",
+                "/api/admin/",
+                "/api/client/",
+                "/api/public/",
+                "/api/internal/phpmyadmin/",
+            )
+        ):
+            # Forward body sends directly so response-scoped dependencies
+            # stay live while the transport is backpressured.
+            async def send_with_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                await send(message)
+
+            await self.app(scope, receive, send_with_headers)
+        else:
+            await self.app(scope, receive, send)
 
 
 class PanelIngress:
@@ -107,6 +150,12 @@ class PanelIngress:
             )
             return
         route_path = path.removesuffix("/")
+        file_route = FILE_ROUTE.fullmatch(route_path)
+        if method == "PUT" and file_route and file_route[1] == "upload":
+            # The upload route authenticates first and checks the declared
+            # size and each streamed chunk before committing the transfer.
+            await self.app(scope, receive, send)
+            return
         if method == "POST" and route_path == SIGNUP_PATH:
             rejection = await run_in_threadpool(require_signups_open, self.engine)
             if rejection is not None:
@@ -139,6 +188,8 @@ class PanelIngress:
             limit, too_large = DATABASE_BODY_LIMIT, "Database request too large."
         elif route_path == REBUILD_PATH:
             limit, too_large = REBUILD_BODY_LIMIT, "Rebuild request too large."
+        elif method == "POST" and file_route and file_route[1] == "changes":
+            limit, too_large = FILE_CHANGES_BODY_LIMIT, "File change request too large."
         elif method == "PUT" and route_path == PLAN_ORDER_PATH:
             limit, too_large = PLAN_ORDER_BODY_LIMIT, "Content Too Large"
         elif method == "PUT" and route_path == PLAN_REORDER_PATH:

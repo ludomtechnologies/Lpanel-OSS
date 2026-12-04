@@ -7,17 +7,16 @@ from fastapi import FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import RequestResponseEndpoint
 
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
-from lpanel.middleware import PanelIngress
+from lpanel.middleware import PanelApiHeaders, PanelIngress
 from lpanel.routers import admin, auth, client, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
-from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
+from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.services import (
     appinstall,
     database_quota,
@@ -142,30 +141,7 @@ def create_app(
     app.include_router(public.router)
     app.include_router(phpmyadmin_routes.router)
 
-    @app.middleware("http")
-    async def protect_panel_api(
-        request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
-        path = request.scope["path"]
-        if (path == "/api/admin" or path.startswith("/api/admin/")) and not has_host(
-            request, settings.admin_domain
-        ):
-            return JSONResponse(
-                {"detail": "Administrator host required."}, status_code=403
-            )
-        response = await call_next(request)
-        if path.startswith(
-            (
-                "/api/auth/",
-                "/api/admin/",
-                "/api/client/",
-                "/api/public/",
-                "/api/internal/phpmyadmin/",
-            )
-        ):
-            response.headers["Cache-Control"] = "no-store"
-        return response
-
+    app.add_middleware(PanelApiHeaders, admin_domain=settings.admin_domain)
     app.add_middleware(
         PanelIngress,
         proxy_socket=settings.api_proxy_socket,

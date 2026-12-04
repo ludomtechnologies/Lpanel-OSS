@@ -25,6 +25,7 @@ class FakeAgent:
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
         self.calls: list[AgentCall] = []
+        self.file_transfers: list[bytes] = []
         self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
     def queue_result(self, result: JsonValue) -> None:
@@ -76,6 +77,23 @@ class FakeAgent:
                 return
             call: AgentCall = json.loads(line)
             self.calls.append(call)
+            if call["op"] in {"files.manage", "files.upload"}:
+                writer.write(
+                    json.dumps(
+                        {"id": call["id"], "ok": True, "result": {"ready": True}}
+                    ).encode()
+                    + b"\n"
+                )
+                await writer.drain()
+                transfer = await reader.read()
+                self.file_transfers.append(transfer)
+                size = call["params"].get("size", 0)
+                if not isinstance(size, int) or (
+                    len(transfer) != size + 2
+                    or transfer[:1] != b"\x01"
+                    or transfer[-1:] != b"\x01"
+                ):
+                    return
             reply = self._responses.popleft() if self._responses else b""
             if isinstance(reply, Awaitable):
                 reply = await reply

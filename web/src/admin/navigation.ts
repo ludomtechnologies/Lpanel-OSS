@@ -1,5 +1,5 @@
 import {
-  Activity, ArrowUpCircle, ClipboardList, Database, Globe, KeyRound, LayoutDashboard,
+  Activity, ArrowUpCircle, ClipboardList, Database, Folder, Globe, KeyRound, LayoutDashboard,
   ListChecks, Package, Server, Settings, Users, Wrench,
 } from '@lucide/vue'
 
@@ -13,6 +13,7 @@ const icons = {
   plans: Package,
   accounts: Server,
   sites: Globe,
+  files: Folder,
   databases: Database,
   tools: Wrench,
   updates: ArrowUpCircle,
@@ -34,7 +35,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'databases']),
+  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'databases']),
   group('Commerce', ['orders', 'plans', 'license']),
   group('Operations', ['tools', 'updates', 'settings', 'audit-log', 'jobs']),
 ]

@@ -1,21 +1,12 @@
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
-from lpanel.agent import (
-    AgentConflictError,
-    AgentConnectionError,
-    AgentError,
-    AgentNotFoundError,
-    AgentTimeoutError,
-    AgentValidationError,
-)
 from lpanel.models import Account, User
+from lpanel.routers.account_errors import account_errors
 from lpanel.routers.dependencies import (
     Agent,
     DatabasePath,
@@ -70,26 +61,6 @@ class AccountView(BaseModel):
 
 class DiskQuotaSummary(BaseModel):
     over_quota_accounts: int
-
-
-@contextmanager
-def account_errors() -> Iterator[None]:
-    try:
-        yield
-    except (accounts.AccountNotFound, AgentNotFoundError) as error:
-        raise HTTPException(404, str(error)) from None
-    except (accounts.AccountConflict, AgentConflictError) as error:
-        raise HTTPException(409, str(error)) from None
-    except (accounts.AccountValidationError, AgentValidationError) as error:
-        raise HTTPException(422, str(error)) from None
-    except AgentConnectionError:
-        raise HTTPException(503, "The agent is unavailable.") from None
-    except AgentTimeoutError:
-        raise HTTPException(504, "The agent call timed out.") from None
-    except AgentError:
-        raise HTTPException(
-            502, "The agent could not complete the account operation."
-        ) from None
 
 
 @router.get("", dependencies=[Depends(require_admin)])
