@@ -108,6 +108,7 @@ class ScanBatch(BaseModel):
     complete: bool
     scanned: int = Field(ge=0)
     skipped: int = Field(ge=0)
+    busy: int = Field(default=0, ge=0)
     errors: int = Field(ge=0)
     clamav: Literal["unknown", "unavailable", "active", "failed"]
     first_unrecorded_path: str | None = None

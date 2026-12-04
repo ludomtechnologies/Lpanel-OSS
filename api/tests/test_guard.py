@@ -360,6 +360,7 @@ def test_guard_scan_job_deduplicates_path_alerts(
                         "complete": True,
                         "scanned": 7,
                         "skipped": 1,
+                        "busy": 1,
                         "errors": 0,
                         "clamav": "unavailable",
                     }
@@ -372,6 +373,7 @@ def test_guard_scan_job_deduplicates_path_alerts(
                 assert result.result == {
                     "scanned": 7,
                     "skipped": 1,
+                    "busy": 1,
                     "errors": 0,
                     "clamav": "unavailable",
                 }

@@ -23,6 +23,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::fs_root::{FsRoot, Owner, directory_path};
 
@@ -385,6 +386,7 @@ impl<'a> Store<'a> {
         home: &File,
         records: &mut Vec<Finding>,
         stale: &mut Option<HashSet<String>>,
+        capture_size: Option<u64>,
     ) -> io::Result<bool> {
         let space = fstatvfs(&self.dir)?;
         if space
@@ -397,6 +399,11 @@ impl<'a> Store<'a> {
         if records.len() < MAX_RECORDS {
             return Ok(true);
         }
+        // Only displace active findings when there is room for the payload.
+        let for_capture = match capture_size {
+            Some(size) => self.can_capture(records, size)?,
+            None => false,
+        };
         let stale = stale.get_or_insert_with(|| {
             records
                 .iter()
@@ -410,14 +417,27 @@ impl<'a> Store<'a> {
         let Some(oldest) = records
             .iter()
             .enumerate()
-            .filter(|(_, record)| {
-                matches!(
-                    record.status,
-                    Status::Deleted | Status::Restored | Status::Recovered | Status::Expiring
-                ) || (record.status == Status::Detected && stale.contains(&record.id))
+            .filter_map(|(index, record)| {
+                let priority = match record.status {
+                    Status::Deleted | Status::Restored | Status::Recovered | Status::Expiring => 0,
+                    Status::Detected if stale.contains(&record.id) => 0,
+                    Status::Detected if for_capture => {
+                        if record
+                            .detections
+                            .iter()
+                            .all(|detection| detection.detect_only)
+                        {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    _ => return None,
+                };
+                Some((priority, record.changed_at, &record.id, index))
             })
-            .min_by_key(|(_, record)| (record.changed_at, &record.id))
-            .map(|(index, _)| index)
+            .min()
+            .map(|(_, _, _, index)| index)
         else {
             return Ok(false);
         };
@@ -513,10 +533,12 @@ impl<'a> Store<'a> {
         home: &File,
         finding: &mut Finding,
         bytes: &[u8],
+        deadline: Instant,
     ) -> io::Result<()> {
+        files::check_deadline(deadline)?;
         let (parent, name) = files::parent(home, finding.relative_path())?;
         files::ensure_writable_parent(&parent, finding.file.uid)?;
-        files::capture_preflight(&parent, &name, finding.file)?;
+        files::capture_preflight(&parent, &name, finding.file, deadline)?;
         finding.source_parent = Some(files::identity(&parent)?);
         self.fs.write_atomic(
             self.record_path(&finding.id, "payload"),
@@ -536,7 +558,7 @@ impl<'a> Store<'a> {
         );
         parent.sync_all()?;
         self.dir.sync_all()?;
-        self.recover_capture(finding, Some((&parent, &name)))?;
+        self.recover_capture(finding, Some((&parent, &name)), deadline)?;
         moved?;
         if finding.status != Status::Quarantined {
             return Err(io::Error::new(
@@ -551,6 +573,7 @@ impl<'a> Store<'a> {
         &self,
         finding: &mut Finding,
         source: Option<(&File, &OsStr)>,
+        deadline: Instant,
     ) -> io::Result<()> {
         let captured = format!("{}.captured", finding.id);
         match fstatat(&self.dir, captured.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
@@ -562,10 +585,12 @@ impl<'a> Store<'a> {
             Ok(_) => (),
         }
 
-        let verified = files::capture_snapshot(&self.dir, OsStr::new(&captured), finding.file.uid)
-            .is_ok_and(|(file, bytes)| {
-                file.matches_after_rename(finding.file) && files::sha256(&bytes) == finding.sha256
-            });
+        let verified =
+            files::capture_snapshot(&self.dir, OsStr::new(&captured), finding.file.uid, deadline)
+                .is_ok_and(|(file, bytes)| {
+                    file.matches_after_rename(finding.file)
+                        && files::sha256(&bytes) == finding.sha256
+                });
         if verified && let Some((parent, _)) = source {
             parent.sync_all()?;
             self.dir.sync_all()?;
@@ -623,9 +648,10 @@ impl<'a> Store<'a> {
         home: &File,
         owner: Owner,
         finding: &mut Finding,
+        deadline: Instant,
     ) -> io::Result<()> {
         if matches!(finding.status, Status::Capturing | Status::Conflict) {
-            self.recover(home, finding)?;
+            self.recover(home, finding, deadline)?;
         }
         if finding.status == Status::Conflict {
             let captured = format!("{}.captured", finding.id);
@@ -726,7 +752,12 @@ impl<'a> Store<'a> {
         self.remove(&finding.id, "payload")
     }
 
-    pub(super) fn recover(&self, home: &File, finding: &mut Finding) -> io::Result<()> {
+    pub(super) fn recover(
+        &self,
+        home: &File,
+        finding: &mut Finding,
+        deadline: Instant,
+    ) -> io::Result<()> {
         match finding.status {
             Status::Capturing | Status::Conflict => {
                 let source =
@@ -741,7 +772,7 @@ impl<'a> Store<'a> {
                     .as_ref()
                     .map(|(parent, name)| (parent, name.as_os_str()));
                 if finding.status == Status::Capturing {
-                    self.recover_capture(finding, source)
+                    self.recover_capture(finding, source, deadline)
                 } else {
                     self.rollback_capture(finding, source)
                 }

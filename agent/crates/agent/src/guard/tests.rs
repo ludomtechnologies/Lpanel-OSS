@@ -12,6 +12,7 @@ use super::*;
 use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth, dispatch_with_context};
 
 const FIXTURE: &[u8] = b"GIF89a inert <?php marker";
+const DETECT_ONLY_FIXTURE: &[u8] = b"<?php /* Inert Guard test token: system($_GET['example']) */";
 const SCAN_ID: &str = "0123456789abcdef0123456789abcdef";
 
 struct Fixture {
@@ -120,9 +121,9 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn findings_bypass_scanner_and_guard_saturation_leaves_other_ops_available() {
+async fn account_requests_bypass_retention_lock_and_guard_saturation_leaves_other_ops_available() {
     let fixture = Arc::new(Fixture::new());
-    let scanner = fixture.ops.guard.lock().await;
+    let retention = fixture.ops.guard.prune.lock().await;
     assert_eq!(
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -132,7 +133,10 @@ async fn findings_bypass_scanner_and_guard_saturation_leaves_other_ops_available
         .unwrap()["ok"],
         true
     );
-    drop(scanner);
+    tokio::time::timeout(Duration::from_secs(2), fixture.scan("bobby", &[]))
+        .await
+        .unwrap();
+    drop(retention);
 
     let account = fixture
         .ops
@@ -161,6 +165,48 @@ async fn findings_bypass_scanner_and_guard_saturation_leaves_other_ops_available
     for request in requests {
         assert_eq!(request.await.unwrap()["ok"], true);
     }
+}
+
+#[tokio::test]
+async fn a_leased_file_is_skipped_while_another_account_quarantines() {
+    use nix::{errno::Errno, libc};
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::new();
+    let leased_path = fixture.path("home/alice/public/leased.php");
+    let other_account = fixture.path("home/bobby/public/fixture.php");
+    fs::write(&leased_path, FIXTURE).unwrap();
+    fs::write(&other_account, FIXTURE).unwrap();
+    let leased = File::options().write(true).open(&leased_path).unwrap();
+    let fd = leased.as_raw_fd();
+    // SAFETY: The descriptor stays open for both fcntl calls and the scans.
+    let lease = Errno::result(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) });
+    if matches!(lease, Err(Errno::EINVAL | Errno::EOPNOTSUPP)) {
+        eprintln!("This filesystem does not support write leases");
+        return;
+    }
+    lease.unwrap();
+    // SAFETY: Clear the lease's notification owner so SIGIO cannot affect the test runner.
+    Errno::result(unsafe { libc::fcntl(fd, libc::F_SETOWN, 0) }).unwrap();
+
+    let scans = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            fixture.scan("alice", &["medium"]),
+            fixture.scan("bobby", &["medium"])
+        )
+    })
+    .await;
+    // Release the lease even if the assertion below fails and a worker is stuck.
+    drop(leased);
+    let (alice, bobby) = scans.unwrap();
+    assert_eq!(alice["skipped"], 1);
+    assert_eq!(alice["busy"], 1);
+    assert_eq!(alice["errors"], 0);
+    assert!(leased_path.exists());
+    assert_eq!(bobby["scanned"], 1);
+    assert_eq!(bobby["busy"], 0);
+    assert_eq!(bobby["errors"], 0);
+    assert!(!other_account.exists());
 }
 
 #[tokio::test]
@@ -314,10 +360,9 @@ async fn detects_quarantines_rescans_and_restores_with_exact_hash_allow() {
 
 #[tokio::test]
 async fn php_comment_remains_detect_only_even_under_high_severity_policy() {
-    const COMMENT: &[u8] = b"<?php /* Inert Guard test token: system($_GET['example']) */";
     let fixture = Fixture::new();
     let path = fixture.path("home/alice/public/example.php");
-    fs::write(&path, COMMENT).unwrap();
+    fs::write(&path, DETECT_ONLY_FIXTURE).unwrap();
     let result = fixture.scan("alice", &["high", "medium", "low"]).await;
     assert_eq!(result["errors"], 0);
     let findings = fixture.findings("alice").await;
@@ -327,7 +372,36 @@ async fn php_comment_remains_detect_only_even_under_high_severity_policy() {
         findings[0]["detections"][0]["rule"],
         "yara:lpanel_php_input_execution"
     );
-    assert_eq!(fs::read(&path).unwrap(), COMMENT);
+    assert_eq!(fs::read(&path).unwrap(), DETECT_ONLY_FIXTURE);
+}
+
+#[tokio::test]
+async fn a_high_detect_only_match_does_not_override_medium_quarantine() {
+    let fixture = Fixture::new();
+    let path = fixture.path("home/alice/public/example.php");
+    let bytes = [b"GIF89a inert ".as_slice(), DETECT_ONLY_FIXTURE].concat();
+    fs::write(&path, &bytes).unwrap();
+
+    let report = fixture.scan("alice", &["medium"]).await;
+    assert_eq!(report["errors"], 0);
+    assert!(!path.exists());
+    let store = fixture.store();
+    let records = store.records().unwrap();
+    let [finding] = records.as_slice() else {
+        panic!("Expected one finding, found {}", records.len());
+    };
+    assert_eq!(finding.status, Status::Quarantined);
+    assert_eq!(finding.severity, GuardSeverity::High);
+    assert_eq!(finding.detections.len(), 2);
+    assert!(
+        finding.detections.iter().any(|detection| {
+            detection.severity == GuardSeverity::High && detection.detect_only
+        })
+    );
+    assert!(finding.detections.iter().any(|detection| {
+        detection.severity == GuardSeverity::Medium && !detection.detect_only
+    }));
+    assert_eq!(store.read_payload(finding).unwrap(), bytes);
 }
 
 fn set_restrictive_acl(path: &Path) {
@@ -679,6 +753,42 @@ async fn full_history_makes_room_for_quarantine_without_removing_live_records() 
         store.read_payload(&store.read(original).unwrap()).unwrap(),
         FIXTURE
     );
+}
+
+#[tokio::test]
+async fn full_detect_only_store_makes_room_for_a_quarantine() {
+    let fixture = Fixture::new();
+    let dir = fixture.path("home/alice/public");
+    for index in 0..store::MAX_RECORDS {
+        fs::write(
+            dir.join(format!("live-{index:03}.php")),
+            DETECT_ONLY_FIXTURE,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fixture.scan("alice", &["high", "medium"]).await["errors"],
+        0
+    );
+    let store = fixture.store();
+    let records = store.records().unwrap();
+    assert_eq!(records.len(), store::MAX_RECORDS);
+    assert!(records.iter().all(|record| {
+        record.status == Status::Detected && record.detections.iter().all(|item| item.detect_only)
+    }));
+
+    let path = dir.join("new.php");
+    fs::write(&path, FIXTURE).unwrap();
+    fixture.scan("alice", &["medium"]).await;
+    assert!(!path.exists());
+    let records = store.records().unwrap();
+    assert_eq!(records.len(), store::MAX_RECORDS);
+    let finding = records
+        .iter()
+        .find(|record| record.relative == b"public/new.php")
+        .unwrap();
+    assert_eq!(finding.status, Status::Quarantined);
+    assert_eq!(store.read_payload(finding).unwrap(), FIXTURE);
 }
 
 #[tokio::test]

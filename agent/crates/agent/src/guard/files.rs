@@ -2,9 +2,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, Metadata},
     io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
@@ -14,11 +17,13 @@ use rustix::{
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::fs_root::{FsRoot, Owner, directory_path, open_account_home};
 
 pub(super) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
+const FILE_READ_TIME: Duration = Duration::from_secs(1);
 
 pub(super) fn home(fs: &FsRoot, user: &str, owner: Owner) -> io::Result<File> {
     open_account_home(
@@ -157,10 +162,28 @@ fn open_regular(dir: &File, name: &OsStr, uid: u32) -> io::Result<(File, Fingerp
             "file does not belong to the account",
         ));
     }
-    Ok((File::open(directory_path(&entry))?, fingerprint))
+    // A write lease on the pinned inode must fail the reopen with EWOULDBLOCK.
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(directory_path(&entry))?;
+    Ok((file, fingerprint))
 }
 
-pub(super) fn capture_preflight(dir: &File, name: &OsStr, expected: Fingerprint) -> io::Result<()> {
+pub(super) fn check_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+pub(super) fn capture_preflight(
+    dir: &File,
+    name: &OsStr,
+    expected: Fingerprint,
+    deadline: Instant,
+) -> io::Result<()> {
+    check_deadline(deadline)?;
     let (file, before) = open_regular(dir, name, expected.uid)?;
     require_no_access_acl(&file)?;
     if before != expected || Fingerprint::from_file(&file.metadata()?)? != before {
@@ -169,19 +192,25 @@ pub(super) fn capture_preflight(dir: &File, name: &OsStr, expected: Fingerprint)
             "The file changed before quarantine.",
         ));
     }
-    Ok(())
+    check_deadline(deadline)
 }
 
-pub(super) fn snapshot(dir: &File, name: &OsStr, uid: u32) -> io::Result<(Fingerprint, Vec<u8>)> {
-    sample(dir, name, uid, false)
+pub(super) fn snapshot(
+    dir: &File,
+    name: &OsStr,
+    uid: u32,
+    deadline: Instant,
+) -> io::Result<(Fingerprint, Vec<u8>)> {
+    sample(dir, name, uid, false, deadline)
 }
 
 pub(super) fn capture_snapshot(
     dir: &File,
     name: &OsStr,
     uid: u32,
+    deadline: Instant,
 ) -> io::Result<(Fingerprint, Vec<u8>)> {
-    sample(dir, name, uid, true)
+    sample(dir, name, uid, true, deadline)
 }
 
 fn sample(
@@ -189,21 +218,36 @@ fn sample(
     name: &OsStr,
     uid: u32,
     check_acl: bool,
+    deadline: Instant,
 ) -> io::Result<(Fingerprint, Vec<u8>)> {
+    let deadline = deadline.min(Instant::now() + FILE_READ_TIME);
+    check_deadline(deadline)?;
     let (file, fingerprint) = open_regular(dir, name, uid)?;
     if check_acl {
         require_no_access_acl(&file)?;
     }
     let mut bytes = Vec::with_capacity(fingerprint.size as usize);
-    (&file).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    let mut input = file.take(fingerprint.size + 1);
+    let mut chunk = [0; 64 * 1024];
+    // Regular-file I/O can wait on storage. Check the budget between reads.
+    loop {
+        check_deadline(deadline)?;
+        match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
     if bytes.len() as u64 != fingerprint.size
-        || Fingerprint::from_file(&file.metadata()?)? != fingerprint
+        || Fingerprint::from_file(&input.get_ref().metadata()?)? != fingerprint
     {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "file changed during scan",
         ));
     }
+    check_deadline(deadline)?;
     Ok((fingerprint, bytes))
 }
 

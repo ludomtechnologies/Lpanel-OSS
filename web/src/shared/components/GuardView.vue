@@ -169,7 +169,7 @@ function tone(severity: GuardFinding['severity']) {
           {{ lastScan.status === 'ok' ? 'Complete' : lastScan.status }}
         </StatusPill>
         <span>{{ formatDate(lastScan.finished_at ?? lastScan.created_at) }}</span>
-        <span v-if="lastScan.result">Scanned {{ lastScan.result.scanned }} · Skipped {{ lastScan.result.skipped }} · Errors {{ lastScan.result.errors }} · ClamAV {{ lastScan.result.clamav }}</span>
+        <span v-if="lastScan.result">Scanned {{ lastScan.result.scanned }} · Skipped {{ lastScan.result.skipped }}<template v-if="lastScan.result.busy"> ({{ lastScan.result.busy }} busy)</template> · Errors {{ lastScan.result.errors }} · ClamAV {{ lastScan.result.clamav }}</span>
         <p v-if="lastScan.error" class="error">{{ lastScan.error }}</p>
       </div>
     </PanelCard>

@@ -4,6 +4,7 @@ use std::{
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -14,6 +15,7 @@ use lpanel_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::{
+    sync::Mutex as AsyncMutex,
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
@@ -34,11 +36,12 @@ use store::{Finding, Status, Store};
 
 const PAGE_ENTRIES: usize = 256;
 const BATCH_TIME: Duration = Duration::from_secs(4);
+const FILE_SCAN_TIME: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub(crate) struct Scanner {
-    rules: Option<yara::Rules>,
-    prune: Option<Prune>,
+    rules: Mutex<Option<Arc<yara::Rules>>>,
+    prune: Arc<AsyncMutex<Option<Prune>>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -59,6 +62,8 @@ struct ScanResult {
     complete: bool,
     scanned: u32,
     skipped: u32,
+    #[serde(default)]
+    busy: u32,
     errors: u32,
     clamav: ClamStatus,
     first_unrecorded_path: Option<String>,
@@ -88,14 +93,14 @@ pub(crate) async fn dispatch(
         ResponseError::new(ErrorCode::Conflict, "Guard is busy. Try again shortly.")
     })?;
     let params = validate::guard_params(action, params, &ops.fs.system_path("/etc/passwd"))?;
-    let mut scanner = if matches!(params, GuardParams::List { .. }) {
-        None
-    } else {
+    let prune = if matches!(params, GuardParams::Prune { .. }) {
         Some(
-            timeout_at(deadline, ops.guard.clone().lock_owned())
+            timeout_at(deadline, ops.guard.prune.clone().lock_owned())
                 .await
                 .map_err(|_| timed_out())?,
         )
+    } else {
+        None
     };
     let target = match &params {
         GuardParams::Scan {
@@ -128,35 +133,33 @@ pub(crate) async fn dispatch(
         Some((user, _)) => Some(ops.lock_account_database(user, deadline).await?),
         None => None,
     };
-    let fs = ops.fs.clone();
+    let ops = ops.clone();
     spawn_blocking(move || {
         let _slot = slot;
         let _lifecycle = lifecycle;
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
-        let missing_scanner =
-            || ResponseError::new(ErrorCode::Internal, "Guard scanner unavailable.");
+        let fs = &ops.fs;
         if let GuardParams::Prune { retention_days } = params {
-            return scanner
-                .as_mut()
-                .ok_or_else(missing_scanner)?
-                .prune(&fs, retention_days, deadline)
-                .map_err(rpc_error);
+            let mut progress = prune.ok_or_else(|| {
+                ResponseError::new(ErrorCode::Internal, "Guard retention cursor unavailable.")
+            })?;
+            return Prune::batch(&mut progress, &ops, retention_days, deadline).map_err(rpc_error);
         }
-        let (user, account_id) = target.ok_or_else(missing_scanner)?;
-        let owner = account::guard_owner(&fs, &user)?;
-        let home = files::home(&fs, &user, owner).map_err(rpc_error)?;
-        let store = Store::account(&fs, &user, account_id, &home).map_err(rpc_error)?;
+        let (user, account_id) = target.ok_or_else(|| {
+            ResponseError::new(ErrorCode::Internal, "Guard account target unavailable.")
+        })?;
+        let owner = account::guard_owner(fs, &user)?;
+        let home = files::home(fs, &user, owner).map_err(rpc_error)?;
+        let store = Store::account(fs, &user, account_id, &home).map_err(rpc_error)?;
         if let GuardParams::List { before, .. } = params {
             return store.list(&user, before.as_deref()).map_err(rpc_error);
         }
-        scanner
-            .as_mut()
-            .ok_or_else(missing_scanner)?
+        ops.guard
             .account(
                 &ScanTarget {
-                    fs: &fs,
+                    fs,
                     user: &user,
                     home: &home,
                     store,
@@ -181,6 +184,10 @@ fn rpc_error(error: io::Error) -> ResponseError {
             "Guard account or finding is unavailable.",
         ),
         io::ErrorKind::AlreadyExists => ResponseError::new(ErrorCode::Conflict, error.to_string()),
+        io::ErrorKind::WouldBlock => ResponseError::new(
+            ErrorCode::Conflict,
+            "Guard file is busy. Try again shortly.",
+        ),
         io::ErrorKind::TimedOut => timed_out(),
         _ => {
             tracing::warn!(%error, "Guard operation failed");
@@ -193,8 +200,21 @@ fn rpc_error(error: io::Error) -> ResponseError {
 }
 
 impl Scanner {
+    fn rules(&self) -> io::Result<Arc<yara::Rules>> {
+        let mut rules = self
+            .rules
+            .lock()
+            .map_err(|_| io::Error::other("Guard YARA rules unavailable"))?;
+        if let Some(rules) = rules.as_ref() {
+            return Ok(rules.clone());
+        }
+        let compiled = Arc::new(detectors::compile()?);
+        *rules = Some(compiled.clone());
+        Ok(compiled)
+    }
+
     fn account(
-        &mut self,
+        &self,
         target: &ScanTarget<'_>,
         params: GuardParams,
         deadline: Instant,
@@ -239,8 +259,8 @@ impl Scanner {
                     }
                 };
                 if !start && !scan.result.complete {
-                    let rules = get_rules(&mut self.rules)?;
-                    scan.batch(target, rules, &quarantine, deadline)?;
+                    let rules = self.rules()?;
+                    scan.batch(target, &rules, &quarantine, deadline)?;
                     store.save_scan(&scan)?;
                 }
                 serde_json::to_value(scan.result).map_err(io::Error::other)
@@ -255,7 +275,7 @@ impl Scanner {
             }
             GuardParams::Quarantine { id, .. } => {
                 let mut finding = store.read(&id)?;
-                store.recover(home, &mut finding)?;
+                store.recover(home, &mut finding, deadline)?;
                 if finding.status == Status::Quarantined {
                     return Ok(finding.view(user));
                 }
@@ -266,7 +286,7 @@ impl Scanner {
                     ));
                 }
                 let (dir, name) = files::parent(home, finding.relative_path())?;
-                let (file, bytes) = files::snapshot(&dir, &name, owner.uid)?;
+                let (file, bytes) = files::snapshot(&dir, &name, owner.uid, deadline)?;
                 if files::sha256(&bytes) != finding.sha256 {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -289,12 +309,12 @@ impl Scanner {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 finding.file = file;
-                store.capture(home, &mut finding, &bytes)?;
+                store.capture(home, &mut finding, &bytes, deadline)?;
                 Ok(finding.view(user))
             }
             GuardParams::Restore { id, .. } => {
                 let mut finding = store.read(&id)?;
-                store.recover(home, &mut finding)?;
+                store.recover(home, &mut finding, deadline)?;
                 if finding.status == Status::Restored {
                     return Ok(finding.view(user));
                 }
@@ -306,10 +326,10 @@ impl Scanner {
                 }
                 store.verify_restorable(&finding)?;
                 let bytes = store.read_payload(&finding)?;
-                let rules = get_rules(&mut self.rules)?;
-                let mut detections = detectors::yara(rules, finding.relative_path(), &bytes)?;
+                let rules = self.rules()?;
+                let mut detections = detectors::yara(&rules, finding.relative_path(), &bytes)?;
                 let mut clamav = detectors::Clamav::new(ClamStatus::Unknown);
-                detections.extend(clamav.scan(fs, &bytes));
+                detections.extend(clamav.scan(fs, &bytes, deadline));
                 if clamav.status == ClamStatus::Failed
                     || (clamav.status == ClamStatus::Unavailable
                         && finding
@@ -338,12 +358,12 @@ impl Scanner {
             }
             GuardParams::Recover { id, .. } => {
                 let mut finding = store.read(&id)?;
-                store.recover_displaced(home, *owner, &mut finding)?;
+                store.recover_displaced(home, *owner, &mut finding, deadline)?;
                 Ok(finding.view(user))
             }
             GuardParams::Delete { id, .. } => {
                 let mut finding = store.read(&id)?;
-                store.recover(home, &mut finding)?;
+                store.recover(home, &mut finding, deadline)?;
                 if Instant::now() >= deadline {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
@@ -355,18 +375,25 @@ impl Scanner {
             }
         }
     }
+}
 
-    fn prune(&mut self, fs: &FsRoot, retention: u16, deadline: Instant) -> io::Result<Value> {
-        if self.prune.is_none() {
+impl Prune {
+    fn batch(
+        progress: &mut Option<Self>,
+        ops: &Operations,
+        retention: u16,
+        deadline: Instant,
+    ) -> io::Result<Value> {
+        let fs = &ops.fs;
+        if progress.is_none() {
             let root = fs.durable_private_directory(Path::new(store::ROOT))?;
-            self.prune = Some(Prune {
+            *progress = Some(Self {
                 scopes: fs::read_dir(directory_path(&root))?,
                 _root: root,
                 pending: None,
             });
         }
-        let cursor = self
-            .prune
+        let cursor = progress
             .as_mut()
             .ok_or_else(|| io::Error::other("Guard retention cursor unavailable"))?;
         let cutoff = store::now().saturating_sub(u64::from(retention) * 86_400);
@@ -374,6 +401,20 @@ impl Scanner {
         let end = deadline.min(Instant::now() + BATCH_TIME);
         while Instant::now() < end {
             if let Some((path, ids)) = &mut cursor.pending {
+                let user = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.split_once('-'))
+                    .map(|(user, _)| user)
+                    .ok_or_else(|| io::Error::other("Invalid Guard scope name"))?;
+                let Some(_account) = ops
+                    .try_lock_account_database(user)
+                    .map_err(|error| io::Error::other(error.message))?
+                else {
+                    // Revisit this scope during the next retention sweep.
+                    cursor.pending = None;
+                    continue;
+                };
                 let store = Store::open(fs, path.clone())?;
                 while let Some(id) = ids.last() {
                     if Instant::now() >= end {
@@ -390,7 +431,7 @@ impl Scanner {
                 cursor.pending = None;
             }
             let Some(scope) = cursor.scopes.next() else {
-                self.prune = None;
+                *progress = None;
                 return Ok(json!({"removed": removed, "complete": true}));
             };
             let scope = scope?;
@@ -402,15 +443,6 @@ impl Scanner {
         }
         Ok(json!({"removed": removed, "complete": false}))
     }
-}
-
-fn get_rules(rules: &mut Option<yara::Rules>) -> io::Result<&yara::Rules> {
-    if rules.is_none() {
-        *rules = Some(detectors::compile()?);
-    }
-    rules
-        .as_ref()
-        .ok_or_else(|| io::Error::other("Guard YARA rules unavailable"))
 }
 
 impl Scan {
@@ -448,9 +480,9 @@ impl Scan {
                 }
                 self.recovery_before = Some(finding.id.clone());
                 let recovered = if finding.status == Status::Returning {
-                    store.recover_displaced(home, self.owner, finding)
+                    store.recover_displaced(home, self.owner, finding, end)
                 } else {
-                    store.recover(home, finding)
+                    store.recover(home, finding, end)
                 };
                 if let Err(error) = recovered {
                     result.errors = result.errors.saturating_add(1);
@@ -483,12 +515,17 @@ impl Scan {
                     continue;
                 }
             };
-            let sample = files::parent(home, &path)
-                .and_then(|(parent, name)| files::snapshot(&parent, &name, self.owner.uid));
+            let file_deadline = deadline.min(Instant::now() + FILE_SCAN_TIME);
+            let sample = files::parent(home, &path).and_then(|(parent, name)| {
+                files::snapshot(&parent, &name, self.owner.uid, file_deadline)
+            });
             let (file, bytes) = match sample {
                 Ok(sample) => sample,
                 Err(error) if is_skip(&error) => {
                     result.skipped = result.skipped.saturating_add(1);
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        result.busy = result.busy.saturating_add(1);
+                    }
                     continue;
                 }
                 Err(_) => {
@@ -510,14 +547,13 @@ impl Scan {
                     Vec::new()
                 }
             };
-            detections.extend(clamav.scan(fs, &bytes));
+            detections.extend(clamav.scan(fs, &bytes, file_deadline));
             let Some(severity) = detections.iter().map(|detection| detection.severity).max() else {
                 continue;
             };
-            let auto_quarantine = quarantine.contains(&severity)
-                && detections
-                    .iter()
-                    .any(|detection| !detection.detect_only && detection.severity == severity);
+            let auto_quarantine = detections.iter().any(|detection| {
+                !detection.detect_only && quarantine.contains(&detection.severity)
+            });
             let matching = records.iter().position(|record| {
                 record.relative == relative
                     && record.sha256 == sha256
@@ -537,7 +573,12 @@ impl Scan {
                 }
                 index
             } else {
-                if !store.make_room(home, &mut records, &mut stale)? {
+                if !store.make_room(
+                    home,
+                    &mut records,
+                    &mut stale,
+                    auto_quarantine.then_some(file.size),
+                )? {
                     result.errors = result.errors.saturating_add(1);
                     result
                         .first_unrecorded_path
@@ -573,7 +614,7 @@ impl Scan {
                 let found = &mut records[index];
                 if !can_capture {
                     result.errors = result.errors.saturating_add(1);
-                } else if let Err(error) = store.capture(home, found, &bytes) {
+                } else if let Err(error) = store.capture(home, found, &bytes, file_deadline) {
                     tracing::warn!(finding = %found.id, %error, "Guard could not quarantine file");
                     result.errors = result.errors.saturating_add(1);
                 }

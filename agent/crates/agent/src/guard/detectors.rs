@@ -91,7 +91,12 @@ impl Clamav {
         }
     }
 
-    pub(super) fn scan(&mut self, fs: &FsRoot, bytes: &[u8]) -> Option<Detection> {
+    pub(super) fn scan(
+        &mut self,
+        fs: &FsRoot,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Option<Detection> {
         if self.connect_failed {
             return None;
         }
@@ -99,7 +104,7 @@ impl Clamav {
         Handle::current().block_on(async {
             // Bound connection and stream I/O together for each file. Only a
             // connection failure defers further probes until the next batch.
-            let deadline = Instant::now() + CLAMD_TIMEOUT;
+            let deadline = deadline.min(Instant::now() + CLAMD_TIMEOUT);
             let stream = match timeout_at(deadline, UnixStream::connect(socket)).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error))

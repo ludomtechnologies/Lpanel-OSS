@@ -54,7 +54,7 @@ pub(crate) struct Operations {
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
-    pub(crate) guard: Arc<Mutex<guard::Scanner>>,
+    pub(crate) guard: Arc<guard::Scanner>,
     pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
@@ -368,22 +368,31 @@ impl Operations {
         user: &str,
         deadline: Instant,
     ) -> Result<OwnedMutexGuard<()>, ResponseError> {
-        let lock = {
-            let mut locks = self.account_database_locks.lock().map_err(|_| {
-                ResponseError::new(ErrorCode::Internal, "database locks unavailable")
-            })?;
-            if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(user.to_owned(), Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let lock = self.account_database_lock(user)?;
         timeout_at(deadline, lock.lock_owned())
             .await
             .map_err(|_| timed_out())
+    }
+
+    pub(crate) fn try_lock_account_database(
+        &self,
+        user: &str,
+    ) -> Result<Option<OwnedMutexGuard<()>>, ResponseError> {
+        Ok(self.account_database_lock(user)?.try_lock_owned().ok())
+    }
+
+    fn account_database_lock(&self, user: &str) -> Result<Arc<Mutex<()>>, ResponseError> {
+        let mut locks = self
+            .account_database_locks
+            .lock()
+            .map_err(|_| ResponseError::new(ErrorCode::Internal, "database locks unavailable"))?;
+        if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(user.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     async fn run_pki(
