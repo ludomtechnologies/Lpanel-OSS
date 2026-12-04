@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
-from lpanel.routers import files
+from lpanel.routers import dns, files
 from lpanel.routers.auth import (
     NewPassword,
     UserView,
@@ -32,6 +32,7 @@ from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
 router.include_router(resources.router)
+router.include_router(dns.client_router)
 router.include_router(orders.router)
 router.include_router(wordpress.router)
 router.include_router(appinstall.router)

@@ -27,7 +27,7 @@ use crate::{
     appinstall,
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
-    database,
+    database, dns,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     license, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
@@ -227,6 +227,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("ssl.renew_due", |ops, params, deadline| {
         Box::pin(site::ssl::renew_due(ops, params, deadline))
+    }),
+    ("dns.validate", |_, params, _| {
+        Box::pin(async move { dns::validate(params) })
     }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(

@@ -189,6 +189,7 @@ check_mounts() {
   local policy="$1" mounts target source filesystem path index
   shift
   local paths=("$@") parents=() resolved_parents=()
+  # Keep both the original and parent-resolved paths for mount checks.
   for path in "$@"; do
     parents+=("${path%/*}")
   done

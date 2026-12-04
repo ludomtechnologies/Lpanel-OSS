@@ -544,7 +544,11 @@ impl CommandRunner for ApplyRunner<'_> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 attempted.push(JournalCommand::from_reload(&Reload {
-                    command: command.clone(),
+                    command: if crate::dns::reload_domain(&self.reload.command).is_some() {
+                        self.reload.command.clone()
+                    } else {
+                        command.clone()
+                    },
                     paths: self.reload.paths.clone(),
                     php_pool: self.reload.php_pool.clone(),
                 }));
@@ -2099,7 +2103,11 @@ impl ConfigTxn {
                 if command.systemctl_args().is_none()
                     || remaining.args[1..].iter().any(|arg| arg != "--")
                 {
-                    run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
+                    if let Some(domain) = crate::dns::reload_domain(&remaining) {
+                        crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
+                    } else {
+                        run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
+                    }
                 }
                 if command.is_restart() && journal.account_deletion.is_some() {
                     for service in
@@ -2866,7 +2874,14 @@ async fn validate_restored_command(
     if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
         prepare_nginx_probe_directory(fs)?;
     }
-    run(runner, command, RESTORED_CONFIG_TEST).await.map(|_| ())
+    if crate::dns::is_validator(command) {
+        // PowerDNS runs with automatic zone checks disabled. Before reload,
+        // restoring the files is sufficient. After reload, replay checks the
+        // restored registry and probes the previous live SOA. A legacy zone
+        // set can predate the whole-set validation rule.
+        return Ok(());
+    }
+    run(runner, command, RESTORED_CONFIG_TEST).await
 }
 
 async fn validate_restored_service(
@@ -3112,7 +3127,7 @@ async fn rollback_loaded(
             };
         }
         let result = async {
-            run(runner, &reload, "rollback reload").await?;
+            run_recovery_reload(fs, runner, &reload, "rollback reload").await?;
             for service in journal.services.iter().flatten() {
                 if reload.args.iter().any(|arg| arg == service.unit.as_str()) {
                     verify_php_recovery(runner, service).await?;
@@ -4775,7 +4790,8 @@ async fn reconcile_services(
     for reload in &journal.reloads {
         if reload.systemctl_args().is_none()
             && journal.can_reload(reload, failures)
-            && let Err(error) = run(runner, &reload.command(), "service recovery").await
+            && let Err(error) =
+                run_recovery_reload(fs, runner, &reload.command(), "service recovery").await
         {
             let program = std::ffi::OsStr::from_bytes(&reload.program);
             record_service_error(report, &program.to_string_lossy(), error.to_string());
@@ -4813,7 +4829,20 @@ fn with_rollback(cause: ConfigError, failures: Vec<ConfigError>) -> ConfigError 
     }
 }
 
-async fn run_before_deadline(
+async fn run_recovery_reload(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    command: &Command,
+    phase: &'static str,
+) -> Result<(), ConfigError> {
+    if let Some(domain) = crate::dns::reload_domain(command) {
+        crate::dns::reload(fs, runner, &domain, Instant::now() + command.timeout * 3).await
+    } else {
+        run(runner, command, phase).await
+    }
+}
+
+pub(crate) async fn run_before_deadline(
     runner: &dyn CommandRunner,
     command: &Command,
     phase: &'static str,

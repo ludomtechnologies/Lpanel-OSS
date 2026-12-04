@@ -24,6 +24,7 @@ LPANEL_SERVER_FINGERPRINT=$fingerprint
 LPANEL_PANEL_DOMAIN=panel.example.test
 LPANEL_MAIL_HOST=mail.example.test
 LPANEL_LANDING_DOMAIN=example.test
+LPANEL_DNS_ENABLED=false
 EOF
 printf 'events {}\nhttp {}\n' >"$test_root/etc/nginx/nginx.conf"
 printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.txt"
@@ -43,6 +44,7 @@ for release in "$old" "$new"; do
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|^PHP_DIR=.*|PHP_DIR=$test_root/etc/php|" \
       -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$test_root/bin|" \
+      -e "s|^DNS_DIRECTORY=.*|DNS_DIRECTORY=$test_root/etc/powerdns/lpanel|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
@@ -1177,6 +1179,39 @@ activate "$new"
 grep -Fxq "$author_route" "$author_vhost"
 if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
 grep -Fq 'the database schema changed' "$test_root/schema-output"
+# DNS authority survives disabling the worker and must block a database restore.
+dns_dir="$test_root/etc/powerdns/lpanel"
+mkdir -p "$dns_dir/zones"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""CREATE TABLE dns_zones (
+        domain TEXT PRIMARY KEY, records TEXT, revision INTEGER,
+        published_revision INTEGER, published TEXT, retiring INTEGER,
+        boot_id TEXT, deadline_ns INTEGER, failed INTEGER, retry_at REAL
+    )""")
+    db.executemany("INSERT INTO dns_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        ("shop.customer.test", '[{"type":"A"}]', 4, 4, '{"serial":9}', 0, "old", 42, 0, 17),
+        ("removed.customer.test", "[]", 3, 3, None, 1, "old", 0, 0, 0),
+    ])
+PY
+cp "$db" "$test_root/db-with-dns"
+cp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+printf '// Managed by Lpanel\nzone "shop.customer.test" { type native; file "%s/zones/shop.customer.test"; };\n' \
+  "$dns_dir" >"$dns_dir/named.conf"
+printf '; serial 1\n' >"$dns_dir/zones/shop.customer.test"
+assert_rollback_blocked 'the managed PowerDNS registry is not empty'
+printf '// Managed by Lpanel\n' >"$dns_dir/named.conf"
+assert_rollback_blocked 'the managed PowerDNS zone directory is not empty'
+rm "$dns_dir/zones/shop.customer.test"
+mv "$dns_dir/named.conf" "$dns_dir/empty-registry"
+ln -s empty-registry "$dns_dir/named.conf"
+assert_rollback_blocked 'untrusted PowerDNS path'
+cmp "$test_root/db-with-dns" "$db"
+[[ ! -e "$prefix/releases/.pending-update" ]]
+mv -Tf "$dns_dir/empty-registry" "$dns_dir/named.conf"
 update --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
 [[ "$(LPANEL_DB_URL="sqlite:///$db" "$old/venv/bin/lpanel" db current)" == 1 ]]
@@ -1188,6 +1223,18 @@ update --rollback --restore-db
 [[ ! -e "$prefix/releases/.pending-update" && ! -e "$test_root/author-probe" ]]
 grep -Fxq "$author_route" "$author_vhost"
 mv "$test_root/pre-author.conf" "$test_root/etc/lpanel.conf"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("""SELECT domain, records, revision, retiring,
+                         published_revision, published, boot_id, deadline_ns, failed, retry_at
+                         FROM dns_zones ORDER BY domain""").fetchall() == [
+        ("removed.customer.test", "[]", 3, 1, 0, None, None, 0, 0, 0),
+        ("shop.customer.test", '[{"type":"A"}]', 4, 0, 0, None, None, 0, 0, 0),
+    ]
+PY
 
 # A -> B has succeeded. A failed health check on B -> C must leave B active
 # and preserve A as both the rollback target and the owner of the backup.
@@ -1204,14 +1251,33 @@ import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("UPDATE version SET name = 'written on release B'")
+    db.execute("""UPDATE dns_zones SET published_revision = revision,
+                 published = '{"serial": 12}' WHERE retiring = 0""")
 PY
+printf '// Managed by Lpanel\nzone "shop.customer.test" { type native; file "%s/zones/shop.customer.test"; };\n' \
+  "$dns_dir" >"$dns_dir/named.conf"
+printf '; serial 12\n' >"$dns_dir/zones/shop.customer.test"
 if activate "$third" >"$test_root/third-output" 2>&1; then exit 1; fi
 grep -Fq 'health check failed for 1.2.5' "$test_root/third-output"
 [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
 [[ "$(db_value "$db")" == 'written on release B' ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("""SELECT published_revision, revision, published
+                         FROM dns_zones WHERE domain = 'shop.customer.test'""").fetchone() == (
+        4, 4, '{"serial": 12}',
+    )
+PY
+grep -q 'shop.customer.test' "$dns_dir/named.conf"
+grep -Fxq '; serial 12' "$dns_dir/zones/shop.customer.test"
 cmp "$test_root/pre-c-marker" "$marker"
 cmp "$test_root/pre-c-release-marker" "$release_marker"
 rm "$test_root/fail-loopback"
+printf '// Managed by Lpanel\n' >"$dns_dir/named.conf"
+rm "$dns_dir/zones/shop.customer.test"
 update --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
 [[ "$(db_value "$db")" == "$(db_value "$test_root/a-db")" ]]

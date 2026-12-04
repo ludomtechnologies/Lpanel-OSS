@@ -116,6 +116,7 @@ class AgentClient:
         stdin: str | None = None,
         on_progress: Callable[[int, str], Awaitable[None]] | None = None,
         file_chunks: AsyncIterable[bytes] | None = None,
+        authorize_dns: Callable[[str], bool] | None = None,
     ) -> JsonValue:
         """Call the agent. After a transport failure, the operation may have run."""
         streaming = op == "appinstall.run"
@@ -125,6 +126,10 @@ class AgentClient:
         password = _appinstall_password(stdin) if streaming else b""
         if not streaming and (stdin is not None or on_progress is not None):
             raise AgentValidationError("This agent operation accepts only JSON.")
+        if (op == "dns.apply") != (authorize_dns is not None):
+            raise AgentValidationError(
+                "DNS apply requires a publication authorization."
+            )
         rpc_timeout = (
             response_timeout
             if response_timeout is not None
@@ -190,6 +195,28 @@ class AgentClient:
                         writer.write(b"\x01")
                         await writer.drain()
                         writer.write_eof()
+                    elif authorize_dns is not None:
+                        frame = _decode_frame(await reader.readuntil(b"\n"), request_id)
+                        generation = frame.get("generation")
+                        if (
+                            frame.keys() != {"id", "event", "generation"}
+                            or frame["event"] != "dns_authorize"
+                            or not isinstance(generation, str)
+                            or len(generation) != 64
+                            or any(
+                                char not in "0123456789abcdef" for char in generation
+                            )
+                        ):
+                            _decode_response(frame)
+                            raise AgentProtocolError(
+                                "Missing DNS publication authorization."
+                            )
+                        if not authorize_dns(generation):
+                            raise AgentConflictError(
+                                "DNS publication ownership changed."
+                            )
+                        writer.write(json.dumps(generation).encode("ascii") + b"\n")
+                        await writer.drain()
                     for _ in range(_MAX_APP_PROGRESS + 1):
                         line = await reader.readuntil(b"\n")
                         response = _decode_frame(line, request_id)

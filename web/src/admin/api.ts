@@ -11,6 +11,18 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async dnsZones(after: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/zones', { params: { query: { after } }, signal }))
+    },
+    async dnsZone(domain: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/zones/{domain}', { params: { path: { domain } }, signal }))
+    },
+    async dnsTemplate(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/template', { signal }))
+    },
+    async saveDnsTemplate(body: AdminSchema['DnsRecords'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/dns/template', { body, signal }))
+    },
     async license(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/license', { cache: 'no-store', signal }))
     },

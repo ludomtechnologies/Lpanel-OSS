@@ -264,6 +264,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/dns/template": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Dns Template */
+        get: operations["get_dns_template_api_admin_dns_template_get"];
+        /** Put Dns Template */
+        put: operations["put_dns_template_api_admin_dns_template_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/dns/zones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Dns Zones */
+        get: operations["list_dns_zones_api_admin_dns_zones_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/dns/zones/{domain}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Dns Zone */
+        get: operations["get_dns_zone_api_admin_dns_zones__domain__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/files/{account_id}/changes": {
         parameters: {
             query?: never;
@@ -1204,6 +1256,41 @@ export interface paths {
         put?: never;
         /** Reset Database Password */
         post: operations["reset_database_password_api_client_databases__id__reset_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/dns/zones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Own Dns Zones */
+        get: operations["list_own_dns_zones_api_client_dns_zones_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/dns/zones/{domain}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Own Dns Zone */
+        get: operations["get_own_dns_zone_api_client_dns_zones__domain__get"];
+        /** Put Own Dns Zone */
+        put: operations["put_own_dns_zone_api_client_dns_zones__domain__put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2412,6 +2499,113 @@ export interface components {
         DiskQuotaSummary: {
             /** Over Quota Accounts */
             over_quota_accounts: number;
+        };
+        /** DnsAdminZoneView */
+        DnsAdminZoneView: {
+            /** Domain */
+            domain: string;
+            /** Nameservers */
+            nameservers: string[];
+            published: components["schemas"]["DnsPublished"] | null;
+            /**
+             * Record Limit
+             * @default 100
+             */
+            record_limit?: number;
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "published" | "pending" | "failed" | "withdrawing" | "withdrawn";
+        };
+        /** DnsChange */
+        DnsChange: {
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+            /** Revision */
+            revision: number;
+        };
+        /** DnsPublished */
+        DnsPublished: {
+            /** Nameservers */
+            nameservers: string[];
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+            /** Serial */
+            serial: number;
+        };
+        /** DnsRecord */
+        DnsRecord: {
+            /** Name */
+            name: string;
+            /** Ttl */
+            ttl: number;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "SRV" | "CAA";
+            /** Value */
+            value: string;
+        };
+        /** DnsRecords */
+        DnsRecords: {
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+        };
+        /** DnsTemplateView */
+        DnsTemplateView: {
+            /** Nameservers */
+            nameservers: string[];
+            /**
+             * Record Limit
+             * @default 100
+             */
+            record_limit?: number;
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+        };
+        /** DnsZonePage */
+        DnsZonePage: {
+            /** Items */
+            items: components["schemas"]["DnsZoneSummary"][];
+            /** Next After */
+            next_after: string | null;
+        };
+        /** DnsZoneSummary */
+        DnsZoneSummary: {
+            /** Domain */
+            domain: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "published" | "pending" | "failed" | "withdrawing" | "withdrawn";
+        };
+        /** DnsZoneView */
+        DnsZoneView: {
+            /** Domain */
+            domain: string;
+            /** Nameservers */
+            nameservers: string[];
+            /**
+             * Record Limit
+             * @default 100
+             */
+            record_limit?: number;
+            /** Records */
+            records: components["schemas"]["DnsRecord"][];
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "published" | "pending" | "failed" | "withdrawing" | "withdrawn";
         };
         /** DomainAssignment */
         DomainAssignment: {
@@ -4068,6 +4262,121 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DatabaseCredentials"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dns_template_api_admin_dns_template_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsTemplateView"];
+                };
+            };
+        };
+    };
+    put_dns_template_api_admin_dns_template_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsRecords"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsTemplateView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_dns_zones_api_admin_dns_zones_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZonePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dns_zone_api_admin_dns_zones__domain__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                domain: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsAdminZoneView"];
                 };
             };
             /** @description Validation Error */
@@ -5986,6 +6295,101 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_own_dns_zones_api_client_dns_zones_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZoneSummary"][];
+                };
+            };
+        };
+    };
+    get_own_dns_zone_api_client_dns_zones__domain__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                domain: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZoneView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_own_dns_zone_api_client_dns_zones__domain__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                domain: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZoneView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

@@ -31,6 +31,28 @@ class Setting(Base):
     value: Mapped[JsonValue] = mapped_column(JSON, nullable=False)
 
 
+class DnsZone(Base):
+    __tablename__ = "dns_zones"
+
+    domain: Mapped[str] = mapped_column(primary_key=True)
+    # These IDs survive site deletion until the daemon confirms withdrawal.
+    site_id: Mapped[int]
+    account_id: Mapped[int]
+    owner_user_id: Mapped[int] = mapped_column(index=True)
+    records: Mapped[list[JsonValue]] = mapped_column(JSON)
+    nameservers: Mapped[list[str]] = mapped_column(JSON)
+    revision: Mapped[int] = mapped_column(default=1)
+    published_revision: Mapped[int] = mapped_column(default=0)
+    published: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    retiring: Mapped[bool] = mapped_column(default=False)
+    failed: Mapped[bool] = mapped_column(default=False)
+    retry_at: Mapped[float] = mapped_column(default=0.0)
+    boot_id: Mapped[str | None]
+    deadline_ns: Mapped[int] = mapped_column(default=0)
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (

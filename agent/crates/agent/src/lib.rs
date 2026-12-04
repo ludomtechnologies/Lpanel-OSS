@@ -5,6 +5,7 @@ pub mod command;
 pub mod config_txn;
 mod cron;
 mod database;
+mod dns;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
@@ -275,6 +276,10 @@ async fn serve_connection_with_context(
                         return files::serve(request, &mut reader, &mut write, &ops, deadline)
                             .await;
                     }
+                    Ok(request) if request.op == "dns.apply" => {
+                        return serve_dns_apply(request, &mut reader, &mut write, &ops, deadline)
+                            .await;
+                    }
                     Ok(request) => (dispatch_request(request, deadline, &ops).await, false),
                     Err(response) => (response, false),
                 }
@@ -314,6 +319,48 @@ async fn write_frame(
     let mut encoded = serde_json::to_vec(frame).map_err(io::Error::other)?;
     encoded.push(b'\n');
     timeout(REQUEST_TIMEOUT, write.write_all(&encoded)).await?
+}
+
+async fn serve_dns_apply(
+    request: Request,
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    ops: &Operations,
+    deadline: Instant,
+) -> io::Result<()> {
+    let Request { id, params, .. } = request;
+    let request_id = &id;
+    let challenge_writer = &mut *write;
+    let result = dns::apply(ops, params, deadline, |generation| async move {
+        let event = serde_json::json!({
+            "id": request_id, "event": "dns_authorize", "generation": generation,
+        });
+        // One JSON string with 64 hexadecimal characters and a newline.
+        let mut reply = [0; 67];
+        let confirmed = timeout_at(deadline, async {
+            write_frame(challenge_writer, &event).await?;
+            read.read_exact(&mut reply).await
+        })
+        .await;
+        if matches!(confirmed, Ok(Ok(_)))
+            && reply[0] == b'"'
+            && reply[1..65] == *generation.as_bytes()
+            && reply[65..] == *b"\"\n"
+        {
+            Ok(())
+        } else {
+            Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "DNS publication ownership was not authorized",
+            ))
+        }
+    })
+    .await;
+    let response = match result {
+        Ok(value) => Response::success(id, value),
+        Err(error) => Response::failure(Some(id), error),
+    };
+    write_frame(write, &response).await
 }
 
 async fn serve_appinstall(

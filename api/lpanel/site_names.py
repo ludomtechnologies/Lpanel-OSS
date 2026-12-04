@@ -4,16 +4,22 @@ from collections.abc import Iterator
 from idna import IDNAError, uts46_remap
 
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_DNS_DOTS = str.maketrans("。．｡", "...")
+
+
+def _ascii_label(mapped: str) -> str:
+    return (
+        mapped
+        if mapped.isascii()
+        else "xn--" + mapped.encode("punycode").decode("ascii")
+    )
 
 
 def domain_key(value: str) -> str:
     # Use the same non-transitional mapping as the agent for namespace lookups.
     # The agent also validates IDNA context rules before applying any changes.
     mapped = uts46_remap(value, std3_rules=True, transitional=False)
-    labels = [
-        label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii")
-        for label in mapped.split(".")
-    ]
+    labels = [_ascii_label(label) for label in mapped.split(".")]
     name = ".".join(labels)
     if (
         len(name) > 253
@@ -46,15 +52,28 @@ def _is_ipv4(labels: list[str]) -> bool:
 def stored_name(value: str) -> str:
     # Include existing names even if they were stored by older code without
     # normalization or use nginx's wildcard notation.
+    value = value.translate(_DNS_DOTS).rstrip(".")
     wildcard = "*." if value.startswith("*.") else "." if value.startswith(".") else ""
     trailing = ".*" if value.endswith(".*") else ""
-    value = value[len(wildcard) :].rstrip(".")
+    value = value[len(wildcard) :]
     if trailing:
         value = value.removesuffix(trailing)
     try:
         return wildcard + domain_key(value) + trailing
     except (IDNAError, ValueError):
-        return wildcard + value.lower() + trailing
+        # Keep the canonical suffix even when an older label cannot be used in
+        # a newly provisioned name.
+        labels = []
+        for label in value.split("."):
+            try:
+                labels.append(
+                    _ascii_label(
+                        uts46_remap(label, std3_rules=True, transitional=False)
+                    )
+                )
+            except IDNAError:
+                labels.append(label.lower())
+        return wildcard + ".".join(labels) + trailing
 
 
 def pending_aliases(pending: object) -> list[str]:
