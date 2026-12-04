@@ -85,6 +85,58 @@ function fillInput(input: TestNode, value: string) {
   input.dispatchEvent(new Event('input'))
 }
 
+test('a client can create and download a backup and queue a database restore', async () => {
+  const archiveId = 'a'.repeat(32)
+  const endpoint = '/api/client/backups/7'
+  const archive = {
+    id: archiveId, job_id: '35', status: 'ok', size_bytes: 4096,
+    created_at: '2026-12-01T10:00:00Z', remote_status: 'uploaded',
+    databases: [
+      { id: '21', name: 'alice_blog', restore_storage_warning: 'XFS project quotas were unavailable' },
+      { id: '22', name: 'alice_events', restore_unsupported_reason: 'the dump contains events' },
+    ],
+  }
+  let created = false
+  const { root, requests } = await mountPanel('/backups', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/backups') {
+      return Response.json([{ id: '7', username: 'alice', available: true, active: true, backups: created ? [archive] : [] }])
+    }
+    if (path === endpoint && request.method === 'POST') {
+      created = true
+      return Response.json({ job_id: '35' }, { status: 202 })
+    }
+    if (path === `${endpoint}/${archiveId}/restore` && request.method === 'POST') {
+      return Response.json({ job_id: '36' }, { status: 202 })
+    }
+    throw new Error(`Unexpected request ${request.method} ${path}`)
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('No backups yet.'))
+  root.button('Create backup').click()
+  await vi.waitFor(() => expect(root.content).toContain('Uploaded'))
+  expect(root.content).toContain('Restore was unavailable at backup time because XFS project quotas were unavailable.')
+  expect(root.content).toContain('Restore not supported for this database because the dump contains events.')
+  expect(root.findAll('a').find(({ content }) => content === 'Download')?.props.href)
+    .toBe(`${endpoint}/${archiveId}/download`)
+
+  root.button('Restore').click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  expect(form.findAll('option').find(({ content }) => content === 'alice_events')?.props.disabled).toBe(true)
+  selectOption(form.findAll('select')[0], 'alice_blog')
+  await nextTick()
+  const password = 'test database password'
+  fillInput(form.findAll('input')[0], password)
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Restore queued.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  const [create, restore] = requests.filter(({ method }) => method === 'POST')
+  expect(create.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(restore.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await restore.json()).toEqual({ database_id: '21', password })
+})
+
 test.each([
   ['/forgot-password', 'Forgot your password?', 'a password reset link'],
   ['/request-verification', 'Request a verification email', 'a verification link'],

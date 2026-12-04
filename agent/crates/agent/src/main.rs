@@ -134,6 +134,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| io::Error::other(error.message))?;
             return Ok(());
         }
+        Some(action) if action == "backup-worker" => {
+            let mut args = env::args().skip(2);
+            let action = args
+                .next()
+                .ok_or_else(|| io::Error::other("missing backup action"))?;
+            lpanel_agent::run_backup_worker(&action, &args.collect::<Vec<_>>())?;
+            return Ok(());
+        }
         Some(action) if action == "appinstall-cron" => {
             lpanel_agent::run_appinstall_cron(lpanel_agent::fs_root::FsRoot::from_env()?).await?;
             return Ok(());
@@ -157,6 +165,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
     let _state_lock = fs.lock_agent_state()?;
+    let backup_fs = fs.clone();
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || lpanel_agent::cleanup_backup_staging(&backup_fs))
+            .await?
+    {
+        tracing::warn!(%error, "could not clean interrupted backup staging");
+    }
+    if let Err(error) = lpanel_agent::cleanup_backup_database_staging(&fs).await {
+        tracing::warn!(error = %error.message, "could not clean interrupted backup database");
+    }
     let health = lpanel_agent::config_txn::RecoveryHealth::recover_at_startup(
         &fs,
         &lpanel_agent::command::RealRunner,

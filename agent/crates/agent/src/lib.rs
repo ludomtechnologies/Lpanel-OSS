@@ -1,9 +1,12 @@
 mod account;
 pub mod acme;
 mod appinstall;
+mod backup;
 pub mod command;
 pub mod config_txn;
+pub use backup::{cleanup_staging as cleanup_backup_staging, run_worker as run_backup_worker};
 mod database;
+pub use database::cleanup_backup_database_staging;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
@@ -198,6 +201,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "site.delete"
         | "site.set_php"
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "backup.create" | "backup.restore" => backup::TIMEOUT,
         "system.rebuild"
             if request
                 .params

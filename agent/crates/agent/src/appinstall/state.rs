@@ -323,6 +323,17 @@ pub(crate) fn stage_account_removal(
     Ok(())
 }
 
+pub(crate) fn check_backup_home_exchange(fs: &FsRoot, user: &str) -> Result<(), ResponseError> {
+    if super::Pending::load(fs, user)?.is_some() {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "a quick app change is pending for this account",
+        ));
+    }
+    // File restore overlays existing directories, preserving the site inode.
+    Ok(())
+}
+
 fn stage_joomla_removal(
     fs: &FsRoot,
     txn: &mut ConfigTxn,

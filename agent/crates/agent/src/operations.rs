@@ -24,7 +24,7 @@ use tokio::{
 use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
-    appinstall,
+    appinstall, backup,
     command::{Command, CommandRunner},
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
@@ -52,6 +52,7 @@ pub(crate) struct Operations {
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
+    pub(crate) backup_storage: Arc<Mutex<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
@@ -154,6 +155,46 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             })
             .await
         })
+    }),
+    ("backup.identity", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Identity,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.create", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Create,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.restore", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Restore,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.delete", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.database_restore_status", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::DatabaseRestoreStatus,
+            params,
+            deadline,
+        ))
     }),
     ("account.create", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Create, params, deadline))
@@ -275,6 +316,7 @@ impl Operations {
             issuance_reservations: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
+            backup_storage: Arc::default(),
             license_refresh: Arc::default(),
             joomla_checksums: Arc::default(),
             account_database_locks: Arc::default(),

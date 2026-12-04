@@ -61,8 +61,8 @@ use schedule::current_minute;
 pub(crate) use schedule::{lock_schedule_account, lock_schedule_account_for_resume, tick};
 use state::Installed;
 pub(crate) use state::{
-    docroot, is_install_manifest, stage_account_removal, stage_site_removal,
-    verify_install_manifest,
+    check_backup_home_exchange, docroot, is_install_manifest, stage_account_removal,
+    stage_site_removal, verify_install_manifest,
 };
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(150);

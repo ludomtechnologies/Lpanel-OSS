@@ -62,6 +62,7 @@ async fn set_password(
 #[derive(Default)]
 pub(crate) struct FakeSession {
     pub(crate) statements: Vec<String>,
+    pub(crate) backup_restore: bool,
     pub(crate) name_queries: Vec<String>,
     pub(crate) operation_locks: Vec<String>,
     pub(crate) busy_operation_lock: Option<usize>,
@@ -176,6 +177,10 @@ impl SqlSession for FakeSession {
             }));
         }
         match sql {
+            s if self.backup_restore
+                && (s.starts_with("DELETE FROM alice_blog.")
+                    || s.starts_with("INSERT INTO alice_blog.")
+                    || matches!(s, "COMMIT" | "ROLLBACK")) => {}
             "SET SESSION lock_wait_timeout = 1" => {}
             CREATE_DB => self.schema = true,
             CREATE_USER => {

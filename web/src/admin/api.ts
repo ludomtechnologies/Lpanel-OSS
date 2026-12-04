@@ -11,6 +11,23 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async backupSchedules(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/backups/schedules', { signal }))
+    },
+    async saveBackupSchedule(account_id: string, body: AdminSchema['ScheduleInput'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/backups/schedules/{account_id}', {
+        params: { path: { account_id } }, body, signal,
+      }))
+    },
+    async backupTarget(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/backups/target', { signal }))
+    },
+    async saveBackupTarget(body: AdminSchema['S3Config'] | AdminSchema['SftpConfig'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/backups/target', { body, signal }))
+    },
+    async removeBackupTarget(signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/admin/backups/target', { signal }))
+    },
     async license(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/license', { cache: 'no-store', signal }))
     },

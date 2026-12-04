@@ -17,6 +17,17 @@ export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
 
   return {
+    async backups(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/backups', { signal }))
+    },
+    async createBackup(account_id: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}', { params: { path: { account_id } }, signal }))
+    },
+    async restoreBackup(account_id: string, archive_id: string, body: ClientSchema['RestoreInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}/{archive_id}/restore', {
+        params: { path: { account_id, archive_id } }, body, signal,
+      }))
+    },
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },

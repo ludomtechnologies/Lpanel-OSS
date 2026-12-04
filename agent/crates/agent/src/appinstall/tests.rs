@@ -1528,6 +1528,41 @@ fn write_manifest(fs: &FsRoot, app: &Installed) {
     .unwrap();
 }
 
+#[tokio::test]
+async fn backup_file_restore_allows_wordpress_without_pending_changes() {
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    state::check_backup_home_exchange(fs, "alice").unwrap();
+    fixture
+        .install_wordpress("/", &Default::default())
+        .await
+        .unwrap();
+    let manifest = fixture.manifest();
+    assert!(manifest.wordpress.is_some());
+    crate::backup::tests::restore_files_with_stub_worker(fs).await;
+    assert!(fixture.manifest().site == manifest.site);
+    let (site, _) = site::active_app_site(fs, "alice", "example.com").unwrap();
+    Pending {
+        id: database::new_operation_lock().unwrap(),
+        site,
+        path: "/".into(),
+        base: None,
+        project: None,
+        database: None,
+        update_database: None,
+        publication: None,
+        laravel_update: None,
+        scope: None,
+        committed: false,
+        transactional: false,
+    }
+    .store(fs)
+    .unwrap();
+    let error = state::check_backup_home_exchange(fs, "alice").unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    state::check_backup_home_exchange(fs, "bobby").unwrap();
+}
+
 fn scheduled_root(fs: &FsRoot, user: &str, domain: &str, first: u64) -> Installed {
     let (site, _) = site::active_app_site(fs, user, domain).unwrap();
     Installed {
