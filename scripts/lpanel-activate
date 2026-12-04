@@ -4,9 +4,11 @@
 # lpanel-pending-update-v1
 # lpanel-phpmyadmin-revoke-v1
 # lpanel-maintenance-switch-v1
+# lpanel-node-install-config-v1
+# lpanel-node-activation-transaction-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
-#   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
+#   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
 #
 # Called by install.sh and lpanel-update. Each release ships its own copy, so the
@@ -113,7 +115,7 @@ if [[ "${1:-}" == --check-release-layout ]]; then
   exit 0
 fi
 
-FIRST=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire
+FIRST=0; ROLLBACK=0; RESTORE_DB=0; TARGET=""; UPDATE_LOCK=acquire; node_install_dir=""
 # The updater provides a fresh result path in its private work directory.
 activation_result="${LPANEL_ACTIVATION_RESULT:-}"
 manage_pending="${LPANEL_MANAGE_PENDING_UPDATE:-0}"
@@ -125,23 +127,44 @@ while [[ $# -gt 0 ]]; do
     --rollback)      ROLLBACK=1; shift ;;
     --restore-db)    RESTORE_DB=1; shift ;;
     --update-lock-held) UPDATE_LOCK=inherited; shift ;;
+    --node-install-dir)
+      [[ $# -ge 2 && -n "$2" ]] || die "missing staged node configuration directory"
+      node_install_dir="$2"; shift 2 ;;
     -*) die "unknown option $1" ;;
     *)  TARGET="$1"; shift ;;
   esac
 done
 
+if [[ -n "$node_install_dir" ]]; then
+  [[ $FIRST -eq 1 && $ROLLBACK -eq 0 && "${node_install_dir%/*}" == "$ETC" &&
+     "${node_install_dir##*/}" == .node-install.* && -d "$node_install_dir" &&
+     ! -L "$node_install_dir" && "$(stat -c '%u:%a' -- "$node_install_dir")" == "$EUID:700" &&
+     -d "$ETC/pki" && ! -L "$ETC/pki" &&
+     "$(stat -c %d -- "$node_install_dir")" == "$(stat -c %d -- "$ETC/pki")" ]] ||
+    die "invalid staged node configuration directory"
+  for file in lpanel.conf pki/node.key pki/node.pem pki/ca.pem; do
+    [[ -s "$node_install_dir/$file" && -f "$node_install_dir/$file" && ! -L "$node_install_dir/$file" ]] ||
+      die "staged node configuration is missing $file"
+  done
+  if [[ -e "$node_install_dir/release.pub" || -L "$node_install_dir/release.pub" ]]; then
+    [[ -s "$node_install_dir/release.pub" && -f "$node_install_dir/release.pub" && ! -L "$node_install_dir/release.pub" ]] ||
+      die "invalid staged release signing key"
+  fi
+fi
+
 load_env() {
   set -a
   # shellcheck disable=SC1091
-  . "$ETC/lpanel.conf"
+  . "${node_install_dir:-$ETC}/lpanel.conf"
   # shellcheck disable=SC1091
-  [[ -f "$ETC/secrets.env" ]] && . "$ETC/secrets.env"
+  if [[ -z "$node_install_dir" && -f "$ETC/secrets.env" ]]; then . "$ETC/secrets.env"; fi
   set +a
 }
 load_env
 
 ROLE="${LPANEL_ROLE:-panel}"
 [[ "$ROLE" == panel || "$ROLE" == node ]] || die "unknown LPANEL_ROLE: $ROLE"
+[[ -z "$node_install_dir" || "$ROLE" == node ]] || die "staged configuration requires the node role"
 DB_URL="${LPANEL_DB_URL:-}"
 DB_FILE="${DB_URL#sqlite:///}"
 if [[ "$ROLE" == panel ]]; then
@@ -546,8 +569,12 @@ install_compatibility_dropin() {
         "$driver/packaging/activation" "$HEALTH_SOCKET" >"$unit_backup/compat-next" || return 1
     fi
   else
-    printf 'LPANEL_NODE_HEALTH_LISTEN=%s\n' "$HEALTH_LISTEN" >"$ETC/node-health.env" || return 1
-    sync -- "$ETC/node-health.env" "$ETC" || return 1
+    if [[ -z "$node_install_dir" ]]; then
+      printf 'LPANEL_NODE_HEALTH_LISTEN=%s\n' "$HEALTH_LISTEN" >"$node_backup/health-next" &&
+        sync -- "$node_backup/health-next" &&
+        mv -fT -- "$node_backup/health-next" "$ETC/node-health.env" &&
+        sync -- "$ETC" || return 1
+    fi
     printf '[Service]\nEnvironmentFile=%s\n' "$ETC/node-health.env" >"$unit_backup/compat-next" || return 1
   fi
   if [[ -f "$unit_backup/compat-next" ]]; then
@@ -756,6 +783,7 @@ restore_unit_files() {
     if ! same_unit_file "$saved" "$installed"; then
       if [[ -e "$saved" || -L "$saved" ]]; then
         cp -a -- "$saved" "$unit_backup/next" &&
+          { [[ -L "$saved" ]] || sync -- "$unit_backup/next"; } &&
           mv -fT -- "$unit_backup/next" "$installed" || return 1
       else
         state="$(unit_activity "$name")" || return 1
@@ -784,6 +812,7 @@ restore_unit_activity() {
     if [[ "$state" != stopped ]]; then systemctl stop -- "$name" || return 1; fi
   done
   for name in "${core_units[@]}"; do
+    if [[ "$name" == lpanel-node-firewall.service ]]; then continue; fi
     if [[ "${previous_activity[$name]:-stopped}" != stopped ]]; then
       systemctl restart "$name" || return 1
     fi
@@ -857,11 +886,21 @@ else
 fi
 
 start_services() {
-  local name
+  local name state
   systemctl enable "${core_units[@]%.service}" >/dev/null 2>&1 || return 1
   for name in "${core_units[@]}"; do
     if [[ "$name" == lpanel-api.service ]]; then continue; fi
-    systemctl restart "${name%.service}" || return 1
+    if [[ "$name" == lpanel-node-firewall.service ]]; then
+      state="$(unit_activity "$name")" || return 1
+      # Restart runs ExecStop and removes the live table before apply can fail.
+      if [[ "$state" == active ]]; then
+        systemctl reload "$name" || return 1
+      else
+        systemctl start "$name" || return 1
+      fi
+    else
+      systemctl restart "${name%.service}" || return 1
+    fi
   done
   if [[ "$ROLE" == panel ]]; then
     systemctl is-active --quiet lpanel-agent || return 1
@@ -932,6 +971,80 @@ prune_releases() {
   fi
 }
 
+read_node_firewall() {
+  local listing tables
+  if listing="$(nft -n list table inet lpanel_node 2>/dev/null)"; then
+    [[ -n "$listing" ]] || return 1
+    printf '%s\n' "$listing"
+  else
+    tables="$(nft list tables inet)" || return 1
+    if grep -Fxq 'table inet lpanel_node' <<<"$tables"; then return 1; fi
+    printf 'absent\n'
+  fi
+}
+
+snapshot_node_config() {
+  local file
+  mkdir -- "$node_backup/pki" || return 1
+  for file in "${node_config_files[@]}" node-firewall.nft; do
+    if [[ -e "$ETC/$file" || -L "$ETC/$file" ]]; then
+      [[ -f "$ETC/$file" && ! -L "$ETC/$file" ]] &&
+        cp -a -- "$ETC/$file" "$node_backup/$file" && sync -- "$node_backup/$file" || return 1
+    fi
+  done
+  read_node_firewall >"$node_backup/live.nft" && sync -- "$node_backup/live.nft" || return 1
+  sync -- "$node_backup/pki" "$node_backup" "$ETC"
+}
+
+publish_node_config() {
+  local file
+  printf 'LPANEL_NODE_HEALTH_LISTEN=%s\n' "$HEALTH_LISTEN" >"$node_install_dir/node-health.env" || return 1
+  for file in "${node_config_files[@]}"; do
+    sync -- "$node_install_dir/$file" || return 1
+  done
+  for file in "${node_config_files[@]}"; do
+    mv -fT -- "$node_install_dir/$file" "$ETC/$file" || return 1
+  done
+  sync -- "$ETC/pki" "$ETC"
+}
+
+restore_node_file() {
+  local file="$1" target="$ETC/$1"
+  if [[ -f "$node_backup/$file" ]]; then
+    cp -a -- "$node_backup/$file" "$node_backup/restore-next" &&
+      sync -- "$node_backup/restore-next" &&
+      mv -fT -- "$node_backup/restore-next" "$target" || return 1
+  else
+    rm -f -- "$target" || return 1
+  fi
+  sync -- "${target%/*}"
+}
+
+restore_live_node_firewall() {
+  local saved="$node_backup/live.nft"
+  {
+    # The idempotent add makes this work even if ExecStop removed the table.
+    printf 'table inet lpanel_node\ndelete table inet lpanel_node\n' &&
+      if ! grep -Fxq 'absent' "$saved"; then cat -- "$saved"; fi
+  } >"$node_backup/restore.nft" || return 1
+  nft -f "$node_backup/restore.nft" &&
+    read_node_firewall >"$node_backup/verified.nft" || return 1
+  # Packet counters can advance while the restored table is carrying traffic.
+  sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/g' "$saved" >"$node_backup/expected" &&
+    sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/g' "$node_backup/verified.nft" >"$node_backup/actual" &&
+    cmp -s -- "$node_backup/expected" "$node_backup/actual"
+}
+
+restore_node_firewall() {
+  local name=lpanel-node-firewall.service state
+  if [[ "${previous_activity[$name]:-stopped}" != stopped ]]; then
+    state="$(unit_activity "$name")" || return 1
+    if [[ "$state" != active ]]; then systemctl start "$name" || return 1; fi
+  fi
+  # A restored oneshot can regenerate the file and table when it starts.
+  restore_node_file node-firewall.nft && restore_live_node_firewall
+}
+
 # ---------------------------------------------------------------------------
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
@@ -943,7 +1056,12 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local backup_taken=0
   local -a unit_names=() saved_marker=() backup_markers=(last-switch-db last-switch-db-releases)
   local services_attempted=0
+  local node_backup=""
+  local -a node_config_files=(pki/node.key pki/ca.pem pki/node.pem node-health.env lpanel.conf)
   local -A previous_enablement=() previous_activity=()
+  if [[ -n "$node_install_dir" && -f "$node_install_dir/release.pub" ]]; then
+    node_config_files=(release.pub "${node_config_files[@]}")
+  fi
   new="$(readlink -f "$new")"
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
@@ -961,7 +1079,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   old_ver=""; [[ -n "$old" ]] && old_ver="$(cat "$old/VERSION" 2>/dev/null || true)"
 
-  if [[ "$new" == "$old" && $FORCE -eq 0 ]]; then
+  if [[ "$new" == "$old" && $FORCE -eq 0 && -z "$node_install_dir" ]]; then
     log "$new_ver is already active"; return 0
   fi
 
@@ -1040,13 +1158,17 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     local rc=$?
     if [[ $deciding -eq 1 && -s "$NGINX_RENDER_JOURNAL/decision" ]]; then committed=1; fi
     if [[ $rc -ne 0 && $live -eq 1 && $recovering -eq 0 && $committed -eq 0 ]]; then
-      rollback_now
+      if [[ "$ROLE" == node ]]; then rollback_now || rc=1; else rollback_now; fi
     fi
     if [[ $committed -eq 1 && $rc -ne 0 && -n "$activation_result" ]]; then
       printf 'needs_attention %s\n' "$new_ver" >"$activation_result" ||
         log "could not report the committed activation outcome"
     fi
     if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$unit_backup"; else log "previous unit files saved in $unit_backup"; fi
+    if [[ -n "$node_backup" ]]; then
+      if [[ $preserve_units -eq 0 ]]; then rm -rf -- "$node_backup"; else log "previous node files saved in $node_backup"; fi
+    fi
+    return "$rc"
   }
   trap activation_exit EXIT
   trap 'exit 129' HUP
@@ -1058,6 +1180,10 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   done
   snapshot_units "$old" "$new" || die "could not snapshot the current systemd units"
+  if [[ "$ROLE" == node ]]; then
+    node_backup="$(mktemp -d "$ETC/.node-install-backup.XXXXXX")" || die "could not stage the node configuration backup"
+    snapshot_node_config || die "could not back up the node configuration"
+  fi
 
   if [[ "$ROLE" == panel ]]; then
     for name in "${backup_markers[@]}"; do
@@ -1073,6 +1199,19 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     recovering=1
     log "update to $new_ver FAILED — rolling back${old_ver:+ to $old_ver}"
     preserve_units=1
+    if [[ "$ROLE" == node ]]; then
+      if ! (trap - EXIT; rollback_changes); then
+        # Recover the live rules even if file or service recovery stopped early.
+        restore_live_node_firewall || log "ERROR: could not restore and verify the live node firewall"
+        return 1
+      fi
+    else
+      rollback_changes
+    fi
+    preserve_units=0
+  }
+
+  rollback_changes() {
     if [[ "$ROLE" == panel ]]; then
       if [[ $api_held -eq 1 ]]; then quiesce_target_api || die "could not stop the maintenance API"; fi
       if nginx_render_pending; then
@@ -1089,6 +1228,19 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     if [[ $db_dirty -eq 1 ]]; then
       restore_activation_db "$dbbak" || die "could not restore the panel database"
+    fi
+    if [[ "$ROLE" == node ]]; then
+      if [[ $services_attempted -eq 1 ]]; then
+        systemctl stop lpanel-node.service || die "could not stop the candidate node agent"
+        if [[ "${previous_activity[lpanel-node-firewall.service]:-stopped}" == stopped ]]; then
+          # Stop while the firewall's candidate script and environment are still available.
+          systemctl stop lpanel-node-firewall.service || die "could not stop the candidate node firewall"
+        fi
+      fi
+      local node_file
+      for node_file in "${node_config_files[@]}" node-firewall.nft; do
+        restore_node_file "$node_file" || die "could not restore $node_file"
+      done
     fi
     if [[ $switched -eq 1 ]]; then
       if [[ -n "$old" ]]; then
@@ -1133,19 +1285,31 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ $api_held -eq 1 ]]; then
       sync -- "$PREFIX" && release_api || die "could not release the API guard after recovery"
     fi
+    if [[ "$ROLE" == node ]]; then
+      restore_node_firewall || die "could not restore and verify the live node firewall"
+    fi
     restore_unit_activity || die "could not restore the systemd unit activity"
-    if [[ -n "$old" && ( "$ROLE" == node || "${previous_activity[lpanel-api.service]:-stopped}" == active ) ]]; then
+    if [[ -n "$old" && ( ( "$ROLE" == node &&
+                          "${previous_activity[lpanel-node.service]:-stopped}" != stopped ) ||
+                         "${previous_activity[lpanel-api.service]:-stopped}" == active ) ]]; then
       [[ -n "$old_ver" ]] || die "could not verify the restored release"
       if [[ "$ROLE" == panel ]]; then
         "$driver/scripts/lpanel-system" check-panel-api "$old_ver" ||
           die "could not verify the restored panel through nginx"
       else
-        health_check "$old_ver" || die "could not verify the health of $old_ver — run 'lpanel doctor'"
+        (
+          unset LPANEL_NODE_HEALTH_LISTEN
+          # shellcheck disable=SC1091
+          . "$ETC/lpanel.conf"
+          # shellcheck disable=SC1091
+          if [[ -f "$ETC/node-health.env" ]]; then . "$ETC/node-health.env"; fi
+          HEALTH_URL="http://${LPANEL_NODE_HEALTH_LISTEN:-127.0.0.1:743}/health"
+          health_check "$old_ver"
+        ) || die "could not verify the health of $old_ver — run 'lpanel doctor'"
       fi
     fi
     [[ "$(current_dir)" == "$old" ]] && sync -- "$PREFIX" || die "could not persist the restored release link"
     verify_restored_units || die "could not verify the restored systemd unit set"
-    preserve_units=0
     if [[ -z "$old" ]]; then
       log "no previous release to roll back to"
       return 0
@@ -1187,6 +1351,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     return 1
   fi
   live=1
+  if [[ -n "$node_install_dir" ]]; then
+    publish_node_config || { rollback_now; return 1; }
+  fi
   if [[ "$ROLE" == panel ]]; then
     if ! retire_phpmyadmin_units; then
       log "could not retire the phpMyAdmin update units"

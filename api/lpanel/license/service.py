@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 class LicenseStatus(BaseModel):
     state: State
+    max_servers: int | None = Field(default=None, exclude=True)
     plan: str | None = None
     expires_at: datetime | None = None
     token_expires_at: datetime | None = Field(default=None, exclude=True)
@@ -144,6 +145,9 @@ class LicenseService:
 
         return LicenseStatus(
             state=state,
+            max_servers=claims.max_servers
+            if claims is not None and not self.dev
+            else None,
             plan=claims.plan if claims is not None else None,
             expires_at=datetime.fromtimestamp(end, UTC) if end is not None else None,
             token_expires_at=datetime.fromtimestamp(claims.exp, UTC)

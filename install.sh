@@ -97,6 +97,7 @@ Additional server options (Node.js app server, PHP web server, load balancer):
   --node-name NAME          Name shown in the panel (default: this server's hostname)
   --node-network MODE       private = panel connects over LAN/VPC/VPN, public = over the internet
   --node-address IP         IP the panel uses to reach this server (default: detected)
+  --node-bind-address IP    Local IPv4 the node agent listens on (use the forwarding destination for NAT)
   --node-ingress MODE       via-panel = app traffic enters through the panel's public IP,
                             direct = app domains point straight at this server's public IP
   --panel-ip IP             Panel's private IP, if this server can't reach the panel URL
@@ -119,6 +120,7 @@ EOF
 ROLE=""
 PANEL_DOMAIN=""; MAIL_HOST=""; LANDING_DOMAIN=""; ADMIN_EMAIL=""
 PANEL_URL=""; JOIN_TOKEN=""; NODE_NAME=""; NODE_NETWORK=""; NODE_ADDRESS=""; NODE_INGRESS=""
+NODE_BIND_ADDRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
@@ -147,6 +149,9 @@ while [[ $# -gt 0 ]]; do
     --node-name)      NODE_NAME="${2:-}"; shift 2 ;;
     --node-network)   NODE_NETWORK="${2:-}"; shift 2 ;;
     --node-address)   NODE_ADDRESS="${2:-}"; shift 2 ;;
+    --node-bind-address)
+      [[ -n "${2:-}" && "$2" != --* ]] || die "--node-bind-address requires a local IPv4 address"
+      NODE_BIND_ADDRESS="$2"; shift 2 ;;
     --node-ingress)   NODE_INGRESS="${2:-}"; shift 2 ;;
     --panel-ip)       PANEL_IP="${2:-}"; shift 2 ;;
     --insecure-tls)   INSECURE_TLS=1; shift ;;
@@ -262,7 +267,7 @@ prompt_choice() {
   while true; do
     printf '\n%s%s%s\n' "$C_BOLD" "$q" "$C_RESET" >"$TTY"
     i=1; for o in "$@"; do printf '  %d) %s\n' "$i" "$o" >"$TTY"; i=$((i + 1)); done
-    printf '  Choose 1-%d [%s]: ' "$n" "$def" >"$TTY"
+    printf '  Choose 1-%d%s: ' "$n" "${def:+ [$def]}" >"$TTY"
     IFS= read -r ans <"$TTY" || die "no input"
     ans="${ans:-$def}"
     if [[ "$ans" =~ ^[0-9]+$ && $ans -ge 1 && $ans -le $n ]]; then printf -v "$__var" '%s' "$ans"; return; fi
@@ -1270,9 +1275,11 @@ resolve_release() {
 }
 
 WORK=""; UNPACKED=""; RELEASE_STAGING=""
+NODE_INSTALL_DIR=""; NODE_JOIN_IDENTITY=""
 cleanup_release() {
   if [[ -n "$WORK" ]]; then rm -rf -- "$WORK"; fi
   if [[ -n "$RELEASE_STAGING" ]]; then rm -rf -- "$RELEASE_STAGING"; fi
+  if [[ -n "$NODE_INSTALL_DIR" ]]; then rm -rf -- "$NODE_INSTALL_DIR"; fi
 }
 
 download_and_verify() {
@@ -1388,7 +1395,7 @@ select_activation_driver() {
 activate_release() {
   local driver="$RELEASE_DIR/scripts/lpanel-activate"
   if [[ $ACTIVATE_INSTALLED -eq 1 ]]; then driver=/usr/local/sbin/lpanel-activate; fi
-  "$driver" --first-install "$RELEASE_DIR"
+  "$driver" --first-install "$@" "$RELEASE_DIR"
 }
 
 publish_release() {
@@ -1568,6 +1575,9 @@ ensure_bootstrap_tools() {
   command -v jq >/dev/null      || need+=(jq)
   command -v openssl >/dev/null || need+=(openssl)
   command -v python3 >/dev/null || need+=(python3)
+  if [[ "$ROLE" == node ]] && ! command -v ip >/dev/null; then
+    need+=(iproute2)
+  fi
   if [[ $ALLOW_UNSIGNED -eq 0 || -n "$LPANEL_PUBKEY" || -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
     command -v minisign >/dev/null || need+=(minisign)
   fi
@@ -1619,6 +1629,32 @@ choose_role() {
   if [[ "$c" == 1 ]]; then ROLE=panel; else ROLE=node; fi
 }
 
+node_select_bind_address() {
+  local interactive="$1" addresses ip choice
+  local -a local_ips
+  addresses="$(ip -4 -o addr show scope global)" || die "could not read the node's local IPv4 addresses"
+  mapfile -t local_ips < <(awk '$3 == "inet" {
+    split($4, addr, "/")
+    if (addr[1] != "0.0.0.0" && !seen[addr[1]]++) print addr[1]
+  }' <<<"$addresses")
+  for ip in "${local_ips[@]}"; do
+    if [[ "${NODE_BIND_ADDRESS:-$NODE_ADDRESS}" == "$ip" ]]; then
+      NODE_BIND_ADDRESS="$ip"
+      return
+    fi
+  done
+  [[ -z "$NODE_BIND_ADDRESS" ]] || die "--node-bind-address must be an IPv4 address assigned to this server"
+  [[ ${#local_ips[@]} -gt 0 ]] || die "no local IPv4 found for the node agent listener"
+  if [[ ${#local_ips[@]} -eq 1 ]]; then
+    NODE_BIND_ADDRESS="${local_ips[0]}"
+  elif [[ "$interactive" -eq 1 ]] && have_tty; then
+    prompt_choice choice "Which local IP receives connections forwarded to port $NODE_AGENT_PORT?" "" "${local_ips[@]}"
+    NODE_BIND_ADDRESS="${local_ips[$((choice - 1))]}"
+  else
+    die "the advertised address is not local; use --node-bind-address to choose the forwarding destination"
+  fi
+}
+
 node_ask_questions() {
   local interactive=0
   [[ -z "$PANEL_URL" || -z "$JOIN_TOKEN" ]] && interactive=1
@@ -1636,7 +1672,7 @@ node_ask_questions() {
   PANEL_HOST="${PANEL_URL#https://}"
 
   if [[ -z "$JOIN_TOKEN" ]]; then
-    prompt_value JOIN_TOKEN "Join token" "Paste the token shown in Admin → Servers → Add server (starts with LPN1.)" "" \
+    prompt_secret JOIN_TOKEN "Join token" "Paste the token shown in Admin → Servers → Add server (starts with LPN1.)" \
       valid_token "That doesn't look like a join token. It starts with LPN1. and has three parts separated by dots."
   fi
   valid_token "$JOIN_TOKEN" || die "invalid join token"
@@ -1732,6 +1768,7 @@ node_ask_questions() {
   if [[ "$NODE_NETWORK" == public && $SHARED_PUBLIC_IP -eq 1 && $FORCE -eq 0 ]]; then
     die "this server shares its public IP with the panel — use --node-network private (or --force if you forward port $NODE_AGENT_PORT)"
   fi
+  node_select_bind_address "$interactive"
 
   # --- how website visitors reach the apps -------------------------------
   if has_type lb; then
@@ -1795,6 +1832,9 @@ node_summary_and_confirm() {
   printf '  Panel                %s%s (Lpanel %s)\n' "$PANEL_URL" "${PANEL_IP:+ via $PANEL_IP}" "$PANEL_VERSION"
   printf '  Server name          %s\n' "$NODE_NAME"
   printf '  Panel connects to    %s:%s  (%s network, mutual TLS)\n' "$NODE_ADDRESS" "$NODE_AGENT_PORT" "$NODE_NETWORK"
+  if [[ "$NODE_BIND_ADDRESS" != "$NODE_ADDRESS" ]]; then
+    printf '  Node agent listens   %s:%s  (local forwarding destination)\n' "$NODE_BIND_ADDRESS" "$NODE_AGENT_PORT"
+  fi
   if [[ "$NODE_INGRESS" == via-panel ]]; then
     printf '  App traffic          through the panel server → %s:%s\n' "$NODE_ADDRESS" "$NODE_PROXY_PORT"
   else
@@ -1834,12 +1874,9 @@ node_install_type_packages() {  # after join, because a web server must match th
 node_setup_base() {
   install -d -m 0755 "$PREFIX" "$PREFIX/releases" "$PREFIX/runtimes" /var/cache/lpanel
   install -d -m 0750 "$ETC" "$LOG"
+  [[ ! -L "$ETC/pki" ]] || die "the node PKI directory cannot be a symlink"
   install -d -m 0700 "$ETC/pki" "$VAR/backups"
   install -d -m 0755 "$VAR" "$VAR/acme/.well-known/acme-challenge" /srv/lpanel-apps
-  if [[ -n "$LPANEL_PUBKEY" ]]; then
-    printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$ETC/release.pub"
-    chmod 0644 "$ETC/release.pub"
-  fi
   # nginx: the node agent writes app vhosts into /etc/nginx/lpanel/apps/
   [[ -L /etc/nginx/sites-enabled/default ]] && rm -f /etc/nginx/sites-enabled/default
   install -d -m 0755 /etc/nginx/lpanel/apps
@@ -1847,17 +1884,53 @@ node_setup_base() {
   systemctl enable nginx >/dev/null 2>&1
 }
 
+node_prune_join_identities() {
+  local identity expired
+  [[ ! -L "$ETC/pki" ]] || die "the node PKI directory cannot be a symlink"
+  [[ -d "$ETC/pki" ]] || return 0
+  for identity in "$ETC/pki"/.join-*; do
+    [[ "${identity##*/}" =~ ^[.]join-[0-9a-f]{64}$ ]] || continue
+    if [[ $# -gt 0 && "$identity" != "$1" ]]; then
+      rm -rf -- "$identity" || return 1
+    else
+      # Identity directories are published once and never modified on retries.
+      expired="$(find "$identity" -maxdepth 0 ! -newermt '1 hour ago' -print)" || return 1
+      if [[ -n "$expired" ]]; then rm -rf -- "$identity" || return 1; fi
+    fi
+  done
+  sync -- "$ETC/pki"
+}
+
+node_select_join_identity() {
+  local token_digest
+  token_digest="$(printf '%s' "$JOIN_TOKEN" | sha256sum)" || return 1
+  NODE_JOIN_IDENTITY="$ETC/pki/.join-${token_digest%% *}"
+  node_prune_join_identities "$NODE_JOIN_IDENTITY"
+}
+
 node_join() {
   info "Linking this server to $PANEL_URL"
-  local d="$ETC/pki" join_dir resp body code
-  (
-    umask 077
-    openssl ecparam -name prime256v1 -genkey -noout -out "$d/node.key"
-    openssl req -new -key "$d/node.key" -subj "/CN=lpanel-node-$NODE_NAME" -out "$d/node.csr"
-  )
-  join_dir="$(mktemp -d)"; resp="$join_dir/resp.json"
+  local d="$NODE_INSTALL_DIR/pki" resp="$NODE_INSTALL_DIR/resp.json" body code attempt
+  local staged="$NODE_INSTALL_DIR/identity"
+  if [[ ! -e "$NODE_JOIN_IDENTITY" && ! -L "$NODE_JOIN_IDENTITY" ]]; then
+    (
+      umask 077
+      mkdir -- "$staged"
+      openssl ecparam -name prime256v1 -genkey -noout -out "$staged/node.key"
+      openssl req -new -key "$staged/node.key" -subj "/CN=lpanel-node-$NODE_NAME" -out "$staged/node.csr"
+      sync -- "$staged/node.key" "$staged/node.csr" "$staged"
+      mv -T -- "$staged" "$NODE_JOIN_IDENTITY"
+      sync -- "$ETC/pki"
+    )
+  fi
+  [[ -d "$NODE_JOIN_IDENTITY" && ! -L "$NODE_JOIN_IDENTITY" &&
+     -s "$NODE_JOIN_IDENTITY/node.key" && ! -L "$NODE_JOIN_IDENTITY/node.key" &&
+     -s "$NODE_JOIN_IDENTITY/node.csr" && ! -L "$NODE_JOIN_IDENTITY/node.csr" ]] ||
+    die "could not recover the private key and CSR for this join token"
+  install -d -m 0700 "$d"
+  install -m 0600 -- "$NODE_JOIN_IDENTITY/node.key" "$d/node.key"
   body="$(printf '%s' "$JOIN_TOKEN" | jq -Rs \
-    --arg csr "$(cat "$d/node.csr")" --arg name "$NODE_NAME" \
+    --arg csr "$(cat "$NODE_JOIN_IDENTITY/node.csr")" --arg name "$NODE_NAME" \
     --arg hostname "$(hostname -f 2>/dev/null || hostname)" \
     --arg network "$NODE_NETWORK" --arg address "$NODE_ADDRESS" \
     --argjson port "$NODE_AGENT_PORT" --argjson proxy_port "$NODE_PROXY_PORT" \
@@ -1872,8 +1945,17 @@ node_join() {
       os:$os, arch:$arch, version:$version, cpus:$cpus, memory_mb:$mem_mb}')"
 
   install -m 0600 -- /dev/null "$resp"
-  code="$(panel_curl -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
-           --data-binary @- "$PANEL_URL/api/nodes/join" <<<"$body")" || die "could not contact the panel during join"
+  for attempt in 1 2 3; do
+    if code="$(panel_curl -o "$resp" -w '%{http_code}' -H 'Content-Type: application/json' \
+               --data-binary @- "$PANEL_URL/api/nodes/join" <<<"$body")" &&
+       [[ "$code" != 502 && "$code" != 504 ]]; then
+      break
+    fi
+    if [[ "$attempt" == 3 ]]; then
+      die "could not complete the join request. Re-run with the same token and settings before the token expires"
+    fi
+    sleep "$attempt"
+  done
   if [[ "$code" != 200 && "$code" != 201 ]]; then
     die "the panel refused to link this server (HTTP $code): $(jq -r '.detail // .message // "no details"' "$resp" 2>/dev/null || echo 'no details')"
   fi
@@ -1886,7 +1968,7 @@ node_join() {
   [[ "$WEB_STACK" == fpm || "$WEB_STACK" == ols ]] || die "panel returned an unknown web stack: $WEB_STACK"
   jq -r '.ca_cert_pem // empty'   "$resp" >"$d/ca.pem"
   jq -r '.node_cert_pem // empty' "$resp" >"$d/node.pem"
-  rm -rf "$join_dir" "$d/node.csr"
+  rm -- "$resp"
 
   [[ "$NODE_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "panel returned an invalid node id"
   [[ -n "$INSTALL_SECRET" ]] || die "panel returned no install secret"
@@ -1902,15 +1984,18 @@ node_join() {
     die "the panel's certificate authority does not match the join token — possible man-in-the-middle. Aborting."
   fi
   openssl verify -CAfile "$d/ca.pem" "$d/node.pem" >/dev/null 2>&1 || die "node certificate is not signed by the panel CA"
-  [[ "$(openssl x509 -in "$d/node.pem" -noout -pubkey)" == "$(openssl pkey -in "$d/node.key" -pubout)" ]] \
+  local cert_key private_key_public
+  cert_key="$(openssl x509 -in "$d/node.pem" -noout -pubkey)" &&
+    private_key_public="$(openssl pkey -in "$d/node.key" -pubout)" &&
+    [[ -n "$cert_key" && "$cert_key" == "$private_key_public" ]] \
     || die "node certificate does not match this server's key"
   chmod 0600 "$d/node.key"; chmod 0644 "$d/ca.pem" "$d/node.pem"
   ok "linked as node $NODE_ID (CA pin verified)"
 }
 
-node_write_config() {
+node_write_config() (
   umask 027
-  cat >"$ETC/lpanel.conf" <<EOF
+  cat >"$NODE_INSTALL_DIR/lpanel.conf" <<EOF
 # Lpanel NODE configuration — read by the node agent, updater and systemd units.
 LPANEL_ROLE="node"
 LPANEL_NODE_TYPES="$SERVER_TYPES"
@@ -1921,7 +2006,7 @@ LPANEL_NODE_ID="$NODE_ID"
 LPANEL_NODE_NAME="$NODE_NAME"
 LPANEL_NODE_NETWORK="$NODE_NETWORK"
 LPANEL_NODE_ADDRESS="$NODE_ADDRESS"
-LPANEL_NODE_LISTEN="$NODE_ADDRESS:$NODE_AGENT_PORT"
+LPANEL_NODE_LISTEN="$NODE_BIND_ADDRESS:$NODE_AGENT_PORT"
 LPANEL_NODE_PROXY_PORT="$NODE_PROXY_PORT"
 LPANEL_NODE_INGRESS="$NODE_INGRESS"
 LPANEL_NODE_HEALTH_LISTEN="127.0.0.1:743"
@@ -1936,9 +2021,12 @@ LPANEL_REPO="$REPO"
 LPANEL_UPDATE_CHANNEL="$CHANNEL"
 LPANEL_AUTO_UPDATE="$AUTO_UPDATE"
 EOF
-  chmod 0640 "$ETC/lpanel.conf"
-  umask 022
-}
+  chmod 0640 "$NODE_INSTALL_DIR/lpanel.conf"
+  if [[ -n "$LPANEL_PUBKEY" ]]; then
+    printf '%s\n' "untrusted comment: Lpanel release key" "$LPANEL_PUBKEY" >"$NODE_INSTALL_DIR/release.pub"
+    chmod 0644 "$NODE_INSTALL_DIR/release.pub"
+  fi
+)
 
 node_wait_online() {
   info "Waiting for the panel to connect to $NODE_ADDRESS:$NODE_AGENT_PORT (heartbeat)"
@@ -1981,8 +2069,13 @@ EOF
 }
 
 node_main() {
+  exec 9>>/run/lpanel-update.lock
+  flock -n 9 || die "another Lpanel installation or update is running"
+  [[ ! -e "$PREFIX/current" && ! -L "$PREFIX/current" ]] || die "Lpanel is already installed"
+  node_prune_join_identities
   ensure_bootstrap_tools
   node_ask_questions
+  node_select_join_identity
   node_check_panel
   node_summary_and_confirm
 
@@ -1993,18 +2086,23 @@ node_main() {
   [[ "$REL_VERSION" == "$PANEL_VERSION" ]] || warn "installing $REL_VERSION while the panel runs $PANEL_VERSION"
 
   select_activation_driver
+  local driver="$UNPACKED/scripts/lpanel-activate"
+  if [[ $ACTIVATE_INSTALLED -eq 1 ]]; then driver=/usr/local/sbin/lpanel-activate; fi
+  grep -Fxq '# lpanel-node-activation-transaction-v1' "$driver" ||
+    die "node installation requires a release with node activation rollback support"
   publish_release
   node_install_packages
   node_setup_base
+  NODE_INSTALL_DIR="$(mktemp -d "$ETC/.node-install.XXXXXX")"
   node_join
   node_install_type_packages
   node_write_config
 
   info "Activating the node agent $REL_VERSION"
-  if ! activate_release 2>&1 | tee -a "$LOG/install.log"; then
+  if ! activate_release --node-install-dir "$NODE_INSTALL_DIR" 2>&1 | tee -a "$LOG/install.log"; then
     die "activation failed (see $LOG/install.log)"
   fi
-  systemctl enable --now lpanel-update.timer >/dev/null 2>&1
+  node_prune_join_identities ""
   node_wait_online || true
   node_print_done
 }

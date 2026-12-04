@@ -40,9 +40,9 @@ render() {
   local agent_port="${LPANEL_NODE_LISTEN##*:}" proxy_port="${LPANEL_NODE_PROXY_PORT:-8088}"
   [[ "$agent_port" =~ ^[0-9]+$ && "$proxy_port" =~ ^[0-9]+$ ]] || die "bad port in lpanel.conf"
   local panel proxy
-  panel="$(ip_list "${LPANEL_PANEL_SOURCE_IPS:-}")"
+  panel="$(ip_list "${LPANEL_PANEL_SOURCE_IPS:-}")" || return 1
   # The app/web proxy port also accepts the load balancers' IPs (pushed by the panel).
-  proxy="$(ip_list "${LPANEL_PROXY_SOURCE_IPS:-${LPANEL_PANEL_SOURCE_IPS:-}}")"
+  proxy="$(ip_list "${LPANEL_PROXY_SOURCE_IPS:-${LPANEL_PANEL_SOURCE_IPS:-}}")" || return 1
   [[ -n "$panel" ]] || die "LPANEL_PANEL_SOURCE_IPS is empty — refusing to lock the panel out"
   [[ -n "$proxy" ]] || proxy="$panel"
   cat <<EOF
@@ -71,14 +71,32 @@ table inet $TABLE {
 EOF
 }
 
+apply() (
+  local target="$ETC/node-firewall.nft" work
+  umask 027
+  work="$(mktemp -d "$ETC/.node-firewall.XXXXXX")" || return 1
+  trap 'rm -rf -- "$work" || :' EXIT
+  render >"$work/next" || return 1
+  nft -c -f "$work/next" || die "nftables rejected the generated rules"
+  if [[ -e "$target" || -L "$target" ]]; then
+    cp -a -- "$target" "$work/previous" && sync -- "$work/previous" || return 1
+  fi
+  sync -- "$work/next" && mv -fT -- "$work/next" "$target" || return 1
+  # nft applies the delete and replacement together, or leaves the table intact.
+  if ! sync -- "$ETC" || ! nft -f "$target"; then
+    if [[ -e "$work/previous" || -L "$work/previous" ]]; then
+      mv -fT -- "$work/previous" "$target" || die "could not restore $target"
+    else
+      rm -f -- "$target" || die "could not remove $target"
+    fi
+    sync -- "$ETC" || die "could not persist the restored firewall configuration"
+    return 1
+  fi
+  echo "[lpanel-node-firewall] agent port ${LPANEL_NODE_LISTEN##*:} open to: ${LPANEL_PANEL_SOURCE_IPS}; proxy port ${LPANEL_NODE_PROXY_PORT:-8088} open to: ${LPANEL_PROXY_SOURCE_IPS:-$LPANEL_PANEL_SOURCE_IPS}" || :
+)
+
 case "${1:-}" in
-  apply)
-    rules="$(render)"
-    nft -c -f - <<<"$rules" || die "nftables rejected the generated rules"
-    nft -f - <<<"$rules"
-    install -m 0640 /dev/stdin "$ETC/node-firewall.nft" <<<"$rules"
-    echo "[lpanel-node-firewall] agent port ${LPANEL_NODE_LISTEN##*:} open to: ${LPANEL_PANEL_SOURCE_IPS}; proxy port ${LPANEL_NODE_PROXY_PORT:-8088} open to: ${LPANEL_PROXY_SOURCE_IPS:-$LPANEL_PANEL_SOURCE_IPS}"
-    ;;
+  apply)  apply ;;
   show)   render ;;
   remove) nft delete table inet "$TABLE" 2>/dev/null || true ;;
   *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;

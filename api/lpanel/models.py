@@ -31,6 +31,41 @@ class Setting(Base):
     value: Mapped[JsonValue] = mapped_column(JSON, nullable=False)
 
 
+class Node(Base):
+    __tablename__ = "nodes"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(unique=True)
+    types: Mapped[list[str]] = mapped_column(JSON)
+    network: Mapped[str]
+    address: Mapped[str]
+    port: Mapped[int]
+    version: Mapped[str]
+    status: Mapped[str]
+    last_seen_at: Mapped[datetime | None]
+    missed_heartbeats: Mapped[int] = mapped_column(default=0)
+    cert_fingerprint: Mapped[str] = mapped_column(unique=True)
+    install_secret_hash: Mapped[str] = mapped_column(unique=True)
+    install_expires_at: Mapped[datetime]
+
+
+class NodeJoinToken(Base):
+    __tablename__ = "node_join_tokens"
+
+    secret_hash: Mapped[str] = mapped_column(primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
+class NodeJoinReceipt(Base):
+    __tablename__ = "node_join_receipts"
+
+    secret_hash: Mapped[str] = mapped_column(primary_key=True)
+    node_id: Mapped[str] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"))
+    request_hash: Mapped[str]
+    cert_pem: Mapped[str]
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (

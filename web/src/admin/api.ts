@@ -52,6 +52,15 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         throw error
       }
     },
+    async servers(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/nodes', { signal }))
+    },
+    async createServerToken(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/nodes/tokens', { cache: 'no-store', signal }))
+    },
+    async removeServer(nodeId: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/admin/nodes/{node_id}', { params: { path: { node_id: nodeId } }, signal }))
+    },
     async updates(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/updates', { cache: 'no-store', signal }))
     },

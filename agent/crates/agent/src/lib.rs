@@ -232,14 +232,35 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
 }
 
 fn log_operation_failure(operation: &str, error: &ResponseError) {
-    // Only log the known operation name and its diagnostic. Request fields
-    // and subprocess output can contain credentials.
-    tracing::warn!(
-        operation,
-        code = error.code.as_str(),
-        reason = ?error.message,
-        "agent operation failed"
-    );
+    const MESSAGE: &str = "agent operation failed";
+    static CALLSITE: tracing::callsite::DefaultCallsite =
+        tracing::callsite::DefaultCallsite::new(&METADATA);
+    static METADATA: tracing::Metadata<'static> = tracing::metadata! {
+        name: MESSAGE,
+        target: module_path!(),
+        level: tracing::Level::WARN,
+        fields: &["message", "operation", "code", "reason"],
+        callsite: &CALLSITE,
+        kind: tracing::metadata::Kind::EVENT,
+    };
+
+    if tracing::Level::WARN > tracing::level_filters::STATIC_MAX_LEVEL {
+        return;
+    }
+    CALLSITE.register();
+    // Check the active dispatcher directly. Registration on a thread without
+    // a subscriber can cache disabled interest for other threads.
+    tracing::dispatcher::get_default(|dispatcher| {
+        if dispatcher.enabled(&METADATA) {
+            // Request fields and subprocess output can contain credentials.
+            let code = error.code.as_str();
+            let reason = tracing::field::debug(&error.message);
+            let values: &[Option<&dyn tracing::Value>] =
+                &[Some(&MESSAGE), Some(&operation), Some(&code), Some(&reason)];
+            let fields = METADATA.fields().value_set_all(values);
+            dispatcher.event(&tracing::Event::new(&METADATA, &fields));
+        }
+    });
 }
 
 fn operation_failed(operation: &str, id: String, error: ResponseError) -> Response {

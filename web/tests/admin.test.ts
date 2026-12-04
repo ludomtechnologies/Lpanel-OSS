@@ -42,6 +42,87 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+test('Servers lists nodes, shows a new token only until dismissed, and confirms removal', async () => {
+  const id = `nd_${'a'.repeat(32)}`
+  const server: AdminSchema['NodeView'] = {
+    id, name: 'web-01', types: ['app', 'web'], network: 'private',
+    address: '10.0.0.5', port: 7443, version: '1.2.3', status: 'online',
+    last_seen_at: '2026-12-04T10:00:00Z',
+  }
+  const token = `LPN1.${'A'.repeat(43)}.${'B'.repeat(43)}`
+  const command = 'curl -fsSL https://github.com/ludomtechnologies/Lpanel-OSS/releases/latest/download/install.sh -o install.sh && sudo bash install.sh --role node --panel-url https://panel.example.test'
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  let registered = true
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/me':
+        return Response.json({ id: 1, role: 'admin' })
+      case '/api/admin/license':
+        return Response.json({ state: 'active' })
+      case '/api/admin/accounts/disk-quota-summary':
+        return Response.json({ over_quota_accounts: 0 })
+      case '/api/auth/csrf':
+        return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/nodes':
+        return Response.json({
+          items: registered ? [server] : [],
+          documentation_url: 'https://github.com/ludomtechnologies/Lpanel-OSS/blob/main/docs/NODES.md',
+        })
+      case '/api/admin/nodes/tokens':
+        expect(request.method).toBe('POST')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        expect(request.cache).toBe('no-store')
+        return Response.json({ token, expires_at: '2026-12-04T11:00:00Z', install_command: command })
+      case `/api/admin/nodes/${id}`:
+        expect(request.method).toBe('DELETE')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        registered = false
+        return new Response(null, { status: 204 })
+      default:
+        throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const api = createPanelApi('admin', origin)
+  const pinia = createPinia()
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), adminRoutes)
+  await router.push('/servers')
+  const app = renderer.createApp(Admin)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('web-01'))
+  for (const value of ['Node.js app, PHP web', '10.0.0.5:7443', '1.2.3', 'Online', 'Last seen']) {
+    expect(root.content).toContain(value)
+  }
+  expect(root.findAll('a').some(({ props }) => props.href === '/servers')).toBe(true)
+  expect(root.findAll('a').some(({ props }) => String(props.href).endsWith('/docs/NODES.md'))).toBe(true)
+
+  root.button('Add server').click()
+  await vi.waitFor(() => expect(root.findAll('textarea').map((entry) => entry.value)).toEqual([command, token]))
+  root.button('Copy command').click()
+  root.button('Copy token').click()
+  expect(writeText.mock.calls).toEqual([[command], [token]])
+  root.button('Done').click()
+  await vi.waitFor(() => expect(root.findAll('textarea')).toHaveLength(0))
+  expect(fetchMock.mock.calls.filter(([input]) => (input as Request).url.endsWith('/nodes/tokens'))).toHaveLength(1)
+
+  root.button('Remove').click()
+  await nextTick()
+  expect(root.content).toContain('Remove web-01?')
+  root.button('Cancel').click()
+  await nextTick()
+  expect(registered).toBe(true)
+  root.button('Remove').click()
+  await nextTick()
+  root.button('Remove server').click()
+  await vi.waitFor(() => expect(root.content).toContain('No servers have joined yet.'))
+  expect(registered).toBe(false)
+})
+
 test.each(['verify-email', 'reset-password', 'forgot-password'] as const)('admin /%s uses the auth API with CSRF', async (page) => {
   const token = 'a'.repeat(64)
   const password = 'a replacement password'

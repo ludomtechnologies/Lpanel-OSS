@@ -1,0 +1,234 @@
+use std::{io, path::Path, sync::Arc, time::Duration};
+
+use axum::{Router, routing::get};
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig,
+    SignatureScheme,
+    client::danger::HandshakeSignatureValid,
+    pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
+    server::{
+        WebPkiClientVerifier,
+        danger::{ClientCertVerified, ClientCertVerifier},
+    },
+};
+use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio_rustls::TlsAcceptor;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 32;
+
+#[derive(Debug)]
+struct PanelVerifier(Arc<dyn ClientCertVerifier>);
+
+impl ClientCertVerifier for PanelVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        let verified = self.0.verify_client_cert(leaf, intermediates, now)?;
+        let (_, certificate) = X509Certificate::from_der(leaf.as_ref())
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let mut names = certificate.subject().iter_common_name();
+        if names.next().and_then(|name| name.as_str().ok()) != Some("lpanel-panel")
+            || names.next().is_some()
+        {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.0.verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+pub(crate) fn load_tls(pki: &Path) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
+    let ca = CertificateDer::from_pem_file(pki.join("ca.pem"))?;
+    let mut roots = RootCertStore::empty();
+    roots.add(ca)?;
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certificate = CertificateDer::from_pem_file(pki.join("node.pem"))?;
+    let key = PrivateKeyDer::from_pem_file(pki.join("node.key"))?;
+    let config = ServerConfig::builder()
+        .with_client_cert_verifier(Arc::new(PanelVerifier(verifier)))
+        .with_single_cert(vec![certificate], key)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+pub(crate) async fn serve(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    version: String,
+) -> io::Result<()> {
+    let app = Router::new()
+        .route("/v1/heartbeat", get(super::health))
+        .with_state(version);
+    let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() else {
+            continue;
+        };
+        let acceptor = acceptor.clone();
+        let service = TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = timeout(CONNECTION_TIMEOUT, async {
+                if let Ok(stream) = acceptor.accept(socket).await {
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                }
+            })
+            .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, net::SocketAddr};
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose,
+    };
+    use rustls::{ClientConfig, pki_types::ServerName};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+    use tokio_rustls::TlsConnector;
+
+    use super::*;
+
+    fn ca() -> (String, Issuer<'static, KeyPair>) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        (
+            params.self_signed(&key).unwrap().pem(),
+            Issuer::new(params, key),
+        )
+    }
+
+    fn leaf(
+        issuer: &Issuer<'_, KeyPair>,
+        name: &str,
+        usage: ExtendedKeyUsagePurpose,
+    ) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.extended_key_usages = vec![usage];
+        (
+            params.signed_by(&key, issuer).unwrap().pem(),
+            key.serialize_pem(),
+        )
+    }
+
+    async fn request(
+        address: SocketAddr,
+        ca: &str,
+        identity: Option<(String, String)>,
+    ) -> io::Result<String> {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.as_bytes()).unwrap())
+            .unwrap();
+        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let config = match identity {
+            Some((cert, key)) => builder
+                .with_client_auth_cert(
+                    vec![CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+                    PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        let mut stream = TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from("lpanel-node-web-01").unwrap(),
+                TcpStream::connect(address).await?,
+            )
+            .await?;
+        stream
+            .write_all(
+                b"GET /v1/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok(response)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_requires_the_panel_certificate_and_common_name() {
+        let pki = tempfile::tempdir().unwrap();
+        let (pem, issuer) = ca();
+        let (_, other_issuer) = ca();
+        let (node, key) = leaf(
+            &issuer,
+            "lpanel-node-web-01",
+            ExtendedKeyUsagePurpose::ServerAuth,
+        );
+        fs::write(pki.path().join("ca.pem"), &pem).unwrap();
+        fs::write(pki.path().join("node.pem"), node).unwrap();
+        fs::write(pki.path().join("node.key"), key).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let tls = load_tls(pki.path()).unwrap();
+        let server = tokio::spawn(serve(listener, tls, "1.2.3-beta.1".into()));
+        for denied in [
+            None,
+            Some(leaf(
+                &issuer,
+                "wrong-name",
+                ExtendedKeyUsagePurpose::ClientAuth,
+            )),
+            Some(leaf(
+                &other_issuer,
+                "lpanel-panel",
+                ExtendedKeyUsagePurpose::ClientAuth,
+            )),
+        ] {
+            assert!(request(address, &pem, denied).await.is_err());
+        }
+        let panel = leaf(&issuer, "lpanel-panel", ExtendedKeyUsagePurpose::ClientAuth);
+        let response = request(address, &pem, Some(panel)).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with(r#"{"status":"ok","version":"1.2.3-beta.1"}"#));
+        server.abort();
+    }
+}

@@ -1068,8 +1068,15 @@ name = "lpanel-node"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
  "serde",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
+ "x509-parser",
 ]
 
 [[package]]
