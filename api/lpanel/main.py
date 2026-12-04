@@ -23,6 +23,7 @@ from lpanel.services import (
     database_quota,
     mailer,
     orders,
+    php_versions,
     phpmyadmin,
     ssl,
     wordpress,
@@ -55,6 +56,9 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        php_versions.MANAGE: partial(
+            php_versions.run_job, agent, engine, database_path
+        ),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         appinstall.INSTALL: partial(
@@ -79,7 +83,11 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
-                dedicated_workers={wordpress.UPDATE: 4, appinstall.INSTALL: 1},
+                dedicated_workers={
+                    wordpress.UPDATE: 4,
+                    appinstall.INSTALL: 1,
+                    php_versions.MANAGE: 1,
+                },
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),

@@ -26,6 +26,7 @@ from lpanel.services import (
     appinstall,
     database_quota,
     databases,
+    php_versions,
     phpmyadmin,
     sites,
     ssl,
@@ -35,6 +36,11 @@ from lpanel.services.database_quota import DatabaseQuotaView
 
 router = APIRouter()
 RATE_LIMITED = {"description": "Operation limit reached. See Retry-After."}
+
+
+@router.get("/sites/php-versions")
+async def site_php_versions(agent: Agent, user: Client) -> php_versions.SitePhpVersions:
+    return await php_versions.site_versions(agent)
 
 
 @contextmanager

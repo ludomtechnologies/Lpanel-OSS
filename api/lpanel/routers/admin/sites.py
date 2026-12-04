@@ -51,10 +51,14 @@ class SitePhp(BaseModel):
     )
 
 
-class SiteCreate(SiteAliases, SitePhp):
+class SiteCreate(SiteAliases):
     account_id: int = Field(strict=True, ge=1, le=2**63 - 1)
     domain: str
     aliases: list[str] = Field(default_factory=list)
+    php_version: str | None = Field(
+        default=None,
+        description="Defaults to the account's pool or the server default.",
+    )
 
 
 class DomainAssignment(BaseModel):

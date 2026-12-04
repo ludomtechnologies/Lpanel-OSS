@@ -12,6 +12,7 @@ from lpanel.routers.admin import (
     databases,
     license,
     orders,
+    php_versions,
     plans,
     settings,
     sites,
@@ -37,6 +38,7 @@ router.include_router(system.router)
 router.include_router(license.router)
 router.include_router(settings.router)
 router.include_router(tools.router)
+router.include_router(php_versions.router)
 
 
 class ClientView(UserView):

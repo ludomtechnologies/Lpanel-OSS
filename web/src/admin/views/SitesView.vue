@@ -26,6 +26,11 @@ const versions = computed(() => {
   return [...new Set([editing.value.site.php_version, ...installed])]
 })
 
+function refreshSites() {
+  void refresh()
+  void system.refresh()
+}
+
 function edit(site: AdminSchema['AdminSiteView']) {
   editing.value = { site, php: site.php_version, aliases: site.aliases.join('\n') }
 }
@@ -63,7 +68,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
 <template>
   <section>
     <PageHeader title="Sites" description="Manage hosted domains, PHP versions, and SSL certificates.">
-      <button class="primary" type="button" :disabled="busy || pending || !!editing" @click="refresh"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
+      <button class="primary" type="button" :disabled="busy || pending || !!editing" @click="refreshSites"><RefreshCw :size="15" aria-hidden="true" /> Refresh</button>
     </PageHeader>
     <p v-if="job" class="admin-banner" role="status">
       SSL issuance queued. <RouterLink :to="{ name: 'job', params: { id: job } }">View job #{{ job }}</RouterLink>
@@ -72,11 +77,17 @@ function issue(site: AdminSchema['AdminSiteView']) {
       <h3>Edit {{ editing.site.domain }}</h3>
       <fieldset :disabled="busy">
         <label class="field">PHP version
-          <select v-if="versions.length" v-model="editing.php">
-            <option v-for="version in versions" :key="version">{{ version }}</option>
+          <select v-model="editing.php" :disabled="!versions.length">
+            <option v-if="!versions.length" :value="editing.php">{{ editing.php }}</option>
+            <option v-for="version in versions" :key="version" :value="version">
+              {{ version }}{{ version === system.data.value?.php_default ? ' (default)' : '' }}
+            </option>
           </select>
-          <input v-else v-model.trim="editing.php" required pattern="[0-9]+\.[0-9]+">
         </label>
+        <small>All sites on this account use the same PHP version.</small>
+        <small v-if="system.error.value">{{ system.error.value }}
+          <button type="button" @click="system.refresh">Retry</button>
+        </small>
         <label class="field">Aliases (one domain per line)<textarea v-model="editing.aliases" rows="4" /></label>
         <div class="actions">
           <button class="primary" type="submit">Save site</button>

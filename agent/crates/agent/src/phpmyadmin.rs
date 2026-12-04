@@ -43,6 +43,7 @@ const SOCKET: &str = "/run/php/lpanel-pma.sock";
 const STORAGE_UNIT: &str = "lpanel-phpmyadmin-storage.service";
 const UNMOUNT_UNIT: &str = "lpanel-phpmyadmin-storage-rollback.service";
 const POOL_MARKER: &[u8] = b"; Managed by Lpanel (phpMyAdmin)\n";
+const MINIMUM_PHP: (u32, u32) = (7, 2);
 pub(crate) const POOL: &str = include_str!("../templates/phpmyadmin-pool.conf");
 const CONFIG: &str = include_str!("../templates/phpmyadmin-config.php");
 // phpMyAdmin's published release-manager key, separate from the download host.
@@ -943,6 +944,17 @@ fn configured_pool(fs: &FsRoot) -> Result<Option<(String, PoolConfig)>, Response
 }
 
 async fn default_fpm_version(ops: &Operations, deadline: Instant) -> Result<String, ResponseError> {
+    let compatible = |version: &str| crate::php_versions::version_key(version) >= MINIMUM_PHP;
+    let versions = crate::php_versions::installed(&ops.fs)?;
+    let fallback = versions.iter().rev().find(|version| compatible(version));
+    if let Some(version) = crate::php_versions::configured_default(&ops.fs)? {
+        if compatible(&version) && versions.contains(&version) {
+            return Ok(version);
+        }
+        if let Some(version) = fallback {
+            return Ok(version.clone());
+        }
+    }
     let output = checked(
         ops,
         "detect the default PHP CLI version",
@@ -960,6 +972,18 @@ async fn default_fpm_version(ops: &Operations, deadline: Instant) -> Result<Stri
             ResponseError::new(ErrorCode::CommandFailed, "invalid PHP CLI version output")
         })?
         .trim_ascii();
+    validate::php_version_name(version)?;
+    if compatible(version) && versions.iter().any(|installed| installed == version) {
+        return Ok(version.to_owned());
+    }
+    if !compatible(version) {
+        return fallback.cloned().ok_or_else(|| {
+            ResponseError::new(
+                ErrorCode::NotFound,
+                "phpMyAdmin requires an installed PHP-FPM version of 7.2 or newer",
+            )
+        });
+    }
     validate::php_version_at(version, &ops.fs.system_path(PHP_ROOT))
         .map_err(|error| command_context("locate PHP-FPM for the default PHP CLI", error))?;
     if !php_binary_exists(&ops.fs, version)? {

@@ -248,6 +248,25 @@ pub fn phpmyadmin_status_params(params: &Map<String, Value>) -> Result<(), Respo
     empty_params(params, "tools.phpmyadmin.status takes no parameters")
 }
 
+pub fn php_list_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "php.list takes no parameters")
+}
+
+pub fn php_enable_source_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "php.enable_source takes no parameters")
+}
+
+pub fn php_manage_version_params(params: &Map<String, Value>) -> Result<&str, ResponseError> {
+    let Some(Value::String(version)) = params.get("version").filter(|_| params.len() == 1) else {
+        return Err(invalid("expected only a string version parameter"));
+    };
+    php_version_name(version)?;
+    if version.len() > 7 {
+        return Err(invalid("php: expected a major.minor version"));
+    }
+    Ok(version)
+}
+
 pub fn phpmyadmin_version(version: &str) -> Result<(), ResponseError> {
     stable_release_version(version)
 }

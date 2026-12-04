@@ -21,7 +21,7 @@ from typer.testing import CliRunner
 from lpanel import cli
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate
+from lpanel.db import create_db_engine, db_path, migrate
 from lpanel.main import create_app
 from lpanel.middleware import API_BODY_LIMIT, REBUILD_BODY_LIMIT
 from lpanel.models import (
@@ -36,7 +36,7 @@ from lpanel.models import (
 )
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import hosted_config, phpmyadmin, system
+from lpanel.services import hosted_config, php_versions, phpmyadmin, system
 from lpanel.services import jobs as job_service
 from lpanel.services.auth import token_hash, utcnow
 
@@ -157,6 +157,8 @@ def test_system_routes_require_admin_host_role_and_csrf(
         ("POST", f"/{PHPMYADMIN}/check"),
         ("POST", f"/{PHPMYADMIN}/update"),
         ("PATCH", f"/{PHPMYADMIN}/settings"),
+        ("GET", "/tools/php-versions"),
+        ("POST", "/tools/php-versions"),
     ]
     with TestClient(
         create_app(settings), base_url=f"https://{settings.admin_domain}"
@@ -1056,3 +1058,175 @@ def test_updates_reads_published_status_and_installed_version(
         assert observed["updater_running"] is False
         monkeypatch.setattr(system, "PROC_LOCKS_FILE", tmp_path / "unavailable")
         assert api.get(path).json()["updater_running"] is None
+
+
+def test_php_manager_uses_audited_jobs_and_reports_available_versions(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    app = create_app(settings)
+    catalog = {
+        "os": "Debian (bookworm)",
+        "default_version": "8.2",
+        "third_party_enabled": True,
+        "versions": [
+            {
+                "version": "8.2",
+                "installed": True,
+                "distribution": True,
+                "third_party": True,
+            },
+            {
+                "version": "8.4",
+                "installed": False,
+                "distribution": False,
+                "third_party": True,
+            },
+        ],
+    }
+    path = "tools/php-versions"
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS,
+            ) as api,
+        ):
+            fake_agent.queue_result(catalog)
+            assert (await api.get(path)).json() == {**catalog, "pending_job_id": None}
+            invalid = await api.post(
+                path, json={"change": {"action": "install", "version": "../8.4"}}
+            )
+            assert invalid.status_code == 422
+            for change in (
+                {"action": "enable_source"},
+                {"action": "install", "version": "8.4"},
+                {"action": "set_default", "version": "8.4"},
+                {"action": "remove", "version": "8.2"},
+            ):
+                accepted = await api.post(path, json={"change": change})
+                assert accepted.status_code == 202, accepted.text
+                job_id = accepted.json()["job_id"]
+                assert (await api.post(path, json={"change": change})).json() == {
+                    "job_id": job_id
+                }
+                assert (
+                    await api.post(
+                        path, json={"change": {"action": "remove", "version": "8.1"}}
+                    )
+                ).status_code == 409
+                job = job_service.claim_next_job(app.state.db)
+                assert job is not None and str(job.id) == job_id
+                fake_agent.queue_result({"applied": True})
+                outcome = await php_versions.run_job(
+                    app.state.agent, app.state.db, db_path(settings.db_url), job
+                )
+                assert outcome.error is None
+                assert fake_agent.calls[-1]["op"] == f"php.{change['action']}"
+                assert fake_agent.calls[-1]["params"] == {
+                    key: value for key, value in change.items() if key != "action"
+                }
+                job_service.finish_job(app.state.db, job.id, outcome)
+                result = await api.get(f"jobs/{job_id}")
+                assert result.json()["status"] == "ok"
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        audit_rows = db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "job.enqueue")
+            .order_by(AuditLog.id)
+        ).all()
+        assert [row.details["action"] for row in audit_rows] == [
+            "enable_source",
+            "install",
+            "set_default",
+            "remove",
+        ]
+        assert all(row.user_id == 1 for row in audit_rows)
+
+
+@pytest.mark.parametrize("version", ["8.3", "8.4", "8.5"])
+def test_php_removal_rejects_saved_and_pending_site_references_and_preserves_agent_error(
+    settings: Settings, fake_agent: FakeAgent, version: str
+) -> None:
+    app = create_app(settings)
+    with Session(app.state.db) as db, db.begin():
+        site = db.scalars(select(Site)).one()
+        site.pending_operation = {"action": "set_php", "php": "8.4"}
+    expected = (
+        "PHP-FPM is in use by phpMyAdmin."
+        if version == "8.5"
+        else "This PHP version is used by a site or a pending PHP change."
+    )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS,
+            ) as api,
+        ):
+            accepted = await api.post(
+                "tools/php-versions",
+                json={"change": {"action": "remove", "version": version}},
+            )
+            assert accepted.status_code == 202
+            job = job_service.claim_next_job(app.state.db)
+            assert job is not None
+            if version == "8.5":
+                fake_agent.queue_error("conflict", expected)
+            outcome = await php_versions.run_job(
+                app.state.agent, app.state.db, db_path(settings.db_url), job
+            )
+            assert outcome.error == expected
+            job_service.finish_job(app.state.db, job.id, outcome)
+            assert (await api.get(f"jobs/{job.id}")).json()["error"] == expected
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == (
+        ["php.remove"] if version == "8.5" else []
+    )
+
+
+def test_client_php_selector_uses_only_the_installed_versions_and_default(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    fake_agent.queue_result(
+        {
+            "distro": "Debian",
+            "kernel": None,
+            "uptime_seconds": None,
+            "load": None,
+            "memory": None,
+            "disk": None,
+            "php_versions": ["8.2", "8.4"],
+            "php_default": "8.2",
+            "version": "dev",
+            "health": {"status": "ok", "recovery_errors": []},
+        }
+    )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.panel_domain}",
+            ) as api,
+        ):
+            path = "/api/client/sites/php-versions"
+            assert (await api.get(path)).status_code == 401
+            api.cookies.set(SESSION_COOKIE, "client-session")
+            assert (await api.get(path)).json() == {
+                "versions": ["8.2", "8.4"],
+                "default_version": "8.2",
+            }
+
+    asyncio.run(exercise())

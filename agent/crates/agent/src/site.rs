@@ -347,17 +347,32 @@ async fn active_php_version(
     existing_pool: Option<&str>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let mut versions = if let Some(version) = existing_pool {
+    let versions = if let Some(version) = existing_pool {
         vec![version.to_owned()]
     } else {
-        validate::installed_php_versions(&fs.system_path(PHP_ROOT)).map_err(fs_error)?
+        let versions = crate::php_versions::installed(fs)?;
+        match crate::php_versions::configured_default(fs)? {
+            Some(version) if versions.contains(&version) => vec![version],
+            _ => versions.into_iter().rev().collect(),
+        }
     };
-    versions.sort_by_cached_key(|version| {
-        version
-            .split_once('.')
-            .map(|(major, minor)| (major.parse::<u32>().ok(), minor.parse::<u32>().ok()))
-    });
-    for version in versions.into_iter().rev() {
+    if let Some(version) = first_active_php(fs, runner, versions, deadline).await? {
+        return Ok(json!({"php": version}));
+    }
+    Err(conflict(if existing_pool.is_some() {
+        "the account's PHP-FPM service is unavailable"
+    } else {
+        "no supported PHP-FPM service is active"
+    }))
+}
+
+pub(crate) async fn first_active_php(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    versions: impl IntoIterator<Item = String>,
+    deadline: Instant,
+) -> Result<Option<String>, ResponseError> {
+    for version in versions {
         if !php_binary_exists(fs, &version)? {
             continue;
         }
@@ -367,14 +382,10 @@ async fn active_php_version(
             .map_err(|_| timed_out())?
             .map_err(fs_error)?;
         if output.status.success() && output.stdout == b"active\n" {
-            return Ok(json!({"php": version}));
+            return Ok(Some(version));
         }
     }
-    Err(conflict(if existing_pool.is_some() {
-        "the account's PHP-FPM service is unavailable"
-    } else {
-        "no supported PHP-FPM service is active"
-    }))
+    Ok(None)
 }
 
 fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {

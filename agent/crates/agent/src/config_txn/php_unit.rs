@@ -1,13 +1,14 @@
 use std::{
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use tokio::time::Instant;
 
 use super::{
-    ConfigError, FsRoot, check_deadline, php_service_version, run_before_deadline, with_rollback,
+    Backup, ConfigError, FsRoot, check_deadline, php_service_version, run_before_deadline,
+    with_rollback,
 };
 use crate::{
     command::{Command, CommandRunner},
@@ -19,6 +20,37 @@ const DROP_IN: &str = "50-lpanel.conf";
 const CONTENTS: &[u8] = include_bytes!("../../templates/php-fpm-stop.conf");
 const PROPERTIES: &str = "--property=TimeoutStopUSec,KillMode,SendSIGKILL,FinalKillSignal";
 pub(crate) const PHP_SERVICE_TIMEOUT: Duration = Duration::from_secs(25);
+
+pub(super) fn stop_policy_path(version: &str) -> PathBuf {
+    Path::new(UNIT_DIR)
+        .join(format!("php{version}-fpm.service.d"))
+        .join(DROP_IN)
+}
+
+pub(super) async fn apply_journaled_stop_policy(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    backup: &Backup,
+    version: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    check_deadline(deadline)?;
+    let path = backup.path();
+    let file_error = |source| ConfigError::File {
+        action: "configure PHP-FPM stop policy",
+        path: path.to_owned(),
+        source,
+    };
+    fs.ensure_public_directory(
+        path.parent()
+            .ok_or_else(|| file_error(io::Error::other("missing PHP-FPM drop-in directory")))?,
+    )
+    .map_err(file_error)?;
+    fs.write_php_host_file(backup, CONTENTS, 0o644, agent_owner())
+        .map_err(file_error)?;
+    reload(runner, deadline).await?;
+    verify(runner, &format!("php{version}-fpm.service"), deadline).await
+}
 
 pub(crate) async fn ensure_php_stop_policy(
     fs: &FsRoot,
@@ -35,15 +67,15 @@ pub(crate) async fn ensure_php_stop_policy(
         return Ok(());
     }
     let unit = format!("php{version}-fpm.service");
-    let directory = Path::new(UNIT_DIR).join(format!("{unit}.d"));
-    let path = directory.join(DROP_IN);
+    let path = stop_policy_path(version);
+    let directory = path.parent().unwrap_or_else(|| Path::new(UNIT_DIR));
     let file_error = |source| ConfigError::File {
         action: "configure PHP-FPM stop policy",
         path: path.clone(),
         source,
     };
     check_deadline(deadline)?;
-    fs.ensure_public_directory(&directory).map_err(file_error)?;
+    fs.ensure_public_directory(directory).map_err(file_error)?;
     let mut installed = Vec::new();
     match fs.open_trusted_file(&path, 0o022) {
         Ok(file) => {
@@ -85,7 +117,10 @@ pub(crate) async fn ensure_php_stop_policy(
     }
 }
 
-async fn reload(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
+pub(super) async fn reload(
+    runner: &dyn CommandRunner,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
     let command = Command::new("/usr/bin/systemctl", PHP_SERVICE_TIMEOUT).args(["daemon-reload"]);
     run_before_deadline(runner, &command, "load PHP-FPM stop policy", deadline).await?;
     Ok(())

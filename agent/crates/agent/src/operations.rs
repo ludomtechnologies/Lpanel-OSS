@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, phpmyadmin, pki, rebuild, site,
+    license, php_versions, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -137,6 +137,41 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("tools.phpmyadmin.status", |ops, params, deadline| {
         Box::pin(phpmyadmin::status(ops, params, deadline))
+    }),
+    ("php.list", |ops, params, deadline| {
+        Box::pin(php_versions::list(ops, params, deadline))
+    }),
+    ("php.enable_source", |ops, params, deadline| {
+        Box::pin(php_versions::manage(
+            ops,
+            php_versions::Action::EnableSource,
+            params,
+            deadline,
+        ))
+    }),
+    ("php.install", |ops, params, deadline| {
+        Box::pin(php_versions::manage(
+            ops,
+            php_versions::Action::Install,
+            params,
+            deadline,
+        ))
+    }),
+    ("php.remove", |ops, params, deadline| {
+        Box::pin(php_versions::manage(
+            ops,
+            php_versions::Action::Remove,
+            params,
+            deadline,
+        ))
+    }),
+    ("php.set_default", |ops, params, deadline| {
+        Box::pin(php_versions::manage(
+            ops,
+            php_versions::Action::SetDefault,
+            params,
+            deadline,
+        ))
     }),
     ("pki.ca_pin", |ops, params, deadline| {
         Box::pin(async move {

@@ -454,7 +454,10 @@ def account_delete(account_id: ResourceId) -> None:
 def site_add(
     account_id: ReferenceId,
     domain: Annotated[str, typer.Option()],
-    php_version: Annotated[str, typer.Option()],
+    php_version: Annotated[
+        str | None,
+        typer.Option(help="Use the account pool or server default when omitted."),
+    ] = None,
     alias: Annotated[
         list[str] | None, typer.Option(help="Repeat for each alias.")
     ] = None,

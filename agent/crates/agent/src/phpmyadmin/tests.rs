@@ -571,6 +571,27 @@ async fn migrates_an_uninstalled_pool_and_verifies_the_replacement_over_fastcgi(
 }
 
 #[tokio::test]
+async fn a_fresh_install_skips_a_site_default_older_than_phpmyadmin_requires() {
+    let runner = Arc::new(FakeRunner::new([Ok(output(0, ACTIVE))]));
+    let (root, ops) = root(runner.clone());
+    fs::create_dir_all(root.path().join("etc/php/7.1/fpm/pool.d")).unwrap();
+    fs::write(root.path().join("usr/sbin/php-fpm7.1"), b"").unwrap();
+    let default = ops.fs.system_path(crate::php_versions::DEFAULT_PATH);
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::write(&default, b"7.1\n").unwrap();
+
+    pool_transaction(&ops, Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].program, "/usr/bin/systemctl");
+    assert_eq!(calls[0].args.last().unwrap(), "php8.3-fpm.service");
+    assert_eq!(fs::read(&default).unwrap(), b"7.1\n");
+}
+
+#[tokio::test]
 async fn reports_unavailable_default_php_fpm_and_an_unsettled_unit() {
     let runner = Arc::new(FakeRunner::new([
         Ok(output(0, "8.5")),

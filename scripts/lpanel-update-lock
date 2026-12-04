@@ -29,7 +29,7 @@ lock_panel_config() {
   fi
   flock -n 8 || { echo "panel configuration is in use" >&2; return 1; }
   sync -- "$journal" || return 1
-  for entry in "$journal"/{,.}*.{json,commit,restart}; do
+  for entry in "$journal"/{,.}*.{json,commit,restart,php-package}; do
     if [[ -e "$entry" || -L "$entry" ]]; then
       if [[ "$entry" == "$NGINX_RENDER_JOURNAL" ]]; then
         [[ "$recover" == system-nginx ]] && continue

@@ -698,6 +698,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/php-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Php Versions */
+        get: operations["get_php_versions_api_admin_tools_php_versions_get"];
+        put?: never;
+        /** Manage Php Version */
+        post: operations["manage_php_version_api_admin_tools_php_versions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/tools/phpmyadmin": {
         parameters: {
             query?: never;
@@ -1375,6 +1393,23 @@ export interface paths {
         put?: never;
         /** Update */
         post: operations["update_api_client_sites__site_id__wordpress_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/php-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Php Versions */
+        get: operations["site_php_versions_api_client_sites_php_versions_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2409,6 +2444,16 @@ export interface components {
              */
             token: string;
         };
+        /** PhpChangeAccepted */
+        PhpChangeAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** PhpChangeRequest */
+        PhpChangeRequest: {
+            /** Change */
+            change: components["schemas"]["PhpRepositoryChange"] | components["schemas"]["PhpVersionChange"];
+        };
         /** PhpMyAdminLaunch */
         PhpMyAdminLaunch: {
             /** Token */
@@ -2447,6 +2492,48 @@ export interface components {
         PhpMyAdminUpdateRequest: {
             /** Version */
             version: string;
+        };
+        /** PhpRepositoryChange */
+        PhpRepositoryChange: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "enable_source";
+        };
+        /** PhpVersionChange */
+        PhpVersionChange: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "install" | "remove" | "set_default";
+            /** Version */
+            version: string;
+        };
+        /** PhpVersionOffer */
+        PhpVersionOffer: {
+            /** Distribution */
+            distribution: boolean;
+            /** Installed */
+            installed: boolean;
+            /** Third Party */
+            third_party: boolean;
+            /** Version */
+            version: string;
+        };
+        /** PhpVersionsView */
+        PhpVersionsView: {
+            /** Default Version */
+            default_version: string | null;
+            /** Os */
+            os: string | null;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Third Party Enabled */
+            third_party_enabled: boolean;
+            /** Versions */
+            versions: components["schemas"]["PhpVersionOffer"][];
         };
         /** PlanCreate */
         PlanCreate: {
@@ -2764,9 +2851,9 @@ export interface components {
             domain: string;
             /**
              * Php Version
-             * @description PHP-FPM version shared by every site on the account.
+             * @description Defaults to the account's pool or the server default.
              */
-            php_version: string;
+            php_version?: string | null;
         };
         /** SitePhp */
         SitePhp: {
@@ -2775,6 +2862,13 @@ export interface components {
              * @description PHP-FPM version shared by every site on the account.
              */
             php_version: string;
+        };
+        /** SitePhpVersions */
+        SitePhpVersions: {
+            /** Default Version */
+            default_version: string | null;
+            /** Versions */
+            versions: string[];
         };
         /** SiteSettingsInput */
         SiteSettingsInput: {
@@ -2856,6 +2950,8 @@ export interface components {
                 number
             ] | null;
             memory: components["schemas"]["Capacity"] | null;
+            /** Php Default */
+            php_default?: string | null;
             /** Php Versions */
             php_versions: string[] | null;
             /** Uptime Seconds */
@@ -4559,6 +4655,59 @@ export interface operations {
             };
         };
     };
+    get_php_versions_api_admin_tools_php_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpVersionsView"];
+                };
+            };
+        };
+    };
+    manage_php_version_api_admin_tools_php_versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PhpChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PhpChangeAccepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     phpmyadmin_status_api_admin_tools_phpmyadmin_get: {
         parameters: {
             query?: never;
@@ -5912,6 +6061,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    site_php_versions_api_client_sites_php_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SitePhpVersions"];
                 };
             };
         };

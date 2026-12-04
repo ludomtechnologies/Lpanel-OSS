@@ -52,6 +52,7 @@ const DELETING_HOMES: &str = "/home/.lpanel-deleting";
 pub(crate) const JOURNAL_DIR: &str = "/var/lib/lpanel-agent/transactions";
 pub(crate) const COMMIT_GUARD_EXTENSION: &str = "commit";
 pub(crate) const RESTART_GUARD_EXTENSION: &str = "restart";
+pub(crate) const PHP_PACKAGE_GUARD_EXTENSION: &str = "php-package";
 pub(crate) const MAX_JOURNAL_BYTES: usize = 16 * 1024 * 1024;
 // A rebuild expands the 16 MiB desired state into full paths, backup records,
 // and service dependencies, including separate live and saved vhosts.
@@ -121,6 +122,7 @@ type TransactionWriteHook = Box<dyn FnMut(&Path, TransactionWrite) -> io::Result
 pub(crate) enum TransactionWrite {
     Write,
     SyncFile,
+    Remove,
     SyncLink,
 }
 
@@ -335,6 +337,111 @@ impl FsRoot {
 
     pub(crate) fn plan_backup(&self, path: &Path) -> io::Result<Backup> {
         self.plan_backup_with(path, Self::backup_path)
+    }
+
+    // Package scripts can create or replace directories under /etc/php.
+    // Keep the ordinary snapshot format, but bind this restore to the trusted
+    // path under the recorded root rather than a package-owned directory inode.
+    pub(crate) fn plan_php_host_backup(&self, path: &Path) -> io::Result<Backup> {
+        match self.plan_backup(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Backup {
+                path: file_path(path)?,
+                previous: None,
+                directory_dev: 0,
+                directory_ino: 0,
+                root_identity: Some(self.root_identity),
+                root_filesystem: self.root_filesystem,
+                directory_filesystem: None,
+                symlink: None,
+            }),
+            result => result,
+        }
+    }
+
+    pub(crate) fn copy_php_host_backup(&self, backup: &Backup) -> io::Result<()> {
+        if backup.directory_ino == 0 {
+            return self.verify_php_host_backup(backup);
+        }
+        self.copy_backup(backup)
+    }
+
+    pub(crate) fn write_php_host_file(
+        &self,
+        backup: &Backup,
+        bytes: &[u8],
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        self.validate_backup(backup)?;
+        self.target(backup.path())?
+            .write_atomic(bytes, mode, owner)?;
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncFile)?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_php_host_backup(&self, backup: &Backup) -> io::Result<()> {
+        self.validate_backup(backup)?;
+        match &backup.previous {
+            Some(path) => {
+                let mut source = self.target(path)?.open_existing()?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "transaction backup is missing")
+                })?;
+                let metadata = source.metadata()?;
+                self.ensure_public_directory(backup.path.parent().ok_or_else(not_regular)?)?;
+                self.target(&backup.path)?.write_atomic(
+                    &mut source,
+                    metadata.mode() & 0o7777,
+                    owner_of(&metadata),
+                )
+            }
+            None => match self.target(&backup.path) {
+                Ok(target) => target.remove(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    pub(crate) fn verify_php_host_backup(&self, backup: &Backup) -> io::Result<()> {
+        self.validate_backup(backup)?;
+        let current = match self.target(&backup.path) {
+            Ok(target) => target.open_existing()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        match (&backup.previous, current) {
+            (None, None) => return Ok(()),
+            (Some(path), Some(mut current)) => {
+                let mut source = self.target(path)?.open_existing()?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "transaction backup is missing")
+                })?;
+                let old = source.metadata()?;
+                let new = current.metadata()?;
+                if new.mode() == old.mode()
+                    && owner_of(&new) == owner_of(&old)
+                    && new.len() == old.len()
+                {
+                    let mut remaining = old.len();
+                    let mut previous = [0; 8192];
+                    let mut observed = [0; 8192];
+                    while remaining > 0 {
+                        let n = remaining.min(previous.len() as u64) as usize;
+                        source.read_exact(&mut previous[..n])?;
+                        current.read_exact(&mut observed[..n])?;
+                        if previous[..n] != observed[..n] {
+                            return Err(io::Error::other("restored file content differs"));
+                        }
+                        remaining -= n as u64;
+                    }
+                    return Ok(());
+                }
+            }
+            _ => (),
+        }
+        Err(io::Error::other(
+            "restored file attributes or existence differ",
+        ))
     }
 
     pub(crate) fn read_trusted_symlink(&self, path: &Path) -> io::Result<Option<PathBuf>> {
@@ -1110,7 +1217,10 @@ impl FsRoot {
         for entry in fs::read_dir(directory_path(directory))? {
             let name = entry?.file_name();
             if Path::new(&name).extension().is_some_and(|ext| {
-                ext == "json" || ext == COMMIT_GUARD_EXTENSION || ext == RESTART_GUARD_EXTENSION
+                ext == "json"
+                    || ext == COMMIT_GUARD_EXTENSION
+                    || ext == RESTART_GUARD_EXTENSION
+                    || ext == PHP_PACKAGE_GUARD_EXTENSION
             }) {
                 paths.push(Path::new(JOURNAL_DIR).join(name));
             }
@@ -1200,7 +1310,10 @@ impl FsRoot {
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.target(path)?.remove()
+        self.target(path)?.remove()?;
+        #[cfg(test)]
+        self.inject_transaction_write(path, TransactionWrite::Remove)?;
+        Ok(())
     }
 
     /// Lock the same directory inode as panel activation. Make its path durable

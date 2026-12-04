@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import Badge from './StatusPill.vue'
 import Card from './PanelCard.vue'
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 
 import { apiErrorMessage, type Job, type PanelApi } from '../api/panel'
 import { validJobId } from '../validation'
 
 const props = defineProps<{ jobId: string; loadJob: PanelApi['job'] }>()
 const emit = defineEmits<{ settled: [] }>()
+const titleId = useId()
 const pollInterval = 1_000
 const job = ref<Job | null>(null)
 const loadError = ref('')
@@ -81,8 +82,8 @@ watch([() => props.jobId, () => props.loadJob, retry], ([id, loadJob], _previous
 </script>
 
 <template>
-  <Card class="job-card" aria-labelledby="job-title">
-    <h2 id="job-title">{{ validId ? `Job #${jobId}` : 'Job progress' }}</h2>
+  <Card class="job-card" :aria-labelledby="titleId">
+    <h2 :id="titleId">{{ validId ? `Job #${jobId}` : 'Job progress' }}</h2>
     <p v-if="!validId" class="error" role="alert">Invalid job ID.</p>
     <template v-else>
       <p role="status">

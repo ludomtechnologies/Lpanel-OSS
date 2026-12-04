@@ -10,6 +10,7 @@ pub use database::{
 pub mod fs_root;
 mod license;
 mod operations;
+mod php_versions;
 mod phpmyadmin;
 mod pki;
 mod rebuild;
@@ -198,6 +199,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "site.delete"
         | "site.set_php"
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
         "system.rebuild"
             if request
                 .params

@@ -67,6 +67,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async phpMyAdmin(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/tools/phpmyadmin', { signal }))
     },
+    async phpVersions(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/php-versions', { signal }))
+    },
+    async managePhpVersion(body: AdminSchema['PhpChangeRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/tools/php-versions', { body, signal }))
+    },
     async checkPhpMyAdmin(signal: AbortSignal) {
       checkResponse(await api.POST('/api/admin/tools/phpmyadmin/check', { signal }))
     },

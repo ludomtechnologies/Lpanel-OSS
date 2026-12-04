@@ -465,6 +465,8 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
     switch (new URL(request.url).pathname) {
       case '/api/client/accounts': return Response.json([account])
       case '/api/client/sites': return Response.json([{ ...site, php_version: phpVersion }])
+      case '/api/client/sites/php-versions':
+        return Response.json({ versions: ['8.3', '8.4', '8.5'], default_version: '8.4' })
       case '/api/client/sites/3/php':
         phpVersion = '8.4'
         return Response.json({ ...site, php_version: phpVersion })
@@ -476,7 +478,9 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
   await nextTick()
   const form = root.findAll('form').find(({ content }) => content.includes('Save PHP version'))!
   expect(form.content).toContain('every site on the account')
-  fillInput(form.findAll('input')[0], '8.4')
+  const [selector] = form.findAll('select')
+  expect(selector.options.map(({ content }) => content.trim())).toEqual(['8.3', '8.4 (default)', '8.5'])
+  selectOption(selector, '8.4 (default)')
   await nextTick()
   submit(form)
   await vi.waitFor(() => expect(root.content).toContain('Account PHP version updated.'))
