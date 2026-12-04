@@ -58,6 +58,7 @@ pub(crate) use queue::{restore_workers, set_worker, stage_account_workers, stage
 pub(crate) use recipe::relative_path;
 use recipe::{ChecksumFormat, Condition, Cron, Recipe, Step, invalid_recipe, render, render_argv};
 use schedule::current_minute;
+pub(crate) use schedule::lock_account_for_launch;
 pub(crate) use schedule::{lock_schedule_account, lock_schedule_account_for_resume, tick};
 use state::Installed;
 pub(crate) use state::{
@@ -858,6 +859,7 @@ fn stage_app_vhost(
 ) -> Result<(), ResponseError> {
     let has_tls = templates::has_tls(fs, &certificate_dir(&site.domain)).map_err(fs_error)?;
     let vhost = render_vhost_with_root(
+        fs,
         &site.user,
         &site.domain,
         &names[1..],
@@ -1090,17 +1092,17 @@ fn fetch_command(
     }
 }
 
-struct ScopedCommand<'a> {
-    workdir: &'a Path,
-    home: &'a Path,
-    owner: Owner,
-    argv: Vec<OsString>,
-    input: Option<Zeroizing<Vec<u8>>>,
-    input_file: Option<File>,
-    output: Option<(File, u64)>,
-    seconds: u64,
-    memory: u32,
-    cleanup_timeout: Duration,
+pub(crate) struct ScopedCommand<'a> {
+    pub(crate) workdir: &'a Path,
+    pub(crate) home: &'a Path,
+    pub(crate) owner: Owner,
+    pub(crate) argv: Vec<OsString>,
+    pub(crate) input: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) input_file: Option<File>,
+    pub(crate) output: Option<(File, u64)>,
+    pub(crate) seconds: u64,
+    pub(crate) memory: u32,
+    pub(crate) cleanup_timeout: Duration,
 }
 
 impl ScopedCommand<'_> {
@@ -1110,6 +1112,23 @@ impl ScopedCommand<'_> {
         deadline: Instant,
         unit: &str,
         unsettled: &mut bool,
+    ) -> Result<Output, ResponseError> {
+        let output = self
+            .run_to_completion(ops, deadline, unit, unsettled, false)
+            .await?;
+        if !output.status.success() {
+            return Err(command_failed("application command", &output));
+        }
+        Ok(output)
+    }
+
+    pub(crate) async fn run_to_completion(
+        self,
+        ops: &Operations,
+        deadline: Instant,
+        unit: &str,
+        unsettled: &mut bool,
+        keep_timeout_output: bool,
     ) -> Result<Output, ResponseError> {
         check_deadline(deadline)?;
         let user = format!("--reuid={}", self.owner.uid);
@@ -1130,7 +1149,7 @@ impl ScopedCommand<'_> {
             "--collect".to_owned(),
             "--no-ask-password".to_owned(),
             format!("--unit={unit}"),
-            "--description=Lpanel quick app command".to_owned(),
+            "--description=Lpanel hosting command".to_owned(),
             format!("--property=MemoryMax={}M", self.memory),
             format!("--property=RuntimeMaxSec={}s", self.seconds),
             "--property=TasksMax=64".to_owned(),
@@ -1171,6 +1190,9 @@ impl ScopedCommand<'_> {
         if let Some((file, _)) = self.output {
             command = command.with_output_file(file);
         }
+        if keep_timeout_output {
+            command = command.keep_timeout_output();
+        }
         let result = ops.runner.run(&command).await;
         // The direct child can exit with descendants still in its scope.
         if let Err(error) = stop_transient_unit(
@@ -1187,11 +1209,7 @@ impl ScopedCommand<'_> {
                 "cannot verify application scope shutdown",
             ));
         }
-        let output = result.map_err(|error| crate::operations::command_error(program, error))?;
-        if !output.status.success() {
-            return Err(command_failed("application command", &output));
-        }
-        Ok(output)
+        result.map_err(|error| crate::operations::command_error(program, error))
     }
 }
 

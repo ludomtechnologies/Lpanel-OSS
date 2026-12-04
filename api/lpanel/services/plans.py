@@ -36,6 +36,7 @@ Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 MAX_SAFE_INTEGER = 2**53 - 1
 Amount = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
 DatabaseUserConnections = Annotated[int, Field(ge=1, le=100)]
+CronJobLimit = Annotated[int, Field(ge=0, le=20)]
 SortOrder = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER)]
 _PlanIdInteger = Annotated[int, Field(ge=1, le=2**63 - 1)]
 _PLAN_ID_PATTERN = r"^[1-9][0-9]{0,18}$"
@@ -111,6 +112,7 @@ class PlanCreate(BaseModel):
     bandwidth_gb: Amount
     max_sites: Amount
     max_databases: Amount
+    max_cron_jobs: CronJobLimit = 5
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
     features: list[PlanText] = Field(default_factory=list)
@@ -131,6 +133,7 @@ class PlanUpdate(BaseModel):
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
+    max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
     revision: Amount
@@ -223,7 +226,7 @@ def update_plan(
     update_limits = data.max_db_user_connections is not None
     with (
         hosted_config.lock(db, database_path, rebuild=True)
-        if update_limits
+        if update_limits or data.max_cron_jobs is not None
         else nullcontext()
     ):
         with _write_plan(db):

@@ -50,6 +50,7 @@ pub(crate) struct Operations {
     pub(crate) recovery: RecoveryHealth,
     pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
+    pub(crate) cron_status: Arc<crate::cron::Status>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
@@ -158,6 +159,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("account.create", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Create, params, deadline))
     }),
+    ("account.cron_jobs", |ops, params, deadline| {
+        Box::pin(crate::cron::dispatch(ops, params, false, deadline))
+    }),
+    ("account.set_cron_jobs", |ops, params, deadline| {
+        Box::pin(crate::cron::dispatch(ops, params, true, deadline))
+    }),
     ("account.suspend", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Suspend, params, deadline))
     }),
@@ -169,6 +176,30 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("site.create", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
+    }),
+    ("site.tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Get,
+            deadline,
+        ))
+    }),
+    ("site.prepare_tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Prepare,
+            deadline,
+        ))
+    }),
+    ("site.set_tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Apply,
+            deadline,
+        ))
     }),
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
@@ -273,6 +304,7 @@ impl Operations {
             recovery,
             acme,
             issuance_reservations: Arc::default(),
+            cron_status: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
             license_refresh: Arc::default(),

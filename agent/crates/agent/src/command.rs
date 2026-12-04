@@ -3,6 +3,7 @@ use std::{
     fs::File,
     future::Future,
     io,
+    os::unix::process::ExitStatusExt,
     pin::Pin,
     process::{ExitStatus, Output, Stdio},
     sync::Arc,
@@ -28,6 +29,7 @@ pub struct Command {
     pub args: Vec<OsString>,
     pub timeout: Duration,
     wait_for_exit_on_failure: bool,
+    keep_timeout_output: bool,
     input: Option<CommandInput>,
     input_file: Option<CommandFile>,
     output_file: Option<CommandFile>,
@@ -61,6 +63,7 @@ impl Command {
             args: Vec::new(),
             timeout,
             wait_for_exit_on_failure: false,
+            keep_timeout_output: false,
             input: None,
             input_file: None,
             output_file: None,
@@ -75,6 +78,11 @@ impl Command {
 
     pub(crate) fn wait_for_exit_on_failure(mut self) -> Self {
         self.wait_for_exit_on_failure = true;
+        self
+    }
+
+    pub(crate) fn keep_timeout_output(mut self) -> Self {
+        self.keep_timeout_output = true;
         self
     }
 
@@ -159,6 +167,8 @@ impl CommandRunner for RealRunner {
                 .take()
                 .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
             let stdin = child.stdin.take();
+            let mut captured_stdout = Vec::new();
+            let mut captured_stderr = Vec::new();
             let output = timeout(command.timeout, async {
                 let write_input = async {
                     if let (Some(mut stdin), Some(input)) = (stdin, &command.input) {
@@ -167,29 +177,31 @@ impl CommandRunner for RealRunner {
                     Ok(())
                 };
                 let read_output = async {
-                    match stdout {
-                        Some(stdout) => capture(stdout).await,
-                        None => Ok(Vec::new()),
+                    if let Some(stdout) = stdout {
+                        capture(stdout, &mut captured_stdout).await?;
                     }
+                    Ok(())
                 };
-                let (stdout, stderr, ()) =
-                    tokio::try_join!(read_output, capture(stderr), write_input)?;
+                tokio::try_join!(
+                    read_output,
+                    capture(stderr, &mut captured_stderr),
+                    write_input
+                )?;
                 // Reap only after the pipes close. A descendant may still
                 // hold them open after the original process has exited.
-                let status = child.wait().await?;
-                Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                })
+                child.wait().await
             })
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out")));
 
             match output {
-                Ok(output) => {
+                Ok(status) => {
                     group.0 = None;
-                    Ok(output)
+                    Ok(Output {
+                        status,
+                        stdout: captured_stdout,
+                        stderr: captured_stderr,
+                    })
                 }
                 Err(error) => {
                     drop(group);
@@ -204,20 +216,27 @@ impl CommandRunner for RealRunner {
                     } else {
                         reap_in_background(async move { child.wait().await });
                     }
-                    Err(error)
+                    if command.keep_timeout_output && error.kind() == io::ErrorKind::TimedOut {
+                        Ok(Output {
+                            status: ExitStatus::from_raw(nix::libc::SIGKILL),
+                            stdout: captured_stdout,
+                            stderr: captured_stderr,
+                        })
+                    } else {
+                        Err(error)
+                    }
                 }
             }
         })
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut captured = Vec::new();
+async fn capture(mut stream: impl AsyncRead + Unpin, captured: &mut Vec<u8>) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
-            return Ok(captured);
+            return Ok(());
         }
         let keep = read.min(MAX_CAPTURE_BYTES - captured.len());
         captured.extend_from_slice(&buffer[..keep]);
@@ -242,6 +261,22 @@ impl Drop for ProcessGroup {
             let _ = killpg(pid, Signal::SIGKILL);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retains_captured_output_when_requested_after_timeout() {
+    let output = RealRunner
+        .run(
+            &Command::new("/usr/bin/yes", Duration::from_millis(200))
+                .args(["already captured"])
+                .keep_timeout_output(),
+        )
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.starts_with(b"already captured\n"));
+    assert!(output.stdout.len() <= MAX_CAPTURE_BYTES);
 }
 
 #[cfg(test)]

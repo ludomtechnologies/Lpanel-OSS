@@ -1,0 +1,1 @@
+This release preserves hosted redirects, error pages and directory protection when rendering vhosts.

@@ -24,13 +24,13 @@ use crate::{
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{
-        agent_owner, append_create_marker, hosted_names_overlap, nginx_command, php_binary_exists,
-        php_command, php_test, read_create_request, test_nginx,
+        agent_owner, append_create_marker, hosted_names_overlap, hosting_tools, nginx_command,
+        php_binary_exists, php_command, php_test, read_create_request, test_nginx,
     },
     system_info::PHP_ROOT,
     templates::{
         MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_directory, pool_path, render_php_pool,
-        render_vhost, vhost_owned_by, vhost_path,
+        render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
     },
 };
 
@@ -107,7 +107,8 @@ pub(crate) async fn dispatch_with_env(
     )
     .await
     .map_err(|_| timed_out())?
-    .map_err(|error| fs_error(error.into()))??;
+    .map_err(|error| fs_error(error.into()))?;
+    let result = report_site_rules_health(ops, result).await?;
     // A replacement or expiry while the planner was working invalidates its result.
     if let Some(id) = session_id {
         ops.rebuild_sessions.complete(id, deadline).await?;
@@ -136,7 +137,7 @@ async fn apply(
             .map_or(deadline, |(_, expires)| deadline.min(*expires));
         let fs = ops.fs.clone();
         let reservations = ops.issuance_reservations.clone();
-        let (result, prepared) = spawn_blocking(move || {
+        let planned = spawn_blocking(move || {
             let plan = plan(&fs, &state, deadline, read_env)?;
             let changed_sites =
                 plan.create
@@ -153,7 +154,8 @@ async fn apply(
             Ok::<_, ResponseError>((result, plan.prepare(&fs, deadline)?))
         })
         .await
-        .map_err(|error| fs_error(error.into()))??;
+        .map_err(|error| fs_error(error.into()))?;
+        let (result, prepared) = report_site_rules_health(&ops, planned).await?;
         if let Some(txn) = prepared {
             txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                 .await
@@ -172,11 +174,28 @@ async fn apply(
     .map_err(|error| fs_error(error.into()))?
 }
 
+async fn report_site_rules_health<T>(
+    ops: &Operations,
+    result: Result<T, ResponseError>,
+) -> Result<T, ResponseError> {
+    if let Err(error) = &result {
+        if error.message.starts_with("site tools for ") {
+            ops.recovery
+                .record_issue("site tools rebuild", error.message.clone())
+                .await;
+        }
+    } else {
+        ops.recovery.clear_issue("site tools rebuild").await;
+    }
+    result
+}
+
 #[derive(Default)]
 struct Desired<'a> {
     files: BTreeMap<PathBuf, DesiredFile>,
     names: HashSet<String>,
     pool_users: HashSet<&'a str>,
+    rules: Vec<Arc<HostedSite>>,
 }
 
 enum DesiredFile {
@@ -196,6 +215,7 @@ struct HostedSite {
     user: String,
     domain: String,
     aliases: Vec<String>,
+    rules: Option<hosting_tools::Rules>,
 }
 
 impl DesiredFile {
@@ -206,8 +226,14 @@ impl DesiredFile {
                 suspended,
                 create_request,
             } => {
-                let mut config =
-                    render_vhost(fs, &site.user, &site.domain, &site.aliases, *suspended)?;
+                let mut config = render_vhost_with_saved_rules(
+                    fs,
+                    &site.user,
+                    &site.domain,
+                    &site.aliases,
+                    *suspended,
+                    site.rules.as_ref(),
+                )?;
                 append_create_marker(&mut config.contents, create_request.as_deref());
                 config
             }
@@ -299,11 +325,22 @@ fn index_desired<'a>(
             }
         }
         let mut normal = vhost_path(&domain);
+        let (rules, stage_rules) = hosting_tools::rebuild_rules(
+            fs,
+            &site.user,
+            &domain,
+            site.site_tools.as_ref(),
+            &site.protected_paths,
+        )?;
         let hosted = Arc::new(HostedSite {
             user: site.user.clone(),
+            rules,
             domain,
             aliases,
         });
+        if stage_rules {
+            desired.rules.push(hosted.clone());
+        }
         if *suspended {
             desired.add(
                 normal.clone(),
@@ -336,6 +373,7 @@ struct Plan {
     unmanaged_saved_vhosts: HashSet<PathBuf>,
     retained_vhosts: Vec<PathBuf>,
     retained_live_pools: BTreeMap<String, (PathBuf, DesiredFile)>,
+    rules: Vec<Arc<HostedSite>>,
 }
 
 #[derive(Clone, Copy)]
@@ -379,6 +417,7 @@ fn plan(
         plan.change.insert(path, DesiredFile::PhpMyAdminPool);
     }
     plan.create = desired.files;
+    plan.rules = desired.rules;
     // Check that each new config can render without holding all the rendered text.
     for file in plan.create.values() {
         check_deadline(deadline)?;
@@ -422,7 +461,11 @@ impl Plan {
     }
 
     fn prepare(self, fs: &FsRoot, deadline: Instant) -> Result<Option<ConfigTxn>, ResponseError> {
-        if self.create.is_empty() && self.change.is_empty() && self.delete.is_empty() {
+        if self.create.is_empty()
+            && self.change.is_empty()
+            && self.delete.is_empty()
+            && self.rules.is_empty()
+        {
             return Ok(None);
         }
         let mut txn = ConfigTxn::for_rebuild(fs.clone());
@@ -434,6 +477,21 @@ impl Plan {
             .collect();
         crate::appinstall::stage_pruned_workers(fs, &mut txn, &pruned_vhosts, deadline)?;
         let mut nginx = Vec::new();
+        let mut nginx_paths = HashSet::new();
+        for site in &self.rules {
+            check_deadline(deadline)?;
+            if let Some(rules) = &site.rules {
+                nginx.extend(hosting_tools::stage_rules(
+                    fs,
+                    &mut txn,
+                    &site.user,
+                    &site.domain,
+                    rules,
+                    true,
+                )?);
+                nginx_paths.insert(vhost_path(&site.domain));
+            }
+        }
         let mut php = BTreeMap::<String, (Vec<PathBuf>, bool)>::new();
         let mut live_removals = HashSet::new();
         for path in &self.delete {
@@ -487,7 +545,7 @@ impl Plan {
             .map_err(fs_error)?;
             if path.parent() == Some(Path::new(SITES_DIR)) {
                 if is_live_vhost(&path) {
-                    nginx.push(path);
+                    nginx_paths.insert(path);
                 }
             } else if path.extension().is_some_and(|ext| ext == "conf") {
                 let version = path
@@ -519,6 +577,7 @@ impl Plan {
             txn.reload_for(php_command("restart", &version), paths)
                 .map_err(fs_error)?;
         }
+        nginx.extend(nginx_paths);
         if !nginx.is_empty() {
             txn.reload_for(nginx_command("reload"), nginx)
                 .map_err(fs_error)?;

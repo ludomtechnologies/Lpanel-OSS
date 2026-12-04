@@ -3,6 +3,7 @@ pub mod acme;
 mod appinstall;
 pub mod command;
 pub mod config_txn;
+mod cron;
 mod database;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
@@ -69,6 +70,7 @@ pub async fn serve_with_recovery(
     let installs = tokio::spawn(async move { appinstall::retry_pending(&installs).await });
     let workers = ops.clone();
     let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
+    let schedules = tokio::spawn(cron::run(ops.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -78,6 +80,7 @@ pub async fn serve_with_recovery(
     retry.abort();
     installs.abort();
     workers.abort();
+    schedules.abort();
     result
 }
 
@@ -384,6 +387,11 @@ pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {
     appinstall::tick(fs)
         .await
         .map_err(|error| io::Error::other(error.message))
+}
+
+/// Entry point for the unprivileged cron launcher.
+pub fn launch_cron_job() -> std::io::Result<()> {
+    cron::launch()
 }
 
 #[cfg(test)]

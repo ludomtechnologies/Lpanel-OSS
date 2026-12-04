@@ -43,7 +43,7 @@ function edit(plan?: Plan) {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
         max_sites: plan.max_sites, max_databases: plan.max_databases,
-        max_db_user_connections: plan.max_db_user_connections, is_public: plan.is_public,
+        max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         featureLines: plan.features.join('\n'),
       },
@@ -55,7 +55,7 @@ function edit(plan?: Plan) {
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
       disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
-      max_db_user_connections: 20, featureLines: '', is_public: false,
+      max_db_user_connections: 20, max_cron_jobs: 5, featureLines: '', is_public: false,
       laravel_limits: null,
     },
   }
@@ -198,6 +198,7 @@ function saveOrder() {
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
+          <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
         <label class="actions">

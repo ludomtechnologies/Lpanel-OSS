@@ -48,6 +48,7 @@ from lpanel.services import (
     sites,
     ssl,
 )
+from lpanel.services.system import _rebuild_chunks, rebuild
 
 BASE = "/api/client"
 ORIGIN = "https://panel.example.test"
@@ -2399,3 +2400,334 @@ def test_admin_quick_app_settings_validate_versions_and_filter_the_client_catalo
             (3, "wordpress"),
             (3, "laravel"),
         ]
+
+
+def test_hosting_tools_are_scoped_and_require_csrf(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    site_body = {"revision": 0, "redirects": [], "errors": [], "protection": []}
+    cron_body = {"revision": 0, "jobs": []}
+    with TestClient(app, base_url=ORIGIN, headers=headers()) as browser:
+        for path, body in [
+            (f"{BASE}/sites/2/tools", site_body),
+            (f"{BASE}/accounts/2/cron-jobs", cron_body),
+        ]:
+            assert browser.get(path).status_code == 404
+            assert browser.put(path, json=body).status_code == 404
+            assert (
+                browser.put(path, json=body, headers={CSRF_HEADER: "wrong"}).status_code
+                == 403
+            )
+    assert fake_agent.calls == []
+
+
+def test_cron_uses_plan_limit_and_verified_mailbox(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.execute(
+            User.__table__.update()
+            .where(User.id == 1)
+            .values(email_verified_at=auth.utcnow(), email="o'connor+cron@example.test")
+        )
+        db.execute(Plan.__table__.update().where(Plan.id == 1).values(max_cron_jobs=1))
+    job: dict[str, JsonValue] = {
+        "id": "a" * 32,
+        "schedule": "*/5 * * * *",
+        "kind": {"type": "php", "php_version": "8.3", "script": "jobs/task.php"},
+        "args": ["literal value"],
+        "mail_output": True,
+    }
+    path = f"{BASE}/accounts/1/cron-jobs"
+    empty: dict[str, JsonValue] = {
+        "revision": 0,
+        "jobs": [],
+        "stats": {},
+        "legacy_jobs": 1,
+        "php_versions": ["8.3"],
+    }
+    applied: dict[str, JsonValue] = {
+        **empty,
+        "revision": 1,
+        "jobs": [job],
+        "legacy_jobs": 0,
+        "stats": {"a" * 32: {"last_run": 100, "missed_runs": 3}},
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            fake_agent.queue_result(empty)
+            listed = await browser.get(path)
+            assert listed.json() == {**empty, "limit": 1}
+            for script in ["/usr/bin/php", "../bob/task.php", "jobs/../task.php"]:
+                fake_agent.queue_result(empty)
+                rejected = await browser.put(
+                    path,
+                    json={
+                        "revision": 0,
+                        "jobs": [
+                            {
+                                **job,
+                                "kind": {
+                                    "type": "php",
+                                    "php_version": "8.3",
+                                    "script": script,
+                                },
+                            },
+                        ],
+                    },
+                )
+                assert rejected.status_code == 422
+            fake_agent.queue_result(empty)
+            over_limit = await browser.put(
+                path, json={"revision": 0, "jobs": [job, {**job, "id": "b" * 32}]}
+            )
+            assert over_limit.status_code == 409
+            fake_agent.queue_result(empty)
+            fake_agent.queue_result(applied)
+            saved = await browser.put(path, json={"revision": 0, "jobs": [job]})
+            assert saved.status_code == 200, saved.text
+            assert saved.json() == {**applied, "limit": 1}
+            assert [call["op"] for call in fake_agent.calls] == [
+                "account.cron_jobs"
+            ] * 6 + ["account.set_cron_jobs"]
+            assert (
+                fake_agent.calls[-1]["params"]["recipient"]
+                == "o'connor+cron@example.test"
+            )
+            assert fake_agent.calls[-1]["params"]["jobs"] == [job]
+            assert fake_agent.calls[-1]["params"]["limit"] == 1
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        audit_event = db.scalars(
+            select(AuditLog).where(AuditLog.action == "account.cron_jobs.update")
+        ).one()
+        assert audit_event.details == {"revision": 0, "job_count": 1}
+
+
+def rules_with_hash(view: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    entries = view["protection"]
+    assert isinstance(entries, list)
+    return {
+        **view,
+        "credential_generation": "a" * 32,
+        "protection": [
+            {**entry, "hash": "$6$salt$" + "h" * 86}
+            for entry in entries
+            if isinstance(entry, dict)
+        ],
+    }
+
+
+def test_site_tools_keep_passwords_out_of_responses_and_audit(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    path = f"{BASE}/sites/1/tools"
+    initial: dict[str, JsonValue] = {
+        "revision": 0,
+        "redirects": [],
+        "errors": [],
+        "protection": [],
+    }
+    new_rules: dict[str, JsonValue] = {
+        "revision": 1,
+        "redirects": [
+            {"path": "/old", "mode": "prefix", "status": 301, "target": "/new"}
+        ],
+        "errors": [{"path": "/404.html", "status": 404}],
+        "protection": [{"path": "/private", "username": "guest"}],
+    }
+    stored = rules_with_hash(new_rules)
+    password = "private testing password"
+    requested = {
+        **new_rules,
+        "revision": 0,
+        "protection": [{"path": "/private", "username": "guest", "password": password}],
+    }
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            fake_agent.queue_result(initial)
+            fetched = await browser.get(path)
+            assert fetched.json() == initial
+            fake_agent.queue_result(initial)
+
+            async def confirm_pending_rules() -> dict[str, JsonValue]:
+                with Session(app.state.db) as db:
+                    site = db.get(Site, 1)
+                    assert site and site.site_tools == {
+                        **initial,
+                        "credential_generation": None,
+                    }
+                    assert site.pending_site_tools == stored
+                return {"ok": True, "result": stored}
+
+            fake_agent.queue_result(stored)
+            fake_agent.queue_response(confirm_pending_rules())
+            saved = await browser.put(path, json=requested)
+            assert saved.status_code == 200, saved.text
+            assert saved.json() == new_rules
+            assert password not in saved.text
+            assert "$6$" not in saved.text
+            assert fake_agent.calls[-2]["op"] == "site.prepare_tools"
+            assert (
+                fake_agent.calls[-2]["params"]["protection"] == requested["protection"]
+            )
+            assert fake_agent.calls[-1]["op"] == "site.set_tools"
+            params = fake_agent.calls[-1]["params"]
+            assert (
+                params["user"] == "alice" and params["domain"] == "alice.example.test"
+            )
+            assert params["rules"] == stored and password not in str(params)
+            with Session(app.state.db) as db:
+                assert {
+                    "user": "alice",
+                    "domain": "alice.example.test",
+                    "php": "8.3",
+                    "aliases": [],
+                    "protected_paths": ["/private"],
+                    "site_tools": stored,
+                } in _rebuild_chunks(db)[0]["sites"]
+            fake_agent.queue_result(stored)
+            assert (await browser.put(path, json=requested)).status_code == 409
+            app.state.license.dev = False
+            fake_agent.queue_result(stored)
+            fake_agent.queue_result({**initial, "revision": 2})
+            fake_agent.queue_result({**initial, "revision": 2})
+            removed = await browser.put(path, json={**initial, "revision": 1})
+            assert removed.status_code == 200, removed.text
+            fake_agent.queue_result({**initial, "revision": 2})
+            denied = await browser.put(path, json={**requested, "revision": 2})
+            assert denied.status_code == 402
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Site.protected_paths).where(Site.id == 1)) is None
+        events = db.scalars(
+            select(AuditLog).where(AuditLog.action == "site.tools.update")
+        ).all()
+        assert len(events) == 2
+        assert all(password not in str(event.details) for event in events)
+
+
+@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("settle_by_rebuild", [False, True])
+def test_site_tools_settles_lost_removal_reply(
+    app: FastAPI,
+    fake_agent: FakeAgent,
+    tmp_path: Path,
+    applied: bool,
+    settle_by_rebuild: bool,
+) -> None:
+    initial = rules_with_hash(
+        {
+            "revision": 1,
+            "redirects": [],
+            "errors": [],
+            "protection": [{"path": "/private", "username": "guest"}],
+        }
+    )
+    removed: dict[str, JsonValue] = {
+        "revision": 2,
+        "redirects": [],
+        "errors": [],
+        "protection": [],
+    }
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            Site(
+                id=1,
+                account_id=1,
+                domain="alice.example.test",
+                php_version="8.3",
+                site_tools=initial,
+                protected_paths=["/private"],
+            )
+        )
+    app.state.agent = AgentClient(fake_agent.socket_path, timeout=0.25)
+    path = f"{BASE}/sites/1/tools"
+
+    def preview() -> None:
+        with Session(app.state.db) as db:
+            rebuild(
+                db,
+                app.state.agent,
+                database_path=tmp_path / "panel.db",
+                dry_run=True,
+                user_id=None,
+                ip=None,
+            )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url=ORIGIN, headers=headers()
+            ) as browser,
+        ):
+            fake_agent.queue_result(initial)
+            fake_agent.queue_result(removed)
+            fake_agent.queue_response(b"")
+            result = await browser.put(path, json={**removed, "revision": 1})
+            assert result.status_code == 503, result.text
+            with Session(app.state.db) as db:
+                site = db.get(Site, 1)
+                assert site is not None
+                assert site.site_tools == initial
+                assert site.pending_site_tools == {
+                    **removed,
+                    "credential_generation": None,
+                }
+
+            await asyncio.sleep(
+                0.3
+            )  # The abandoned dispatch can no longer overtake a read.
+            observed = removed if applied else initial
+            fake_agent.queue_result(observed)
+            if settle_by_rebuild:
+                fake_agent.queue_result(
+                    {"create": [], "change": [], "delete": [], "unmanaged": []}
+                )
+                await asyncio.to_thread(preview)
+                call = fake_agent.calls[-1]
+                assert call["op"] == "system.rebuild"
+                entries = call["params"]["sites"]
+                assert isinstance(entries, list) and isinstance(entries[0], dict)
+                assert entries[0]["site_tools"] == {
+                    **observed,
+                    "credential_generation": observed.get("credential_generation"),
+                }
+            else:
+                response = await browser.get(path)
+                assert response.status_code == 200, response.text
+                assert response.json()["revision"] == observed["revision"]
+
+            with Session(app.state.db) as db:
+                site = db.get(Site, 1)
+                assert site is not None
+                assert site.pending_site_tools is None
+                assert site.protected_paths == (None if applied else ["/private"])
+
+            fake_agent.queue_result(observed)
+            fake_agent.queue_result(removed)
+            fake_agent.queue_result(removed)
+            result = await browser.put(
+                path, json={**removed, "revision": observed["revision"]}
+            )
+            assert result.status_code == 200, result.text
+            assert result.json() == removed
+
+    asyncio.run(exercise())

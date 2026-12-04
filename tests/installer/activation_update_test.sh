@@ -785,8 +785,53 @@ printf 'saved pool\n' >"$pools/lp-alice.off"
 assert_rollback_blocked 'cannot restore suspended PHP-FPM pools'
 [[ "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
 rm "$pools/lp-alice.off"
+grep -Fqx 'map $server_name $lpanel_directory_auth_site { default ""; }' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+site_tools="$state/site-tools/alice"
+install -d -m 0700 "$state/site-tools" "$site_tools"
+site_rules="$site_tools/$(printf '%064d' 0)"
+printf '{"protection":[{"path":"/private"}]}\n' >"$site_rules"
+chmod 0600 "$site_rules"
+assert_rollback_blocked 'target release cannot preserve site tools'
+if output="$(update --rollback --restore-db 2>&1)"; then
+  echo "updater rolled back to a release that cannot preserve directory protection" >&2
+  exit 1
+fi
+[[ "$output" == *"target release cannot preserve site tools"* ]]
+cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'after update' ]]
+printf '{malformed\n' >"$site_rules"
+assert_rollback_blocked 'could not verify saved site tools'
 rm "$test_root/nginx-lua-enabled"
+printf '{"protection":[{"path":"/private"}]}\n' >"$site_rules"
+cp "$ROOT/packaging/site-directory-protection-v1" "$old/packaging/"
 assert_rollback_blocked 'release switch deferred to preserve phpMyAdmin'
+rm "$old/packaging/site-directory-protection-v1"
+printf '{"redirects":[{"path":"/old"}],"protection":[]}\n' >"$site_rules"
+assert_rollback_blocked 'Remove redirects, error pages, and directory protection in Site tools'
+printf '{"protection":[]}\n' >"$site_rules"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE sites (site_tools TEXT)")
+    db.execute("INSERT INTO sites VALUES (?)", ('{"redirects":[],"errors":[{"status":404}],"protection":[]}',))
+PY
+assert_rollback_blocked 'target release cannot preserve site tools'
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE sites")
+PY
 touch "$test_root/nginx-lua-enabled"
 
 mv "$marker" "$marker.save"

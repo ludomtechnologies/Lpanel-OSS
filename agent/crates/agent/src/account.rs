@@ -498,11 +498,18 @@ impl AccountOperation<'_> {
         }
         let mut txn = ConfigTxn::new(fs.clone());
         crate::appinstall::stage_account_removal(fs, &mut txn, self.user)?;
+        crate::cron::stage_removal(fs, &mut txn, self.user)?;
+        let mut dependencies = site_paths.clone();
+        crate::site::hosting_tools::stage_account_removal(
+            fs,
+            &mut txn,
+            self.user,
+            &mut dependencies,
+        )?;
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
             }
-            let mut dependencies = site_paths.clone();
             ssl::stage_account_removal(
                 fs,
                 &mut txn,
