@@ -16,6 +16,7 @@
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
+SYSTEMD_DIR=/etc/systemd/system
 ETC=/etc/lpanel
 VAR=/var/lib/lpanel
 STATUS_FILE="$VAR/update-status.json"
@@ -215,7 +216,7 @@ activation_args=()
 if [[ "$ROLE" == panel && "$MODE" != check ]]; then
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
-  if [[ -z "$LOCAL_RELEASE" ]]; then lock_panel_config acquire || die "panel configuration cannot be changed"; fi
+  if [[ -z "$LOCAL_RELEASE" ]]; then lock_panel_activation acquire || die "panel configuration cannot be changed"; fi
   activation_args+=(--update-lock-held)
   # shellcheck source=scripts/lpanel-update-license
   . "$script_dir/lpanel-update-license"
@@ -532,7 +533,7 @@ if [[ -n "$LOCAL_RELEASE" ]]; then
     grep -Fxq '# lpanel-local-release-v2' "$activator" ||
       die "local panel release must support offline activation preflight"
     "$activator" --check-release-layout panel "$unpacked" || die "invalid local panel release layout"
-    lock_panel_config acquire || die "panel configuration cannot be changed"
+    lock_panel_activation acquire || die "panel configuration cannot be changed"
   fi
   # Use the installed activator for older local releases so preflight still
   # finishes before the recovery marker is written.
@@ -579,6 +580,18 @@ if [[ "$ROLE" == panel ]]; then
     else
       managed_pending=0
     fi
+  fi
+  if [[ -n "$old_release" ]] && {
+    { grep -Fxq '# lpanel-panel-firewall-v1' "$old_release/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null &&
+        ! grep -Fxq '# lpanel-panel-firewall-v1' "$unpacked/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null; } ||
+    [[ -f "$old_release/packaging/systemd/panel/lpanel-panel-firewall.service" &&
+        ! -f "$unpacked/packaging/systemd/panel/lpanel-panel-firewall.service" ]];
+  }; then
+    activator="$old_release/scripts/lpanel-activate"
+    [[ -x "$activator" ]] && grep -Fxq '# lpanel-panel-firewall-v1' "$activator" ||
+      die "installed activator cannot journal panel firewall retirement for the downgrade"
+    candidate_activator=0
+    managed_pending=1
   fi
 fi
 

@@ -32,6 +32,7 @@ pub struct Command {
     input_file: Option<CommandFile>,
     output_file: Option<CommandFile>,
     clear_environment: bool,
+    stop_after_stdout_limit: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -65,6 +66,7 @@ impl Command {
             input_file: None,
             output_file: None,
             clear_environment: false,
+            stop_after_stdout_limit: false,
         }
     }
 
@@ -80,6 +82,11 @@ impl Command {
 
     pub(crate) fn clear_environment(mut self) -> Self {
         self.clear_environment = true;
+        self
+    }
+
+    pub(crate) fn stop_after_stdout_limit(mut self) -> Self {
+        self.stop_after_stdout_limit = true;
         self
     }
 
@@ -168,6 +175,16 @@ impl CommandRunner for RealRunner {
                 };
                 let read_output = async {
                     match stdout {
+                        Some(mut stdout) if command.stop_after_stdout_limit => {
+                            let output =
+                                capture((&mut stdout).take(MAX_CAPTURE_BYTES as u64)).await?;
+                            if output.len() == MAX_CAPTURE_BYTES
+                                && let Some(pid) = group.0
+                            {
+                                let _ = killpg(pid, Signal::SIGKILL);
+                            }
+                            Ok(output)
+                        }
                         Some(stdout) => capture(stdout).await,
                         None => Ok(Vec::new()),
                     }
@@ -643,6 +660,17 @@ mod tests {
         assert_eq!(output.stderr.len(), MAX_CAPTURE_BYTES);
         assert!(output.stdout.starts_with(b"stdout\n"));
         assert!(output.stderr.starts_with(b"stderr\n"));
+    }
+
+    #[tokio::test]
+    async fn stops_a_bounded_stdout_producer_and_returns_the_prefix() {
+        let command = Command::new("/usr/bin/yes", Duration::from_secs(5))
+            .args(["record"])
+            .stop_after_stdout_limit();
+        let output = RealRunner.run(&command).await.unwrap();
+        assert_eq!(output.status.signal(), Some(nix::libc::SIGKILL));
+        assert_eq!(output.stdout.len(), MAX_CAPTURE_BYTES);
+        assert!(output.stdout.starts_with(b"record\nrecord\n"));
     }
 
     #[tokio::test]

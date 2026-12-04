@@ -22,6 +22,16 @@ dropin="$uninstall_root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf"
 journal="$uninstall_root/var/lib/lpanel-agent/transactions/system-nginx.restart"
 purge_guard="$uninstall_root/etc/systemd/system/lpanel-api.service.d/50-lpanel-purge.conf"
 case "$1" in
+  disable)
+    boot_unit=lpanel-panel-firewall.service
+    case "$*" in
+      "disable --runtime --no-reload $boot_unit")
+        rm -f -- "$uninstall_root/run/systemd/system/sysinit.target.requires/$boot_unit" ;;
+      "disable $boot_unit")
+        rm -f -- "$uninstall_root/etc/systemd/system/sysinit.target.requires/$boot_unit" ;;
+      *) exit 1 ;;
+    esac
+    ;;
   list-units)
     name="${!#}"
     if [[ -f "$uninstall_root/etc/systemd/system/$name" || "$name" == lpanel-update-manual.service ]]; then
@@ -45,6 +55,9 @@ case "$1" in
     else
       [[ "$2" == -- && ( "$3" == lpanel-*.service || "$3" == lpanel-*.timer ||
                         "$3" == lpanel-phpmyadmin-exchange.socket ) ]]
+      if [[ "$3" == lpanel-panel-firewall.service ]]; then
+        [[ ! -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/$3" ]]
+      fi
       rm -f -- "$uninstall_root/active/$3"
       [[ ! -e "$uninstall_root/reject-stop-$3" ]]
     fi
@@ -255,6 +268,9 @@ STUB
   ln -s ../lpanel-update.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer"
   ln -s ../lpanel-renew.timer "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer"
   ln -s ../lpanel-api.service "$uninstall_root/etc/systemd/system/multi-user.target.wants/lpanel-api.service"
+  mkdir "$uninstall_root/etc/systemd/system/sysinit.target.requires"
+  ln -s ../lpanel-panel-firewall.service \
+    "$uninstall_root/etc/systemd/system/sysinit.target.requires/lpanel-panel-firewall.service"
   ln -s /etc/systemd/system/lpanel-cloudflare-ips.timer \
     "$uninstall_root/run/systemd/system/local.target.wants/lpanel-cloudflare-ips.timer"
   ln -s /opt/lpanel/current/scripts/lpanel-update "$uninstall_root/usr/local/sbin/lpanel-update"
@@ -303,6 +319,7 @@ assert_removed() {
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-update.timer" &&
      ! -L "$uninstall_root/etc/systemd/system/timers.target.wants/lpanel-renew.timer" &&
      ! -L "$uninstall_root/etc/systemd/system/multi-user.target.wants/lpanel-api.service" &&
+     ! -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/lpanel-panel-firewall.service" &&
      ! -L "$uninstall_root/run/systemd/system/local.target.wants/lpanel-cloudflare-ips.timer" &&
      ! -e "$uninstall_root/etc/nginx/lpanel/nginx-probe.conf" &&
      ! -e "$uninstall_root/etc/nginx/conf.d/lpanel-uninstall-probe.conf" &&
@@ -364,14 +381,24 @@ touch "$deploy/50-lpanel-render" "$deploy/admin-hook"
 touch "$api_dropins/40-lpanel-legacy-api.conf"
 mkdir -p "$release/bin" "$release/packaging/systemd/panel"
 touch "$release/packaging/systemd/panel/lpanel-phpmyadmin-cleanup.timer" "$uninstall_root/temporary-logins"
+cp "$repo/packaging/systemd/panel/lpanel-agent.service" "$release/packaging/systemd/panel/"
+mkdir "$uninstall_root/var/lib/lpanel-agent/firewall"
+touch "$uninstall_root/var/lib/lpanel-agent/firewall/rollback.json" \
+  "$uninstall_root/active/lpanel-panel-firewall.service"
 cat >"$release/bin/lpanel-agent" <<'STUB'
 #!/usr/bin/env bash
 set -eu
-[[ "$*" == revoke-phpmyadmin-logins && "$LPANEL_ROOT" == "$uninstall_root" ]]
+[[ "$LPANEL_ROOT" == "$uninstall_root" ]]
 [[ ! -e "$uninstall_root/active/lpanel-phpmyadmin-exchange.socket" &&
    ! -e "$uninstall_root/active/lpanel-api.service" &&
    ! -e "$uninstall_root/active/lpanel-agent.service" ]]
-rm -f "$uninstall_root/temporary-logins"
+case "$*" in
+  remove-firewall)
+    [[ -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/lpanel-panel-firewall.service" ]]
+    touch "$uninstall_root/firewall-retired" ;;
+  revoke-phpmyadmin-logins) rm -f "$uninstall_root/temporary-logins" ;;
+  *) exit 1 ;;
+esac
 STUB
 chmod +x "$release/bin/lpanel-agent"
 (cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh") >"$test_tmp/default.log"
@@ -388,6 +415,7 @@ cmp "$test_tmp/original-renewal" "$renewal/malformed.conf"
 [[ -f "$uninstall_root/etc/letsencrypt/live/panel.example.test/fullchain.pem" ]]
 [[ ! -e "$uninstall_root/pma-mounted" && ! -e "$uninstall_root/etc/php/8.3/fpm/pool.d/lpanel-pma.conf" ]]
 [[ ! -e "$uninstall_root/temporary-logins" ]]
+[[ -f "$uninstall_root/firewall-retired" ]]
 grep -Fxq -- '-t' "$uninstall_root/php.calls"
 grep -Fxq 'reload -- php8.3-fpm.service' "$uninstall_root/systemctl.calls"
 [[ -f "$uninstall_root/home/alice/index.php" &&

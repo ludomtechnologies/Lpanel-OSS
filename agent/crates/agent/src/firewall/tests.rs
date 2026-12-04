@@ -1,0 +1,945 @@
+use std::{os::unix::process::ExitStatusExt, process::Output};
+
+use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth};
+
+use super::*;
+
+const NOW: u64 = 2_000;
+
+fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+    Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+fn access() -> FirewallAccess {
+    FirewallAccess {
+        client_ip: "192.0.2.7".parse().unwrap(),
+        ingress_ip: "2001:db8:1::a".parse().unwrap(),
+    }
+}
+
+fn policy() -> FirewallPolicy {
+    FirewallPolicy {
+        enabled: true,
+        allow: vec!["198.51.100.16/28".into(), "2001:db8:3::/48".into()],
+        deny: vec!["192.0.2.0/24".into(), "2001:db8::/32".into()],
+        ..FirewallPolicy::default()
+    }
+}
+
+fn preview() -> State {
+    State {
+        pending: Some(Pending {
+            config: Configuration {
+                policy: policy(),
+                access: Some(access()),
+                ..Configuration::default()
+            },
+            expires_at: NOW + 90,
+        }),
+        revision: 1,
+        ..State::default()
+    }
+}
+
+fn verified(rules: &rules::Rules) -> [io::Result<Output>; 3] {
+    [
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, &rules.marker, "")),
+    ]
+}
+
+fn ops(fs: FsRoot, runner: FakeRunner) -> Operations {
+    Operations::new(fs, std::sync::Arc::new(runner), RecoveryHealth::default())
+}
+
+fn load(fs: &FsRoot) -> Option<State> {
+    Journal::load(fs).unwrap().1
+}
+
+fn persist(fs: &FsRoot, state: &State) -> Journal {
+    let (mut journal, _) = Journal::load(fs).unwrap();
+    journal.begin(fs, state, Status::Applying).unwrap();
+    journal.commit(fs, state).unwrap();
+    journal
+}
+
+#[test]
+fn rules_render_independent_ipv4_and_ipv6_lists_and_timed_preview() {
+    let mut state = preview();
+    state.bans = vec![
+        Ban {
+            ip: "203.0.113.11".parse().unwrap(),
+            source: Source::Ssh,
+            expires_at: NOW + 42,
+        },
+        Ban {
+            ip: "2001:db8:2::10".parse().unwrap(),
+            source: Source::Postfix,
+            expires_at: NOW,
+        },
+    ];
+    let rendered = rules::render(&state, NOW, Some(90));
+    let batch = rendered.batch;
+    assert!(
+        batch.starts_with("add table inet lpanel_firewall\ndelete table inet lpanel_firewall\n")
+    );
+    assert!(batch.contains("ipv4 timeout 90s, ipv6 timeout 90s"));
+    assert!(batch.contains("meta nfproto @preview_lease jump preview\n    jump confirmed"));
+    assert!(batch.contains("203.0.113.11 timeout 42s"));
+    assert!(!batch.contains("2001:db8:2::10"));
+    assert!(batch.contains("elements = { 2001:db8:3::/48 }"));
+    assert!(batch.contains("elements = { 192.0.2.0/24 }"));
+    let chain = batch.split("chain preview").nth(1).unwrap();
+    assert!(chain.starts_with(" {\n    ip saddr @preview_deny4 drop\n"));
+    for exception in [
+        "iifname",
+        "ct direction reply",
+        "meta l4proto",
+        "udp sport",
+        "ip saddr 192.0.2.7 tcp dport { 80, 443 } accept",
+        "ip6 saddr 2001:db8:1::a tcp dport { 80, 443 } accept",
+        "@preview_allow4 accept",
+    ] {
+        assert!(chain.find("@preview_deny6 drop").unwrap() < chain.find(exception).unwrap());
+    }
+    assert!(
+        chain.contains(
+            "tcp dport { 22, 25, 80, 110, 143, 443, 465, 587, 993, 995 } accept\n    drop"
+        )
+    );
+    assert!(batch.contains("chain confirmed {\n    accept\n  }"));
+    assert!(!batch.contains("flush ruleset"));
+}
+
+#[test]
+fn admin_exception_follows_denies_and_covers_only_panel_ports() {
+    for address in ["192.0.2.7", "2001:db8::7"] {
+        let ip = address.parse::<IpAddr>().unwrap();
+        let access = FirewallAccess {
+            client_ip: ip,
+            ingress_ip: ip,
+        };
+        let state = State {
+            config: Configuration {
+                access: Some(access),
+                policy: policy(),
+                ..Configuration::default()
+            },
+            ..State::default()
+        };
+        let batch = rules::render(&state, NOW, None).batch;
+        let chain = batch.split_once("chain confirmed {").unwrap().1;
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        let suffix = if ip.is_ipv4() { 4 } else { 6 };
+        let exception = format!("{family} saddr {ip} tcp dport {{ 80, 443 }} accept");
+        let deny = format!("{family} saddr @confirmed_deny{suffix} drop");
+        assert_eq!(chain.matches(&format!("{family} saddr {ip} ")).count(), 1);
+        assert!(chain.find(&deny).unwrap() < chain.find(&exception).unwrap());
+        assert!(chain.find(&deny).unwrap() < chain.find("tcp dport { 22, 25,").unwrap());
+    }
+}
+
+#[test]
+fn proxied_policy_protects_http_on_all_trusted_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let parent = fs.system_path("/etc/nginx/conf.d");
+    std::fs::create_dir_all(parent).unwrap();
+    std::fs::write(
+        fs.system_path(NGINX_REAL_IP),
+        "set_real_ip_from 198.51.100.0/24;\nset_real_ip_from 2001:db8:1::/48;\n",
+    )
+    .unwrap();
+    let config = Configuration::new(
+        &fs,
+        FirewallPolicy {
+            tcp_ports: [22, 443, 993].into(),
+            ..policy()
+        },
+        access(),
+    );
+    assert_eq!(config.proxy_networks.len(), 2);
+    let state = State {
+        config,
+        ..State::default()
+    };
+    let batch = rules::render(&state, NOW, None).batch;
+    let chain = batch.split("chain confirmed").nth(1).unwrap();
+    assert!(batch.contains("elements = { 198.51.100.0/24 }"));
+    let proxy = "ip saddr @confirmed_proxies4 tcp dport { 443 } accept";
+    assert!(chain.find("@confirmed_deny4 drop").unwrap() < chain.find(proxy).unwrap());
+    assert!(chain.contains("ip6 saddr @confirmed_proxies6 tcp dport { 443 } accept"));
+    assert!(!chain.contains("saddr 2001:db8:1::a"));
+
+    let direct = FirewallAccess {
+        ingress_ip: access().client_ip,
+        ..access()
+    };
+    assert!(
+        Configuration::new(&fs, policy(), direct)
+            .proxy_networks
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn proxy_refresh_waits_for_nginx_and_replaces_both_address_families() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let conf = fs.system_path(NGINX_REAL_IP);
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    let old_ranges = "set_real_ip_from 198.51.100.0/24;\nset_real_ip_from 2001:db8:1::/48;\n";
+    let new_ranges = "set_real_ip_from 203.0.113.0/24;\nset_real_ip_from 2001:db8:2::/48;\n";
+    std::fs::write(&conf, old_ranges).unwrap();
+    let config = Configuration {
+        cloudflare: false, // Legacy records only carry the ranges.
+        ..Configuration::new(&fs, policy(), access())
+    };
+    let old = State {
+        config: config.clone(),
+        pending: Some(Pending {
+            config,
+            expires_at: NOW + 90,
+        }),
+        ..State::default()
+    };
+    let mut refreshed = confirmed(old.clone());
+    refreshed.config.cloudflare = true;
+    refreshed.config.proxy_networks = vec!["203.0.113.0/24".into(), "2001:db8:2::/48".into()];
+    let applied = rules::render(&refreshed, NOW, None);
+    let mut no_ranges = refreshed.clone();
+    no_ranges.config.proxy_networks.clear();
+    let empty = rules::render(&no_ranges, NOW, None);
+    let runner = std::sync::Arc::new(FakeRunner::new(
+        verified(&applied)
+            .into_iter()
+            .chain(verified(&empty))
+            .chain(verified(&applied)),
+    ));
+    let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
+    let mut fw = Firewall {
+        state: Some(old),
+        preview_deadline: Some(Instant::now() + PREVIEW),
+        ..Firewall::default()
+    };
+
+    let lock = fs.lock_configuration().unwrap();
+    std::fs::write(&conf, new_ranges).unwrap();
+    fw.sync_proxies(&ops, NOW).await.unwrap();
+    assert!(runner.calls().is_empty());
+    std::fs::write(&conf, old_ranges).unwrap();
+    drop(lock);
+    fw.sync_proxies(&ops, NOW).await.unwrap();
+    assert!(runner.calls().is_empty());
+
+    std::fs::write(&conf, new_ranges).unwrap();
+    fw.sync_proxies(&ops, NOW).await.unwrap();
+    assert_eq!(
+        runner.calls()[1].stdin_bytes(),
+        Some(applied.batch.as_bytes())
+    );
+    assert!(!applied.batch.contains("198.51.100.0/24"));
+    assert!(!applied.batch.contains("2001:db8:1::"));
+    assert!(applied.batch.contains("203.0.113.0/24"));
+    assert!(applied.batch.contains("2001:db8:2::/48"));
+    let record = load(&fs).unwrap();
+    assert_eq!(
+        record.config.proxy_networks,
+        refreshed.config.proxy_networks
+    );
+    assert!(record.pending.is_none());
+    assert_eq!(record.revision, 1);
+
+    std::fs::remove_file(&conf).unwrap();
+    fw.sync_proxies(&ops, NOW).await.unwrap();
+    let persisted = load(&fs).unwrap();
+    assert!(persisted.config.proxy_networks.is_empty());
+    assert!(persisted.config.uses_cloudflare());
+    assert!(!empty.batch.contains("saddr 2001:db8:1::a"));
+    fw.state = Some(persisted);
+    std::fs::write(&conf, new_ranges).unwrap();
+    fw.sync_proxies(&ops, NOW).await.unwrap();
+    assert_eq!(
+        runner.calls()[7].stdin_bytes(),
+        Some(applied.batch.as_bytes())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmation_at_the_deadline_cannot_commit_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let pending = preview();
+    let runner = FakeRunner::new([Ok(output(0, "", ""))]);
+    let ops = ops(fs.clone(), runner);
+    let tick = Instant::now();
+    let mut fw = Firewall {
+        state: Some(pending.clone()),
+        preview_deadline: Some(tick),
+        ..Firewall::default()
+    };
+    let mut journal = Journal::default();
+    journal.begin(&fs, &pending, Status::Previewing).unwrap();
+    assert!(
+        fw.handle(
+            &ops,
+            Request::Decide(1, access(), true),
+            NOW,
+            tick,
+            tick + PREVIEW
+        )
+        .await
+        .is_err()
+    );
+    let record = load(&fs).unwrap();
+    assert!(record.pending.is_none());
+    assert!(!record.config.policy.enabled);
+}
+
+#[tokio::test]
+async fn removal_checks_that_the_managed_table_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let state = State {
+        config: Configuration {
+            policy: policy(),
+            ..Configuration::default()
+        },
+        ..State::default()
+    };
+    persist(&fs, &state);
+    for table in ["lpanel_firewall", "unrelated"] {
+        let restored = rules::render(&state, NOW, None);
+        let runner = FakeRunner::new(
+            [
+                Ok(output(0, "", "")),
+                Ok(output(0, "", "")),
+                Ok(output(0, &format!("table inet {table}\n"), "")),
+            ]
+            .into_iter()
+            .chain(verified(&restored)),
+        );
+        assert_eq!(
+            remove(&fs, &runner, true).await.is_ok(),
+            table == "unrelated"
+        );
+        let calls = runner.calls();
+        if table == "unrelated" {
+            assert_eq!(calls.len(), 3);
+        } else {
+            assert_eq!(calls.len(), 6);
+            assert_eq!(calls[4].stdin_bytes(), Some(restored.batch.as_bytes()));
+            assert!(load(&fs).unwrap().config.policy.enabled);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchdog_rolls_back_and_rejects_a_stale_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let pending = preview();
+    let restored = State {
+        revision: 2,
+        ..State::default()
+    };
+    let runner = FakeRunner::new(
+        verified(&rules::render(&pending, NOW, Some(90)))
+            .into_iter()
+            .chain(verified(&rules::render(&restored, NOW + 90, None))),
+    );
+    let ops = ops(fs.clone(), runner);
+    let mut fw = Firewall::default();
+    let tick = Instant::now();
+    fw.settle(&ops, NOW, tick).await.unwrap();
+    fw.handle(
+        &ops,
+        Request::Stage(policy(), 0, access()),
+        NOW,
+        tick,
+        tick + PREVIEW,
+    )
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_secs(89)).await;
+    fw.settle(&ops, NOW + 89, Instant::now()).await.unwrap();
+    assert!(fw.state.as_ref().unwrap().pending.is_some());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    fw.settle(&ops, NOW + 90, Instant::now()).await.unwrap();
+    assert_eq!(load(&fs).unwrap().revision, 2);
+    assert!(!fw.state.as_ref().unwrap().config.policy.enabled);
+    assert!(matches!(
+        fw.handle(
+            &ops,
+            Request::Decide(1, access(), true),
+            NOW + 90,
+            Instant::now(),
+            Instant::now() + PREVIEW,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Conflict
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn preview_only_port_is_filtered_on_cancel_and_lease_expiry() {
+    for timeout in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(dir.path()).unwrap();
+        let mut pending = preview();
+        pending.config = Configuration {
+            policy: FirewallPolicy {
+                tcp_ports: [443].into(),
+                ..policy()
+            },
+            access: Some(access()),
+            ..Configuration::default()
+        };
+        pending.pending.as_mut().unwrap().config.policy.tcp_ports = [443, 8443].into();
+        let preview_rules = rules::render(&pending, NOW, Some(90));
+        let preview_chain = preview_rules.batch.split("chain preview {").nth(1).unwrap();
+        assert!(preview_chain.contains("tcp dport { 443, 8443 } accept"));
+        let after_lease = preview_rules
+            .batch
+            .split("chain confirmed {")
+            .nth(1)
+            .unwrap();
+        let (confirmed_chain, input) = after_lease.split_once("chain input {").unwrap();
+        assert!(confirmed_chain.contains("tcp dport { 443 } accept\n    drop"));
+        assert!(!confirmed_chain.contains("8443"));
+        assert_eq!(confirmed_chain.matches("ct state").count(), 1);
+        assert!(confirmed_chain.contains("ct direction reply ct state established,related accept"));
+        assert!(!input.contains("ct state"));
+        assert!(input.contains("meta nfproto @preview_lease jump preview\n    jump confirmed"));
+
+        let restored = confirmed(pending.clone());
+        let applied = rules::render(&restored, NOW, None);
+        let runner = std::sync::Arc::new(FakeRunner::new(verified(&applied)));
+        let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
+        let tick = Instant::now();
+        let mut fw = Firewall {
+            state: Some(pending),
+            preview_deadline: Some(tick + PREVIEW),
+            ..Firewall::default()
+        };
+        if timeout {
+            fw.settle(&ops, NOW + 90, tick + PREVIEW).await.unwrap();
+        } else {
+            fw.handle(
+                &ops,
+                Request::Decide(1, access(), false),
+                NOW,
+                tick,
+                tick + PREVIEW,
+            )
+            .await
+            .unwrap();
+        }
+        let commands = runner.calls();
+        assert_eq!(commands[1].stdin_bytes(), Some(applied.batch.as_bytes()));
+        assert!(!applied.batch.contains("8443"));
+        assert!(!applied.batch.contains("preview_lease"));
+        assert_eq!(applied.batch.matches("ct state").count(), 1);
+        assert!(
+            applied
+                .batch
+                .contains("ct direction reply ct state established,related accept")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn boot_installs_only_the_confirmed_policy_and_keeps_unexpired_bans() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let mut old = preview();
+    old.config = Configuration {
+        policy: policy(),
+        access: Some(access()),
+        ..Configuration::default()
+    };
+    old.bans.push(Ban {
+        ip: "203.0.113.9".parse().unwrap(),
+        source: Source::Panel,
+        expires_at: NOW + 100,
+    });
+    old.bans.push(Ban {
+        ip: "203.0.113.10".parse().unwrap(),
+        source: Source::Ssh,
+        expires_at: NOW + 3,
+    });
+    let mut journal = persist(&fs, &confirmed(old.clone()));
+    journal.begin(&fs, &old, Status::Previewing).unwrap();
+    let mut restored = confirmed(old);
+    restored.bans.pop();
+    let rendered = rules::render(&restored, NOW + 4, None);
+    let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
+    restore_at_boot(&fs, &runner, NOW + 4).await.unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].stdin_bytes(), Some(rendered.batch.as_bytes()));
+    assert_eq!(calls[1].stdin_bytes(), Some(rendered.batch.as_bytes()));
+    assert!(!rendered.batch.contains("preview_lease"));
+    let record = load(&fs).unwrap();
+    assert!(record.pending.is_none());
+    assert_eq!(record.bans.len(), 2); // Expired bans are omitted from the boot rules.
+    assert_eq!(record.bans[0].expires_at, NOW + 100);
+}
+
+#[tokio::test]
+async fn boot_leaves_previous_rules_in_place_when_the_atomic_batch_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let mut state = State::default();
+    state.config.policy = FirewallPolicy {
+        enabled: true,
+        tcp_ports: [80, 443, 2222].into(),
+        ..FirewallPolicy::default()
+    };
+    persist(&fs, &state);
+    let runner = FakeRunner::new([
+        Ok(output(0, "", "")),
+        Ok(output(1, "", "transaction rejected")),
+    ]);
+    assert!(restore_at_boot(&fs, &runner, NOW).await.is_err());
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args, ["--check", "--file", "-"]);
+    assert_eq!(calls[1].args, ["--file", "-"]);
+    assert_eq!(calls[0].stdin_bytes(), calls[1].stdin_bytes());
+    let batch = std::str::from_utf8(calls[1].stdin_bytes().unwrap()).unwrap();
+    assert!(batch.contains("tcp dport { 80, 443, 2222 } accept\n    drop"));
+    assert!(!batch.contains("flush"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reports_failed_boot_restore_and_retries_the_highest_committed_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    std::fs::create_dir(fs.system_path("/run")).unwrap();
+    std::fs::write(fs.system_path(BOOT_RESTORE_FAILURE), b"").unwrap();
+    persist(&fs, &State::default());
+    let mut state = State::default();
+    state.config.policy = FirewallPolicy {
+        enabled: true,
+        brute_force: false,
+        tcp_ports: [80, 443, 2222].into(),
+        ..FirewallPolicy::default()
+    };
+    let mut journal = persist(&fs, &state);
+    journal.begin(&fs, &preview(), Status::Previewing).unwrap();
+    let rendered = rules::render(&state, NOW, None);
+    let runner = std::sync::Arc::new(FakeRunner::new(
+        [
+            Ok(output(1, "", "table missing")),
+            Ok(output(0, "", "")),
+            Ok(output(1, "", "transaction rejected")),
+            Ok(output(1, "", "table missing")),
+        ]
+        .into_iter()
+        .chain(verified(&rendered)),
+    ));
+    let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
+    let watchdog = watch(&ops);
+    tokio::pin!(watchdog);
+    tokio::select! {
+        _ = &mut watchdog => panic!("watchdog exited"),
+        () = tokio::time::sleep(Duration::from_millis(1500)) => {}
+    }
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 7);
+    for index in [2, 5] {
+        assert_eq!(calls[index].args, ["--file", "-"]);
+        assert_eq!(calls[index].stdin_bytes(), Some(rendered.batch.as_bytes()));
+    }
+    let response = crate::dispatch_with_context(
+        br#"{"id":"boot-health","op":"system.info","params":{}}"#,
+        Instant::now() + Duration::from_secs(10),
+        &ops,
+    )
+    .await;
+    let response = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        response["result"]["health"],
+        json!({
+            "status": "degraded",
+            "recovery_errors": [{"service": "lpanel-panel-firewall.service", "message": "firewall boot restore failed"}],
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unverified_apply_restores_the_previous_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let runner = FakeRunner::new(
+        [
+            Ok(output(0, "", "")),
+            Ok(output(0, "", "")),
+            Ok(output(0, "wrong generation", "")),
+        ]
+        .into_iter()
+        .chain(verified(&rules::render(&State::default(), NOW, None))),
+    );
+    let ops = ops(fs.clone(), runner);
+    let mut fw = Firewall::default();
+    let tick = Instant::now();
+    fw.settle(&ops, NOW, tick).await.unwrap();
+    assert!(matches!(
+        fw.handle(
+            &ops,
+            Request::Stage(policy(), 0, access()),
+            NOW,
+            tick,
+            tick + PREVIEW
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::CommandFailed
+    ));
+    assert!(!fw.recovering);
+    assert!(!load(&fs).unwrap().config.policy.enabled);
+    assert!(fw.state.as_ref().unwrap().pending.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_commit_write_failure_preserves_the_previous_generation_after_restart() {
+    use crate::fs_root::AtomicWriteStep;
+
+    for step in [
+        AtomicWriteStep::Write,
+        AtomicWriteStep::SyncFile,
+        AtomicWriteStep::SyncBackup,
+        AtomicWriteStep::Rename,
+        AtomicWriteStep::SyncDirectory,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(dir.path()).unwrap();
+        let mut pending = preview();
+        pending.config.policy.enabled = true;
+        pending.config.policy.tcp_ports = [22, 443].into();
+        let previous = State {
+            config: pending.config.clone(),
+            ..State::default()
+        };
+        let mut journal = persist(&fs, &previous);
+        journal.begin(&fs, &pending, Status::Previewing).unwrap();
+        let candidate = State {
+            config: pending.pending.as_ref().unwrap().config.clone(),
+            revision: 2,
+            ..previous.clone()
+        };
+        let runner = FakeRunner::new(
+            verified(&rules::render(&candidate, NOW, None))
+                .into_iter()
+                .chain([Ok(output(1, "", "could not validate during live rollback"))]),
+        );
+        let ops = ops(fs.clone(), runner);
+        let tick = Instant::now();
+        let mut fw = Firewall {
+            state: Some(pending),
+            journal,
+            preview_deadline: Some(tick + PREVIEW),
+            ..Firewall::default()
+        };
+        fs.fail_next_atomic_replacement(step);
+        let error = fw
+            .handle(
+                &ops,
+                Request::Decide(1, access(), true),
+                NOW,
+                tick,
+                tick + PREVIEW,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Internal), "{step:?}");
+        assert!(fw.recovering, "{step:?}");
+
+        let restarted = FsRoot::new(dir.path()).unwrap();
+        assert_eq!(
+            load(&restarted).unwrap().config.policy.tcp_ports,
+            [22, 443].into(),
+            "{step:?}"
+        );
+        let restored = rules::render(&previous, NOW, None);
+        let runner = FakeRunner::new(verified(&restored));
+        restore_at_boot(&restarted, &runner, NOW).await.unwrap();
+        assert_eq!(
+            runner.calls()[1].stdin_bytes(),
+            Some(restored.batch.as_bytes()),
+            "{step:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn boot_keeps_the_highest_committed_generation_over_stale_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    persist(&fs, &State::default());
+    let mut state = confirmed(preview());
+    state.config.policy = policy();
+    let mut journal = persist(&fs, &state);
+    journal.begin(&fs, &preview(), Status::Previewing).unwrap();
+
+    // An old applying guard must not take precedence over generation records.
+    std::fs::write(
+        fs.system_path("/var/lib/lpanel-agent/firewall/commit-guard.json"),
+        b"stale",
+    )
+    .unwrap();
+    let rendered = rules::render(&state, NOW, None);
+    let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
+    restore_at_boot(&fs, &runner, NOW).await.unwrap();
+    assert_eq!(
+        runner.calls()[1].stdin_bytes(),
+        Some(rendered.batch.as_bytes())
+    );
+    let runner = FakeRunner::new([Ok(output(0, &rendered.marker, ""))]);
+    let ops = ops(fs, runner);
+    let mut fw = Firewall::default();
+    fw.settle(&ops, NOW, Instant::now()).await.unwrap();
+    assert!(fw.state.unwrap().config.policy.enabled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_policy_bans_at_threshold_and_unban_resets_the_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    let mut confirmed = preview();
+    confirmed.config = confirmed.pending.take().unwrap().config;
+    confirmed.revision = 2;
+    let mut banned = confirmed.clone();
+    let ip = "203.0.113.7".parse().unwrap();
+    banned.bans.push(Ban {
+        ip,
+        source: Source::Ssh,
+        expires_at: NOW + BAN_SECONDS,
+    });
+    let runner = FakeRunner::new(
+        verified(&rules::render(&preview(), NOW, Some(90)))
+            .into_iter()
+            .chain(verified(&rules::render(&confirmed, NOW, None)))
+            .chain(verified(&rules::render(&banned, NOW, None)))
+            .chain(verified(&rules::render(&confirmed, NOW, None))),
+    );
+    let ops = ops(fs.clone(), runner);
+    let mut fw = Firewall::default();
+    let tick = Instant::now();
+    fw.settle(&ops, NOW, tick).await.unwrap();
+    fw.handle(
+        &ops,
+        Request::Stage(policy(), 0, access()),
+        NOW,
+        tick,
+        tick + PREVIEW,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fw.handle(
+            &ops,
+            Request::Decide(
+                1,
+                FirewallAccess {
+                    client_ip: ip,
+                    ..access()
+                },
+                true
+            ),
+            NOW,
+            tick,
+            tick + PREVIEW,
+        )
+        .await
+        .is_err()
+    );
+    fw.handle(
+        &ops,
+        Request::Decide(1, access(), true),
+        NOW,
+        tick,
+        tick + PREVIEW,
+    )
+    .await
+    .unwrap();
+    for address in [
+        access().client_ip,
+        access().ingress_ip,
+        "198.51.100.17".parse().unwrap(),
+    ] {
+        fw.observe(
+            &ops,
+            (0..10)
+                .map(|_| Event {
+                    ip: address,
+                    source: Source::Panel,
+                    count: 1,
+                })
+                .collect(),
+            NOW,
+            tick,
+        )
+        .await
+        .unwrap();
+    }
+    fw.observe(
+        &ops,
+        (0..5)
+            .map(|_| Event {
+                ip,
+                source: Source::Ssh,
+                count: 1,
+            })
+            .collect(),
+        NOW,
+        tick,
+    )
+    .await
+    .unwrap();
+    assert!(fw.state.as_ref().unwrap().bans.is_empty());
+    fw.observe(
+        &ops,
+        vec![Event {
+            ip,
+            source: Source::Ssh,
+            count: 1,
+        }],
+        NOW,
+        tick,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fw.state.as_ref().unwrap().bans[0].ip, ip);
+    fw.handle(&ops, Request::Unban(ip), NOW, tick, tick + PREVIEW)
+        .await
+        .unwrap();
+    assert!(fw.state.as_ref().unwrap().bans.is_empty());
+}
+
+#[test]
+fn authentication_log_fixtures_only_use_addresses_from_trusted_records() {
+    let file = include_str!("fixtures/auth.jsonl");
+    let actual = file
+        .lines()
+        .filter_map(|line| logs::parse(line.as_bytes()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            ("192.0.2.1", Source::Ssh, 1),
+            ("2001:db8::1", Source::Ssh, 1),
+            ("192.0.2.2", Source::Postfix, 1),
+            ("2001:db8::3", Source::Dovecot, 2),
+            ("192.0.2.3", Source::Dovecot, 1),
+            ("192.0.2.4", Source::Nginx, 1),
+            ("192.0.2.5", Source::Panel, 1),
+        ]
+        .map(|(ip, source, count)| Event {
+            ip: ip.parse().unwrap(),
+            source,
+            count,
+        })
+    );
+}
+
+#[tokio::test]
+async fn journal_pages_resume_from_the_last_complete_record_in_a_busy_interval() {
+    use crate::command::MAX_CAPTURE_BYTES;
+
+    let fixture = include_str!("fixtures/auth.jsonl")
+        .lines()
+        .collect::<Vec<_>>();
+    let record = |number: usize, fixture_index| {
+        let mut event: Value = serde_json::from_str(fixture[fixture_index]).unwrap();
+        event["__CURSOR"] = json!(format!("cursor-{number}"));
+        event["__REALTIME_TIMESTAMP"] = json!((NOW * 1_000_000).to_string());
+        format!("{event}\n")
+    };
+    let burst = (0..512).map(|number| record(number, 0)).collect::<String>();
+    let capped = &burst[..MAX_CAPTURE_BYTES];
+    assert!(!capped.ends_with('\n'));
+    let consumed = capped.lines().count() - 1;
+    assert!(consumed > 128);
+    let last_seen = consumed - 1;
+    // Resume in the same microsecond. The previous cursor is still present,
+    // followed by the partial record from page one and a second service.
+    let mail = record(consumed + 1, 2);
+    let next_page = format!("{}{}{mail}", record(last_seen, 0), record(consumed, 1));
+    let mut truncated = output(0, capped, "");
+    truncated.status = std::process::ExitStatus::from_raw(nix::libc::SIGKILL);
+    let runner = FakeRunner::new([
+        Ok(truncated),
+        Ok(output(1, &next_page, "journal read failed")),
+        Ok(output(0, &next_page, "")),
+        Ok(output(0, &mail, "")),
+    ]);
+    let mut logs = logs::Logs::new(NOW);
+    let (events, full) = logs.poll(&runner, NOW).await;
+    assert!(full);
+    assert_eq!(events.len(), consumed);
+    assert!(events.iter().all(|event| event.source == Source::Ssh));
+    assert_eq!(logs.poll(&runner, NOW).await, (Vec::new(), false));
+    assert_eq!(
+        logs.poll(&runner, NOW).await,
+        (
+            vec![
+                logs::parse(fixture[1].as_bytes()).unwrap(),
+                logs::parse(fixture[2].as_bytes()).unwrap()
+            ],
+            false
+        ),
+    );
+    assert_eq!(logs.poll(&runner, NOW).await, (Vec::new(), false));
+
+    let calls = runner.calls();
+    assert!(calls[0].args.iter().any(|arg| arg == "--lines=all"));
+    assert_eq!(calls[0].args.last().unwrap(), "--since=@2000");
+    let resume = format!("--cursor=cursor-{last_seen}");
+    for call in &calls[1..3] {
+        assert_eq!(call.args.last().unwrap().to_str(), Some(resume.as_str()));
+    }
+    let final_cursor = format!("--cursor=cursor-{}", consumed + 1);
+    assert_eq!(
+        calls[3].args.last().unwrap().to_str(),
+        Some(final_cursor.as_str())
+    );
+}
+
+#[test]
+fn full_tracker_evicts_the_least_recently_seen_and_counts_dovecot_attempts() {
+    use std::net::Ipv4Addr;
+    let mut tracker = Attempts::default();
+    let tick = Instant::now();
+    let event = |ip, count| Event {
+        ip,
+        source: Source::Dovecot,
+        count,
+    };
+    let oldest = "203.0.113.1".parse().unwrap();
+    let refreshed = "203.0.113.2".parse().unwrap();
+    assert!(!tracker.record(event(refreshed, 5), tick));
+    assert!(!tracker.record(event(oldest, 7), tick));
+    for index in 0..4094 {
+        let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 0, 0)) + index);
+        assert!(!tracker.record(event(ip.into(), 1), tick));
+    }
+    assert!(!tracker.record(event(refreshed, 1), tick));
+    let newcomer = "203.0.113.3".parse().unwrap();
+    assert!(!tracker.record(event(newcomer, 6), tick));
+    let record = include_str!("fixtures/auth.jsonl").lines().nth(3).unwrap();
+    let mut failure = logs::parse(record.as_bytes()).unwrap();
+    failure.ip = newcomer;
+    assert!(tracker.record(failure, tick));
+    assert!(tracker.record(event(refreshed, 2), tick));
+    assert!(!tracker.record(event(oldest, 1), tick));
+}

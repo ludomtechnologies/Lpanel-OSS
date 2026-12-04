@@ -6,6 +6,7 @@
 #
 # Env:
 #   WEB_DIST     path to a prebuilt web/dist (with panel/ and landing/). If unset, the web app is built here.
+#   CARGO_TARGET_DIR  Cargo output directory, relative to agent/ if it is not absolute.
 #   PYTHON       if set, must match the pinned CPython version or its minor version
 #
 # Output: dist/lpanel-VERSION-linux-ARCH.tar.gz
@@ -54,9 +55,11 @@ rm -rf "$STAGE"; mkdir -p "$STAGE"/{bin,api/wheels,web}
 step() { printf '\n== %s\n' "$*"; }
 
 step "agent + node agent ($TRIPLE)"
-( cd "$ROOT/agent" && cargo build --release --locked --workspace --target "$TRIPLE" )
-install -m 0755 "$ROOT/agent/target/$TRIPLE/release/lpanel-agent" "$STAGE/bin/lpanel-agent"
-install -m 0755 "$ROOT/agent/target/$TRIPLE/release/lpanel-node"  "$STAGE/bin/lpanel-node"
+cargo_target="${CARGO_TARGET_DIR:-target}"
+[[ "$cargo_target" == /* ]] || cargo_target="$ROOT/agent/$cargo_target"
+( cd "$ROOT/agent" && cargo build --release --locked --workspace --target "$TRIPLE" --target-dir "$cargo_target" )
+install -m 0755 "$cargo_target/$TRIPLE/release/lpanel-agent" "$STAGE/bin/lpanel-agent"
+install -m 0755 "$cargo_target/$TRIPLE/release/lpanel-node"  "$STAGE/bin/lpanel-node"
 
 step "uv ($UV_RELEASE)"
 UV_ASSET="uv-$TRIPLE.tar.gz"

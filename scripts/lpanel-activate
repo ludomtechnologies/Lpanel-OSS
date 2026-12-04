@@ -4,6 +4,7 @@
 # lpanel-pending-update-v1
 # lpanel-phpmyadmin-revoke-v1
 # lpanel-maintenance-switch-v1
+# lpanel-panel-firewall-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 #
 #   lpanel-activate [--first-install] [--force] /opt/lpanel/releases/X.Y.Z
@@ -22,6 +23,7 @@ PENDING="$PREFIX/releases/.pending-update"
 ETC=/etc/lpanel
 SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
+SYSTEMD_RUNTIME_DIR=/run/systemd/system
 PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
@@ -150,7 +152,7 @@ if [[ "$ROLE" == panel ]]; then
   script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
-  lock_panel_config "$UPDATE_LOCK" || die "panel configuration cannot be changed"
+  lock_panel_activation "$UPDATE_LOCK" || die "panel configuration cannot be changed"
   # shellcheck source=scripts/lpanel-update-license
   . "$script_dir/lpanel-update-license"
   BACKUP_DIR="$AGENT_STATE/update-backups"
@@ -834,8 +836,8 @@ install_units() (
 )
 
 install_links() {
-  local driver_link="$driver"
-  if [[ "$driver" == "$new" ]]; then driver_link="$PREFIX/current"; fi
+  local driver_link="$recovery_driver"
+  if [[ "$recovery_driver" == "$new" ]]; then driver_link="$PREFIX/current"; fi
   ln -sfn "$driver_link/scripts/lpanel-update"   /usr/local/sbin/lpanel-update || return 1
   ln -sfn "$driver_link/scripts/lpanel-activate" /usr/local/sbin/lpanel-activate || return 1
   if [[ "$ROLE" == panel ]]; then
@@ -857,7 +859,29 @@ else
 fi
 
 start_services() {
-  local name
+  local name directory migrated=0 boot_unit=lpanel-panel-firewall.service
+  if [[ "$ROLE" == panel && -f "$PREFIX/current/packaging/systemd/panel/$boot_unit" ]]; then
+    atomic_link "$(current_dir)" "$PREFIX/firewall-boot" && sync -- "$PREFIX" || return 1
+    systemctl enable "$boot_unit" || return 1
+    if grep -Fxq 'WantedBy=sysinit.target' "$SYSTEMD_DIR/$boot_unit"; then
+      for directory in "$SYSTEMD_DIR" "$SYSTEMD_RUNTIME_DIR"; do
+        if [[ -L "$directory/sysinit.target.requires/$boot_unit" ]]; then
+          [[ -L "$SYSTEMD_DIR/sysinit.target.wants/$boot_unit" ]] && sync -f -- "$SYSTEMD_DIR" &&
+            rm -- "$directory/sysinit.target.requires/$boot_unit" &&
+            sync -- "$directory/sysinit.target.requires" || return 1
+          migrated=1
+        fi
+      done
+      if [[ $migrated -eq 1 ]]; then systemctl daemon-reload || return 1; fi
+    fi
+    if [[ "$(unit_activity "$boot_unit")" != active ]]; then
+      # The startup loader holds the same state lock as the running agent.
+      systemctl stop lpanel-agent || return 1
+    fi
+    if ! systemctl start "$boot_unit"; then
+      log "firewall boot restore failed; the panel agent will retry"
+    fi
+  fi
   systemctl enable "${core_units[@]%.service}" >/dev/null 2>&1 || return 1
   for name in "${core_units[@]}"; do
     if [[ "$name" == lpanel-api.service ]]; then continue; fi
@@ -918,12 +942,13 @@ health_check() {
 }
 
 prune_releases() {
-  local cur prev keep=3 n=0 d
+  local cur prev boot keep=3 n=0 d
   cur="$(current_dir)"; prev="$(previous_dir)"
+  boot="$(readlink -e "$PREFIX/firewall-boot" 2>/dev/null || true)"
   while IFS= read -r d; do
     [[ -z "$d" ]] && continue
     n=$((n + 1))
-    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" ]] && continue
+    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" || "$d" == "$recovery_driver" || "$d" == "$boot" ]] && continue
     if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
   done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
   # keep DB backups from the last 10 switches
@@ -936,19 +961,25 @@ prune_releases() {
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
   local marker_attempted=0 name preserve_units=0 api_held=0 committed=0 ready_pid=""
-  local driver compat_dropin compat_changed=0 links_attempted=0 live=0 recovering=0 deciding=0
+  local driver recovery_driver compat_dropin compat_changed=0 links_attempted=0 live=0 recovering=0 deciding=0
   local -a installed_links=(/usr/local/sbin/lpanel-update /usr/local/sbin/lpanel-activate)
   local previous_link="" previous_attempted=0 rollback_backup="" db_current db_target restore_status=0
   local switched=0 switch_status=0 license_version="" license_release="" db_dirty=0
   local backup_taken=0
   local -a unit_names=() saved_marker=() backup_markers=(last-switch-db last-switch-db-releases)
-  local services_attempted=0
+  local services_attempted=0 retiring_firewall=0
   local -A previous_enablement=() previous_activity=()
   new="$(readlink -f "$new")"
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate"; then driver="$new"; fi
+  recovery_driver="$driver"
+  if [[ "$ROLE" == panel ]] && supports_panel_firewall "$old" && ! supports_panel_firewall "$new"; then
+    retiring_firewall=1
+    # Keep a renderer that understands retirement available for journal recovery.
+    recovery_driver="$old"
+  fi
   if [[ "$ROLE" == panel ]]; then
     compat_dropin="$API_LEGACY_DROPIN"
     installed_links+=(/usr/local/sbin/lpanel-system /usr/local/bin/lpanel)
@@ -1002,6 +1033,12 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       apt-get update -qq 6>&- 8>&- 9>&- \
         && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 6>&- 8>&- 9>&- \
         || die "could not install unzip"
+    fi
+    if supports_panel_firewall "$new" && [[ ! -x /usr/sbin/nft ]]; then
+      log "installing nftables for the panel firewall"
+      apt-get update -qq 6>&- 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables 6>&- 8>&- 9>&- \
+        || die "could not install nftables"
     fi
     if [[ $ROLLBACK -eq 1 ]]; then
       if [[ $RESTORE_DB -eq 1 ]]; then
@@ -1090,12 +1127,23 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     if [[ $db_dirty -eq 1 ]]; then
       restore_activation_db "$dbbak" || die "could not restore the panel database"
     fi
+    if [[ "$ROLE" == panel && $switched -eq 1 ]] &&
+        supports_panel_firewall "$new" && ! supports_panel_firewall "$old"; then
+      if [[ "$(unit_activity lpanel-agent.service)" != stopped ]]; then
+        systemctl stop lpanel-agent && [[ "$(unit_activity lpanel-agent.service)" == stopped ]] ||
+          die "could not stop the candidate firewall agent"
+      fi
+      record_firewall_rollback "$new" "$old" || die "could not journal the panel firewall rollback"
+    fi
     if [[ $switched -eq 1 ]]; then
       if [[ -n "$old" ]]; then
         atomic_link "$old" "$PREFIX/current" || die "could not restore the previous release link"
       else
         rm -f -- "$PREFIX/current" || die "could not remove the failed release link"
       fi
+    fi
+    if [[ "$ROLE" == panel ]] && ! recover_firewall_rollback normal; then
+      die "could not verify panel firewall retirement after rollback"
     fi
     if [[ $previous_attempted -eq 1 ]]; then
       if [[ -n "$previous_link" ]]; then
@@ -1132,6 +1180,13 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     if [[ $api_held -eq 1 ]]; then
       sync -- "$PREFIX" && release_api || die "could not release the API guard after recovery"
+    fi
+    if [[ "$ROLE" == panel ]] && supports_panel_firewall "$old" && panel_firewall_has_state; then
+      if [[ "$(unit_activity lpanel-agent.service)" != stopped ]]; then
+        systemctl stop lpanel-agent && [[ "$(unit_activity lpanel-agent.service)" == stopped ]] ||
+          die "could not stop the panel agent for firewall recovery"
+      fi
+      "$old/bin/lpanel-agent" restore-firewall || die "could not verify the restored panel firewall"
     fi
     restore_unit_activity || die "could not restore the systemd unit activity"
     if [[ -n "$old" && ( "$ROLE" == node || "${previous_activity[lpanel-api.service]:-stopped}" == active ) ]]; then
@@ -1236,6 +1291,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   fi
 
+  if [[ $retiring_firewall -eq 1 ]] &&
+      ! { atomic_link "$old" "$PREFIX/firewall-boot" && sync -- "$PREFIX"; }; then
+    rollback_now
+    return 1
+  fi
   authorize_release_switch "$license_version" "$license_release" "$new" || switch_status=$?
   if [[ $switch_status -ne 0 ]]; then
     rollback_now
@@ -1298,17 +1358,22 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       rollback_now
       return 1
     fi
+    if [[ $retiring_firewall -eq 1 ]] &&
+        ! "$recovery_driver/scripts/lpanel-system" journal-firewall-retirement "$old"; then
+      rollback_now
+      return 1
+    fi
     deciding=1
     preserve_units=1
     # The exit handler reads the journal if the command fails or is interrupted.
-    "$driver/scripts/lpanel-system" commit-activation-nginx ||
+    "$recovery_driver/scripts/lpanel-system" commit-activation-nginx ||
       die "could not finish the nginx commit"
   fi
   committed=1
   deciding=0
   if [[ "$ROLE" == panel ]]; then
     preserve_units=1
-    if ! { "$driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
+    if ! { "$recovery_driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
            systemctl start lpanel-api && health_check "$new_ver" &&
            "$driver/scripts/lpanel-system" check-panel-api "$new_ver" &&
            [[ "$(api_main_pid)" == "$ready_pid" ]]; }; then

@@ -79,6 +79,8 @@ pub struct FsRoot {
     #[cfg(test)]
     protected_directory_sync_failure: Arc<std::sync::Mutex<Option<&'static str>>>,
     #[cfg(test)]
+    atomic_write_failure: Arc<std::sync::Mutex<Option<AtomicWriteStep>>>,
+    #[cfg(test)]
     account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
     #[cfg(test)]
     site_publication: Arc<std::sync::Mutex<Option<site::SitePublicationHook>>>,
@@ -198,6 +200,8 @@ impl FsRoot {
             #[cfg(test)]
             protected_directory_sync_failure: Arc::default(),
             #[cfg(test)]
+            atomic_write_failure: Arc::default(),
+            #[cfg(test)]
             account_database_write: Arc::default(),
             #[cfg(test)]
             site_publication: Arc::default(),
@@ -310,6 +314,38 @@ impl FsRoot {
     ) -> io::Result<()> {
         let path = file_path(path.as_ref())?;
         self.target(&path)?.write_atomic(bytes, mode, owner)
+    }
+
+    pub(crate) fn replace_atomic_with_rollback(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        self.target(path)?.publish_atomic(
+            bytes,
+            mode,
+            owner,
+            |_| Ok(()),
+            true,
+            |_step| {
+                #[cfg(test)]
+                {
+                    let mut failure = self.atomic_write_failure.lock().unwrap();
+                    if *failure == Some(_step) {
+                        *failure = None;
+                        return Err(io::Error::other("injected atomic replacement failure"));
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_atomic_replacement(&self, step: AtomicWriteStep) {
+        *self.atomic_write_failure.lock().unwrap() = Some(step);
     }
 
     pub(crate) fn write_atomic_before_rename(
@@ -1311,6 +1347,15 @@ fn exists_regular_at(directory: &File, name: &OsStr) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicWriteStep {
+    Write,
+    SyncFile,
+    SyncBackup,
+    Rename,
+    SyncDirectory,
+}
+
 struct Target {
     directory: File,
     name: OsString,
@@ -1423,10 +1468,22 @@ impl Target {
 
     fn write_atomic_before_rename(
         &self,
+        content: impl Read,
+        mode: u32,
+        owner: Owner,
+        before_rename: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish_atomic(content, mode, owner, before_rename, false, |_| Ok(()))
+    }
+
+    fn publish_atomic(
+        &self,
         mut content: impl Read,
         mode: u32,
         owner: Owner,
         before_rename: impl FnOnce(&File) -> io::Result<()>,
+        rollback: bool,
+        step: impl Fn(AtomicWriteStep) -> io::Result<()>,
     ) -> io::Result<()> {
         self.exists_regular()?;
         if mode & !0o7777 != 0 {
@@ -1443,13 +1500,42 @@ impl Target {
             .create_new(true)
             .mode(0o600)
             .open(&staged_path)?;
+        step(AtomicWriteStep::Write)?;
         io::copy(&mut content, &mut temporary)?;
         set_attributes(&temporary, mode, owner)?;
+        step(AtomicWriteStep::SyncFile)?;
         temporary.sync_all()?;
         before_rename(&temporary)?;
-        fs::rename(staged_path, self.entry_path())?;
-        staging.close()?;
-        self.directory.sync_all()
+        let entry = self.entry_path();
+        let previous = staging.path().join("previous");
+        if rollback {
+            // Reserve the rollback inode before publishing, including on a full filesystem.
+            fs::hard_link(&entry, &previous)?;
+            step(AtomicWriteStep::SyncBackup)?;
+            File::open(staging.path())?.sync_all()?;
+        }
+        step(AtomicWriteStep::Rename)?;
+        fs::rename(staged_path, &entry)?;
+        if !rollback {
+            staging.close()?;
+            return self.directory.sync_all();
+        }
+        if let Err(error) =
+            step(AtomicWriteStep::SyncDirectory).and_then(|()| self.directory.sync_all())
+        {
+            // The caller retains the earlier commit in its other slot. If the
+            // candidate slot cannot be restored, withdraw it instead.
+            fs::rename(&previous, &entry)
+                .or_else(|_| fs::remove_file(&entry))
+                .and_then(|()| self.directory.sync_all())
+                .map_err(|restore| {
+                    io::Error::other(format!(
+                        "publication failed: {error}; could not persist rollback: {restore}"
+                    ))
+                })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn remove(&self) -> io::Result<()> {

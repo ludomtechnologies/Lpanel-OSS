@@ -134,6 +134,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| io::Error::other(error.message))?;
             return Ok(());
         }
+        Some(action) if action == "remove-firewall" => {
+            lpanel_agent::remove_firewall(&lpanel_agent::fs_root::FsRoot::from_env()?).await?;
+            return Ok(());
+        }
+        Some(action) if action == "retire-firewall" => {
+            lpanel_agent::retire_firewall(&lpanel_agent::fs_root::FsRoot::from_env()?).await?;
+            return Ok(());
+        }
+        Some(action) if action == "restore-firewall" => {
+            lpanel_agent::restore_firewall(&lpanel_agent::fs_root::FsRoot::from_env()?).await?;
+            return Ok(());
+        }
         Some(action) if action == "appinstall-cron" => {
             lpanel_agent::run_appinstall_cron(lpanel_agent::fs_root::FsRoot::from_env()?).await?;
             return Ok(());

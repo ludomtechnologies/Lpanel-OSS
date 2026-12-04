@@ -9,6 +9,7 @@ export const adminSections = [
   { path: '/sites', name: 'sites', meta: { label: 'Sites' }, component: () => import('./views/SitesView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
   { path: '/tools', name: 'tools', meta: { label: 'Tools' }, component: () => import('./views/ToolsView.vue') },
+  { path: '/firewall', name: 'firewall', meta: { label: 'Firewall' }, component: () => import('./views/FirewallView.vue') },
   { path: '/updates', name: 'updates', meta: { label: 'Updates' }, component: () => import('./views/UpdatesView.vue') },
   { path: '/license', name: 'license', meta: { label: 'License' }, component: () => import('./views/LicenseView.vue') },
   { path: '/settings', name: 'settings', meta: { label: 'Settings' }, component: () => import('./views/SettingsView.vue') },

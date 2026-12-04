@@ -1,0 +1,788 @@
+mod logs;
+mod rules;
+mod state;
+
+use std::{
+    io::{self, Read},
+    net::IpAddr,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::{self, FirewallAccess, FirewallPolicy},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::time::{Instant, MissedTickBehavior, timeout_at};
+use zeroize::Zeroizing;
+
+use crate::{
+    command::{Command, CommandRunner},
+    config_txn::{self, ServiceRecoveryError},
+    fs_root::FsRoot,
+    operations::Operations,
+};
+use logs::{Attempts, Event, Source};
+
+use state::{Journal, Status};
+
+const NGINX_REAL_IP: &str = "/etc/nginx/conf.d/lpanel-00-realip.conf";
+const NFT: &str = "/usr/sbin/nft";
+const BOOT_RESTORE_FAILURE: &str = "/run/lpanel-firewall-boot-failed";
+const PREVIEW: Duration = Duration::from_secs(90);
+const BAN_SECONDS: u64 = 15 * 60;
+const MAX_BANS: usize = 1024;
+const POLL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Configuration {
+    policy: FirewallPolicy,
+    access: Option<FirewallAccess>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cloudflare: bool,
+    #[serde(default)]
+    proxy_networks: Vec<String>,
+}
+
+impl Configuration {
+    fn new(fs: &FsRoot, policy: FirewallPolicy, access: FirewallAccess) -> Self {
+        let mut proxy_networks = Vec::new();
+        if access.client_ip != access.ingress_ip {
+            let trusted = trusted_proxies(fs);
+            if trusted
+                .iter()
+                .any(|net| logs::matches_network(access.ingress_ip, net))
+            {
+                proxy_networks = trusted;
+            }
+        }
+        Self {
+            policy,
+            access: Some(access),
+            cloudflare: !proxy_networks.is_empty(),
+            proxy_networks,
+        }
+    }
+
+    fn uses_cloudflare(&self) -> bool {
+        // Records written before the mode was persisted still carry the ranges.
+        self.cloudflare || !self.proxy_networks.is_empty()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    config: Configuration,
+    expires_at: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ban {
+    ip: IpAddr,
+    source: Source,
+    expires_at: u64,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    config: Configuration,
+    pending: Option<Pending>,
+    revision: u32,
+    bans: Vec<Ban>,
+}
+
+impl State {
+    fn status(&self, now: u64) -> Value {
+        json!({
+            "policy": self.config.policy,
+            "revision": self.revision,
+            "protected_ip": self.config.access.map(|access| access.client_ip),
+            "pending": self.pending.as_ref().map(|pending| json!({
+                "policy": pending.config.policy,
+                "protected_ip": pending.config.access.map(|access| access.client_ip),
+                "expires_at": pending.expires_at,
+                "remaining_seconds": pending.expires_at.saturating_sub(now),
+            })),
+            "bans": self.bans.iter().filter(|ban| ban.expires_at > now).collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Firewall {
+    state: Option<State>,
+    journal: Journal,
+    recovering: bool,
+    preview_deadline: Option<Instant>,
+    attempts: Attempts,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Status,
+    Stage,
+    Confirm,
+    Cancel,
+    Unban,
+}
+
+enum Request {
+    Status,
+    Stage(FirewallPolicy, u32, FirewallAccess),
+    Decide(u32, FirewallAccess, bool),
+    Unban(IpAddr),
+}
+
+pub(crate) async fn dispatch(
+    ops: &Operations,
+    action: Action,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let request = match action {
+        Action::Status => {
+            validate::firewall_status_params(params)?;
+            Request::Status
+        }
+        Action::Stage => {
+            let (policy, revision, access) = validate::firewall_change_params(params)?;
+            Request::Stage(policy, revision, access)
+        }
+        Action::Confirm | Action::Cancel => {
+            let (revision, access) = validate::firewall_decision_params(params)?;
+            Request::Decide(revision, access, matches!(action, Action::Confirm))
+        }
+        Action::Unban => Request::Unban(validate::firewall_unban_params(params)?),
+    };
+    let mut firewall = timeout_at(deadline, ops.firewall.lock())
+        .await
+        .map_err(|_| crate::operations::timed_out())?;
+    firewall.settle(ops, unix_time(), Instant::now()).await?;
+    if Instant::now() >= deadline {
+        return Err(crate::operations::timed_out());
+    }
+    firewall
+        .handle(ops, request, unix_time(), Instant::now(), deadline)
+        .await
+}
+
+// Called by the root-owned Cloudflare refresh after nginx has verified the
+// new fragment, while the caller holds the shared configuration lock.
+pub(crate) async fn refresh_proxies(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    validate::firewall_status_params(params)?;
+    let mut firewall = timeout_at(deadline, ops.firewall.lock())
+        .await
+        .map_err(|_| crate::operations::timed_out())?;
+    firewall.settle(ops, unix_time(), Instant::now()).await?;
+    check_deadline(Some(deadline))?;
+    firewall
+        .refresh_proxies(ops, unix_time(), Some(deadline))
+        .await?;
+    Ok(json!({}))
+}
+
+impl Firewall {
+    async fn settle(
+        &mut self,
+        ops: &Operations,
+        now: u64,
+        tick: Instant,
+    ) -> Result<(), ResponseError> {
+        if self.state.is_none() {
+            let (journal, state) = Journal::load(&ops.fs)?;
+            self.journal = journal;
+            self.recovering = state.is_some();
+            self.state = Some(state.unwrap_or_default());
+        }
+        let state = self.state.as_ref().ok_or_else(uninitialized)?;
+        let expired =
+            state.pending.is_some() && self.preview_deadline.is_none_or(|end| end <= tick);
+        if !self.recovering && !expired {
+            return Ok(());
+        }
+        let next = confirmed(state.clone());
+        self.preview_deadline = None;
+        if self.recovering {
+            let rules = rules::render(&next, now, None);
+            if !verify(ops.runner.as_ref(), &rules).await {
+                install(ops.runner.as_ref(), &rules).await?;
+            }
+            self.state = Some(next);
+            self.recovering = false;
+        } else {
+            self.change(ops, next, now, None, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle(
+        &mut self,
+        ops: &Operations,
+        request: Request,
+        now: u64,
+        tick: Instant,
+        deadline: Instant,
+    ) -> Result<Value, ResponseError> {
+        let old = self.state.as_ref().ok_or_else(uninitialized)?;
+        let mut next = old.clone();
+        match request {
+            Request::Status => return Ok(old.status(now)),
+            Request::Stage(policy, revision, access) => {
+                self.require_revision(revision)?;
+                require_no_preview(old)?;
+                let _config_lock = lock_proxy_config(&ops.fs)?;
+                next.pending = Some(Pending {
+                    config: Configuration::new(&ops.fs, policy, access),
+                    expires_at: now + PREVIEW.as_secs(),
+                });
+                next.revision = old.revision.wrapping_add(1);
+                self.change(ops, next, now, Some(tick), Some(deadline))
+                    .await?;
+            }
+            Request::Decide(revision, access, confirm) => {
+                self.require_revision(revision)?;
+                let _config_lock = if confirm {
+                    lock_proxy_config(&ops.fs)?
+                } else {
+                    None
+                };
+                let pending = next
+                    .pending
+                    .take()
+                    .ok_or_else(|| conflict("There is no firewall change to review."))?;
+                if confirm {
+                    if pending
+                        .config
+                        .access
+                        .is_none_or(|origin| origin.client_ip != access.client_ip)
+                    {
+                        return Err(conflict(
+                            "Confirm the change from the same client IP that applied it.",
+                        ));
+                    }
+                    let config = Configuration::new(&ops.fs, pending.config.policy, access);
+                    if config.policy.enabled
+                        && config.proxy_networks != pending.config.proxy_networks
+                    {
+                        return Err(conflict(
+                            "Cloudflare IP ranges changed. Review the firewall again.",
+                        ));
+                    }
+                    next.config = config;
+                    next.bans.retain(|ban| !protected(&next.config, ban.ip));
+                    if !next.config.policy.enabled || !next.config.policy.brute_force {
+                        next.bans.clear();
+                    }
+                }
+                next.revision = old.revision.wrapping_add(1);
+                let deadline = if confirm {
+                    let preview_end = self
+                        .preview_deadline
+                        .ok_or_else(|| conflict("The firewall review period has ended."))?;
+                    deadline.min(preview_end)
+                } else {
+                    deadline
+                };
+                self.change(ops, next, now, None, Some(deadline)).await?;
+            }
+            Request::Unban(ip) => {
+                require_no_preview(old)?;
+                if !next
+                    .bans
+                    .iter()
+                    .any(|ban| ban.ip == ip && ban.expires_at > now)
+                {
+                    return Err(ResponseError::new(
+                        ErrorCode::NotFound,
+                        "Temporary ban not found.",
+                    ));
+                }
+                next.bans.retain(|ban| ban.ip != ip);
+                self.change(ops, next, now, None, Some(deadline)).await?;
+                self.attempts.clear(ip);
+            }
+        }
+        Ok(self.state.as_ref().ok_or_else(uninitialized)?.status(now))
+    }
+
+    fn require_revision(&self, revision: u32) -> Result<(), ResponseError> {
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.revision == revision)
+        {
+            return Ok(());
+        }
+        Err(conflict(
+            "Firewall settings changed. Refresh and try again.",
+        ))
+    }
+
+    async fn change(
+        &mut self,
+        ops: &Operations,
+        mut next: State,
+        now: u64,
+        preview: Option<Instant>,
+        deadline: Option<Instant>,
+    ) -> Result<(), ResponseError> {
+        let old = self.state.as_ref().ok_or_else(uninitialized)?;
+        next.bans.retain(|ban| ban.expires_at > now);
+        let rules = rules::render(&next, now, preview.map(|_| PREVIEW.as_secs()));
+        check(ops.runner.as_ref(), &rules).await?;
+        check_deadline(deadline)?;
+        let status = if preview.is_some() {
+            Status::Previewing
+        } else {
+            Status::Applying
+        };
+        self.journal.begin(&ops.fs, &next, status)?;
+        self.recovering = true;
+        let result = async {
+            check_deadline(deadline)?;
+            apply(ops.runner.as_ref(), &rules).await?;
+            if status == Status::Applying {
+                check_deadline(deadline)?;
+                self.journal.commit(&ops.fs, &next)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            // Restore confirmed rules if a command or publication failed. A
+            // failed recovery is retried by the watchdog; its intent is durable.
+            self.preview_deadline = None;
+            let previous = confirmed(old.clone());
+            if let Err(rollback) = self.restore(ops, previous, unix_time()).await {
+                tracing::warn!(
+                    message = rollback.message,
+                    "firewall rollback will be retried"
+                );
+            }
+            return Err(error);
+        }
+        self.state = Some(next);
+        self.recovering = false;
+        self.preview_deadline = preview.map(|tick| tick + PREVIEW);
+        Ok(())
+    }
+
+    async fn restore(
+        &mut self,
+        ops: &Operations,
+        mut previous: State,
+        now: u64,
+    ) -> Result<(), ResponseError> {
+        previous.bans.retain(|ban| ban.expires_at > now);
+        install(ops.runner.as_ref(), &rules::render(&previous, now, None)).await?;
+        self.state = Some(previous);
+        self.recovering = false;
+        Ok(())
+    }
+
+    async fn sync_proxies(&mut self, ops: &Operations, now: u64) -> Result<(), ResponseError> {
+        // nginx publishes its real-IP fragment before validating and reloading.
+        // Wait for the writer to commit or restore it before trusting the ranges.
+        let _config_lock = match ops.fs.lock_configuration_for_read() {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(storage_error(error)),
+        };
+        self.refresh_proxies(ops, now, None).await
+    }
+
+    async fn refresh_proxies(
+        &mut self,
+        ops: &Operations,
+        now: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(), ResponseError> {
+        let old = self.state.as_ref().ok_or_else(uninitialized)?;
+        let using_cloudflare =
+            |config: &Configuration| config.policy.enabled && config.uses_cloudflare();
+        let pending = old
+            .pending
+            .as_ref()
+            .filter(|pending| using_cloudflare(&pending.config));
+        if !using_cloudflare(&old.config) && pending.is_none() {
+            return Ok(());
+        }
+        let networks = trusted_proxies(&ops.fs);
+        let changed =
+            |config: &Configuration| using_cloudflare(config) && config.proxy_networks != networks;
+        let confirmed_changed = changed(&old.config);
+        if !confirmed_changed && !pending.is_some_and(|pending| changed(&pending.config)) {
+            return Ok(());
+        }
+        // An administrator must review the new rules after their proxy exceptions change.
+        let mut next = confirmed(old.clone());
+        if confirmed_changed {
+            next.config.cloudflare = true;
+            next.config.proxy_networks = networks;
+            let config = &next.config;
+            next.bans.retain(|ban| !protected(config, ban.ip));
+        }
+        self.change(ops, next, now, None, deadline).await
+    }
+
+    async fn observe(
+        &mut self,
+        ops: &Operations,
+        events: Vec<Event>,
+        now: u64,
+        tick: Instant,
+    ) -> Result<(), ResponseError> {
+        let old = self.state.as_ref().ok_or_else(uninitialized)?;
+        if !monitoring(old) || self.recovering {
+            return Ok(());
+        }
+        let mut next = old.clone();
+        next.bans.retain(|ban| ban.expires_at > now);
+        let existing = next.bans.len();
+        let trusted = if events
+            .iter()
+            .any(|event| matches!(event.source, Source::Panel | Source::Nginx))
+        {
+            trusted_proxies(&ops.fs)
+        } else {
+            Vec::new()
+        };
+        let mut attempts = self.attempts.clone();
+        attempts.prune(tick);
+        for event in events {
+            let Event { ip, source, .. } = event;
+            if next.bans.len() == MAX_BANS
+                || next.bans.iter().any(|ban| ban.ip == ip)
+                || protected(&next.config, ip)
+                || trusted.iter().any(|net| logs::matches_network(ip, net))
+            {
+                continue;
+            }
+            if attempts.record(event, tick) {
+                next.bans.push(Ban {
+                    ip,
+                    source,
+                    expires_at: now + BAN_SECONDS,
+                });
+            }
+        }
+        if next.bans.len() != existing {
+            self.change(ops, next, now, None, None).await?;
+        }
+        self.attempts = attempts;
+        Ok(())
+    }
+}
+
+fn confirmed(mut state: State) -> State {
+    if state.pending.take().is_some() {
+        state.revision = state.revision.wrapping_add(1);
+    }
+    state
+}
+
+pub(crate) fn boot_restore_issue(fs: &FsRoot) -> Option<ServiceRecoveryError> {
+    fs.open_trusted_file(Path::new(BOOT_RESTORE_FAILURE), 0o022)
+        .ok()?;
+    let message = "firewall boot restore failed";
+    tracing::warn!("{message}");
+    Some(ServiceRecoveryError {
+        service: "lpanel-panel-firewall.service".into(),
+        message: message.into(),
+    })
+}
+
+pub(crate) async fn restore_at_boot(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    now: u64,
+) -> io::Result<()> {
+    if let Some(state) = Journal::load(fs).map_err(response_io)?.1 {
+        let rules = rules::render(&state, now, None);
+        check(runner, &rules).await.map_err(response_io)?;
+        // nft acknowledges the entire transaction. A separate read can fail
+        // after that commit, when it is too late to leave the old table intact.
+        apply_batch(runner, &rules).await.map_err(response_io)?;
+    }
+    Ok(())
+}
+
+fn response_io(error: ResponseError) -> io::Error {
+    io::Error::other(error.message)
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Result<(), ResponseError> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(crate::operations::timed_out());
+    }
+    Ok(())
+}
+
+fn trusted_proxies(fs: &FsRoot) -> Vec<String> {
+    const LIMIT: u64 = 64 * 1024;
+    let Ok(file) = fs.open_trusted_file(Path::new(NGINX_REAL_IP), 0o022) else {
+        return Vec::new();
+    };
+    let mut content = String::new();
+    if file.take(LIMIT + 1).read_to_string(&mut content).is_err() || content.len() as u64 > LIMIT {
+        return Vec::new();
+    }
+    // Read the effective, root-owned vhost fragment. The downloadable cache
+    // lives under an API-owned directory and may differ from nginx's config.
+    content
+        .lines()
+        .filter_map(|line| line.strip_prefix("set_real_ip_from "))
+        .filter_map(|line| line.strip_suffix(';'))
+        .filter_map(|net| validate::firewall_network(net).ok())
+        .collect()
+}
+
+fn lock_proxy_config(
+    fs: &FsRoot,
+) -> Result<Option<nix::fcntl::Flock<std::fs::File>>, ResponseError> {
+    fs.lock_configuration_for_read().map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            conflict("System configuration is being changed. Try again shortly.")
+        } else {
+            storage_error(error)
+        }
+    })
+}
+
+fn protected(config: &Configuration, ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || config.access.is_some_and(|access| {
+            access.client_ip == ip || (!config.uses_cloudflare() && access.ingress_ip == ip)
+        })
+        || config
+            .policy
+            .allow
+            .iter()
+            .any(|entry| logs::matches_network(ip, entry))
+        || config
+            .proxy_networks
+            .iter()
+            .any(|entry| logs::matches_network(ip, entry))
+}
+
+fn require_no_preview(state: &State) -> Result<(), ResponseError> {
+    if state.pending.is_some() {
+        return Err(conflict(
+            "Confirm or roll back the pending firewall change first.",
+        ));
+    }
+    Ok(())
+}
+
+fn monitoring(state: &State) -> bool {
+    state.config.policy.enabled && state.config.policy.brute_force && state.pending.is_none()
+}
+
+pub(crate) async fn watch(ops: &Operations) {
+    let mut logs = logs::Logs::new(unix_time());
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next_poll = Instant::now();
+    loop {
+        let tick = interval.tick().await;
+        let mut firewall = ops.firewall.lock().await;
+        let enabled = match firewall.settle(ops, unix_time(), Instant::now()).await {
+            Ok(()) => {
+                if let Err(error) = firewall.sync_proxies(ops, unix_time()).await {
+                    tracing::warn!(
+                        message = error.message,
+                        "could not refresh firewall proxy ranges"
+                    );
+                }
+                !firewall.recovering && firewall.state.as_ref().is_some_and(monitoring)
+            }
+            Err(error) => {
+                tracing::warn!(message = error.message, "firewall recovery is pending");
+                false
+            }
+        };
+        if !enabled {
+            next_poll = tick;
+        } else if tick >= next_poll {
+            let mut page = logs.clone();
+            let (events, full) = page.poll(ops.runner.as_ref(), unix_time()).await;
+            next_poll = if full { tick } else { tick + POLL };
+            match firewall
+                .observe(ops, events, unix_time(), Instant::now())
+                .await
+            {
+                Ok(()) => logs = page,
+                Err(error) => {
+                    tracing::warn!(
+                        message = error.message,
+                        "could not install temporary firewall bans"
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn remove(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    restore_on_error: bool,
+) -> io::Result<()> {
+    let state = if restore_on_error {
+        Journal::load(fs).map_err(response_io)?.1
+    } else {
+        None
+    };
+    // The uninstall runner stops the agent before removing its table.
+    let batch = format!("add table inet {0}\ndelete table inet {0}\n", rules::TABLE);
+    let command = |args: &[&str]| {
+        nft()
+            .args(args.iter().copied())
+            .input(Zeroizing::new(batch.as_bytes().to_vec()))
+    };
+    config_txn::run(
+        runner,
+        &command(&["--check", "--file", "-"]),
+        "firewall removal validation",
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let result = async {
+        config_txn::run(
+            runner,
+            &command(&["--file", "-"]).wait_for_exit_on_failure(),
+            "firewall removal",
+        )
+        .await
+        .map_err(io::Error::other)?;
+        verify_removed(runner).await
+    }
+    .await;
+    if result.is_err()
+        && let Some(state) = state
+        && let Err(error) = install(runner, &rules::render(&state, unix_time(), None)).await
+    {
+        tracing::error!(
+            message = error.message,
+            "could not restore the confirmed firewall after failed removal"
+        );
+    }
+    result
+}
+
+async fn verify_removed(runner: &dyn CommandRunner) -> io::Result<()> {
+    let output = runner.run(&nft().args(["list", "tables", "inet"])).await?;
+    let table = format!("table inet {}", rules::TABLE);
+    if !output.status.success()
+        || output.stdout.len() == crate::command::MAX_CAPTURE_BYTES
+        || String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim() == table)
+    {
+        return Err(io::Error::other(
+            "could not verify removal of the panel firewall",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn check(runner: &dyn CommandRunner, rules: &rules::Rules) -> Result<(), ResponseError> {
+    let command = nft()
+        .args(["--check", "--file", "-"])
+        .input(Zeroizing::new(rules.batch.as_bytes().to_vec()));
+    config_txn::run(runner, &command, "firewall validation")
+        .await
+        .map_err(|error| {
+            nft_error(
+                ErrorCode::ConfigTestFailed,
+                "nftables rejected the firewall rules.",
+                error,
+            )
+        })
+}
+
+async fn apply(runner: &dyn CommandRunner, rules: &rules::Rules) -> Result<(), ResponseError> {
+    apply_batch(runner, rules).await?;
+    if verify(runner, rules).await {
+        return Ok(());
+    }
+    Err(ResponseError::new(
+        ErrorCode::CommandFailed,
+        "Could not verify the active firewall rules.",
+    ))
+}
+
+async fn apply_batch(
+    runner: &dyn CommandRunner,
+    rules: &rules::Rules,
+) -> Result<(), ResponseError> {
+    let command = nft()
+        .wait_for_exit_on_failure()
+        .args(["--file", "-"])
+        .input(Zeroizing::new(rules.batch.as_bytes().to_vec()));
+    config_txn::run(runner, &command, "firewall apply")
+        .await
+        .map_err(|error| {
+            nft_error(
+                ErrorCode::CommandFailed,
+                "Could not apply the firewall rules.",
+                error,
+            )
+        })
+}
+
+async fn verify(runner: &dyn CommandRunner, rules: &rules::Rules) -> bool {
+    let command = nft().args(["list", "chain", "inet", rules::TABLE, "input"]);
+    runner.run(&command).await.is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&rules.marker)
+    })
+}
+
+async fn install(runner: &dyn CommandRunner, rendered: &rules::Rules) -> Result<(), ResponseError> {
+    check(runner, rendered).await?;
+    apply(runner, rendered).await
+}
+
+fn nft() -> Command {
+    Command::new(NFT, Duration::from_secs(3)).clear_environment()
+}
+
+fn storage_error(error: impl std::fmt::Display) -> ResponseError {
+    tracing::warn!(%error, "firewall state I/O failed");
+    ResponseError::new(
+        ErrorCode::Internal,
+        "Could not read or write firewall state.",
+    )
+}
+
+fn nft_error(code: ErrorCode, message: &str, error: impl std::fmt::Display) -> ResponseError {
+    tracing::warn!(%error, "nftables command failed");
+    ResponseError::new(code, message)
+}
+
+fn conflict(message: &str) -> ResponseError {
+    ResponseError::new(ErrorCode::Conflict, message)
+}
+fn uninitialized() -> ResponseError {
+    ResponseError::new(ErrorCode::Internal, "Firewall state is unavailable.")
+}
+
+#[cfg(test)]
+mod tests;

@@ -49,6 +49,9 @@ Lpanel prefers an existing Let's Encrypt certificate, then this manual certifica
 
 `lpanel-system render` writes `/etc/nginx/conf.d/lpanel-00-realip.conf` at nginx's HTTP scope, so it covers admin, client, landing, account and hosted-site vhosts. It sets `real_ip_header CF-Connecting-IP` and trusts only CIDRs downloaded over HTTPS from [Cloudflare IPv4 ranges](https://www.cloudflare.com/ips-v4) and [Cloudflare IPv6 ranges](https://www.cloudflare.com/ips-v6). Both lists must be nonempty and contain valid public CIDRs of the correct family before they replace the cache at `/var/lib/lpanel/cloudflare-ips.txt`. Failed downloads or validation retain the last good list. If no list is available on first install, no proxy IPs are trusted until a refresh succeeds.
 
+The panel firewall matches the peer IP of an inbound connection. On proxied domains the peer is a Cloudflare edge, so Lpanel’s per-IP denies cannot filter individual visitors. Configure visitor IP blocks in Cloudflare. When a firewall policy uses Cloudflare exceptions, the refresh applies nginx’s verified edge ranges to the allowed HTTP(S) ports. Explicit firewall denies take precedence over edge and panel access exceptions.
+
+
 The daily `lpanel-cloudflare-ips.timer` refreshes both lists. nginx configuration is replaced atomically, tested with `nginx -t`, and reloaded only after validation succeeds. A rejected configuration or failed reload restores the previous configuration and cache. To refresh or inspect manually:
 
 ```bash

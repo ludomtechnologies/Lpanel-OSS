@@ -1,0 +1,19 @@
+[Unit]
+Description=Restore the confirmed Lpanel host firewall
+DefaultDependencies=no
+RequiresMountsFor=/opt/lpanel /var/lib/lpanel-agent
+After=local-fs.target nftables.service
+Wants=network-pre.target
+Before=network-pre.target sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/touch /run/lpanel-firewall-boot-failed
+ExecStart=/opt/lpanel/firewall-boot/scripts/lpanel-system restore-panel-firewall
+ExecStartPost=/usr/bin/rm -f /run/lpanel-firewall-boot-failed
+RemainAfterExit=yes
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=sysinit.target
