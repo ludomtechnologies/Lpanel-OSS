@@ -469,7 +469,7 @@ def test_dns_migration_refreshes_existing_web_namespace(
     with engine.begin() as connection:
         config = migration_config()
         config.attributes["connection"] = connection
-        command.downgrade(config, "0030")
+        command.downgrade(config, "0032")
         connection.execute(
             text("""
             INSERT INTO sites (id, account_id, domain, aliases, php_version)

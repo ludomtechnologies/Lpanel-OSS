@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import socket
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from argon2 import PasswordHasher
 from conftest import FakeAgent
 from cryptography import x509
@@ -168,6 +170,44 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code == 0, current.output
     assert current.stdout == heads.stdout
+
+
+def test_migrate_from_live_fix_node_release(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path}"
+    config = db.migration_config()
+    scripts = ScriptDirectory.from_config(config)
+    # Pin the files from 2bad82a without requiring Git in the test environment.
+    for revision, digest in {
+        "0031": "81e2b465c6ebc6bd5ecb405d6bbb2806f858e009515d240ec6e52a9e5d16873d",
+        "0032": "124e99ea292058bc4f68d41e9f1f9ad1f14e2d2e2903a6db557e0694cc4f8b97",
+    }.items():
+        script = scripts.get_revision(revision)
+        assert script is not None
+        assert hashlib.sha256(Path(script.path).read_bytes()).hexdigest() == digest
+
+    with db.create_db_engine(db_url, mode="rwc").begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0032")
+        connection.exec_driver_sql(
+            """INSERT INTO nodes (
+                id, name, types, network, address, port, version, status,
+                missed_heartbeats, cert_fingerprint, install_secret_hash,
+                install_expires_at
+            ) VALUES (
+                'nd_existing', 'app-node', '["app"]', 'private', '192.0.2.10',
+                7443, '1.0.0', 'online', 0, ?, ?, '2026-12-04 01:00:00'
+            )""",
+            ("a" * 64, "b" * 64),
+        )
+        original_node = connection.exec_driver_sql("SELECT * FROM nodes").one()
+
+    assert db.current_revision(db_url) == "0032"
+    result = runner.invoke(cli.app, ["db", "migrate"])
+    assert result.exit_code == 0, result.output
+    assert scripts.get_heads() == ["0041"]
+    assert db.current_revision(db_url) == "0041"
+    with db.create_db_engine(db_url, mode="ro").connect() as connection:
+        assert connection.exec_driver_sql("SELECT * FROM nodes").one() == original_node
 
 
 @pytest.mark.parametrize("lane_revision", ["0025", "0025a"])
