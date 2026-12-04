@@ -689,15 +689,23 @@ def test_concurrent_joins_create_one_enrollment(
 
             for _ in range(2):
                 fake_agent.queue_response(sign())
-            responses = await asyncio.gather(
-                *(
-                    client.post(
-                        PANEL_URL + JOIN,
-                        json={**JOIN_PAYLOAD, "token": token, "name": name},
-                    )
-                    for name in names
+
+            async def join(name: str) -> Response:
+                return await client.post(
+                    PANEL_URL + JOIN,
+                    json={**JOIN_PAYLOAD, "token": token, "name": name},
                 )
-            )
+
+            responses = await asyncio.gather(*(join(name) for name in names))
+            assert requests == 2
+            # A contending request may hit the short SQLite lock timeout.
+            # Retry once both requests have settled, as the installer does.
+            for index, response in enumerate(responses):
+                if response.status_code == 503:
+                    assert response.json()["detail"] == (
+                        "Server enrollment is busy. Try again shortly."
+                    )
+                    responses[index] = await join(names[index])
             if names[0] == names[1]:
                 assert [response.status_code for response in responses] == [201, 201]
                 assert responses[0].json() == responses[1].json()

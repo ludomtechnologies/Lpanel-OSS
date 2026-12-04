@@ -586,7 +586,7 @@ async fn run_job(
     Ok(Launch::Attempted)
 }
 
-pub(super) fn lock_account_for_launch(fs: &FsRoot, user: &str) -> io::Result<Flock<File>> {
+pub(crate) fn lock_account_for_launch(fs: &FsRoot, user: &str) -> io::Result<Flock<File>> {
     let _intent = lock_launch_intent(fs, user)?;
     fs.lock_app_schedule_for_launch(&account_dir(user))
 }

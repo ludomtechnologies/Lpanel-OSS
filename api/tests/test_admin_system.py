@@ -15,7 +15,7 @@ from httpx2 import ASGITransport, AsyncClient
 from pydantic import JsonValue
 from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
-from starlette.types import Message, Scope
+from starlette.types import Message, Receive, Scope, Send
 from typer.testing import CliRunner
 
 from lpanel import cli
@@ -145,6 +145,11 @@ def test_system_routes_require_admin_host_role_and_csrf(
     settings: Settings, fake_agent: FakeAgent
 ) -> None:
     routes = [
+        ("GET", "/firewall"),
+        ("PUT", "/firewall"),
+        ("POST", "/firewall/confirm"),
+        ("POST", "/firewall/cancel"),
+        ("POST", "/firewall/unban"),
         ("GET", "/system/info"),
         ("GET", "/system/services/nginx"),
         ("GET", "/updates"),
@@ -1230,3 +1235,139 @@ def test_client_php_selector_uses_only_the_installed_versions_and_default(
             }
 
     asyncio.run(exercise())
+
+
+def test_firewall_stages_confirms_and_unbans_with_audit(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    policy = {
+        "enabled": True,
+        "default_drop": True,
+        "tcp_ports": [22, 80, 443],
+        "allow": ["2001:db8::/48"],
+        "deny": ["198.51.100.0/24"],
+        "brute_force": True,
+    }
+    status = {
+        "policy": policy,
+        "revision": 3,
+        "protected_ip": "203.0.113.9",
+        "pending": None,
+        "bans": [{"ip": "198.51.100.11", "source": "ssh", "expires_at": 2000}],
+    }
+    pending = {
+        "policy": policy,
+        "protected_ip": "203.0.113.9",
+        "expires_at": 2000,
+        "remaining_seconds": 90,
+    }
+    fake_agent.queue_result(status)
+    fake_agent.queue_result({**status, "revision": 4, "pending": pending})
+    fake_agent.queue_result({**status, "revision": 5})
+    fake_agent.queue_result({**status, "revision": 5, "bans": []})
+    fake_agent.queue_error(
+        "conflict", "Firewall settings changed. Refresh and try again."
+    )
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("203.0.113.9", 50000)),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS
+                | {"X-Real-IP": "192.0.2.99", "X-Lpanel-Ingress-IP": "192.0.2.98"},
+            ) as api,
+        ):
+            current = await api.get("firewall")
+            assert current.json() == status
+            assert current.headers["cache-control"] == "no-store"
+            body = {"revision": 3, "policy": {**policy, "deny": ["198.51.100.42/24"]}}
+            assert (
+                await api.put("firewall", json={**body, "access": {}})
+            ).status_code == 422
+            assert (
+                await api.put(
+                    "firewall",
+                    json={
+                        **body,
+                        "policy": {**policy, "deny": ["10.0.0.1; flush ruleset"]},
+                    },
+                )
+            ).status_code == 422
+            assert (await api.put("firewall", json=body)).json()["pending"] == pending
+            assert (await api.post("firewall/confirm", json={"revision": 4})).json()[
+                "pending"
+            ] is None
+            assert (
+                await api.post("firewall/unban", json={"ip": "198.51.100.11"})
+            ).json()["bans"] == []
+            assert (
+                await api.post("firewall/cancel", json={"revision": 4})
+            ).status_code == 409
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "firewall.status",
+        "firewall.stage",
+        "firewall.confirm",
+        "firewall.unban",
+        "firewall.cancel",
+    ]
+    assert fake_agent.calls[1]["params"] == {
+        "revision": 3,
+        "policy": policy,
+        "access": {"client_ip": "203.0.113.9", "ingress_ip": "203.0.113.9"},
+    }
+    with Session(create_db_engine(settings.db_url)) as db:
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [(row.action, row.target, row.user_id) for row in rows] == [
+            ("firewall.stage", "panel", 1),
+            ("firewall.confirm", "panel", 1),
+            ("firewall.unban", "198.51.100.11", 1),
+            ("firewall.cancel", "panel", 1),
+        ]
+
+
+def test_firewall_accepts_the_ingress_peer_only_from_the_proxy_socket(
+    settings: Settings, fake_agent: FakeAgent, tmp_path: Path
+) -> None:
+    socket = tmp_path / "proxy.sock"
+    config = settings.model_copy(update={"api_proxy_socket": socket})
+    app = create_app(config)
+    fake_agent.queue_error("conflict", "No pending change.")
+
+    async def proxy(scope: Scope, receive: Receive, send: Send) -> None:
+        await app(
+            {**scope, "server": (str(socket), None), "client": None}, receive, send
+        )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=proxy),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS | {"X-Real-IP": "192.0.2.3"},
+            ) as api,
+        ):
+            no_peer = await api.post("firewall/confirm", json={"revision": 1})
+            assert no_peer.status_code == 409
+            assert "could not verify" in no_peer.json()["detail"]
+            result = await api.post(
+                "firewall/confirm",
+                json={"revision": 1},
+                headers={"X-Lpanel-Ingress-IP": "2001:db8::2"},
+            )
+            assert result.json()["detail"] == "No pending change."
+
+    asyncio.run(exercise())
+    assert [call["params"] for call in fake_agent.calls] == [
+        {
+            "revision": 1,
+            "access": {"client_ip": "192.0.2.3", "ingress_ip": "2001:db8::2"},
+        }
+    ]

@@ -1,14 +1,26 @@
 mod account;
 pub mod acme;
 mod appinstall;
+mod backup;
 pub mod command;
 pub mod config_txn;
+pub use backup::{cleanup_staging as cleanup_backup_staging, run_worker as run_backup_worker};
+mod cron;
 mod database;
+mod dns;
+pub use database::cleanup_backup_database_staging;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
+pub mod files;
+mod firewall;
 pub mod fs_root;
+mod guard;
+mod hosted_runtime;
+pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
+mod mail;
+mod monitoring;
 mod operations;
 mod php_versions;
 mod phpmyadmin;
@@ -70,6 +82,12 @@ pub async fn serve_with_recovery(
     let installs = tokio::spawn(async move { appinstall::retry_pending(&installs).await });
     let workers = ops.clone();
     let workers = tokio::spawn(async move { appinstall::restore_workers(&workers).await });
+    let schedules = tokio::spawn(cron::run(ops.clone()));
+    let hosted = ops.clone();
+    let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
+    let firewall = ops.clone();
+    let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
+    let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -79,6 +97,10 @@ pub async fn serve_with_recovery(
     retry.abort();
     installs.abort();
     workers.abort();
+    schedules.abort();
+    hosted.abort();
+    firewall.abort();
+    metrics.abort();
     result
 }
 
@@ -198,7 +220,11 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "account.delete"
         | "site.delete"
         | "site.set_php"
-        | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        | "mail.apply"
+        | "mail.reconcile"
+        | "appinstall.set_queue_worker"
+        | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "backup.create" | "backup.restore" => backup::TIMEOUT,
         "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
         "system.rebuild"
             if request
@@ -290,6 +316,7 @@ async fn serve_connection_with_context(
     mut stream: UnixStream,
     ops: Arc<Operations>,
 ) -> io::Result<()> {
+    let uid = stream.peer_cred()?.uid();
     let (read, mut write) = stream.split();
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
@@ -308,6 +335,28 @@ async fn serve_connection_with_context(
                     Ok(request) if request.op == "appinstall.run" => {
                         return serve_appinstall(request, &mut reader, &mut write, &ops, deadline)
                             .await;
+                    }
+                    Ok(request)
+                        if matches!(request.op.as_str(), "files.manage" | "files.upload") =>
+                    {
+                        return files::serve(request, &mut reader, &mut write, &ops, deadline)
+                            .await;
+                    }
+                    Ok(request) if request.op == "dns.apply" => {
+                        return serve_dns_apply(request, &mut reader, &mut write, &ops, deadline)
+                            .await;
+                    }
+                    Ok(request) if request.op == "firewall.refresh_proxies" => {
+                        let result = if uid == 0 {
+                            firewall::refresh_proxies(&ops, &request.params, deadline).await
+                        } else {
+                            Err(ResponseError::new(ErrorCode::NotFound, "unknown operation"))
+                        };
+                        let response = match result {
+                            Ok(value) => Response::success(request.id, value),
+                            Err(error) => Response::failure(Some(request.id), error),
+                        };
+                        (response, false)
                     }
                     Ok(request) => (dispatch_request(request, deadline, &ops).await, false),
                     Err(response) => (response, false),
@@ -348,6 +397,48 @@ async fn write_frame(
     let mut encoded = serde_json::to_vec(frame).map_err(io::Error::other)?;
     encoded.push(b'\n');
     timeout(REQUEST_TIMEOUT, write.write_all(&encoded)).await?
+}
+
+async fn serve_dns_apply(
+    request: Request,
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    ops: &Operations,
+    deadline: Instant,
+) -> io::Result<()> {
+    let Request { id, params, .. } = request;
+    let request_id = &id;
+    let challenge_writer = &mut *write;
+    let result = dns::apply(ops, params, deadline, |generation| async move {
+        let event = serde_json::json!({
+            "id": request_id, "event": "dns_authorize", "generation": generation,
+        });
+        // One JSON string with 64 hexadecimal characters and a newline.
+        let mut reply = [0; 67];
+        let confirmed = timeout_at(deadline, async {
+            write_frame(challenge_writer, &event).await?;
+            read.read_exact(&mut reply).await
+        })
+        .await;
+        if matches!(confirmed, Ok(Ok(_)))
+            && reply[0] == b'"'
+            && reply[1..65] == *generation.as_bytes()
+            && reply[65..] == *b"\"\n"
+        {
+            Ok(())
+        } else {
+            Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "DNS publication ownership was not authorized",
+            ))
+        }
+    })
+    .await;
+    let response = match result {
+        Ok(value) => Response::success(id, value),
+        Err(error) => Response::failure(Some(id), error),
+    };
+    write_frame(write, &response).await
 }
 
 async fn serve_appinstall(
@@ -429,10 +520,31 @@ async fn serve_appinstall(
     write_frame(write, &response).await
 }
 
+pub async fn remove_firewall(fs: &FsRoot) -> io::Result<()> {
+    let _state_lock = fs.lock_agent_state()?;
+    firewall::remove(fs, &RealRunner, true).await
+}
+
+// Activation calls this after selecting and syncing a release whose agent
+// never modifies the panel firewall. It holds the configuration lock.
+pub async fn retire_firewall(fs: &FsRoot) -> io::Result<()> {
+    firewall::remove(fs, &RealRunner, false).await
+}
+
+pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
+    let _state_lock = fs.lock_agent_state()?;
+    firewall::restore_at_boot(fs, &RealRunner, firewall::unix_time()).await
+}
+
 pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {
     appinstall::tick(fs)
         .await
         .map_err(|error| io::Error::other(error.message))
+}
+
+/// Entry point for the unprivileged cron launcher.
+pub fn launch_cron_job() -> std::io::Result<()> {
+    cron::launch()
 }
 
 #[cfg(test)]

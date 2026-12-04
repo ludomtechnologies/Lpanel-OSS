@@ -1,0 +1,16 @@
+{"_SYSTEMD_UNIT":"ssh.service","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for invalid user from 203.0.113.99 port 23 ssh2 from 192.0.2.1 port 37976 ssh2","_EXE":"/usr/sbin/sshd"}
+{"_SYSTEMD_UNIT":"ssh.service","SYSLOG_IDENTIFIER":"sshd-session","MESSAGE":"Failed keyboard-interactive/pam for root from 2001:db8::1 port 59312 ssh2","_EXE":"/usr/lib/openssh/sshd-session"}
+{"_SYSTEMD_UNIT":"postfix@-.service","SYSLOG_IDENTIFIER":"postfix/submission/smtpd","MESSAGE":"warning: unknown[192.0.2.2]: SASL LOGIN authentication failed: authentication failure","_EXE":"/usr/lib/postfix/sbin/smtpd"}
+{"_SYSTEMD_UNIT":"dovecot.service","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"imap-login: Disconnected (auth failed, 2 attempts in 4 secs): user=<person rip=203.0.113.99, lip=203.0.113.1>, method=PLAIN, rip=2001:db8::3, lip=2001:db8::2, TLS, session=<AAA>","_EXE":"/usr/lib/dovecot/log"}
+{"_SYSTEMD_UNIT":"dovecot.service","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"pop3-login: Disconnected: Connection closed (auth failed, 1 attempts in 4 secs): user=<example\\user> method=PLAIN rip=192.0.2.3 lip=192.0.2.1 session=<AAA>","_EXE":"/usr/lib/dovecot/log"}
+{"_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth 192.0.2.4 192.0.2.4 nginx","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth ::ffff:192.0.2.5 192.0.2.5 panel","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth 192.0.2.5 198.51.100.17 panel","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"ssh.service","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted password for root from 192.0.2.6 port 59312 ssh2","_EXE":"/usr/sbin/sshd"}
+{"_SYSTEMD_UNIT":"user@1005.service","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for root from 192.0.2.7 port 59312 ssh2","_EXE":"/usr/sbin/sshd"}
+{"_SYSTEMD_UNIT":"user@1005.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth 192.0.2.8 192.0.2.8 panel","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"ssh.service","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for root from 127.0.0.1 port 59312 ssh2","_EXE":"/usr/sbin/sshd"}
+{"_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth 192.0.2.9 192.0.2.9 skip","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"nginx.service","SYSLOG_IDENTIFIER":"lpanel_firewall","MESSAGE":"lpanel-auth 192.0.2.9 192.0.2.9 unexpected","_EXE":"/usr/sbin/nginx"}
+{"_SYSTEMD_UNIT":"dovecot.service","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"imap-login: Login: user=<rip=203.0.113.99>, method=PLAIN, rip=192.0.2.4, lip=192.0.2.1","_EXE":"/usr/lib/dovecot/log"}
+{"_SYSTEMD_UNIT":"ssh.service","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for invalid user from 203.0.113.99 port 23 ssh2 from 192.0.2.1 port 37976 ssh2","_EXE":"/usr/bin/logger"}

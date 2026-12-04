@@ -1,0 +1,752 @@
+import asyncio
+import json
+import logging
+from collections import Counter
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+from ipaddress import ip_address
+from time import monotonic_ns, time
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from sqlalchemy import String, and_, func, inspect, or_, select, text, type_coerce
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, defer
+from sqlalchemy.sql import ColumnElement, Select
+
+from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
+from lpanel.config import Settings
+from lpanel.db import write_transaction
+from lpanel.models import Account, DnsZone, Setting, Site
+from lpanel.services import client_budgets
+from lpanel.services.audit import audit
+from lpanel.site_names import domain_key, pending_aliases, proper_suffixes, stored_name
+
+logger = logging.getLogger(__name__)
+MAX_RECORDS = 100
+TEMPLATE_KEY = "dns_zone_template"
+DISPATCH_SECONDS = 15
+RETRY_SECONDS = 60
+
+
+class DnsRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=253)
+    type: Literal["A", "AAAA", "CNAME", "MX", "TXT", "SRV", "CAA"]
+    ttl: int = Field(strict=True, ge=60, le=86400)
+    value: str = Field(max_length=1020)
+
+
+class DnsRecords(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[DnsRecord] = Field(max_length=MAX_RECORDS)
+
+
+class DnsChange(DnsRecords):
+    revision: int = Field(strict=True, ge=1, le=2**53 - 1)
+
+
+class DnsZoneSummary(BaseModel):
+    domain: str
+    status: Literal["published", "pending", "failed", "withdrawing", "withdrawn"]
+
+
+class DnsZoneView(DnsZoneSummary):
+    nameservers: list[str]
+    revision: int
+    records: list[DnsRecord]
+    record_limit: int = MAX_RECORDS
+
+
+class DnsReceipt(BaseModel):
+    serial: int | None = Field(ge=0, le=2**32 - 1, strict=True)
+
+
+class DnsPublished(DnsRecords):
+    serial: int
+    nameservers: list[str]
+
+
+class DnsAdminZoneView(DnsZoneView):
+    published: DnsPublished | None
+
+
+class DnsTemplateView(DnsRecords):
+    nameservers: list[str]
+    record_limit: int = MAX_RECORDS
+
+
+class DnsUnavailable(ValueError):
+    pass
+
+
+class ZoneMissing(ValueError):
+    pass
+
+
+class ZoneConflict(ValueError):
+    pass
+
+
+RECORDS = TypeAdapter(list[DnsRecord])
+
+
+def nameservers(settings: Settings) -> list[str]:
+    try:
+        names = [
+            domain_key(value.removesuffix("."))
+            for value in settings.dns_nameservers.split()
+        ]
+    except ValueError:
+        raise DnsUnavailable("Authoritative DNS nameservers are invalid.") from None
+    if not 1 <= len(names) <= 8 or len(set(names)) != len(names):
+        raise DnsUnavailable("Configure between 1 and 8 distinct DNS nameservers.")
+    return names
+
+
+def require_enabled(settings: Settings) -> list[str]:
+    if not settings.dns_enabled:
+        raise DnsUnavailable("Authoritative DNS is disabled on this server.")
+    return nameservers(settings)
+
+
+def read_template(db: Session, settings: Settings) -> DnsTemplateView:
+    servers = require_enabled(settings)
+    template = db.get(Setting, TEMPLATE_KEY)
+    if template is not None:
+        return DnsTemplateView(
+            records=RECORDS.validate_python(template.value), nameservers=servers
+        )
+
+    addresses: dict[int, str] = {}
+    for value in (settings.public_ip, settings.dns_ipv4, settings.dns_ipv6):
+        try:
+            addr = ip_address(value)
+        except ValueError:
+            continue
+        addresses[addr.version] = str(addr)
+    records = [
+        DnsRecord(name="@", type="A" if version == 4 else "AAAA", ttl=300, value=value)
+        for version, value in sorted(addresses.items())
+    ]
+    if settings.mail_host:
+        records.extend(
+            (
+                DnsRecord(
+                    name="@", type="MX", ttl=300, value=f"10 {settings.mail_host}"
+                ),
+                DnsRecord(name="@", type="TXT", ttl=300, value="v=spf1 mx -all"),
+            )
+        )
+    records.append(
+        DnsRecord(name="@", type="CAA", ttl=300, value="0 issue letsencrypt.org")
+    )
+    return DnsTemplateView(records=records, nameservers=servers)
+
+
+def record_json(records: list[DnsRecord]) -> list[JsonValue]:
+    return [record.model_dump(mode="json") for record in records]
+
+
+def zone_params(
+    domain: str, servers: list[str], records: list[JsonValue] | None
+) -> dict[str, JsonValue]:
+    return {"domain": domain, "nameservers": list(servers), "records": records}
+
+
+def summarize(zone: DnsZone) -> DnsZoneSummary:
+    if zone.retiring:
+        status: Literal[
+            "published", "pending", "failed", "withdrawing", "withdrawn"
+        ] = "withdrawn" if withdrawn(zone) else "withdrawing"
+    elif zone.published_revision == zone.revision:
+        status = "published"
+    else:
+        status = "failed" if zone.failed else "pending"
+    return DnsZoneSummary(domain=zone.domain, status=status)
+
+
+def zone_view(zone: DnsZone) -> DnsZoneView:
+    return DnsZoneView(
+        **summarize(zone).model_dump(),
+        nameservers=zone.nameservers,
+        revision=zone.revision,
+        records=RECORDS.validate_python(zone.records),
+    )
+
+
+def admin_zone_view(zone: DnsZone) -> DnsAdminZoneView:
+    published = (
+        DnsPublished.model_validate(zone.published)
+        if zone.published is not None
+        else None
+    )
+    return DnsAdminZoneView(**zone_view(zone).model_dump(), published=published)
+
+
+def admin_zones(db: Session, after: str | None) -> Sequence[DnsZone]:
+    query = select(DnsZone).order_by(DnsZone.domain).limit(51)
+    if after is not None:
+        query = query.where(DnsZone.domain > after)
+    return db.scalars(query).all()
+
+
+def client_zones(db: Session, owner_id: int) -> list[DnsZoneSummary]:
+    rows = db.execute(
+        select(DnsZone, Site)
+        .join(Site, Site.id == DnsZone.site_id)
+        .join(Account)
+        .where(Account.owner_user_id == owner_id, DnsZone.owner_user_id == owner_id)
+        .where(DnsZone.retiring.is_(False))
+        .order_by(DnsZone.domain)
+    )
+    return [
+        summarize(zone)
+        for zone, site in rows
+        if site.account_id == zone.account_id and is_hosted(site, zone.domain)
+    ]
+
+
+def is_hosted(site: Site, name: str) -> bool:
+    return site.pending_action != "create" and any(
+        stored_name(value) == name for value in (site.domain, *site.aliases)
+    )
+
+
+def withdrawn(zone: DnsZone) -> bool:
+    return (
+        zone.retiring
+        and zone.published_revision == zone.revision
+        and zone.published is None
+    )
+
+
+def requested_names(names: Sequence[str] | set[str]) -> Select[tuple[str]]:
+    rows = func.json_each(json.dumps(list(names))).table_valued("value")
+    return select(type_coerce(rows.c.value, String))
+
+
+def reserves_names(
+    db: Session,
+    names: set[str],
+    owner_id: int,
+    *,
+    account_id: int | None = None,
+    site_id: int | None = None,
+    retained_names: Sequence[str] = (),
+) -> bool:
+    # DNS rows outlive sites and aliases. An unverified withdrawal reserves the
+    # exact name and prevents a different tenant claiming overlapping authority.
+    parents = {parent for name in names for parent in proper_suffixes(name)}
+    requested = requested_names(names).subquery()
+    name = requested.c.value
+    descendants = (
+        select(1)
+        .select_from(requested)
+        .where(func.substr(DnsZone.domain, -(func.length(name) + 1)) == "." + name)
+        .correlate(DnsZone)
+        .exists()
+    )
+    exact: ColumnElement[bool] = DnsZone.domain.in_(select(name))
+    if site_id is not None:
+        exact = and_(
+            exact,
+            or_(
+                DnsZone.site_id != site_id,
+                DnsZone.domain.not_in(
+                    requested_names([stored_name(n) for n in retained_names])
+                ),
+            ),
+        )
+    other_account = (
+        DnsZone.account_id != account_id
+        if account_id is not None
+        else DnsZone.owner_user_id != owner_id
+    )
+    overlap = and_(
+        other_account,
+        or_(DnsZone.domain.in_(requested_names(parents)), descendants),
+    )
+    return (
+        db.scalar(
+            select(DnsZone.domain)
+            .where(
+                or_(exact, overlap),
+                or_(
+                    ~DnsZone.retiring,
+                    DnsZone.published_revision != DnsZone.revision,
+                    DnsZone.published.is_not(None),
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def publication_in_flight(db: Session, names: Sequence[str]) -> bool:
+    if not names:
+        return False
+    return (
+        db.scalar(
+            select(DnsZone.domain)
+            .where(
+                DnsZone.domain.in_(requested_names([stored_name(n) for n in names])),
+                DnsZone.boot_id == BOOT_ID_PATH.read_text().strip(),
+                DnsZone.deadline_ns > monotonic_ns(),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def get_zone(db: Session, domain: str, owner_id: int | None = None) -> DnsZone:
+    zone = db.get(DnsZone, domain, populate_existing=True)
+    if zone is None:
+        raise ZoneMissing("DNS zone not found.")
+    if owner_id is not None:
+        site = db.get(Site, zone.site_id, populate_existing=True)
+        account = (
+            db.get(Account, site.account_id, populate_existing=True)
+            if site is not None
+            else None
+        )
+        if (
+            zone.owner_user_id != owner_id
+            or zone.retiring
+            or site is None
+            or account is None
+            or account.id != zone.account_id
+            or account.owner_user_id != owner_id
+            or not is_hosted(site, domain)
+        ):
+            raise ZoneMissing("DNS zone not found.")
+    return zone
+
+
+def validate_change(
+    db: Session, domain: str, data: DnsChange, owner_id: int, settings: Settings
+) -> dict[str, JsonValue]:
+    with write_transaction(db):
+        zone = get_zone(db, domain, owner_id)
+        if zone.revision != data.revision:
+            raise ZoneConflict("The zone changed. Reload it before saving.")
+        require_authority(db, zone, settings)
+        client_budgets.reserve(db, zone.account_id, "dns")
+        return zone_params(domain, zone.nameservers, record_json(data.records))
+
+
+def change_zone(
+    db: Session,
+    domain: str,
+    data: DnsChange,
+    owner_id: int,
+    ip: str | None,
+    *,
+    settings: Settings,
+    authorize_add: Callable[[], None],
+) -> DnsZoneView:
+    records = record_json(data.records)
+    with write_transaction(db):
+        zone = get_zone(db, domain, owner_id)
+        if zone.revision != data.revision:
+            raise ZoneConflict("The zone changed. Reload it before saving.")
+        require_authority(db, zone, settings)
+        site = db.get(Site, zone.site_id)
+        assert site is not None
+        account = db.get(Account, site.account_id)
+        assert account is not None
+        if account.lifecycle_status != "active" or site.pending_action == "delete":
+            raise ZoneConflict(
+                "This hosting account or site is unavailable for DNS changes."
+            )
+        previous_counts = Counter(
+            (record.name.lower(), record.type)
+            for record in RECORDS.validate_python(zone.records)
+        )
+        new_counts = Counter(
+            (record.name.lower(), record.type) for record in data.records
+        )
+        if new_counts - previous_counts:
+            authorize_add()
+        if records != zone.records:
+            zone.records = records
+            enqueue(zone)
+        audit(db, "dns.change", f"dns:{domain}", user_id=owner_id, ip=ip)
+        return zone_view(zone)
+
+
+def change_template(
+    db: Session, data: DnsRecords, servers: list[str], user_id: int, ip: str | None
+) -> DnsTemplateView:
+    with write_transaction(db):
+        db.merge(Setting(key=TEMPLATE_KEY, value=record_json(data.records)))
+        audit(db, "dns.template_change", "dns:template", user_id=user_id, ip=ip)
+    return DnsTemplateView(records=data.records, nameservers=servers)
+
+
+def enqueue(zone: DnsZone) -> None:
+    zone.revision += 1
+    zone.failed = False
+    zone.retry_at = 0
+
+
+@dataclass(frozen=True)
+class Host:
+    site_id: int
+    account_id: int
+    owner_id: int
+
+
+class Authority:
+    def __init__(self, db: Session, settings: Settings, servers: list[str]) -> None:
+        self.hosts: dict[str, Host] = {}
+        self.subtrees: dict[str, set[int]] = {}
+        self.wildcards: dict[str, set[int]] = {}
+        self.trailing_wildcards: set[int] = set()
+        self.protected = set(servers)
+        self.protected.update(
+            stored_name(name)
+            for name in (
+                settings.admin_domain,
+                settings.panel_domain,
+                settings.landing_domain,
+                settings.mail_host,
+                settings.account_portal_domain,
+            )
+            if name
+        )
+        self.protected_parents = {
+            parent for name in self.protected for parent in proper_suffixes(name)
+        }
+        rows = db.execute(select(Site, Account).join(Account).order_by(Site.id))
+        for site, account in rows:
+            aliases = {stored_name(alias) for alias in site.aliases}
+            pending = {
+                stored_name(alias) for alias in pending_aliases(site.pending_operation)
+            }
+            apex = stored_name(site.domain)
+            for name in {apex, *aliases, *pending}:
+                self.hold(name, account.id)
+            if site.pending_action in ("create", "delete") or account.deletion_pending:
+                continue
+            if site.pending_action == "set_aliases":
+                aliases.intersection_update(pending)
+            for name in {apex, *aliases}:
+                try:
+                    canonical = domain_key(name)
+                except ValueError:
+                    continue
+                self.hosts.setdefault(
+                    canonical, Host(site.id, account.id, account.owner_user_id)
+                )
+
+        # Site-backed mail domains are included through their site apex.
+        # Include independently stored account mail domains when present.
+        if inspect(db.connection()).has_table("mail_domains"):
+            for domain, account_id in db.execute(
+                text("SELECT domain, account_id FROM mail_domains")
+            ):
+                self.hold(stored_name(domain), account_id)
+
+    def hold(self, name: str, account_id: int) -> None:
+        if name.endswith(".*"):
+            # nginx's trailing wildcard can intersect any DNS subtree.
+            self.trailing_wildcards.add(account_id)
+            return
+        if name.startswith(("*.", ".")):
+            name = name.removeprefix("*").removeprefix(".")
+            self.wildcards.setdefault(name, set()).add(account_id)
+        for ancestor in (name, *proper_suffixes(name)):
+            self.subtrees.setdefault(ancestor, set()).add(account_id)
+
+    def may_authorize(self, account_id: int, domain: str) -> bool:
+        """Whether the account may serve every name in this DNS subtree."""
+        ancestors = (domain, *proper_suffixes(domain))
+        if domain in self.protected_parents or self.protected.intersection(ancestors):
+            return False
+        if (self.subtrees.get(domain, set()) | self.trailing_wildcards) - {account_id}:
+            return False
+        return all(
+            not (self.wildcards.get(ancestor, set()) - {account_id})
+            for ancestor in ancestors
+        )
+
+    def owns_zone(self, zone: DnsZone) -> bool:
+        return self.hosts.get(zone.domain) == Host(
+            zone.site_id, zone.account_id, zone.owner_user_id
+        ) and self.may_authorize(zone.account_id, zone.domain)
+
+
+class ZoneSet:
+    """Independent zones cannot be nested in the absence of delegation."""
+
+    def __init__(self) -> None:
+        self.domains: set[str] = set()
+        self.ancestors: set[str] = set()
+
+    def add(self, domain: str) -> None:
+        self.domains.add(domain)
+        self.ancestors.update(proper_suffixes(domain))
+
+    def overlaps(self, domain: str) -> bool:
+        return domain in self.ancestors or any(
+            parent in self.domains for parent in proper_suffixes(domain)
+        )
+
+
+def reserved_zones(db: Session) -> ZoneSet:
+    zones = ZoneSet()
+    for domain in db.scalars(
+        select(DnsZone.domain).where(
+            or_(
+                ~DnsZone.retiring,
+                DnsZone.published_revision != DnsZone.revision,
+                DnsZone.published.is_not(None),
+            )
+        )
+    ):
+        zones.add(domain)
+    return zones
+
+
+def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
+    authority = Authority(db, settings, nameservers(settings))
+    if not authority.owns_zone(zone) or reserved_zones(db).overlaps(zone.domain):
+        raise ZoneConflict("This account cannot currently publish the DNS zone.")
+
+
+def reconcile_inventory(engine: Engine, settings: Settings) -> None:
+    with Session(engine) as db, write_transaction(db):
+        template = read_template(db, settings)
+        authority = Authority(db, settings, template.nameservers)
+        existing = {
+            zone.domain: zone
+            for zone in db.scalars(
+                select(DnsZone).options(
+                    defer(DnsZone.records), defer(DnsZone.published)
+                )
+            )
+        }
+        selected = ZoneSet()
+
+        def priority(name: str) -> tuple[bool, int, str]:
+            zone = existing.get(name)
+            # Keep existing eligible zones when adding a new overlapping name.
+            return (zone is None or zone.retiring, name.count("."), name)
+
+        for name in sorted(authority.hosts, key=priority):
+            host = authority.hosts[name]
+            if authority.may_authorize(host.account_id, name) and not selected.overlaps(
+                name
+            ):
+                selected.add(name)
+
+        for zone in existing.values():
+            same_owner = authority.hosts.get(zone.domain) == Host(
+                zone.site_id, zone.account_id, zone.owner_user_id
+            )
+            removed = withdrawn(zone)
+            if not same_owner and removed:
+                db.delete(zone)
+                # A replacement gets its own defaults on the next pass.
+                continue
+            should_publish = same_owner and zone.domain in selected.domains
+            if not should_publish and not zone.retiring:
+                zone.retiring = True
+                enqueue(zone)
+            if should_publish and (
+                removed
+                or not zone.retiring
+                and zone.nameservers != template.nameservers
+            ):
+                zone.retiring = False
+                zone.nameservers = template.nameservers
+                enqueue(zone)
+        for name in sorted(selected.domains - existing.keys()):
+            host = authority.hosts[name]
+            db.add(
+                DnsZone(
+                    domain=name,
+                    site_id=host.site_id,
+                    account_id=host.account_id,
+                    owner_user_id=host.owner_id,
+                    records=record_json(template.records),
+                    nameservers=template.nameservers,
+                )
+            )
+
+
+@dataclass(frozen=True)
+class Publication:
+    domain: str
+    revision: int
+    deadline_ns: int
+    boot_id: str
+    params: dict[str, JsonValue]
+
+
+def ownership_generation(zone: DnsZone) -> str:
+    # Bind an authorization to this hosting identity, desired revision and
+    # particular dispatch lease. A subsequent claim always has a new lease.
+    return sha256(
+        json.dumps(
+            [
+                zone.domain,
+                zone.site_id,
+                zone.account_id,
+                zone.owner_user_id,
+                zone.revision,
+                zone.retiring,
+                zone.boot_id,
+                zone.deadline_ns,
+            ]
+        ).encode()
+    ).hexdigest()
+
+
+def claim(engine: Engine, settings: Settings) -> Publication | None:
+    boot_id = BOOT_ID_PATH.read_text().strip()
+    with Session(engine) as db, write_transaction(db):
+        cutoff = monotonic_ns()
+        pending = or_(
+            DnsZone.revision != DnsZone.published_revision,
+            and_(DnsZone.retiring, DnsZone.published.is_not(None)),
+        )
+        candidates = db.execute(
+            select(DnsZone.domain, DnsZone.retiring)
+            .where(
+                pending,
+                DnsZone.retry_at <= time(),
+                or_(
+                    DnsZone.boot_id.is_(None),
+                    DnsZone.boot_id != boot_id,
+                    DnsZone.deadline_ns <= cutoff,
+                ),
+            )
+            .order_by(DnsZone.retiring.desc(), DnsZone.retry_at, DnsZone.domain)
+        )
+        authority = Authority(db, settings, nameservers(settings))
+        reservations = reserved_zones(db)
+        for domain, retiring in candidates:
+            zone = db.get(DnsZone, domain)
+            assert zone is not None
+            if not retiring and (
+                not authority.owns_zone(zone) or reservations.overlaps(domain)
+            ):
+                continue
+            zone.boot_id = boot_id
+            zone.deadline_ns = monotonic_ns() + DISPATCH_SECONDS * 10**9
+            params = zone_params(
+                zone.domain,
+                [] if zone.retiring else zone.nameservers,
+                None if zone.retiring else zone.records,
+            )
+            params["dispatch_deadline_ns"] = zone.deadline_ns
+            params["ownership_generation"] = ownership_generation(zone)
+            return Publication(
+                zone.domain, zone.revision, zone.deadline_ns, boot_id, params
+            )
+    return None
+
+
+def publish(
+    engine: Engine, agent: AgentClient, settings: Settings, job: Publication
+) -> DnsReceipt:
+    with Session(engine) as db, ExitStack() as authorization:
+
+        def authorize(generation: str) -> bool:
+            # The agent already holds its config lock. Hold the SQLite writer
+            # lock from the final inventory check until the apply RPC returns.
+            authorization.enter_context(write_transaction(db, busy_timeout_ms=1000))
+            zone = db.get(DnsZone, job.domain)
+            if (
+                zone is None
+                or job.boot_id != BOOT_ID_PATH.read_text().strip()
+                or monotonic_ns() >= job.deadline_ns
+                or generation != job.params["ownership_generation"]
+                or generation != ownership_generation(zone)
+            ):
+                return False
+            if zone.retiring:
+                return True
+            authority = Authority(db, settings, nameservers(settings))
+            return authority.owns_zone(zone) and not reserved_zones(db).overlaps(
+                zone.domain
+            )
+
+        return DnsReceipt.model_validate(
+            asyncio.run(agent.call("dns.apply", job.params, authorize_dns=authorize))
+        )
+
+
+def finish(engine: Engine, job: Publication, receipt: DnsReceipt | None) -> None:
+    if receipt is not None and (receipt.serial is None) != (
+        job.params["records"] is None
+    ):
+        raise ValueError("DNS receipt does not match the desired operation")
+    with Session(engine) as db, write_transaction(db):
+        zone = db.get(DnsZone, job.domain)
+        if zone is None or (zone.boot_id, zone.deadline_ns) != (
+            job.boot_id,
+            job.deadline_ns,
+        ):
+            return
+        if receipt is not None:
+            zone.published_revision = job.revision
+            zone.published = (
+                None
+                if receipt.serial is None
+                else {
+                    "serial": receipt.serial,
+                    "nameservers": job.params["nameservers"],
+                    "records": job.params["records"],
+                }
+            )
+            zone.deadline_ns = 0
+        if zone.revision == job.revision:
+            zone.failed = receipt is None
+            zone.retry_at = time() + RETRY_SECONDS if receipt is None else 0
+
+
+async def run(
+    engine: Engine, agent: AgentClient, settings: Settings, stop: asyncio.Event
+) -> None:
+    if not settings.dns_enabled:
+        return
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(reconcile_inventory, engine, settings)
+            # Refresh the hosting inventory after each bounded batch.
+            for _ in range(10):
+                if (
+                    stop.is_set()
+                    or (job := await asyncio.to_thread(claim, engine, settings)) is None
+                ):
+                    break
+                try:
+                    receipt = await asyncio.to_thread(
+                        publish, engine, agent, settings, job
+                    )
+                    await asyncio.to_thread(finish, engine, job, receipt)
+                except (AgentError, ValueError) as error:
+                    logger.warning(
+                        "DNS publication failed for %s (%s)",
+                        job.domain,
+                        type(error).__name__,
+                    )
+                    await asyncio.to_thread(finish, engine, job, None)
+        except (OSError, ValueError, SQLAlchemyError) as error:
+            logger.warning(
+                "DNS reconciliation could not continue (%s)", type(error).__name__
+            )
+        try:
+            await asyncio.wait_for(stop.wait(), 5)
+        except TimeoutError:
+            pass

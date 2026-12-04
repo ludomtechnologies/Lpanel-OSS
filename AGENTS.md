@@ -20,7 +20,7 @@ api ──mutual TLS :7443 (private or public IP, heartbeat every 15 s)──> l
 panel nginx ──TLS :8088 (via-panel ingress)──> node nginx ──> client Node.js apps (systemd units, 127.0.0.1:<port>)
 ```
 
-- `agent/` — Rust **Cargo workspace**: `crates/proto` (shared JSON envelope, op types, validation), `crates/agent` → binary `lpanel-agent` (panel server), `crates/node` → binary `lpanel-node` (Node app servers; see `docs/NODES.md`). `lpanel-agent`: The **only** long-running component that runs as root. It runs a fixed allowlist of operations, validates every input, renders all config files for **hosted customer sites** from its own embedded templates, and never accepts file paths, file contents, or shell fragments from callers.
+- `agent/` — Rust **Cargo workspace**: `crates/proto` (shared JSON envelope, op types, validation), `crates/agent` → binary `lpanel-agent` (panel server), `crates/node` → binary `lpanel-node` (Node app servers; see `docs/NODES.md`). `lpanel-agent`: The **only** long-running component that runs as root. It runs a fixed allowlist of operations, validates every input, and renders all config files for **hosted customer sites** from its own embedded templates. It accepts customer file contents only for the confined file manager in rule 3. It never accepts shell fragments or caller-supplied configuration files.
 - `api/` — Python 3.12, FastAPI, SQLAlchemy 2, Alembic. Python package and distribution name: **`lpanel`**. Runs unprivileged as user `lpanel`. Its SQLite DB is the **source of truth** for panel state. It also provides the `lpanel` CLI (Typer) as a console script.
 - `web/` — Vue 3 + Vite + TypeScript + Pinia. **Three apps** from one project:
   - `web/src/admin/` → `web/dist/admin/`: admin SPA, served at the Admin Panel Domain (`LPANEL_ADMIN_DOMAIN`), starting at `/` with its own login.
@@ -102,7 +102,7 @@ The sandbox has no root and no systemd. The agent is designed for this:
 
 1. Never use a shell: no `sh -c`, no `shell=True`, no string-built commands. Always pass argv arrays.
 2. Every agent op validates its params with the functions in `agent/crates/proto/src/validate.rs`. Add a validator before adding an op that needs one.
-3. Paths are always derived inside the agent from validated identifiers (username, domain). Never accept a path from the API.
+3. The agent derives filesystem paths from validated identifiers (username, domain). Only `files.manage` and `files.upload` may accept account-relative file and destination selectors from the API. The agent derives and opens the account home itself, validates each selector component, and resolves selectors beneath that directory by descriptor without following symlinks or crossing mounts. File operations run as the account UID/GID in a confined worker. All other operations must derive their paths without API-supplied paths.
 4. Never put secrets in argv (they show up in `ps`). Pass them on stdin, or use a client library (e.g. `mysql_async` for MariaDB).
 5. Config changes are transactional: back up the old file, write the new one atomically (temp file, fsync, rename), run the validator (`nginx -t`, `php-fpm<ver> -t`), reload, and restore the backup on any failure.
 6. The agent socket checks peer credentials (`SO_PEERCRED`). Only uid 0 and the `lpanel` uid are accepted.

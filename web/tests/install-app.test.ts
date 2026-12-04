@@ -6,8 +6,8 @@ import { h, nextTick } from 'vue'
 import { createMemoryHistory, isNavigationFailure, NavigationFailureType } from 'vue-router'
 
 import LoginView from '../src/panel/LoginView.vue'
+import { clientPanelRoutes } from '../src/panel/routes'
 import JobView from '../src/panel/views/JobView.vue'
-import SitesView from '../src/panel/views/SitesView.vue'
 import { createPanelApi, panelApiKey, type Job } from '../src/shared/api/panel'
 import AppShell from '../src/shared/components/AppShell.vue'
 import { createPanelRouter } from '../src/shared/router'
@@ -53,7 +53,7 @@ async function mountSites(password: string | null) {
   const loadJob = vi.spyOn(api, 'job')
   const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
     { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
-    { path: '/sites', name: 'sites', component: SitesView },
+    ...clientPanelRoutes.filter(({ name }) => name === 'sites' || name === 'site-uptime'),
   ])
   const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
   app.provide(panelApiKey, api).use(pinia).use(router)

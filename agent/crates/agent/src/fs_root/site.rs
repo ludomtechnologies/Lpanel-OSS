@@ -129,7 +129,7 @@ impl SiteDocroot {
         index.write_all(PLACEHOLDER)?;
         set_attributes(&index, 0o644, self.owner)?;
         index.sync_all()?;
-        // www-data must be able to traverse the account's web directory and the site.
+        // The nginx worker uses the www-data group to traverse the account's web directory.
         set_attributes(&docroot, 0o755, self.owner)?;
         docroot.sync_all()?;
         set_attributes(&site, 0o755, self.owner)?;

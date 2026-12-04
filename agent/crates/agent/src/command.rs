@@ -3,6 +3,8 @@ use std::{
     fs::File,
     future::Future,
     io,
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
     pin::Pin,
     process::{ExitStatus, Output, Stdio},
     sync::Arc,
@@ -28,11 +30,14 @@ pub struct Command {
     pub args: Vec<OsString>,
     pub timeout: Duration,
     wait_for_exit_on_failure: bool,
+    keep_timeout_output: bool,
     input: Option<CommandInput>,
     input_file: Option<CommandFile>,
     output_file: Option<CommandFile>,
     clear_environment: bool,
     stdout_limit: usize,
+    working_directory: Option<PathBuf>,
+    stop_after_stdout_limit: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -62,16 +67,34 @@ impl Command {
             args: Vec::new(),
             timeout,
             wait_for_exit_on_failure: false,
+            keep_timeout_output: false,
             input: None,
             input_file: None,
             output_file: None,
             clear_environment: false,
             stdout_limit: MAX_CAPTURE_BYTES,
+            working_directory: None,
+            stop_after_stdout_limit: false,
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub(crate) fn wrap(
+        mut self,
+        program: impl Into<OsString>,
+        prefix: impl IntoIterator<Item = impl Into<OsString>>,
+        timeout: Duration,
+    ) -> Self {
+        let original = std::mem::replace(&mut self.program, program.into());
+        let args = std::mem::take(&mut self.args);
+        self.args.extend(prefix.into_iter().map(Into::into));
+        self.args.push(original);
+        self.args.extend(args);
+        self.timeout = timeout;
         self
     }
 
@@ -85,6 +108,11 @@ impl Command {
         self.stdout_limit
     }
 
+    pub(crate) fn keep_timeout_output(mut self) -> Self {
+        self.keep_timeout_output = true;
+        self
+    }
+
     pub(crate) fn clear_environment(mut self) -> Self {
         self.clear_environment = true;
         self
@@ -92,6 +120,16 @@ impl Command {
 
     pub(crate) fn stdout_limit(mut self, limit: usize) -> Self {
         self.stdout_limit = limit;
+        self
+    }
+
+    pub(crate) fn working_directory(mut self, path: PathBuf) -> Self {
+        self.working_directory = Some(path);
+        self
+    }
+
+    pub(crate) fn stop_after_stdout_limit(mut self) -> Self {
+        self.stop_after_stdout_limit = true;
         self
     }
 
@@ -147,6 +185,9 @@ impl CommandRunner for RealRunner {
             if command.clear_environment {
                 process.env_clear();
             }
+            if let Some(directory) = &command.working_directory {
+                process.current_dir(directory);
+            }
             let stdout = match &command.output_file {
                 Some(file) => Stdio::from(file.0.try_clone()?),
                 None => Stdio::piped(),
@@ -171,6 +212,8 @@ impl CommandRunner for RealRunner {
                 .take()
                 .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
             let stdin = child.stdin.take();
+            let mut captured_stdout = Vec::new();
+            let mut captured_stderr = Vec::new();
             let output = timeout(command.timeout, async {
                 let write_input = async {
                     if let (Some(mut stdin), Some(input)) = (stdin, &command.input) {
@@ -180,28 +223,46 @@ impl CommandRunner for RealRunner {
                 };
                 let read_output = async {
                     match stdout {
-                        Some(stdout) => capture(stdout, command.stdout_limit).await,
-                        None => Ok(Vec::new()),
+                        Some(mut stdout) if command.stop_after_stdout_limit => {
+                            capture(
+                                (&mut stdout).take(command.stdout_limit as u64),
+                                &mut captured_stdout,
+                                command.stdout_limit,
+                            )
+                            .await?;
+                            if captured_stdout.len() == command.stdout_limit
+                                && let Some(pid) = group.0
+                            {
+                                let _ = killpg(pid, Signal::SIGKILL);
+                            }
+                        }
+                        Some(stdout) => {
+                            capture(stdout, &mut captured_stdout, command.stdout_limit).await?
+                        }
+                        None => (),
                     }
+                    Ok(())
                 };
-                let (stdout, stderr, ()) =
-                    tokio::try_join!(read_output, capture(stderr, MAX_CAPTURE_BYTES), write_input)?;
+                tokio::try_join!(
+                    read_output,
+                    capture(stderr, &mut captured_stderr, MAX_CAPTURE_BYTES),
+                    write_input
+                )?;
                 // Reap only after the pipes close. A descendant may still
                 // hold them open after the original process has exited.
-                let status = child.wait().await?;
-                Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                })
+                child.wait().await
             })
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out")));
 
             match output {
-                Ok(output) => {
+                Ok(status) => {
                     group.0 = None;
-                    Ok(output)
+                    Ok(Output {
+                        status,
+                        stdout: captured_stdout,
+                        stderr: captured_stderr,
+                    })
                 }
                 Err(error) => {
                     drop(group);
@@ -216,20 +277,31 @@ impl CommandRunner for RealRunner {
                     } else {
                         reap_in_background(async move { child.wait().await });
                     }
-                    Err(error)
+                    if command.keep_timeout_output && error.kind() == io::ErrorKind::TimedOut {
+                        Ok(Output {
+                            status: ExitStatus::from_raw(nix::libc::SIGKILL),
+                            stdout: captured_stdout,
+                            stderr: captured_stderr,
+                        })
+                    } else {
+                        Err(error)
+                    }
                 }
             }
         })
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
-    let mut captured = Vec::new();
+async fn capture(
+    mut stream: impl AsyncRead + Unpin,
+    captured: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
-            return Ok(captured);
+            return Ok(());
         }
         let keep = read.min(limit - captured.len());
         captured.extend_from_slice(&buffer[..keep]);
@@ -254,6 +326,22 @@ impl Drop for ProcessGroup {
             let _ = killpg(pid, Signal::SIGKILL);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retains_captured_output_when_requested_after_timeout() {
+    let output = RealRunner
+        .run(
+            &Command::new("/usr/bin/yes", Duration::from_millis(200))
+                .args(["already captured"])
+                .keep_timeout_output(),
+        )
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.starts_with(b"already captured\n"));
+    assert!(output.stdout.len() <= MAX_CAPTURE_BYTES);
 }
 
 #[cfg(test)]
@@ -655,6 +743,17 @@ mod tests {
         assert_eq!(output.stderr.len(), MAX_CAPTURE_BYTES);
         assert!(output.stdout.starts_with(b"stdout\n"));
         assert!(output.stderr.starts_with(b"stderr\n"));
+    }
+
+    #[tokio::test]
+    async fn stops_a_bounded_stdout_producer_and_returns_the_prefix() {
+        let command = Command::new("/usr/bin/yes", Duration::from_secs(5))
+            .args(["record"])
+            .stop_after_stdout_limit();
+        let output = RealRunner.run(&command).await.unwrap();
+        assert_eq!(output.status.signal(), Some(nix::libc::SIGKILL));
+        assert_eq!(output.stdout.len(), MAX_CAPTURE_BYTES);
+        assert!(output.stdout.starts_with(b"record\nrecord\n"));
     }
 
     #[tokio::test]

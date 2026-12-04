@@ -109,6 +109,7 @@ function remove(site: ClientSchema['SiteView']) {
   <section aria-labelledby="sites-title">
     <PageHeader title="Sites" description="Manage your domains, PHP versions, and app installs." heading-id="sites-title">
       <button class="primary" type="button" :disabled="pending || busy" @click="refreshSites">Refresh</button>
+      <RouterLink class="button-link" :to="{ name: 'site-uptime' }">Site uptime</RouterLink>
     </PageHeader>
     <InstallAppWizard v-if="installing" :site="installing" @close="closeInstaller" />
     <ResourceState :pending="pending" :error="error" @retry="refresh">

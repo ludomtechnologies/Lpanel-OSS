@@ -8,6 +8,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    String,
     delete,
     event,
     func,
@@ -64,6 +65,28 @@ class NodeJoinReceipt(Base):
     request_hash: Mapped[str]
     cert_pem: Mapped[str]
     expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
+class DnsZone(Base):
+    __tablename__ = "dns_zones"
+
+    domain: Mapped[str] = mapped_column(primary_key=True)
+    # These IDs survive site deletion until the daemon confirms withdrawal.
+    site_id: Mapped[int]
+    account_id: Mapped[int]
+    owner_user_id: Mapped[int] = mapped_column(index=True)
+    records: Mapped[list[JsonValue]] = mapped_column(JSON)
+    nameservers: Mapped[list[str]] = mapped_column(JSON)
+    revision: Mapped[int] = mapped_column(default=1)
+    published_revision: Mapped[int] = mapped_column(default=0)
+    published: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    retiring: Mapped[bool] = mapped_column(default=False)
+    failed: Mapped[bool] = mapped_column(default=False)
+    retry_at: Mapped[float] = mapped_column(default=0.0)
+    boot_id: Mapped[str | None]
+    deadline_ns: Mapped[int] = mapped_column(default=0)
 
 
 class User(Base):
@@ -174,11 +197,16 @@ class Plan(Base):
         Enum("monthly", "yearly", name="plan_period", create_constraint=True)
     )
     disk_mb: Mapped[int]
+    mail_quota_mb: Mapped[int | None]
     bandwidth_gb: Mapped[int]
     max_sites: Mapped[int]
     max_databases: Mapped[int]
+    max_cron_jobs: Mapped[int] = mapped_column(server_default="5")
     max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
     laravel_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    runtime_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
     revision: Mapped[int] = mapped_column(server_default="0")
@@ -302,6 +330,13 @@ class Site(Base):
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
+    protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    pending_site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True), active_history=True
     )
@@ -312,6 +347,87 @@ class Site(Base):
     @property
     def pending_action(self) -> JsonValue:
         return (self.pending_operation or {}).get("action")
+
+
+class MonitoringServer(Base):
+    __tablename__ = "monitoring_servers"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    label: Mapped[str]
+    sampled_at: Mapped[int] = mapped_column(index=True)
+    alerts: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    latest: Mapped[dict[str, float]] = mapped_column(JSON)
+
+
+class MetricBucket(Base):
+    __tablename__ = "monitoring_buckets"
+    __table_args__ = (Index("ix_monitoring_buckets_retention", "step", "start"),)
+
+    server: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_servers.key", ondelete="CASCADE"), primary_key=True
+    )
+    step: Mapped[int] = mapped_column(primary_key=True)
+    start: Mapped[int] = mapped_column(primary_key=True)
+    values: Mapped[dict[str, list[float]]] = mapped_column(JSON)
+
+
+class MonitorTarget(Base):
+    __tablename__ = "monitoring_targets"
+
+    key: Mapped[str] = mapped_column(primary_key=True)
+    site_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), unique=True
+    )
+    checked_at: Mapped[int]
+    up: Mapped[bool | None]
+    reason: Mapped[str]
+    incident_start: Mapped[int | None]
+
+
+class UptimeMonth(Base):
+    __tablename__ = "monitoring_months"
+    __table_args__ = (Index("ix_monitoring_months_month", "month"),)
+
+    target: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_targets.key", ondelete="CASCADE"), primary_key=True
+    )
+    month: Mapped[str] = mapped_column(primary_key=True)
+    up_seconds: Mapped[int]
+    observed_seconds: Mapped[int]
+
+
+class MonitorIncident(Base):
+    __tablename__ = "monitoring_incidents"
+    __table_args__ = (Index("ix_monitoring_incidents_end", "ended_at"),)
+
+    target: Mapped[str] = mapped_column(
+        ForeignKey("monitoring_targets.key", ondelete="CASCADE"), primary_key=True
+    )
+    started_at: Mapped[int] = mapped_column(primary_key=True)
+    ended_at: Mapped[int | None]
+    recovery_observed: Mapped[bool | None]
+    reason: Mapped[str]
+
+
+class MailDomainAuthorization(Base):
+    __tablename__ = "mail_domain_authorizations"
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class MailSettings(Base):
+    __tablename__ = "mail_settings"
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int]
+    applied_revision: Mapped[int]
+    applied_config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    job_id: Mapped[int]
 
 
 class SiteName(Base):
@@ -450,6 +566,15 @@ class Job(Base):
     finished_at: Mapped[datetime | None]
 
 
+class GuardAlert(Base):
+    __tablename__ = "guard_alerts"
+
+    finding_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+
+
 class OutboxEmail(Base):
     __tablename__ = "outbox_emails"
 
@@ -491,3 +616,31 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+
+class AccountBackup(Base):
+    __tablename__ = "account_backups"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    # Keep this identifier after account deletion so retention can remove the archive.
+    account_id: Mapped[int] = mapped_column(index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"), unique=True)
+    size_bytes: Mapped[int | None]
+    databases: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    remote_status: Mapped[str]
+    removing: Mapped[bool] = mapped_column(server_default="0")
+
+
+class AccountBackupSchedule(Base):
+    __tablename__ = "account_backup_schedules"
+    __table_args__ = (
+        CheckConstraint("frequency IN ('disabled', 'daily', 'weekly')"),
+        CheckConstraint("keep BETWEEN 1 AND 30"),
+    )
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    frequency: Mapped[str]
+    keep: Mapped[int]
+    next_run_at: Mapped[datetime | None] = mapped_column(index=True)

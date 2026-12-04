@@ -24,13 +24,16 @@ LPANEL_SERVER_FINGERPRINT=$fingerprint
 LPANEL_PANEL_DOMAIN=panel.example.test
 LPANEL_MAIL_HOST=mail.example.test
 LPANEL_LANDING_DOMAIN=example.test
+LPANEL_DNS_ENABLED=false
 EOF
 printf 'events {}\nhttp {}\n' >"$test_root/etc/nginx/nginx.conf"
 printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.txt"
 
 for release in "$old" "$new"; do
   mkdir -p "$release"/{bin,api/wheels,web/admin,web/panel,web/landing,scripts,packaging/systemd/panel,venv/bin}
-  touch "$release"/{bin/lpanel-agent,bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
+  touch "$release"/{bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
+  printf '#!/usr/bin/env bash\n[[ "$1" == retire-firewall || "$1" == restore-firewall ]]\n' >"$release/bin/lpanel-agent"
+  chmod +x "$release/bin/lpanel-agent"
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   printf '1\n' >"$release/SCHEMA"
   mkdir -p "$release/packaging/systemd/panel/nginx.service.d"
@@ -43,9 +46,12 @@ for release in "$old" "$new"; do
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|^PHP_DIR=.*|PHP_DIR=$test_root/etc/php|" \
       -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$test_root/bin|" \
+      -e "s|^DNS_DIRECTORY=.*|DNS_DIRECTORY=$test_root/etc/powerdns/lpanel|" \
+      -e "s|^SYSTEMD_RUNTIME_DIR=.*|SYSTEMD_RUNTIME_DIR=$test_root/run/systemd/system|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
       -e "s|/usr/bin/unzip|$test_root/bin/unzip|g" \
+      -e "s|/usr/sbin/nft|$test_root/bin/nft|g" \
       -e "s|/var/cache/lpanel/uv|$test_root/cache/uv|g" \
       -e "s|/usr/bin/git|$test_root/bin/git|g" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
@@ -53,6 +59,7 @@ for release in "$old" "$new"; do
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|^VAR=.*|VAR=$test_root/var/lpanel|" \
+      -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|^LOCK=.*|LOCK=$test_root/run/update.lock|" \
       -e "s|^UNINSTALL_STATE=.*|UNINSTALL_STATE=$test_root/var/lpanel-uninstall|" \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
@@ -60,6 +67,7 @@ for release in "$old" "$new"; do
   sed -e "s|^AGENT_STATE=.*|AGENT_STATE=$state|" \
       -e "s|/etc/nginx/lpanel/sites|$test_root/etc/nginx/lpanel/sites|" \
       -e "s|/etc/php|$test_root/etc/php|" \
+      -e "s|/etc/systemd/system|$test_root/systemd|" \
       "$ROOT/scripts/lpanel-update-lock" >"$release/scripts/lpanel-update-lock"
   sed -e 's/time.time(), dev)/float(os.environ["ACTIVATION_TEST_TIME"]) + int(Path(token).with_name("clock-step").exists()) * 7200, dev)/' \
     "$ROOT/scripts/lpanel-update-license" >"$release/scripts/lpanel-update-license"
@@ -106,15 +114,19 @@ STUB
       -e "s|^ACME_ROOT=.*|ACME_ROOT=$test_root/acme-fs/var/lib/lpanel-acme|" \
       -e "s|^LE=.*|LE=$test_root/letsencrypt/live|" \
       -e "s|^PREFIX=.*|PREFIX=$prefix|" \
-      -e '/^    nginx_render_journal commit-deferred$/a\    if [[ -f "$ACTIVATION_TEST_ROOT/fail-commit-exit" ]]; then exit 42; fi' \
+      -e '/^    nginx_render_journal commit-deferred$/i\    if [[ -f "$ACTIVATION_TEST_ROOT/crash-before-firewall-commit" ]]; then kill -KILL "$PPID"; exit 42; fi' \
+      -e '/^    nginx_render_journal commit-deferred$/a\    if [[ -f "$ACTIVATION_TEST_ROOT/crash-after-firewall-commit" ]]; then kill -KILL "$PPID"; exit 42; fi\n    if [[ -f "$ACTIVATION_TEST_ROOT/fail-commit-exit" ]]; then exit 42; fi' \
       -e '/^\[\[ \$EUID -eq 0 \]\]/d' \
       "$ROOT/scripts/lpanel-system" >"$release/scripts/lpanel-system"
   chmod +x "$release/venv/bin/lpanel" "$release/scripts/"lpanel-{activate,system,update}
 done
+install -m 0755 /dev/null "$test_root/bin/nft"
+sed -i '/^# lpanel-panel-firewall-v1$/d; /lpanel-panel-firewall.service$/d' "$old/packaging/systemd/panel/lpanel-agent.service"
+cp "$ROOT/packaging/systemd/panel/lpanel-panel-firewall.service" "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
-cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1} "$new/packaging/"
+cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1} "$new/packaging/"
 ln -s "$old" "$prefix/current"
 cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
 touch "$test_root/active/"lpanel-{agent,api}.service "$test_root/enabled/lpanel-agent.service"
@@ -155,6 +167,7 @@ set -euo pipefail
 [[ ! -v LPANEL_ACTIVATION_RESULT ]]
 shift 3
 if [[ ( -f "$ACTIVATION_TEST_ROOT/fail-db-restore-sync" ||
+        -f "$ACTIVATION_TEST_ROOT/fail-db-restore-recovery" ||
         -f "$ACTIVATION_TEST_ROOT/fail-db-sidecar-cleanup" ) && "$3" == -c &&
       "$4" == *'os.replace(replacement, target)'* ]]; then
   exec /usr/bin/python3 -I -c '
@@ -175,7 +188,13 @@ fsync = os.fsync
 
 def fail_directory_sync_once(fd):
     if stat.S_ISDIR(os.fstat(fd).st_mode) and db.read_bytes() != original:
-        os.fsync = fsync
+        if (root / "fail-db-restore-recovery").exists():
+            def fail_recovery_sync(fd):
+                raise OSError(errno.EIO, "injected SQLite recovery sync failure")
+
+            os.fsync = fail_recovery_sync
+        else:
+            os.fsync = fsync
         raise OSError(errno.EIO, "injected SQLite restore sync failure")
     fsync(fd)
 
@@ -311,6 +330,8 @@ case "$*" in
       [[ "$unit" == *.* ]] || unit="$unit.service"
       file="$ACTIVATION_TEST_ROOT/systemd/$unit"
       active="$ACTIVATION_TEST_ROOT/active/$unit"
+      enable_dir="$ACTIVATION_TEST_ROOT/systemd"
+      if [[ "$enablement" == enabled-runtime ]]; then enable_dir="$ACTIVATION_TEST_ROOT/run/systemd/system"; fi
       case "$action" in
         list-unit-files)
           if [[ -f "$ACTIVATION_TEST_ROOT/enabled/$unit" ]]; then
@@ -328,12 +349,40 @@ case "$*" in
           [[ -f "$active" ]] || exit 3 ;;
         enable)
           [[ -f "$file" ]]
+          if [[ "$unit" == lpanel-panel-firewall.service ]]; then
+            if grep -Fxq 'WantedBy=sysinit.target' "$file"; then
+              directory="$enable_dir/sysinit.target.wants"
+            else
+              directory="$enable_dir/sysinit.target.requires"
+            fi
+            mkdir -p -- "$directory"
+            ln -sfn -- "$file" "$directory/$unit"
+          fi
           touch "$ACTIVATION_TEST_ROOT/$enablement/$unit"
           if [[ $now -eq 1 ]]; then touch "$active"; fi ;;
         disable)
+          if [[ "$unit" == lpanel-panel-firewall.service ]]; then
+            rm -f -- "$enable_dir"/sysinit.target.{wants,requires}/"$unit"
+          fi
           rm -f -- "$ACTIVATION_TEST_ROOT/$enablement/$unit" ;;
         start|restart)
           [[ -f "$file" ]]
+          if [[ "$unit" == lpanel-agent.service ]] &&
+              grep -Fxq 'Requires=lpanel-panel-firewall.service' "$file" &&
+              [[ ! -f "$ACTIVATION_TEST_ROOT/active/lpanel-panel-firewall.service" ]]; then
+            if [[ "$action" == restart ]]; then rm -f -- "$active"; fi
+            systemctl start lpanel-panel-firewall.service
+          fi
+          if [[ "$unit" == lpanel-panel-firewall.service && ! -f "$active" ]]; then
+            [[ ! -f "$ACTIVATION_TEST_ROOT/active/lpanel-agent.service" ]]
+            [[ -x "$ACTIVATION_TEST_ROOT/opt/firewall-boot/scripts/lpanel-system" ]]
+            marker="$ACTIVATION_TEST_ROOT/run/lpanel-firewall-boot-failed"
+            touch "$marker"
+            if [[ -f "$ACTIVATION_TEST_ROOT/test-firewall-commands" ]]; then
+              "$ACTIVATION_TEST_ROOT/opt/firewall-boot/scripts/lpanel-system" restore-panel-firewall 8<&-
+            fi
+            rm -- "$marker"
+          fi
           if [[ "$unit" == lpanel-api.service ]]; then
             version="$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")"
             if [[ -f "$loaded_guard" ]]; then
@@ -377,6 +426,9 @@ PY
           touch "$active" ;;
         stop)
           [[ -f "$file" || -f "$active" ]] || exit 5
+          if [[ "$unit" == lpanel-panel-firewall.service ]]; then
+            [[ ! -e "$ACTIVATION_TEST_ROOT/enabled/$unit" ]]
+          fi
           if [[ "$unit" == lpanel-api.service && -f "$ACTIVATION_TEST_ROOT/fail-recovery-stop" &&
                 -f "$ACTIVATION_TEST_ROOT/api-write-accepted" &&
                 "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]; then
@@ -592,6 +644,146 @@ update() {
 }
 activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
+
+if [[ "${1:-}" == --firewall-* ]]; then
+  touch "$test_root/test-firewall-commands"
+  mkdir "$state/firewall"
+  touch "$state/firewall/state.json"
+  cat >"$new/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  restore-firewall)
+    [[ ! -f "$ACTIVATION_TEST_ROOT/firewall-restore-fails" ]]
+    touch "$ACTIVATION_TEST_ROOT/firewall-live" ;;
+  retire-firewall)
+    [[ "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]
+    touch "$ACTIVATION_TEST_ROOT/firewall-removal-attempted"
+    [[ ! -f "$ACTIVATION_TEST_ROOT/firewall-removal-fails" ]]
+    rm -f "$ACTIVATION_TEST_ROOT/firewall-live"
+    if [[ -f "$ACTIVATION_TEST_ROOT/crash-after-firewall-remove" ]]; then kill -KILL "$PPID"; fi ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$new/bin/lpanel-agent"
+  if [[ "$1" == --firewall-boot-migration ]]; then
+    unit=lpanel-panel-firewall.service
+    installed="$test_root/systemd/$unit"
+    sed 's/^WantedBy=sysinit.target$/RequiredBy=sysinit.target/' \
+      "$new/packaging/systemd/panel/$unit" >"$old/packaging/systemd/panel/$unit"
+    cp "$old/packaging/systemd/panel/$unit" "$installed"
+    cp "$new/packaging/systemd/panel/lpanel-agent.service" "$old/packaging/systemd/panel/"
+    sed -i '/^After=lpanel-panel-firewall.service$/a Requires=lpanel-panel-firewall.service' \
+      "$old/packaging/systemd/panel/lpanel-agent.service"
+    cp "$old/packaging/systemd/panel/lpanel-agent.service" "$test_root/systemd/"
+    systemctl enable "$unit"
+    systemctl enable --runtime "$unit"
+    for directory in "$test_root/systemd" "$test_root/run/systemd/system"; do
+      [[ -L "$directory/sysinit.target.requires/$unit" ]]
+    done
+    printf 'previous rules\n' >"$test_root/firewall-live"
+    touch "$test_root/firewall-restore-fails"
+    activate "$new" >"$test_root/firewall-boot-migration.log" 2>&1 || {
+      cat "$test_root/firewall-boot-migration.log"
+      exit 1
+    }
+    [[ "$(readlink "$test_root/systemd/sysinit.target.wants/$unit")" == "$installed" ]]
+    for directory in "$test_root/systemd" "$test_root/run/systemd/system"; do
+      [[ ! -L "$directory/sysinit.target.requires/$unit" ]]
+    done
+    grep -Fq 'firewall boot restore failed; the panel agent will retry' "$test_root/firewall-boot-migration.log"
+    [[ -f "$test_root/run/lpanel-firewall-boot-failed" && ! -f "$test_root/active/$unit" ]]
+    [[ -f "$test_root/active/lpanel-agent.service" && -f "$test_root/active/lpanel-api.service" ]]
+    [[ "$(<"$test_root/firewall-live")" == 'previous rules' ]]
+    exit 0
+  fi
+  if [[ "$1" == --firewall-crash-* ]]; then
+    # Simulate an external kill across the nginx journal decision. The stable
+    # boot loader is invoked directly before bringing up the stub agent.
+    activate "$new"
+    phase="${1#--firewall-crash-}"
+    touch "$test_root/crash-$phase-firewall-commit"
+    if activate --rollback >"$test_root/firewall-crash.log" 2>&1; then exit 1; fi
+    rm "$test_root/crash-$phase-firewall-commit"
+    journal="$state/transactions/system-nginx.restart"
+    [[ "$(readlink "$prefix/current")" == "$old" && -f "$journal/firewall-retirement" ]]
+    [[ -f "$test_root/firewall-live" && -f "$test_root/enabled/lpanel-panel-firewall.service" ]]
+    rm "$test_root/firewall-live" # kernel state disappears on reboot
+    "$prefix/firewall-boot/scripts/lpanel-system" restore-panel-firewall
+    if [[ "$phase" == before ]]; then
+      [[ ! -s "$journal/decision" && -f "$test_root/firewall-live" ]]
+      [[ ! -e "$test_root/firewall-removal-attempted" && -f "$test_root/enabled/lpanel-panel-firewall.service" ]]
+    else
+      [[ -s "$journal/decision" && ! -e "$test_root/firewall-live" ]]
+      [[ -f "$test_root/firewall-removal-attempted" && ! -e "$test_root/enabled/lpanel-panel-firewall.service" ]]
+      "$prefix/firewall-boot/scripts/lpanel-system" recover-nginx --boot
+      [[ ! -e "$journal" && ! -e "$test_root/systemd/lpanel-panel-firewall.service" ]]
+    fi
+    exit 0
+  fi
+  if [[ "$1" == --firewall-downgrade ]]; then
+    printf '2\n' >"$new/SCHEMA"
+    activate "$new"
+    [[ -f "$test_root/firewall-live" ]]
+    # A refused switch leaves the existing firewall enforced.
+    touch "$test_root/refuse-during-rollback"
+    if activate --rollback --restore-db >"$test_root/firewall-refused.log" 2>&1; then exit 1; fi
+    [[ ! -e "$test_root/firewall-removal-attempted" && -f "$test_root/firewall-live" ]]
+    [[ "$(readlink "$prefix/current")" == "$new" ]]
+    rm "$test_root/refuse-during-rollback" "$test_root/etc/license-status.json"
+
+    # Recovery exits with the API guarded when SQLite restoration cannot be verified.
+    touch "$test_root/fail-db-restore-recovery"
+    if LPANEL_MANAGE_PENDING_UPDATE=1 LPANEL_ACTIVATION_RESULT="$activation_result" \
+        activate --rollback --restore-db >"$test_root/firewall-downgrade.log" 2>&1; then exit 1; fi
+    grep -Fq 'injected SQLite recovery sync failure' "$test_root/firewall-downgrade.log"
+    grep -Fq 'could not verify that the panel database was restored' "$test_root/firewall-downgrade.log"
+    [[ "$(readlink "$prefix/current")" == "$new" ]]
+    [[ -f "$test_root/firewall-live" && ! -e "$test_root/firewall-removal-attempted" ]]
+    [[ -f "$test_root/enabled/lpanel-panel-firewall.service" && -f "$test_root/api-loaded-guard" ]]
+    exit 0
+  fi
+  if [[ "$1" == --firewall-rollback-verified ]]; then
+    # The already-installed panel has the API proxy group before nginx renders.
+    touch "$test_root/proxy-group"
+    ln -s "$old/scripts/lpanel-system" "$test_root/usr/local/sbin/lpanel-system"
+    "$old/scripts/lpanel-system" render
+  fi
+  printf '1.2.4\n' >"$test_root/fail-loopback"
+  if [[ "$1" == --firewall-retirement-interrupted ]]; then
+    touch "$test_root/crash-after-firewall-remove"
+  elif [[ "$1" == --firewall-rollback ]]; then
+    touch "$test_root/firewall-removal-fails"
+  fi
+  if LPANEL_MANAGE_PENDING_UPDATE=1 LPANEL_ACTIVATION_RESULT="$activation_result" \
+      activate "$new" >"$test_root/firewall-rollback.log" 2>&1; then
+    echo 'activation accepted an unverified firewall removal' >&2
+    exit 1
+  fi
+  grep -Fq 'health check failed for 1.2.4' "$test_root/firewall-rollback.log"
+  if [[ "$1" == --firewall-rollback-verified ]]; then
+    grep -Fxq 'rolled_back 1.2.3' "$activation_result" || { cat "$test_root/firewall-rollback.log"; exit 1; }
+    [[ "$(readlink "$prefix/current")" == "$old" && ! -e "$state/firewall-activation" ]]
+    [[ ! -e "$test_root/firewall-live" && ! -e "$test_root/systemd/lpanel-panel-firewall.service" ]]
+    exit 0
+  fi
+  if [[ "$1" == --firewall-rollback ]]; then
+    grep -Fq 'could not verify panel firewall retirement after rollback' "$test_root/firewall-rollback.log"
+    [[ -f "$test_root/firewall-live" ]]
+    rm "$test_root/firewall-removal-fails"
+  else
+    [[ ! -e "$test_root/firewall-live" ]]
+    rm "$test_root/crash-after-firewall-remove"
+  fi
+  [[ -f "$test_root/firewall-removal-attempted" && -f "$test_root/enabled/lpanel-panel-firewall.service" ]]
+  [[ "$(readlink "$prefix/current")" == "$old" && -f "$state/firewall-activation" ]]
+  [[ "$(readlink "$prefix/releases/.pending-update")" == "$new" && ! -e "$activation_result" ]]
+  "$prefix/firewall-boot/scripts/lpanel-system" restore-panel-firewall
+  [[ ! -e "$state/firewall-activation" && ! -e "$test_root/firewall-live" ]]
+  [[ ! -e "$test_root/systemd/lpanel-panel-firewall.service" && ! -e "$test_root/enabled/lpanel-panel-firewall.service" ]]
+  exit 0
+fi
+
 printf 'preserve this file\n' >"$test_root/protected/last-switch-db"
 ln -s "$test_root/protected" "$test_root/var/lpanel/backups"
 ln -s "$test_root/protected" "$state/update-backups"
@@ -814,9 +1006,70 @@ printf 'saved pool\n' >"$pools/lp-alice.off"
 assert_rollback_blocked 'cannot restore suspended PHP-FPM pools'
 [[ "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
 rm "$pools/lp-alice.off"
+grep -Fqx 'map $server_name $lpanel_directory_auth_site { default ""; }' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+grep -Fqx 'limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;' \
+  "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
+site_tools="$state/site-tools/alice"
+install -d -m 0700 "$state/site-tools" "$site_tools"
+site_rules="$site_tools/$(printf '%064d' 0)"
+printf '{"protection":[{"path":"/private"}]}\n' >"$site_rules"
+chmod 0600 "$site_rules"
+assert_rollback_blocked 'target release cannot preserve site tools'
+if output="$(update --rollback --restore-db 2>&1)"; then
+  echo "updater rolled back to a release that cannot preserve directory protection" >&2
+  exit 1
+fi
+[[ "$output" == *"target release cannot preserve site tools"* ]]
+cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+[[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'after update' ]]
+printf '{malformed\n' >"$site_rules"
+assert_rollback_blocked 'could not verify saved site tools'
 rm "$test_root/nginx-lua-enabled"
+printf '{"protection":[{"path":"/private"}]}\n' >"$site_rules"
+cp "$ROOT/packaging/site-directory-protection-v1" "$old/packaging/"
 assert_rollback_blocked 'release switch deferred to preserve phpMyAdmin'
+rm "$old/packaging/site-directory-protection-v1"
+printf '{"redirects":[{"path":"/old"}],"protection":[]}\n' >"$site_rules"
+assert_rollback_blocked 'Remove redirects, error pages, and directory protection in Site tools'
+printf '{"protection":[]}\n' >"$site_rules"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE sites (site_tools TEXT)")
+    db.execute("INSERT INTO sites VALUES (?)", ('{"redirects":[],"errors":[{"status":404}],"protection":[]}',))
+PY
+assert_rollback_blocked 'target release cannot preserve site tools'
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE sites")
+PY
 touch "$test_root/nginx-lua-enabled"
+
+hosted_unit="$test_root/systemd/lpanel-hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.service"
+touch "$hosted_unit"
+assert_rollback_blocked 'target release is incompatible with hosted runtimes'
+if output="$(update --rollback --restore-db 2>&1)"; then
+  echo 'updater rolled back to a release without the hosted app launcher' >&2
+  exit 1
+fi
+[[ "$output" == *'target release is incompatible with hosted runtimes'* ]]
+cmp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+rm "$hosted_unit"
+mkdir -m 0700 "$state/hosted-runtime"
+hosted_record="$state/hosted-runtime/alice-app-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+touch "$hosted_record"
+assert_rollback_blocked 'target release is incompatible with hosted runtimes'
+rm "$hosted_record"
 
 mv "$marker" "$marker.save"
 if activate --rollback --restore-db; then
@@ -1049,7 +1302,7 @@ grep -Fq 'could not verify the restored panel through nginx' "$test_root/proxy-o
 
 # First install has no API unit for systemctl to stop before migration.
 rm -f "$test_root/fail-api-start" "$test_root/fail-proxy" "$prefix/current" "$prefix/previous" "$marker" "$release_marker"
-rm -f "$test_root/"{systemd,active,enabled,enabled-runtime}/lpanel-{api,agent}.service
+rm -f "$test_root/"{systemd,active,enabled,enabled-runtime}/lpanel-{api,agent,panel-firewall}.service
 : >"$test_root/systemctl.calls"
 rm -f "$db"
 touch "$test_root/expire-during-migration"
@@ -1068,6 +1321,7 @@ cp "$ROOT/packaging/systemd/panel/"lpanel-phpmyadmin-cleanup.{timer,service} "$n
 cat >"$new/bin/lpanel-agent" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$1" == retire-firewall || "$1" == restore-firewall ]]; then exit 0; fi
 [[ "$*" == revoke-phpmyadmin-logins ]]
 [[ "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.4 ]]
 [[ ! -e "$ACTIVATION_TEST_ROOT/active/lpanel-api.service" ]]
@@ -1158,10 +1412,63 @@ STUB
   chmod +x "$release/venv/bin/python"
 done
 activate "$new"
-grep -Fxq "$author_route" "$author_vhost"
+mkdir -p "$state/firewall"
+touch "$state/firewall/state.json"
+cp "$new/bin/lpanel-agent" "$test_root/agent-before-firewall"
+cat >"$new/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" != retire-firewall ]]; then
+  exec "$ACTIVATION_TEST_ROOT/agent-before-firewall" "$@"
+fi
+[[ "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]
+[[ -s "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions/system-nginx.restart/decision" ]]
+touch "$ACTIVATION_TEST_ROOT/firewall-retired"
+STUB
+chmod +x "$new/bin/lpanel-agent"
 if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
 grep -Fq 'the database schema changed' "$test_root/schema-output"
+[[ ! -e "$test_root/firewall-retired" ]]
+grep -Fxq "$author_route" "$author_vhost"
+# DNS authority survives disabling the worker and must block a database restore.
+dns_dir="$test_root/etc/powerdns/lpanel"
+mkdir -p "$dns_dir/zones"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("""CREATE TABLE dns_zones (
+        domain TEXT PRIMARY KEY, records TEXT, revision INTEGER,
+        published_revision INTEGER, published TEXT, retiring INTEGER,
+        boot_id TEXT, deadline_ns INTEGER, failed INTEGER, retry_at REAL
+    )""")
+    db.executemany("INSERT INTO dns_zones VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        ("shop.customer.test", '[{"type":"A"}]', 4, 4, '{"serial":9}', 0, "old", 42, 0, 17),
+        ("removed.customer.test", "[]", 3, 3, None, 1, "old", 0, 0, 0),
+    ])
+PY
+cp "$db" "$test_root/db-with-dns"
+cp "$test_root/systemctl.calls" "$test_root/before-rollback.calls"
+printf '// Managed by Lpanel\nzone "shop.customer.test" { type native; file "%s/zones/shop.customer.test"; };\n' \
+  "$dns_dir" >"$dns_dir/named.conf"
+printf '; serial 1\n' >"$dns_dir/zones/shop.customer.test"
+assert_rollback_blocked 'the managed PowerDNS registry is not empty'
+printf '// Managed by Lpanel\n' >"$dns_dir/named.conf"
+assert_rollback_blocked 'the managed PowerDNS zone directory is not empty'
+rm "$dns_dir/zones/shop.customer.test"
+mv "$dns_dir/named.conf" "$dns_dir/empty-registry"
+ln -s empty-registry "$dns_dir/named.conf"
+assert_rollback_blocked 'untrusted PowerDNS path'
+cmp "$test_root/db-with-dns" "$db"
+[[ ! -e "$prefix/releases/.pending-update" ]]
+mv -Tf "$dns_dir/empty-registry" "$dns_dir/named.conf"
+[[ ! -e "$test_root/firewall-retired" ]]
 update --rollback --restore-db
+[[ -f "$test_root/firewall-retired" ]]
+[[ ! -e "$test_root/systemd/lpanel-panel-firewall.service" && ! -e "$test_root/enabled/lpanel-panel-firewall.service" ]]
+cp -aT "$test_root/agent-before-firewall" "$new/bin/lpanel-agent"
+rm "$state/firewall/state.json"
 [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
 [[ "$(LPANEL_DB_URL="sqlite:///$db" "$old/venv/bin/lpanel" db current)" == 1 ]]
 if update --rollback >"$test_root/schema-output" 2>&1; then exit 1; fi
@@ -1172,6 +1479,18 @@ update --rollback --restore-db
 [[ ! -e "$prefix/releases/.pending-update" && ! -e "$test_root/author-probe" ]]
 grep -Fxq "$author_route" "$author_vhost"
 mv "$test_root/pre-author.conf" "$test_root/etc/lpanel.conf"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("""SELECT domain, records, revision, retiring,
+                         published_revision, published, boot_id, deadline_ns, failed, retry_at
+                         FROM dns_zones ORDER BY domain""").fetchall() == [
+        ("removed.customer.test", "[]", 3, 1, 0, None, None, 0, 0, 0),
+        ("shop.customer.test", '[{"type":"A"}]', 4, 0, 0, None, None, 0, 0, 0),
+    ]
+PY
 
 # A -> B has succeeded. A failed health check on B -> C must leave B active
 # and preserve A as both the rollback target and the owner of the backup.
@@ -1188,14 +1507,33 @@ import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("UPDATE version SET name = 'written on release B'")
+    db.execute("""UPDATE dns_zones SET published_revision = revision,
+                 published = '{"serial": 12}' WHERE retiring = 0""")
 PY
+printf '// Managed by Lpanel\nzone "shop.customer.test" { type native; file "%s/zones/shop.customer.test"; };\n' \
+  "$dns_dir" >"$dns_dir/named.conf"
+printf '; serial 12\n' >"$dns_dir/zones/shop.customer.test"
 if activate "$third" >"$test_root/third-output" 2>&1; then exit 1; fi
 grep -Fq 'health check failed for 1.2.5' "$test_root/third-output"
 [[ "$(readlink "$prefix/current")" == "$new" && "$(readlink "$prefix/previous")" == "$old" ]]
 [[ "$(db_value "$db")" == 'written on release B' ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("""SELECT published_revision, revision, published
+                         FROM dns_zones WHERE domain = 'shop.customer.test'""").fetchone() == (
+        4, 4, '{"serial": 12}',
+    )
+PY
+grep -q 'shop.customer.test' "$dns_dir/named.conf"
+grep -Fxq '; serial 12' "$dns_dir/zones/shop.customer.test"
 cmp "$test_root/pre-c-marker" "$marker"
 cmp "$test_root/pre-c-release-marker" "$release_marker"
 rm "$test_root/fail-loopback"
+printf '// Managed by Lpanel\n' >"$dns_dir/named.conf"
+rm "$dns_dir/zones/shop.customer.test"
 update --rollback --restore-db
 [[ "$(readlink "$prefix/current")" == "$old" && "$(readlink "$prefix/previous")" == "$new" ]]
 [[ "$(db_value "$db")" == "$(db_value "$test_root/a-db")" ]]
@@ -1216,6 +1554,37 @@ update --rollback --restore-db
 [[ ! -e "$test_root/systemd/lpanel-api.service.d/40-lpanel-legacy-api.conf" ]]
 grep -Fq 'proxy.sock:/api/internal/phpmyadmin/session;' "$panel_vhost"
 grep -Fq "auto_prepend_file=$prefix/current/packaging/phpmyadmin/guard.php" "$panel_vhost"
+
+# A web-only site with explicit local mail authority still blocks downgrade.
+cp "$ROOT/packaging/mail-publication-v1" "$new/packaging/"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE mail_domain_authorizations (site_id INTEGER PRIMARY KEY);
+        INSERT INTO mail_domain_authorizations VALUES (123);
+    """)
+PY
+if update --rollback --restore-db >"$test_root/mail-rollback-output" 2>&1; then exit 1; fi
+grep -Fq 'release switch would detach hosted mail from its database' "$test_root/mail-rollback-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE mail_domain_authorizations")
+PY
+
+# The privileged live state also blocks direct activation of the older release,
+# even when the API database has no grants or jobs left.
+printf '%s\n' '{"example.test":{"settings":{"mailboxes":[{}],"forwarders":[],"catch_all":null}}}' >"$state/mail.json"
+if activate "$old" >"$test_root/mail-downgrade-output" 2>&1; then exit 1; fi
+grep -Fq 'release switch would detach hosted mail from its database' "$test_root/mail-downgrade-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+rm "$state/mail.json" "$new/packaging/mail-publication-v1"
 
 # A healthy Unix socket is insufficient when nginx returns 502.
 printf '1.2.3\n' >"$test_root/api-writes-on-start"
@@ -1252,4 +1621,7 @@ grep -Fq 'could not finish the nginx commit' "$test_root/commit-output"
 [[ ! -e "$prefix/releases/.pending-update" ]]
 jq -e '.state == "needs_attention" and .current == "1.2.4"' "$test_root/var/lpanel/update-status.json" >/dev/null
 
+for scenario in boot-migration rollback rollback-verified downgrade crash-before crash-after retirement-interrupted; do
+  PATH="${PATH#"$test_root/bin:"}" bash "${BASH_SOURCE[0]}" "--firewall-$scenario"
+done
 printf 'Activation, verified unit rollback, backup and suspension compatibility tests passed\n'

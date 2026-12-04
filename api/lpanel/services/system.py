@@ -17,7 +17,7 @@ from lpanel.agent import (
 )
 from lpanel.license import release_version
 from lpanel.models import Account, Site
-from lpanel.services import accounts, hosted_config
+from lpanel.services import accounts, hosted_config, hosting_tools
 from lpanel.services.audit import audit
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
@@ -297,15 +297,31 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
         for user, status in db.execute(accounts).yield_per(1000):
             append("accounts", {"user": user, "suspended": status == "suspended"})
         sites = (
-            select(Account.username, Site.domain, Site.php_version, Site.aliases)
+            select(
+                Account.username,
+                Site.domain,
+                Site.php_version,
+                Site.aliases,
+                Site.protected_paths,
+                Site.site_tools,
+            )
             .join(Account, Site.account_id == Account.id)
             .order_by(Site.id)
         )
-        for user, domain, php, aliases in db.execute(sites).yield_per(1000):
-            append(
-                "sites",
-                {"user": user, "domain": domain, "php": php, "aliases": [*aliases]},
-            )
+        for user, domain, php, aliases, protected, rules in db.execute(sites).yield_per(
+            1000
+        ):
+            entry: dict[str, JsonValue] = {
+                "user": user,
+                "domain": domain,
+                "php": php,
+                "aliases": [*aliases],
+            }
+            if protected:
+                entry["protected_paths"] = [*protected]
+            if rules is not None:
+                entry["site_tools"] = rules
+            append("sites", entry)
 
     chunks.append(chunk)
     return chunks
@@ -321,6 +337,17 @@ def rebuild(
     ip: str | None,
 ) -> RebuildPlan:
     with hosted_config.lock(db, database_path, rebuild=True):
+        with db.begin():
+            to_reconcile = db.execute(
+                select(Site.id, Site.domain, Account.username)
+                .join(Account, Site.account_id == Account.id)
+                .where(
+                    Site.pending_site_tools.is_not(None)
+                    | (Site.site_tools.is_(None) & Site.protected_paths.is_not(None))
+                )
+            ).all()
+        for site_id, domain, username in to_reconcile:
+            hosting_tools.reconcile_site_tools(db, agent, site_id, domain, username)
         chunks = _rebuild_chunks(db)
         with db.begin():
             audit(

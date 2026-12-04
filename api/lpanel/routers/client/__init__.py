@@ -1,27 +1,53 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
+from lpanel.routers import dns, files, guard
 from lpanel.routers.auth import (
     NewPassword,
     UserView,
     password_hash_busy,
     too_many_attempts,
 )
-from lpanel.routers.client import appinstall, apps, orders, resources, wordpress
-from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
+from lpanel.routers.client import (
+    appinstall,
+    apps,
+    backups,
+    hosting_tools,
+    monitoring,
+    orders,
+    resources,
+    runtime,
+    wordpress,
+)
+from lpanel.routers.dependencies import (
+    Authenticated,
+    Client,
+    Db,
+    client_ip,
+    require_client,
+)
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.routers.mail import client_router as mail_router
 from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
 router.include_router(resources.router)
+router.include_router(dns.client_router)
 router.include_router(orders.router)
 router.include_router(wordpress.router)
 router.include_router(appinstall.router)
 router.include_router(apps.router)
+router.include_router(files.router, dependencies=[Depends(require_client)])
+router.include_router(hosting_tools.router)
+router.include_router(runtime.router)
+router.include_router(guard.client_router)
+router.include_router(monitoring.router)
+router.include_router(mail_router)
+router.include_router(backups.router)
 
 
 class ClientProfileView(BaseModel):

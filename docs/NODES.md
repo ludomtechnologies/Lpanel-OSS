@@ -88,6 +88,10 @@ Private networking between VPSes at different providers works too. Put them on a
 - The Servers page shows the reported agent version and the time of the last verified heartbeat.
 - Each node's daily `lpanel-update` timer follows the panel's version.
 
+Planned M10 heartbeat extensions include richer node metrics, history, offline and recovery email, and immediate update notifications.
+
+- For R8.1 charts, the heartbeat can carry a `monitoring` object with `at` (Unix seconds) and `values` (the metric map returned by the panel agent's `monitoring.sample` RPC). After authenticating the peer against the enrolled certificate pin, T10.3 can validate this object as a `Sample` and pass it to `record_server_sample` in its write transaction. Use `node:<enrolled ID>` and the enrolled display name for the server identity.
+
 ## Join API (panel side)
 
 `POST /api/nodes/join` (public, rate-limited; the token is the authentication)

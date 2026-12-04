@@ -98,7 +98,7 @@ def test_serve_uses_installer_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> None:
     heads = runner.invoke(cli.app, ["db", "heads"])
     assert heads.exit_code == 0, heads.output
-    assert heads.stdout == "0032\n"
+    assert heads.stdout == "0041\n"
 
     current = runner.invoke(cli.app, ["db", "current"])
     assert current.exit_code != 0
@@ -129,23 +129,34 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "plans",
             "orders",
             "accounts",
+            "account_backups",
+            "account_backup_schedules",
             "account_id_sequence",
             "pending_account_creates",
             "account_create_fences",
             "rebuild_dispatch",
             "sites",
+            "mail_domain_authorizations",
+            "mail_settings",
             "site_id_sequence",
             "site_names",
             "site_domain_assignments",
             "client_operation_budgets",
             "databases",
+            "dns_zones",
             "phpmyadmin_tokens",
             "sqlite_sequence",
             "certificates",
+            "monitoring_servers",
+            "monitoring_buckets",
+            "monitoring_targets",
+            "monitoring_months",
+            "monitoring_incidents",
             "jobs",
             "outbox_emails",
             "phpmyadmin_update",
             "audit_log",
+            "guard_alerts",
         }
         connection.execute("INSERT INTO jobs (kind, params) VALUES ('test', '{}')")
 
@@ -176,7 +187,7 @@ def test_migrate_from_either_0025_schema(db_path: Path, lane_revision: str) -> N
 
     for _ in range(2):
         assert runner.invoke(cli.app, ["db", "migrate"]).exit_code == 0
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("SELECT kind FROM jobs").fetchall() == [("test",)]
         assert "max_db_user_connections" in {
@@ -215,7 +226,7 @@ def test_migrate_from_app_wizard_lane(
 
     db.migrate(db_url)
     db.migrate(db_url)
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT app_install_credential FROM jobs"
@@ -281,7 +292,7 @@ def test_migrate_backfills_provisioned_disk_from_completed_receipts(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update FROM phpmyadmin_update WHERE id = 1"
@@ -306,7 +317,7 @@ def test_migrate_from_account_lane_revision(db_path: Path, old_revision: str) ->
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT last_id FROM account_id_sequence"
@@ -342,7 +353,7 @@ def test_migrate_from_legacy_panel_settings_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT value FROM settings WHERE key = 'signups_open'"
@@ -369,7 +380,7 @@ def test_migrate_phpmyadmin_signon_and_schedule_lanes(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM phpmyadmin_tokens"
@@ -389,7 +400,7 @@ def test_migrate_from_legacy_client_resources_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         tables = {
             name
@@ -413,7 +424,7 @@ def test_migrate_from_legacy_rebuild_dispatch_revision(db_path: Path) -> None:
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT boot_id, deadline_ns FROM rebuild_dispatch WHERE id = 1"
@@ -454,7 +465,7 @@ def test_migrate_from_legacy_phpmyadmin_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute(
             "SELECT auto_update, next_check_at FROM phpmyadmin_update WHERE id = 1"
@@ -499,7 +510,7 @@ def test_migrate_from_legacy_signup_revision(
 
     db.migrate(db_url)
 
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("""
             SELECT provision_error, json_extract(plan_snapshot, '$.slug'), upgrade_account_id
@@ -535,7 +546,7 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
-    assert db.current_revision(db_url) == "0032"
+    assert db.current_revision(db_url) == "0041"
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
             "SELECT password_hash FROM users WHERE username = 'admin'"
@@ -897,8 +908,17 @@ def test_doctor_reports_broken_and_healthy_services(
 
     async def check_running_agent() -> tuple[Result, Result, Result, Result]:
         nonlocal root_only_socket
-        for _ in range(3):
-            fake_agent.queue_result({"pong": True})
+        quota_reason = "an enforced XFS project quota is unavailable on /var/lib/mysql"
+        for result in (
+            {"pong": True},
+            {"reason": None},
+            {"reason": quota_reason},
+            {"pong": True},
+            {"reason": None},
+            {"pong": True},
+            {"reason": None},
+        ):
+            fake_agent.queue_result(result)
         async with fake_agent.serve():
             healthy = await asyncio.to_thread(run_doctor)
             root_only_socket = True
@@ -923,6 +943,7 @@ def test_doctor_reports_broken_and_healthy_services(
     assert healthy.exit_code == 0, healthy.output
     assert "Database OK" in healthy.stdout
     assert "Agent socket OK" in healthy.stdout
+    assert "Database restore quota OK" in healthy.stdout
     assert "Service postfix OK. postfix.service is running." in healthy.stdout
     assert "Service php8.4-fpm OK" in healthy.stdout
     assert "Account portal web OK" in healthy.stdout
@@ -930,7 +951,9 @@ def test_doctor_reports_broken_and_healthy_services(
     assert "Update status OK" in healthy.stdout
     assert inaccessible.exit_code == 1, inaccessible.output
     assert "Agent socket check failed. Root-only agent socket" in inaccessible.stdout
-    assert inaccessible.stdout.count("check failed") == 1
+    assert "Database restore quota check failed" in inaccessible.stdout
+    assert "an enforced XFS project quota is unavailable" in inaccessible.stdout
+    assert inaccessible.stdout.count("check failed") == 2
     assert malformed_url.exit_code == 1
     for check in ("Disk space for panel database", "Database"):
         assert f"{check} check failed. LPANEL_DB_URL must be a SQLite file URL" in (

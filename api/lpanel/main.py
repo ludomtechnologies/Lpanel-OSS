@@ -7,20 +7,24 @@ from fastapi import FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import RequestResponseEndpoint
 
 from lpanel.agent import AgentClient, AgentError
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
-from lpanel.middleware import PanelIngress
+from lpanel.middleware import PanelApiHeaders, PanelIngress
 from lpanel.routers import admin, auth, client, nodes, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
-from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
+from lpanel.routers.dependencies import LicenseRestrictionResponse
+from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     appinstall,
+    backups,
     database_quota,
+    dns,
+    guard,
+    mail,
     mailer,
     node_health,
     orders,
@@ -31,6 +35,7 @@ from lpanel.services import (
 )
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
+from lpanel.services.monitoring import metrics, uptime
 from lpanel.services.nodes import JoinAdmission
 from lpanel.services.phpmyadmin import LaunchLimiter
 
@@ -52,7 +57,17 @@ def create_app(
     licensing = LicenseService(settings, engine, agent)
     node_joins = JoinAdmission()
     wordpress_job = partial(wordpress.run_job, engine, agent)
+    guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
+    backup_secret = settings.secret_key.get_secret_value()
+    backup_args = (
+        engine,
+        agent,
+        database_path,
+        backup_secret,
+        licensing,
+    )
     handlers: dict[str, JobHandler] = {
+        backups.KIND: partial(backups.run_job, *backup_args),
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
             orders.provision, agent, engine, database_path, settings, licensing
@@ -62,8 +77,10 @@ def create_app(
         php_versions.MANAGE: partial(
             php_versions.run_job, agent, engine, database_path
         ),
+        mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
+        guard.SCAN: guard_scan,
         appinstall.INSTALL: partial(
             appinstall.run_job,
             engine,
@@ -92,14 +109,22 @@ def create_app(
                     wordpress.UPDATE: 4,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    guard.SCAN: 1,
+                    mail.APPLY: 1,
+                    backups.KIND: 1,
                 },
                 recovery_handlers={
+                    backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
                     phpmyadmin.INSTALL: partial(
                         phpmyadmin.recover_install, recovery_agent
                     ),
                     phpmyadmin.CHECK: phpmyadmin.run_check,
+                    guard.SCAN: partial(
+                        guard.resume_scan, engine, agent, settings.admin_email
+                    ),
+                    mail.APPLY: partial(mail.recover, engine, agent),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),
@@ -120,10 +145,23 @@ def create_app(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
         node_worker = asyncio.create_task(node_health.run(engine, settings, stop))
+        dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
+        guard_schedule = asyncio.create_task(guard.run_schedule(engine, agent, stop))
+        metrics_worker = asyncio.create_task(
+            metrics.run(engine, recovery_agent, settings, stop)
+        )
+        uptime_worker = asyncio.create_task(uptime.run(engine, recovery_agent, stop))
+        backup_schedule = asyncio.create_task(
+            backups.run_schedule(engine, agent, licensing, stop)
+        )
+        backup_remote = asyncio.create_task(backups.run_remote(engine, backup_secret))
         try:
             yield
         finally:
             stop.set()
+            dns_worker.cancel()
+            await asyncio.gather(dns_worker, return_exceptions=True)
+            backup_remote.cancel()
             # Give the current job time to finish. Cancellation closes the
             # active RPC and leaves the running job for startup reconciliation.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
@@ -134,6 +172,8 @@ def create_app(
                 if not grace.expired():
                     raise
             finally:
+                guard_schedule.cancel()
+                await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
                     license_worker,
@@ -143,7 +183,11 @@ def create_app(
                     phpmyadmin_schedule,
                     quota_worker,
                     node_worker,
+                    metrics_worker,
+                    uptime_worker,
+                    backup_schedule,
                 )
+                await asyncio.gather(guard_schedule, return_exceptions=True)
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings
@@ -152,6 +196,8 @@ def create_app(
     app.state.license = licensing
     app.state.node_joins = node_joins
     app.state.phpmyadmin_launches = LaunchLimiter()
+    app.state.guard_request_limits = GuardRequestLimits()
+    app.state.backup_downloads = backups.DownloadLimiter()
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
@@ -159,31 +205,7 @@ def create_app(
     app.include_router(nodes.router)
     app.include_router(phpmyadmin_routes.router)
 
-    @app.middleware("http")
-    async def protect_panel_api(
-        request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
-        path = request.scope["path"]
-        if (path == "/api/admin" or path.startswith("/api/admin/")) and not has_host(
-            request, settings.admin_domain
-        ):
-            return JSONResponse(
-                {"detail": "Administrator host required."}, status_code=403
-            )
-        response = await call_next(request)
-        if path.startswith(
-            (
-                "/api/auth/",
-                "/api/admin/",
-                "/api/client/",
-                "/api/public/",
-                "/api/internal/phpmyadmin/",
-                "/api/nodes/",
-            )
-        ):
-            response.headers["Cache-Control"] = "no-store"
-        return response
-
+    app.add_middleware(PanelApiHeaders, admin_domain=settings.admin_domain)
     app.add_middleware(
         PanelIngress,
         proxy_socket=settings.api_proxy_socket,

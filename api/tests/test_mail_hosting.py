@@ -1,0 +1,575 @@
+import asyncio
+
+import pytest
+import test_client_api
+from conftest import FakeAgent
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_client_api import ORIGIN, headers
+
+from lpanel.agent import AgentClient
+from lpanel.models import Account, AuditLog, Job, MailSettings, Plan, Site, User
+from lpanel.routers.dependencies import CSRF_HEADER
+from lpanel.services import jobs, mail
+
+client_app = test_client_api.app
+
+MAIL = "/api/client/mail"
+ADMIN_MAIL = "/api/admin/mail"
+ADMIN_ORIGIN = "https://admin.example.test"
+PASSWORD = "a unique mailbox password"
+EMPTY = {"mailboxes": [], "forwarders": [], "catch_all": None}
+
+
+@pytest.fixture(autouse=True)
+def mail_host(client_app: FastAPI) -> None:
+    client_app.state.settings.mail_hosting = True
+    with Session(client_app.state.db) as db, db.begin():
+        account = db.get(Account, 2)
+        assert account is not None
+        account.provisioned_disk_mb = 512
+
+
+def authorize(client_app: FastAPI, site_id: int = 2, revision: int = 0) -> None:
+    admin = TestClient(client_app, base_url=ADMIN_ORIGIN, headers=headers("admin"))
+    response = admin.post(
+        f"{ADMIN_MAIL}/{site_id}/authorize",
+        json={"revision": revision, "confirm_local_delivery": True},
+    )
+    assert response.status_code == 200, response.text
+
+
+def configuration(revision: int = 0) -> dict[str, object]:
+    return {
+        "revision": revision,
+        "mailboxes": [
+            {
+                "local": "support",
+                "password": PASSWORD,
+                "quota_mb": 100,
+                "vacation": "Back next week.\r\nThank you.",
+            }
+        ],
+        "forwarders": [{"local": "hello", "destination": "support@bob.example.test"}],
+        "catch_all": "Filing+tag@example.org",
+    }
+
+
+def test_mail_routes_require_site_ownership_csrf_and_admin_host(
+    client_app: FastAPI,
+) -> None:
+    alice = TestClient(client_app, base_url=ORIGIN, headers=headers("alice"))
+    bob = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    assert alice.get(MAIL).json()["domains"] == []
+    assert bob.get(MAIL).json()["domains"][0]["domain"] == "bob.example.test"
+    assert bob.get(MAIL).json()["domains"][0]["authorized"] is False
+    assert bob.put(f"{MAIL}/2", json=configuration()).status_code == 409
+    with Session(client_app.state.db) as db:
+        assert db.get(MailSettings, 2) is None
+        assert db.scalar(select(Job.id).where(Job.kind == mail.APPLY)) is None
+    assert alice.put(f"{MAIL}/2", json=configuration()).status_code == 404
+    assert alice.get(f"{MAIL}/2/usage/support").status_code == 404
+    no_csrf = headers("bob")
+    del no_csrf[CSRF_HEADER]
+    with TestClient(client_app, base_url=ORIGIN, headers=no_csrf) as invalid:
+        assert invalid.put(f"{MAIL}/2", json=configuration()).status_code == 403
+    assert alice.get("/api/admin/mail", headers=headers("admin")).status_code == 403
+    admin_host = TestClient(client_app, base_url=ADMIN_ORIGIN)
+    assert admin_host.get("/api/admin/mail", headers=headers("bob")).status_code == 401
+    assert (
+        admin_host.get("/api/admin/mail", headers=headers("admin")).status_code == 200
+    )
+    confirm = {"revision": 0, "confirm_local_delivery": True}
+    path = f"{ADMIN_MAIL}/2/authorize"
+    assert bob.post(path, json=confirm, headers=headers("admin")).status_code == 403
+    assert (
+        admin_host.post(path, json=confirm, headers=headers("bob")).status_code == 401
+    )
+    no_csrf = headers("admin")
+    del no_csrf[CSRF_HEADER]
+    assert admin_host.post(path, json=confirm, headers=no_csrf).status_code == 403
+    assert (
+        admin_host.post(
+            path, json={"revision": 0}, headers=headers("admin")
+        ).status_code
+        == 422
+    )
+    authorize(client_app)
+    assert bob.get(MAIL).json()["domains"][0]["authorized"] is True
+
+
+def test_mail_update_rejects_duplicate_addresses_and_does_not_echo_passwords(
+    client_app: FastAPI,
+) -> None:
+    authorize(client_app)
+    bob = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    invalid = configuration()
+    invalid["forwarders"] = [
+        {"local": "support", "destination": "somewhere@example.org"}
+    ]
+    assert bob.put(f"{MAIL}/2", json=invalid).status_code == 422
+    invalid["forwarders"] = [
+        {"local": "other", "destination": "other@bob.example.test"}
+    ]
+    assert bob.put(f"{MAIL}/2", json=invalid).status_code == 422
+    invalid["mailboxes"] = [
+        {"local": "support", "password": "bad\x00password", "quota_mb": 1}
+    ]
+    rejected = bob.put(f"{MAIL}/2", json=invalid)
+    assert rejected.status_code == 422
+    assert "bad" not in rejected.text
+    with Session(client_app.state.db) as db:
+        assert db.get(MailSettings, 2) is None
+
+
+def test_mail_jobs_publish_changes_and_keep_passwords_out_of_views(
+    client_app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+
+    async def publish(revision: int) -> None:
+        job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+        assert job is not None
+        assert job.params == {"site_id": 2, "revision": revision}
+        fake_agent.queue_result({"revision": revision})
+        outcome = await mail.apply(
+            engine,
+            AgentClient(fake_agent.socket_path),
+            client_app.state.license.require_active,
+            job,
+        )
+        assert outcome.error is None
+        jobs.finish_job(engine, job.id, outcome)
+
+    async def scenario() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as panel,
+        ):
+            saved = await panel.put(f"{MAIL}/2", json=configuration())
+            assert saved.status_code == 202, saved.text
+            assert saved.json()["state"] == "pending"
+            assert PASSWORD not in saved.text and "password_hash" not in saved.text
+            rejected = await panel.put(f"{MAIL}/2", json=configuration(1))
+            assert rejected.status_code == 409
+            deletion = await panel.delete("/api/client/sites/2")
+            assert deletion.status_code == 409 and "mail" in deletion.text
+            await publish(1)
+            call = fake_agent.calls[-1]
+            assert call["op"] == mail.APPLY
+            assert call["params"]["user"] == "bob"
+            assert call["params"]["domain"] == "bob.example.test"
+            assert call["params"]["catch_all"] == "Filing+tag@example.org"
+            with Session(engine) as db:
+                record = db.get(MailSettings, 2)
+                assert record is not None
+                original = mail.MailConfig.model_validate(record.config).mailboxes[0]
+                assert original.vacation == "Back next week.\nThank you."
+                assert original.password_hash.startswith(
+                    "$argon2id$v=19$m=65536,t=3,p=1$"
+                )
+                assert mail._hash.verify(original.password_hash, PASSWORD)
+            assert PASSWORD not in repr(call)
+
+            fake_agent.queue_result({"used_kib": 512})
+            usage = await panel.get(f"{MAIL}/2/usage/support")
+            assert usage.json() == {"used_kib": 512}
+            change = configuration(1)
+            change["mailboxes"] = [
+                {
+                    "local": "support",
+                    "password": "replacement password",
+                    "quota_mb": 256,
+                }
+            ]
+            saved = await panel.put(f"{MAIL}/2", json=change)
+            assert saved.status_code == 202, saved.text
+            await publish(2)
+            with Session(engine) as db:
+                record = db.get(MailSettings, 2)
+                assert record is not None
+                changed = mail.MailConfig.model_validate(record.config).mailboxes[0]
+                assert changed.id == original.id and changed.quota_mb == 256
+                assert changed.password_hash != original.password_hash
+
+            async with AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url="https://admin.example.test",
+                headers=headers("admin"),
+            ) as admin:
+                listed = await admin.get("/api/admin/mail")
+                assert listed.json()["domains"][0]["mailboxes"][0]["quota_mb"] == 256
+                assert "password" not in listed.text
+
+            cleared = await panel.put(
+                f"{MAIL}/2",
+                json={
+                    "revision": 2,
+                    "mailboxes": [],
+                    "forwarders": [],
+                    "catch_all": None,
+                },
+            )
+            assert cleared.status_code == 202
+            async with AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url="https://admin.example.test",
+                headers=headers("admin"),
+            ) as admin:
+                listed = await admin.get("/api/admin/mail")
+                assert listed.json()["domains"][0]["mailboxes"][0]["local"] == "support"
+                fake_agent.queue_result({"used_kib": 512})
+                assert (await admin.get("/api/admin/mail/2/usage/support")).json() == {
+                    "used_kib": 512
+                }
+            await publish(3)
+            with Session(engine) as db:
+                assert not mail.blocks_site_deletion(db, 2)
+                assert PASSWORD not in str(db.scalars(select(AuditLog.details)).all())
+                assert all(
+                    "password" not in str(params)
+                    for params in db.scalars(select(Job.params))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_restricted_license_cannot_retry_unpublished_mail_creation(
+    client_app: FastAPI,
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+    with TestClient(client_app, base_url=ORIGIN, headers=headers("bob")) as panel:
+        saved = panel.put(f"{MAIL}/2", json=configuration())
+        assert saved.status_code == 202
+        job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+        assert job is not None
+        jobs.finish_job(engine, job.id, jobs.JobOutcome(error="First apply failed."))
+        client_app.state.license.dev = False
+        retry = configuration(1)
+        retry["mailboxes"] = [{"local": "support", "quota_mb": 100}]
+        assert panel.put(f"{MAIL}/2", json=retry).status_code == 402
+        assert (
+            panel.put(
+                f"{MAIL}/2",
+                json={
+                    "revision": 1,
+                    "mailboxes": [],
+                    "forwarders": [],
+                    "catch_all": None,
+                },
+            ).status_code
+            == 202
+        )
+
+
+def test_admin_can_clear_mail_for_disabled_client_and_delete_site(
+    client_app: FastAPI,
+    fake_agent: FakeAgent,
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+
+    async def scenario() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as panel,
+            AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url=ADMIN_ORIGIN,
+                headers=headers("admin"),
+            ) as admin,
+        ):
+            agent = AgentClient(fake_agent.socket_path)
+            license_check = client_app.state.license.require_active
+            assert (
+                await panel.put(f"{MAIL}/2", json=configuration())
+            ).status_code == 202
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_result({"revision": 1})
+            jobs.finish_job(
+                engine, job.id, await mail.apply(engine, agent, license_check, job)
+            )
+            with Session(engine) as db, db.begin():
+                owner = db.get(User, 2)
+                assert owner is not None
+                owner.status = "disabled"
+            assert (await admin.delete("/api/admin/sites/2")).status_code == 409
+
+            path = f"{ADMIN_MAIL}/2/clear"
+            assert (await admin.post(path, json={"revision": 1})).status_code == 422
+            assert (
+                await admin.post(
+                    path, json={"revision": 1, "confirm_delete_messages": 1}
+                )
+            ).status_code == 422
+            confirm = {"revision": 1, "confirm_delete_messages": True}
+            assert (
+                await admin.post(path, json={**confirm, "revision": 0})
+            ).status_code == 409
+            assert (
+                await admin.post(path, json=confirm, headers={CSRF_HEADER: ""})
+            ).status_code == 403
+            client_app.state.settings.mail_hosting = False
+            client_app.state.license.dev = False
+            response = await admin.post(path, json=confirm)
+            assert response.status_code == 202, response.text
+            assert response.json()["authorized"] is False
+            assert (await admin.delete("/api/admin/sites/2")).status_code == 409
+
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_result({"revision": 2})
+            jobs.finish_job(
+                engine, job.id, await mail.apply(engine, agent, license_check, job)
+            )
+            assert all(
+                fake_agent.calls[-1]["params"][key] == value
+                for key, value in EMPTY.items()
+            )
+            fake_agent.queue_result({"deleted": True})
+            assert (await admin.delete("/api/admin/sites/2")).status_code == 204
+            with Session(engine) as db:
+                assert db.get(Site, 2) is None
+                assert db.get(MailSettings, 2) is None
+                assert any(
+                    entry.details.get("action") == "mail.clear" and entry.user_id == 3
+                    for entry in db.scalars(select(AuditLog))
+                )
+
+    asyncio.run(scenario())
+
+
+def test_mailbox_quota_is_reserved_across_sites_and_pending_jobs(
+    client_app: FastAPI,
+) -> None:
+    engine = client_app.state.db
+    with Session(engine) as db, db.begin():
+        db.add(
+            Site(id=3, account_id=2, domain="second.example.test", php_version="8.3")
+        )
+    authorize(client_app)
+    authorize(client_app, 3)
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+
+    def edit(quota: int) -> dict[str, object]:
+        return {
+            **EMPTY,
+            "revision": 0,
+            "mailboxes": [
+                {"local": "support", "password": PASSWORD, "quota_mb": quota}
+            ],
+        }
+
+    assert panel.put(f"{MAIL}/2", json=edit(513)).status_code == 422
+    assert panel.put(f"{MAIL}/2", json=edit(400)).status_code == 202
+    assert panel.put(f"{MAIL}/3", json=edit(113)).status_code == 422
+    assert panel.put(f"{MAIL}/3", json=edit(112)).status_code == 202
+
+
+def test_undoing_failed_mailbox_removal_preserves_identity(
+    client_app: FastAPI,
+    fake_agent: FakeAgent,
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+
+    async def scenario() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=client_app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as panel,
+        ):
+            agent = AgentClient(fake_agent.socket_path)
+            license_check = client_app.state.license.require_active
+            assert (
+                await panel.put(f"{MAIL}/2", json=configuration())
+            ).status_code == 202
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_result({"revision": 1})
+            jobs.finish_job(
+                engine, job.id, await mail.apply(engine, agent, license_check, job)
+            )
+            original = fake_agent.calls[-1]["params"]["mailboxes"]
+
+            assert (
+                await panel.put(f"{MAIL}/2", json={**EMPTY, "revision": 1})
+            ).status_code == 202
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_error("config_test_failed", "test failure")
+            failure = await mail.apply(engine, agent, license_check, job)
+            assert failure.reconcile
+            fake_agent.queue_error("not_found", "not committed")
+            failed = await mail.recover(engine, agent, job)
+            assert failed and failed.error
+            jobs.finish_job(engine, job.id, failed)
+
+            client_app.state.license.dev = False
+            restore = {
+                **EMPTY,
+                "revision": 2,
+                "mailboxes": [
+                    {
+                        "local": "support",
+                        "quota_mb": 100,
+                        "vacation": "Back next week.\nThank you.",
+                    }
+                ],
+            }
+            assert (await panel.put(f"{MAIL}/2", json=restore)).status_code == 202
+            job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+            assert job is not None
+            fake_agent.queue_result({"revision": 3})
+            assert (await mail.apply(engine, agent, license_check, job)).error is None
+            assert fake_agent.calls[-1]["params"]["mailboxes"] == original
+
+    asyncio.run(scenario())
+
+
+def test_restricted_license_fences_dispatch_and_only_recovers_committed_updates(
+    client_app: FastAPI,
+    fake_agent: FakeAgent,
+) -> None:
+    authorize(client_app)
+    engine = client_app.state.db
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    assert panel.put(f"{MAIL}/2", json=configuration()).status_code == 202
+    job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+    assert job is not None
+    license_service = client_app.state.license
+    license_service.dev = False
+
+    async def scenario() -> None:
+        async with fake_agent.serve():
+            agent = AgentClient(fake_agent.socket_path)
+            outcome = await mail.apply(
+                engine, agent, license_service.require_active, job
+            )
+            assert outcome.error and "license" in outcome.error
+            assert not fake_agent.calls
+            fake_agent.queue_error("not_found", "not committed")
+            absent = await mail.recover(engine, agent, job)
+            assert absent and absent.error
+            fake_agent.queue_result({"revision": 1})
+            committed = await mail.recover(engine, agent, job)
+            assert committed and committed.error is None
+            jobs.finish_job(engine, job.id, committed)
+            assert [call["op"] for call in fake_agent.calls] == [
+                mail.RECONCILE,
+                mail.RECONCILE,
+            ]
+            with Session(engine) as db:
+                record = db.get(MailSettings, 2)
+                assert record and record.applied_revision == 1
+
+    asyncio.run(scenario())
+
+
+def test_identical_mail_saves_keep_the_applied_revision(
+    client_app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    authorize(client_app)
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    engine = client_app.state.db
+    body = configuration()
+    assert panel.put(f"{MAIL}/2", json=body).status_code == 202
+    job = jobs.claim_next_job(engine, include_kind=mail.APPLY)
+    assert job is not None
+
+    async def publish() -> None:
+        async with fake_agent.serve():
+            fake_agent.queue_result({"revision": 1})
+            agent = AgentClient(fake_agent.socket_path)
+            result = await mail.apply(
+                engine, agent, client_app.state.license.require_active, job
+            )
+            assert result.error is None
+            jobs.finish_job(engine, job.id, result)
+
+    asyncio.run(publish())
+    body["revision"] = 1
+    duplicate = panel.put(f"{MAIL}/2", json=body)
+    assert duplicate.status_code == 202, duplicate.text
+    assert duplicate.json()["revision"] == 1
+    assert duplicate.json()["state"] == "applied"
+    assert jobs.claim_next_job(engine, include_kind=mail.APPLY) is None
+
+
+def test_reserved_mail_domain_and_out_of_range_ids(client_app: FastAPI) -> None:
+    client_app.state.settings.smtp_from = "panel@bob.example.test"
+    admin = TestClient(client_app, base_url=ADMIN_ORIGIN, headers=headers("admin"))
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    action = {"revision": 0, "confirm_local_delivery": True}
+    assert admin.post(f"{ADMIN_MAIL}/2/authorize", json=action).status_code == 409
+    assert panel.put(f"{MAIL}/2", json=configuration()).status_code == 409
+    wide = 2**63
+    assert admin.post(f"{ADMIN_MAIL}/{wide}/authorize", json=action).status_code == 422
+    assert panel.put(f"{MAIL}/{wide}", json=configuration()).status_code == 422
+    assert panel.get(f"{MAIL}/{wide}/usage/support").status_code == 422
+
+
+def test_mail_ingress_accepts_largest_vacation_settings(client_app: FastAPI) -> None:
+    authorize(client_app)
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    body = {
+        **EMPTY,
+        "revision": 0,
+        "mailboxes": [
+            {
+                "local": f"mailbox-{i}",
+                "password": PASSWORD,
+                "quota_mb": 1,
+                "vacation": "x" * 4096,
+            }
+            for i in range(20)
+        ],
+    }
+    response = panel.put(f"{MAIL}/2", json=body)
+    assert response.status_code == 202, response.text
+
+
+def test_plan_quota_and_confirmed_account_cleanup(client_app: FastAPI) -> None:
+    engine = client_app.state.db
+    with Session(engine) as db, db.begin():
+        account = db.get(Account, 2)
+        assert account is not None
+        plan = db.get(Plan, account.plan_id)
+        assert plan is not None
+        plan.mail_quota_mb = 60
+        db.add(
+            Site(id=3, account_id=2, domain="second.example.test", php_version="8.3")
+        )
+
+    authorize(client_app)
+    authorize(client_app, 3)
+    panel = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    assert panel.put(f"{MAIL}/2", json=configuration()).status_code == 422
+    admin = TestClient(client_app, base_url=ADMIN_ORIGIN, headers=headers("admin"))
+    path = f"{ADMIN_MAIL}/accounts/2/clear"
+    assert admin.post(path, json={"confirm_delete_messages": 1}).status_code == 422
+    response = admin.post(path, json={"confirm_delete_messages": True})
+    assert response.status_code == 202, response.text
+    assert len(response.json()) == 2
+    assert all(not site["authorized"] for site in response.json())
+    with Session(engine) as db:
+        assert db.scalar(
+            select(AuditLog).where(AuditLog.action == "mail.clear_account")
+        )

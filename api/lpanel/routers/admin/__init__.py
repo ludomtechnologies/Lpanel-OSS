@@ -6,15 +6,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import AuditLog, Job, User
+from lpanel.routers import dns, files, guard
 from lpanel.routers.admin import (
     accounts,
     apps,
+    backups,
     databases,
+    firewall,
     license,
+    monitoring,
     nodes,
     orders,
     php_versions,
     plans,
+    runtime,
     settings,
     sites,
     system,
@@ -24,23 +29,32 @@ from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.routers.mail import admin_router as mail_router
 from lpanel.services.jobs import find_job
 
 router = APIRouter(
     prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)]
 )
 router.include_router(accounts.router)
+router.include_router(dns.admin_router)
 router.include_router(apps.router)
+router.include_router(backups.router)
 router.include_router(databases.router)
+router.include_router(firewall.router)
 router.include_router(orders.router)
 router.include_router(plans.router)
 router.include_router(sites.router)
 router.include_router(system.router)
 router.include_router(license.router)
+router.include_router(monitoring.router)
 router.include_router(settings.router)
+router.include_router(runtime.router)
 router.include_router(tools.router)
 router.include_router(php_versions.router)
 router.include_router(nodes.router)
+router.include_router(files.router)
+router.include_router(guard.admin_router)
+router.include_router(mail_router)
 
 
 class ClientView(UserView):

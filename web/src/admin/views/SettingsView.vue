@@ -10,6 +10,7 @@ import { useAction, useResource } from '../resource'
 import LandingContentFields from './LandingContentFields.vue'
 import { landingDraft, type LandingDraft } from './landing-settings'
 import QuickAppSettings from './QuickAppSettings.vue'
+import RedisSettings from './RedisSettings.vue'
 
 const api = useAdminApi()
 const toast = useToasts()
@@ -103,6 +104,7 @@ async function reloadSettings() {
         <p>Set <code>LPANEL_SMTP_FROM</code> in <code>/etc/lpanel/lpanel.conf</code> and restart <code>lpanel-api</code> to change the sender.</p>
       </section>
       <QuickAppSettings />
+      <RedisSettings />
     </div>
   </section>
 </template>

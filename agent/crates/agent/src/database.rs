@@ -18,8 +18,12 @@ use crate::{
 };
 use journal::{Pending, Phase};
 
+mod backup_restore;
 mod journal;
 mod temporary;
+pub(crate) use backup_restore::backup_restore_storage_warning;
+pub use backup_restore::cleanup_staging as cleanup_backup_database_staging;
+pub(crate) use backup_restore::restore as restore_backup_database;
 pub use temporary::{
     cleanup_expired as cleanup_phpmyadmin_logins, recover_revocation as recover_phpmyadmin_logins,
     revoke_all as revoke_phpmyadmin_logins,
@@ -350,6 +354,32 @@ async fn run_request(
             Ok(json!({"user": user, "max_user_connections": limit}))
         }
     }
+}
+
+pub(crate) async fn verify_backup_database(
+    ops: &Operations,
+    db: &validate::BackupDatabase,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let identity = DbIdentity {
+        name: &db.name,
+        db_user: &db.db_user,
+    };
+    let mut session = connect_before_deadline(&ops.fs, deadline).await?;
+    timeout_at(deadline, async {
+        if !schema_exists(&mut session, &identity).await?
+            || !login_exists(&mut session, &identity).await?
+            || !is_paired(&mut session, &identity).await?
+        {
+            return Err(ResponseError::new(
+                ErrorCode::NotFound,
+                "managed database not found",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| timed_out())?
 }
 
 async fn connect_before_deadline(fs: &FsRoot, deadline: Instant) -> Result<Conn, ResponseError> {

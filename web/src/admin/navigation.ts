@@ -1,6 +1,6 @@
 import {
-  Activity, ArrowUpCircle, ClipboardList, Database, Globe, KeyRound, LayoutDashboard,
-  ListChecks, Package, Server, Settings, Users, Wrench,
+  Activity, ArrowUpCircle, ClipboardList, Database, Folder, Globe, KeyRound, LayoutDashboard,
+  ListChecks, Mail, Package, Server, Settings, Shield, ShieldCheck, Users, Wrench,
 } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
@@ -8,19 +8,26 @@ import { adminSections } from './routes'
 
 const icons = {
   home: LayoutDashboard,
+  monitoring: Activity,
   clients: Users,
   orders: ClipboardList,
   plans: Package,
   accounts: Server,
   sites: Globe,
+  files: Folder,
+  dns: Globe,
   databases: Database,
   servers: Server,
+  mail: Mail,
+  backups: Database,
   tools: Wrench,
+  firewall: Shield,
   updates: ArrowUpCircle,
   license: KeyRound,
   settings: Settings,
   'audit-log': Activity,
   jobs: ListChecks,
+  guard: ShieldCheck,
 }
 
 function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
@@ -35,9 +42,9 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'databases']),
+  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Commerce', ['orders', 'plans', 'license']),
-  group('Operations', ['servers', 'tools', 'updates', 'settings', 'audit-log', 'jobs']),
+  group('Operations', ['servers', 'guard', 'monitoring', 'tools', 'firewall', 'updates', 'settings', 'audit-log', 'jobs']),
 ]
 
 export const actions: Command[] = [

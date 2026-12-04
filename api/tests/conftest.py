@@ -25,6 +25,8 @@ class FakeAgent:
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
         self.calls: list[AgentCall] = []
+        self.file_transfers: list[bytes] = []
+        self.dns_authorizations: list[str] = []
         self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
     def queue_result(self, result: JsonValue) -> None:
@@ -76,12 +78,46 @@ class FakeAgent:
                 return
             call: AgentCall = json.loads(line)
             self.calls.append(call)
+            if call["op"] in {"files.manage", "files.upload"}:
+                writer.write(
+                    json.dumps(
+                        {"id": call["id"], "ok": True, "result": {"ready": True}}
+                    ).encode()
+                    + b"\n"
+                )
+                await writer.drain()
+                transfer = await reader.read()
+                self.file_transfers.append(transfer)
+                size = call["params"].get("size", 0)
+                if not isinstance(size, int) or (
+                    len(transfer) != size + 2
+                    or transfer[:1] != b"\x01"
+                    or transfer[-1:] != b"\x01"
+                ):
+                    return
             reply = self._responses.popleft() if self._responses else b""
             if isinstance(reply, Awaitable):
                 reply = await reply
             if reply is None:
                 await reader.read()
                 return
+            if (
+                call["op"] == "dns.apply"
+                and isinstance(reply, dict)
+                and reply.get("ok")
+            ):
+                generation = call["params"]["ownership_generation"]
+                assert isinstance(generation, str)
+                event = {
+                    "id": call["id"],
+                    "event": "dns_authorize",
+                    "generation": generation,
+                }
+                writer.write(json.dumps(event).encode() + b"\n")
+                await writer.drain()
+                if await reader.readline() != json.dumps(generation).encode() + b"\n":
+                    return
+                self.dns_authorizations.append(generation)
             if isinstance(reply, dict):
                 reply = json.dumps({"id": call["id"], **reply}).encode() + b"\n"
             writer.write(reply)

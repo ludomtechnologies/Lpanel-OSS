@@ -48,8 +48,10 @@ use crate::{
 };
 
 mod app_tree;
+mod mail;
 pub(crate) use app_tree::AppTree;
 pub(crate) mod php_host;
+pub use mail::recover_mail_on_start;
 mod php_switch;
 pub(crate) use php_switch::managed_php_probe;
 mod php_unit;
@@ -129,7 +131,9 @@ impl RecoveryHealth {
         let mut current = self.0.report.lock().await;
         for error in &current.service_errors {
             if (error.service == ACCOUNT_PRIVILEGES_NOTICE
-                || error.service.starts_with(SUSPENSION_RECOVERY))
+                || error.service.starts_with(SUSPENSION_RECOVERY)
+                || error.service.starts_with("site tools")
+                || crate::hosted_runtime::valid_unit(&error.service))
                 && !report
                     .service_errors
                     .iter()
@@ -147,8 +151,21 @@ impl RecoveryHealth {
         self.record(report).await;
     }
 
+    async fn clear_hosted_worker_errors(&self, workers: &[queue::Worker]) {
+        if !workers.is_empty() {
+            self.0.report.lock().await.service_errors.retain(|error| {
+                !crate::hosted_runtime::valid_unit(&error.service)
+                    || !workers.iter().any(|worker| worker.unit == error.service)
+            });
+        }
+    }
+
     pub(crate) async fn clear_suspension_error(&self, user: &str) {
-        let service = format!("{SUSPENSION_RECOVERY}: {user}");
+        self.clear_issue(&format!("{SUSPENSION_RECOVERY}: {user}"))
+            .await;
+    }
+
+    pub(crate) async fn clear_issue(&self, service: &str) {
         self.0
             .report
             .lock()
@@ -260,6 +277,10 @@ pub enum ConfigError {
     ServiceJobPending(String),
     #[error("service {0} is inactive during recovery")]
     ServiceInactive(String),
+    #[error("nginx.service is inactive; start nginx before changing its configuration")]
+    NginxInactive,
+    #[error("hosted app {0} did not confirm HTTP readiness")]
+    HostedAppNotReady(String),
     #[error("PHP-FPM destination {0} must be persistently enabled at boot")]
     PhpDestinationDisabled(String),
     #[error("PHP-FPM unit {0} does not have the managed stop policy")]
@@ -268,6 +289,16 @@ pub enum ConfigError {
     PhpReloadUnconfirmed(String),
     #[error("nginx did not serve the expected generation before the deadline")]
     NginxGenerationUnconfirmed,
+    #[error("Postfix did not return the expected live routing tables")]
+    PostfixRoutesUnconfirmed,
+    #[error("Dovecot did not return the expected live mailbox records")]
+    DovecotUsersUnconfirmed,
+    #[error("Dovecot still accepts login lookups for a mailbox being revoked")]
+    DovecotCredentialsUnconfirmed,
+    #[error("mail transaction startup guard is missing from {0}")]
+    MailStartupGuardMissing(String),
+    #[error("Dovecot session revocation failed: {0}")]
+    MailRevocation(Box<ConfigError>),
     #[error("PHP {0} is uninstalled but still running")]
     PhpUninstalledRunning(String),
     #[error("PHP-FPM socket {path:?} did not become {expected} before the apply deadline")]
@@ -545,7 +576,11 @@ impl CommandRunner for ApplyRunner<'_> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 attempted.push(JournalCommand::from_reload(&Reload {
-                    command: command.clone(),
+                    command: if crate::dns::reload_domain(&self.reload.command).is_some() {
+                        self.reload.command.clone()
+                    } else {
+                        command.clone()
+                    },
                     paths: self.reload.paths.clone(),
                     php_pool: self.reload.php_pool.clone(),
                 }));
@@ -647,6 +682,12 @@ struct Journal {
         skip_serializing_if = "std::ops::Not::not"
     )]
     nginx_alias_update: bool,
+    #[serde(
+        default,
+        alias = "nginx_graceful_only",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    site_tools_update: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rebuild: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -655,6 +696,8 @@ struct Journal {
     queue_workers: Vec<queue::Worker>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     queue_workers_touched: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mail_services_touched: bool,
 }
 
 impl Journal {
@@ -689,6 +732,7 @@ impl Journal {
                         is_disabled_vhost(file.path())
                             || appinstall::is_install_manifest(file.path())
                             || file.path() == Path::new(crate::php_versions::DEFAULT_PATH)
+                            || crate::cron::is_schedule_state(file.path())
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
@@ -881,11 +925,17 @@ impl Journal {
         let has_deletion = self.account_deletion.is_some();
         let has_site = self.site_docroot.is_some();
         let started = self.started();
+        if self.mail_services_touched {
+            return Err(io::Error::other(
+                "finish preview mail recovery with the previous agent",
+            ));
+        }
         if !valid_version
             || self.rebuild
                 && (self.version != JOURNAL_VERSION
                     || self.php_pool_switch
-                    || self.nginx_alias_update)
+                    || self.nginx_alias_update
+                    || self.site_tools_update)
             || has_expiry
                 != matches!(
                     self.version,
@@ -1088,6 +1138,7 @@ impl Journal {
                 || self.rebuild
                 || self.php_pool_switch
                 || self.nginx_alias_update
+                || self.site_tools_update
             {
                 return Err(io::Error::other("invalid phpMyAdmin transaction"));
             }
@@ -1158,7 +1209,7 @@ impl Journal {
                 return Err(io::Error::other("invalid PHP-FPM pool switch"));
             }
         }
-        if self.nginx_alias_update
+        if (self.nginx_alias_update || self.site_tools_update)
             && (!self.has_nginx_probe()
                 || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
                     if command.is_reload() && service.is_nginx()))
@@ -1210,12 +1261,14 @@ pub struct ConfigTxn {
     staged_app: Option<StagedApp>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     require_active_services: bool,
+    require_active_nginx: bool,
     existing_php_pool: Option<String>,
     uninstalled_php_pools: Vec<(String, String)>,
     uninstalled_php_versions: BTreeSet<String>,
     php_destinations: BTreeSet<String>,
     php_pool_switch: bool,
     nginx_alias_update: bool,
+    site_tools_update: bool,
     rebuild: bool,
     queue_workers: Vec<queue::Worker>,
 }
@@ -1260,12 +1313,14 @@ impl ConfigTxn {
             staged_app: None,
             phpmyadmin: None,
             require_active_services: false,
+            require_active_nginx: false,
             existing_php_pool: None,
             uninstalled_php_pools: Vec::new(),
             uninstalled_php_versions: BTreeSet::new(),
             php_destinations: BTreeSet::new(),
             php_pool_switch: false,
             nginx_alias_update: false,
+            site_tools_update: false,
             rebuild: false,
             queue_workers: Vec::new(),
         }
@@ -1379,6 +1434,10 @@ impl ConfigTxn {
         self.nginx_alias_update = true;
     }
 
+    pub(crate) fn site_tools_update(&mut self) {
+        self.site_tools_update = true;
+    }
+
     pub(crate) fn set_login_expiry(&mut self, expiry: LoginExpiry) {
         self.login_expiry = Some(expiry);
     }
@@ -1435,6 +1494,10 @@ impl ConfigTxn {
     /// Require an active unit after applying config, including units inactive at staging.
     pub(crate) fn require_active_services(&mut self) {
         self.require_active_services = true;
+    }
+
+    pub(crate) fn require_active_nginx(&mut self) {
+        self.require_active_nginx = true;
     }
 
     pub(crate) fn set_phpmyadmin_activation(&mut self, activation: PhpMyAdminActivation) {
@@ -1543,9 +1606,11 @@ impl ConfigTxn {
             || self.disabled_php_switch().is_some()
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
-                && matches!(self.files.as_slice(), [manifest]
-                    if manifest.content.is_some() && (appinstall::is_install_manifest(&manifest.path)
-                        || manifest.path == Path::new(crate::php_versions::DEFAULT_PATH))))
+                && matches!(self.files.as_slice(), [file]
+                    if file.content.is_some()
+                        && (appinstall::is_install_manifest(&file.path)
+                            || crate::cron::is_schedule_state(&file.path)
+                            || file.path == Path::new(crate::php_versions::DEFAULT_PATH))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
                 && !self.uninstalled_php_pools.is_empty()
@@ -1747,12 +1812,14 @@ impl ConfigTxn {
             staged_app,
             phpmyadmin,
             require_active_services,
+            require_active_nginx,
             existing_php_pool,
             uninstalled_php_pools,
             uninstalled_php_versions,
             php_destinations,
             php_pool_switch,
             nginx_alias_update,
+            site_tools_update,
             rebuild,
             mut queue_workers,
         } = self;
@@ -1791,6 +1858,7 @@ impl ConfigTxn {
             )?;
             journal.php_pool_switch = php_pool_switch;
             journal.nginx_alias_update = nginx_alias_update;
+            journal.site_tools_update = site_tools_update;
             if site_docroot.is_some() {
                 journal.version = SITE_DOCROOT_JOURNAL_VERSION;
                 journal.site_docroot = site_docroot;
@@ -2074,7 +2142,7 @@ impl ConfigTxn {
                                 &apply_runner,
                                 generation,
                                 command.is_restart(),
-                                require_active_services,
+                                require_active_services || require_active_nginx,
                                 deadline,
                             )
                             .await?;
@@ -2098,7 +2166,11 @@ impl ConfigTxn {
                 if command.systemctl_args().is_none()
                     || remaining.args[1..].iter().any(|arg| arg != "--")
                 {
-                    run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
+                    if let Some(domain) = crate::dns::reload_domain(&remaining) {
+                        crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
+                    } else {
+                        run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
+                    }
                 }
                 if command.is_restart() && journal.account_deletion.is_some() {
                     for service in
@@ -2108,7 +2180,7 @@ impl ConfigTxn {
                     }
                 }
             }
-            queue::apply(runner, &journal.queue_workers, false, deadline).await?;
+            queue::apply(&fs, runner, &journal.queue_workers, deadline).await?;
             if let Some(app) = &staged_app {
                 let app = app.clone();
                 let fs = fs.clone();
@@ -2282,6 +2354,9 @@ impl ConfigTxn {
             let completion =
                 account_deletion_complete(&fs, &path, &journal, runner, deadline).await;
             if matches!(completion, Ok(true)) {
+                health
+                    .clear_hosted_worker_errors(&journal.queue_workers)
+                    .await;
                 if let Err(error) = record_commit(&fs, &path, journal, finish_commit).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
@@ -2361,6 +2436,9 @@ impl ConfigTxn {
         .await;
         let (journal, cause) = match result {
             Ok((journal, Ok(()))) => {
+                health
+                    .clear_hosted_worker_errors(&journal.queue_workers)
+                    .await;
                 if let Err(error) = record_commit(&fs, &guard_path, journal, remove_journal).await {
                     let mut report = RecoveryReport::default();
                     record_service_error(&mut report, "lpanel-agent", error.to_string());
@@ -2539,10 +2617,12 @@ fn plan_journal(
         php_host: php_host.map(Box::new),
         php_pool_switch: false,
         nginx_alias_update: false,
+        site_tools_update: false,
         rebuild,
         rebuild_progress,
         queue_workers,
         queue_workers_touched: false,
+        mail_services_touched: false,
     };
     // Check the full command and backup record before copying snapshots or
     // writing live files. Operation-specific records are checked on publish.
@@ -2749,7 +2829,7 @@ fn restore(
                 path: probe.path().to_owned(),
                 source,
             };
-            if !journal.rebuild {
+            if !journal.rebuild && !journal.site_tools_update {
                 return Err(error);
             }
             failures.push(error);
@@ -2873,7 +2953,14 @@ async fn validate_restored_command(
     if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
         prepare_nginx_probe_directory(fs)?;
     }
-    run(runner, command, RESTORED_CONFIG_TEST).await.map(|_| ())
+    if crate::dns::is_validator(command) {
+        // PowerDNS runs with automatic zone checks disabled. Before reload,
+        // restoring the files is sufficient. After reload, replay checks the
+        // restored registry and probes the previous live SOA. A legacy zone
+        // set can predate the whole-set validation rule.
+        return Ok(());
+    }
+    run(runner, command, RESTORED_CONFIG_TEST).await
 }
 
 async fn validate_restored_service(
@@ -2989,16 +3076,20 @@ async fn restore_workers(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     journal: &Journal,
+    report: &mut RecoveryReport,
 ) -> Result<(), ConfigError> {
     if !journal.queue_workers_touched {
         return Ok(());
     }
-    let deadline = Instant::now() + queue::LIFECYCLE_TIMEOUT;
-    if !journal.backups_ready {
-        return queue::restore_before_write(runner, &journal.queue_workers, deadline).await;
-    }
-    queue::validate(fs, runner, &journal.queue_workers, true, deadline).await?;
-    queue::apply(runner, &journal.queue_workers, true, deadline).await
+    queue::restore(
+        fs,
+        runner,
+        &journal.queue_workers,
+        !journal.backups_ready,
+        Instant::now() + queue::LIFECYCLE_TIMEOUT,
+        report,
+    )
+    .await
 }
 
 async fn rollback_loaded(
@@ -3012,7 +3103,7 @@ async fn rollback_loaded(
 ) -> Vec<ConfigError> {
     if let Err(error) = stop_rollback_workers(runner, &journal).await {
         health
-            .record_issue("Laravel queue rollback", error.to_string())
+            .record_issue("managed unit rollback", error.to_string())
             .await;
         return vec![error];
     }
@@ -3119,7 +3210,7 @@ async fn rollback_loaded(
             };
         }
         let result = async {
-            run(runner, &reload, "rollback reload").await?;
+            run_recovery_reload(fs, runner, &reload, "rollback reload").await?;
             for service in journal.services.iter().flatten() {
                 if reload.args.iter().any(|arg| arg == service.unit.as_str()) {
                     verify_php_recovery(runner, service).await?;
@@ -3146,12 +3237,14 @@ async fn rollback_loaded(
         }
     }
     failures.extend(reload_failures);
-    if failures.is_empty()
-        && let Err(error) = restore_workers(fs, runner, &journal).await
-    {
-        restoration_errors.push(error.to_string());
-        failures.push(error);
-        health.0.retry.notify_one();
+    if failures.is_empty() {
+        let mut report = RecoveryReport::default();
+        if let Err(error) = restore_workers(fs, runner, &journal, &mut report).await {
+            restoration_errors.push(error.to_string());
+            failures.push(error);
+            health.0.retry.notify_one();
+        }
+        health.record(report).await;
     }
     let stop_errors = stop_started_services(runner, &journal, attempted).await;
     restoration_errors.extend(stop_errors.iter().map(ToString::to_string));
@@ -3234,7 +3327,9 @@ async fn replay_configuration(
 ) -> (RecoveryReport, Result<(), ConfigError>) {
     let mut report = RecoveryReport::default();
     let result = match lock_configuration(fs).await {
-        Ok(_activation_lock) => recover_inner(fs, runner, &mut report, remove_journal).await,
+        Ok(_activation_lock) => {
+            Box::pin(recover_inner(fs, runner, &mut report, remove_journal)).await
+        }
         Err(error) => Err(error),
     };
     match &result {
@@ -3267,6 +3362,11 @@ async fn prepare_configuration(
     recover_locked_configuration(fs, runner, health).await?;
     if health.0.startup_suspensions_pending.load(Ordering::Relaxed) {
         recover_suspensions(fs, &lock, runner, health).await?;
+        if let Err(error) = crate::site::hosting_tools::recover_credentials(fs) {
+            health
+                .record_issue("site tools credential recovery", error.message)
+                .await;
+        }
         health
             .0
             .startup_suspensions_pending
@@ -3281,7 +3381,8 @@ async fn recover_locked_configuration(
     health: &RecoveryHealth,
 ) -> Result<(), ConfigError> {
     let mut report = RecoveryReport::default();
-    let recovered = recover_inner(fs, runner, &mut report, remove_journal).await;
+    // Keep the recovery state off the stack of every operation that takes the config lock.
+    let recovered = Box::pin(recover_inner(fs, runner, &mut report, remove_journal)).await;
     if let Err(error) = &recovered {
         report.service_errors.push(ServiceRecoveryError {
             service: "lpanel-agent".to_owned(),
@@ -3317,9 +3418,15 @@ async fn recover_suspensions(
                 .map_err(|error| error.message)?
             {
                 txn.check_commands().map_err(|error| error.to_string())?;
-                txn.apply_prepared(activation_lock, runner, deadline, health, remove_journal)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                Box::pin(txn.apply_prepared(
+                    activation_lock,
+                    runner,
+                    deadline,
+                    health,
+                    remove_journal,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
             }
             Ok::<_, String>(())
         }
@@ -3399,6 +3506,13 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(mail::JOURNAL) {
+            if let Err(error) = mail::recover_locked(fs, runner).await {
+                record_service_error(report, "mail publication", error.to_string());
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         let journal = load_journal(fs, path).await?;
         if journal.php_host.is_some() {
             Box::pin(php_host::recover(fs, runner, path, &journal, report)).await?;
@@ -3432,7 +3546,7 @@ async fn recover_inner(
         }
         tracing::warn!(journal = %path.display(), phase = ?journal.phase, "rolling back interrupted configuration transaction before serving operations");
         if let Err(error) = stop_rollback_workers(runner, &journal).await {
-            record_service_error(report, "Laravel queue rollback", error.to_string());
+            record_service_error(report, "managed unit rollback", error.to_string());
             return Err(ConfigError::ServiceRecoveryPending(path.clone()));
         }
         let restore_fs = fs.clone();
@@ -3474,9 +3588,9 @@ async fn recover_inner(
             failures.extend(service_failures);
         }
         if failures.is_empty()
-            && let Err(error) = restore_workers(fs, runner, &journal).await
+            && let Err(error) = restore_workers(fs, runner, &journal, report).await
         {
-            record_service_error(report, "Laravel queue rollback", error.to_string());
+            record_service_error(report, "managed unit rollback", error.to_string());
             failures.push(error);
         }
         if !failures.is_empty() {
@@ -3794,6 +3908,12 @@ impl JournalService {
                         ConfigError::ServiceUnsettled(self.unit.clone())
                     });
                 }
+                if expect_active
+                    && matches!(self.unit.as_str(), "postfix.service" | "postfix@-.service")
+                {
+                    let probe = Command::new("/usr/sbin/postfix", self.timeout).args(["status"]);
+                    run_before_deadline(runner, &probe, "Postfix status", deadline).await?;
+                }
                 let mut sockets = HashSet::new();
                 for &(pool, user) in pools {
                     if sockets.insert(user) {
@@ -3848,6 +3968,9 @@ impl JournalService {
     ) -> Result<(), ConfigError> {
         let state = restart_state(runner, &self.unit, deadline).await?;
         if state != ServiceState::Active {
+            if require_active && matches!(state, ServiceState::Inactive | ServiceState::Failed) {
+                return Err(ConfigError::NginxInactive);
+            }
             if require_active || self.was_active != Some(false) {
                 return Err(ConfigError::ServiceUnsettled(self.unit.clone()));
             }
@@ -4069,6 +4192,13 @@ error_log stderr;
 events {}
 http {
     access_log off;
+    # The standalone check supplies the zone normally defined by lpanel-system.
+    map $server_name $lpanel_directory_auth_site { default \"\"; }
+    limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;
+map $server_name $lpanel_directory_auth_site_key { default \"\"; }
+map $server_name $lpanel_directory_auth_source { default \"\"; }
+limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;
+limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;
     client_body_temp_path client_body;
     fastcgi_temp_path fastcgi;
     proxy_temp_path proxy;
@@ -4322,9 +4452,12 @@ async fn reapply_verified_services(
         // no validator, and the restored configuration may have zero pools.
         let keep_inactive =
             (starts_pool || journal.phpmyadmin.is_some()) && service.was_active == Some(false);
-        if commands().next().is_none()
-            || !keep_inactive && commands().any(|command| !journal.can_reload(command, failures))
-        {
+        if commands().next().is_none() {
+            continue;
+        }
+        let files_restored =
+            failures.is_empty() || commands().all(|command| journal.can_reload(command, failures));
+        if !keep_inactive && !files_restored && !journal.site_tools_update {
             continue;
         }
         if unsuspend
@@ -4337,23 +4470,40 @@ async fn reapply_verified_services(
         }
         let deadline = Instant::now() + service.timeout;
         let result = if service.is_nginx() && journal.has_nginx_probe() {
-            service
-                .restore_nginx(
-                    fs,
-                    runner,
-                    startup,
-                    journal.nginx_alias_update,
-                    journal.account_deletion.is_none()
-                        && commands().any(|command| {
-                            command.is_restart()
-                                && command
-                                    .paths
-                                    .iter()
-                                    .flatten()
-                                    .any(|path| is_disabled_vhost(path))
-                        }),
-                )
-                .await
+            let restored = if files_restored {
+                service
+                    .restore_nginx(
+                        fs,
+                        runner,
+                        startup,
+                        journal.nginx_alias_update || journal.site_tools_update,
+                        journal.account_deletion.is_none()
+                            && commands().any(|command| {
+                                command.is_restart()
+                                    && command
+                                        .paths
+                                        .iter()
+                                        .flatten()
+                                        .any(|path| is_disabled_vhost(path))
+                            }),
+                    )
+                    .await
+            } else {
+                Err(ConfigError::NginxValidation(
+                    "site tools configuration was not restored",
+                ))
+            };
+            match restored {
+                Err(error) if journal.site_tools_update => {
+                    // Either verified restoration or verified shutdown prevents
+                    // a candidate with weaker rules from remaining live.
+                    let stopped = service
+                        .stop_nginx(runner, Instant::now() + service.timeout)
+                        .await;
+                    Err(with_rollback(error, stopped.err().into_iter().collect()))
+                }
+                result => result,
+            }
         } else if let Some(pool) =
             commands().find_map(|command| journal.site_php_reload_pool(command, service))
         {
@@ -4764,7 +4914,8 @@ async fn reconcile_services(
     for reload in &journal.reloads {
         if reload.systemctl_args().is_none()
             && journal.can_reload(reload, failures)
-            && let Err(error) = run(runner, &reload.command(), "service recovery").await
+            && let Err(error) =
+                run_recovery_reload(fs, runner, &reload.command(), "service recovery").await
         {
             let program = std::ffi::OsStr::from_bytes(&reload.program);
             record_service_error(report, &program.to_string_lossy(), error.to_string());
@@ -4802,7 +4953,20 @@ fn with_rollback(cause: ConfigError, failures: Vec<ConfigError>) -> ConfigError 
     }
 }
 
-async fn run_before_deadline(
+async fn run_recovery_reload(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    command: &Command,
+    phase: &'static str,
+) -> Result<(), ConfigError> {
+    if let Some(domain) = crate::dns::reload_domain(command) {
+        crate::dns::reload(fs, runner, &domain, Instant::now() + command.timeout * 3).await
+    } else {
+        run(runner, command, phase).await
+    }
+}
+
+pub(crate) async fn run_before_deadline(
     runner: &dyn CommandRunner,
     command: &Command,
     phase: &'static str,

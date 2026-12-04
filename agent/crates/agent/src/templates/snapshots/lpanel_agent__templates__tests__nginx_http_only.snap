@@ -31,6 +31,8 @@ server {
         deny all;
     }
 
+    include /etc/nginx/lpanel/app-routes/edb6455433ca66ed212481f165ce0f79/*.app;
+
     location / {
         try_files $uri $uri/ =404;
     }

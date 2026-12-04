@@ -85,6 +85,58 @@ function fillInput(input: TestNode, value: string) {
   input.dispatchEvent(new Event('input'))
 }
 
+test('a client can create and download a backup and queue a database restore', async () => {
+  const archiveId = 'a'.repeat(32)
+  const endpoint = '/api/client/backups/7'
+  const archive = {
+    id: archiveId, job_id: '35', status: 'ok', size_bytes: 4096,
+    created_at: '2026-12-01T10:00:00Z', remote_status: 'uploaded',
+    databases: [
+      { id: '21', name: 'alice_blog', restore_storage_warning: 'XFS project quotas were unavailable' },
+      { id: '22', name: 'alice_events', restore_unsupported_reason: 'the dump contains events' },
+    ],
+  }
+  let created = false
+  const { root, requests } = await mountPanel('/backups', (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/backups') {
+      return Response.json([{ id: '7', username: 'alice', available: true, active: true, backups: created ? [archive] : [] }])
+    }
+    if (path === endpoint && request.method === 'POST') {
+      created = true
+      return Response.json({ job_id: '35' }, { status: 202 })
+    }
+    if (path === `${endpoint}/${archiveId}/restore` && request.method === 'POST') {
+      return Response.json({ job_id: '36' }, { status: 202 })
+    }
+    throw new Error(`Unexpected request ${request.method} ${path}`)
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('No backups yet.'))
+  root.button('Create backup').click()
+  await vi.waitFor(() => expect(root.content).toContain('Uploaded'))
+  expect(root.content).toContain('Restore was unavailable at backup time because XFS project quotas were unavailable.')
+  expect(root.content).toContain('Restore not supported for this database because the dump contains events.')
+  expect(root.findAll('a').find(({ content }) => content === 'Download')?.props.href)
+    .toBe(`${endpoint}/${archiveId}/download`)
+
+  root.button('Restore').click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  expect(form.findAll('option').find(({ content }) => content === 'alice_events')?.props.disabled).toBe(true)
+  selectOption(form.findAll('select')[0], 'alice_blog')
+  await nextTick()
+  const password = 'test database password'
+  fillInput(form.findAll('input')[0], password)
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Restore queued.'))
+  expect(root.findAll('form')).toHaveLength(0)
+  const [create, restore] = requests.filter(({ method }) => method === 'POST')
+  expect(create.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(restore.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await restore.json()).toEqual({ database_id: '21', password })
+})
+
 test.each([
   ['/forgot-password', 'Forgot your password?', 'a password reset link'],
   ['/request-verification', 'Request a verification email', 'a verification link'],
@@ -793,4 +845,87 @@ test.each([true, false])('app login blocks cleartext URLs with site HTTPS set to
     expect(requests.some((request) => request.url.endsWith('/apps/login'))).toBe(false)
   }
   expect(assign).not.toHaveBeenCalled()
+})
+
+test('cron jobs save typed PHP jobs and display scheduling status', async () => {
+  const jobsPath = '/api/client/accounts/7/cron-jobs'
+  const { root, requests } = await mountPanel('/cron-jobs', async (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/accounts') return Response.json([account])
+    const metadata = { limit: 1, php_versions: ['8.3'], legacy_jobs: 1, stats: {} }
+    if (path === jobsPath && request.method === 'GET') return Response.json({ revision: 0, jobs: [], ...metadata })
+    if (path === jobsPath && request.method === 'PUT') {
+      const body = await request.clone().json()
+      const stats = Object.fromEntries(body.jobs.map((job: { id: string }) => [job.id, { last_run: 1, missed_runs: 3 }]))
+      return Response.json({ ...body, revision: 1, ...metadata, legacy_jobs: 0, stats })
+    }
+    throw new Error(`Unexpected request ${request.url}`)
+  })
+  const button = (label: string) => root.findAll('button').find((node) => node.content === label)!
+  await vi.waitFor(() => expect(button('Add job')).toBeDefined())
+  expect(root.content).toContain('legacy job(s) are disabled')
+  button('Add job').click()
+  await nextTick()
+  expect(button('Add job').props.disabled).toBe(true)
+  button('Add argument').click()
+  await nextTick()
+  const form = root.findAll('form')[0]
+  const [schedule, program, argument] = form.findAll('input')
+  fillInput(schedule, '*/5 * * * *')
+  fillInput(program, 'jobs/test.php')
+  fillInput(argument, 'argument with spaces; literal')
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Cron jobs saved.'))
+  const put = requests.find((request) => request.method === 'PUT')!
+  expect(new URL(put.url).pathname).toBe(jobsPath)
+  expect(put.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await put.json()).toEqual({ revision: 0, jobs: [{
+    id: expect.stringMatching(/^[a-f0-9]{32}$/),
+    schedule: '*/5 * * * *', kind: { type: 'php', php_version: '8.3', script: 'jobs/test.php' },
+    args: ['argument with spaces; literal'], mail_output: false,
+  }] })
+  expect(root.content).toContain('Missed runs: 3')
+  button('Remove job 1').click()
+  await nextTick()
+  submit(form)
+  await vi.waitFor(() => expect(requests.filter(({ method }) => method === 'PUT')).toHaveLength(2))
+  expect(await requests.filter(({ method }) => method === 'PUT')[1].json()).toEqual({ revision: 1, jobs: [] })
+})
+
+test('site tools submit redirects, error pages and protection and clear the password field', async () => {
+  const toolsPath = '/api/client/sites/9/tools'
+  const { root, requests } = await mountPanel('/site-tools', async (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/accounts') return Response.json([account])
+    if (path === '/api/client/sites') return Response.json([{ id: 9, account_id: 7, domain: 'my-site.example.test', pending_action: null }])
+    if (path === toolsPath && request.method === 'GET') return Response.json({ revision: 0, redirects: [], errors: [], protection: [] })
+    if (path === toolsPath && request.method === 'PUT') {
+      const body = await request.clone().json()
+      return Response.json({ ...body, revision: 1, protection: [{ path: '/private', username: 'reader' }] })
+    }
+    throw new Error(`Unexpected request ${request.url}`)
+  })
+  const button = (label: string) => root.findAll('button').find((node) => node.content === label)!
+  await vi.waitFor(() => expect(button('Add redirect')).toBeDefined())
+  for (const label of ['Add redirect', 'Add error page', 'Protect a directory']) button(label).click()
+  await nextTick()
+  const form = root.findAll('form')[0]
+  const [source, target, , page, directory, username, password] = form.findAll('input')
+  fillInput(source, '/old')
+  fillInput(target, '/new')
+  fillInput(page, '/404.html')
+  fillInput(directory, '/private')
+  fillInput(username, 'reader')
+  fillInput(password, 'private test password')
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Site tools saved.'))
+  const put = requests.find((request) => request.method === 'PUT')!
+  expect(new URL(put.url).pathname).toBe(toolsPath)
+  expect(put.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await put.json()).toEqual({ revision: 0,
+    redirects: [{ path: '/old', target: '/new', mode: 'exact', status: 302 }],
+    errors: [{ path: '/404.html', status: 404 }],
+    protection: [{ path: '/private', username: 'reader', password: 'private test password' }],
+  })
+  expect(form.findAll('input').find(({ props }) => props.type === 'password')?.value).toBe('')
 })

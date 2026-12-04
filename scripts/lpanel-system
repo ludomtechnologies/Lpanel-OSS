@@ -15,6 +15,7 @@
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
+SYSTEMD_DIR=/etc/systemd/system
 ETC=/etc/lpanel
 ACCOUNT_ETC=/etc/lpanel-account
 AUTHOR_ETC=/etc/lpanel-author
@@ -63,7 +64,9 @@ load_system_config() {
   API="unix:${LPANEL_API_PROXY_SOCKET:-/run/lpanel-api/proxy.sock}"
 }
 if [[ "${1:-}" != recover-nginx && "${1:-}" != remove-vhosts && "${1:-}" != ssl-author &&
-      "${1:-}" != check-nginx-worker ]]; then
+      "${1:-}" != check-nginx-worker &&
+
+      "${1:-}" != restore-panel-firewall && "${1:-}" != journal-firewall-retirement ]]; then
   load_system_config
 fi
 
@@ -264,6 +267,7 @@ proxy_block() {  # proxy_block LOCATION [UPSTREAM host:port or unix:/path] [BODY
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Lpanel-Ingress-IP \$realip_remote_addr;
         proxy_set_header X-Forwarded-For $forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
@@ -285,11 +289,30 @@ auth_proxy() {
   proxy_block /api/auth/ "$API" '        client_max_body_size 16k;'
 }
 
+file_upload_proxy() {
+  # Stream over HTTP/1.1 so the API can reject unauthenticated or invalid
+  # uploads from their headers, including when the client sends chunks.
+  proxy_block '~ ^/api/(admin|client)/files/[^/]+/upload/?$' "$API" $'        proxy_request_buffering off;\n        client_max_body_size 16m;\n        client_body_timeout 15s;'
+}
+
 account_uploads() {
   cat <<'EOF'
         # Let the API charge the IP and enforce its deadline before the body arrives.
         proxy_request_buffering off;
         client_body_timeout 15s;
+EOF
+}
+
+directory_auth_limits() {
+  cat <<'EOF'
+# Keep the legacy zone available until all older vhosts have been rendered again.
+map $server_name $lpanel_directory_auth_site { default ""; }
+limit_req_zone $lpanel_directory_auth_site zone=lpanel_directory_auth_site_rate:1m rate=2r/s;
+# Hosted vhosts populate these keys only for protected requests.
+map $server_name $lpanel_directory_auth_site_key { default ""; }
+map $server_name $lpanel_directory_auth_source { default ""; }
+limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;
+limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_rate:10m rate=25r/s;
 EOF
 }
 
@@ -305,6 +328,18 @@ render_default() {  # [include_hash_bucket] [probe config]
 include ${probe_config%.conf}.[c]onf;
 ${hash_bucket}map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
 log_format lpanel_panel '\$remote_addr [\$time_local] "\$request_method \$uri \$server_protocol" \$status \$body_bytes_sent';
+map "\$request_method:\$uri" \$lpanel_firewall_source {
+    default nginx;
+    "POST:/api/auth/login" panel;
+    "POST:/api/auth/login/" panel;
+    ~^[^:]+:/api/ skip;
+}
+map "\$status:\$lpanel_firewall_source" \$lpanel_firewall_log {
+    default 0;
+    "401:nginx" 1;
+    "401:panel" 1;
+}
+log_format lpanel_firewall 'lpanel-auth \$remote_addr \$realip_remote_addr \$lpanel_firewall_source';
 map \$uri \$lpanel_panel_referrer_policy {
     default strict-origin-when-cross-origin;
     /phpmyadmin/lpanel-signon.php no-referrer;
@@ -319,6 +354,7 @@ limit_req_zone \$binary_remote_addr zone=lpanel_pma_ip_rate:1m rate=5r/s;
 limit_req_zone \$binary_remote_addr zone=lpanel_pma_denied_rate:1m rate=1r/s;
 limit_req_zone \$lpanel_pma_service zone=lpanel_pma_rate:1m rate=20r/s;
 limit_req_zone \$lpanel_pma_user zone=lpanel_pma_user_rate:1m rate=2r/s;
+$(directory_auth_limits)
 limit_conn_zone \$binary_remote_addr zone=lpanel_pma_ip_conn:1m;
 limit_conn_zone \$lpanel_pma_service zone=lpanel_pma_conn:1m;
 limit_conn_zone \$lpanel_pma_user zone=lpanel_pma_user_conn:1m;
@@ -389,9 +425,11 @@ $(security_headers '$lpanel_panel_referrer_policy')
     index index.html;
     client_max_body_size 256m;
     access_log /var/log/nginx/lpanel-panel.access.log lpanel_panel;
+    access_log syslog:server=unix:/dev/log,facility=authpriv,tag=lpanel_firewall,nohostname lpanel_firewall if=\$lpanel_firewall_log;
     error_log  /var/log/nginx/lpanel-panel.error.log;
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
+$(file_upload_proxy)
 $(proxy_block /api/)
 $(phpmyadmin_locations "$1" "$2")
     location / { try_files \$uri \$uri/ /index.html; }
@@ -575,10 +613,12 @@ $(security_headers)
     index index.html;
     client_max_body_size 256m;
     access_log /var/log/nginx/lpanel-admin.access.log lpanel_panel;
+    access_log syslog:server=unix:/dev/log,facility=authpriv,tag=lpanel_firewall,nohostname lpanel_firewall if=\$lpanel_firewall_log;
     error_log  /var/log/nginx/lpanel-admin.error.log;
     # Optional: restrict the admin panel to your IPs in /etc/nginx/lpanel/admin-allow.conf
     include /etc/nginx/lpanel/admin-allow*.conf;
 $(auth_proxy)
+$(file_upload_proxy)
 $(proxy_block '= /api/admin/system/rebuild' "$API" '        client_max_body_size 1k;')
 $(proxy_block '= /api/admin/system/rebuild/' "$API" '        client_max_body_size 1k;')
 $(proxy_block /api/)
@@ -978,6 +1018,39 @@ cmd_recover_nginx_boot() (
   done
 )
 
+cmd_restore_panel_firewall() (
+  local selected source
+  selected="$(readlink -e "$PREFIX/current" 2>/dev/null || true)"
+  if supports_panel_firewall "$selected"; then
+    "$selected/bin/lpanel-agent" restore-firewall
+    return
+  fi
+  if [[ -s "$NGINX_RENDER_JOURNAL/decision" && -f "$NGINX_RENDER_JOURNAL/firewall-retirement" ]]; then
+    exec 8<"$AGENT_STATE/transactions" || return 1
+    flock -x 8 || return 1
+    finish_firewall_retirement boot
+    return
+  fi
+  if [[ -f "$FIREWALL_ROLLBACK_JOURNAL" ]]; then
+    exec 8<"$AGENT_STATE/transactions" || return 1
+    flock -x 8 || return 1
+    recover_firewall_rollback boot
+    return
+  fi
+  # Activation has selected a candidate but has yet to commit it.
+  source="$(readlink -e "$PREFIX/firewall-boot")" && supports_panel_firewall "$source" &&
+    "$source/bin/lpanel-agent" restore-firewall
+)
+
+finish_firewall_retirement() {
+  local mode="$1" source selected file="$NGINX_RENDER_JOURNAL/firewall-retirement"
+  [[ -f "$file" ]] || return 0
+  IFS= read -r source <"$file" || return 1
+  selected="$(readlink -e "$PREFIX/current" 2>/dev/null || true)"
+  [[ -n "$selected" ]] && ! supports_panel_firewall "$selected" &&
+    retire_panel_firewall "$source" "$mode"
+}
+
 nginx_render_journal() {
   case "$1" in
     commit|commit-deferred)
@@ -1161,6 +1234,10 @@ elif action == "warn-proxy":
     if prepared.exists():
         prepared.replace(warning)
     sync_dir(warning.parent)
+elif action == "firewall-retirement":
+    source = sys.argv[3]
+    write_marker(journal / "firewall-retirement", os.fsencode(source) + b"\n")
+    sync_dir(journal)
 elif action == "clear":
     # Only a committed panel render makes a retained proxy grant intentional.
     if (journal / "proxy-membership").is_file() and (journal / "decision").stat().st_size:
@@ -1179,7 +1256,7 @@ recover_nginx_render() {
   if private_state_dir "$AGENT_STATE" && private_state_dir "$AGENT_STATE/transactions" &&
       private_state_dir "$journal"; then
     if [[ -s "$journal/decision" ]]; then
-      clear_nginx_render_journal "$mode" && return 0
+      finish_firewall_retirement "$mode" && clear_nginx_render_journal "$mode" && return 0
     else
       roll_back_nginx_render "$journal" "$mode" && return 0
     fi
@@ -1248,6 +1325,30 @@ roll_back_nginx_render() {
     fi
   fi
   clear_nginx_render_journal "$mode"
+}
+
+refresh_firewall_proxies() {
+  local agent="$PREFIX/current/packaging/systemd/panel/lpanel-agent.service"
+  grep -Fxq '# lpanel-panel-firewall-v1' "$agent" 2>/dev/null || return 0
+  panel_firewall_has_state || return 0
+  python3 -I - "${LPANEL_AGENT_SOCKET:-/run/lpanel/agent.sock}" <<'PYFIREWALL'
+import json
+import socket
+import struct
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as agent:
+    agent.settimeout(45)
+    agent.connect(sys.argv[1])
+    _, uid, _ = struct.unpack("3i", agent.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != 0:
+        sys.exit("Unexpected firewall agent peer")
+    agent.sendall(b'{"id":"cloudflare-ips","op":"firewall.refresh_proxies","params":{}}\n')
+    with agent.makefile("rb") as response:
+        result = json.loads(response.readline(65536))
+    if result.get("id") != "cloudflare-ips" or result.get("ok") is not True:
+        sys.exit("Could not verify the refreshed firewall rules")
+PYFIREWALL
 }
 
 cmd_cloudflare_ips() (
@@ -1320,6 +1421,10 @@ cmd_cloudflare_ips() (
       log "nginx did not apply Cloudflare ranges; restoring previous config and cache"
       return 1
     fi
+  fi
+  if ! refresh_firewall_proxies; then
+    log "firewall proxy refresh failed; restoring the previous Cloudflare ranges"
+    return 1
   fi
   committed=1
   log "Cloudflare IP ranges refreshed"
@@ -1878,6 +1983,7 @@ cmd_remove_vhosts() (
       if [[ -f "$default" ]] && grep -Fxq 'server_names_hash_bucket_size 512;' "$default"; then
         printf 'server_names_hash_bucket_size 512;\n'
       fi
+      directory_auth_limits
       cat <<'EOF'
 server {
     listen 80 default_server;
@@ -2336,6 +2442,13 @@ case "${1:-}" in
     esac
     ;;
   render) cmd_render "${2:-}" "${3:-}" ;;
+  restore-panel-firewall) cmd_restore_panel_firewall ;;
+  journal-firewall-retirement)
+    lock_panel_config inherited system-nginx && nginx_render_pending &&
+      [[ -s "$NGINX_RENDER_JOURNAL/service" && ! -s "$NGINX_RENDER_JOURNAL/decision" ]] &&
+      supports_panel_firewall "${2:-}" || die "no pending firewall retirement to journal"
+    nginx_render_journal firewall-retirement "$2"
+    ;;
   commit-activation-nginx)
     lock_panel_config inherited system-nginx && nginx_render_pending &&
       [[ -s "$NGINX_RENDER_JOURNAL/service" && ! -s "$NGINX_RENDER_JOURNAL/decision" ]] ||

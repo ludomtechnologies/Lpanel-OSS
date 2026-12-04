@@ -4,6 +4,73 @@
 AGENT_STATE=/var/lib/lpanel-agent
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
 
+FIREWALL_ROLLBACK_JOURNAL="$AGENT_STATE/firewall-activation"
+PANEL_FIREWALL_UNIT=lpanel-panel-firewall.service
+
+supports_panel_firewall() {
+  [[ -n "$1" ]] &&
+    grep -Fxq '# lpanel-panel-firewall-v1' "$1/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null
+}
+
+panel_firewall_has_state() {
+  local file
+  for file in "$AGENT_STATE/firewall/"{generation-0,generation-1,state,rollback,commit-guard}.json; do
+    if [[ -f "$file" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Only called after the unsupported release is durably selected. The table
+# is verified absent before touching the persistent boot entry.
+retire_panel_firewall() {
+  local source="$1" mode="$2" unit="$PANEL_FIREWALL_UNIT" directory="${SYSTEMD_DIR:-/etc/systemd/system}"
+  supports_panel_firewall "$source" && "$source/bin/lpanel-agent" retire-firewall || return 1
+  if [[ -f "$directory/$unit" ]]; then
+    systemctl disable --runtime --no-reload -- "$unit" &&
+      systemctl disable --no-reload -- "$unit" || return 1
+    if [[ "$mode" != boot ]]; then
+      systemctl stop -- "$unit" || return 1
+    fi
+    rm -f -- "$directory/$unit" || return 1
+  fi
+  sync -f -- "$directory" || return 1
+  if [[ "$mode" != boot ]]; then systemctl daemon-reload || return 1; fi
+}
+
+record_firewall_rollback() (
+  local work
+  umask 077
+  work="$(mktemp "$AGENT_STATE/.firewall-activation.XXXXXX")" || return 1
+  trap 'rm -f -- "$work"' EXIT
+  printf '%s\n' "$1" "$2" >"$work" &&
+    sync -- "$work" && mv -fT -- "$work" "$FIREWALL_ROLLBACK_JOURNAL" &&
+    sync -- "$AGENT_STATE"
+)
+
+recover_firewall_rollback() {
+  local mode="$1" selected
+  local -a switch
+  [[ -f "$FIREWALL_ROLLBACK_JOURNAL" ]] || return 0
+  mapfile -t switch <"$FIREWALL_ROLLBACK_JOURNAL" && [[ ${#switch[@]} -eq 2 ]] || return 1
+  selected="$(readlink -e "$PREFIX/current" 2>/dev/null || true)"
+  if [[ "$selected" == "${switch[1]}" ]]; then
+    sync -- "$PREFIX" && retire_panel_firewall "${switch[0]}" "$mode" || return 1
+  elif [[ "$selected" != "${switch[0]}" ]]; then
+    return 1
+  fi
+  rm -f -- "$FIREWALL_ROLLBACK_JOURNAL" && sync -- "$AGENT_STATE"
+}
+
+lock_panel_activation() {
+  if [[ -f "$NGINX_RENDER_JOURNAL/firewall-retirement" && -s "$NGINX_RENDER_JOURNAL/decision" ]]; then
+    lock_panel_config "$1" system-nginx &&
+      "$PREFIX/firewall-boot/scripts/lpanel-system" recover-nginx || return 1
+  else
+    lock_panel_config "$1" || return 1
+  fi
+  recover_firewall_rollback normal
+}
+
 nginx_render_pending() {
   [[ -e "$NGINX_RENDER_JOURNAL" || -L "$NGINX_RENDER_JOURNAL" ]]
 }
@@ -106,6 +173,100 @@ check_suspension_compatibility() {
   for saved in "$php/"*/fpm/pool.d/lp-*.off; do
     if [[ -e "$saved" || -L "$saved" ]]; then
       echo "target release cannot restore suspended PHP-FPM pools in $php" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Check both the rules used by the agent and the SQLite source of truth.
+# Call with the configuration lock held, before selecting the release driver.
+check_site_protection_compatibility() {
+  local target="$1" state="$AGENT_STATE/site-tools" db_url="${LPANEL_DB_URL:-}"
+  local marker="$target/packaging/site-directory-protection-v1" db
+  local instruction="Remove redirects, error pages, and directory protection in Site tools before switching releases."
+  [[ ! -L "$marker" && -f "$marker" ]] && return 0
+  if [[ -e "$state" || -L "$state" ]]; then
+    /usr/bin/python3 -I - "$state" "$instruction" <<'PY' || return 1
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+
+def trusted(path, kind):
+    info = path.lstat()
+    if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("untrusted site-tools state")
+
+
+try:
+    state = Path(sys.argv[1])
+    trusted(state, stat.S_ISDIR)
+    for account in state.iterdir():
+        trusted(account, stat.S_ISDIR)
+        for site in account.iterdir():
+            if not re.fullmatch("[a-f0-9]{64}", site.name):
+                continue
+            trusted(site, stat.S_ISREG)
+            rules = json.loads(site.read_bytes())
+            lists = [rules.get(key, []) for key in ("redirects", "errors", "protection")]
+            if not all(isinstance(items, list) for items in lists):
+                raise ValueError("invalid site tools state")
+            if any(lists):
+                sys.exit(f"target release cannot preserve site tools. {sys.argv[2]}")
+except (OSError, ValueError, AttributeError):
+    sys.exit("could not verify saved site tools")
+PY
+  fi
+  db="${db_url#sqlite:///}"
+  if [[ "$db" != "$db_url" && -e "$db" ]]; then
+    runuser -u lpanel -- /usr/bin/python3 -I - "$db" "$instruction" 8<&- 9<&- <<'PY' || return 1
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+try:
+    uri = Path(sys.argv[1]).absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(sites)")}
+        for column in ("protected_paths", "site_tools", "pending_site_tools"):
+            if column not in columns:
+                continue
+            for (value,) in db.execute(f"SELECT {column} FROM sites WHERE {column} IS NOT NULL"):
+                rules = json.loads(value)
+                if rules is None:
+                    continue
+                if column == "protected_paths":
+                    if not isinstance(rules, list):
+                        raise ValueError("invalid protection paths")
+                    has_rules = bool(rules)
+                else:
+                    lists = [rules[key] for key in ("redirects", "errors", "protection")]
+                    if not all(isinstance(items, list) for items in lists):
+                        raise ValueError("invalid site tools")
+                    has_rules = any(lists)
+                if has_rules:
+                    sys.exit(f"target release cannot preserve site tools. {sys.argv[2]}")
+except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+    sys.exit("could not verify saved site tools in the panel database")
+PY
+  fi
+}
+
+# Call while holding the panel configuration lock. Stopped apps and suspended
+# accounts may have records without installed units.
+check_hosted_runtime_compatibility() {
+  local target="$1" systemd=/etc/systemd/system entry
+  [[ ! -f "$target/packaging/hosted-runtime-unit-v1" ]] || return 0
+  for entry in "$AGENT_STATE"/hosted-runtime/*-app-*.json "$AGENT_STATE"/hosted-runtime/*-redis.json \
+                "$systemd"/lpanel-hosted-*.{service,socket} "$systemd"/lpanel-cache-*.service; do
+    if [[ -e "$entry" || -L "$entry" ]]; then
+      echo "target release cannot manage hosted runtime configuration: $entry" >&2
       return 1
     fi
   done

@@ -7,7 +7,9 @@
 # lpanel-dedicated-nginx-worker-v1
 # lpanel-node-install-config-v1
 # lpanel-node-activation-transaction-v1
+# lpanel-panel-firewall-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
+# lpanel-dns-db-restore-v1
 #
 #   lpanel-activate [--first-install] [--node-install-dir DIR] [--force] /opt/lpanel/releases/X.Y.Z
 #   lpanel-activate --rollback [--restore-db]
@@ -25,8 +27,10 @@ PENDING="$PREFIX/releases/.pending-update"
 ETC=/etc/lpanel
 SERVICE_USER=lpanel
 SYSTEMD_DIR=/etc/systemd/system
+SYSTEMD_RUNTIME_DIR=/run/systemd/system
 PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
+DNS_DIRECTORY=/etc/powerdns/lpanel
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 API_SWITCH_GUARD="$SYSTEMD_DIR/lpanel-api.service.d/50-lpanel-db-rollback.conf"
 API_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-api.service.d/40-lpanel-legacy-api.conf"
@@ -48,6 +52,72 @@ die() {
 }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
+
+# The API is held and the config lock excludes mail publication before any
+# database replacement. Never detach existing routes from their source of truth.
+mail_release_compatible() {
+  local source="$1" target="$2" backup="${3:-}"
+  local capability=packaging/mail-publication-v1
+  local published="$AGENT_STATE/mail.json"
+  local result
+  if [[ -f "$target/$capability" && $RESTORE_DB -eq 0 ]]; then return 0; fi
+  if [[ ! -f "$source/$capability" && ! -f "$target/$capability" && ! -e "$published" && ! -L "$published" ]]; then return 0; fi
+  if [[ -e "$published" || -L "$published" ]]; then
+    result="$(/usr/bin/python3 -I - "$published" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+state = json.loads(Path(sys.argv[1]).read_text())
+print("in-use" if any(
+    entry.get("retired") or entry.get("credentials_pending")
+    or any(entry["settings"][key] for key in ("mailboxes", "forwarders", "catch_all"))
+    for entry in state.values()
+) else "empty")
+PY
+)" || return 1
+    if [[ "$result" != empty ]]; then return 1; fi
+  fi
+  mail_db_empty live "$DB_FILE" || return 1
+  if [[ -n "$backup" ]]; then mail_db_empty backup "$backup" || return 1; fi
+}
+
+mail_db_empty() {
+  local kind="$1" path="$2" result
+  local -a mail_python=(/usr/bin/python3 -I -)
+  if [[ "$kind" == live ]]; then mail_python=(as_service_user "${mail_python[@]}"); fi
+  result="$("${mail_python[@]}" "$path" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+path = Path(sys.argv[1])
+if not path.exists():
+    print("empty")
+    sys.exit(0)
+with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "mail_domain_authorizations" in tables and db.execute(
+        "SELECT 1 FROM mail_domain_authorizations LIMIT 1"
+    ).fetchone():
+        print("in-use")
+    elif "mail_settings" in tables and any(
+        revision != applied or any(
+            value.get(key) for value in (json.loads(draft), json.loads(current))
+            for key in ("mailboxes", "forwarders", "catch_all")
+        )
+        for revision, applied, draft, current in db.execute(
+            "SELECT revision, applied_revision, config, applied_config FROM mail_settings"
+        )
+    ):
+        print("in-use")
+    else:
+        print("empty")
+PY
+)" || return 1
+  [[ "$result" == empty ]]
+}
 
 check_layout() {
   local role="$1" r="$2" f
@@ -174,7 +244,7 @@ if [[ "$ROLE" == panel ]]; then
   script_dir="$(dirname -- "$(readlink -f -- "$0")")"
   # shellcheck source=scripts/lpanel-update-lock
   . "$script_dir/lpanel-update-lock"
-  lock_panel_config "$UPDATE_LOCK" || die "panel configuration cannot be changed"
+  lock_panel_activation "$UPDATE_LOCK" || die "panel configuration cannot be changed"
   # The installer can enable the author site between the first read and the lock.
   unset LPANEL_AUTHOR_DOMAIN
   load_env
@@ -422,8 +492,47 @@ trusted_backup() {
   }
 }
 
+check_dns_db_restore() {
+  # The caller holds the agent configuration lock, which also rejects pending
+  # config recovery. DNS can still be serving when LPANEL_DNS_ENABLED is off.
+  /usr/bin/python3 -I - "$DNS_DIRECTORY" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+
+def trusted(path, kind):
+    info = path.lstat()
+    if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise OSError(f"untrusted PowerDNS path: {path}")
+
+def verify_empty(directory):
+    try:
+        trusted(directory.parent, stat.S_ISDIR)
+        trusted(directory, stat.S_ISDIR)
+    except FileNotFoundError:
+        return
+
+    registry = directory / "named.conf"
+    zones = directory / "zones"
+    trusted(registry, stat.S_ISREG)
+    trusted(zones, stat.S_ISDIR)
+    with registry.open("rb") as stream:
+        content = stream.read(4097)
+    if len(content) > 4096 or content.strip() not in (b"", b"// Managed by Lpanel"):
+        raise OSError("the managed PowerDNS registry is not empty")
+    if next(zones.iterdir(), None) is not None:
+        raise OSError("the managed PowerDNS zone directory is not empty")
+
+try:
+    verify_empty(Path(sys.argv[1]))
+except OSError as error:
+    sys.exit(str(error))
+PY
+}
+
 restore_activation_db() {
-  local backup="$1" input=/dev/null directory
+  local backup="$1" dns_storage="${2:-unchanged}" input=/dev/null directory
   if [[ -n "$backup" ]]; then
     trusted_backup "$backup" || return 1
     input="$backup"
@@ -434,14 +543,17 @@ restore_activation_db() {
   fi
   as_service_user /usr/bin/python3 -I -c '
 import os
+from contextlib import closing
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
 
 target = Path(sys.argv[1])
 install_backup = sys.argv[2] == "yes"
+dns_storage = sys.argv[3]
 paths = [target] + [target.with_name(target.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
 stage = Path(tempfile.mkdtemp(prefix=".lpanel-restore-", dir=target.parent))
 directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -465,6 +577,19 @@ try:
             shutil.copyfileobj(sys.stdin.buffer, dest)
             dest.flush()
             os.fsync(dest.fileno())
+        if dns_storage == "empty":
+            # The activation lock keeps PowerDNS storage empty across this
+            # switch. The backup receipts describe a different point in time.
+            # Invalidate them in the staged database before it can go live.
+            with closing(sqlite3.connect(replacement)) as connection, connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+                                      ("table", "dns_zones")).fetchone():
+                    connection.execute("""UPDATE dns_zones
+                                  SET published_revision = 0, published = NULL,
+                                      boot_id = NULL, deadline_ns = 0,
+                                      failed = 0, retry_at = 0""")
+            with replacement.open("rb") as staged_db:
+                os.fsync(staged_db.fileno())
     # Persist the saved links and the staging directory before touching any
     # live name. The API guard keeps the files offline if recovery is interrupted.
     stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
@@ -484,7 +609,7 @@ try:
         target.unlink()
         changed.append(target)
     os.fsync(directory)
-except OSError as error:
+except (OSError, sqlite3.Error) as error:
     print(f"Could not restore the panel database: {error}", file=sys.stderr)
     try:
         for path in reversed(changed):
@@ -503,7 +628,7 @@ finally:
     os.close(directory)
     if not keep_stage:
         shutil.rmtree(stage, ignore_errors=True)
-' "$DB_FILE" "${backup:+yes}" <"$input"
+' "$DB_FILE" "${backup:+yes}" "$dns_storage" <"$input"
 }
 
 api_guard_loaded() {
@@ -852,8 +977,8 @@ install_units() (
 )
 
 install_links() {
-  local driver_link="$driver"
-  if [[ "$driver" == "$new" ]]; then driver_link="$PREFIX/current"; fi
+  local driver_link="$recovery_driver"
+  if [[ "$recovery_driver" == "$new" ]]; then driver_link="$PREFIX/current"; fi
   ln -sfn "$driver_link/scripts/lpanel-update"   /usr/local/sbin/lpanel-update || return 1
   ln -sfn "$driver_link/scripts/lpanel-activate" /usr/local/sbin/lpanel-activate || return 1
   if [[ "$ROLE" == panel ]]; then
@@ -878,7 +1003,29 @@ else
 fi
 
 start_services() {
-  local name state
+  local name state directory migrated=0 boot_unit=lpanel-panel-firewall.service
+  if [[ "$ROLE" == panel && -f "$PREFIX/current/packaging/systemd/panel/$boot_unit" ]]; then
+    atomic_link "$(current_dir)" "$PREFIX/firewall-boot" && sync -- "$PREFIX" || return 1
+    systemctl enable "$boot_unit" || return 1
+    if grep -Fxq 'WantedBy=sysinit.target' "$SYSTEMD_DIR/$boot_unit"; then
+      for directory in "$SYSTEMD_DIR" "$SYSTEMD_RUNTIME_DIR"; do
+        if [[ -L "$directory/sysinit.target.requires/$boot_unit" ]]; then
+          [[ -L "$SYSTEMD_DIR/sysinit.target.wants/$boot_unit" ]] && sync -f -- "$SYSTEMD_DIR" &&
+            rm -- "$directory/sysinit.target.requires/$boot_unit" &&
+            sync -- "$directory/sysinit.target.requires" || return 1
+          migrated=1
+        fi
+      done
+      if [[ $migrated -eq 1 ]]; then systemctl daemon-reload || return 1; fi
+    fi
+    if [[ "$(unit_activity "$boot_unit")" != active ]]; then
+      # The startup loader holds the same state lock as the running agent.
+      systemctl stop lpanel-agent || return 1
+    fi
+    if ! systemctl start "$boot_unit"; then
+      log "firewall boot restore failed; the panel agent will retry"
+    fi
+  fi
   systemctl enable "${core_units[@]%.service}" >/dev/null 2>&1 || return 1
   for name in "${core_units[@]}"; do
     if [[ "$name" == lpanel-api.service ]]; then continue; fi
@@ -949,12 +1096,13 @@ health_check() {
 }
 
 prune_releases() {
-  local cur prev keep=3 n=0 d
+  local cur prev boot keep=3 n=0 d
   cur="$(current_dir)"; prev="$(previous_dir)"
+  boot="$(readlink -e "$PREFIX/firewall-boot" 2>/dev/null || true)"
   while IFS= read -r d; do
     [[ -z "$d" ]] && continue
     n=$((n + 1))
-    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" ]] && continue
+    [[ "$d" == "$cur" || "$d" == "$prev" || "$d" == "$driver" || "$d" == "$recovery_driver" || "$d" == "$boot" ]] && continue
     if [[ $n -gt $keep ]]; then log "removing old release $(basename "$d")"; rm -rf "$d"; fi
   done < <(find "$PREFIX/releases" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort -rV | sed "s|^|$PREFIX/releases/|")
   # keep DB backups from the last 10 switches
@@ -1041,13 +1189,13 @@ restore_node_firewall() {
 switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   local new="$1" old new_ver old_ver dbbak="" nginx_unit_backup="" unit_changed=0 unit_backup
   local marker_attempted=0 name preserve_units=0 api_held=0 committed=0 ready_pid=""
-  local driver compat_dropin compat_changed=0 links_attempted=0 live=0 recovering=0 deciding=0
+  local driver recovery_driver compat_dropin compat_changed=0 links_attempted=0 live=0 recovering=0 deciding=0
   local -a installed_links=(/usr/local/sbin/lpanel-update /usr/local/sbin/lpanel-activate)
   local previous_link="" previous_attempted=0 rollback_backup="" db_current db_target restore_status=0
   local switched=0 switch_status=0 license_version="" license_release="" db_dirty=0
   local backup_taken=0
   local -a unit_names=() saved_marker=() backup_markers=(last-switch-db last-switch-db-releases)
-  local services_attempted=0
+  local services_attempted=0 retiring_firewall=0
   local node_backup=""
   local -a node_config_files=(pki/node.key pki/ca.pem pki/node.pem node-health.env lpanel.conf)
   local -A previous_enablement=() previous_activity=()
@@ -1058,10 +1206,18 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"
-  # Keep the dedicated-worker renderer on a downgrade to an older release.
+  # Keep the current driver if the target lacks its panel migration support.
   if grep -Fxq '# lpanel-maintenance-switch-v1' "$new/scripts/lpanel-activate" &&
-      { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$new/scripts/lpanel-activate"; }; then
+     { [[ "$ROLE" != panel ]] || grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$new/scripts/lpanel-activate"; } &&
+     { grep -Fxq '# lpanel-dns-db-restore-v1' "$new/scripts/lpanel-activate" ||
+       ! grep -Fxq '# lpanel-dns-db-restore-v1' "$driver/scripts/lpanel-activate"; }; then
     driver="$new"
+  fi
+  recovery_driver="$driver"
+  if [[ "$ROLE" == panel ]] && supports_panel_firewall "$old" && ! supports_panel_firewall "$new"; then
+    retiring_firewall=1
+    # Keep a renderer that understands retirement available for journal recovery.
+    recovery_driver="$old"
   fi
   if [[ "$ROLE" == panel ]]; then
     compat_dropin="$API_LEGACY_DROPIN"
@@ -1092,8 +1248,12 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     die "the previous release path is not a link"
   fi
   if [[ "$ROLE" == panel ]]; then
+    mail_release_compatible "$old" "$new" ||
+      die "release switch would detach hosted mail from its database; clear mail for all affected sites first"
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
+    check_hosted_runtime_compatibility "$new" || die "target release is incompatible with hosted runtimes"
     supports_update_license "$new" || die "target release cannot verify the license at the release switch"
     license_version="$old_ver"
     license_release="$old"
@@ -1123,8 +1283,16 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
         && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends unzip 6>&- 8>&- 9>&- \
         || die "could not install unzip"
     fi
+    if supports_panel_firewall "$new" && [[ ! -x /usr/sbin/nft ]]; then
+      log "installing nftables for the panel firewall"
+      apt-get update -qq 6>&- 8>&- 9>&- \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables 6>&- 8>&- 9>&- \
+        || die "could not install nftables"
+    fi
     if [[ $ROLLBACK -eq 1 ]]; then
       if [[ $RESTORE_DB -eq 1 ]]; then
+        check_dns_db_restore ||
+          die "database restore blocked until managed DNS zones are withdrawn and PowerDNS storage is verified empty"
         [[ -f "$BACKUP_DIR/last-switch-db" && ! -L "$BACKUP_DIR/last-switch-db" ]] &&
           mapfile -t saved_marker <"$BACKUP_DIR/last-switch-db" && [[ ${#saved_marker[@]} -eq 1 ]] ||
           die "no trusted pre-update database backup is recorded"
@@ -1243,6 +1411,13 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       for node_file in "${node_config_files[@]}" node-firewall.nft; do
         restore_node_file "$node_file" || die "could not restore $node_file"
       done
+    elif [[ "$ROLE" == panel && $switched -eq 1 ]] &&
+        supports_panel_firewall "$new" && ! supports_panel_firewall "$old"; then
+      if [[ "$(unit_activity lpanel-agent.service)" != stopped ]]; then
+        systemctl stop lpanel-agent && [[ "$(unit_activity lpanel-agent.service)" == stopped ]] ||
+          die "could not stop the candidate firewall agent"
+      fi
+      record_firewall_rollback "$new" "$old" || die "could not journal the panel firewall rollback"
     fi
     if [[ $switched -eq 1 ]]; then
       if [[ -n "$old" ]]; then
@@ -1250,6 +1425,9 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       else
         rm -f -- "$PREFIX/current" || die "could not remove the failed release link"
       fi
+    fi
+    if [[ "$ROLE" == panel ]] && ! recover_firewall_rollback normal; then
+      die "could not verify panel firewall retirement after rollback"
     fi
     if [[ $previous_attempted -eq 1 ]]; then
       if [[ -n "$previous_link" ]]; then
@@ -1289,6 +1467,12 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     if [[ "$ROLE" == node ]]; then
       restore_node_firewall || die "could not restore and verify the live node firewall"
+    elif [[ "$ROLE" == panel ]] && supports_panel_firewall "$old" && panel_firewall_has_state; then
+      if [[ "$(unit_activity lpanel-agent.service)" != stopped ]]; then
+        systemctl stop lpanel-agent && [[ "$(unit_activity lpanel-agent.service)" == stopped ]] ||
+          die "could not stop the panel agent for firewall recovery"
+      fi
+      "$old/bin/lpanel-agent" restore-firewall || die "could not verify the restored panel firewall"
     fi
     restore_unit_activity || die "could not restore the systemd unit activity"
     if [[ -n "$old" && ( ( "$ROLE" == node &&
@@ -1363,6 +1547,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       return 1
     fi
     hold_api || { rollback_now; return 1; }
+    if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
+      log "release switch would detach hosted mail from its database; clear mail for all affected sites first"
+      rollback_now
+      return 1
+    fi
     if phpmyadmin_revocation_required "$old" "$new" && ! revoke_phpmyadmin_logins "$old"; then
       log "could not revoke phpMyAdmin logins before activation"
       rollback_now
@@ -1382,7 +1571,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       as_service_user "$new/venv/bin/lpanel" db migrate || { rollback_now; return 1; }
     elif [[ $RESTORE_DB -eq 1 ]]; then
       db_dirty=1
-      restore_activation_db "$rollback_backup" || restore_status=$?
+      restore_activation_db "$rollback_backup" empty || restore_status=$?
       if [[ $restore_status -ne 0 ]]; then
         if [[ $restore_status -ne 1 ]]; then
           recovering=1
@@ -1405,6 +1594,11 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   fi
 
+  if [[ $retiring_firewall -eq 1 ]] &&
+      ! { atomic_link "$old" "$PREFIX/firewall-boot" && sync -- "$PREFIX"; }; then
+    rollback_now
+    return 1
+  fi
   authorize_release_switch "$license_version" "$license_release" "$new" || switch_status=$?
   if [[ $switch_status -ne 0 ]]; then
     rollback_now
@@ -1467,17 +1661,22 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
       rollback_now
       return 1
     fi
+    if [[ $retiring_firewall -eq 1 ]] &&
+        ! "$recovery_driver/scripts/lpanel-system" journal-firewall-retirement "$old"; then
+      rollback_now
+      return 1
+    fi
     deciding=1
     preserve_units=1
     # The exit handler reads the journal if the command fails or is interrupted.
-    "$driver/scripts/lpanel-system" commit-activation-nginx ||
+    "$recovery_driver/scripts/lpanel-system" commit-activation-nginx ||
       die "could not finish the nginx commit"
   fi
   committed=1
   deciding=0
   if [[ "$ROLE" == panel ]]; then
     preserve_units=1
-    if ! { "$driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
+    if ! { "$recovery_driver/scripts/lpanel-system" recover-nginx && quiesce_target_api && release_api &&
            systemctl start lpanel-api && health_check "$new_ver" &&
            "$driver/scripts/lpanel-system" check-panel-api "$new_ver" &&
            [[ "$(api_main_pid)" == "$ready_pid" ]]; }; then

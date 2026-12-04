@@ -1,0 +1,7 @@
+<p>Lpanel Guard detected the following files in account {{ account }}.</p>
+<ul>
+{% for finding in findings %}
+  <li><code>{{ finding.path }}</code> ({{ finding.severity }}, {{ finding.status }})</li>
+{% endfor %}
+</ul>
+<p>Open Guard in Lpanel to review the findings.</p>

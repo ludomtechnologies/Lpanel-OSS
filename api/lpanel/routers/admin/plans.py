@@ -35,10 +35,13 @@ ORDER_REVISION_RESPONSE = {
 class AdminPlanView(PublicPlanView):
     id: int
     max_db_user_connections: int
+    max_cron_jobs: int
+    mail_quota_mb: int | None
     is_public: bool
     sort_order: int
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
+    runtime_limits: plans.RuntimeLimits | None = None
     revision: int
 
     @field_serializer("id", when_used="json")

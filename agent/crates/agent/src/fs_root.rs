@@ -80,6 +80,8 @@ pub struct FsRoot {
     #[cfg(test)]
     protected_directory_sync_failure: Arc<std::sync::Mutex<Option<&'static str>>>,
     #[cfg(test)]
+    atomic_write_failure: Arc<std::sync::Mutex<Option<AtomicWriteStep>>>,
+    #[cfg(test)]
     account_database_write: Arc<std::sync::Mutex<Option<AccountDatabaseWriteHook>>>,
     #[cfg(test)]
     site_publication: Arc<std::sync::Mutex<Option<site::SitePublicationHook>>>,
@@ -200,6 +202,8 @@ impl FsRoot {
             #[cfg(test)]
             protected_directory_sync_failure: Arc::default(),
             #[cfg(test)]
+            atomic_write_failure: Arc::default(),
+            #[cfg(test)]
             account_database_write: Arc::default(),
             #[cfg(test)]
             site_publication: Arc::default(),
@@ -268,19 +272,51 @@ impl FsRoot {
     }
 
     pub(crate) fn root_disk_space(&self) -> io::Result<(u64, u64)> {
-        let stats = fstatvfs(self.root.as_ref())?;
-        Ok((
+        let [total, available, _, _] = self.mount_usage("/")?;
+        Ok((total, available))
+    }
+
+    pub(crate) fn mount_usage(&self, mount: &str) -> io::Result<[u64; 4]> {
+        let stats = if mount == "/" {
+            fstatvfs(self.root.as_ref())?
+        } else {
+            let path = Path::new(mount)
+                .strip_prefix("/")
+                .map_err(io::Error::other)?;
+            let how = OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+            let directory = openat2(self.root.as_ref(), path, how)?;
+            fstatvfs(&directory)?
+        };
+        Ok([
             stats.blocks().saturating_mul(stats.fragment_size()),
             stats
                 .blocks_available()
                 .saturating_mul(stats.fragment_size()),
-        ))
+            stats.files(),
+            stats.files_available(),
+        ])
     }
 
     pub(crate) fn open_trusted_file(&self, path: &Path, forbidden_mode: u32) -> io::Result<File> {
         let path = file_path(path)?;
-        let target = self.target(&path)?;
-        Self::open_trusted_file_at(&target.directory, &target.name, forbidden_mode)
+        let parent = path.parent().ok_or_else(not_regular)?;
+        let name = path.file_name().ok_or_else(not_regular)?;
+        // Resolve the whole parent at once. A rebuild can inspect certificates
+        // and app manifests for tens of thousands of sites under the same root.
+        let how = OpenHow::new()
+            .flags(DIRECTORY)
+            .resolve(ResolveFlag::RESOLVE_IN_ROOT | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        let directory = match openat2(self.root.as_ref(), parent, how) {
+            Ok(directory) => File::from(directory),
+            // Keep the component walk for older kernels, long paths, and
+            // callers that rely on its error for a symlinked parent.
+            Err(Errno::ENOSYS | Errno::ENAMETOOLONG | Errno::ELOOP) => self.directory(parent)?,
+            Err(error) => return Err(error.into()),
+        };
+        check_directory(&directory, 0o022)?;
+        Self::open_trusted_file_at(&directory, name, forbidden_mode)
     }
 
     /// Open a file in an already verified directory, without resolving its parents again.
@@ -312,6 +348,38 @@ impl FsRoot {
     ) -> io::Result<()> {
         let path = file_path(path.as_ref())?;
         self.target(&path)?.write_atomic(bytes, mode, owner)
+    }
+
+    pub(crate) fn replace_atomic_with_rollback(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        owner: Owner,
+    ) -> io::Result<()> {
+        self.target(path)?.publish_atomic(
+            bytes,
+            mode,
+            owner,
+            |_| Ok(()),
+            true,
+            |_step| {
+                #[cfg(test)]
+                {
+                    let mut failure = self.atomic_write_failure.lock().unwrap();
+                    if *failure == Some(_step) {
+                        *failure = None;
+                        return Err(io::Error::other("injected atomic replacement failure"));
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_atomic_replacement(&self, step: AtomicWriteStep) {
+        *self.atomic_write_failure.lock().unwrap() = Some(step);
     }
 
     pub(crate) fn write_atomic_before_rename(
@@ -852,6 +920,32 @@ impl FsRoot {
         file.sync_all()?;
         renameat(&directory, staged, &directory, destination)?;
         directory.sync_all()
+    }
+
+    /// Publish an already synced, validated candidate in the target directory.
+    pub(crate) fn publish_staged(&self, staged: &Path, backup: &Backup) -> io::Result<()> {
+        let target = self.backup_target(backup)?;
+        let name = staged.file_name().ok_or_else(not_regular)?;
+        if staged.parent() != backup.path().parent() || !exists_regular_at(&target.directory, name)?
+        {
+            return Err(not_regular());
+        }
+        self.open_trusted_file(staged, 0o022)?;
+        target.exists_regular()?;
+        renameat(
+            &target.directory,
+            name,
+            &target.directory,
+            target.name.as_os_str(),
+        )?;
+        self.sync_published(backup)
+    }
+
+    pub(crate) fn sync_published(&self, backup: &Backup) -> io::Result<()> {
+        self.backup_target(backup)?.directory.sync_all()?;
+        #[cfg(test)]
+        self.inject_transaction_write(backup.path(), TransactionWrite::SyncFile)?;
+        Ok(())
     }
 
     pub(crate) fn quarantine_file(&self, path: &Path, suffix: &str) -> io::Result<()> {
@@ -1451,6 +1545,15 @@ fn exists_regular_at(directory: &File, name: &OsStr) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicWriteStep {
+    Write,
+    SyncFile,
+    SyncBackup,
+    Rename,
+    SyncDirectory,
+}
+
 struct Target {
     directory: File,
     name: OsString,
@@ -1563,10 +1666,22 @@ impl Target {
 
     fn write_atomic_before_rename(
         &self,
+        content: impl Read,
+        mode: u32,
+        owner: Owner,
+        before_rename: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.publish_atomic(content, mode, owner, before_rename, false, |_| Ok(()))
+    }
+
+    fn publish_atomic(
+        &self,
         mut content: impl Read,
         mode: u32,
         owner: Owner,
         before_rename: impl FnOnce(&File) -> io::Result<()>,
+        rollback: bool,
+        step: impl Fn(AtomicWriteStep) -> io::Result<()>,
     ) -> io::Result<()> {
         self.exists_regular()?;
         if mode & !0o7777 != 0 {
@@ -1583,13 +1698,42 @@ impl Target {
             .create_new(true)
             .mode(0o600)
             .open(&staged_path)?;
+        step(AtomicWriteStep::Write)?;
         io::copy(&mut content, &mut temporary)?;
         set_attributes(&temporary, mode, owner)?;
+        step(AtomicWriteStep::SyncFile)?;
         temporary.sync_all()?;
         before_rename(&temporary)?;
-        fs::rename(staged_path, self.entry_path())?;
-        staging.close()?;
-        self.directory.sync_all()
+        let entry = self.entry_path();
+        let previous = staging.path().join("previous");
+        if rollback {
+            // Reserve the rollback inode before publishing, including on a full filesystem.
+            fs::hard_link(&entry, &previous)?;
+            step(AtomicWriteStep::SyncBackup)?;
+            File::open(staging.path())?.sync_all()?;
+        }
+        step(AtomicWriteStep::Rename)?;
+        fs::rename(staged_path, &entry)?;
+        if !rollback {
+            staging.close()?;
+            return self.directory.sync_all();
+        }
+        if let Err(error) =
+            step(AtomicWriteStep::SyncDirectory).and_then(|()| self.directory.sync_all())
+        {
+            // The caller retains the earlier commit in its other slot. If the
+            // candidate slot cannot be restored, withdraw it instead.
+            fs::rename(&previous, &entry)
+                .or_else(|_| fs::remove_file(&entry))
+                .and_then(|()| self.directory.sync_all())
+                .map_err(|restore| {
+                    io::Error::other(format!(
+                        "publication failed: {error}; could not persist rollback: {restore}"
+                    ))
+                })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn remove(&self) -> io::Result<()> {
@@ -1628,7 +1772,7 @@ fn account_directory(parent: &File, name: &str) -> io::Result<File> {
     Ok(openat(parent, name, DIRECTORY, Mode::empty())?.into())
 }
 
-fn open_account_home(
+pub(crate) fn open_account_home(
     parent: &File,
     user: &str,
     owner: Owner,
@@ -1730,7 +1874,7 @@ fn check_home_deadline(deadline: Instant) -> io::Result<()> {
 // Walk depth first without collecting a directory's entries or retaining a
 // descriptor per level. Each batch unlinks up to `remaining` entries. On retry
 // the entries still present in the quarantined tree are the remaining work.
-fn remove_account_tree_batch(
+pub(crate) fn remove_account_tree_batch(
     root: &File,
     device: u64,
     deadline: Instant,

@@ -13,6 +13,8 @@ case "$(uname -m)" in
 esac
 
 repo="$fixture/repo"
+[[ -z "$(git -C "$ROOT" ls-files -- agent/target)" ]]
+unset CARGO_TARGET_DIR
 export WEB_DIST="$repo/web/dist"
 export SOURCE_DATE_EPOCH=0
 mkdir -p "$repo"/{scripts,agent,api,packaging/systemd/{panel,node}} "$WEB_DIST"/{admin,panel,landing}
@@ -183,10 +185,13 @@ write_build_requirements "lpanel-test-backend==1.0 --hash=sha256:$backend_hash"
 
 # Stub the Rust build, uv and CPython downloads, and lock exports.
 cargo() {
-  local target_dir="target/${!#}/release"
+  [[ $# -eq 8 && "${*:1:7}" == "build --release --locked --workspace --target $triple --target-dir" ]] || return 1
+  local target_dir="$8/$triple/release"
   mkdir -p "$target_dir"
   printf '#!/usr/bin/env bash\nexit 0\n' | tee "$target_dir/"{lpanel-agent,lpanel-node} >/dev/null
+  chmod +x "$target_dir/"{lpanel-agent,lpanel-node}
 }
+export triple
 curl() { cp "$fixture/${4##*/}" "$3"; }
 uv() {
   case "$1" in
@@ -219,6 +224,7 @@ assert_rejected() {
 }
 
 version=0.0.1-beta
+[[ ! -e "$repo/agent/target" && ! -L "$repo/agent/target" ]]
 assert_rejected 0.0.1-bad-uv 'bundled uv checksum mismatch'
 uv_digest="$(sha256sum "$fixture/uv-$triple.tar.gz")"
 sed -Ei "s/^([[:blank:]]+UV_SHA256=)[0-9a-f]{64}$/\1${uv_digest%% *}/" "$repo/scripts/build-release.sh"
@@ -230,6 +236,9 @@ chmod 0777 "$WEB_DIST/admin" "$WEB_DIST/admin/index.html"
 (umask 000; bash "$repo/scripts/build-release.sh" "$version" "$arch")
 [[ -e "$fixture/python-extracted" ]]
 name="lpanel-$version-linux-$arch"
+for binary in lpanel-agent lpanel-node; do
+  tar -xOf "$repo/dist/$name.tar.gz" "$name/bin/$binary" | cmp "$repo/agent/target/$triple/release/$binary" -
+done
 tar -xOf "$repo/dist/$name.tar.gz" "$name/api/wheels/$wheel" | cmp "$wheel_path" -
 tar -xOf "$repo/dist/$name.tar.gz" "$name/uninstall.sh" | cmp "$ROOT/uninstall.sh" -
 tar -tvzf "$repo/dist/$name.tar.gz" "$name/web/admin/index.html" >"$fixture/archive-mode"
@@ -240,8 +249,11 @@ test_migration=noop assert_rejected 0.0.1-noop-migration 'did not create a datab
 test_migration=not-sqlite assert_rejected 0.0.1-not-sqlite 'Invalid SQLite database' --check-activation
 test_migration=wrong-revision assert_rejected 0.0.1-wrong-revision 'expected Alembic revision test_revision' --check-activation
 test_migration=rerun-fails assert_rejected 0.0.1-rerun-migration 'migration failed on existing database' --check-activation
-bash "$repo/scripts/build-release.sh" 0.0.1-activatable "$arch" --check-activation
+mv "$repo/agent/target" "$fixture/default-target"
+CARGO_TARGET_DIR='../external target' bash "$repo/scripts/build-release.sh" 0.0.1-activatable "$arch" --check-activation
 [[ -s "$repo/dist/lpanel-0.0.1-activatable-linux-$arch.tar.gz" ]]
+[[ -x "$repo/external target/$triple/release/lpanel-agent" && -x "$repo/external target/$triple/release/lpanel-node" ]]
+[[ ! -e "$repo/agent/target" && ! -L "$repo/agent/target" ]]
 test_migration=noop assert_rejected 0.0.1-activatable 'did not create a database' --check-activation
 
 # A ZIP comment changes the hash while preserving a valid wheel of the same version.
@@ -363,7 +375,7 @@ minisign() {
 runuser() {
   [[ "$1" == -u && "$2" == lpanel && "$3" == -- ]] || return 98
   shift 3
-  if [[ "${TEST_FAIL_BACKUP:-0}" == 1 && "$1" == /usr/bin/python3 && "$3" == - ]]; then
+  if [[ "${TEST_FAIL_BACKUP:-0}" == 1 && "$#" == 4 && "$1" == /usr/bin/python3 && "$3" == - ]]; then
     [[ ! -L "$TEST_RELEASE_PREFIX/releases/.pending-update" ]] || touch "$fixture/early-pending"
     return 17
   fi

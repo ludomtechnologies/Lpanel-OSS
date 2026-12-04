@@ -30,6 +30,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod hosting_tools;
 pub(crate) mod ssl;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,7 +114,9 @@ pub(crate) fn stage_suspension(
         crate::appinstall::stage_account_workers(fs, txn, user, suspended, None, |domain| {
             managed_vhost(&vhosts, user, domain).is_ok()
         })?;
-    Ok(!changes.is_empty() || pool_changed || workers_changed)
+    let runtime_changed =
+        suspended && crate::hosted_runtime::stage_account_suspension(fs, txn, user)?;
+    Ok(!changes.is_empty() || pool_changed || workers_changed || runtime_changed)
 }
 
 fn stage_copy(
@@ -388,7 +391,7 @@ pub(crate) async fn first_active_php(
     Ok(None)
 }
 
-fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
+pub(crate) fn check_dispatch_deadline(cutoff: Option<u64>) -> Result<(), ResponseError> {
     if let Some(cutoff) = cutoff {
         let now =
             clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|error| fs_error(error.into()))?;
@@ -524,6 +527,7 @@ fn prepare_delete(
 ) -> Result<(ConfigTxn, Value), ResponseError> {
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
+    crate::mail::require_empty(fs, user, Some(domain))?;
     let pool = if pool_changes == PoolChanges::Preserve {
         None
     } else {
@@ -543,7 +547,9 @@ fn prepare_delete(
         paths.push(page.path.clone());
     }
     ssl::stage_removal(fs, &mut txn, domain, &mut paths)?;
+    hosting_tools::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     crate::appinstall::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
+    crate::hosted_runtime::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
@@ -730,6 +736,17 @@ fn unique_names<'a>(
         }
     }
     Ok(requested)
+}
+
+pub(crate) fn require_mail_owner(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    managed_vhost(&vhosts, user, domain)?;
+    Ok(())
 }
 
 fn managed_vhost<'a>(

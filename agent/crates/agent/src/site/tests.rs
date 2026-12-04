@@ -2729,7 +2729,12 @@ impl CommandRunner for InspectDisabledVhostCheck {
         assert_eq!(command.args[6], scratch.as_os_str());
         let contents = fs::read_to_string(config).unwrap();
         assert!(contents.contains("http {\n"));
-        assert!(contents.contains("# managed-by: lpanel\n# lpanel-account: alice\nserver {"));
+        assert!(contents.contains("# managed-by: lpanel\n# lpanel-account: alice\n"));
+        let definition = "limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;";
+        let usage = "limit_req zone=lpanel_directory_auth_site_ceiling burst=400 nodelay;";
+        assert!(contents.find(definition).unwrap() < contents.find(usage).unwrap());
+        assert_eq!(contents.matches("limit_req zone=").count(), 2);
+        assert!(contents.contains("auth_basic_user_file"));
         assert!(contents.contains("server_name example.com new.example.com;"));
         assert!(contents.contains("include fastcgi.conf;"));
         assert_eq!(fs::read(&self.vhost).unwrap(), self.original);
@@ -2740,9 +2745,16 @@ impl CommandRunner for InspectDisabledVhostCheck {
 
 #[tokio::test]
 async fn disabled_alias_replacement_checks_the_candidate_without_enabling_it() {
-    let mut fixture = Fixture::with_outputs(successful_change().chain([output(1)]));
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain([output(1)]),
+    );
     fixture
         .create("example.com", &["old.example.com"])
+        .await
+        .unwrap();
+    change_directory_password(&fixture, 0, "the original password")
         .await
         .unwrap();
     let vhost = fixture.path(VHOST);
@@ -2765,7 +2777,10 @@ async fn disabled_alias_replacement_checks_the_candidate_without_enabling_it() {
     assert_eq!(nginx_generation(&fixture.ops.fs).unwrap(), generation);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     let calls = fixture.runner.calls();
-    assert_eq!(calls.len(), SUCCESSFUL_CHANGE_CALLS + 1);
+    assert_eq!(
+        calls.len(),
+        SUCCESSFUL_CHANGE_CALLS + SHARED_POOL_CHANGE_CALLS + 1
+    );
     assert!(!Path::new(&calls.last().unwrap().args[6]).exists());
 }
 
@@ -2796,4 +2811,505 @@ async fn alias_removal_restarts_nginx_when_rollback_reload_fails() {
     let calls = fixture.runner.calls();
     assert_eq!(calls.last().unwrap().args[0], "show");
     assert_eq!(calls[calls.len() - 2].args, ["restart", "nginx.service"]);
+}
+
+#[tokio::test]
+async fn hosting_rules_commit_sha512_and_rebuild_from_the_database_snapshot() {
+    let fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain(shared_pool_change()),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    let fs = &fixture.ops.fs;
+    let password = "private testing password";
+    let result = apply_directory_tools(
+        &fixture,
+        json!({
+            "user":"alice", "domain":"example.com", "revision":0,
+            "redirects":[
+                {"path":"/old", "mode":"prefix", "status":301, "target":"https://example.net/new"},
+                {"path":"/old/report.txt", "mode":"exact", "status":302, "target":"/new/report.txt"}
+            ],
+            "errors":[{"status":404,"path":"/errors/404.html"}],
+            "protection":[{"path":"/private/","username":"reader","password":password}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["revision"], 1);
+    assert_eq!(result["protection"][0]["path"], "/private");
+
+    let config = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    assert!(
+        config.find(r#"~^/old/report[.]txt\z"#).unwrap()
+            < config.find(r#"~^/old(?:/|\z)"#).unwrap()
+    );
+    assert!(config.contains(r#""~^/private(?:/|\z)" /etc/nginx/lpanel/htpasswd/"#));
+    assert!(config.contains("default example.com;"));
+    assert!(config.contains("default $binary_remote_addr;"));
+    assert!(config.contains(r#"map $lpanel_auth_"#));
+    assert!(config.contains(r#""" "";"#));
+    for limit in [
+        "limit_req zone=lpanel_directory_auth_site_ceiling burst=400 nodelay;",
+        "limit_req zone=lpanel_directory_auth_source_rate burst=80 nodelay;",
+        "limit_req_dry_run off;",
+        "if ($limit_req_status = REJECTED)",
+    ] {
+        assert!(config.find(limit).unwrap() < config.find("auth_basic ").unwrap());
+    }
+    assert_eq!(config.matches("limit_req zone=").count(), 2);
+    assert!(config.contains("return 403;"));
+    assert!(config.contains("error_page 404 /errors/404.html;"));
+    let exact = config
+        .split("location = /errors/404.html {")
+        .nth(1)
+        .unwrap();
+    assert!(exact.contains(r#"if ($uri ~ /\.) { return 403; }"#));
+    assert!(exact.contains(r#"if ($uri ~* \.php$) { return 404; }"#));
+    assert!(exact.contains(r#"php[0-9]+)[.~][^/]*$) { return 404; }"#));
+    assert!(exact.contains("try_files $uri =404;"));
+    assert!(config.contains("fastcgi_intercept_errors on;"));
+    assert!(config.contains("proxy_intercept_errors on;"));
+    assert!(!config.contains(password));
+    assert!(!config.contains("reader:"));
+    let credentials = fs::read_dir(fixture.path("etc/nginx/lpanel/htpasswd"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(credentials.metadata().unwrap().mode() & 0o777, 0o640);
+    let entry = fs::read_to_string(credentials.path()).unwrap();
+    let hash = entry.trim_end().strip_prefix("reader:").unwrap();
+    assert!(hash.starts_with("$6$"));
+    assert!(!hash.contains("rounds=") || hash.starts_with("$6$rounds=5000$"));
+    assert!(sha_crypt::sha512_check(password, hash).is_ok());
+
+    let desired = json!({"dry_run": true,
+        "accounts": [{"user": "alice", "suspended": false}],
+        "sites": [{"user": "alice", "domain": "example.com", "aliases": [], "php": "8.3",
+            "protected_paths": ["/private"], "site_tools": result}],
+    });
+    let preview = crate::rebuild::dispatch_with_env(
+        &fixture.ops,
+        desired.as_object().unwrap(),
+        Instant::now() + Duration::from_secs(20),
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["change"], json!([]));
+
+    let rendered = render_vhost(
+        fs,
+        "alice",
+        "example.com",
+        &["extra.example.com".into()],
+        false,
+    )
+    .unwrap();
+    assert!(
+        rendered
+            .contents
+            .contains("server_name example.com extra.example.com;")
+    );
+    assert!(
+        rendered
+            .contents
+            .contains("error_page 404 /errors/404.html;")
+    );
+    assert!(rendered.contents.contains("auth_basic_user_file"));
+    assert!(rendered.contents.contains("default example.com;"));
+    let other = crate::templates::render_vhost_with_saved_rules(
+        fs,
+        "bob",
+        "other.example.com",
+        &[],
+        false,
+        Some(&hosting_tools::read(fs, "alice", "example.com").unwrap()),
+    )
+    .unwrap();
+    assert!(other.contents.contains("default other.example.com;"));
+
+    let boot_id = fixture.path("proc/sys/kernel/random/boot_id");
+    fs::create_dir_all(boot_id.parent().unwrap()).unwrap();
+    fs::write(boot_id, "b66b4bd0-60ce-4faf-ad43-d364c421a621\n").unwrap();
+    fs::remove_file(credentials.path()).unwrap();
+    fs::remove_dir_all(fixture.path("var/lib/lpanel-agent/site-tools")).unwrap();
+    fs::remove_file(fixture.path(VHOST)).unwrap();
+    let mut apply = desired;
+    apply["dry_run"] = json!(false);
+    let mut missing = apply.clone();
+    missing["sites"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("site_tools");
+    let error = crate::rebuild::dispatch_with_env(
+        &fixture.ops,
+        missing.as_object().unwrap(),
+        Instant::now() + Duration::from_secs(20),
+        original_system_domains,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert!(error.message.contains("restore the saved rules"));
+    assert!(!fixture.path(VHOST).exists());
+    assert!(
+        fixture
+            .ops
+            .recovery
+            .report()
+            .await
+            .service_errors
+            .iter()
+            .any(|issue| issue.service == "site tools rebuild")
+    );
+
+    crate::rebuild::dispatch_with_env(
+        &fixture.ops,
+        apply.as_object().unwrap(),
+        Instant::now() + Duration::from_secs(20),
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fs::read_to_string(fixture.path(VHOST))
+            .unwrap()
+            .contains("auth_basic_user_file")
+    );
+    assert_eq!(fs::read_to_string(credentials.path()).unwrap(), entry);
+    assert!(
+        fixture
+            .ops
+            .recovery
+            .report()
+            .await
+            .service_errors
+            .is_empty()
+    );
+}
+
+async fn change_directory_password(
+    fixture: &Fixture,
+    revision: u64,
+    password: &str,
+) -> Result<Value, ResponseError> {
+    let params = json!({
+        "user": "alice", "domain": "example.com", "revision": revision,
+        "redirects": [], "errors": [],
+        "protection": [{"path": "/private", "username": "reader", "password": password}]
+    });
+    apply_directory_tools(fixture, params).await
+}
+
+async fn apply_directory_tools(fixture: &Fixture, params: Value) -> Result<Value, ResponseError> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rules = hosting_tools::dispatch_with_env(
+        &fixture.ops,
+        params.as_object().unwrap(),
+        hosting_tools::Action::Prepare,
+        deadline,
+        original_system_domains,
+    )
+    .await?;
+    let apply = json!({
+        "user": params["user"], "domain": params["domain"],
+        "previous_revision": params["revision"], "rules": rules,
+    });
+    hosting_tools::dispatch_with_env(
+        &fixture.ops,
+        apply.as_object().unwrap(),
+        hosting_tools::Action::Apply,
+        deadline,
+        original_system_domains,
+    )
+    .await
+}
+
+struct InspectCredentialRotation {
+    runner: Arc<HostedRunner>,
+    vhost: PathBuf,
+    original: String,
+    old_file: PathBuf,
+    old_password: &'static str,
+    new_password: &'static str,
+    inspected: AtomicBool,
+}
+
+impl CommandRunner for InspectCredentialRotation {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        if command.program == "/usr/sbin/nginx" && command.args == ["-t"] {
+            let candidate = fs::read_to_string(&self.vhost).unwrap();
+            if candidate != self.original {
+                let directory = self.old_file.parent().unwrap();
+                let new_file = fs::read_dir(directory)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| *path != self.old_file)
+                    .unwrap();
+                assert!(candidate.contains(new_file.file_name().unwrap().to_str().unwrap()));
+                assert!(!candidate.contains(self.old_file.file_name().unwrap().to_str().unwrap()));
+                let old = fs::read_to_string(&self.old_file).unwrap();
+                let new = fs::read_to_string(&new_file).unwrap();
+                let old_hash = old.trim_end().strip_prefix("reader:").unwrap();
+                let new_hash = new.trim_end().strip_prefix("reader:").unwrap();
+                assert_eq!(fs::metadata(&new_file).unwrap().mode() & 0o777, 0o600);
+                assert_eq!(fs::metadata(&self.old_file).unwrap().mode() & 0o777, 0o640);
+                assert!(sha_crypt::sha512_check(self.old_password, old_hash).is_ok());
+                assert!(sha_crypt::sha512_check(self.new_password, old_hash).is_err());
+                assert!(sha_crypt::sha512_check(self.new_password, new_hash).is_ok());
+                self.inspected.store(true, Ordering::SeqCst);
+            }
+        }
+        self.runner.run(command)
+    }
+}
+
+#[tokio::test]
+async fn credential_rotation_retains_the_served_generation_until_commit() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain(shared_pool_change())
+            .chain([0, 1, 0].map(output))
+            .chain(shared_pool_change()),
+    );
+    fixture.create("example.com", &[]).await.unwrap();
+    let vhost = fixture.path(VHOST);
+    let credentials = fixture.path("etc/nginx/lpanel/htpasswd");
+    let old_password = "the original password";
+    let new_password = "the replacement password";
+    change_directory_password(&fixture, 0, old_password)
+        .await
+        .unwrap();
+    let old_file = fs::read_dir(&credentials)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old_contents = fs::read(&old_file).unwrap();
+    let original = fs::read_to_string(&vhost).unwrap();
+    let probe = Arc::new(InspectCredentialRotation {
+        runner: fixture.runner.clone(),
+        vhost: vhost.clone(),
+        original: original.clone(),
+        old_file: old_file.clone(),
+        old_password,
+        new_password,
+        inspected: AtomicBool::new(false),
+    });
+    fixture.ops.runner = probe.clone();
+    let error = change_directory_password(&fixture, 1, new_password)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert!(probe.inspected.load(Ordering::SeqCst));
+    assert_eq!(fs::read_to_string(&vhost).unwrap(), original);
+    assert_eq!(fs::read(&old_file).unwrap(), old_contents);
+    assert_eq!(fs::read_dir(&credentials).unwrap().count(), 1);
+
+    let response = change_directory_password(&fixture, 1, new_password)
+        .await
+        .unwrap();
+    assert_eq!(response["revision"], 2);
+    assert!(!old_file.exists());
+    assert_eq!(fs::read_dir(&credentials).unwrap().count(), 1);
+    let calls = fixture.runner.calls();
+    let operations: Vec<_> = calls[SUCCESSFUL_CHANGE_CALLS..]
+        .iter()
+        .filter(|call| call.args.last().is_some_and(|unit| unit == "nginx.service"))
+        .map(|call| call.args[0].to_str().unwrap())
+        .filter(|operation| matches!(*operation, "reload" | "restart" | "stop"))
+        .collect();
+    assert_eq!(operations, ["reload", "reload"]);
+}
+
+#[tokio::test]
+async fn directory_tools_recovery_verifies_nginx_shutdown_when_restart_fails() {
+    let fixture = Fixture::with_outputs(successful_change().chain(shared_pool_change()).chain([
+        output(0),
+        output(0),
+        output(0),
+        active(),
+        output(1),
+        output(0),
+        active(),
+        output(1),
+        active(),
+        output(1),
+        output(0),
+        service_state("inactive", ""),
+    ]));
+    fixture.create("example.com", &[]).await.unwrap();
+    change_directory_password(&fixture, 0, "the original password")
+        .await
+        .unwrap();
+    let previous = fs::read(fixture.path(VHOST)).unwrap();
+    change_directory_password(&fixture, 1, "the replacement password")
+        .await
+        .unwrap_err();
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), previous);
+    assert!(!fixture.ops.fs.journals().unwrap().is_empty());
+    let calls = fixture.runner.calls();
+    let switch: Vec<_> = calls[SUCCESSFUL_CHANGE_CALLS + SHARED_POOL_CHANGE_CALLS..]
+        .iter()
+        .filter(|call| call.args.last().is_some_and(|unit| unit == "nginx.service"))
+        .map(|call| call.args[0].to_str().unwrap())
+        .filter(|operation| matches!(*operation, "reload" | "restart" | "stop"))
+        .collect();
+    assert_eq!(switch, ["reload", "reload", "restart", "stop"]);
+    assert_eq!(calls.last().unwrap().args[0], "show");
+}
+
+#[tokio::test]
+async fn renderer_omits_legacy_php_backup_error_pages() {
+    let fixture = Fixture::new([]);
+    let rules = serde_json::from_value(json!({
+        "revision": 1, "redirects": [], "protection": [],
+        "errors": [{"status": 500, "path": "/config.PHP~backup.txt"},
+                   {"status": 404, "path": "/404.html"}]
+    }))
+    .unwrap();
+    let rendered = crate::templates::render_vhost_with_saved_rules(
+        &fixture.ops.fs,
+        "alice",
+        "example.com",
+        &[],
+        false,
+        Some(&rules),
+    )
+    .unwrap();
+    assert!(!rendered.contents.contains("/config.PHP~backup.txt"));
+    assert!(
+        rendered
+            .contents
+            .contains(r#"location ~* \.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$"#)
+    );
+    assert!(rendered.contents.contains("location = /404.html"));
+}
+
+#[tokio::test]
+async fn hosting_rules_restore_state_and_vhost_when_nginx_validation_fails() {
+    use lpanel_proto::validate::hosting_tools::{SiteSelector, SiteUpdate};
+
+    let fixture = Fixture::with_outputs(successful_change().chain([0, 1, 0].map(output)));
+    fixture.create("example.com", &[]).await.unwrap();
+    let original = fs::read(fixture.path(VHOST)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let guard = ConfigGuard::acquire(
+        &fixture.ops.fs,
+        fixture.runner.as_ref(),
+        deadline,
+        &fixture.ops.recovery,
+    )
+    .await
+    .unwrap();
+    let input: SiteUpdate = serde_json::from_value(json!({
+        "user":"alice", "domain":"example.com", "revision":0,
+        "redirects":[], "errors":[{"status":502,"path":"/502.html"}], "protection":[]
+    }))
+    .unwrap();
+    let selector = || SiteSelector {
+        user: "alice".into(),
+        domain: "example.com".into(),
+    };
+    let (txn, _) =
+        hosting_tools::prepare(&fixture.ops.fs, selector(), Some(input), deadline).unwrap();
+    let error = txn
+        .unwrap()
+        .apply_locked(
+            &guard,
+            fixture.runner.as_ref(),
+            deadline,
+            &fixture.ops.recovery,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        config_error(error).code,
+        ErrorCode::ConfigTestFailed
+    ));
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+    let (_, current) = hosting_tools::prepare(&fixture.ops.fs, selector(), None, deadline).unwrap();
+    assert_eq!(
+        current,
+        json!({"revision":0,"redirects":[],"errors":[],"protection":[]})
+    );
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hosting_cron_limits_creates_but_can_remove_from_a_downgraded_plan() {
+    let fixture = Fixture::new([]);
+    let job = json!({"id":"b".repeat(32),"schedule":"*/5 * * * *","kind":{"type":"script","path":"bin/backup"},"args":["literal %s; $HOME"],"mail_output":false});
+    let ops = &fixture.ops;
+    let save = |revision, limit, jobs| async move {
+        let params = json!({"user":"alice","revision":revision,"limit":limit,"jobs":jobs});
+        crate::cron::dispatch(
+            ops,
+            params.as_object().unwrap(),
+            true,
+            Instant::now() + Duration::from_secs(20),
+        )
+        .await
+    };
+    let mut absolute = job.clone();
+    absolute["kind"]["path"] = json!("/usr/bin/printf");
+    assert!(matches!(
+        save(0, 1, vec![absolute]).await.unwrap_err().code,
+        ErrorCode::Validation
+    ));
+    let jobs = vec![job];
+    assert!(matches!(
+        save(0, 0, jobs.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    let saved = save(0, 1, jobs.clone()).await.unwrap();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["jobs"], json!(jobs));
+    assert_eq!(save(1, 1, jobs.clone()).await.unwrap(), saved);
+    assert!(matches!(
+        save(0, 1, jobs).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    let removed = save(1, 0, Vec::new()).await.unwrap();
+    assert_eq!(removed["revision"], 2);
+    assert_eq!(removed["jobs"], json!([]));
+    let saved_path = "/var/lib/lpanel-agent/cron/alice.json";
+    let legacy = json!({
+        "id": "b".repeat(32), "schedule": "*/5 * * * *",
+        "argv": ["/home/alice/.local/bin/php"], "mail_output": false
+    });
+    ops.fs
+        .write_atomic(
+            saved_path,
+            &serde_json::to_vec(
+                &json!({"revision": 2, "recipient": null, "jobs": [legacy.clone()]}),
+            )
+            .unwrap(),
+            0o600,
+            agent_owner(),
+        )
+        .unwrap();
+    let read = json!({"user":"alice"});
+    let disabled = crate::cron::dispatch(
+        ops,
+        read.as_object().unwrap(),
+        false,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["legacy_jobs"], 1);
+    assert_eq!(disabled["jobs"], json!([]));
+    assert_eq!(save(2, 0, Vec::new()).await.unwrap()["legacy_jobs"], 0);
+    assert!(fixture.runner.calls().is_empty());
 }

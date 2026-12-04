@@ -17,6 +17,26 @@ export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
 
   return {
+    async dnsZones(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/dns/zones', { signal }))
+    },
+    async dnsZone(domain: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/dns/zones/{domain}', { params: { path: { domain } }, signal }))
+    },
+    async saveDnsZone(domain: string, body: ClientSchema['DnsChange'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/dns/zones/{domain}', { params: { path: { domain } }, body, signal }))
+    },
+    async backups(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/backups', { signal }))
+    },
+    async createBackup(account_id: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}', { params: { path: { account_id } }, signal }))
+    },
+    async restoreBackup(account_id: string, archive_id: string, body: ClientSchema['RestoreInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}/{archive_id}/restore', {
+        params: { path: { account_id, archive_id } }, body, signal,
+      }))
+    },
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },
@@ -30,6 +50,58 @@ export function createClientApi({ role, client: api }: PanelApi) {
     },
     async sitePhpVersions(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/php-versions', { signal }))
+    },
+    async cronJobs(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, signal }))
+    },
+    async saveCronJobs(id: number, body: ClientSchema['CronSettings'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, body, signal }))
+    },
+    async siteTools(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/tools', { params: { path: { id } }, signal }))
+    },
+    async saveSiteTools(id: number, body: ClientSchema['SiteToolsUpdate'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/sites/{id}/tools', { params: { path: { id } }, body, cache: 'no-store', signal }))
+    },
+    async runtimeInventory(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/runtimes', { signal }))
+    },
+    async siteRuntime(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/runtime', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
+    async createRuntimeApp(id: number, body: ClientSchema['AppInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/apps', { params: { path: { id } }, body, signal }))
+    },
+    async controlRuntimeApp(id: number, app_id: string, body: ClientSchema['AppControl'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/apps/{app_id}', { params: { path: { id, app_id } }, body, signal }))
+    },
+    async runtimeLogs(id: number, app_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/runtime/apps/{app_id}/logs', { params: { path: { id, app_id } }, cache: 'no-store', signal }))
+    },
+    async enableSiteRedis(id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{id}/runtime/redis', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
+    async disableSiteRedis(id: number, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/sites/{id}/runtime/redis', { params: { path: { id } }, signal }))
+    },
+    async uptimeReport(month: string, before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/uptime', {
+        params: { query: { month, before_id: before } }, signal,
+      }))
+    },
+    async uptimeIncidents(target: string, before: number | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/uptime/incidents', {
+        params: { path: { id: target.slice('site:'.length) }, query: { before } }, signal,
+      }))
+    },
+    async mail(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail', { signal }))
+    },
+    async saveMail(site_id: number, body: ClientSchema['MailEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/mail/{site_id}', { params: { path: { site_id } }, body, signal }))
+    },
+    async mailUsage(site_id: number, local: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
     },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))

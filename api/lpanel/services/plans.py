@@ -36,6 +36,7 @@ Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
 MAX_SAFE_INTEGER = 2**53 - 1
 Amount = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
 DatabaseUserConnections = Annotated[int, Field(ge=1, le=100)]
+CronJobLimit = Annotated[int, Field(ge=0, le=20)]
 SortOrder = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER)]
 _PlanIdInteger = Annotated[int, Field(ge=1, le=2**63 - 1)]
 _PLAN_ID_PATTERN = r"^[1-9][0-9]{0,18}$"
@@ -76,6 +77,14 @@ class LaravelLimits(BaseModel):
     tasks_max: ResourceLimit
 
 
+class RuntimeLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_mb: int = Field(ge=64, le=65536)
+    cpu_percent: int = Field(ge=1, le=6400)
+    tasks_max: int = Field(ge=1, le=4096)
+
+
 class PlanTerms(BaseModel):
     model_config = ConfigDict(from_attributes=True, strict=True)
 
@@ -98,6 +107,9 @@ class PlanSnapshot(PlanTerms):
         return digest(secret.encode(), message.encode(), "sha256").hex()
 
 
+MailQuotaMb = Annotated[int, Field(ge=0, le=1_048_576)]
+
+
 class PlanCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -108,11 +120,14 @@ class PlanCreate(BaseModel):
     currency: Currency
     period: PlanPeriod
     disk_mb: Amount
+    mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount
     max_sites: Amount
     max_databases: Amount
+    max_cron_jobs: CronJobLimit = 5
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
+    runtime_limits: RuntimeLimits | None = None
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -128,11 +143,14 @@ class PlanUpdate(BaseModel):
     currency: Currency | SkipJsonSchema[None] = None
     period: PlanPeriod | SkipJsonSchema[None] = None
     disk_mb: Amount | SkipJsonSchema[None] = None
+    mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
+    max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
+    runtime_limits: RuntimeLimits | None = None
     revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None
@@ -141,7 +159,11 @@ class PlanUpdate(BaseModel):
     @field_validator("*", mode="before")
     @classmethod
     def require_value(cls, value: object, info: ValidationInfo) -> object:
-        if value is None and info.field_name != "laravel_limits":
+        if value is None and info.field_name not in {
+            "laravel_limits",
+            "runtime_limits",
+            "mail_quota_mb",
+        }:
             raise ValueError("Omit the field to keep its current value.")
         return value
 
@@ -223,7 +245,7 @@ def update_plan(
     update_limits = data.max_db_user_connections is not None
     with (
         hosted_config.lock(db, database_path, rebuild=True)
-        if update_limits
+        if update_limits or data.max_cron_jobs is not None
         else nullcontext()
     ):
         with _write_plan(db):

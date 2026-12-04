@@ -16,7 +16,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
-type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb'>> & { featureLines: string; mail_quota_mb: number | string }
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
@@ -41,10 +41,11 @@ function edit(plan?: Plan) {
       original: plan,
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
-        currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
+        currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
         max_sites: plan.max_sites, max_databases: plan.max_databases,
-        max_db_user_connections: plan.max_db_user_connections, is_public: plan.is_public,
+        max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
+        runtime_limits: plan.runtime_limits ? { ...plan.runtime_limits } : null,
         featureLines: plan.features.join('\n'),
       },
     }
@@ -54,9 +55,10 @@ function edit(plan?: Plan) {
     original: null,
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
-      disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
-      max_db_user_connections: 20, featureLines: '', is_public: false,
+      disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+      max_db_user_connections: 20, max_cron_jobs: 5, featureLines: '', is_public: false,
       laravel_limits: null,
+      runtime_limits: null,
     },
   }
 }
@@ -68,18 +70,26 @@ function toggleLaravel() {
     : { memory_mb: 0, cpu_percent: 0, tasks_max: 0 }
 }
 
+function toggleRuntime() {
+  if (!editing.value) return
+  editing.value.form.runtime_limits = editing.value.form.runtime_limits
+    ? null
+    : { memory_mb: 256, cpu_percent: 100, tasks_max: 64 }
+}
+
+function sameLimits(left: AdminSchema['RuntimeLimits'] | null | undefined, right: AdminSchema['RuntimeLimits'] | null | undefined) {
+  return left?.memory_mb === right?.memory_mb && left?.cpu_percent === right?.cpu_percent
+    && left?.tasks_max === right?.tasks_max
+}
+
 function save() {
   if (!editing.value) return
-  const { original, form: { featureLines, laravel_limits, ...fields } } = editing.value
-  const body = { ...fields, name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
+  const { original, form: { featureLines, laravel_limits, runtime_limits, ...fields } } = editing.value
+  const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (!original) {
-      await api.createPlan({ ...body, laravel_limits })
+      await api.createPlan({ ...body, laravel_limits, runtime_limits })
     } else {
-      const previous = original.laravel_limits
-      const laravelChanged = laravel_limits?.memory_mb !== previous?.memory_mb
-        || laravel_limits?.cpu_percent !== previous?.cpu_percent
-        || laravel_limits?.tasks_max !== previous?.tasks_max
       const patch: AdminSchema['PlanUpdate'] = { revision: original.revision }
       for (const field of Object.keys(fields) as (keyof typeof fields)[]) {
         if (body[field] !== original[field]) Object.assign(patch, { [field]: body[field] })
@@ -89,7 +99,8 @@ function save() {
           || body.features.some((feature, index) => feature !== original.features[index]))) {
         patch.features = body.features
       }
-      if (laravelChanged) patch.laravel_limits = laravel_limits
+      if (!sameLimits(laravel_limits, original.laravel_limits)) patch.laravel_limits = laravel_limits
+      if (!sameLimits(runtime_limits, original.runtime_limits)) patch.runtime_limits = runtime_limits
       if (Object.keys(patch).length > 1) await api.updatePlan(original.id, patch, signal)
     }
     if (signal.aborted) return
@@ -194,10 +205,12 @@ function saveOrder() {
             </select>
           </label>
           <label class="field">Disk (MB)<input v-model.number="editing.form.disk_mb" type="number" min="0" required></label>
+          <label class="field">Mail quota (MiB)<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" placeholder="Use default"></label>
           <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
+          <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>
           <label class="field form-wide">Features (one per line)<textarea v-model="editing.form.featureLines" rows="3" /></label>
         </div>
         <label class="actions">
@@ -208,6 +221,15 @@ function saveOrder() {
           <label class="field">Laravel memory (MiB)<input v-model.number="editing.form.laravel_limits.memory_mb" type="number" min="1" max="4294967295" required></label>
           <label class="field">Laravel CPU (%)<input v-model.number="editing.form.laravel_limits.cpu_percent" type="number" min="1" max="4294967295" required></label>
           <label class="field">Laravel maximum tasks<input v-model.number="editing.form.laravel_limits.tasks_max" type="number" min="1" max="4294967295" required></label>
+        </div>
+        <label class="actions">
+          <input type="checkbox" :checked="editing.form.runtime_limits !== null" @change="toggleRuntime">
+          Set custom limits for new hosted apps and Redis instances
+        </label>
+        <div v-if="editing.form.runtime_limits" class="form-grid">
+          <label class="field">Service memory (MiB)<input v-model.number="editing.form.runtime_limits.memory_mb" type="number" min="64" max="65536" required></label>
+          <label class="field">Service CPU (%)<input v-model.number="editing.form.runtime_limits.cpu_percent" type="number" min="1" max="6400" required></label>
+          <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
         <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
         <div class="actions form-actions">

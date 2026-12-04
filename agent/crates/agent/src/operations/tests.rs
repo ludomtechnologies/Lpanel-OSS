@@ -53,6 +53,32 @@ fn write(root: &tempfile::TempDir, path: &str, contents: &str) {
 }
 
 #[tokio::test]
+async fn postfix_status_detects_an_outage_behind_the_legacy_wrapper() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::new([
+        output(0, "LoadState=loaded\nActiveState=active\nSubState=exited\n"),
+        output(0, "LoadState=loaded\nActiveState=failed\nSubState=failed\n"),
+        output(
+            0,
+            "LoadState=loaded\nActiveState=active\nSubState=running\n",
+        ),
+    ]));
+    let ops = operations(&root, runner.clone());
+    for expected in ["failed", "active"] {
+        let response = request(&ops, "service.status", json!({"service": "postfix"})).await;
+        assert_eq!(
+            response["result"],
+            json!({"service": "postfix", "status": expected})
+        );
+    }
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].args.last().unwrap(), "postfix.service");
+    assert_eq!(calls[1].args.last().unwrap(), "postfix@-.service");
+    assert_eq!(calls[2].args.last().unwrap(), "postfix.service");
+}
+
+#[tokio::test]
 async fn license_store_token_persists_refusals_and_only_clears_them_after_renewal() {
     let root = tempfile::tempdir().unwrap();
     let token_path = root.path().join("etc/lpanel/license.token");
@@ -424,6 +450,7 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
                     verb,
                     "--property=LoadState",
                     "--property=ActiveState",
+                    "--property=SubState",
                     "--",
                     unit
                 ]

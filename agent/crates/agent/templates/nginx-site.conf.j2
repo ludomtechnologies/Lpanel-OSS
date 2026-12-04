@@ -3,6 +3,47 @@
 {% if suspended %}
 {{ suspended }}
 {% endif %}
+{% if tools %}
+{% if tools.redirects %}
+map $uri $lpanel_redirect_{{ tools.key }} {
+    "~^/[.]well-known/acme-challenge/" 0;
+{% for rule in tools.redirects %}
+    "{{ rule.pattern }}" {{ loop.index }};
+{% endfor %}
+    default 0;
+}
+{% endif %}
+{% if tools.protection %}
+map $uri $lpanel_auth_{{ tools.key }} {
+    volatile;
+    "~^/[.]well-known/acme-challenge/" "";
+{% for rule in tools.protection %}
+    "{{ rule.pattern }}" {{ rule.file }};
+{% endfor %}
+    default "";
+}
+map $lpanel_auth_{{ tools.key }} $lpanel_realm_{{ tools.key }} {
+    volatile;
+    "" off;
+    default "Restricted directory";
+}
+map "$scheme:$lpanel_auth_{{ tools.key }}" $lpanel_insecure_{{ tools.key }} {
+    volatile;
+    "~^http:/" 1;
+    default 0;
+}
+map $lpanel_auth_{{ tools.key }} $lpanel_auth_site_{{ tools.key }} {
+    volatile;
+    "" "";
+    default {{ domain }};
+}
+map $lpanel_auth_{{ tools.key }} $lpanel_auth_source_{{ tools.key }} {
+    volatile;
+    "" "";
+    default $binary_remote_addr;
+}
+{% endif %}
+{% endif %}
 server {
     listen 80;
     listen [::]:80;
@@ -23,6 +64,40 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
+{% if tools %}
+{% if tools.protection %}
+    set $lpanel_directory_auth_site_key $lpanel_auth_site_{{ tools.key }};
+    set $lpanel_directory_auth_source $lpanel_auth_source_{{ tools.key }};
+    limit_req zone=lpanel_directory_auth_site_ceiling burst=400 nodelay;
+    limit_req zone=lpanel_directory_auth_source_rate burst=80 nodelay;
+    limit_req_dry_run off;
+    limit_req_status 429;
+    # Preserve the rate-limit response across internal error-page redirects.
+    if ($limit_req_status = REJECTED) {
+        return 429;
+    }
+    if ($lpanel_insecure_{{ tools.key }} = 1) {
+{% if tls_dir %}
+        return 302 https://{{ domain }}$request_uri;
+{% else %}
+        return 403;
+{% endif %}
+    }
+    auth_basic $lpanel_realm_{{ tools.key }};
+    auth_basic_user_file $lpanel_auth_{{ tools.key }};
+{% endif %}
+{% for rule in tools.redirects %}
+    if ($lpanel_redirect_{{ tools.key }} = {{ loop.index }}) {
+        return {{ rule.status }} "{{ rule.target }}";
+    }
+{% endfor %}
+{% for rule in tools.errors %}
+    error_page {{ rule.status }} {{ rule.path }};
+{% endfor %}
+{% if tools.errors %}
+    proxy_intercept_errors on;
+{% endif %}
+{% endif %}
 
     location ^~ /.well-known/acme-challenge/ {
         root /var/lib/lpanel-acme;
@@ -30,13 +105,30 @@ server {
         try_files $uri =404;
     }
 
+{% set dot_guard = '/\\.' %}
+{% set php_guard = '\\.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$' %}
+{% set backup_guard = '\\.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$' %}
 {% block site %}
     root {{ docroot }};
     index index.php index.html;
+{% if tools %}
+{% for path in tools.error_files %}
 
-    location ~ /\. {
+    location = {{ path }} {
+        if ($uri ~ {{ dot_guard }}) { return 403; }
+        if ($uri ~* \.php$) { return 404; }
+        if ($uri ~* {{ php_guard }}) { return 404; }
+        if ($uri ~* {{ backup_guard }}) { return 404; }
+        try_files $uri =404;
+    }
+{% endfor %}
+{% endif %}
+
+    location ~ {{ dot_guard }} {
         deny all;
     }
+
+    {{ hosted_apps_include }}
 
     location / {
 {% if front_controller %}
@@ -46,16 +138,19 @@ server {
 {% endif %}
     }
 
-    location ~* \.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$ {
+    location ~* {{ php_guard }} {
         return 404;
     }
 
-    location ~* \.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$ {
+    location ~* {{ backup_guard }} {
         return 404;
     }
 
     location ~* \.php$ {
         try_files $uri =404;
+{% if tools and tools.errors %}
+        fastcgi_intercept_errors on;
+{% endif %}
         include fastcgi.conf;
         fastcgi_pass unix:{{ socket }};
     }

@@ -11,6 +11,56 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async dnsZones(after: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/zones', { params: { query: { after } }, signal }))
+    },
+    async dnsZone(domain: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/zones/{domain}', { params: { path: { domain } }, signal }))
+    },
+    async dnsTemplate(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/dns/template', { signal }))
+    },
+    async saveDnsTemplate(body: AdminSchema['DnsRecords'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/dns/template', { body, signal }))
+    },
+    async mail(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail', { signal }))
+    },
+    async authorizeMail(site_id: number, revision: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/{site_id}/authorize', {
+        params: { path: { site_id } }, body: { revision, confirm_local_delivery: true }, signal,
+      }))
+    },
+    async clearMail(site_id: number, revision: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/{site_id}/clear', {
+        params: { path: { site_id } }, body: { revision, confirm_delete_messages: true }, signal,
+      }))
+    },
+    async clearAccountMail(account_id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/accounts/{account_id}/clear', {
+        params: { path: { account_id } }, body: { confirm_delete_messages: true }, signal,
+      }))
+    },
+    async mailUsage(site_id: number, local: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
+    },
+    async backupSchedules(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/backups/schedules', { signal }))
+    },
+    async saveBackupSchedule(account_id: string, body: AdminSchema['ScheduleInput'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/backups/schedules/{account_id}', {
+        params: { path: { account_id } }, body, signal,
+      }))
+    },
+    async backupTarget(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/backups/target', { signal }))
+    },
+    async saveBackupTarget(body: AdminSchema['S3Config'] | AdminSchema['SftpConfig'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/backups/target', { body, signal }))
+    },
+    async removeBackupTarget(signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/admin/backups/target', { signal }))
+    },
     async license(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/license', { cache: 'no-store', signal }))
     },
@@ -25,6 +75,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     },
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
+    },
+    async redisSettings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/runtime/redis', { signal }))
+    },
+    async saveRedisSettings(enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/runtime/redis', { body: { enabled }, signal }))
     },
     async appSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/apps', { signal }))
@@ -41,8 +97,39 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async jobs(beforeId: string | undefined, signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/jobs', { params: { query: { before_id: beforeId } }, signal }))
     },
+    async firewall(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/firewall', { cache: 'no-store', signal }))
+    },
+    async stageFirewall(body: AdminSchema['FirewallStage'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/firewall', { body, signal }))
+    },
+    async decideFirewall(keep: boolean, body: AdminSchema['FirewallDecision'], signal: AbortSignal) {
+      const path = keep ? '/api/admin/firewall/confirm' : '/api/admin/firewall/cancel'
+      return responseData(await api.POST(path, { body, signal }))
+    },
+    async unbanFirewallIp(ip: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/firewall/unban', { body: { ip }, signal }))
+    },
     async system(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/system/info', { signal }))
+    },
+    async monitoringServers(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/servers', { signal }))
+    },
+    async metricHistory(server: string, window: '1h' | '24h' | '7d' | '30d', metric: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/servers/{server}', {
+        params: { path: { server }, query: { window, metric } }, signal,
+      }))
+    },
+    async uptimeReport(month: string, before: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/uptime', {
+        params: { query: { month, before_id: before } }, signal,
+      }))
+    },
+    async uptimeIncidents(target: string, before: number | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/monitoring/uptime/{target}/incidents', {
+        params: { path: { target }, query: { before } }, signal,
+      }))
     },
     async serviceStatus(service: string, signal: AbortSignal) {
       try {

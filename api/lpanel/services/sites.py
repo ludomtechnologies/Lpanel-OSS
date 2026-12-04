@@ -38,7 +38,14 @@ from lpanel.models import (
     SiteIdSequence,
     SiteName,
 )
-from lpanel.services import accounts, appinstall, client_budgets, hosted_config
+from lpanel.services import (
+    accounts,
+    appinstall,
+    client_budgets,
+    dns,
+    hosted_config,
+    mail,
+)
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -99,7 +106,7 @@ def _domain(value: str) -> str:
         raise SiteValidationError("Invalid hosted domain or alias.") from None
 
 
-def _check_system_names(names: set[str], settings: Settings) -> None:
+def check_system_names(names: set[str], settings: Settings) -> None:
     reserved = {
         stored_name(domain)
         for domain in (
@@ -160,7 +167,7 @@ def set_domain_assignment(
         assignment = db.get(SiteDomainAssignment, (account_id, domain))
         if approved:
             accounts.require_available(account)
-            _check_system_names({domain}, settings)
+            check_system_names({domain}, settings)
             if assignment is not None:
                 return
             db.add(SiteDomainAssignment(account_id=account_id, domain=domain))
@@ -201,7 +208,7 @@ def primary_domain(value: str, settings: Settings) -> str:
                 idna_encode(label)
     except IDNAError:
         raise SiteValidationError("Invalid hosted domain.") from None
-    _check_system_names({domain}, settings)
+    check_system_names({domain}, settings)
     return domain
 
 
@@ -220,12 +227,14 @@ def _check_names(
     aliases: list[str],
     settings: Settings,
     *,
+    account_id: int | None = None,
     site_id: int | None = None,
+    retained_names: Sequence[str] = (),
 ) -> None:
     names = {domain, *aliases}
     if len(names) != 1 + len(aliases):
         raise SiteValidationError("The domain and aliases must be distinct.")
-    _check_system_names(names, settings)
+    check_system_names(names, settings)
     query = select(SiteName.name).limit(1)
     if site_id is not None:
         query = query.where(SiteName.site_id != site_id)
@@ -253,6 +262,17 @@ def _check_names(
             raise SiteConflict(
                 "Domain or alias overlaps a different client's hosted name."
             )
+    if dns.reserves_names(
+        db,
+        names,
+        owner_id,
+        account_id=account_id,
+        site_id=site_id,
+        retained_names=retained_names,
+    ):
+        raise SiteConflict(
+            "Wait for DNS withdrawal before reusing this domain or alias."
+        )
 
 
 def _indexed_names(kind: str, names: set[str]) -> ColumnElement[bool]:
@@ -292,7 +312,7 @@ def _require_no_pending(
 
 
 @contextmanager
-def _lock_site(
+def lock_site(
     db: Session, database_path: Path, site_id: int, *, owner_user_id: int | None = None
 ) -> Iterator[None]:
     with db.begin():
@@ -598,7 +618,14 @@ def create(
                     raise SiteConflict("Reactivate the account before creating a site.")
                 if owner_user_id is not None:
                     _require_creation_capacity(db, account)
-                _check_names(db, account.owner_user_id, domain, aliases, settings)
+                _check_names(
+                    db,
+                    account.owner_user_id,
+                    domain,
+                    aliases,
+                    settings,
+                    account_id=account.id,
+                )
                 other_php = db.scalar(
                     select(Site.id)
                     .where(
@@ -682,16 +709,21 @@ def delete(
 ) -> None:
     op = "site.delete"
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
+    with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             _require_no_pending(db, account.id, site_id)
+            if mail.blocks_site_deletion(db, site.id):
+                raise SiteConflict(
+                    "Apply empty mail settings before deleting this site."
+                )
             if appinstall.pending_for_site(db, account.id, site_id):
                 raise SiteConflict(
                     "Wait for the app installation to finish before deleting this site."
                 )
+            _require_dns_settled(db, (site.domain, *site.aliases))
             pending: dict[str, JsonValue] = {"action": "delete"}
             previous, cutoff = _record_operation(site, pending, agent)
             params: dict[str, JsonValue] = {
@@ -721,6 +753,14 @@ def delete(
 def _delete_site(db: Session, site: Site) -> None:
     db.execute(sql_delete(Certificate).where(Certificate.site_id == site.id))
     db.delete(site)
+
+
+def _require_dns_settled(db: Session, names: Sequence[str]) -> None:
+    # Claim and intent recording share the SQLite write lock. After the cutoff
+    # the agent rejects delayed dispatches, and its config lock orders any RPC
+    # already applying before the site operation.
+    if dns.publication_in_flight(db, names):
+        raise SiteConflict("A DNS change may still be applying. Retry shortly.")
 
 
 def set_php(
@@ -787,7 +827,7 @@ def _edit(
     op = f"site.{action}"
     agent_value: JsonValue = value if isinstance(value, str) else list(value)
     target = f"site:{site_id}"
-    with _lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
+    with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
@@ -802,7 +842,12 @@ def _edit(
                     _domain(site.domain),
                     value,
                     settings,
+                    account_id=account.id,
                     site_id=site_id,
+                    retained_names=(site.domain, *site.aliases),
+                )
+                _require_dns_settled(
+                    db, [name for name in site.aliases if name not in value]
                 )
             previous, cutoff = _record_operation(
                 site, {"action": action, key: agent_value}, agent
@@ -857,7 +902,7 @@ def reconcile(
     user_id: int,
     ip: str,
 ) -> Site | None:
-    with _lock_site(db, database_path, site_id):
+    with lock_site(db, database_path, site_id):
         with db.begin():
             site = get(db, site_id)
             pending = site.pending_operation

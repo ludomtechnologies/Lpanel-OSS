@@ -542,6 +542,26 @@ if grep -Eq '^systemctl (start|restart|reload|stop) nginx$' "$test_tmp/services"
 
 DOWNLOAD_MODE=good
 cmd_cloudflare_ips
+(
+  # The firewall must receive the exact installed ranges after nginx has
+  # served the new generation, while the config lock is still held.
+  cp "$NGINX_DIR/lpanel-00-realip.conf" "$test_tmp/before-firewall-refresh"
+  cp "$CF_CACHE" "$test_tmp/before-firewall-cache"
+  CF4=198.41.128.0/17
+  CF6=2a06:98c0::/29
+  refresh_firewall_proxies() {
+    assert_config_locked &&
+      cmp "$NGINX_PROBE_CONFIG" "$test_tmp/served-probe" &&
+      grep -Fxq 'set_real_ip_from 198.41.128.0/17;' "$NGINX_DIR/lpanel-00-realip.conf" &&
+      grep -Fxq 'set_real_ip_from 2a06:98c0::/29;' "$NGINX_DIR/lpanel-00-realip.conf" || return 1
+    touch "$test_tmp/firewall-refresh-called"
+    return 1
+  }
+  if cmd_cloudflare_ips; then exit 1; fi
+  [[ -f "$test_tmp/firewall-refresh-called" ]]
+  cmp "$NGINX_DIR/lpanel-00-realip.conf" "$test_tmp/before-firewall-refresh"
+  cmp "$CF_CACHE" "$test_tmp/before-firewall-cache"
+)
 grep -qx 'set_real_ip_from 104.16.0.0/13;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'set_real_ip_from 2606:4700::/32;' "$NGINX_DIR/lpanel-00-realip.conf"
 grep -qx 'real_ip_header CF-Connecting-IP;' "$NGINX_DIR/lpanel-00-realip.conf"
@@ -653,6 +673,12 @@ for vhost in admin panel; do
   grep -Fxq '        proxy_set_header X-Real-IP $remote_addr;' <<<"$auth_location"
   grep -Fxq '        client_max_body_size 16k;' <<<"$auth_location"
   grep -Fxq '    client_max_body_size 256m;' "$NGINX_DIR/lpanel-$vhost.conf"
+  upload_location="$(sed -n '/^    location ~ .*\/files\/.*\/upload/,/^    }/p' "$NGINX_DIR/lpanel-$vhost.conf")"
+  grep -Fxq '    location ~ ^/api/(admin|client)/files/[^/]+/upload/?$ {' <<<"$upload_location"
+  grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$upload_location"
+  grep -Fxq '        proxy_http_version 1.1;' <<<"$upload_location"
+  grep -Fxq '        proxy_request_buffering off;' <<<"$upload_location"
+  grep -Fxq '        client_max_body_size 16m;' <<<"$upload_location"
 done
 for path in /api/admin/system/rebuild /api/admin/system/rebuild/; do
   rebuild_location="$(sed -n "\\|^    location = $path {|,\\|^    }|p" "$NGINX_DIR/lpanel-admin.conf")"

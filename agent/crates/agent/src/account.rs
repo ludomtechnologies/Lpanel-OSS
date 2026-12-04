@@ -187,9 +187,18 @@ async fn dispatch_with_quota(
         match action {
             Action::Create => operation.create(account, disk_mb).await,
             Action::Suspend | Action::Unsuspend => {
-                operation
-                    .set_suspended(require_account(account)?, matches!(action, Action::Suspend))
-                    .await
+                let suspended = matches!(action, Action::Suspend);
+                let result = operation
+                    .set_suspended(require_account(account)?, suspended)
+                    .await?;
+                drop(guard);
+                if !suspended {
+                    // The account commit is independent of tenant service readiness.
+                    tokio::spawn(
+                        async move { crate::hosted_runtime::restore(&ops, Some(&user)).await },
+                    );
+                }
+                Ok(result)
             }
             Action::Delete => {
                 let lock = operation
@@ -249,6 +258,7 @@ impl AccountOperation<'_> {
             {
                 return Err(conflict("username or account home already exists"));
             }
+            crate::guard::forget_account(fs, user).map_err(fs_error)?;
             Account {
                 disk_mb,
                 state: State::Creating,
@@ -447,6 +457,7 @@ impl AccountOperation<'_> {
             }
             error
         };
+        crate::mail::require_empty(fs, self.user, None).map_err(classify_refusal)?;
         // Refuse even a bind mount on the same device before changing anything.
         fs.check_account_mounts(self.user)
             .map_err(mount_error)
@@ -498,11 +509,19 @@ impl AccountOperation<'_> {
         }
         let mut txn = ConfigTxn::new(fs.clone());
         crate::appinstall::stage_account_removal(fs, &mut txn, self.user)?;
+        crate::cron::stage_removal(fs, &mut txn, self.user)?;
+        let mut dependencies = site_paths.clone();
+        crate::site::hosting_tools::stage_account_removal(
+            fs,
+            &mut txn,
+            self.user,
+            &mut dependencies,
+        )?;
+        crate::hosted_runtime::stage_account_removal(fs, &mut txn, self.user, &mut dependencies)?;
         if !site_paths.is_empty() {
             for site in &site_paths {
                 txn.stage_removal(site).map_err(fs_error)?;
             }
-            let mut dependencies = site_paths.clone();
             ssl::stage_account_removal(
                 fs,
                 &mut txn,
@@ -510,6 +529,8 @@ impl AccountOperation<'_> {
                 &mut dependencies,
                 self.deadline,
             )?;
+        }
+        if !dependencies.is_empty() {
             prepare_nginx(&mut txn, &dependencies)?;
         }
         remove_pools(fs, self.user, &mut txn).map_err(classify_refusal)?;
@@ -671,6 +692,7 @@ async fn finish_deletion(
     let (sql, home) = tokio::join!(sql, home);
     sql?;
     home?;
+    crate::guard::forget_account(&ops.fs, user).map_err(fs_error)?;
     ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
 }
@@ -721,6 +743,15 @@ impl Account {
 
 fn read_account(fs: &FsRoot, path: &Path) -> Result<Option<Account>, ResponseError> {
     decode_account(fs.open_trusted_file(path, 0o7077))
+}
+
+pub(crate) fn guard_owner(fs: &FsRoot, user: &str) -> Result<Owner, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    match account.state {
+        State::Ready { owner, .. } if !account.deletion_pending() => Ok(owner),
+        _ => Err(account_not_found()),
+    }
 }
 
 fn decode_account(file: io::Result<File>) -> Result<Option<Account>, ResponseError> {
@@ -805,6 +836,14 @@ pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), Re
     )?;
     identity::verify(fs, user, owner)?;
     Ok((owner, suspended))
+}
+
+pub(crate) fn mail_allocation(fs: &FsRoot, user: &str) -> Result<(u32, u64), ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    let account = require_account(read_account(fs, &path)?)?;
+    let disk_mb = account.disk_mb;
+    let (owner, _) = ready_record(Some(account))?;
+    Ok((owner.uid, u64::from(disk_mb.unwrap_or(0))))
 }
 
 fn ready_record(account: Option<Account>) -> Result<(Owner, bool), ResponseError> {
@@ -1051,6 +1090,7 @@ fn quota_error(error: io::Error) -> ResponseError {
 pub(crate) fn config_error(error: ConfigError) -> ResponseError {
     let code = match error {
         ConfigError::ActivationInProgress
+        | ConfigError::NginxInactive
         | ConfigError::RestartPending(_)
         | ConfigError::PhpPackageChangePending(_)
         | ConfigError::ServiceRecoveryPending(_)

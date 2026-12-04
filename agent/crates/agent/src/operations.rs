@@ -24,12 +24,12 @@ use tokio::{
 use crate::{
     account::{self, Action},
     acme::{AcmeError, AcmeIssuer, InstantAcme},
-    appinstall,
+    appinstall, backup,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
-    database,
+    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, php_versions, phpmyadmin, pki, rebuild, site,
+    guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -48,12 +48,20 @@ pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
+    pub(crate) metrics: monitoring::Latest,
     pub(crate) acme: Result<Arc<dyn AcmeIssuer>, Arc<AcmeError>>,
     pub(crate) issuance_reservations: Arc<site::ssl::IssuanceReservations>,
+    pub(crate) cron_status: Arc<crate::cron::Status>,
     pub(crate) rebuild_sessions: Arc<rebuild::Sessions>,
     pub(crate) database_service: Arc<RwLock<()>>,
+    pub(crate) backup_storage: Arc<Mutex<()>>,
     pub(crate) license_refresh: Arc<Mutex<()>>,
+    pub(crate) firewall: Arc<Mutex<firewall::Firewall>>,
+    firewall_boot_issue: Option<ServiceRecoveryError>,
     pub(crate) joomla_checksums: Arc<Mutex<appinstall::JoomlaReleaseChecksums>>,
+    pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
+    pub(crate) guard: Arc<guard::Scanner>,
+    pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -79,6 +87,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("system.info", |ops, params, deadline| {
         Box::pin(ops.system_info(params, deadline))
     }),
+    ("monitoring.sample", |ops, params, _| {
+        Box::pin(async move {
+            validate::monitoring_sample_params(params)?;
+            Ok(json!(&*ops.metrics.read().await))
+        })
+    }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
     }),
@@ -103,8 +117,53 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("license.store_token", |ops, params, deadline| {
         Box::pin(license::store_token(ops, params, deadline))
     }),
+    ("runtime.manage", |ops, params, deadline| {
+        Box::pin(hosted_runtime::dispatch(ops, params, deadline, |key| {
+            std::env::var(key)
+        }))
+    }),
     ("appinstall.set_queue_worker", |ops, params, deadline| {
         Box::pin(appinstall::set_worker(ops, params, deadline))
+    }),
+    ("firewall.status", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Status,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.stage", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Stage,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.confirm", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Confirm,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.cancel", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Cancel,
+            params,
+            deadline,
+        ))
+    }),
+    ("firewall.unban", |ops, params, deadline| {
+        Box::pin(firewall::dispatch(
+            ops,
+            firewall::Action::Unban,
+            params,
+            deadline,
+        ))
     }),
     ("tools.ensure", |ops, params, deadline| {
         Box::pin(tools::ensure(ops, params, deadline))
@@ -190,8 +249,54 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             .await
         })
     }),
+    ("backup.identity", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Identity,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.create", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Create,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.restore", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Restore,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.delete", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("backup.database_restore_status", |ops, params, deadline| {
+        Box::pin(backup::dispatch(
+            ops,
+            backup::Action::DatabaseRestoreStatus,
+            params,
+            deadline,
+        ))
+    }),
     ("account.create", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Create, params, deadline))
+    }),
+    ("account.cron_jobs", |ops, params, deadline| {
+        Box::pin(crate::cron::dispatch(ops, params, false, deadline))
+    }),
+    ("account.set_cron_jobs", |ops, params, deadline| {
+        Box::pin(crate::cron::dispatch(ops, params, true, deadline))
     }),
     ("account.suspend", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Suspend, params, deadline))
@@ -202,11 +307,116 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("account.delete", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Delete, params, deadline))
     }),
+    ("guard.scan", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Scan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.list", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::List,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.quarantine", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Quarantine,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.restore", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Restore,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.recover", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Recover,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.delete", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.allow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Allow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.unallow", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Unallow,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.prune", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Prune,
+            params,
+            deadline,
+        ))
+    }),
     ("site.create", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Create, params, deadline))
     }),
+    ("site.tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Get,
+            deadline,
+        ))
+    }),
+    ("site.prepare_tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Prepare,
+            deadline,
+        ))
+    }),
+    ("site.set_tools", |ops, params, deadline| {
+        Box::pin(site::hosting_tools::dispatch(
+            ops,
+            params,
+            site::hosting_tools::Action::Apply,
+            deadline,
+        ))
+    }),
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
+    }),
+    ("mail.apply", |ops, params, deadline| {
+        Box::pin(mail::apply(ops, params, deadline, false))
+    }),
+    ("mail.reconcile", |ops, params, deadline| {
+        Box::pin(mail::apply(ops, params, deadline, true))
+    }),
+    ("mail.usage", |ops, params, deadline| {
+        Box::pin(mail::usage(ops, params, deadline, |key| std::env::var(key)))
     }),
     ("site.inspect", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
@@ -231,6 +441,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("ssl.renew_due", |ops, params, deadline| {
         Box::pin(site::ssl::renew_due(ops, params, deadline))
+    }),
+    ("dns.validate", |_, params, _| {
+        Box::pin(async move { dns::validate(params) })
     }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
@@ -303,15 +516,23 @@ impl Operations {
             .map(|issuer| Arc::new(issuer) as Arc<dyn AcmeIssuer>)
             .map_err(Arc::new);
         Self {
+            firewall_boot_issue: firewall::boot_restore_issue(&fs),
             fs,
             runner,
             recovery,
+            metrics: Arc::default(),
             acme,
             issuance_reservations: Arc::default(),
+            cron_status: Arc::default(),
             rebuild_sessions: Arc::default(),
             database_service: Arc::default(),
+            backup_storage: Arc::default(),
             license_refresh: Arc::default(),
+            firewall: Arc::default(),
             joomla_checksums: Arc::default(),
+            runtime_inventory: Arc::default(),
+            guard: Arc::default(),
+            guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
@@ -327,22 +548,31 @@ impl Operations {
         user: &str,
         deadline: Instant,
     ) -> Result<OwnedMutexGuard<()>, ResponseError> {
-        let lock = {
-            let mut locks = self.account_database_locks.lock().map_err(|_| {
-                ResponseError::new(ErrorCode::Internal, "database locks unavailable")
-            })?;
-            if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(user.to_owned(), Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let lock = self.account_database_lock(user)?;
         timeout_at(deadline, lock.lock_owned())
             .await
             .map_err(|_| timed_out())
+    }
+
+    pub(crate) fn try_lock_account_database(
+        &self,
+        user: &str,
+    ) -> Result<Option<OwnedMutexGuard<()>>, ResponseError> {
+        Ok(self.account_database_lock(user)?.try_lock_owned().ok())
+    }
+
+    fn account_database_lock(&self, user: &str) -> Result<Arc<Mutex<()>>, ResponseError> {
+        let mut locks = self
+            .account_database_locks
+            .lock()
+            .map_err(|_| ResponseError::new(ErrorCode::Internal, "database locks unavailable"))?;
+        if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(user.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     async fn run_pki(
@@ -372,17 +602,23 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let mut info = timeout_at(deadline, spawn_blocking(move || system_info::collect(&fs)))
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
-        let recovery = self.recovery.report().await;
-        let status = if recovery.service_errors.is_empty() {
-            "ok"
-        } else {
-            "degraded"
-        };
-        info["health"] = json!({"status": status, "recovery_errors": recovery.service_errors});
+        let mut info = timeout_at(
+            deadline,
+            spawn_blocking(move || {
+                let mut info = system_info::collect(&fs);
+                if mail::hosting_enabled() {
+                    info["mail_storage"] = mail::storage_health(&fs);
+                }
+                info
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
+        let mut errors = self.recovery.report().await.service_errors;
+        errors.extend(self.firewall_boot_issue.clone());
+        let status = if errors.is_empty() { "ok" } else { "degraded" };
+        info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)
     }
 
@@ -393,6 +629,23 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
         let unit = format!("{service}.service");
+        let (status, exited) = self.read_unit_status(&unit, deadline).await?;
+        let status = if service == "postfix" && status == "active" && exited {
+            // Older Postfix packages use an active/exited wrapper for all instances.
+            self.read_unit_status("postfix@-.service", deadline)
+                .await?
+                .0
+        } else {
+            status
+        };
+        Ok(json!({"service": service, "status": status}))
+    }
+
+    async fn read_unit_status(
+        &self,
+        unit: &str,
+        deadline: Instant,
+    ) -> Result<(String, bool), ResponseError> {
         let output = self
             .run(
                 SYSTEMCTL,
@@ -400,8 +653,9 @@ impl Operations {
                     "show",
                     "--property=LoadState",
                     "--property=ActiveState",
+                    "--property=SubState",
                     "--",
-                    &unit,
+                    unit,
                 ],
                 deadline,
             )
@@ -415,7 +669,7 @@ impl Operations {
             && property("LoadState=").is_some_and(|state| !state.is_empty())
             && let Some(status) = property("ActiveState=").filter(|state| !state.is_empty())
         {
-            return Ok(json!({"service": service, "status": status}));
+            return Ok((status.to_owned(), property("SubState=") == Some("exited")));
         }
         Err(command_failed("systemctl show", &output))
     }

@@ -1,0 +1,249 @@
+use std::{
+    fs::{File, Permissions},
+    io::{self, BufRead, Read, Write},
+    os::{
+        linux::fs::MetadataExt,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
+    process::{Command, Stdio},
+};
+
+use lpanel_proto::validate;
+use nix::{
+    sys::prctl,
+    unistd::{geteuid, getuid},
+};
+use rustix::fs::{MemfdFlags, memfd_create};
+use zeroize::Zeroizing;
+
+use super::files;
+use crate::{
+    files::{ACCOUNT_FILE_ACCESS, ACCOUNT_FILE_READ, confine},
+    fs_root::directory_path,
+};
+
+pub(super) const CLIENT: &str = "/usr/bin/mariadb";
+
+pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
+    if geteuid().is_root() || geteuid() != getuid() {
+        return Err(io::Error::other(
+            "backup worker requires an unprivileged account",
+        ));
+    }
+    prctl::set_dumpable(false)?;
+    match (action, args) {
+        ("save-files", []) => {
+            let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            confine([(&home, ACCOUNT_FILE_READ)])?;
+            files::archive(&home, io::stdout().lock())
+        }
+        ("prepare-files", [limit]) => {
+            let limit = limit
+                .parse()
+                .map_err(|_| io::Error::other("invalid file restore entry limit"))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            confine([(&stage, ACCOUNT_FILE_ACCESS)])?;
+            files::prepare(&stage, io::stdin().lock(), limit)
+        }
+        ("publish-files", []) => {
+            let home = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            confine([(&home, ACCOUNT_FILE_ACCESS), (&stage, ACCOUNT_FILE_ACCESS)])?;
+            files::apply(&home, &stage)
+        }
+        ("stage-database", [socket, schema]) => stage_database(socket, schema),
+        _ => Err(io::Error::other("invalid backup worker command")),
+    }
+}
+
+fn stage_database(socket: &str, schema: &str) -> io::Result<()> {
+    let mut password = Zeroizing::new(String::new());
+    io::stdin().take(129).read_to_string(&mut password)?;
+    let options = database_options(&password)?;
+    drop(password);
+    let sql = File::from(rustix::io::dup(io::stdout())?);
+    if !sql.metadata()?.is_file() || sql.metadata()?.st_size() == 0 {
+        return Err(io::Error::other("database dump is empty"));
+    }
+    Err(Command::new(CLIENT)
+        .env_clear()
+        .arg(format!(
+            "--defaults-file={}",
+            directory_path(&options).display()
+        ))
+        .args([
+            "--protocol=SOCKET",
+            "--binary-mode",
+            "--local-infile=0",
+            "--skip-reconnect",
+            "--batch",
+            "--default-character-set=utf8mb4",
+            "--init-command=SET SESSION lock_wait_timeout=5, default_storage_engine=InnoDB, sql_mode='NO_AUTO_VALUE_ON_ZERO,NO_ENGINE_SUBSTITUTION'",
+        ])
+        .arg(format!("--socket={socket}"))
+        .arg(format!("--user={schema}"))
+        .args(["--", schema])
+        .stdin(Stdio::from(sql))
+        .stdout(Stdio::null())
+        .exec())
+}
+
+// mariadb-dump emits location and index options from SHOW CREATE TABLE.
+// Keep staging tables and their indexes inside the quota directory. Treat
+// executable comments as SQL, and quoted values as data.
+pub(super) fn verify_database_dump(input: impl BufRead) -> io::Result<()> {
+    match database_restore_reason(input)? {
+        Some(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn database_restore_reason(mut input: impl BufRead) -> io::Result<Option<&'static str>> {
+    const MAX_LINE: u64 = 16 * 1024 * 1024;
+    const UNSUPPORTED: &str = "the dump contains SQL options unsupported by bounded staging";
+    let mut line = Vec::new();
+    let mut quote = None;
+    let mut comment = false;
+    loop {
+        line.clear();
+        if input
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > MAX_LINE || line.contains(&0) {
+            return Ok(Some(
+                "the dump contains a line that exceeds the staging limit or contains a NUL byte",
+            ));
+        }
+        let mut remaining = line.as_slice();
+        while let Some((&byte, rest)) = remaining.split_first() {
+            remaining = rest;
+            if let Some(delimiter) = quote {
+                if byte == delimiter {
+                    if rest.first() == Some(&delimiter) {
+                        remaining = &rest[1..];
+                    } else {
+                        quote = None;
+                    }
+                } else if byte == b'\\' && delimiter != b'`' && !rest.is_empty() {
+                    remaining = &rest[1..];
+                }
+            } else if comment {
+                if byte == b'*' && rest.first() == Some(&b'/') {
+                    remaining = &rest[1..];
+                    comment = false;
+                }
+            } else if matches!(byte, b'\'' | b'"' | b'`') {
+                quote = Some(byte);
+            } else if byte == b'#'
+                || (byte == b'-'
+                    && rest.starts_with(b"-")
+                    && rest.get(1).is_none_or(u8::is_ascii_whitespace))
+            {
+                break;
+            } else if byte == b'/' && rest.starts_with(b"*") {
+                if let Some(body) = rest
+                    .strip_prefix(b"*!")
+                    .or_else(|| rest.strip_prefix(b"*M!"))
+                {
+                    let version = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+                    remaining = body[version..].trim_ascii_start();
+                } else {
+                    remaining = &rest[1..];
+                    comment = true;
+                }
+            } else if word_byte(byte) {
+                let len = rest.iter().take_while(|&&byte| word_byte(byte)).count();
+                let token = &rest[..len];
+                let next = &rest[len..];
+                if byte.eq_ignore_ascii_case(&b'E') && token.eq_ignore_ascii_case(b"NGINE") {
+                    let Some(engine) = next.trim_ascii_start().strip_prefix(b"=") else {
+                        return Ok(Some(UNSUPPORTED));
+                    };
+                    let engine = engine.trim_ascii_start();
+                    let end = engine.iter().take_while(|&&byte| word_byte(byte)).count();
+                    if !engine[..end].eq_ignore_ascii_case(b"InnoDB") {
+                        return Ok(Some("the dump contains tables that do not use InnoDB"));
+                    }
+                    remaining = &engine[end..];
+                    continue;
+                }
+                if byte.eq_ignore_ascii_case(&b'D') && token.eq_ignore_ascii_case(b"ELIMITER") {
+                    return Ok(Some(
+                        "the dump contains triggers, routines, events, or other SQL requiring a custom delimiter",
+                    ));
+                }
+                if [
+                    &b"DIRECTORY"[..],
+                    b"TABLESPACE",
+                    b"PARTITION",
+                    b"FULLTEXT",
+                    b"SPATIAL",
+                    b"PREPARE",
+                    b"EXECUTE",
+                ]
+                .iter()
+                .any(|word| {
+                    byte.eq_ignore_ascii_case(&word[0]) && token.eq_ignore_ascii_case(&word[1..])
+                }) {
+                    return Ok(Some(UNSUPPORTED));
+                }
+                remaining = next;
+            }
+        }
+    }
+    if quote.is_some() || comment {
+        return Ok(Some(
+            "the dump contains an unterminated SQL quote or comment",
+        ));
+    }
+    Ok(None)
+}
+
+fn word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+fn database_options(password: &str) -> io::Result<File> {
+    validate::db_password(password).map_err(|error| io::Error::other(error.message))?;
+    // Keep the credential in memory across exec so MariaDB can read it while
+    // stdin carries SQL. MariaDB ignores world-writable option files.
+    let mut options = File::from(memfd_create("mariadb-options", MemfdFlags::empty())?);
+    options.set_permissions(Permissions::from_mode(0o600))?;
+    writeln!(&mut options, "[client]\npassword=\"{password}\"")?;
+    Ok(options)
+}
+
+#[cfg(test)]
+#[test]
+fn restore_credentials_use_a_private_options_file() {
+    let options = database_options(" test backup # password ").unwrap();
+    assert_eq!(options.metadata().unwrap().st_mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(directory_path(&options)).unwrap(),
+        "[client]\npassword=\" test backup # password \"\n"
+    );
+    assert!(database_options("invalid\nbackup password").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn staging_rejects_external_storage_and_index_options_before_import() {
+    let ordinary = b"CREATE TABLE `directory` (`id` INT) ENGINE=InnoDB;\nINSERT INTO `directory` VALUES ('DATA DIRECTORY it\\\'s text');\n";
+    verify_database_dump(&ordinary[..]).unwrap();
+    for option in [
+        &b"DATA /* ignored */ DIRECTORY='/tmp'"[..],
+        b"/*!50100 TABLESPACE external */",
+        b"/*!50100TABLESPACE external */",
+        b"/*M!100100 FULLTEXT INDEX ft (body) */",
+        b"PARTITION BY HASH (id)",
+        b"DELIMITER ;;",
+        b"ENGINE=Aria",
+    ] {
+        assert!(verify_database_dump(option).is_err());
+    }
+}
