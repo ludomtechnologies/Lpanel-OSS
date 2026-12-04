@@ -139,6 +139,7 @@ class Plan(Base):
         Enum("monthly", "yearly", name="plan_period", create_constraint=True)
     )
     disk_mb: Mapped[int]
+    mail_quota_mb: Mapped[int | None]
     bandwidth_gb: Mapped[int]
     max_sites: Mapped[int]
     max_databases: Mapped[int]
@@ -277,6 +278,27 @@ class Site(Base):
     @property
     def pending_action(self) -> JsonValue:
         return (self.pending_operation or {}).get("action")
+
+
+class MailDomainAuthorization(Base):
+    __tablename__ = "mail_domain_authorizations"
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class MailSettings(Base):
+    __tablename__ = "mail_settings"
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int]
+    applied_revision: Mapped[int]
+    applied_config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    config: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    job_id: Mapped[int]
 
 
 class SiteName(Base):

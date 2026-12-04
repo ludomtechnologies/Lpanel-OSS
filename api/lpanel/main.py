@@ -21,6 +21,7 @@ from lpanel.routers.dependencies import LicenseRestrictionResponse, has_host
 from lpanel.services import (
     appinstall,
     database_quota,
+    mail,
     mailer,
     orders,
     phpmyadmin,
@@ -55,6 +56,7 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         appinstall.INSTALL: partial(
@@ -79,7 +81,11 @@ def create_app(
                 database_path,
                 handlers,
                 stop,
-                dedicated_workers={wordpress.UPDATE: 4, appinstall.INSTALL: 1},
+                dedicated_workers={
+                    wordpress.UPDATE: 4,
+                    appinstall.INSTALL: 1,
+                    mail.APPLY: 1,
+                },
                 recovery_handlers={
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
@@ -87,6 +93,7 @@ def create_app(
                         phpmyadmin.recover_install, recovery_agent
                     ),
                     phpmyadmin.CHECK: phpmyadmin.run_check,
+                    mail.APPLY: partial(mail.recover, engine, agent),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),

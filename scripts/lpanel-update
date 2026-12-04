@@ -554,6 +554,12 @@ if ! grep -Fxq '# lpanel-maintenance-switch-v1' "$activator" &&
 fi
 
 if [[ "$ROLE" == panel ]]; then
+  if [[ -n "$old_release" && -f "$old_release/packaging/mail-publication-v1" &&
+        ! -f "$unpacked/packaging/mail-publication-v1" ]]; then
+    activator="$old_release/scripts/lpanel-activate"
+    candidate_activator=0
+    managed_pending=1
+  fi
   check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
   supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"
   license_allows_update "$CURRENT_VERSION" || deny_update_license

@@ -349,6 +349,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/mail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Domains */
+        get: operations["admin_domains_api_admin_mail_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/{site_id}/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Authorize Mail */
+        post: operations["authorize_mail_api_admin_mail__site_id__authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/{site_id}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear Mail */
+        post: operations["clear_mail_api_admin_mail__site_id__clear_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/{site_id}/usage/{local}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Usage */
+        get: operations["admin_usage_api_admin_mail__site_id__usage__local__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/accounts/{account_id}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear Account Mail */
+        post: operations["clear_account_mail_api_admin_mail_accounts__account_id__clear_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/me": {
         parameters: {
             query?: never;
@@ -1124,6 +1209,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/mail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Domains */
+        get: operations["client_domains_api_client_mail_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save Mail */
+        put: operations["save_mail_api_client_mail__site_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/usage/{local}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Usage */
+        get: operations["client_usage_api_client_mail__site_id__usage__local__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/me": {
         parameters: {
             query?: never;
@@ -1548,6 +1684,8 @@ export interface components {
             /** Is Public */
             is_public: boolean;
             laravel_limits: components["schemas"]["LaravelLimits"] | null;
+            /** Mail Quota Mb */
+            mail_quota_mb: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Db User Connections */
@@ -1716,6 +1854,16 @@ export interface components {
             /** User Id */
             user_id: number | null;
         };
+        /** AuthorizeMail */
+        AuthorizeMail: {
+            /**
+             * Confirm Local Delivery
+             * @constant
+             */
+            confirm_local_delivery: true;
+            /** Revision */
+            revision: number;
+        };
         /** Capacity */
         Capacity: {
             /** Available Bytes */
@@ -1729,6 +1877,24 @@ export interface components {
             expires_at: string | null;
             /** Last Error */
             last_error: string | null;
+        };
+        /** ClearAccountMail */
+        ClearAccountMail: {
+            /**
+             * Confirm Delete Messages
+             * @constant
+             */
+            confirm_delete_messages: true;
+        };
+        /** ClearMail */
+        ClearMail: {
+            /**
+             * Confirm Delete Messages
+             * @constant
+             */
+            confirm_delete_messages: true;
+            /** Revision */
+            revision: number;
         };
         /** ClientAccountUpgrade */
         ClientAccountUpgrade: {
@@ -2125,6 +2291,13 @@ export interface components {
             /** Email */
             email: string;
         };
+        /** Forwarder */
+        Forwarder: {
+            /** Destination */
+            destination: string;
+            /** Local */
+            local: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -2282,6 +2455,79 @@ export interface components {
             /** Csrf Token */
             csrf_token: string;
             user: components["schemas"]["UserView"];
+        };
+        /** MailboxEdit */
+        MailboxEdit: {
+            /** Local */
+            local: string;
+            /** Password */
+            password?: string | null;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Vacation */
+            vacation?: string | null;
+        };
+        /** MailboxSettings */
+        MailboxSettings: {
+            /** Local */
+            local: string;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Vacation */
+            vacation?: string | null;
+        };
+        /** MailEdit */
+        MailEdit: {
+            /** Catch All */
+            catch_all: string | null;
+            /** Forwarders */
+            forwarders: components["schemas"]["Forwarder"][];
+            /** Mailboxes */
+            mailboxes: components["schemas"]["MailboxEdit"][];
+            /** Revision */
+            revision: number;
+        };
+        /** MailOverview */
+        MailOverview: {
+            /** Domains */
+            domains: components["schemas"]["MailView"][];
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+        };
+        /** MailUsage */
+        MailUsage: {
+            /** Used Kib */
+            used_kib: number;
+        };
+        /** MailView */
+        MailView: {
+            /** Account */
+            account: string;
+            /** Account Id */
+            account_id: number;
+            /** Authorized */
+            authorized: boolean;
+            /** Can Clear */
+            can_clear: boolean;
+            /** Catch All */
+            catch_all: string | null;
+            /** Domain */
+            domain: string;
+            /** Forwarders */
+            forwarders: components["schemas"]["Forwarder"][];
+            /** Mailboxes */
+            mailboxes: components["schemas"]["MailboxSettings"][];
+            /** Revision */
+            revision: number;
+            /** Site Id */
+            site_id: number;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "applied" | "pending" | "failed";
         };
         /** ManualUpdateStatus */
         ManualUpdateStatus: {
@@ -2469,6 +2715,8 @@ export interface components {
              */
             is_public?: boolean;
             laravel_limits?: components["schemas"]["LaravelLimits"] | null;
+            /** Mail Quota Mb */
+            mail_quota_mb?: number | null;
             /** Max Databases */
             max_databases: number;
             /**
@@ -2550,6 +2798,8 @@ export interface components {
             /** Is Public */
             is_public?: boolean;
             laravel_limits?: components["schemas"]["LaravelLimits"] | null;
+            /** Mail Quota Mb */
+            mail_quota_mb?: number | null;
             /** Max Databases */
             max_databases?: number;
             /** Max Db User Connections */
@@ -3708,6 +3958,163 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LicenseKeyView"];
+                };
+            };
+        };
+    };
+    admin_domains_api_admin_mail_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailOverview"];
+                };
+            };
+        };
+    };
+    authorize_mail_api_admin_mail__site_id__authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorizeMail"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_mail_api_admin_mail__site_id__clear_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClearMail"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_usage_api_admin_mail__site_id__usage__local__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                site_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailUsage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_account_mail_api_admin_mail_accounts__account_id__clear_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClearAccountMail"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -5285,6 +5692,93 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppInstallPassword"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_domains_api_client_mail_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailOverview"];
+                };
+            };
+        };
+    };
+    save_mail_api_client_mail__site_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MailEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_usage_api_client_mail__site_id__usage__local__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailUsage"];
                 };
             };
             /** @description Validation Error */

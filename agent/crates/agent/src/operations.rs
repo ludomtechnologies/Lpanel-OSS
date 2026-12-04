@@ -29,7 +29,7 @@ use crate::{
     config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth},
     database,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    license, phpmyadmin, pki, rebuild, site,
+    license, mail, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -172,6 +172,15 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("site.delete", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Delete, params, deadline))
+    }),
+    ("mail.apply", |ops, params, deadline| {
+        Box::pin(mail::apply(ops, params, deadline, false))
+    }),
+    ("mail.reconcile", |ops, params, deadline| {
+        Box::pin(mail::apply(ops, params, deadline, true))
+    }),
+    ("mail.usage", |ops, params, deadline| {
+        Box::pin(mail::usage(ops, params, deadline, |key| std::env::var(key)))
     }),
     ("site.inspect", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
@@ -337,10 +346,19 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let mut info = timeout_at(deadline, spawn_blocking(move || system_info::collect(&fs)))
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
+        let mut info = timeout_at(
+            deadline,
+            spawn_blocking(move || {
+                let mut info = system_info::collect(&fs);
+                if mail::hosting_enabled() {
+                    info["mail_storage"] = mail::storage_health(&fs);
+                }
+                info
+            }),
+        )
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
         let recovery = self.recovery.report().await;
         let status = if recovery.service_errors.is_empty() {
             "ok"

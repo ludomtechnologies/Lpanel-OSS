@@ -11,6 +11,9 @@ use serde_json::{Map, Value};
 
 use crate::{ErrorCode, ResponseError};
 
+mod mail;
+pub use mail::*;
+
 const RESERVED_USERS: &[&str] = &[
     "root", "admin", "www-data", "nginx", "mysql", "lpanel", "postfix",
 ];

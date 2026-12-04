@@ -1,0 +1,188 @@
+import asyncio
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+from lpanel.models import User
+from lpanel.routers.admin.accounts import AccountId
+from lpanel.routers.admin.sites import SiteId
+from lpanel.routers.auth import password_hash_busy
+from lpanel.routers.dependencies import (
+    Agent,
+    Client,
+    Db,
+    client_ip,
+    get_license,
+    get_settings,
+    require_admin,
+    require_license_active,
+)
+from lpanel.services import auth, client_budgets, mail
+
+client_router = APIRouter(prefix="/mail")
+admin_router = APIRouter(prefix="/mail")
+Admin = Annotated[User, Depends(require_admin)]
+
+
+class MailOverview(BaseModel):
+    enabled: bool
+    host: str
+    domains: list[mail.MailView]
+
+
+@client_router.get("")
+def client_domains(request: Request, user: Client, db: Db) -> MailOverview:
+    settings = get_settings(request)
+    return MailOverview(
+        enabled=settings.mail_hosting,
+        host=settings.mail_host,
+        domains=mail.list_domains(db, user.id),
+    )
+
+
+@admin_router.get("")
+def admin_domains(request: Request, db: Db) -> MailOverview:
+    settings = get_settings(request)
+    return MailOverview(
+        enabled=settings.mail_hosting,
+        host=settings.mail_host,
+        domains=mail.list_domains(db),
+    )
+
+
+def require_confirmation(value: object) -> Literal[True]:
+    if value is not True:
+        raise ValueError("Explicit confirmation is required.")
+    return True
+
+
+Confirmation = Annotated[Literal[True], BeforeValidator(require_confirmation)]
+
+
+class DomainAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=0, strict=True)
+
+
+class AuthorizeMail(DomainAction):
+    confirm_local_delivery: Confirmation
+
+
+class ClearAccountMail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_delete_messages: Confirmation
+
+
+class ClearMail(DomainAction):
+    confirm_delete_messages: Confirmation
+
+
+@admin_router.post("/{site_id}/authorize")
+def authorize_mail(
+    site_id: SiteId, data: AuthorizeMail, request: Request, user: Admin, db: Db
+) -> mail.MailView:
+    settings = get_settings(request)
+    if not settings.mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    try:
+        return mail.authorize(
+            db,
+            site_id,
+            data.revision,
+            settings=settings,
+            actor_id=user.id,
+            ip=client_ip(request),
+            require_license=lambda: require_license_active(request),
+        )
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@admin_router.post("/{site_id}/clear", status_code=202)
+def clear_mail(
+    site_id: SiteId, data: ClearMail, request: Request, user: Admin, db: Db
+) -> mail.MailView:
+    try:
+        return mail.clear(
+            db, site_id, data.revision, actor_id=user.id, ip=client_ip(request)
+        )
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@admin_router.post("/accounts/{account_id}/clear", status_code=202)
+def clear_account_mail(
+    account_id: AccountId, data: ClearAccountMail, request: Request, user: Admin, db: Db
+) -> list[mail.MailView]:
+    try:
+        return mail.clear_account(
+            db, account_id, actor_id=user.id, ip=client_ip(request)
+        )
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@client_router.put("/{site_id}", status_code=202)
+def save_mail(
+    site_id: SiteId, data: mail.MailEdit, request: Request, user: Client, db: Db
+) -> mail.MailView:
+    if not get_settings(request).mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    try:
+        return mail.save(
+            db,
+            site_id,
+            data,
+            owner_user_id=user.id,
+            ip=client_ip(request),
+            require_license=get_license(request).require_active,
+        )
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except mail.InvalidMail as exc:
+        raise HTTPException(422, str(exc)) from None
+    except auth.PasswordHashBusy:
+        raise password_hash_busy() from None
+    except client_budgets.RateLimited as exc:
+        raise rate_limit(exc) from None
+
+
+def rate_limit(exc: client_budgets.RateLimited) -> HTTPException:
+    return HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)})
+
+
+def quota(
+    site_id: int, local: str, db: Db, agent: Agent, owner_user_id: int | None
+) -> mail.MailUsage:
+    try:
+        target = mail.usage_target(db, site_id, local, owner_user_id)
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except client_budgets.RateLimited as exc:
+        raise rate_limit(exc) from None
+    return asyncio.run(mail.read_usage(agent, target))
+
+
+@client_router.get("/{site_id}/usage/{local}")
+def client_usage(
+    site_id: SiteId, local: str, user: Client, db: Db, agent: Agent
+) -> mail.MailUsage:
+    return quota(site_id, local, db, agent, user.id)
+
+
+@admin_router.get("/{site_id}/usage/{local}")
+def admin_usage(site_id: int, local: str, db: Db, agent: Agent) -> mail.MailUsage:
+    return quota(site_id, local, db, agent, None)

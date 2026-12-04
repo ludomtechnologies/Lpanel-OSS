@@ -22,6 +22,7 @@ from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
 from lpanel.routers.dependencies import Db, require_admin
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.routers.mail import admin_router as mail_router
 from lpanel.services.jobs import find_job
 
 router = APIRouter(
@@ -37,6 +38,7 @@ router.include_router(system.router)
 router.include_router(license.router)
 router.include_router(settings.router)
 router.include_router(tools.router)
+router.include_router(mail_router)
 
 
 class ClientView(UserView):

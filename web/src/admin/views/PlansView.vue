@@ -16,7 +16,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
-type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order'>> & { featureLines: string }
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb'>> & { featureLines: string; mail_quota_mb: number | string }
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
@@ -41,7 +41,7 @@ function edit(plan?: Plan) {
       original: plan,
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
-        currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, bandwidth_gb: plan.bandwidth_gb,
+        currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
         max_sites: plan.max_sites, max_databases: plan.max_databases,
         max_db_user_connections: plan.max_db_user_connections, is_public: plan.is_public,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
@@ -54,7 +54,7 @@ function edit(plan?: Plan) {
     original: null,
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
-      disk_mb: 1024, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+      disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, featureLines: '', is_public: false,
       laravel_limits: null,
     },
@@ -71,7 +71,7 @@ function toggleLaravel() {
 function save() {
   if (!editing.value) return
   const { original, form: { featureLines, laravel_limits, ...fields } } = editing.value
-  const body = { ...fields, name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
+  const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (!original) {
       await api.createPlan({ ...body, laravel_limits })
@@ -194,6 +194,7 @@ function saveOrder() {
             </select>
           </label>
           <label class="field">Disk (MB)<input v-model.number="editing.form.disk_mb" type="number" min="0" required></label>
+          <label class="field">Mail quota (MiB)<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" placeholder="Use default"></label>
           <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>

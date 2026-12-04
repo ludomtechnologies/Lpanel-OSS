@@ -11,6 +11,27 @@ export function createAdminApi({ role, client: api }: PanelApi) {
   if (role !== 'admin') throw new Error('Administrator API requires the admin panel.')
 
   return {
+    async mail(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail', { signal }))
+    },
+    async authorizeMail(site_id: number, revision: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/{site_id}/authorize', {
+        params: { path: { site_id } }, body: { revision, confirm_local_delivery: true }, signal,
+      }))
+    },
+    async clearMail(site_id: number, revision: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/{site_id}/clear', {
+        params: { path: { site_id } }, body: { revision, confirm_delete_messages: true }, signal,
+      }))
+    },
+    async clearAccountMail(account_id: number, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/mail/accounts/{account_id}/clear', {
+        params: { path: { account_id } }, body: { confirm_delete_messages: true }, signal,
+      }))
+    },
+    async mailUsage(site_id: number, local: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
+    },
     async license(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/license', { cache: 'no-store', signal }))
     },

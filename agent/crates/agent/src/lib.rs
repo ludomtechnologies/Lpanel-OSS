@@ -9,6 +9,7 @@ pub use database::{
 };
 pub mod fs_root;
 mod license;
+mod mail;
 mod operations;
 mod phpmyadmin;
 mod pki;
@@ -197,6 +198,8 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "account.delete"
         | "site.delete"
         | "site.set_php"
+        | "mail.apply"
+        | "mail.reconcile"
         | "appinstall.set_queue_worker" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request

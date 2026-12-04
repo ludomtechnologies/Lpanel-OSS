@@ -38,7 +38,7 @@ from lpanel.models import (
     SiteIdSequence,
     SiteName,
 )
-from lpanel.services import accounts, appinstall, client_budgets, hosted_config
+from lpanel.services import accounts, appinstall, client_budgets, hosted_config, mail
 from lpanel.services.audit import audit
 from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
@@ -99,7 +99,7 @@ def _domain(value: str) -> str:
         raise SiteValidationError("Invalid hosted domain or alias.") from None
 
 
-def _check_system_names(names: set[str], settings: Settings) -> None:
+def check_system_names(names: set[str], settings: Settings) -> None:
     reserved = {
         stored_name(domain)
         for domain in (
@@ -135,7 +135,7 @@ def set_domain_assignment(
         assignment = db.get(SiteDomainAssignment, (account_id, domain))
         if approved:
             accounts.require_available(account)
-            _check_system_names({domain}, settings)
+            check_system_names({domain}, settings)
             if assignment is not None:
                 return
             db.add(SiteDomainAssignment(account_id=account_id, domain=domain))
@@ -176,7 +176,7 @@ def primary_domain(value: str, settings: Settings) -> str:
                 idna_encode(label)
     except IDNAError:
         raise SiteValidationError("Invalid hosted domain.") from None
-    _check_system_names({domain}, settings)
+    check_system_names({domain}, settings)
     return domain
 
 
@@ -200,7 +200,7 @@ def _check_names(
     names = {domain, *aliases}
     if len(names) != 1 + len(aliases):
         raise SiteValidationError("The domain and aliases must be distinct.")
-    _check_system_names(names, settings)
+    check_system_names(names, settings)
     query = select(SiteName.name).limit(1)
     if site_id is not None:
         query = query.where(SiteName.site_id != site_id)
@@ -663,6 +663,10 @@ def delete(
             account = accounts.get(db, site.account_id, owner_user_id=owner_user_id)
             accounts.require_available(account)
             _require_no_pending(db, account.id, site_id)
+            if mail.blocks_site_deletion(db, site.id):
+                raise SiteConflict(
+                    "Apply empty mail settings before deleting this site."
+                )
             if appinstall.pending_for_site(db, account.id, site_id):
                 raise SiteConflict(
                     "Wait for the app installation to finish before deleting this site."

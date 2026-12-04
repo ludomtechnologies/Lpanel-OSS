@@ -25,7 +25,7 @@ from typing import Literal
 from cryptography import x509
 
 from lpanel import db
-from lpanel.agent import AgentClient, AgentError
+from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.config import Settings
 from lpanel.services import system
 from lpanel.site_names import domain_key
@@ -58,6 +58,23 @@ def _agent_socket(path: Path) -> str:
     if not isinstance(reply, dict) or reply.get("pong") is not True:
         raise ValueError("Agent returned an invalid ping response.")
     return f"Agent responded at {path}."
+
+
+def _mail_storage(path: Path) -> str:
+    reply = asyncio.run(AgentClient(path, timeout=_TIMEOUT).call("system.info"))
+    status = reply.get("mail_storage") if isinstance(reply, dict) else None
+    if not isinstance(status, dict):
+        raise AgentProtocolError(
+            "The agent did not report mail project quota enforcement."
+        )
+    if status.get("enforced") is not True:
+        message = status.get("message")
+        raise ValueError(
+            message
+            if isinstance(message, str)
+            else "Mail project quotas are unavailable."
+        )
+    return "Mail filesystem enforces project block and inode quotas."
 
 
 def _service(name: str) -> str:
@@ -365,6 +382,8 @@ def nginx_check() -> tuple[str, bool, str]:
 
 def checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
     yield _check("Agent socket", partial(_agent_socket, settings.agent_socket))
+    if settings.mail_hosting:
+        yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

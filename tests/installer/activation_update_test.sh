@@ -1161,6 +1161,37 @@ update --rollback --restore-db
 grep -Fq 'proxy.sock:/api/internal/phpmyadmin/session;' "$panel_vhost"
 grep -Fq "auto_prepend_file=$prefix/current/packaging/phpmyadmin/guard.php" "$panel_vhost"
 
+# A web-only site with explicit local mail authority still blocks downgrade.
+cp "$ROOT/packaging/mail-publication-v1" "$new/packaging/"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+        CREATE TABLE mail_domain_authorizations (site_id INTEGER PRIMARY KEY);
+        INSERT INTO mail_domain_authorizations VALUES (123);
+    """)
+PY
+if update --rollback --restore-db >"$test_root/mail-rollback-output" 2>&1; then exit 1; fi
+grep -Fq 'release switch would detach hosted mail from its database' "$test_root/mail-rollback-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE mail_domain_authorizations")
+PY
+
+# The privileged live state also blocks direct activation of the older release,
+# even when the API database has no grants or jobs left.
+printf '%s\n' '{"example.test":{"settings":{"mailboxes":[{}],"forwarders":[],"catch_all":null}}}' >"$state/mail.json"
+if activate "$old" >"$test_root/mail-downgrade-output" 2>&1; then exit 1; fi
+grep -Fq 'release switch would detach hosted mail from its database' "$test_root/mail-downgrade-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+rm "$state/mail.json" "$new/packaging/mail-publication-v1"
+
 # A healthy Unix socket is insufficient when nginx returns 502.
 printf '1.2.3\n' >"$test_root/api-writes-on-start"
 printf '1.2.3\n' >"$test_root/fail-proxy"

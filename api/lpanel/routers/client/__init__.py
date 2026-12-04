@@ -12,6 +12,7 @@ from lpanel.routers.auth import (
 from lpanel.routers.client import appinstall, apps, orders, resources, wordpress
 from lpanel.routers.dependencies import Authenticated, Client, Db, client_ip
 from lpanel.routers.jobs import JobId, JobView
+from lpanel.routers.mail import client_router as mail_router
 from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
 from lpanel.services.jobs import find_job
@@ -22,6 +23,7 @@ router.include_router(orders.router)
 router.include_router(wordpress.router)
 router.include_router(appinstall.router)
 router.include_router(apps.router)
+router.include_router(mail_router)
 
 
 class ClientProfileView(BaseModel):

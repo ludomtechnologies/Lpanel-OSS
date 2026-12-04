@@ -175,6 +175,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "is_public": False,
             "sort_order": 0,
             "max_db_user_connections": 20,
+            "mail_quota_mb": None,
             "laravel_limits": None,
             "revision": 0,
         }
@@ -183,7 +184,12 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         assert browser.get(path, headers=ADMIN).json() == plan
         assert landing.get(f"{PUBLIC_PLANS}/starter").status_code == 404
 
-        changes = {"name": "Starter Plus", "is_public": True, "sort_order": -1}
+        changes = {
+            "name": "Starter Plus",
+            "is_public": True,
+            "sort_order": -1,
+            "mail_quota_mb": 2048,
+        }
         response = browser.patch(path, headers=ADMIN, json={**changes, "revision": 0})
         assert response.status_code == 200
         assert response.json() == {**plan, **changes, "revision": 1}

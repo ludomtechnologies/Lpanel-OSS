@@ -10,6 +10,20 @@ from zipfile import ZipFile
 import pytest
 
 
+def test_git_ignores_a_dangling_cargo_target_symlink(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    shutil.copyfile(root / ".gitignore", tmp_path / ".gitignore")
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    (agent / "target").symlink_to(
+        tmp_path / "missing-build-cache", target_is_directory=True
+    )
+    subprocess.run(
+        ["git", "check-ignore", "--quiet", "agent/target"], cwd=tmp_path, check=True
+    )
+
+
 @pytest.mark.parametrize("command", ["sync", "build"])
 @pytest.mark.parametrize(
     "attack", ["changed_backend", "unhashed_backend", "unhashed_transitive"]
