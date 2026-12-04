@@ -1,0 +1,147 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+
+import DataTable from '../../shared/components/DataTable.vue'
+import EmptyState from '../../shared/components/EmptyState.vue'
+import PageHeader from '../../shared/components/PageHeader.vue'
+import ResourceState from '../../shared/components/PanelResourceState.vue'
+import { formatDate, useAction, useResource } from '../../shared/resource'
+import { useClientApi, type ClientSchema } from '../api'
+
+type Account = ClientSchema['BackupAccountView']
+type Archive = ClientSchema['ArchiveView']
+
+const api = useClientApi()
+const { data, pending, error, refresh } = useResource(api.backups, 'Could not load backups.', { keepDataOnError: true })
+const { busy, run } = useAction()
+const latestJob = ref<{ id: string; label: string }>()
+const restoring = ref<{ account: Account; archive: Archive }>()
+const database = ref('')
+const password = ref('')
+watch([data, pending], ([accounts, loading], _, onCleanup) => {
+  if (loading || !accounts?.some((account) => account.backups.some(isPending))) return
+  const timer = globalThis.setTimeout(refresh, 3_000)
+  onCleanup(() => globalThis.clearTimeout(timer))
+})
+
+function isPending(archive: Archive) {
+  return archive.status === 'queued' || archive.status === 'running'
+}
+
+function create(account: Account) {
+  return run(async (signal) => {
+    const job = await api.createBackup(account.id, signal)
+    if (signal.aborted) return
+    latestJob.value = { id: job.job_id, label: 'Backup queued.' }
+    await refresh()
+  }, 'Could not queue the backup.')
+}
+
+function chooseRestore(account: Account, archive: Archive) {
+  restoring.value = { account, archive }
+  database.value = ''
+  password.value = ''
+}
+
+function closeRestore() {
+  restoring.value = undefined
+  database.value = ''
+  password.value = ''
+}
+
+function restore() {
+  const selection = restoring.value
+  if (!selection) return
+  return run(async (signal) => {
+    const body = database.value ? { database_id: database.value, password: password.value } : {}
+    const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
+    if (signal.aborted) return
+    closeRestore()
+    latestJob.value = { id: job.job_id, label: 'Restore queued.' }
+  }, 'Could not queue the restore.')
+}
+
+function size(bytes: number) {
+  const megabytes = bytes / (1024 * 1024)
+  return megabytes < 0.1 ? '< 0.1 MiB' : `${megabytes.toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB`
+}
+
+const labels = { queued: 'Queued', running: 'In progress', ok: 'Ready', failed: 'Failed' }
+const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploaded', failed: 'Upload failed' }
+</script>
+
+<template>
+  <section>
+    <PageHeader title="Backups" description="Create an archive of your account files and databases, download it, or restore its contents.">
+      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+    </PageHeader>
+    <p v-if="latestJob" class="notice" role="status">
+      {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">View job</RouterLink>
+    </p>
+    <form v-if="restoring" class="surface backup-form" method="post" @submit.prevent="restore">
+      <h2>Restore {{ restoring.account.username }}</h2>
+      <p>From the backup created {{ formatDate(restoring.archive.created_at) }}.</p>
+      <label class="field">Restore contents
+        <select v-model="database" :disabled="busy" @change="password = ''">
+          <option value="">Account files</option>
+          <option v-for="item in restoring.archive.databases" :key="item.id" :value="item.id"
+            :disabled="!!item.restore_unsupported_reason">{{ item.name }}</option>
+        </select>
+      </label>
+      <label v-if="database" class="field">Current database password
+        <input v-model="password" type="password" autocomplete="off" minlength="16" maxlength="128" required :disabled="busy">
+      </label>
+      <p v-if="database">The restore replaces tables included in the dump. Changes made since the backup can be lost.</p>
+      <p v-else>The restore overwrites matching files. Files added since the backup stay in place.</p>
+      <div class="actions">
+        <button class="primary" type="submit" :disabled="busy">Restore {{ database ? 'database' : 'files' }}</button>
+        <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
+      </div>
+    </form>
+
+    <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
+      <EmptyState v-if="!data?.length" title="You have no hosting accounts." />
+      <section v-for="account in data" :key="account.id" class="surface backup-account">
+        <div class="backup-heading">
+          <h2>{{ account.username }}</h2>
+          <button class="primary" type="button"
+            :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">Create backup</button>
+        </div>
+        <DataTable v-if="account.backups.length" :label="`Backups for ${account.username}`">
+          <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col">Size</th><th scope="col">Remote copy</th><th scope="col">Actions</th></tr></thead>
+          <tbody>
+            <tr v-for="archive in account.backups" :key="archive.id">
+              <td>{{ formatDate(archive.created_at) }}</td>
+              <td>
+                <RouterLink :to="{ name: 'job', params: { id: archive.job_id } }">{{ labels[archive.status] }}</RouterLink>
+                <ul v-if="archive.databases.some((item) => item.restore_unsupported_reason || item.restore_storage_warning)">
+                  <template v-for="item in archive.databases" :key="item.id">
+                    <li v-if="item.restore_unsupported_reason"><strong>{{ item.name }}</strong> — Restore not supported for this database because {{ item.restore_unsupported_reason }}.</li>
+                    <li v-if="item.restore_storage_warning"><strong>{{ item.name }}</strong> — Restore was unavailable at backup time because {{ item.restore_storage_warning }}.</li>
+                  </template>
+                </ul>
+              </td>
+              <td>{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
+              <td>{{ remoteLabels[archive.remote_status] }}</td>
+              <td>
+                <div v-if="archive.size_bytes" class="actions">
+                  <a :href="`/api/client/backups/${account.id}/${archive.id}/download`">Download</a>
+                  <button type="button" :disabled="busy || !account.active || !account.available || account.backups.some(isPending)"
+                    @click="chooseRestore(account, archive)">Restore</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </DataTable>
+        <EmptyState v-else title="No backups yet." />
+      </section>
+    </ResourceState>
+  </section>
+</template>
+
+<style scoped>
+.backup-account, .backup-form { margin-block: 1rem; }
+.backup-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-block-end: 1rem; }
+.backup-heading h2 { margin: 0; }
+.backup-form .field { max-width: 24rem; }
+</style>

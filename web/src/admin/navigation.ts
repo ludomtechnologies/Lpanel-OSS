@@ -18,6 +18,7 @@ const icons = {
   dns: Globe,
   databases: Database,
   mail: Mail,
+  backups: Database,
   tools: Wrench,
   firewall: Shield,
   updates: ArrowUpCircle,
@@ -40,7 +41,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail']),
+  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Commerce', ['orders', 'plans', 'license']),
   group('Operations', ['guard', 'monitoring', 'tools', 'firewall', 'updates', 'settings', 'audit-log', 'jobs']),
 ]

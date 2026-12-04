@@ -10,6 +10,7 @@ from lpanel.routers import dns, files, guard
 from lpanel.routers.admin import (
     accounts,
     apps,
+    backups,
     databases,
     firewall,
     license,
@@ -35,6 +36,7 @@ router = APIRouter(
 router.include_router(accounts.router)
 router.include_router(dns.admin_router)
 router.include_router(apps.router)
+router.include_router(backups.router)
 router.include_router(databases.router)
 router.include_router(firewall.router)
 router.include_router(orders.router)

@@ -1,11 +1,14 @@
 mod account;
 pub mod acme;
 mod appinstall;
+mod backup;
 pub mod command;
 pub mod config_txn;
+pub use backup::{cleanup_staging as cleanup_backup_staging, run_worker as run_backup_worker};
 mod cron;
 mod database;
 mod dns;
+pub use database::cleanup_backup_database_staging;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
@@ -220,6 +223,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "backup.create" | "backup.restore" => backup::TIMEOUT,
         "system.rebuild"
             if request
                 .params

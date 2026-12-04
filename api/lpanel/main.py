@@ -20,6 +20,7 @@ from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     appinstall,
+    backups,
     database_quota,
     dns,
     guard,
@@ -53,7 +54,16 @@ def create_app(
     licensing = LicenseService(settings, engine, agent)
     wordpress_job = partial(wordpress.run_job, engine, agent)
     guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
+    backup_secret = settings.secret_key.get_secret_value()
+    backup_args = (
+        engine,
+        agent,
+        database_path,
+        backup_secret,
+        licensing,
+    )
     handlers: dict[str, JobHandler] = {
+        backups.KIND: partial(backups.run_job, *backup_args),
         ssl.ISSUE: partial(ssl.issue, agent, engine),
         orders.PROVISION: partial(
             orders.provision, agent, engine, database_path, settings, licensing
@@ -91,8 +101,10 @@ def create_app(
                     appinstall.INSTALL: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
+                    backups.KIND: 1,
                 },
                 recovery_handlers={
+                    backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),
                     phpmyadmin.INSTALL: partial(
@@ -128,12 +140,17 @@ def create_app(
             metrics.run(engine, recovery_agent, settings, stop)
         )
         uptime_worker = asyncio.create_task(uptime.run(engine, recovery_agent, stop))
+        backup_schedule = asyncio.create_task(
+            backups.run_schedule(engine, agent, licensing, stop)
+        )
+        backup_remote = asyncio.create_task(backups.run_remote(engine, backup_secret))
         try:
             yield
         finally:
             stop.set()
             dns_worker.cancel()
             await asyncio.gather(dns_worker, return_exceptions=True)
+            backup_remote.cancel()
             # Give the current job time to finish. Cancellation closes the
             # active RPC and leaves the running job for startup reconciliation.
             grace = asyncio.timeout(JOB_SHUTDOWN_GRACE)
@@ -145,6 +162,7 @@ def create_app(
                     raise
             finally:
                 guard_schedule.cancel()
+                await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
                     license_worker,
@@ -155,6 +173,7 @@ def create_app(
                     quota_worker,
                     metrics_worker,
                     uptime_worker,
+                    backup_schedule,
                 )
                 await asyncio.gather(guard_schedule, return_exceptions=True)
 
@@ -165,6 +184,7 @@ def create_app(
     app.state.license = licensing
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.state.guard_request_limits = GuardRequestLimits()
+    app.state.backup_downloads = backups.DownloadLimiter()
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)

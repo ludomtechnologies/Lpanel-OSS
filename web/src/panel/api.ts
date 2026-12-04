@@ -26,6 +26,17 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async saveDnsZone(domain: string, body: ClientSchema['DnsChange'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/client/dns/zones/{domain}', { params: { path: { domain } }, body, signal }))
     },
+    async backups(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/backups', { signal }))
+    },
+    async createBackup(account_id: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}', { params: { path: { account_id } }, signal }))
+    },
+    async restoreBackup(account_id: string, archive_id: string, body: ClientSchema['RestoreInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/backups/{account_id}/{archive_id}/restore', {
+        params: { path: { account_id, archive_id } }, body, signal,
+      }))
+    },
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },

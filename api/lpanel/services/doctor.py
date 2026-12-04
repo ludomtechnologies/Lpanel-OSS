@@ -77,6 +77,20 @@ def _mail_storage(path: Path) -> str:
     return "Mail filesystem enforces project block and inode quotas."
 
 
+def _database_restore_quota(path: Path) -> str:
+    reply = asyncio.run(
+        AgentClient(path, timeout=_TIMEOUT).call("backup.database_restore_status")
+    )
+    if not isinstance(reply, dict) or "reason" not in reply:
+        raise AgentProtocolError("Agent returned an invalid database restore status.")
+    reason = reply["reason"]
+    if reason is None:
+        return "Enforced XFS project quota is configured for /var/lib/mysql."
+    if not isinstance(reason, str) or not reason:
+        raise AgentProtocolError("Agent returned an invalid database restore status.")
+    raise ValueError(f"Database restore is unavailable because {reason}.")
+
+
 def _service(name: str) -> str:
     return _run("/usr/bin/systemctl", "is-active", "--", f"{name}.service")
 
@@ -386,6 +400,10 @@ def checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
     yield _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     if settings.mail_hosting:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
+    yield _check(
+        "Database restore quota",
+        partial(_database_restore_quota, settings.agent_socket),
+    )
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

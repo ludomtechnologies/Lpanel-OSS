@@ -81,6 +81,21 @@ impl Command {
         self
     }
 
+    pub(crate) fn wrap(
+        mut self,
+        program: impl Into<OsString>,
+        prefix: impl IntoIterator<Item = impl Into<OsString>>,
+        timeout: Duration,
+    ) -> Self {
+        let original = std::mem::replace(&mut self.program, program.into());
+        let args = std::mem::take(&mut self.args);
+        self.args.extend(prefix.into_iter().map(Into::into));
+        self.args.push(original);
+        self.args.extend(args);
+        self.timeout = timeout;
+        self
+    }
+
     pub(crate) fn wait_for_exit_on_failure(mut self) -> Self {
         self.wait_for_exit_on_failure = true;
         self

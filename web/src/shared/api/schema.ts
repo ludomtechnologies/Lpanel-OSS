@@ -160,6 +160,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/backups/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Schedules */
+        get: operations["list_schedules_api_admin_backups_schedules_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/backups/schedules/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Schedule */
+        put: operations["set_schedule_api_admin_backups_schedules__account_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/backups/target": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Target */
+        get: operations["get_target_api_admin_backups_target_get"];
+        /** Set Target */
+        put: operations["set_target_api_admin_backups_target_put"];
+        post?: never;
+        /** Delete Target */
+        delete: operations["delete_target_api_admin_backups_target_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/clients": {
         parameters: {
             query?: never;
@@ -1519,6 +1572,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inventory */
+        get: operations["inventory_api_client_backups_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/backups/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create */
+        post: operations["create_api_client_backups__account_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/backups/{account_id}/{archive_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download */
+        get: operations["download_api_client_backups__account_id___archive_id__download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/backups/{account_id}/{archive_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore */
+        post: operations["restore_api_client_backups__account_id___archive_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/databases": {
         parameters: {
             query?: never;
@@ -2666,6 +2787,32 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** ArchiveView */
+        ArchiveView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Databases */
+            databases: components["schemas"]["SavedDatabase"][];
+            /** Id */
+            id: string;
+            /** Job Id */
+            job_id: string;
+            /**
+             * Remote Status
+             * @enum {string}
+             */
+            remote_status: "disabled" | "pending" | "uploaded" | "failed";
+            /** Size Bytes */
+            size_bytes: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "ok" | "failed";
+        };
         /** AuditEntry */
         AuditEntry: {
             /** Action */
@@ -2693,6 +2840,19 @@ export interface components {
             confirm_local_delivery: true;
             /** Revision */
             revision: number;
+        };
+        /** BackupAccountView */
+        BackupAccountView: {
+            /** Active */
+            active: boolean;
+            /** Available */
+            available: boolean;
+            /** Backups */
+            backups: components["schemas"]["ArchiveView"][];
+            /** Id */
+            id: string;
+            /** Username */
+            username: string;
         };
         /** Capacity */
         Capacity: {
@@ -4285,6 +4445,11 @@ export interface components {
             /** Terms Url */
             terms_url: string | null;
         };
+        /** QueuedBackup */
+        QueuedBackup: {
+            /** Job Id */
+            job_id: string;
+        };
         /** RebuildPlan */
         RebuildPlan: {
             /** Change */
@@ -4344,6 +4509,13 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** RestoreInput */
+        RestoreInput: {
+            /** Database Id */
+            database_id?: string | null;
+            /** Password */
+            password?: string | null;
+        };
         /** RuntimeInventory */
         RuntimeInventory: {
             /** Redis Available */
@@ -4369,6 +4541,97 @@ export interface components {
             kind: "node" | "python";
             /** Version */
             version: string;
+        };
+        /** S3Config */
+        S3Config: {
+            /**
+             * Access Key
+             * Format: password
+             */
+            access_key: string;
+            /** Bucket */
+            bucket: string;
+            /** Endpoint */
+            endpoint?: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "s3";
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /**
+             * Region
+             * @default us-east-1
+             */
+            region?: string;
+            /**
+             * Secret Key
+             * Format: password
+             */
+            secret_key: string;
+        };
+        /** S3Location */
+        S3Location: {
+            /** Bucket */
+            bucket: string;
+            /** Endpoint */
+            endpoint?: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "s3";
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /**
+             * Region
+             * @default us-east-1
+             */
+            region?: string;
+        };
+        /** SavedDatabase */
+        SavedDatabase: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Restore Storage Warning */
+            restore_storage_warning?: string | null;
+            /** Restore Unsupported Reason */
+            restore_unsupported_reason?: string | null;
+        };
+        /** ScheduleInput */
+        ScheduleInput: {
+            /**
+             * Frequency
+             * @enum {string}
+             */
+            frequency: "disabled" | "daily" | "weekly";
+            /** Keep */
+            keep: number;
+        };
+        /** ScheduleView */
+        ScheduleView: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Frequency
+             * @enum {string}
+             */
+            frequency: "disabled" | "daily" | "weekly";
+            /** Keep */
+            keep: number;
+            /** Next Run At */
+            next_run_at: string | null;
+            /** Username */
+            username: string;
         };
         /** ScriptCronJob */
         ScriptCronJob: {
@@ -4413,6 +4676,59 @@ export interface components {
             service: string;
             /** Status */
             status: string;
+        };
+        /** SftpConfig */
+        SftpConfig: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Host */
+            host: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "sftp";
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /**
+             * Port
+             * @default 22
+             */
+            port?: number;
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /** Username */
+            username: string;
+        };
+        /** SftpLocation */
+        SftpLocation: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Host */
+            host: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "sftp";
+            /**
+             * Port
+             * @default 22
+             */
+            port?: number;
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /** Username */
+            username: string;
         };
         /** SignupRequest */
         SignupRequest: {
@@ -5113,6 +5429,132 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    list_schedules_api_admin_backups_schedules_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleView"][];
+                };
+            };
+        };
+    };
+    set_schedule_api_admin_backups_schedules__account_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScheduleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_target_api_admin_backups_target_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"]) | null;
+                };
+            };
+        };
+    };
+    set_target_api_admin_backups_target_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["S3Config"] | components["schemas"]["SftpConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_target_api_admin_backups_target_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -7873,6 +8315,134 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppSettings"][];
+                };
+            };
+        };
+    };
+    inventory_api_client_backups_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupAccountView"][];
+                };
+            };
+        };
+    };
+    create_api_client_backups__account_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuedBackup"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_api_client_backups__account_id___archive_id__download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+                archive_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/gzip": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_api_client_backups__account_id___archive_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: number | string;
+                archive_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueuedBackup"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

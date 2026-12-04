@@ -1761,7 +1761,7 @@ fn check_home_deadline(deadline: Instant) -> io::Result<()> {
 // Walk depth first without collecting a directory's entries or retaining a
 // descriptor per level. Each batch unlinks up to `remaining` entries. On retry
 // the entries still present in the quarantined tree are the remaining work.
-fn remove_account_tree_batch(
+pub(crate) fn remove_account_tree_batch(
     root: &File,
     device: u64,
     deadline: Instant,

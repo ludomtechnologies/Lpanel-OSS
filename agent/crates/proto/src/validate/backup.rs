@@ -1,0 +1,184 @@
+use super::*;
+
+pub fn backup_database_restore_status(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "backup.database_restore_status takes no parameters")
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupKey {
+    pub account_id: i64,
+    pub archive: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupDatabase {
+    pub id: i64,
+    pub name: String,
+    pub db_user: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupSite {
+    pub domain: String,
+    pub aliases: Vec<String>,
+    pub php_version: String,
+    pub ssl_enabled: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupCreate {
+    pub account_id: i64,
+    pub archive: String,
+    pub user: String,
+    pub account_uid: u32,
+    pub plan_id: i64,
+    // The current quota is an RPC input. Keep the archive format unchanged.
+    #[serde(default, skip_serializing)]
+    pub disk_mb: u32,
+    pub sites: Vec<BackupSite>,
+    pub databases: Vec<BackupDatabase>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRestore<'a> {
+    pub account_id: i64,
+    pub archive: String,
+    pub user: String,
+    pub account_uid: u32,
+    pub database: Option<BackupDatabase>,
+    pub password: Option<&'a str>,
+}
+
+pub fn backup_key(account_id: i64, archive: &str) -> Result<(), ResponseError> {
+    if account_id > 0
+        && archive.len() == 32
+        && archive
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(invalid("invalid backup identity"))
+    }
+}
+
+pub fn backup_create(
+    params: &Map<String, Value>,
+    passwd: &Path,
+) -> Result<BackupCreate, ResponseError> {
+    let input: BackupCreate = backup_params(params)?;
+    backup_key(input.account_id, &input.archive)?;
+    username_at(&input.user, passwd)?;
+    if input.account_uid < 1000
+        || input.plan_id < 1
+        || input.disk_mb == 0
+        || input.sites.len() > 2048
+        || input.databases.len() > 256
+    {
+        return Err(invalid("invalid backup inventory"));
+    }
+    for site in &input.sites {
+        domain(&site.domain)?;
+        if site.aliases.len() > 256 {
+            return Err(invalid("too many backup site aliases"));
+        }
+        for alias in &site.aliases {
+            domain(alias)?;
+        }
+        php_version_name(&site.php_version)?;
+    }
+    let mut ids = std::collections::HashSet::new();
+    for db in &input.databases {
+        backup_database(&input.user, db)?;
+        if !ids.insert(db.id) {
+            return Err(invalid("duplicate backup database"));
+        }
+    }
+    Ok(input)
+}
+
+pub fn backup_restore<'a>(
+    params: &'a Map<String, Value>,
+    passwd: &Path,
+) -> Result<BackupRestore<'a>, ResponseError> {
+    let input: BackupRestore<'a> = backup_params(params)?;
+    backup_key(input.account_id, &input.archive)?;
+    username_at(&input.user, passwd)?;
+    if input.account_uid < 1000 {
+        return Err(invalid("invalid hosting account identity"));
+    }
+    match (&input.database, &input.password) {
+        (Some(db), Some(password)) => {
+            backup_database(&input.user, db)?;
+            db_password(password)?;
+        }
+        (None, None) => (),
+        _ => return Err(invalid("database restore requires a database and password")),
+    }
+    Ok(input)
+}
+
+pub fn backup_delete(params: &Map<String, Value>) -> Result<BackupKey, ResponseError> {
+    let input: BackupKey = backup_params(params)?;
+    backup_key(input.account_id, &input.archive)?;
+    Ok(input)
+}
+
+fn backup_params<'a, T: Deserialize<'a>>(
+    params: &'a Map<String, Value>,
+) -> Result<T, ResponseError> {
+    let map = serde::de::value::MapDeserializer::new(params.iter().map(|(k, v)| (k.as_str(), v)));
+    T::deserialize(map).map_err(|_: serde_json::Error| invalid("invalid backup parameters"))
+}
+
+fn backup_database(user: &str, db: &BackupDatabase) -> Result<(), ResponseError> {
+    if db.id <= 0 {
+        return Err(invalid("invalid database identity"));
+    }
+    db_identifier(user, &db.name)?;
+    db_identifier(user, &db.db_user)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn backup_restore_validates_the_archive_and_database_identity() {
+        let passwd = tempfile::NamedTempFile::new().unwrap();
+        let passwd = passwd.path();
+        let password = "a test database password";
+        let params = json!({
+            "account_id": 42,
+            "archive": "64ef1459562c47ac90a0a1ae35bd3d1c",
+            "user": "alice",
+            "account_uid": 1200,
+            "database": {"id": 5, "name": "alice_blog", "db_user": "alice_writer"},
+            "password": password,
+        });
+        let params = params.as_object().unwrap();
+        let valid = backup_restore(params, passwd).unwrap_or_else(|error| {
+            panic!("valid restore was refused: {}", error.message);
+        });
+        assert_eq!(valid.password, Some(password));
+
+        let mut wrong_database = params.clone();
+        wrong_database.get_mut("database").unwrap()["name"] = json!("bob_blog");
+        assert!(backup_restore(&wrong_database, passwd).is_err());
+
+        let mut outside_archive = params.clone();
+        outside_archive.insert("archive".into(), json!("../outside.tar.gz"));
+        assert!(backup_restore(&outside_archive, passwd).is_err());
+
+        let mut missing_password = params.clone();
+        missing_password.remove("password");
+        assert!(backup_restore(&missing_password, passwd).is_err());
+    }
+}

@@ -13,6 +13,7 @@ from lpanel.routers.auth import (
 from lpanel.routers.client import (
     appinstall,
     apps,
+    backups,
     hosting_tools,
     monitoring,
     orders,
@@ -46,6 +47,7 @@ router.include_router(runtime.router)
 router.include_router(guard.client_router)
 router.include_router(monitoring.router)
 router.include_router(mail_router)
+router.include_router(backups.router)
 
 
 class ClientProfileView(BaseModel):

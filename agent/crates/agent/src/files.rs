@@ -286,7 +286,7 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     setresuid(uid, uid, uid)?;
     prctl::set_dumpable(false)?;
     umask(Mode::from_bits_truncate(0o077));
-    confine(&home)?;
+    confine([(&home, ACCOUNT_FILE_ACCESS)])?;
     let memory_limit = 192 * 1024 * 1024;
     setrlimit(Resource::RLIMIT_AS, memory_limit, memory_limit)?;
 
@@ -384,25 +384,34 @@ fn worker_id(value: Option<String>) -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("invalid hosting account identity"))
 }
 
-fn confine(home: &File) -> Result<(), Box<dyn std::error::Error>> {
-    // ABI 2 is available on the Debian 12 kernel. No operation opens an existing
-    // file with O_TRUNC, which Landlock started mediating in ABI 3.
-    let allowed = AccessFs::ReadFile
-        | AccessFs::ReadDir
-        | AccessFs::WriteFile
-        | AccessFs::RemoveFile
-        | AccessFs::RemoveDir
-        | AccessFs::MakeReg
-        | AccessFs::MakeDir
-        | AccessFs::Refer;
-    let status = Ruleset::default()
+pub(crate) const ACCOUNT_FILE_READ: landlock::BitFlags<AccessFs> =
+    landlock::make_bitflags!(AccessFs::{ReadFile | ReadDir});
+pub(crate) const ACCOUNT_FILE_ACCESS: landlock::BitFlags<AccessFs> =
+    ACCOUNT_FILE_READ.union_c(landlock::make_bitflags!(
+        AccessFs::{WriteFile | RemoveFile | RemoveDir | MakeReg | MakeDir | Refer}
+    ));
+
+pub(crate) fn confine<'a>(
+    directories: impl IntoIterator<Item = (&'a File, landlock::BitFlags<AccessFs>)>,
+) -> io::Result<()> {
+    // ABI 2 is available on Debian 12. These workers use atomic replacement
+    // instead of opening existing files with O_TRUNC (mediated from ABI 3).
+    let mut rules = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(AccessFs::from_all(ABI::V2))?
-        .create()?
-        .add_rule(PathBeneath::new(home, allowed))?
-        .restrict_self()?;
+        .handle_access(AccessFs::from_all(ABI::V2))
+        .map_err(io::Error::other)?
+        .create()
+        .map_err(io::Error::other)?;
+    for (directory, allowed) in directories {
+        rules = rules
+            .add_rule(PathBeneath::new(directory, allowed))
+            .map_err(io::Error::other)?;
+    }
+    let status = rules.restrict_self().map_err(io::Error::other)?;
     if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
-        return Err(io::Error::other("Landlock did not enforce account confinement").into());
+        return Err(io::Error::other(
+            "Landlock did not enforce account confinement",
+        ));
     }
     Ok(())
 }

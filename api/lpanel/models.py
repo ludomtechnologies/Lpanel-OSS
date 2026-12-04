@@ -581,3 +581,31 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+
+class AccountBackup(Base):
+    __tablename__ = "account_backups"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    # Keep this identifier after account deletion so retention can remove the archive.
+    account_id: Mapped[int] = mapped_column(index=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"), unique=True)
+    size_bytes: Mapped[int | None]
+    databases: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
+    remote_status: Mapped[str]
+    removing: Mapped[bool] = mapped_column(server_default="0")
+
+
+class AccountBackupSchedule(Base):
+    __tablename__ = "account_backup_schedules"
+    __table_args__ = (
+        CheckConstraint("frequency IN ('disabled', 'daily', 'weekly')"),
+        CheckConstraint("keep BETWEEN 1 AND 30"),
+    )
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    frequency: Mapped[str]
+    keep: Mapped[int]
+    next_run_at: Mapped[datetime | None] = mapped_column(index=True)

@@ -15,6 +15,7 @@ const icons = {
   'site-tools': Settings2,
   guard: ShieldCheck,
   mail: Mail,
+  backups: Database,
   profile: UserRound,
   upgrade: ArrowUpCircle,
 }
