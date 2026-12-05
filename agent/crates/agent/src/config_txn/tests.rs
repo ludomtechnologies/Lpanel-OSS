@@ -22,6 +22,44 @@ use std::sync::{
 };
 
 #[tokio::test]
+async fn the_standalone_saved_vhost_validator_checks_the_base_config_without_waf() {
+    struct SavedVhostValidator;
+
+    impl CommandRunner for SavedVhostValidator {
+        fn run<'a>(
+            &'a self,
+            command: &'a Command,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(command.program, "/usr/sbin/nginx");
+                assert_eq!(command.args[..2], ["-t", "-c"]);
+                let candidate = fs::read_to_string(&command.args[2])?;
+                assert!(!candidate.contains("modules-enabled"));
+                assert!(!candidate.contains("waf-enabled"));
+                assert!(candidate.contains("include fastcgi.conf;"));
+                assert!(candidate.contains("server_name example.com;"));
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let contents = b"server {
+    server_name example.com;
+    include /etc/nginx/lpanel/waf-enabled/fixture/server.con[f];
+    include fastcgi.conf;
+}
+";
+    check_disabled_vhost(&fixture.fs, &SavedVhostValidator, contents, deadline())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn startup_restores_tool_links_after_interruption_between_switches() {
     for initial in [None, Some("2.1.0")] {
         let fixture = Fixture::new();

@@ -630,13 +630,17 @@ pub(crate) async fn recover(fs: &FsRoot, runner: &dyn CommandRunner) -> Result<(
         journal.persist(fs)?;
     }
     restore_defaults(fs, &mut journal)?;
-    let host = PhpHost { fs, runner };
+    let host = PhpHost {
+        fs,
+        runner,
+        package_unit: None,
+    };
     if let Some(server) = journal.server.take() {
-        server.rollback(&host, deadline).await?;
+        server.restore(&host, deadline).await?;
         journal.persist(fs)?;
     }
     if let Some(common) = journal.common.take() {
-        common.rollback(&host, deadline).await?;
+        common.restore(&host, deadline).await?;
         journal.persist(fs)?;
     }
     // Package rollback can regenerate this file as well.
@@ -934,6 +938,7 @@ mod tests {
             let host = PhpHost {
                 fs: &fs,
                 runner: &fixture,
+                package_unit: None,
             };
             let mut journal = journal(&fs);
             journal.persist(&fs).unwrap();
@@ -1006,6 +1011,7 @@ mod tests {
             let host = PhpHost {
                 fs: &fs,
                 runner: &fixture,
+                package_unit: None,
             };
             assert!(matches!(
                 snapshot(
@@ -1057,6 +1063,7 @@ mod tests {
         let host = PhpHost {
             fs: &fs,
             runner: &fixture,
+            package_unit: None,
         };
         let mut journal = journal(&fs);
         fs.on_transaction_write(|path, step| {

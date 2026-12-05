@@ -853,9 +853,9 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
         assert db.get_one(Account, 1).plan_id == new_review["plan_id"]
         assert db.get_one(Account, 2).plan_id == 1
         assert db.scalars(
-            select(AuditLog.action).where(
-                AuditLog.target == f"order:{new_review['id']}"
-            )
+            select(AuditLog.action)
+            .where(AuditLog.target == f"order:{new_review['id']}")
+            .order_by(AuditLog.id)
         ).all() == ["order.upgrade_requested", "order.upgrade_approve"]
     assert (
         browser.get(f"{BASE}/upgrade-options").json()["accounts"][0]["pending_order_id"]
@@ -2708,6 +2708,8 @@ def test_quick_app_update_queues_the_installed_recipe(
     async def call(
         _agent: AgentClient, op: str, params: dict[str, JsonValue]
     ) -> JsonValue:
+        if op == "guard.audit":
+            return {"event": None}
         assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
         if op == "appinstall.list":
             return [

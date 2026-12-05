@@ -1,5 +1,8 @@
 # managed-by: lpanel
 # lpanel-account: {{ user }}
+{% if waf_policy %}
+# lpanel-waf: {{ waf_policy }}
+{% endif %}
 {% if suspended %}
 {{ suspended }}
 {% endif %}
@@ -62,7 +65,7 @@ server {
     server_name {{ domain }}{% for alias in aliases %} {{ alias }}{% endfor %};
 
     access_log {{ access_log }};
-    error_log {{ error_log }};
+    error_log {{ error_log }}{% if waf_active %} crit{% endif %};
 
     server_tokens off;
     add_header X-Content-Type-Options "nosniff" always;
@@ -91,6 +94,9 @@ server {
         # A fixed response body avoids serving a site-managed error page.
         return 503 "WordPress maintenance";
     }
+{% endif %}
+{% if waf_include %}
+    include {{ waf_include }};
 {% endif %}
 {% if tools %}
 {% if tools.protection %}
@@ -128,6 +134,9 @@ server {
 {% endif %}
 
     location ^~ /.well-known/acme-challenge/ {
+{% if waf_acme %}
+        include {{ waf_acme }};
+{% endif %}
         root /var/lib/lpanel-acme;
         default_type text/plain;
         try_files $uri =404;

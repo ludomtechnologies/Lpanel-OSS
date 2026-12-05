@@ -222,7 +222,11 @@ pub(super) async fn recover(
     journal: &Journal,
     report: &mut RecoveryReport,
 ) -> Result<(), ConfigError> {
-    let host = PhpHost { fs, runner };
+    let host = PhpHost {
+        fs,
+        runner,
+        package_unit: None,
+    };
     let result = recover_snapshot(&host, path, journal).await;
     if let Err(error) = result {
         record_service_error(report, RECOVERY_SERVICE, error);

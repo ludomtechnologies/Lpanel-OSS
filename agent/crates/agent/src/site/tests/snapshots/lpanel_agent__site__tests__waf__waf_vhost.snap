@@ -1,0 +1,56 @@
+---
+source: crates/agent/src/site/tests/waf.rs
+expression: published
+---
+# managed-by: lpanel
+# lpanel-account: alice
+# lpanel-waf: {"mode":"detection_only","paranoia_level":3,"exclusions":[920350,941320],"log_id":"00112233445566778899aabbccddeeff"}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com www.example.com;
+
+    access_log /var/log/nginx/domains/example.com.access.log;
+    error_log /var/log/nginx/domains/example.com.error.log crit;
+
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    disable_symlinks on;
+    include /etc/nginx/lpanel/waf-enabled/d04d1170596642f4faa9e6ac3733134f8cfc4532b10120d55de425d53c1a35a2/server-6fccd8390deac6a7028b7c1317bb10c1c466a24f3068efda215067695b5f58ec.con[f];
+
+    location ^~ /.well-known/acme-challenge/ {
+        include /etc/nginx/lpanel/waf-enabled/d04d1170596642f4faa9e6ac3733134f8cfc4532b10120d55de425d53c1a35a2/acme.con[f];
+        root /var/lib/lpanel-acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    root /home/alice/web/example.com/public_html;
+    index index.php index.html;
+
+    location ~ /\. {
+        deny all;
+    }
+
+    include /etc/nginx/lpanel/app-routes/edb6455433ca66ed212481f165ce0f79/*.app;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~* \.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$ {
+        return 404;
+    }
+
+    location ~* \.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$ {
+        return 404;
+    }
+
+    location ~* \.php$ {
+        try_files $uri =404;
+        include fastcgi.conf;
+        fastcgi_pass unix:/run/php/lp-alice.sock;
+    }
+}

@@ -441,6 +441,10 @@ class Site(Base):
     pending_site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
+    waf: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON(none_as_null=True))
+    pending_waf: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True), active_history=True
     )
@@ -832,6 +836,7 @@ class ClientOperationBudget(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (Index("ix_audit_log_action_target", "action", "target"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int | None] = mapped_column(

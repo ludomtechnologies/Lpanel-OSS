@@ -107,6 +107,7 @@ pub(crate) struct Operations {
     pub(crate) resource_usage_admission: Arc<crate::resource_usage::ReportAdmission>,
     service_operations: Arc<Mutex<HashMap<String, ServiceOperation>>>,
     pub(crate) disk_usage: Arc<crate::files::usage::Cache>,
+    pub(crate) guard_alert_slot: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -123,6 +124,27 @@ type Op = for<'a> fn(
 ) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
 
 pub(crate) const OPERATIONS: &[(&str, Op)] = &[
+    ("waf.status", |ops, params, deadline| {
+        Box::pin(crate::modsecurity::status(ops, params, deadline))
+    }),
+    ("waf.enable", |ops, params, deadline| {
+        Box::pin(crate::modsecurity::enable(ops, params, deadline))
+    }),
+    ("site.waf", |ops, params, deadline| {
+        Box::pin(site::waf::inspect(ops, params, deadline, false, |key| {
+            std::env::var(key)
+        }))
+    }),
+    ("site.waf_audit", |ops, params, deadline| {
+        Box::pin(site::waf::inspect(ops, params, deadline, true, |key| {
+            std::env::var(key)
+        }))
+    }),
+    ("site.set_waf", |ops, params, deadline| {
+        Box::pin(site::waf::set(ops, params, deadline, |key| {
+            std::env::var(key)
+        }))
+    }),
     ("system.ping", |_, params, _| {
         Box::pin(async move {
             validate::ping_params(params)?;
@@ -423,6 +445,38 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("guard.upload_pending", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadPending,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.upload_scan", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadScan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.upload_alert_pending", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadAlertPending,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.audit", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Audit,
+            params,
+            deadline,
+        ))
+    }),
     ("guard.list", |ops, params, deadline| {
         Box::pin(guard::dispatch(
             ops,
@@ -712,6 +766,7 @@ impl Operations {
             resource_usage_admission: Arc::default(),
             service_operations: Arc::default(),
             disk_usage: Arc::default(),
+            guard_alert_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

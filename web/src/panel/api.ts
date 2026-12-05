@@ -38,6 +38,15 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async revokeGitDeployKey(site_id: number, repo_id: string, key_id: string, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/sites/{site_id}/git/{repo_id}/keys/{key_id}', { params: { path: { site_id, repo_id, key_id } }, signal }))
     },
+    async waf(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/waf', { params: { path: { id } }, signal }))
+    },
+    async saveWaf(id: number, body: ClientSchema['WafSettings'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/sites/{id}/waf', { params: { path: { id } }, body, signal }))
+    },
+    async wafAudit(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{id}/waf/audit', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
     async dnsZones(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/dns/zones', { signal }))
     },

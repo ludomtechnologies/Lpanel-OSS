@@ -12,7 +12,11 @@ use ring::digest::{SHA256, digest};
 
 use crate::{
     fs_root::FsRoot,
-    site::hosting_tools::{self, Rules},
+    modsecurity,
+    site::{
+        hosting_tools::{self, Rules},
+        waf,
+    },
     system_info::PHP_ROOT,
 };
 
@@ -205,16 +209,27 @@ pub(crate) fn render_vhost_with_tls(
     render_vhost_with_root(fs, user, domain, attachments, suspended, has_tls, &root)
 }
 
+#[derive(Default)]
+pub(crate) struct VhostRules<'a> {
+    pub tools: Option<&'a Rules>,
+    pub waf: Option<&'a validate::waf::Policy>,
+    pub waf_enabled: bool,
+}
+
 pub(crate) fn render_vhost_with_saved_rules(
     fs: &FsRoot,
     user: &str,
     domain: &str,
     attachments: SiteAttachments<'_>,
     suspended: bool,
-    rules: Option<&Rules>,
+    rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
     let tls = hosted_tls(fs, domain)?;
+    let rules = VhostRules {
+        waf_enabled: modsecurity::enabled(fs)?,
+        ..rules
+    };
     render_vhost_with_root_and_rules(user, domain, attachments, suspended, tls, &root, rules)
 }
 
@@ -243,6 +258,11 @@ pub(crate) fn render_vhost_with_root(
     let rules = (!suspended)
         .then(|| hosting_tools::read(fs, user, domain))
         .transpose()?;
+    let policy = if suspended {
+        None
+    } else {
+        waf::read_policy(fs, user, domain)?
+    };
     render_vhost_with_root_and_rules(
         user,
         domain,
@@ -250,7 +270,11 @@ pub(crate) fn render_vhost_with_root(
         suspended,
         has_tls,
         root,
-        rules.as_ref(),
+        VhostRules {
+            tools: rules.as_ref(),
+            waf: policy.as_ref(),
+            waf_enabled: modsecurity::enabled(fs)?,
+        },
     )
 }
 
@@ -261,7 +285,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
     suspended: bool,
     has_tls: bool,
     root: &str,
-    rules: Option<&Rules>,
+    rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     render_hosted_vhost(
         user,
@@ -282,7 +306,13 @@ pub(crate) fn render_wordpress_cutover_vhost(
     marker: &Path,
     (worker_log, generation): (&Path, &str),
 ) -> Result<RenderedConfig, ResponseError> {
-    let rules = hosting_tools::read(fs, &site.user, &site.domain)?;
+    let tools = hosting_tools::read(fs, &site.user, &site.domain)?;
+    let policy = waf::read_policy(fs, &site.user, &site.domain)?;
+    let rules = VhostRules {
+        tools: Some(&tools),
+        waf: policy.as_ref(),
+        waf_enabled: modsecurity::enabled(fs)?,
+    };
     render_hosted_vhost(
         &site.user,
         &site.domain,
@@ -290,7 +320,7 @@ pub(crate) fn render_wordpress_cutover_vhost(
         false,
         true,
         root,
-        (Some(&rules), Some((marker, worker_log, generation))),
+        (rules, Some((marker, worker_log, generation))),
     )
 }
 
@@ -301,7 +331,7 @@ fn render_hosted_vhost(
     suspended: bool,
     has_tls: bool,
     root: &str,
-    (rules, wordpress_gate): (Option<&Rules>, Option<(&Path, &Path, &str)>),
+    (rules, wordpress_gate): (VhostRules<'_>, Option<(&Path, &Path, &str)>),
 ) -> Result<RenderedConfig, ResponseError> {
     let api_proxy_socket =
         env::var("LPANEL_API_PROXY_SOCKET").unwrap_or_else(|_| "/run/lpanel-api/proxy.sock".into());
@@ -316,6 +346,18 @@ fn render_hosted_vhost(
         return Err(render_error("invalid API proxy socket for hosted HTTPS"));
     }
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
+    let policy = rules.waf.filter(|_| !suspended);
+    let active_policy = policy.filter(|policy| policy.mode != validate::waf::Mode::Off);
+    let (waf_include, waf_acme) = match active_policy {
+        Some(policy) => {
+            let (server, acme) = waf::nginx_includes(user, domain, policy);
+            (Some(server), Some(acme))
+        }
+        None => (
+            (rules.waf_enabled || policy.is_some()).then(|| waf::OFF_INCLUDE.to_owned()),
+            None,
+        ),
+    };
     let context = context! {
         user => user,
         suspended => suspended.then_some(SUSPENDED_MARKER),
@@ -329,7 +371,13 @@ fn render_hosted_vhost(
         // The recipe's public entrypoint is preserved across vhost renders.
         front_controller => root.ends_with("/public"),
         socket => php_socket(user),
-        tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
+        tools => rules.tools.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
+        waf_policy => policy.map(serde_json::to_string).transpose().map_err(|error| {
+            ResponseError::new(ErrorCode::Internal, format!("cannot render WAF policy: {error}"))
+        })?,
+        waf_include => waf_include,
+        waf_acme => waf_acme,
+        waf_active => active_policy.is_some(),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
         wordpress_gate => wordpress_gate.map(|(path, _, _)| path.display().to_string()),
         wordpress_worker_log => wordpress_gate.map(|(_, path, _)| path.display().to_string()),

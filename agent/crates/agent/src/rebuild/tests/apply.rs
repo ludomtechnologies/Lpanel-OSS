@@ -809,6 +809,61 @@ async fn rebuilding_only_a_saved_vhost_does_not_apply_nginx() {
     assert!(fixture.fs.journals().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn rebuild_validates_and_recreates_a_missing_saved_waf_vhost_without_runtime_storage() {
+    struct AuditValidator;
+
+    impl CommandRunner for AuditValidator {
+        fn run<'a>(
+            &'a self,
+            command: &'a Command,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(command.program, "/usr/sbin/nginx");
+                assert_eq!(command.args[..2], ["-t", "-c"]);
+                let config = Path::new(&command.args[2]);
+                let candidate = fs::read_to_string(config)?;
+                assert!(candidate.contains("# lpanel-waf: "));
+                assert!(!candidate.contains("/etc/nginx/lpanel/waf-enabled/"));
+                assert!(!candidate.contains("modsecurity"));
+                Ok(output(0))
+            })
+        }
+    }
+
+    let fixture = Fixture::new(true);
+    crate::modsecurity::enable_fixture(&fixture.fs);
+    fixture.seed_current_configs(true);
+    fs::remove_file(fixture.path(SAVED_VHOST)).unwrap();
+    let live = fs::read(fixture.path(VHOST)).unwrap();
+    fixture
+        .fs
+        .private_directory(Path::new("/var/lib/lpanel/backups"))
+        .unwrap();
+    let ops = Operations::new(
+        fixture.fs.clone(),
+        Arc::new(AuditValidator),
+        RecoveryHealth::default(),
+    );
+    let mut input = desired(true);
+    input["dry_run"] = json!(false);
+    input["sites"][0]["waf"] = json!({
+        "mode": "on",
+        "paranoia_level": 1,
+        "exclusions": [],
+        "log_id": "00112233445566778899aabbccddeeff",
+    });
+
+    let result = run(&ops, &input).await.unwrap();
+    assert_eq!(result["create"], json!([SAVED_VHOST]));
+    let saved = fs::read_to_string(fixture.path(SAVED_VHOST)).unwrap();
+    assert!(saved.contains("include /etc/nginx/lpanel/waf-enabled/"));
+    assert!(!saved.contains("SecAuditLogStorageDir"));
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), live);
+    assert!(!fixture.path(crate::modsecurity::audit::AUDIT_DIR).exists());
+    assert!(fixture.fs.journals().unwrap().is_empty());
+}
+
 fn assert_restored(fixture: &Fixture, runner: &Runner, pool: &[u8], probe: &[u8]) {
     assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), MANAGED_MARKER);
     assert_eq!(fs::read(fixture.path(STALE_VHOST)).unwrap(), MANAGED_MARKER);

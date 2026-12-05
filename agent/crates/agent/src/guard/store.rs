@@ -1,15 +1,16 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read},
     num::NonZeroU64,
+    ops::Bound::{Excluded, Included, Unbounded},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use lpanel_proto::validate::{GuardListKind, GuardSeverity, guard_id};
+use lpanel_proto::validate::{GuardListKind, GuardSeverity, account_name, guard_id};
 use nix::{
     errno::Errno,
     fcntl::{AtFlags, OFlag, openat},
@@ -17,7 +18,7 @@ use nix::{
         stat::{Mode, fchmod, fstatat, mkdirat},
         statvfs::fstatvfs,
     },
-    unistd::{Gid, Uid, fchown, getegid, geteuid},
+    unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{RenameFlags, renameat_with};
@@ -35,6 +36,8 @@ use super::{
 
 pub(super) const ROOT: &str = "/home/.lpanel-guard";
 const INCARNATIONS: &str = "/var/lib/lpanel-agent/guard-incarnations";
+const QUARANTINE_AUDIT: &str = "/var/lib/lpanel-agent/guard-quarantine-audit";
+pub(super) const MAX_ACCOUNT_AUDITS: usize = 64;
 pub(super) const MAX_RECORDS: usize = 512;
 const MAX_ALLOW: usize = 128;
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -173,6 +176,233 @@ pub(super) struct Store<'a> {
     dir: File,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuarantineAudit {
+    pub(super) id: String,
+    pub(super) user: String,
+    account_id: NonZeroU64,
+    incarnation: String,
+    path: String,
+    severity: GuardSeverity,
+}
+
+impl QuarantineAudit {
+    fn scope(&self) -> PathBuf {
+        account_scope(&self.user, self.account_id, &self.incarnation)
+    }
+}
+
+fn account_scope(user: &str, account_id: NonZeroU64, incarnation: &str) -> PathBuf {
+    Path::new(ROOT).join(format!("{user}-{account_id}-{incarnation}"))
+}
+
+pub(super) struct AuditQueue<'a> {
+    store: Store<'a>,
+}
+
+impl<'a> AuditQueue<'a> {
+    pub(super) fn open(fs: &'a FsRoot) -> io::Result<Self> {
+        let path = PathBuf::from(QUARANTINE_AUDIT);
+        Ok(Self {
+            store: Store {
+                fs,
+                dir: fs.private_directory(&path)?,
+                path,
+            },
+        })
+    }
+
+    fn account(&self, user: &str) -> io::Result<Option<Self>> {
+        let path = self.store.path.join(user);
+        match self.store.fs.trusted_directory(&path) {
+            Ok(dir) => Ok(Some(Self {
+                store: Store {
+                    fs: self.store.fs,
+                    path,
+                    dir,
+                },
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    // All captures and acknowledgments for a username share its lifecycle lock.
+    fn reserve(&self, user: &str) -> io::Result<Self> {
+        let store = Store::open(self.store.fs, self.store.path.join(user))?;
+        if store.ids()?.len() >= MAX_ACCOUNT_AUDITS {
+            return Err(io::Error::other(
+                "Guard account quarantine audit queue is full",
+            ));
+        }
+        Ok(Self { store })
+    }
+
+    fn record(&self, store: &Store<'_>, finding: &Finding) -> io::Result<()> {
+        if self.read(&finding.id)?.is_some() {
+            return Err(io::Error::other("Guard quarantine audit ID already exists"));
+        }
+        let (user, account_id, incarnation) = store.audit_identity()?;
+        let event = QuarantineAudit {
+            id: finding.id.clone(),
+            user: user.to_owned(),
+            account_id,
+            incarnation: incarnation.to_owned(),
+            path: files::display_path(user, &finding.relative),
+            severity: finding.severity,
+        };
+        self.store
+            .write_json(&self.store.record_path(&event.id, "json"), &event)
+    }
+
+    fn read(&self, id: &str) -> io::Result<Option<QuarantineAudit>> {
+        match self
+            .store
+            .read_json::<QuarantineAudit>(&self.store.record_path(id, "json"))
+        {
+            Ok(event) => {
+                if event.id != id
+                    || !guard_id(&event.incarnation)
+                    || account_name(&event.user).is_err()
+                {
+                    return Err(io::Error::other("Invalid Guard quarantine audit event"));
+                }
+                Ok(Some(event))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn pending(&self, last: &mut String) -> io::Result<Option<QuarantineAudit>> {
+        let mut accounts = BTreeMap::<String, Option<QuarantineAudit>>::new();
+        for entry in fs::read_dir(directory_path(&self.store.dir))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if account_name(&name).is_ok() && entry.file_type()?.is_dir() {
+                accounts.entry(name).or_default();
+            } else if let Some(id) = name.strip_suffix(".json").filter(|id| guard_id(id))
+                && let Some(event) = self.read(id)?
+            {
+                // Earlier releases stored all receipts at the root. Include
+                // their oldest receipt per username in the same rotation.
+                let oldest = accounts.entry(event.user.clone()).or_default();
+                if oldest
+                    .as_ref()
+                    .is_none_or(|previous| event.id < previous.id)
+                {
+                    *oldest = Some(event);
+                }
+            }
+        }
+        let ordered = accounts
+            .range::<String, _>((Excluded(&*last), Unbounded))
+            .chain(accounts.range::<String, _>((Unbounded, Included(&*last))));
+        for (user, legacy) in ordered {
+            last.clone_from(user);
+            if let Some(event) = legacy {
+                return Ok(Some(event.clone()));
+            }
+            if let Some(queue) = self.account(user)?
+                && let Some(event) = queue.oldest()?
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    fn oldest(&self) -> io::Result<Option<QuarantineAudit>> {
+        for id in self.store.ids()?.iter().rev() {
+            if let Some(event) = self.read(id)? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn receipt(
+        &self,
+        id: &str,
+        user: Option<&str>,
+    ) -> io::Result<Option<(Self, QuarantineAudit)>> {
+        if let Some(user) = user
+            && let Some(queue) = self.account(user)?
+            && let Some(event) = queue.read(id)?
+            && event.user == user
+        {
+            return Ok(Some((queue, event)));
+        }
+        if let Some(event) = self.read(id)?
+            && user.is_none_or(|user| event.user == user)
+        {
+            return Ok(Some((
+                Self {
+                    store: Store {
+                        fs: self.store.fs,
+                        path: self.store.path.clone(),
+                        dir: self.store.dir.try_clone()?,
+                    },
+                },
+                event,
+            )));
+        }
+        // Older callers can acknowledge by ID alone. Current callers supply
+        // the username and go directly to the matching queue.
+        if user.is_none() {
+            for entry in fs::read_dir(directory_path(&self.store.dir))? {
+                let entry = entry?;
+                if let Ok(user) = entry.file_name().into_string()
+                    && account_name(&user).is_ok()
+                    && entry.file_type()?.is_dir()
+                    && let Some(queue) = self.account(&user)?
+                    && let Some(event) = queue.read(id)?
+                    && event.user == user
+                {
+                    return Ok(Some((queue, event)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // The caller holds the account lifecycle lock. Finish an interrupted
+    // commit before removing the audit record that also serves as its decision.
+    pub(super) fn acknowledge(&self, event: &QuarantineAudit, queue: &Self) -> io::Result<()> {
+        // Another acknowledgment may have removed the decision before this
+        // caller acquired the lifecycle lock.
+        if queue.read(&event.id)?.is_none() {
+            return Ok(());
+        }
+        let store = Store::open(self.store.fs, event.scope())?;
+        match store.read(&event.id) {
+            Ok(mut finding) if finding.status == Status::Conflict => {
+                queue.store.dir.sync_all()?;
+                store.finish_capture(&mut finding)?;
+            }
+            Ok(_) => queue.store.dir.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        queue.store.remove(&event.id, "json")?;
+        if queue.store.path != self.store.path {
+            match unlinkat(
+                &self.store.dir,
+                event.user.as_str(),
+                UnlinkatFlags::RemoveDir,
+            ) {
+                Ok(()) => self.store.dir.sync_all()?,
+                Err(Errno::ENOTEMPTY | Errno::ENOENT) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn forget_account(fs: &FsRoot, user: &str) -> io::Result<()> {
     match fs.remove_file(&Path::new(INCARNATIONS).join(user)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -189,12 +419,33 @@ struct Incarnation {
 }
 
 impl<'a> Store<'a> {
+    fn audit_identity(&self) -> io::Result<(&str, NonZeroU64, &str)> {
+        let mut scope = self
+            .path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .split('-');
+        let (Some(user), Some(id), Some(incarnation), None) =
+            (scope.next(), scope.next(), scope.next(), scope.next())
+        else {
+            return Err(io::Error::other("Invalid Guard account scope"));
+        };
+        account_name(user).map_err(|error| io::Error::other(error.message))?;
+        Ok((user, id.parse().map_err(io::Error::other)?, incarnation))
+    }
+
     pub(super) fn account(
         fs: &'a FsRoot,
         user: &str,
         account_id: NonZeroU64,
         home: &File,
     ) -> io::Result<Self> {
+        let id = Self::incarnation(fs, user, home)?;
+        Self::for_incarnation(fs, user, account_id, &id)
+    }
+
+    pub(super) fn incarnation(fs: &FsRoot, user: &str, home: &File) -> io::Result<String> {
         fs.durable_private_directory(Path::new(INCARNATIONS))?;
         let marker = Path::new(INCARNATIONS).join(user);
         let metadata = home.metadata()?;
@@ -212,7 +463,7 @@ impl<'a> Store<'a> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let id = match incarnation {
+        Ok(match incarnation {
             Some(value) => value.id,
             None => {
                 let value = Incarnation {
@@ -223,13 +474,18 @@ impl<'a> Store<'a> {
                 fs.write_atomic(&marker, &serde_json::to_vec(&value)?, 0o600, agent_owner())?;
                 value.id
             }
-        };
+        })
+    }
+
+    pub(super) fn for_incarnation(
+        fs: &'a FsRoot,
+        user: &str,
+        account_id: NonZeroU64,
+        id: &str,
+    ) -> io::Result<Self> {
         // A database rollback can rewind the panel's ID sequence independently
         // of the filesystem. Keep the store scoped to the real Unix home.
-        Self::open(
-            fs,
-            Path::new(ROOT).join(format!("{user}-{account_id}-{id}")),
-        )
+        Self::open(fs, account_scope(user, account_id, id))
     }
 
     #[cfg(test)]
@@ -335,7 +591,11 @@ impl<'a> Store<'a> {
         } else {
             Vec::new()
         };
-        Ok(json!({ "items": items, "next_before": next_before, "allow_list": exceptions }))
+        Ok(json!({
+            "items": items,
+            "next_before": next_before,
+            "allow_list": exceptions,
+        }))
     }
 
     pub(super) fn exceptions(&self) -> io::Result<Vec<Allow>> {
@@ -533,12 +793,23 @@ impl<'a> Store<'a> {
         home: &File,
         finding: &mut Finding,
         bytes: &[u8],
+        automatic: bool,
         deadline: Instant,
     ) -> io::Result<()> {
         files::check_deadline(deadline)?;
         let (parent, name) = files::parent(home, finding.relative_path())?;
         files::ensure_writable_parent(&parent, finding.file.uid)?;
-        files::capture_preflight(&parent, &name, finding.file, deadline)?;
+        let lease = files::capture_preflight(&parent, &name, finding.file, deadline)?;
+        let audit = if automatic {
+            let (user, _, _) = self.audit_identity()?;
+            let root = AuditQueue::open(self.fs)?;
+            if root.read(&finding.id)?.is_some() {
+                return Err(io::Error::other("Guard quarantine audit ID already exists"));
+            }
+            Some(root.reserve(user)?)
+        } else {
+            None
+        };
         finding.source_parent = Some(files::identity(&parent)?);
         self.fs.write_atomic(
             self.record_path(&finding.id, "payload"),
@@ -547,18 +818,44 @@ impl<'a> Store<'a> {
             agent_owner(),
         )?;
         finding.acl_verified = false;
-        self.transition(finding, Status::Capturing)?;
+        // Conflict is a rollback decision understood by the previous release.
+        // Automatic capture overrides it only after the audit record is durable.
+        self.transition(
+            finding,
+            if automatic {
+                Status::Conflict
+            } else {
+                Status::Capturing
+            },
+        )?;
         let captured = format!("{}.captured", finding.id);
-        let moved = renameat_with(
-            &parent,
-            name.as_os_str(),
-            &self.dir,
-            captured.as_str(),
-            RenameFlags::NOREPLACE,
-        );
+        let moved = lease.check().and_then(|()| {
+            files::check_deadline(deadline)?;
+            Ok(renameat_with(
+                &parent,
+                name.as_os_str(),
+                &self.dir,
+                captured.as_str(),
+                RenameFlags::NOREPLACE,
+            )?)
+        });
         parent.sync_all()?;
         self.dir.sync_all()?;
-        self.recover_capture(finding, Some((&parent, &name)), deadline)?;
+        if let Err(error) = self.recover_capture(
+            finding,
+            Some((&parent, &name)),
+            Some(&lease),
+            audit.as_ref(),
+            deadline,
+        ) {
+            if finding.status == Status::Conflict
+                && let Some(audit) = &audit
+                && matches!(audit.read(&finding.id), Ok(None))
+            {
+                self.rollback_capture(finding, Some((&parent, &name)))?;
+            }
+            return Err(error);
+        }
         moved?;
         if finding.status != Status::Quarantined {
             return Err(io::Error::new(
@@ -573,6 +870,8 @@ impl<'a> Store<'a> {
         &self,
         finding: &mut Finding,
         source: Option<(&File, &OsStr)>,
+        lease: Option<&files::CaptureLease>,
+        audit: Option<&AuditQueue<'_>>,
         deadline: Instant,
     ) -> io::Result<()> {
         let captured = format!("{}.captured", finding.id);
@@ -585,25 +884,38 @@ impl<'a> Store<'a> {
             Ok(_) => (),
         }
 
-        let verified =
-            files::capture_snapshot(&self.dir, OsStr::new(&captured), finding.file.uid, deadline)
-                .is_ok_and(|(file, bytes)| {
-                    file.matches_after_rename(finding.file)
-                        && files::sha256(&bytes) == finding.sha256
-                });
-        if verified && let Some((parent, _)) = source {
-            parent.sync_all()?;
-            self.dir.sync_all()?;
-            // Publish the decision before dropping the original inode. Requests
-            // and retries use the independent, root-owned, non-executable copy.
-            finding.acl_verified = true;
-            self.transition(finding, Status::Quarantined)?;
-            return self.remove(&finding.id, "captured");
+        if let (Some((parent, _)), Some(lease)) = (source, lease) {
+            let verified = files::capture_snapshot(
+                &self.dir,
+                OsStr::new(&captured),
+                finding.file.uid,
+                deadline,
+            )
+            .is_ok_and(|(file, bytes)| {
+                file.matches_after_rename(finding.file) && files::sha256(&bytes) == finding.sha256
+            });
+            if verified {
+                parent.sync_all()?;
+                self.dir.sync_all()?;
+                if lease.check().is_ok() && files::check_deadline(deadline).is_ok() {
+                    if let Some(audit) = audit {
+                        audit.record(self, finding)?;
+                    }
+                    return self.finish_capture(finding);
+                }
+            }
         }
         // Persist the rollback decision before touching either directory entry.
         // A later retry must return this inode even if it then passes verification.
         self.transition(finding, Status::Conflict)?;
         self.rollback_capture(finding, source)
+    }
+
+    fn finish_capture(&self, finding: &mut Finding) -> io::Result<()> {
+        // Publish the decision before discarding the original inode.
+        finding.acl_verified = true;
+        self.transition(finding, Status::Quarantined)?;
+        self.remove(&finding.id, "captured")
     }
 
     fn rollback_capture(
@@ -772,8 +1084,24 @@ impl<'a> Store<'a> {
                     .as_ref()
                     .map(|(parent, name)| (parent, name.as_os_str()));
                 if finding.status == Status::Capturing {
-                    self.recover_capture(finding, source, deadline)
+                    let captured = format!("{}.captured", finding.id);
+                    let name = OsStr::new(&captured);
+                    let lease = files::fingerprint(&self.dir, name)
+                        .ok()
+                        .filter(|file| file.matches_after_rename(finding.file))
+                        .and_then(|file| {
+                            files::capture_preflight(&self.dir, name, file, deadline).ok()
+                        });
+                    self.recover_capture(finding, source, lease.as_ref(), None, deadline)
                 } else {
+                    let audit = AuditQueue::open(self.fs)?;
+                    let (user, _, _) = self.audit_identity()?;
+                    if let Some((queue, event)) = audit.receipt(&finding.id, Some(user))?
+                        && event.scope() == self.path
+                    {
+                        queue.store.dir.sync_all()?;
+                        return self.finish_capture(finding);
+                    }
                     self.rollback_capture(finding, source)
                 }
             }

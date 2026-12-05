@@ -32,6 +32,7 @@ mod tests;
 
 pub(crate) mod hosting_tools;
 pub(crate) mod ssl;
+pub(crate) mod waf;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_MARKER: &str = "# lpanel-create-request: ";
@@ -102,6 +103,9 @@ pub(crate) fn stage_suspension(
         pool_changed = stage_pool_suspension(fs, txn, user, false, !changes.is_empty())?;
     }
     if !changes.is_empty() {
+        if !suspended && crate::modsecurity::enabled(fs)? {
+            crate::modsecurity::require_audit_storage(txn);
+        }
         test_nginx(txn);
         // Replace workers holding open connections to the old vhosts.
         txn.reload_for(nginx_command("restart"), &changes)

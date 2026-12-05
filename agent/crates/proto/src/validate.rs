@@ -19,6 +19,7 @@ pub mod files;
 mod firewall;
 pub mod git;
 pub mod hosting_tools;
+pub mod waf;
 pub use firewall::*;
 mod mail;
 pub use mail::*;
@@ -96,6 +97,8 @@ pub struct RebuildSite {
     pub protected_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_tools: Option<hosting_tools::SiteRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf: Option<waf::Policy>,
 }
 
 pub enum RebuildInput<'a> {
@@ -191,6 +194,9 @@ fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseEr
     let sites: Vec<RebuildSite> = rebuild_entries(params, "sites")?;
     for site in &sites {
         hosting_tools::rebuild_protected_paths(&site.protected_paths)?;
+        if let Some(policy) = &site.waf {
+            policy.validate()?;
+        }
     }
     Ok(RebuildState {
         accounts: rebuild_entries(params, "accounts")?,
@@ -1164,6 +1170,10 @@ pub enum GuardListKind {
 #[derive(Clone, Copy)]
 pub enum GuardAction {
     Scan,
+    UploadPending,
+    UploadAlertPending,
+    UploadScan,
+    Audit,
     List,
     Quarantine,
     Restore,
@@ -1184,10 +1194,26 @@ pub enum GuardParams {
         start: bool,
         quarantine: Vec<GuardSeverity>,
     },
+    UploadPending {
+        enabled: bool,
+    },
+    UploadAlertPending {},
+    UploadScan {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        incarnation: String,
+        quarantine: Vec<GuardSeverity>,
+        ack: Option<String>,
+    },
+    Audit {
+        ack: Option<String>,
+        user: Option<String>,
+    },
     List {
         user: String,
         account_id: std::num::NonZeroU64,
         before: Option<String>,
+        incarnation: Option<String>,
     },
     Quarantine {
         user: String,
@@ -1235,6 +1261,10 @@ pub fn guard_params(
     }
     let action = match action {
         GuardAction::Scan => "scan",
+        GuardAction::UploadPending => "upload_pending",
+        GuardAction::UploadAlertPending => "upload_alert_pending",
+        GuardAction::UploadScan => "upload_scan",
+        GuardAction::Audit => "audit",
         GuardAction::List => "list",
         GuardAction::Quarantine => "quarantine",
         GuardAction::Restore => "restore",
@@ -1260,7 +1290,43 @@ pub fn guard_params(
             }
             (user, None)
         }
-        GuardParams::List { user, before, .. } => (user, before.as_deref()),
+        GuardParams::UploadPending { .. } | GuardParams::UploadAlertPending {} => {
+            return Ok(decoded);
+        }
+        GuardParams::Audit { ack, user } => {
+            return if ack.as_deref().is_none_or(guard_id)
+                && user
+                    .as_deref()
+                    .is_none_or(|user| ack.is_some() && account_name(user).is_ok())
+            {
+                Ok(decoded)
+            } else {
+                Err(invalid("invalid Guard audit ID"))
+            };
+        }
+        GuardParams::UploadScan {
+            user,
+            incarnation,
+            quarantine,
+            ack,
+            ..
+        } => {
+            if quarantine.len() > 3 || !guard_id(incarnation) {
+                return Err(invalid("invalid Guard scan policy or home incarnation"));
+            }
+            (user, ack.as_deref())
+        }
+        GuardParams::List {
+            user,
+            before,
+            incarnation,
+            ..
+        } => {
+            if !incarnation.as_deref().is_none_or(guard_id) {
+                return Err(invalid("invalid Guard home incarnation"));
+            }
+            (user, before.as_deref())
+        }
         GuardParams::Quarantine { user, id, .. }
         | GuardParams::Restore { user, id, .. }
         | GuardParams::Recover { user, id, .. }

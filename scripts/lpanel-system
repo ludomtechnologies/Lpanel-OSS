@@ -2054,7 +2054,7 @@ cmd_remove_vhosts() (
   local mode="${1:-}" conf target state active=0 committed=0 keep_default=0
   local stage generation runtime_created=0
   local sites="$NGINX_DIR/lpanel-sites.conf" default="$NGINX_DIR/lpanel-00-default.conf"
-  local hosted="${NGINX_PROBE_CONFIG%/*}/sites"
+  local hosted="${NGINX_PROBE_CONFIG%/*}/sites" waf_link="${NGINX_PROBE_CONFIG%/*}/waf-enabled"
   local probe="$NGINX_DIR/lpanel-uninstall-probe.conf" socket="$NGINX_PROBE_DIR/probe.sock"
   local files=() targets=()
   [[ -z "$mode" || "$mode" == --purge ]] || die "unknown removal option: $mode"
@@ -2062,7 +2062,13 @@ cmd_remove_vhosts() (
   for conf in "${NGINX_SYSTEM_VHOSTS[@]}"; do
     files+=("$NGINX_DIR/$conf.conf")
   done
-  files+=("$NGINX_PROBE_CONFIG")
+  if [[ -e "$waf_link" || -L "$waf_link" ]]; then
+    [[ -L "$waf_link" && "$(readlink -- "$waf_link")" == /run/lpanel-waf/sites ]] ||
+      die "unexpected WAF include link: $waf_link"
+  fi
+  # Journal the link with the vhosts. A restart after removal sees empty
+  # optional globs, and rollback restores the link along with the other files.
+  files+=("$NGINX_PROBE_CONFIG" "$waf_link")
   if [[ "$mode" == --purge ]]; then
     for conf in "$hosted/"*.{conf,off}; do
       if [[ -e "$conf" || -L "$conf" ]]; then

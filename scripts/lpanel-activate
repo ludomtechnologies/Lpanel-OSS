@@ -33,6 +33,8 @@ SYSTEMD_RUNTIME_DIR=/run/systemd/system
 PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
 DNS_DIRECTORY=/etc/powerdns/lpanel
+WAF_DIRECTORY=/etc/nginx/lpanel
+WAF_AUDIT_DIRECTORY=/run/lpanel-waf/sites
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
 FTP_BIND_DROPIN=50-lpanel-ftp-bind.conf
 FTP_TENANT_SLICES=(system.slice user.slice lpanel.slice)
@@ -185,6 +187,30 @@ with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
     ):
         sys.exit(1)
 PYSPAM
+}
+
+supports_waf_audit() {
+  [[ -n "$1" ]] && grep -Fxq '# lpanel-waf-audit-optional-include-v1' \
+    "$1/packaging/systemd/panel/lpanel-waf-audit.service" 2>/dev/null
+}
+
+retire_waf_link() {
+  local link="$WAF_DIRECTORY/waf-enabled"
+  [[ -e "$link" || -L "$link" ]] || return 0
+  [[ -L "$link" && "$(readlink -- "$link")" == "$WAF_AUDIT_DIRECTORY" ]] || return 1
+  # Record the original link before the first live write. The optional globs
+  # in the hosted vhosts immediately stop matching, even with mounted storage.
+  ln -sT -- "$WAF_AUDIT_DIRECTORY" "$unit_backup/waf-enabled" &&
+    rm -- "$link" && sync -- "$WAF_DIRECTORY"
+}
+
+restore_waf_link() {
+  local link="$WAF_DIRECTORY/waf-enabled"
+  [[ -L "$unit_backup/waf-enabled" ]] || return 0
+  if [[ ! -L "$link" ]]; then
+    ln -sT -- "$WAF_AUDIT_DIRECTORY" "$link" || return 1
+  fi
+  [[ "$(readlink -- "$link")" == "$WAF_AUDIT_DIRECTORY" ]] && sync -- "$WAF_DIRECTORY"
 }
 
 mail_db_empty() {
@@ -871,10 +897,14 @@ restore_compatibility_dropin() {
 }
 
 install_nginx_probe_unit() {
-  local release="$1" directory="${NGINX_PROBE_UNIT%/*}" work
+  local release="$1" target="$2" directory="${NGINX_PROBE_UNIT%/*}" work strip_waf=0
+  if ! supports_waf_audit "$target"; then strip_waf=1; fi
   local source="$release/packaging/systemd/panel/nginx.service.d/${NGINX_PROBE_UNIT##*/}"
   if [[ -f "$source" ]]; then
-    if cmp -s "$source" "$NGINX_PROBE_UNIT"; then return 0; fi
+    if cmp -s "$source" "$NGINX_PROBE_UNIT" &&
+       { [[ $strip_waf -eq 0 ]] || ! grep -q '^[[:alpha:]]*=lpanel-waf-audit\.service$' "$source"; }; then
+      return 0
+    fi
   elif ! grep -Fxq 'ExecStartPre=/usr/local/sbin/lpanel-system recover-nginx --boot' "$NGINX_PROBE_UNIT" 2>/dev/null; then
     return 0
   fi
@@ -889,10 +919,15 @@ install_nginx_probe_unit() {
   fi
   nginx_unit_backup="$work"
   if [[ -f "$source" ]]; then
-    install -m 0644 -- "$source" "$work/next" || return 1
+    if [[ $strip_waf -eq 1 ]]; then
+      sed '/^\(Requires\|Wants\|After\)=lpanel-waf-audit\.service$/d' "$source" >"$work/next" &&
+        chmod 0644 "$work/next" || return 1
+    else
+      install -m 0644 -- "$source" "$work/next" || return 1
+    fi
   else
     # A release predating recovery still uses the probe runtime settings.
-    sed '/^\[Unit\]/d; /^RequiresMountsFor=/d; /^# Recover before /d; /^ExecStartPre=/d' \
+    sed '/^\[Unit\]/d; /^RequiresMountsFor=/d; /^\(Requires\|Wants\|After\)=lpanel-waf-audit\.service$/d; /^# Recover before /d; /^ExecStartPre=/d' \
       "$NGINX_PROBE_UNIT" >"$work/next" && chmod 0644 "$work/next" || return 1
   fi
   sync -- "$work/next" "$work" || return 1
@@ -957,11 +992,10 @@ retired_panel_unit() {
   [[ "$1" == lpanel-phpmyadmin-update.timer || "$1" == lpanel-phpmyadmin-update.service ]]
 }
 
-retire_phpmyadmin_units() {
+retire_units() {
   local name activity state changed=0
-  # Remove the old trigger before draining its writer. Neither is part of a
-  # release switch once the API owns the schedule.
-  for name in lpanel-phpmyadmin-update.timer lpanel-phpmyadmin-update.service; do
+  # Remove each trigger before draining its writer.
+  for name in "$@"; do
     state="$(unit_enablement "$name")" && activity="$(unit_activity "$name")" || return 1
     if [[ "$state" == absent && "$activity" == stopped &&
           ! -e "$SYSTEMD_DIR/$name" && ! -L "$SYSTEMD_DIR/$name" ]]; then
@@ -1004,6 +1038,10 @@ snapshot_units() {
   for suffix in timer socket service slice; do
     if [[ "$ROLE" == panel && "$suffix" != slice ]]; then
       snapshot_unit "lpanel-phpmyadmin-update.$suffix" || return 1
+      case "$suffix" in
+        timer|service) snapshot_unit "lpanel-waf-audit-retention.$suffix" || return 1 ;;
+      esac
+      if [[ "$suffix" == service ]]; then snapshot_unit lpanel-waf-audit.service || return 1; fi
     fi
     for release in "$@"; do
       [[ -n "$release" ]] || continue
@@ -1630,6 +1668,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   rollback_changes() {
     if [[ "$ROLE" == panel ]]; then
       if [[ $api_held -eq 1 ]]; then quiesce_target_api || die "could not stop the maintenance API"; fi
+      restore_waf_link || die "could not restore the WAF include link"
       if nginx_render_pending; then
         "$driver/scripts/lpanel-system" recover-nginx || die "nginx recovery is pending"
       fi
@@ -1787,7 +1826,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     publish_node_config || { rollback_now; return 1; }
   fi
   if [[ "$ROLE" == panel ]]; then
-    if ! retire_phpmyadmin_units; then
+    if ! retire_units lpanel-phpmyadmin-update.timer lpanel-phpmyadmin-update.service; then
       log "could not retire the phpMyAdmin update units"
       rollback_now
       return 1
@@ -1840,6 +1879,13 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
   fi
 
+  if [[ "$ROLE" == panel ]] && ! supports_waf_audit "$new"; then
+    if ! retire_waf_link; then
+      log "could not retire the WAF include link"
+      rollback_now
+      return 1
+    fi
+  fi
   if [[ $retiring_firewall -eq 1 ]] &&
       ! { atomic_link "$old" "$PREFIX/firewall-boot" && sync -- "$PREFIX"; }; then
     rollback_now
@@ -1855,12 +1901,18 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   if ! install_links || ! install_compatibility_dropin "$new"; then rollback_now; return 1; fi
   unit_changed=1
   if [[ "$ROLE" == panel ]]; then
-    if ! install_nginx_probe_unit "$driver"; then
+    if ! install_nginx_probe_unit "$driver" "$new"; then
       if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
       rollback_now
       return 1
     fi
     if [[ -n "$nginx_unit_backup" ]]; then unit_changed=1; fi
+  fi
+  if [[ "$ROLE" == panel ]] && ! supports_waf_audit "$new"; then
+    if ! retire_units lpanel-waf-audit-retention.timer lpanel-waf-audit-retention.service lpanel-waf-audit.service; then
+      rollback_now
+      return 1
+    fi
   fi
   if ! install_units "$new" "$unit_changed"; then rollback_now; return 1; fi
   if [[ $api_held -eq 1 ]] && ! api_guard_loaded; then

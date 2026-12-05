@@ -94,6 +94,12 @@ impl PackageChange {
 }
 
 impl PackageState {
+    pub(super) fn is_installed(&self, name: &str) -> bool {
+        self.packages.iter().any(|(key, package)| {
+            package_name(key) == name && matches!(package.status.as_str(), "ii " | "hi ")
+        })
+    }
+
     pub(crate) async fn read(ops: &PhpHost<'_>, deadline: Instant) -> Result<Self, ResponseError> {
         let inventory = inventory_output(
             ops,
@@ -370,15 +376,33 @@ pub(super) async fn plan_install(
             _ => requests.push(format!("{name}={candidate}")),
         }
     }
-    plan_install_requests(ops, before, requests, Some((branch, candidate)), deadline).await
+    simulate_install(
+        ops,
+        before,
+        requests,
+        deadline,
+        |name, version| name.starts_with(branch) && version == candidate,
+        true,
+    )
+    .await
 }
 
 pub(crate) async fn plan_install_requests(
     ops: &PhpHost<'_>,
     before: &PackageState,
     requests: Vec<String>,
-    php_upgrade: Option<(&str, &str)>,
     deadline: Instant,
+) -> Result<InstallPlan, ResponseError> {
+    simulate_install(ops, before, requests, deadline, |_, _| false, false).await
+}
+
+pub(super) async fn simulate_install(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    requests: Vec<String>,
+    deadline: Instant,
+    allowed_existing: impl Fn(&str, &str) -> bool,
+    allow_upgrades: bool,
 ) -> Result<InstallPlan, ResponseError> {
     let plan = simulate(ops, &install_args(&requests), deadline).await?;
     let mut changes = BTreeMap::new();
@@ -390,15 +414,12 @@ pub(crate) async fn plan_install_requests(
                 let previous = before.packages.get(&key);
                 let allowed = match previous {
                     None => details.starts_with('('),
-                    Some(pkg)
-                        if php_upgrade.is_some_and(|(branch, candidate)| {
-                            package_name(&key).starts_with(branch) && version == candidate
-                        }) =>
-                    {
+                    Some(pkg) if allowed_existing(package_name(&key), version) => {
                         match pkg.status.as_str() {
                             "rc " => details.starts_with('('),
                             "ii " => {
-                                pkg.version != version
+                                allow_upgrades
+                                    && pkg.version != version
                                     && details
                                         .strip_prefix('[')
                                         .and_then(|details| details.split_once("] "))
@@ -435,12 +456,51 @@ pub(crate) async fn plan_install_requests(
     })
 }
 
-/// An install from distribution repositories that changes only absent packages.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DistributionInstall {
     before: PackageState,
-    plan: InstallPlan,
+    change: PackageChange,
+}
+
+pub(crate) struct DistributionDependency<'a> {
+    pub names: &'a [&'a str],
+    pub supported: fn(&str) -> bool,
+    pub missing_or_unsupported: &'static str,
+}
+
+impl DistributionDependency<'_> {
+    pub(crate) async fn check_installed(
+        &self,
+        host: &PhpHost<'_>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let installed = PackageState::read(host, deadline).await?;
+        self.check(&installed, None)
+    }
+
+    pub(super) fn check(
+        &self,
+        before: &PackageState,
+        plan: Option<&InstallPlan>,
+    ) -> Result<(), ResponseError> {
+        let changes = plan.into_iter().flat_map(|plan| &plan.changes);
+        let unchanged = before.packages.iter().filter_map(|(key, package)| {
+            (matches!(package.status.as_str(), "ii " | "hi ")
+                && !plan.is_some_and(|plan| plan.changes.contains_key(key)))
+            .then_some((key, &package.version))
+        });
+        let mut versions = changes
+            .chain(unchanged)
+            .filter(|(key, _)| self.names.contains(&package_name(key)))
+            .map(|(_, version)| version.as_str())
+            .peekable();
+        if versions.peek().is_some() && versions.all(self.supported) {
+            Ok(())
+        } else {
+            Err(conflict(self.missing_or_unsupported))
+        }
+    }
 }
 
 impl DistributionInstall {
@@ -462,7 +522,7 @@ impl DistributionInstall {
         let policy = source_policy(host, deadline).await?;
         let official = official_indexes(&policy, &platform);
         let mut plan =
-            plan_install_requests(host, &before, vec![package.to_owned()], None, deadline).await?;
+            plan_install_requests(host, &before, vec![package.to_owned()], deadline).await?;
         plan.verify_sources(host, deadline, |_, index| official.contains(index))
             .await?;
         for request in &mut plan.requests {
@@ -475,7 +535,14 @@ impl DistributionInstall {
                 request.push_str(version);
             }
         }
-        Ok(Some(Self { before, plan }))
+        Ok(Some(Self::new(before, plan)))
+    }
+
+    pub(super) fn new(before: PackageState, plan: InstallPlan) -> Self {
+        Self {
+            before,
+            change: PackageChange::Install(plan),
+        }
     }
 
     pub(crate) async fn apply(
@@ -483,31 +550,131 @@ impl DistributionInstall {
         host: &PhpHost<'_>,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
-        let args = install_args(&self.plan.requests);
-        // Verify that pinning the explicit package has not changed the APT solve.
-        let current = plan_install_requests(
+        let PackageChange::Install(plan) = &self.change else {
+            return Err(interrupted());
+        };
+        let current = simulate_install(
             host,
             &self.before,
-            self.plan.requests.clone(),
-            None,
+            plan.requests.clone(),
             deadline,
+            |name, version| {
+                plan.changes
+                    .iter()
+                    .any(|(key, expected)| package_name(key) == name && expected == version)
+            },
+            false,
         )
         .await?;
-        if current.changes != self.plan.changes {
+        if current.changes != plan.changes {
             return Err(conflict("The distribution package plan changed"));
         }
-        package_run(host, &args, deadline, "Install distribution packages").await?;
-        self.plan.verify(host, &self.before, deadline).await
+        package_run(
+            host,
+            &install_args(&plan.requests),
+            deadline,
+            "Install distribution packages",
+        )
+        .await?;
+        plan.verify(host, &self.before, deadline).await
     }
 
-    pub(crate) async fn rollback(
+    pub(crate) async fn restore(
         &self,
         host: &PhpHost<'_>,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
-        rollback_install(host, &self.before, &self.plan, deadline).await?;
+        if !matches!(&self.change, PackageChange::Install(_)) {
+            return Err(interrupted());
+        }
+        self.change
+            .validate(&self.before)
+            .map_err(|_| interrupted())?;
+        if let Some(unit) = host.package_unit {
+            settle_package_writer(host, unit, deadline).await?;
+            repair_package_database(host, unit, deadline).await?;
+        }
+        self.change.rollback(host, &self.before, deadline).await?;
         self.before.verify_restored(host, deadline).await
     }
+}
+
+async fn settle_package_writer(
+    host: &PhpHost<'_>,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    // APT's dpkg child can leave its process group. Stop the whole systemd
+    // cgroup synchronously before reading or repairing the package database.
+    let control =
+        |action| Command::new("/usr/bin/systemctl", Duration::from_secs(15)).args([action]);
+    if run_checked(
+        host,
+        control("stop").args(["--", unit]),
+        deadline,
+        "Stop the interrupted package writer",
+    )
+    .await
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let mut show = control("show").args(["--property=LoadState", "--", unit]);
+    show.timeout = show
+        .timeout
+        .min(deadline.saturating_duration_since(Instant::now()));
+    // A collected unit can be absent by the time stop reaches systemd.
+    if !show.timeout.is_zero()
+        && host
+            .runner
+            .run(&show)
+            .await
+            .is_ok_and(|output| output.stdout == b"LoadState=not-found\n")
+    {
+        return Ok(());
+    }
+    Err(interrupted())
+}
+
+pub(super) fn dirty_dpkg_journal(fs: &FsRoot) -> Result<bool, ResponseError> {
+    match fs.protected_names(Path::new("/var/lib/dpkg/updates")) {
+        Ok(names) => Ok(names.iter().any(|name| {
+            let bytes = name.as_encoded_bytes();
+            !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(fs_error(error)),
+    }
+}
+
+async fn repair_package_database(
+    host: &PhpHost<'_>,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if !dirty_dpkg_journal(host.fs)? && check_package_database(host, deadline).await.is_ok() {
+        return Ok(());
+    }
+    // Preparation checked dpkg before installing. Replay its journal before
+    // invoking APT, which refuses to roll back while numbered updates remain.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(interrupted());
+    }
+    let repair = package_mutation(
+        host,
+        "/usr/bin/dpkg",
+        &["--force-confold", "--configure", "--pending"],
+        remaining,
+    );
+    let result = host.runner.run(&repair).await;
+    settle_package_writer(host, unit, deadline).await?;
+    // Unpacked packages may have missing dependencies when APT was killed.
+    // APT can still purge them once dpkg has flushed the journal.
+    if result.is_err() || dirty_dpkg_journal(host.fs)? {
+        return Err(interrupted());
+    }
+    Ok(())
 }
 
 pub(super) async fn rollback_install(
@@ -516,9 +683,17 @@ pub(super) async fn rollback_install(
     plan: &InstallPlan,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let current = PackageState::read(ops, deadline).await?;
+    let mut current = PackageState::read(ops, deadline).await?;
     if !before.changes_only(&current, |key| plan.changes.contains_key(key)) {
         return Err(interrupted());
+    }
+    if ops.package_unit.is_some()
+        && reinstall_interrupted_unpack(ops, plan, &current, deadline).await?
+    {
+        current = PackageState::read(ops, deadline).await?;
+        if !before.changes_only(&current, |key| plan.changes.contains_key(key)) {
+            return Err(interrupted());
+        }
     }
     let (mut remove, mut purge, mut reinstall) = (Vec::new(), Vec::new(), Vec::new());
     for key in plan.changes.keys() {
@@ -553,6 +728,62 @@ pub(super) async fn rollback_install(
     remove_packages(ops, "purge", &purge, deadline).await?;
     let keys: Vec<_> = plan.changes.keys().cloned().collect();
     before.restore_selections(ops, &keys, deadline).await
+}
+
+async fn reinstall_interrupted_unpack(
+    host: &PhpHost<'_>,
+    plan: &InstallPlan,
+    current: &PackageState,
+    deadline: Instant,
+) -> Result<bool, ResponseError> {
+    // A kill during unpack can leave files that dpkg has not recorded yet.
+    // Finish unpacking the exact planned revision so a normal purge owns them.
+    let damaged: Vec<_> = plan
+        .changes
+        .iter()
+        .filter(|(key, _)| {
+            current
+                .packages
+                .get(*key)
+                .is_some_and(|pkg| pkg.status.ends_with('R'))
+        })
+        .collect();
+    if damaged.is_empty() {
+        return Ok(false);
+    }
+    let requests: Vec<_> = damaged
+        .iter()
+        .map(|(key, version)| format!("{key}={version}"))
+        .collect();
+    let mut args = install_args(&requests);
+    args.splice(0..0, ["--no-download", "--fix-broken", "--reinstall"]);
+    let simulated = simulate(host, &args, deadline).await?;
+    let mut unpacked = BTreeSet::new();
+    for (action, name, details) in plan_actions(&simulated) {
+        let key = install_key(name, details).ok_or_else(interrupted)?;
+        if !matches!(action, "Inst" | "Conf")
+            || !plan
+                .changes
+                .get(&key)
+                .is_some_and(|version| install_version(details) == Some(version))
+        {
+            return Err(interrupted());
+        }
+        if action == "Inst" {
+            unpacked.insert(key);
+        }
+    }
+    if !damaged.iter().all(|(key, _)| unpacked.contains(*key)) {
+        return Err(interrupted());
+    }
+    package_run(
+        host,
+        &args,
+        deadline,
+        "Repair the interrupted package unpack",
+    )
+    .await?;
+    Ok(true)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -951,6 +1182,7 @@ mod optional_component_tests {
         let host = PhpHost {
             fs: &fs,
             runner: &runner,
+            package_unit: None,
         };
         let mut before = PackageState {
             packages: BTreeMap::new(),

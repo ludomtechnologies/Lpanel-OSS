@@ -44,6 +44,7 @@ for release in "$old" "$new"; do
   cp -a "$ROOT/packaging/activation" "$release/packaging/"
   cp "$ROOT/packaging/systemd/panel/"lpanel-{agent,api,phpmyadmin-storage,phpmyadmin-storage-rollback}.service "$release/packaging/systemd/panel/"
   sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
+      -e '/^\(Wants\|After\)=lpanel-waf-audit\.service$/d' \
       "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
       >"$release/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
@@ -51,6 +52,7 @@ for release in "$old" "$new"; do
       -e "s|^PHP_DIR=.*|PHP_DIR=$test_root/etc/php|" \
       -e "s|^PHP_FPM_BIN_DIR=.*|PHP_FPM_BIN_DIR=$test_root/bin|" \
       -e "s|^DNS_DIRECTORY=.*|DNS_DIRECTORY=$test_root/etc/powerdns/lpanel|" \
+      -e "s|^WAF_DIRECTORY=.*|WAF_DIRECTORY=$test_root/etc/nginx/lpanel|" \
       -e "s|^SYSTEMD_RUNTIME_DIR=.*|SYSTEMD_RUNTIME_DIR=$test_root/run/systemd/system|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
       -e "s|/usr/local/|$test_root/usr/local/|g" \
@@ -624,6 +626,10 @@ set -euo pipefail
 if flock -n "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions" true; then
   echo "nginx renderer ran without the configuration lock" >&2
   exit 1
+fi
+if [[ -f "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/sites/waf.example.com.conf" &&
+      "$(cat "$ACTIVATION_TEST_ROOT/opt/current/VERSION")" == 1.2.3 ]]; then
+  [[ ! -L "$ACTIVATION_TEST_ROOT/etc/nginx/lpanel/waf-enabled" ]]
 fi
 journal="$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions/system-nginx.restart"
 if [[ -f "$journal/files" && ! -s "$journal/service" ]]; then
@@ -1293,13 +1299,52 @@ cmp "$test_root/expected-marker" "$marker"
 cmp "$test_root/expected-release-marker" "$release_marker"
 rm "$test_root/fail-api-start" "$test_root/api-writes-on-start"
 
+# The rollback target predates WAF. Keep both hosted vhosts and audit data
+# while withdrawing the link that exposes live WAF fragments to nginx.
+cp "$ROOT/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,-retention.timer} "$new/packaging/systemd/panel/"
+cp "$new/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,-retention.timer} "$test_root/systemd/"
+link="$test_root/etc/nginx/lpanel/waf-enabled"
+runtime="$test_root/run/lpanel-waf/sites/fixture"
+mkdir -p "$runtime/events"
+printf 'modsecurity on;\n' >"$runtime/server.conf"
+ln -s /run/lpanel-waf/sites "$link"
+cat >"$sites/waf.example.com.conf" <<'CONF'
+server {
+    server_name waf.example.com;
+    include /etc/nginx/lpanel/waf-enabled/fixture/server.con[f];
+}
+CONF
+cp "$sites/waf.example.com.conf" "$test_root/waf-expected-vhost"
+sed -e "s|/usr/local/|$test_root/usr/local/|" -e "s|/var/lib/lpanel-agent|$state|" \
+    "$ROOT/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
+    >"$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+
+# A target startup failure restores the WAF gate and the prior unit set.
+printf '1.2.3\n' >"$test_root/fail-api-start"
+if update --rollback --restore-db >"$test_root/waf-output" 2>&1; then exit 1; fi
+grep -Fq 'rolled back to 1.2.4' "$test_root/waf-output"
+[[ "$(readlink "$link")" == /run/lpanel-waf/sites && "$(readlink "$prefix/current")" == "$new" ]]
+cmp "$test_root/waf-expected-vhost" "$sites/waf.example.com.conf"
+test -f "$test_root/systemd/lpanel-waf-audit.service"
+rm "$test_root/fail-api-start"
+
 activate --rollback --restore-db
+[[ ! -L "$link" && -f "$runtime/server.conf" ]]
+[[ ! -e "$test_root/systemd/lpanel-waf-audit.service" &&
+   ! -e "$test_root/systemd/lpanel-waf-audit-retention.timer" ]]
+cmp "$test_root/waf-expected-vhost" "$sites/waf.example.com.conf"
+# Simulate reboot with an empty /run and the same preserved hosted vhosts.
+rm -rf -- "$test_root/run/lpanel-waf"
+flock "$state/transactions" nginx -t -q
+rm "$sites/waf.example.com.conf"
+sed -i '/^\(Wants\|After\)=lpanel-waf-audit\.service$/d' "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf"
+rm "$new/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,-retention.timer}
 [[ "$(readlink "$prefix/current")" == "$old" && "$(db_value "$db")" == 'before update' ]]
 [[ "$(stat -c '%a' "$db")" == 600 ]]
 grep -Fxq '[Service]' "$unit"
 grep -Fxq 'RuntimeDirectory=lpanel-nginx' "$unit"
 grep -Fxq 'RuntimeDirectoryMode=0700' "$unit"
-if grep -Eq '^(ExecStartPre|RequiresMountsFor)=' "$unit"; then exit 1; fi
+if grep -Eq '^(ExecStartPre|RequiresMountsFor)=|^(Requires|Wants|After)=lpanel-waf-audit\.service$' "$unit"; then exit 1; fi
 cp "$new/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
    "$old/packaging/systemd/panel/nginx.service.d/"
 cp "$marker" "$test_root/expected-marker"

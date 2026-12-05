@@ -41,6 +41,7 @@ from lpanel.services import (
     postgresql,
     ssl,
     system,
+    waf,
     wordpress,
 )
 from lpanel.services.auth import run_credential_cleanup
@@ -67,6 +68,7 @@ def create_app(
     licensing = LicenseService(settings, engine, agent)
     node_joins = JoinAdmission()
     wordpress_job = partial(wordpress.run_job, engine, agent)
+    waf_enable_job = partial(waf.run_enable, agent)
     guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
     backup_secret = settings.secret_key.get_secret_value()
     backup_args = (
@@ -88,6 +90,7 @@ def create_app(
             php_versions.run_job, agent, engine, database_path
         ),
         postgresql.ENABLE: partial(postgresql.run_job, agent, licensing),
+        waf.ENABLE: waf_enable_job,
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         mail_spam.CONFIGURE: partial(mail_spam.configure_spam, agent),
         wordpress.UPDATE: wordpress_job,
@@ -134,6 +137,7 @@ def create_app(
                     php_versions.MANAGE: 1,
                     ftp.CONFIGURE: 1,
                     postgresql.ENABLE: 1,
+                    waf.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     mail_spam.CONFIGURE: 1,
@@ -153,6 +157,7 @@ def create_app(
                         system.reconcile_service_control, recovery_agent
                     ),
                     ftp.CONFIGURE: partial(ftp.run_job, agent),
+                    waf.ENABLE: waf_enable_job,
                     backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine, settings),
@@ -203,6 +208,13 @@ def create_app(
             )
         )
         guard_schedule = asyncio.create_task(guard.run_schedule(engine, agent, stop))
+        guard_uploads = asyncio.create_task(guard.run_uploads(engine, agent, stop))
+        guard_audits = asyncio.create_task(
+            guard.run_quarantine_audits(engine, agent, stop)
+        )
+        guard_upload_alerts = asyncio.create_task(
+            guard.run_upload_alerts(engine, agent, settings.admin_email, stop)
+        )
         metrics_worker = asyncio.create_task(
             metrics.run(engine, recovery_agent, settings, stop)
         )
@@ -233,6 +245,9 @@ def create_app(
             finally:
                 guard_schedule.cancel()
                 login_event_worker.cancel()
+                guard_uploads.cancel()
+                guard_audits.cancel()
+                guard_upload_alerts.cancel()
                 await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
@@ -251,7 +266,12 @@ def create_app(
                     backup_schedule,
                 )
                 await asyncio.gather(
-                    guard_schedule, login_event_worker, return_exceptions=True
+                    guard_schedule,
+                    guard_uploads,
+                    guard_audits,
+                    guard_upload_alerts,
+                    login_event_worker,
+                    return_exceptions=True,
                 )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)

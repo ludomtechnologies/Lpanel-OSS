@@ -135,6 +135,7 @@ function tone(severity: GuardFinding['severity']) {
         <form v-if="policyDraft" @submit.prevent="savePolicy">
           <fieldset :disabled="saving">
             <label class="field"><span><input v-model="policyDraft.scheduled" type="checkbox"> Scan accounts daily</span></label>
+            <label class="field"><span><input v-model="policyDraft.on_upload" type="checkbox"> Scan web files on upload</span></label>
             <fieldset class="guard-options">
               <legend>Auto-quarantine severities</legend>
               <label v-for="severity in severities" :key="severity">

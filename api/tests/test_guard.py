@@ -8,15 +8,17 @@ from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
-from pytest import MonkeyPatch
+from pydantic import BaseModel, ConfigDict
+from pytest import MonkeyPatch, raises
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as client_app
 
-from lpanel.agent import AgentClient
+from lpanel.agent import AgentClient, AgentConflictError, AgentInternalError
 from lpanel.db import write_transaction
-from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail
+from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail, Setting
 from lpanel.routers import guard as guard_routes
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.services import guard, mailer
@@ -27,9 +29,10 @@ app = client_app
 ADMIN = "https://admin.example.test"
 FINDING_ID = "a" * 32
 FINDING_PATH = "/home/alice/public/inert<&>.php"
+INCARNATION = "c" * 32
 
 
-def page() -> dict:
+def page(status: str = "quarantined") -> dict:
     return {
         "items": [
             {
@@ -44,7 +47,7 @@ def page() -> dict:
                 "detections": [{"rule": "yara:inert_test", "severity": "high"}],
                 "severity": "high",
                 "detected_at": 1234567890,
-                "status": "quarantined",
+                "status": status,
             }
         ],
         "next_before": None,
@@ -508,6 +511,7 @@ def test_guard_schedules_each_due_account_and_saves_policy(app: FastAPI) -> None
     url = "/api/admin/guard/policy"
     assert admin.get(url).json() == {
         "scheduled": True,
+        "on_upload": False,
         "quarantine": ["high"],
         "retention_days": 30,
     }
@@ -534,3 +538,255 @@ def test_guard_schedules_each_due_account_and_saves_policy(app: FastAPI) -> None
             db.scalar(select(AuditLog).where(AuditLog.action == "guard.policy"))
             is not None
         )
+
+
+def test_upload_scans_continue_during_a_hanging_alert_lookup(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    assert admin.put(
+        "/api/admin/guard/policy",
+        json={
+            "scheduled": False,
+            "on_upload": True,
+            "quarantine": ["medium"],
+            "retention_days": 30,
+        },
+    ).json()["on_upload"]
+    engine = app.state.db
+    agent = AgentClient(fake_agent.socket_path)
+    fake_agent.script_guard_alert = True
+    with Session(engine) as db:
+        value = guard.policy(db)
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            pending = {"user": "alice", "incarnation": INCARNATION}
+            fake_agent.queue_result({**pending, "user": "noaccount"})
+            await guard._upload_turn(engine, agent, value)
+            assert [call["op"] for call in fake_agent.calls] == ["guard.upload_pending"]
+
+            fake_agent.queue_result(pending)
+            fake_agent.queue_error("conflict", "Account changed")
+            await guard._upload_turn(engine, agent, value)
+            assert [call["op"] for call in fake_agent.calls[-2:]] == [
+                "guard.upload_pending",
+                "guard.upload_scan",
+            ]
+
+            fake_agent.queue_result(pending)
+            fake_agent.queue_result({"alert": FINDING_ID})
+            await guard._upload_turn(engine, agent, value)
+            assert fake_agent.calls[-1]["params"] == {
+                "user": "alice",
+                "account_id": 1,
+                "incarnation": INCARNATION,
+                "quarantine": ["medium"],
+            }
+
+            alert = {"alert": {**pending, "account_id": 1, "id": FINDING_ID}}
+            lookup_started = asyncio.Event()
+
+            async def hang_lookup() -> dict:
+                lookup_started.set()
+                await asyncio.Event().wait()
+                raise AssertionError("Lookup unexpectedly finished")
+
+            fake_agent.queue_result(alert)
+            fake_agent.queue_response(hang_lookup())
+            delivery = asyncio.create_task(
+                guard._upload_alert_turn(engine, agent, "admin@example.test")
+            )
+            await asyncio.wait_for(lookup_started.wait(), 1.0)
+            assert fake_agent.calls[-1]["params"] == {
+                **pending,
+                "account_id": 1,
+                "before": None,
+            }
+            fake_agent.queue_result({**pending, "user": "bob"})
+            fake_agent.queue_result({"alert": None})
+            await guard._upload_turn(engine, agent, value)
+            assert not delivery.done()
+            assert fake_agent.calls[-1]["op"] == "guard.upload_scan"
+            assert fake_agent.calls[-1]["params"]["account_id"] == 2
+            with raises(TimeoutError):
+                await delivery
+
+            fake_agent.queue_result(alert)
+            fake_agent.queue_error("internal", "Finding lookup failed")
+            with raises(AgentInternalError):
+                await guard._upload_alert_turn(engine, agent, "admin@example.test")
+            assert fake_agent.calls[-1]["op"] == "guard.list"
+
+            for _ in range(2):
+                fake_agent.queue_result(alert)
+                fake_agent.queue_result(page())
+                fake_agent.queue_result({"alert": None})
+                assert await guard._upload_alert_turn(
+                    engine, agent, "admin@example.test"
+                )
+
+    asyncio.run(exercise())
+    assert fake_agent.calls[-1]["params"] == {
+        "user": "alice",
+        "account_id": 1,
+        "incarnation": INCARNATION,
+        "quarantine": [],
+        "ack": FINDING_ID,
+    }
+    with Session(engine) as db:
+        assert [row.account_id for row in db.scalars(select(GuardAlert))] == [1]
+        assert len(db.scalars(select(OutboxEmail)).all()) == 2
+        assert (
+            len(
+                db.scalars(
+                    select(AuditLog).where(AuditLog.action == "guard.detect")
+                ).all()
+            )
+            == 1
+        )
+
+
+def test_upload_policy_remains_readable_by_the_previous_release(app: FastAPI) -> None:
+    class PreviousPolicy(BaseModel):
+        model_config = ConfigDict(extra="forbid", strict=True)
+
+        scheduled: bool
+        quarantine: list[guard.Severity]
+        retention_days: int
+
+    admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
+    for enabled in (True, False):
+        base = {"scheduled": False, "quarantine": ["medium"], "retention_days": 2}
+        response = admin.put(
+            "/api/admin/guard/policy", json={**base, "on_upload": enabled}
+        )
+        assert response.status_code == 200
+        with Session(app.state.db) as db:
+            previous_setting = db.get(Setting, guard.SETTING)
+            assert previous_setting is not None
+            assert (
+                PreviousPolicy.model_validate(previous_setting.value).model_dump()
+                == base
+            )
+            assert guard.policy(db).on_upload is enabled
+
+
+def test_quarantine_audit_survives_removed_account_and_retries_until_committed(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch
+) -> None:
+    fake_agent.script_guard_audit = True
+    engine = app.state.db
+    agent = AgentClient(fake_agent.socket_path)
+    event = {
+        "id": FINDING_ID,
+        "user": "alice",
+        "account_id": 999,
+        "path": FINDING_PATH,
+        "severity": "high",
+    }
+    stop = asyncio.Event()
+
+    @contextmanager
+    def failing_commit(db: Session) -> Iterator[None]:
+        with write_transaction(db):
+            yield
+            raise OperationalError("injected commit failure", None, Exception())
+
+    async def acknowledge() -> dict:
+        with Session(engine) as db:
+            rows = db.scalars(
+                select(AuditLog).where(AuditLog.action == "guard.auto_quarantine")
+            ).all()
+            assert len(rows) == 1
+            assert rows[0].user_id is None
+            assert rows[0].target == f"guard:{FINDING_ID}"
+            assert rows[0].details == {
+                "account_id": 999,
+                "path": FINDING_PATH,
+                "severity": "high",
+                "status": "quarantined",
+            }
+        return {"ok": True, "result": {"event": None}}
+
+    async def acknowledge_and_stop() -> dict:
+        result = await acknowledge()
+        stop.set()
+        return result
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            with Session(engine) as db:
+                assert db.get(Account, 999) is None
+                assert not guard.policy(db).on_upload
+            with monkeypatch.context() as patch:
+                patch.setattr(guard, "write_transaction", failing_commit)
+                fake_agent.queue_result({"event": event})
+                with raises(OperationalError):
+                    await guard._deliver_quarantine_audit(engine, agent)
+            assert [call["op"] for call in fake_agent.calls] == ["guard.audit"]
+            assert fake_agent.calls[0]["params"] == {}
+            fake_agent.queue_result({"event": event})
+            fake_agent.queue_response(acknowledge())
+            assert await guard._deliver_quarantine_audit(engine, agent)
+            # A dropped acknowledgment can replay the event on a later worker run.
+            fake_agent.queue_result({"event": event})
+            fake_agent.queue_response(acknowledge_and_stop())
+            await asyncio.wait_for(
+                guard.run_quarantine_audits(engine, agent, stop), timeout=5
+            )
+            assert fake_agent.calls[-1]["params"] == {
+                "ack": FINDING_ID,
+                "user": "alice",
+            }
+
+    asyncio.run(exercise())
+    assert all(call["op"] == "guard.audit" for call in fake_agent.calls)
+
+
+def test_quarantine_audit_drains_another_account_after_a_busy_receipt(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    fake_agent.script_guard_audit = True
+    engine = app.state.db
+    agent = AgentClient(fake_agent.socket_path)
+    alice = {
+        "id": FINDING_ID,
+        "user": "alice",
+        "account_id": 1,
+        "path": FINDING_PATH,
+        "severity": "high",
+    }
+    bob = {
+        **alice,
+        "id": "b" * 32,
+        "user": "bob",
+        "account_id": 2,
+        "path": "/home/bob/web/inert.php",
+    }
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            fake_agent.queue_result({"event": alice})
+            fake_agent.queue_error("conflict", "Alice is busy")
+            with raises(AgentConflictError):
+                await guard._deliver_quarantine_audit(engine, agent)
+            for event in [bob, alice]:
+                fake_agent.queue_result({"event": event})
+                fake_agent.queue_result({"event": None})
+                assert await guard._deliver_quarantine_audit(engine, agent)
+                assert fake_agent.calls[-1]["params"] == {
+                    "ack": event["id"],
+                    "user": event["user"],
+                }
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == guard.AUTO_QUARANTINE)
+        ).all()
+        assert {row.target: row.details["account_id"] for row in rows} == {
+            f"guard:{alice['id']}": 1,
+            f"guard:{bob['id']}": 2,
+        }
+        assert len(rows) == 2

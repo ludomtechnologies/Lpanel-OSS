@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import PhpVersions from './PhpVersions.vue'
 import FtpSettings from './FtpSettings.vue'
+import ModSecurity from './ModSecurity.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
@@ -91,5 +92,6 @@ function changeAutoUpdate(event: globalThis.Event) {
     </section>
     <PhpVersions />
     <FtpSettings />
+    <ModSecurity />
   </section>
 </template>

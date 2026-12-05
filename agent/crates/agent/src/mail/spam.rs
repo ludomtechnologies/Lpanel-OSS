@@ -797,7 +797,7 @@ async fn install_rspamd(
     check_package_database(&host, deadline).await?;
     let before = PackageState::read(&host, deadline).await?;
     let requests = vec![format!("rspamd={candidate}")];
-    let plan = plan_install_requests(&host, &before, requests.clone(), None, deadline)
+    let plan = plan_install_requests(&host, &before, requests.clone(), deadline)
         .await
         .map_err(|error| {
             if matches!(error.code, ErrorCode::Conflict) {
@@ -878,7 +878,11 @@ pub(crate) async fn recover_spam_install(
     }
     journal.plan.validate(&journal.before).map_err(file_error)?;
     if read_policy(fs)?.revision != journal.revision {
-        let host = PhpHost { fs, runner };
+        let host = PhpHost {
+            fs,
+            runner,
+            package_unit: None,
+        };
         let deadline = Instant::now() + PACKAGE_TIMEOUT;
         journal
             .plan

@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod ssl;
+mod waf;
 
 const VHOST: &str = "etc/nginx/lpanel/sites/example.com.conf";
 const POOL: &str = "etc/php/8.3/fpm/pool.d/lp-alice.conf";
@@ -3098,7 +3099,10 @@ async fn hosting_rules_commit_sha512_and_rebuild_from_the_database_snapshot() {
         "other.example.com",
         SiteAttachments::aliases_only(&[]),
         false,
-        Some(&hosting_tools::read(fs, "alice", "example.com").unwrap()),
+        crate::templates::VhostRules {
+            tools: Some(&hosting_tools::read(fs, "alice", "example.com").unwrap()),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(other.contents.contains("default other.example.com;"));
@@ -3356,7 +3360,10 @@ async fn renderer_omits_legacy_php_backup_error_pages() {
         "example.com",
         SiteAttachments::aliases_only(&[]),
         false,
-        Some(&rules),
+        crate::templates::VhostRules {
+            tools: Some(&rules),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(!rendered.contents.contains("/config.PHP~backup.txt"));

@@ -2,15 +2,24 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, Metadata},
     io::{self, Read},
+    marker::PhantomData,
+    os::fd::AsRawFd,
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
+    rc::Rc,
     time::{Duration, SystemTime},
 };
 
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+use nix::{
+    errno::Errno as NixErrno,
+    fcntl::{OFlag, OpenHow, ResolveFlag, openat2},
+    libc,
+    sys::signal::{SigSet, SigmaskHow, Signal},
+    unistd::gettid,
+};
 use ring::digest::{SHA256, digest};
 use rustix::{
     fs::{Dir, FileType, fgetxattr},
@@ -46,6 +55,14 @@ fn confined(parent: &File, path: &OsStr, flags: OFlag) -> io::Result<File> {
         ),
     )?
     .into())
+}
+
+pub(super) fn directory(parent: &File, path: &Path) -> io::Result<File> {
+    confined(
+        parent,
+        path.as_os_str(),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+    )
 }
 
 pub(super) fn parent(home: &File, path: &Path) -> io::Result<(File, OsString)> {
@@ -177,22 +194,97 @@ pub(super) fn check_deadline(deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) struct CaptureLease {
+    // Close the lease before unblocking notifications.
+    file: File,
+    _signals: LeaseSignals,
+}
+
+struct LeaseSignals {
+    previous_mask: SigSet,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl CaptureLease {
+    fn acquire(file: File) -> io::Result<Self> {
+        // Linux F_SETOWN_EX accepts a struct f_owner_ex with these two ints.
+        const F_SETOWN_EX: libc::c_int = 15;
+        const F_OWNER_TID: libc::c_int = 0;
+        #[repr(C)]
+        struct SignalOwner {
+            kind: libc::c_int,
+            pid: libc::pid_t,
+        }
+        let owner = SignalOwner {
+            kind: F_OWNER_TID,
+            pid: gettid().as_raw(),
+        };
+        let fd = file.as_raw_fd();
+        let signals = SigSet::from_iter([Signal::SIGIO]);
+        let previous_mask = signals.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+        let lease = Self {
+            file,
+            _signals: LeaseSignals {
+                previous_mask,
+                _thread: PhantomData,
+            },
+        };
+        // SAFETY: owner matches the Linux f_owner_ex ABI, and fd stays open.
+        NixErrno::result(unsafe { libc::fcntl(fd, F_SETOWN_EX, &owner) })?;
+        // SAFETY: F_SETLEASE takes an integer and fd is open for reading.
+        NixErrno::result(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) })?;
+        Ok(lease)
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
+        // SAFETY: the leased descriptor remains open.
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETLEASE) } != libc::F_RDLCK {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a writer is waiting for the file",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LeaseSignals {
+    fn drop(&mut self) {
+        // Close first so there can be no new lease notifications. Discard any
+        // pending thread-directed SIGIO before restoring the worker's mask.
+        let signals = SigSet::from_iter([Signal::SIGIO]);
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the signal set and timeout are valid for the duration of the call.
+        unsafe {
+            while libc::sigtimedwait(signals.as_ref(), std::ptr::null_mut(), &zero) == -1
+                && NixErrno::last() == NixErrno::EINTR
+            {}
+        }
+        let _ = self.previous_mask.thread_set_mask();
+    }
+}
+
 pub(super) fn capture_preflight(
     dir: &File,
     name: &OsStr,
     expected: Fingerprint,
     deadline: Instant,
-) -> io::Result<()> {
+) -> io::Result<CaptureLease> {
     check_deadline(deadline)?;
     let (file, before) = open_regular(dir, name, expected.uid)?;
-    require_no_access_acl(&file)?;
-    if before != expected || Fingerprint::from_file(&file.metadata()?)? != before {
+    let lease = CaptureLease::acquire(file)?;
+    require_no_access_acl(&lease.file)?;
+    if before != expected || Fingerprint::from_file(&lease.file.metadata()?)? != before {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "The file changed before quarantine.",
         ));
     }
-    check_deadline(deadline)
+    check_deadline(deadline)?;
+    Ok(lease)
 }
 
 pub(super) fn snapshot(
@@ -291,6 +383,11 @@ pub(super) fn display_path(user: &str, relative: &[u8]) -> String {
         }
     }
     escaped
+}
+
+pub(super) enum Entry {
+    Directory(PathBuf, File),
+    File(PathBuf),
 }
 
 pub(super) struct Walk {
@@ -393,7 +490,7 @@ impl Walk {
 
     /// Return one directory entry per step so skipped entries and empty
     /// directories are included in the caller's batch budget.
-    pub(super) fn step(&mut self, home: &File) -> Option<io::Result<Option<PathBuf>>> {
+    pub(super) fn step(&mut self, home: &File) -> Option<io::Result<Entry>> {
         while let Some(frame) = self.frames.last_mut() {
             let Some(entry) = frame.entries.read() else {
                 self.frames.pop();
@@ -425,15 +522,11 @@ impl Walk {
                             "Guard directory depth limit",
                         ));
                     }
-                    let child = confined(
-                        home,
-                        relative.as_os_str(),
-                        OFlag::O_RDONLY | OFlag::O_DIRECTORY,
-                    )?;
-                    self.frames.push(Frame::new(relative, &child)?);
-                    Ok(None)
+                    let child = directory(home, &relative)?;
+                    self.frames.push(Frame::new(relative.clone(), &child)?);
+                    Ok(Entry::Directory(relative, child))
                 } else if kind == FileType::RegularFile {
-                    Ok(Some(relative))
+                    Ok(Entry::File(relative))
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::Unsupported,

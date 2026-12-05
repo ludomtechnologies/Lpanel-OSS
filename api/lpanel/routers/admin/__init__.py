@@ -25,6 +25,7 @@ from lpanel.routers.admin import (
     sites,
     system,
     tools,
+    waf,
 )
 from lpanel.routers.admin.pagination import BeforeId, Page, page
 from lpanel.routers.auth import UserView
@@ -54,6 +55,7 @@ router.include_router(settings.router)
 router.include_router(runtime.router)
 router.include_router(tools.router)
 router.include_router(php_versions.router)
+router.include_router(waf.router)
 router.include_router(nodes.router)
 router.include_router(files.router)
 router.include_router(guard.admin_router)

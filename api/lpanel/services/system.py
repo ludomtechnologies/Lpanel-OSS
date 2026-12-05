@@ -22,7 +22,7 @@ from lpanel.agent import (
 from lpanel.db import write_transaction
 from lpanel.license import release_version
 from lpanel.models import Account, Job, Site, User
-from lpanel.services import accounts, hosted_config, hosting_tools, jobs
+from lpanel.services import accounts, hosted_config, hosting_tools, jobs, waf
 from lpanel.services.audit import audit
 from lpanel.services.auth import utcnow
 
@@ -589,11 +589,12 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
                 Site.pointers,
                 Site.protected_paths,
                 Site.site_tools,
+                Site.waf,
             )
             .join(Account, Site.account_id == Account.id)
             .order_by(Site.id)
         )
-        for user, domain, php, aliases, pointers, protected, rules in db.execute(
+        for user, domain, php, aliases, pointers, protected, rules, waf_policy in db.execute(
             sites
         ).yield_per(1000):
             entry: dict[str, JsonValue] = {
@@ -608,6 +609,8 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
                 entry["protected_paths"] = [*protected]
             if rules is not None:
                 entry["site_tools"] = rules
+            if waf_policy is not None:
+                entry["waf"] = waf_policy
             append("sites", entry)
 
     chunks.append(chunk)
@@ -635,6 +638,14 @@ def rebuild(
             ).all()
         for site_id, domain, username in to_reconcile:
             hosting_tools.reconcile_site_tools(db, agent, site_id, domain, username)
+        with db.begin():
+            pending_waf = db.execute(
+                select(Site.id, Site.domain, Account.username)
+                .join(Account, Site.account_id == Account.id)
+                .where(Site.pending_waf.is_not(None))
+            ).all()
+        for site_id, domain, username in pending_waf:
+            waf.reconcile(db, agent, site_id, domain, username, rebuilding=True)
         chunks = _rebuild_chunks(db)
         with db.begin():
             audit(

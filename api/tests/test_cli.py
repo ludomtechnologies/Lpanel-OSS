@@ -32,7 +32,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0057"
+HEAD_REVISION = "0059"
 runner = CliRunner()
 
 
@@ -212,6 +212,27 @@ def test_migrate_preserves_existing_full_backup_metadata(db_path: Path) -> None:
     engine.dispose()
 
 
+def test_migrate_from_r7_4_indexes_quarantine_receipts(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path}"
+    with db.create_db_engine(db_url, mode="rwc").begin() as connection:
+        config = db.migration_config()
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0058")
+        connection.exec_driver_sql(
+            "INSERT INTO audit_log (action, target, details) VALUES (?, ?, '{}')",
+            ("guard.auto_quarantine", "guard:fixture"),
+        )
+
+    db.migrate(db_url)
+    assert db.current_revision(db_url) == HEAD_REVISION
+    lookup = "SELECT id FROM audit_log WHERE action = ? AND target = ? LIMIT 1"
+    params = ("guard.auto_quarantine", "guard:fixture")
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute(lookup, params).fetchone() == (1,)
+        plan = connection.execute(f"EXPLAIN QUERY PLAN {lookup}", params).fetchall()
+        assert any("ix_audit_log_action_target" in row[3] for row in plan), plan
+
+
 def test_migrate_from_live_fix_node_release(db_path: Path) -> None:
     db_url = f"sqlite:///{db_path}"
     config = db.migration_config()
@@ -286,7 +307,7 @@ def test_existing_git_push_key_does_not_gain_deployment_permission(
     with db.create_db_engine(db_url, mode="rwc").begin() as connection:
         config = db.migration_config()
         config.attributes["connection"] = connection
-        command.upgrade(config, "0042")
+        command.upgrade(config, "0045")
         connection.exec_driver_sql("""
             INSERT INTO users (id, email, password_hash, role, name)
             VALUES (1, 'client@example.test', 'unused', 'client', 'Client')

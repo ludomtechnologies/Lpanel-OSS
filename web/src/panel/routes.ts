@@ -15,6 +15,7 @@ export const clientRoutes = [
   { path: '/webdav', name: 'webdav', meta: { label: 'WebDAV accounts' }, component: () => import('./views/WebdavView.vue') },
   { path: '/cron-jobs', name: 'cron-jobs', meta: { label: 'Cron jobs' }, component: () => import('./views/CronJobsView.vue') },
   { path: '/site-tools', name: 'site-tools', meta: { label: 'Site tools' }, component: () => import('./views/SiteToolsView.vue') },
+  { path: '/waf', name: 'waf', meta: { label: 'Web firewall' }, component: () => import('./views/WafView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
   { path: '/mail', name: 'mail', meta: { label: 'Mail' }, component: () => import('./views/MailView.vue') },
   { path: '/git', name: 'git', meta: { label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },

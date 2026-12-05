@@ -7297,7 +7297,10 @@ async fn wordpress_copies_refuse_to_publish_files_from_protected_sources() {
         false,
         true,
         "/home/alice/web/example.com/public_html",
-        Some(&rules),
+        templates::VhostRules {
+            tools: Some(&rules),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert!(vhost.contents.contains("auth_basic "));

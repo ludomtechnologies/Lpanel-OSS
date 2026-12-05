@@ -53,18 +53,28 @@ quarantines that lack verified access permissions. Hash exceptions match
 those exact bytes anywhere in the account. Path exceptions apply to future
 contents at the same path.
 
-## Upload watching design for R7.3
+## On-upload scanning
 
-The agent will register inotify watches on account directories opened through
-the existing confined walker. Close-write and move-into-directory events
-will queue a scan of the completed file. Directory additions will register
-new watches and schedule a scan of the new subtree. The watcher will
-coalesce events in a bounded queue scoped to the account incarnation. Queue
-overflow or a watch registration failure will schedule an account scan.
+In the admin Guard page, enable **Scan web files on upload** to watch local
+account `web` trees. This option starts disabled and runs independently of
+daily scans. It picks up newly created names, files moved into watched
+directories, and files whose writable handles close. Scanning is asynchronous,
+so a file can be served before Guard finishes checking it.
 
-Events will supply hints only. Before scanning or quarantining, the agent
-will reopen the candidate beneath the current account home and run the same
-ownership, snapshot, detection, allow-list and quarantine checks as the
-scheduled scanner. Account deletion will invalidate that account's pending
-events. Findings will remain in the same store and use the existing alert
-deduplication.
+Guard checks the web tree when watching starts and when a directory is added,
+moved or replaced. Each account has its own inotify queue, and Guard
+coalesces repeated events for a path and gives each account a bounded turn.
+If events are lost or a watch cannot be installed, Guard walks the affected
+web tree in batches. Guard requires a Linux read lease on the inode it will
+quarantine and defers while an upload has that inode open for writing. Busy
+files and transient scan failures are retried.
+An account with a busy lifecycle operation waits for a later turn.
+
+The agent treats event paths as hints and reopens them under the account
+home. It rejects a queued request if the home has been replaced. On-upload
+scans use the same detectors, allow-list, quarantine policy and findings
+store as other scans. The agent durably queues each automatic quarantine's
+audit event before discarding the original inode. The API acknowledges each
+event after committing its audit entry. Event delivery continues with upload
+scanning disabled and after findings or accounts are removed. If the audit
+queue fills, Guard defers automatic quarantine until space is available.

@@ -69,7 +69,11 @@ pub(crate) async fn recover(
     runner: &dyn CommandRunner,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let host = PhpHost { fs, runner };
+    let host = PhpHost {
+        fs,
+        runner,
+        package_unit: None,
+    };
     let Some(bytes) = read_file(host.fs, JOURNAL, 4 * 1024 * 1024)? else {
         return Ok(());
     };

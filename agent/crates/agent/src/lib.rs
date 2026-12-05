@@ -28,6 +28,12 @@ pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
 mod login_events;
 mod mail;
+mod modsecurity;
+pub use modsecurity::audit::retain_audit_events as retain_waf_audit_events;
+pub use modsecurity::{
+    prepare_audit_storage as prepare_waf_audit_storage,
+    prune_audit_storage as prune_waf_audit_storage,
+};
 mod monitoring;
 mod operations;
 mod php_versions;
@@ -100,6 +106,7 @@ pub async fn serve_with_recovery(
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
     let ftp = ops.clone();
     let ftp = tokio::spawn(async move { ftp::restore(&ftp).await });
+    let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let traffic = tokio::spawn(traffic::run(ops.clone()));
     let result = serve_with_context(
@@ -117,6 +124,7 @@ pub async fn serve_with_recovery(
     ftp.abort();
     metrics.abort();
     traffic.abort();
+    uploads.abort();
     result
 }
 
@@ -247,7 +255,8 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "php.remove"
         | "php.enable_source"
         | "ftp.configure"
-        | "mail.configure_spam" => php_versions::PACKAGE_TIMEOUT,
+        | "mail.configure_spam"
+        | "waf.enable" => php_versions::PACKAGE_TIMEOUT,
         "ftp.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request

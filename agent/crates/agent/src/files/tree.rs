@@ -9,6 +9,8 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
+    thread,
+    time::{Duration, Instant},
 };
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -743,14 +745,27 @@ fn finish_edit(
 fn acquire_read_lease(file: &File) -> Result<(), ResponseError> {
     // A read lease refuses existing writers and delays new write opens and
     // truncations while held. The worker blocks SIGIO notifications.
-    // SAFETY: file is open for reading and F_SETLEASE takes an integer argument.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == -1 {
-        return Err(ResponseError::new(
-            ErrorCode::Conflict,
-            "The file is in use or its filesystem does not support safe editing.",
-        ));
+    let retry_until = Instant::now() + Duration::from_millis(100);
+    loop {
+        // SAFETY: file is open for reading and F_SETLEASE takes an integer argument.
+        let result = Errno::result(unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK)
+        });
+        match result {
+            Ok(_) => return Ok(()),
+            // Even a close-on-exec writer can remain open in a child until exec.
+            // Give transient contention time to clear before checking the revision again.
+            Err(Errno::EAGAIN) if Instant::now() < retry_until => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "The file is in use or its filesystem does not support safe editing.",
+                ));
+            }
+        }
     }
-    Ok(())
 }
 
 fn has_read_lease(file: &File) -> bool {
