@@ -106,6 +106,13 @@ license_activate "$ACCOUNT_API_SOCKET"
 ASSUME_YES=1
 summary="$(print_summary_and_confirm)"
 [[ "$summary" == *"…${LICENSE_KEY: -5}"* && "$summary" != *"$LICENSE_KEY"* ]]
+(
+  WITH_AUTHOR=1
+  AUTHOR_DOMAIN=author.example.test
+  summary="$(print_summary_and_confirm)"
+  grep -Fxq '  Product site https://author.example.test/' <<<"$summary"
+  grep -Fxq '  Author back-office https://author.example.test/author/' <<<"$summary"
+)
 
 PREFIX="$(mktemp -d)"
 trap 'rm -rf -- "$PREFIX"' EXIT

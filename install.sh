@@ -91,8 +91,8 @@ Author install (Lpanel author only; also installs the account/licensing portal):
   --author-email EMAIL      Legacy portal author email (also the default admin email)
   --account-repo OWNER/NAME Private account portal repo (default: ludomtechnologies/Lpanel-Account)
   (GitHub token: env LPANEL_ACCOUNT_GITHUB_TOKEN, read-only access to that repo; asked if unset)
-  --with-author             Install the private author back-office with the portal, or add it to an existing portal
-  --author-domain DOMAIN    Dedicated hostname for the author back-office (required with --with-author)
+  --with-author             Install the product site and author back-office alongside the account portal
+  --author-domain DOMAIN    Dedicated hostname for the product site and back-office (required with --with-author)
   (GitHub token: env LPANEL_AUTHOR_GITHUB_TOKEN, read-only access to LPanel-Author; prompted if needed)
 
 Additional server options (Node.js app server, PHP web server, load balancer):
@@ -774,6 +774,10 @@ cloudflare_guidance() {
   printf '  Mail host %s must be DNS-only (grey cloud). See docs/CLOUDFLARE.md.\n' "$MAIL_HOST"
 }
 
+author_site_links() {
+  printf '  Product site https://%s/\n  Author back-office https://%s/author/\n' "$AUTHOR_DOMAIN" "$AUTHOR_DOMAIN"
+}
+
 print_summary_and_confirm() {
   printf '\n%sSummary%s\n' "$C_BOLD" "$C_RESET"
   printf '  Admin Panel          https://%s\n' "$ADMIN_DOMAIN"
@@ -787,7 +791,7 @@ print_summary_and_confirm() {
   else
     printf '  License key          …%s   (checked with %s next)\n' "${LICENSE_KEY: -5}" "$ACCOUNT_URL"
   fi
-  if [[ $WITH_AUTHOR -eq 1 ]]; then printf '  Author back-office  https://%s\n' "$AUTHOR_DOMAIN"; fi
+  if [[ $WITH_AUTHOR -eq 1 ]]; then author_site_links; fi
   if [[ "$WEB_STACK" == ols ]]; then
     printf '  PHP web server       OpenLiteSpeed + LSPHP 8.3 (behind nginx)\n'
   else
@@ -1584,7 +1588,7 @@ install_author_site() {
   [[ $SKIP_SSL -eq 1 ]] || options+=(--ssl)
   printf '%s\n' "$AUTHOR_GH_TOKEN" "$CLOUDFLARE_TOKEN" | "$helper" "$AUTHOR_DOMAIN" "${options[@]}"
   unset AUTHOR_GH_TOKEN
-  ok "author back-office configured at https://$AUTHOR_DOMAIN"
+  author_site_links
   info "For account creation or migration, see docs/AUTHOR-SITE.md"
 }
 
@@ -2135,6 +2139,7 @@ ${C_GREEN}${C_BOLD}Lpanel $v is installed.${C_RESET}
   License        …${LICENSE_KEY: -5} — $LICENSE_PLAN, valid until $LICENSE_EXPIRES
                  (manage it at $ACCOUNT_URL; renewing keeps the same key)
 $(account_done_lines)
+$(if [[ $WITH_AUTHOR -eq 1 ]]; then author_site_links; fi)
 $(cloudflare_guidance)
   Admin username $ADMIN_USER
   Admin password $ADMIN_PASS

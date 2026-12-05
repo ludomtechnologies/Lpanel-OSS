@@ -546,8 +546,10 @@ sed -e "s|^PREFIX=.*|PREFIX=$fixture/panel|" \
   -e '/^    \[\[ \$EUID -eq 0 \]\] || die "run as root/d' \
   "$ROOT/install.sh" >"$fixture/install.sh"
 LPANEL_AUTHOR_GITHUB_TOKEN=github_pat_fixture bash "$fixture/install.sh" \
-  --with-author --author-domain AUTHOR.EXAMPLE.TEST --skip-ssl --yes
+  --with-author --author-domain AUTHOR.EXAMPLE.TEST --skip-ssl --yes >"$fixture/author-install-output"
 [[ -f "$fixture/existing-panel-used-helper" ]]
+grep -Fxq '  Product site https://author.example.test/' "$fixture/author-install-output"
+grep -Fxq '  Author back-office https://author.example.test/author/' "$fixture/author-install-output"
 if bash "$fixture/install.sh" --with-author --author-domain author.example.test \
     --role node --skip-ssl --yes >"$fixture/wrong-role" 2>&1; then exit 1; fi
 grep -Fq 'only available on panel servers' "$fixture/wrong-role"
