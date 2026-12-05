@@ -30,8 +30,15 @@ export function createPanelRouter(
   })
 
   router.beforeEach(async (to) => {
-    if (to.name === 'login' || to.meta.public === true || await session.restore(api)) return true
-    return { name: 'login', query: { next: to.fullPath }, replace: true }
+    if (to.name === 'login' || to.meta.public === true) return true
+    if (!await session.restore(api)) return { name: 'login', query: { next: to.fullPath }, replace: true }
+    if (session.user?.role === 'reseller' && to.meta.reseller !== true) {
+      return { name: 'reseller-clients', replace: true }
+    }
+    if (session.user?.role !== 'reseller' && to.meta.reseller === true) {
+      return { name: 'home', replace: true }
+    }
+    return true
   })
 
   return router

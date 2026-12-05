@@ -25,8 +25,11 @@ _OPERATION_TIMEOUTS = {
     "ftp.configure": 700.0,
     "git.repository": 65.0,
     "account.suspend": 180.0,
+    "account.sync_quota": 50.0,
+    "account.sync_quota_batch": 50.0,
     "account.unsuspend": 180.0,
     "account.delete": 180.0,
+    "account.finalize_bandwidth": 45.0,
     "site.delete": 180.0,
     "site.set_php": 180.0,
     "php.enable_source": 610.0,
@@ -72,6 +75,10 @@ class AgentAccountDeleteRefusedError(AgentConflictError):
     code = "account_delete_refused"
 
 
+class AgentBandwidthDrainPendingError(AgentError):
+    code = "bandwidth_drain_pending"
+
+
 class AgentConfigTestFailedError(AgentError):
     code = "config_test_failed"
 
@@ -103,6 +110,7 @@ _ERROR_TYPES: dict[str, type[AgentError]] = {
         AgentNotFoundError,
         AgentConflictError,
         AgentAccountDeleteRefusedError,
+        AgentBandwidthDrainPendingError,
         AgentConfigTestFailedError,
         AgentCommandFailedError,
         AgentInternalError,

@@ -128,6 +128,8 @@ async function verify() {
         <dt>Databases</dt><dd>{{ review.max_databases }}</dd>
         <dt>Storage</dt><dd>{{ review.disk_mb }} MB</dd>
         <dt>Bandwidth</dt><dd>{{ review.bandwidth_gb }} GB</dd>
+        <dt>Inode limit</dt><dd>{{ review.inode_limit ?? 'Unlimited' }}</dd>
+        <dt>Dedicated IPs</dt><dd>{{ review.dedicated_ips ?? 0 }}</dd>
       </dl>
       <label v-if="!orderOnly" class="field">Choose your password
         <input v-model="password" type="password" autocomplete="new-password" :disabled="pending" required>

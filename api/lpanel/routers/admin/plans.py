@@ -21,7 +21,7 @@ from lpanel.routers.dependencies import (
     require_license_active,
 )
 from lpanel.routers.plans import PublicPlanView
-from lpanel.services import accounts, hosted_config, plans
+from lpanel.services import accounts, hosted_config, plans, resellers
 
 router = APIRouter(prefix="/plans")
 PlanId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -34,9 +34,12 @@ ORDER_REVISION_RESPONSE = {
 
 class AdminPlanView(PublicPlanView):
     id: int
+    reseller_id: int | None
     max_db_user_connections: int
     max_cron_jobs: int
     max_domain_attachments: int
+    inode_limit: int | None
+    dedicated_ips: int
     mail_quota_mb: int | None
     is_public: bool
     sort_order: int
@@ -141,6 +144,7 @@ def update_plan(
         plans.PlanConflict,
         accounts.AccountConflict,
         hosted_config.HostedConfigConflict,
+        resellers.ResellerConflict,
     ) as exc:
         raise HTTPException(409, str(exc)) from exc
     except AgentError as exc:

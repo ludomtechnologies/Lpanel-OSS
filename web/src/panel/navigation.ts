@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Settings2, ShieldCheck, Terminal, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, Terminal, UserRound, Users } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -27,17 +27,20 @@ const icons = {
   backups: Database,
   profile: UserRound,
   'login-logs': ShieldCheck,
+  'api-keys': KeyRound,
   upgrade: ArrowUpCircle,
 }
+
+const accountSections = ['profile', 'api-keys', 'login-logs', 'upgrade']
 
 export const groups: NavigationGroup[] = [
   {
     label: 'Workspace',
-    items: clientRoutes.filter(({ name }) => name !== 'profile' && name !== 'upgrade' && name !== 'login-logs').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => !accountSections.includes(name)).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
   {
     label: 'Account',
-    items: clientRoutes.filter(({ name }) => name === 'profile' || name === 'upgrade' || name === 'login-logs').map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
+    items: clientRoutes.filter(({ name }) => accountSections.includes(name)).map(({ name, meta }) => ({ label: meta.label, to: { name }, icon: icons[name] })),
   },
 ]
 
@@ -47,3 +50,11 @@ export const actions: Command[] = [
   { label: 'Manage site certificates', to: { name: 'ssl' }, icon: ShieldCheck, action: true },
   { label: 'Change password', to: { name: 'profile', hash: '#change-password' }, icon: UserRound, action: true },
 ]
+
+export const resellerGroups: NavigationGroup[] = [{
+  label: 'Workspace',
+  items: [
+    { label: 'Clients', to: { name: 'reseller-clients' }, icon: Users },
+    { label: 'Plans', to: { name: 'reseller-plans' }, icon: Package },
+  ],
+}]

@@ -19,8 +19,8 @@ from lpanel.db import write_transaction
 from lpanel.models import Account, User
 from lpanel.routers.dependencies import (
     Agent,
-    Authenticated,
     Db,
+    PanelUser,
     client_ip,
     require_admin,
     require_client,
@@ -127,9 +127,9 @@ def save_policy(
 @admin_router.get("/accounts")
 @client_router.get("/accounts")
 def accounts(
-    db: Db, actor: Authenticated, after: AccountKey | None = None
+    db: Db, user: PanelUser, after: AccountKey | None = None
 ) -> GuardAccountsPage:
-    rows = guard.accounts(db, _owner(actor[1]), _account_id(after) if after else 0)
+    rows = guard.accounts(db, _owner(user), _account_id(after) if after else 0)
     return GuardAccountsPage(
         items=[
             GuardAccount(id=str(row.id), username=row.username) for row in rows[:100]
@@ -145,10 +145,10 @@ async def findings(
     request: Request,
     db: Db,
     agent: Agent,
-    actor: Authenticated,
+    user: PanelUser,
     before: guard.GuardId | None = None,
 ) -> GuardAccountFindings:
-    account_id, owner_id = _account_id(id), _owner(actor[1])
+    account_id, owner_id = _account_id(id), _owner(user)
     username = _account(db, account_id, owner_id).username
     db.rollback()
     limits: GuardRequestLimits = request.app.state.guard_request_limits
@@ -168,9 +168,8 @@ async def findings(
 @admin_router.post("/accounts/{id}/scan", status_code=202)
 @client_router.post("/accounts/{id}/scan", status_code=202)
 def scan(
-    id: AccountKey, request: Request, db: Db, actor: Authenticated
+    id: AccountKey, request: Request, db: Db, user: PanelUser
 ) -> guard.GuardScanJob:
-    user = actor[1]
     try:
         job = guard.request_scan(
             db,
@@ -194,9 +193,8 @@ async def change(
     request: Request,
     db: Db,
     agent: Agent,
-    actor: Authenticated,
+    user: PanelUser,
 ) -> Response:
-    user = actor[1]
     account_id, owner_id, actor_id = _account_id(id), _owner(user), user.id
     if data.action == "recover" and owner_id is not None:
         raise HTTPException(403, "Only administrators can recover a displaced entry.")
@@ -218,6 +216,7 @@ async def change(
                 user_id=actor_id,
                 ip=ip,
                 details=details,
+                dispatch=True,
             )
         return username
 

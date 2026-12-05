@@ -40,7 +40,7 @@ async function mountPanel(
     const request = input as Request
     requests.push(request)
     switch (new URL(request.url).pathname) {
-      case '/api/client/me': {
+      case '/api/auth/me': {
         const session = readSession(request)
         return session ? Response.json(session.user) : new Response(null, { status: 401 })
       }
@@ -119,6 +119,33 @@ test('Sites creates a subdomain under the selected site and saves separate alias
   await vi.waitFor(() => expect(root.content).toContain('Domain names updated.'))
   const patch = requests.find((request) => request.method === 'PATCH' && request.url.endsWith('/api/client/sites/9/domains'))!
   expect(await patch.json()).toEqual({ aliases: ['alias.test', 'new-alias.test'], pointers: ['new-parked.test'] })
+})
+
+test('a reseller can invite a client using the reseller API and its session CSRF token', async () => {
+  const { root } = await mountPanel('/', async (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/reseller/privileges') return Response.json({ can_manage_clients: true, max_clients: 2 })
+    if (path === '/api/reseller/clients' && request.method === 'GET') {
+      return Response.json([])
+    }
+    expect(path).toBe('/api/reseller/clients')
+    expect(request.method).toBe('POST')
+    expect(request.headers.get('X-CSRF-Token')).toBe('client-token')
+    expect(await request.json()).toEqual({ name: 'New client', email: 'new@example.test' })
+    return new Response(null, { status: 202 })
+  }, () => ({ ...clientSession, user: { ...user, role: 'reseller' } }))
+
+  await vi.waitFor(() => expect(root.content).toContain('0 of 2 client slots used'))
+  root.findAll('button').find((button) => button.content.trim() === 'Invite client')?.click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  const [name, email] = form.findAll('input')
+  fillInput(name, 'New client')
+  fillInput(email, 'new@example.test')
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Client invitation request accepted.'))
+  expect(root.content).toContain('0 of 2 client slots used')
+  expect(root.content).toContain('No clients yet.')
 })
 
 test('a client can create and download a backup and queue a database restore', async () => {
@@ -268,7 +295,7 @@ test.each([true, false])('password reset revalidates a cached session when revok
   submit(form)
   await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('login'))
   expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
-    '/api/auth/csrf', '/api/auth/reset-password', '/api/client/me',
+    '/api/auth/csrf', '/api/auth/reset-password', '/api/auth/me',
   ])
   expect(root.content.includes('Sign out')).toBe(!revoked)
 })
@@ -724,7 +751,7 @@ test.each([
 test('the form stays closed if the account changes while the profile loads', async () => {
   const { root, requests } = await mountPanel('/profile', () => {
     throw new Error('Unexpected mutation')
-  }, (request) => new URL(request.url).pathname === '/api/client/me'
+  }, (request) => new URL(request.url).pathname === '/api/auth/me'
     ? clientSession
     : { user: otherUser, csrf_token: 'replacement-token' })
 
@@ -759,7 +786,7 @@ test('password changes require matching confirmation, preserve input, and clear 
   confirmation.dispatchEvent(new Event('input'))
   await nextTick()
   submit(form)
-  await vi.waitFor(() => expect(root.content).toContain('Password changed.'))
+  await vi.waitFor(() => expect(root.content).toContain('Password changed. Your API keys were revoked.'))
 
   const mutation = requests.find(({ method }) => method === 'POST')
   expect(mutation?.headers.get('X-CSRF-Token')).toBe('client-token')

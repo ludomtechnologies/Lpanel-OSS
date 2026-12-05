@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from fastapi import HTTPException
 
 from lpanel.agent import (
+    AgentBandwidthDrainPendingError,
     AgentConflictError,
     AgentConnectionError,
     AgentError,
@@ -26,6 +27,8 @@ def account_errors() -> Iterator[None]:
         raise HTTPException(422, str(error)) from None
     except AgentConnectionError:
         raise HTTPException(503, "The agent is unavailable.") from None
+    except AgentBandwidthDrainPendingError as error:
+        raise HTTPException(503, str(error), headers={"Retry-After": "1"}) from None
     except AgentTimeoutError:
         raise HTTPException(504, "The agent call timed out.") from None
     except AgentError:

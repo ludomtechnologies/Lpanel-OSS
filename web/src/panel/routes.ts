@@ -24,6 +24,7 @@ export const clientRoutes = [
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
+  { path: '/api-keys', name: 'api-keys', meta: { label: 'API keys' }, component: () => import('../shared/views/ApiKeysView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 
@@ -62,5 +63,7 @@ const clientAuthRoutes = [
 
 export const clientPanelRoutes: RouteRecordRaw[] = [
   ...clientRoutes, ...clientAuthRoutes,
+  { path: '/reseller/clients', name: 'reseller-clients', meta: { reseller: true, label: 'Clients' }, component: () => import('./views/ResellerClientsView.vue') },
+  { path: '/reseller/plans', name: 'reseller-plans', meta: { reseller: true, label: 'Plans' }, component: () => import('./views/ResellerPlansView.vue') },
   { path: '/sites/uptime', name: 'site-uptime', component: () => import('./views/UptimeView.vue'), meta: { label: 'Site uptime' } },
 ]

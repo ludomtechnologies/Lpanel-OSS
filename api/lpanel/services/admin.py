@@ -1,14 +1,14 @@
 import re
 from collections.abc import Sequence
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lpanel.db import create_db_engine, write_transaction
-from lpanel.models import Session as LoginSession
-from lpanel.models import User
+from lpanel.models import Reseller, User
 from lpanel.services.audit import audit
 from lpanel.services.auth import (
+    invalidate_user_credentials,
     password_hasher,
     replace_password,
     utcnow,
@@ -84,8 +84,12 @@ def disable_user(db: Session, user_id: int) -> None:
         user = db.get(User, user_id)
         if user is None:
             raise ValueError("User not found.")
-        if user.status == "disabled":
+        invalidate_user_credentials(db, user_id, utcnow())
+        if user.status == "disabled" and not user.reseller_disabled:
             return
         user.status = "disabled"
-        db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
+        user.reseller_disabled = False
+        reseller = db.get(Reseller, user_id) if user.role == "reseller" else None
+        if reseller is not None:
+            reseller.revision += 1
         audit(db, "user.disable", f"user:{user_id}")

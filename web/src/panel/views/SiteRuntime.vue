@@ -176,10 +176,10 @@ function disableRedis() {
         <template v-if="data.site.redis">
           <p>Socket <code>{{ data.site.redis.socket }}</code> · {{ data.site.redis.memory_mb }} MiB</p>
           <div class="actions">
-            <button type="button" @click="revealed = !revealed">{{ revealed ? 'Hide credentials' : 'Show credentials' }}</button>
+            <button v-if="'password' in data.site.redis" type="button" @click="revealed = !revealed">{{ revealed ? 'Hide credentials' : 'Show credentials' }}</button>
             <button type="button" :disabled="busy" @click="disableRedis">Remove cache</button>
           </div>
-          <dl v-if="revealed">
+          <dl v-if="revealed && 'password' in data.site.redis">
             <dt>Username</dt><dd><code>{{ data.site.redis.username }}</code></dd>
             <dt>Password</dt><dd class="runtime-secret"><code>{{ data.site.redis.password }}</code></dd>
           </dl>

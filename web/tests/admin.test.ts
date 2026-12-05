@@ -14,6 +14,7 @@ import BackupsView from '../src/admin/views/BackupsView.vue'
 import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
+import ResellersView from '../src/admin/views/ResellersView.vue'
 import PhpVersions from '../src/admin/views/PhpVersions.vue'
 import QuickAppSettings from '../src/admin/views/QuickAppSettings.vue'
 import SitesView from '../src/admin/views/SitesView.vue'
@@ -357,9 +358,9 @@ test('admin settings guard stale saves and the license view follows the current 
 })
 
 const starter: AdminSchema['AdminPlanView'] = {
-  id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
+  id: 1, reseller_id: null, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
   period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
-  disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+  disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, inode_limit: null, dedicated_ips: 0, max_sites: 1, max_databases: 1,
   max_domain_attachments: 10, ssh_enabled: false,
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
@@ -407,6 +408,57 @@ test.each([
   ])
   expect(requests[2].headers.get('X-CSRF-Token')).toBe('admin-token')
   expect(await requests[2].json()).toEqual(hasRevision ? { ids: [id, 1], revision } : { ids: [id, 1], expected_ids: [1, id] })
+})
+
+test('a stale reseller edit submits its original revision and requires reopening the form', async () => {
+  const privileges = {
+    can_manage_clients: true, can_manage_plans: true, max_clients: 10, max_plans: 5,
+    disk_mb: 512, bandwidth_gb: 16, max_sites: 4, max_databases: 2,
+  }
+  const opened = {
+    id: 2, name: 'Hosting Co', email: 'reseller@example.test', status: 'active',
+    email_verified_at: baseline.checked_at, privileges, revision: 5,
+  }
+  const latest = {
+    ...opened, revision: 6, status: 'disabled',
+    privileges: { ...privileges, can_manage_clients: false, can_manage_plans: false },
+  }
+  const detail = 'This reseller changed. Reload before editing.'
+  const fetchMock = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json({ items: [opened], next_before_id: null }))
+    .mockResolvedValueOnce(Response.json({ csrf_token: 'admin-token' }))
+    .mockResolvedValueOnce(Response.json({ detail }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ items: [latest], next_before_id: null }))
+  const pinia = createPinia()
+  const app = renderer.createApp(ResellersView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(pinia)
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain('Hosting Co'))
+  root.button('Edit').click()
+  await nextTick()
+  const [form] = root.findAll('form')
+  const [name] = form.findAll('input')
+  name.value = 'Stale rename'
+  name.dispatchEvent(new Event('input'))
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+
+  await vi.waitFor(() => expect(useToasts(pinia).message).toBe(detail))
+  const writes = fetchMock.mock.calls.map(([request]) => request as Request).filter(({ method }) => method === 'PUT')
+  expect(writes).toHaveLength(1)
+  expect(writes[0].headers.get('X-CSRF-Token')).toBe('admin-token')
+  expect(await writes[0].json()).toEqual({
+    name: 'Stale rename', status: 'active', privileges, revision: 5,
+  })
+  root.button('Cancel').click()
+  await nextTick()
+  root.button('Edit').click()
+  await nextTick()
+  const [status] = root.findAll('select')
+  expect(status.options[status.selectedIndex].value).toBe('disabled')
 })
 
 test('the Jobs view sends the exact next-page cursor and can return to the first page', async () => {

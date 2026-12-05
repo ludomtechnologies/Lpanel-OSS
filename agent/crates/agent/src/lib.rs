@@ -1,4 +1,5 @@
 mod account;
+mod account_quota;
 pub mod acme;
 mod appinstall;
 mod backup;
@@ -250,6 +251,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
+        "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
         "php.install"

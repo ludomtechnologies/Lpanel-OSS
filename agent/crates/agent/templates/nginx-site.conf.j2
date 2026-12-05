@@ -1,3 +1,25 @@
+{% macro dedicated_host_guard(names) %}
+    if ($http_host = "") { return 421; }
+    if ($host !~* "^(?:{{ names }})$") { return 421; }
+{%- endmacro %}
+{% macro bandwidth_limits() %}
+    limit_rate $lpanel_bandwidth_rate;
+    limit_rate_after 1m;
+    fastcgi_ignore_headers X-Accel-Limit-Rate;
+    proxy_ignore_headers X-Accel-Limit-Rate;
+    set $lpanel_bandwidth_rate 0;
+    set $lpanel_bandwidth_file "";
+    if ($uri !~ "^/[.]well-known/acme-challenge/") {
+        set $lpanel_bandwidth_file {{ bandwidth_marker }};
+    }
+    if (-f $lpanel_bandwidth_file) {
+        set $lpanel_log_bandwidth 0;
+        return 503 "Monthly bandwidth quota reached.\n";
+    }
+    if (-f {{ bandwidth_rate_marker }}) {
+        set $lpanel_bandwidth_rate 256k;
+    }
+{%- endmacro -%}
 # managed-by: lpanel
 # lpanel-account: {{ user }}
 {% if waf_policy %}
@@ -52,12 +74,23 @@ map $lpanel_auth_{{ tools.key }} $lpanel_auth_source_{{ tools.key }} {
 }
 {% endif %}
 {% endif %}
+{% if quota_log %}
+log_format {{ quota_format }} '$msec $body_bytes_sent';
+{% endif %}
 server {
+{% if address %}
+    listen {{ address }}:80;
+{% else %}
     listen 80;
     listen [::]:80;
+{% endif %}
 {% if tls_dir %}
+{% if address %}
+    listen {{ address }}:443 ssl http2;
+{% else %}
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
+{% endif %}
     ssl_certificate {{ tls_dir }}/fullchain.pem;
     ssl_certificate_key {{ tls_dir }}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -65,6 +98,9 @@ server {
     server_name {{ domain }}{% for alias in aliases %} {{ alias }}{% endfor %};
 
     access_log {{ access_log }};
+{% if quota_log %}
+    access_log {{ quota_log }} {{ quota_format }}{% if bandwidth_marker and not suspended %} if=$lpanel_log_bandwidth{% endif %};
+{% endif %}
     error_log {{ error_log }}{% if waf_active %} crit{% endif %};
 
     server_tokens off;
@@ -72,10 +108,18 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
+{% if (bandwidth_marker and not suspended) or wordpress_gate %}
+    open_file_cache off;
+{% endif %}
+{% if bandwidth_marker and not suspended %}
+    set $lpanel_log_bandwidth 1;
+{% endif %}
+{% if dedicated_hosts %}
+{{ dedicated_host_guard(dedicated_hosts) }}
+{% endif %}
 {% if wordpress_gate %}
     # The inherited file descriptor identifies workers that loaded this gate.
     access_log {{ wordpress_worker_log }} combined if=0;
-    open_file_cache off;
     set $lpanel_wordpress_maintenance 0;
     set $lpanel_wordpress_probe "";
     set $lpanel_wordpress_cutover "";
@@ -97,6 +141,9 @@ server {
 {% endif %}
 {% if waf_include %}
     include {{ waf_include }};
+{% endif %}
+{% if bandwidth_marker and not suspended %}
+{{ bandwidth_limits() }}
 {% endif %}
 {% if tools %}
 {% if tools.protection %}
@@ -227,19 +274,40 @@ server {
 {% if pointers %}
 # lpanel-domain-pointers
 server {
+{% if address %}
+    listen {{ address }}:80;
+{% else %}
     listen 80;
     listen [::]:80;
+{% endif %}
 {% if tls_dir %}
+{% if address %}
+    listen {{ address }}:443 ssl http2;
+{% else %}
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
+{% endif %}
     ssl_certificate {{ tls_dir }}/fullchain.pem;
     ssl_certificate_key {{ tls_dir }}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 {% endif %}
     server_name{% for pointer in pointers %} {{ pointer }}{% endfor %};
     access_log {{ access_log }};
+{% if quota_log %}
+    access_log {{ quota_log }} {{ quota_format }}{% if bandwidth_marker and not suspended %} if=$lpanel_log_bandwidth{% endif %};
+{% endif %}
     error_log {{ error_log }};
     server_tokens off;
+{% if bandwidth_marker and not suspended %}
+    open_file_cache off;
+    set $lpanel_log_bandwidth 1;
+{% endif %}
+{% if dedicated_pointers %}
+{{ dedicated_host_guard(dedicated_pointers) }}
+{% endif %}
+{% if bandwidth_marker and not suspended %}
+{{ bandwidth_limits() }}
+{% endif %}
 
     location ^~ /.well-known/acme-challenge/ {
         root /var/lib/lpanel-acme;

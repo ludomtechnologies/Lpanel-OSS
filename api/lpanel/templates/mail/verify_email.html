@@ -2,6 +2,7 @@
 <html lang="en">
 <body>
   <p>Hello{% if name %} {{ name }}{% endif %},</p>
+  {% if invitation|default(false) %}<p>You have been invited to join Lpanel as a {% if reseller_invitation %}reseller{% else %}client managed by {{ reseller_name }}{% endif %}.</p>{% endif %}
   {% if primary_domain|default(false) %}<p>Domain: {{ primary_domain }}{% if plan_name|default(false) %}<br>Plan: {{ plan_name }}{% endif %}</p>{% endif %}
   <p><a href="{{ action_url }}">{% if confirm_order|default(false) %}Confirm your hosting order{% else %}Verify your Lpanel email address{% if set_password|default(false) %} and set your password{% endif %}{% if plan_name|default(false) %} to confirm this hosting order{% endif %}{% endif %}</a>.</p>
   <p>The link expires one hour after it was requested. If you did not request it, you can ignore this email.</p>

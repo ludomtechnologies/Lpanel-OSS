@@ -13,7 +13,7 @@ from lpanel.agent import AgentClient, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.models import Account, User
 from lpanel.services import accounts
-from lpanel.services.audit import audit
+from lpanel.services.audit import actor_key_id, audit
 
 TRANSFER_LIMIT = 16 * 1024 * 1024
 TEXT_LIMIT = 64 * 1024
@@ -98,6 +98,8 @@ def execute(
     chunks: AsyncIterable[bytes] | None = None,
 ) -> dict[str, JsonValue]:
     owner = user.id if user.role == "client" else None
+    action = f"files.{params['action']}"
+    target = f"account:{account_id}"
     with accounts.lock_existing(db, database_path, account_id, owner_user_id=owner):
         with write_transaction(db) if mutate else db.begin():
             account = require_active_account(db, account_id, owner)
@@ -106,10 +108,11 @@ def execute(
                 # agent applies the mutation. File paths and contents stay out.
                 audit(
                     db,
-                    f"files.{params['action']}",
-                    f"account:{account_id}",
+                    action,
+                    target,
                     user_id=user.id,
                     ip=ip,
+                    dispatch=True,
                 )
 
         async def send() -> JsonValue:
@@ -126,6 +129,9 @@ def execute(
         result = from_thread.run(send)
         if not isinstance(result, dict) or (mutate and result):
             raise AgentProtocolError("Agent returned an invalid file response.")
+        if mutate and actor_key_id(user.id) is not None:
+            with write_transaction(db):
+                audit(db, action, target, user_id=user.id, ip=ip)
         return result
 
 

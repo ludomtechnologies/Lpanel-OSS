@@ -462,20 +462,17 @@ fn prepare_transaction(
     let mut txn = ConfigTxn::new(fs.clone());
     let mut paths = vec![site.path.clone()];
     paths.extend(stage_rules(fs, &mut txn, &user, &domain, new, false)?);
-    let root = crate::appinstall::docroot(fs, &user, &domain)?;
-    let tls = templates::has_tls(fs, &templates::certificate_dir(&domain)).map_err(fs_error)?;
     let waf = super::waf::read_policy(fs, &user, &domain)?;
-    let mut rendered = templates::render_vhost_with_root_and_rules(
+    let mut rendered = templates::render_vhost_with_saved_rules(
+        fs,
         &user,
         &domain,
         site.attachments(),
         false,
-        tls,
-        &root,
         templates::VhostRules {
             tools: Some(new),
             waf: waf.as_ref(),
-            waf_enabled: crate::modsecurity::enabled(fs)?,
+            ..Default::default()
         },
     )?;
     crate::traffic::preserve_logging(&mut rendered.contents, &domain, site.traffic_id.as_deref())?;

@@ -11,6 +11,7 @@ use minijinja::{Environment, UndefinedBehavior, context};
 use ring::digest::{SHA256, digest};
 
 use crate::{
+    account_quota::{self, VhostQuota},
     fs_root::FsRoot,
     modsecurity,
     site::{
@@ -225,12 +226,22 @@ pub(crate) fn render_vhost_with_saved_rules(
     rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
-    let tls = hosted_tls(fs, domain)?;
-    let rules = VhostRules {
-        waf_enabled: modsecurity::enabled(fs)?,
-        ..rules
-    };
-    render_vhost_with_root_and_rules(user, domain, attachments, suspended, tls, &root, rules)
+    render_hosted_vhost(
+        user,
+        domain,
+        attachments,
+        suspended,
+        VhostOptions {
+            root: &root,
+            has_tls: hosted_tls(fs, domain)?,
+            rules: VhostRules {
+                waf_enabled: modsecurity::enabled(fs)?,
+                ..rules
+            },
+            quota: account_quota::vhost_quota(fs, user)?,
+            wordpress_gate: None,
+        },
+    )
 }
 
 fn hosted_docroot(
@@ -255,7 +266,56 @@ pub(crate) fn render_vhost_with_root(
     has_tls: bool,
     root: &str,
 ) -> Result<RenderedConfig, ResponseError> {
-    let rules = (!suspended)
+    render_using_site_policy(
+        fs,
+        user,
+        domain,
+        attachments,
+        suspended,
+        VhostOptions {
+            root,
+            has_tls,
+            rules: VhostRules::default(),
+            quota: account_quota::vhost_quota(fs, user)?,
+            wordpress_gate: None,
+        },
+    )
+}
+
+pub(crate) fn render_vhost_for_quota(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    attachments: SiteAttachments<'_>,
+    suspended: bool,
+    quota: VhostQuota,
+) -> Result<RenderedConfig, ResponseError> {
+    let root = hosted_docroot(fs, user, domain, suspended)?;
+    render_using_site_policy(
+        fs,
+        user,
+        domain,
+        attachments,
+        suspended,
+        VhostOptions {
+            root: &root,
+            has_tls: hosted_tls(fs, domain)?,
+            rules: VhostRules::default(),
+            quota: Some(quota),
+            wordpress_gate: None,
+        },
+    )
+}
+
+fn render_using_site_policy(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    attachments: SiteAttachments<'_>,
+    suspended: bool,
+    options: VhostOptions<'_>,
+) -> Result<RenderedConfig, ResponseError> {
+    let tools = (!suspended)
         .then(|| hosting_tools::read(fs, user, domain))
         .transpose()?;
     let policy = if suspended {
@@ -263,21 +323,23 @@ pub(crate) fn render_vhost_with_root(
     } else {
         waf::read_policy(fs, user, domain)?
     };
-    render_vhost_with_root_and_rules(
+    render_hosted_vhost(
         user,
         domain,
         attachments,
         suspended,
-        has_tls,
-        root,
-        VhostRules {
-            tools: rules.as_ref(),
-            waf: policy.as_ref(),
-            waf_enabled: modsecurity::enabled(fs)?,
+        VhostOptions {
+            rules: VhostRules {
+                tools: tools.as_ref(),
+                waf: policy.as_ref(),
+                waf_enabled: modsecurity::enabled(fs)?,
+            },
+            ..options
         },
     )
 }
 
+#[cfg(test)]
 pub(crate) fn render_vhost_with_root_and_rules(
     user: &str,
     domain: &str,
@@ -292,9 +354,13 @@ pub(crate) fn render_vhost_with_root_and_rules(
         domain,
         attachments,
         suspended,
-        has_tls,
-        root,
-        (rules, None),
+        VhostOptions {
+            root,
+            has_tls,
+            rules,
+            quota: None,
+            wordpress_gate: None,
+        },
     )
 }
 
@@ -318,10 +384,22 @@ pub(crate) fn render_wordpress_cutover_vhost(
         &site.domain,
         attachments,
         false,
-        true,
-        root,
-        (rules, Some((marker, worker_log, generation))),
+        VhostOptions {
+            root,
+            has_tls: true,
+            rules,
+            quota: account_quota::vhost_quota(fs, &site.user)?,
+            wordpress_gate: Some((marker, worker_log, generation)),
+        },
     )
+}
+
+struct VhostOptions<'a> {
+    root: &'a str,
+    has_tls: bool,
+    rules: VhostRules<'a>,
+    quota: Option<VhostQuota>,
+    wordpress_gate: Option<(&'a Path, &'a Path, &'a str)>,
 }
 
 fn render_hosted_vhost(
@@ -329,10 +407,36 @@ fn render_hosted_vhost(
     domain: &str,
     attachments: SiteAttachments<'_>,
     suspended: bool,
-    has_tls: bool,
-    root: &str,
-    (rules, wordpress_gate): (VhostRules<'_>, Option<(&Path, &Path, &str)>),
+    options: VhostOptions<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
+    let VhostOptions {
+        root,
+        has_tls,
+        rules,
+        quota,
+        wordpress_gate,
+    } = options;
+    let address = quota
+        .and_then(|value| value.dedicated_ip)
+        .map(account_quota::nginx_address);
+    let dedicated_hosts = address.as_ref().map(|_| {
+        std::iter::once(domain)
+            .chain(attachments.aliases.iter().map(String::as_str))
+            .map(|name| name.replace('.', "[.]"))
+            .collect::<Vec<_>>()
+            .join("|")
+    });
+    let dedicated_pointers = address
+        .as_ref()
+        .filter(|_| !attachments.pointers.is_empty())
+        .map(|_| {
+            attachments
+                .pointers
+                .iter()
+                .map(|name| name.replace('.', "[.]"))
+                .collect::<Vec<_>>()
+                .join("|")
+        });
     let api_proxy_socket =
         env::var("LPANEL_API_PROXY_SOCKET").unwrap_or_else(|_| "/run/lpanel-api/proxy.sock".into());
     if has_tls
@@ -383,6 +487,13 @@ fn render_hosted_vhost(
         wordpress_worker_log => wordpress_gate.map(|(_, path, _)| path.display().to_string()),
         wordpress_generation => wordpress_gate.map(|(_, _, generation)| generation),
         access_log => access_log_path(domain),
+        quota_log => quota.map(|value| account_quota::log_path(value.uid).display().to_string()),
+        quota_format => format!("lpanel_quota_{}", HEXLOWER.encode(digest(&SHA256, domain.as_bytes()).as_ref())),
+        bandwidth_marker => quota.map(|value| account_quota::block_path(value.uid).display().to_string()),
+        bandwidth_rate_marker => quota.map(|value| account_quota::throttle_path(value.uid).display().to_string()),
+        address => address,
+        dedicated_hosts => dedicated_hosts,
+        dedicated_pointers => dedicated_pointers,
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };
     let name = if suspended { "suspended" } else { "site" };

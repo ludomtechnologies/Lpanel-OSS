@@ -1,0 +1,2 @@
+Hosting account {{ username }} has reached the following limits: {{ resources }}.
+Review the account's usage and plan in Lpanel.

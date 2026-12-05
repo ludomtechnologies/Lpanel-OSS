@@ -206,7 +206,13 @@ def _apply(
 
 
 def _audit(
-    db: Session, database: Database, action: str, user_id: int | None, ip: str | None
+    db: Session,
+    database: Database,
+    action: str,
+    user_id: int | None,
+    ip: str | None,
+    *,
+    dispatch: bool = False,
 ) -> None:
     audit(
         db,
@@ -220,6 +226,7 @@ def _audit(
             "db_user": database.db_user,
             **({"engine": database.engine} if database.engine == "postgresql" else {}),
         },
+        dispatch=dispatch,
     )
 
 
@@ -318,7 +325,7 @@ def create(
             if owner_user_id is not None:
                 client_budgets.reserve(db, account_id, "databases")
             db.flush()
-            _audit(db, database, "create_requested", user_id, ip)
+            _audit(db, database, "create_requested", user_id, ip, dispatch=True)
 
         _apply(
             db,
@@ -368,7 +375,7 @@ def reconcile(
             }
             if (request_id := _create_request_id(pending)) is not None:
                 params["request_id"] = request_id
-            _audit(db, database, "reconcile_requested", user_id, ip)
+            _audit(db, database, "reconcile_requested", user_id, ip, dispatch=True)
 
         result = asyncio.run(agent.call(_operation(database, "reconcile"), params))
         created = result.get("created") if isinstance(result, dict) else None
@@ -422,7 +429,7 @@ def delete(
             _record_operation(database, "delete", agent, request_id=request_id)
             if owner_user_id is not None:
                 client_budgets.reserve(db, account_id, "databases")
-            _audit(db, database, "delete_requested", user_id, ip)
+            _audit(db, database, "delete_requested", user_id, ip, dispatch=True)
 
         _apply(db, agent, database, "delete", username, previous=previous)
 
@@ -461,7 +468,7 @@ def set_password(
             ).max_db_user_connections
             if owner_user_id is not None:
                 client_budgets.reserve(db, account_id, "databases")
-            _audit(db, database, "set_password_requested", user_id, ip)
+            _audit(db, database, "set_password_requested", user_id, ip, dispatch=True)
 
         _apply(
             db,

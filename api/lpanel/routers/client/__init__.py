@@ -41,27 +41,27 @@ from lpanel.services import auth
 from lpanel.services.jobs import find_job
 
 router = APIRouter(prefix="/api/client", tags=["client"])
-router.include_router(resources.router)
-router.include_router(dns.client_router)
-router.include_router(orders.router)
-router.include_router(wordpress.router)
-router.include_router(appinstall.router)
-router.include_router(apps.router)
-router.include_router(files.router, dependencies=[Depends(require_client)])
-router.include_router(hosting_tools.router)
-router.include_router(waf.router)
-router.include_router(runtime.router)
-router.include_router(guard.client_router)
-router.include_router(monitoring.router)
-router.include_router(traffic.client_router)
-router.include_router(mail_router)
-router.include_router(backups.router)
-router.include_router(ftp.router)
-router.include_router(webdav.router)
-router.include_router(git_repositories.router)
-router.include_router(activity.client_router)
-router.include_router(ssh.router)
-router.include_router(terminal.router)
+http_router = APIRouter(dependencies=[Depends(require_client)])
+http_router.include_router(resources.router)
+http_router.include_router(dns.client_router)
+http_router.include_router(orders.router)
+http_router.include_router(wordpress.router)
+http_router.include_router(appinstall.router)
+http_router.include_router(apps.router)
+http_router.include_router(files.router)
+http_router.include_router(hosting_tools.router)
+http_router.include_router(waf.router)
+http_router.include_router(runtime.router)
+http_router.include_router(guard.client_router)
+http_router.include_router(monitoring.router)
+http_router.include_router(traffic.client_router)
+http_router.include_router(mail_router)
+http_router.include_router(backups.router)
+http_router.include_router(ftp.router)
+http_router.include_router(webdav.router)
+http_router.include_router(git_repositories.router)
+http_router.include_router(activity.client_router)
+http_router.include_router(ssh.router)
 
 
 class ClientProfileView(BaseModel):
@@ -88,13 +88,13 @@ class ClientJobView(JobView):
     app_install_password_available: bool
 
 
-@router.get("/me")
+@http_router.get("/me")
 def me(user: Client) -> UserView:
     return UserView.model_validate(user)
 
 
-@router.get("/phpmyadmin-auth", status_code=204, include_in_schema=False)
-@router.get("/phpmyadmin/auth", status_code=204, include_in_schema=False)
+@http_router.get("/phpmyadmin-auth", status_code=204, include_in_schema=False)
+@http_router.get("/phpmyadmin/auth", status_code=204, include_in_schema=False)
 def phpmyadmin_auth(user: Client) -> Response:
     return Response(
         status_code=204,
@@ -102,14 +102,14 @@ def phpmyadmin_auth(user: Client) -> Response:
     )
 
 
-@router.get("/profile")
+@http_router.get("/profile")
 def get_profile(current: Authenticated, user: Client) -> ClientProfileView:
     return ClientProfileView(
         user=UserView.model_validate(user), csrf_token=current[0].csrf_token
     )
 
 
-@router.patch("/profile")
+@http_router.patch("/profile")
 def update_profile(
     data: ClientProfileEdit, request: Request, user: Client, db: Db
 ) -> UserView:
@@ -119,7 +119,7 @@ def update_profile(
     return UserView.model_validate(updated)
 
 
-@router.post("/profile/password", status_code=204)
+@http_router.post("/profile/password", status_code=204)
 def change_password(
     data: ClientPasswordChange,
     request: Request,
@@ -145,7 +145,7 @@ def change_password(
     return Response(status_code=204)
 
 
-@router.get("/jobs/{id}")
+@http_router.get("/jobs/{id}")
 def get_job(id: JobId, user: Client, db: Db) -> ClientJobView | JobView:
     job = find_job(db, id, owner_user_id=user.id)
     if job is None:
@@ -159,3 +159,8 @@ def get_job(id: JobId, user: Client, db: Db) -> ClientJobView | JobView:
             job, user.id
         ),
     )
+
+
+router.include_router(http_router)
+# The WebSocket uses its own session, Origin, CSRF and account admission checks.
+router.include_router(terminal.router)

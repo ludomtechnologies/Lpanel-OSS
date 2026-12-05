@@ -14,7 +14,16 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelApiHeaders, PanelIngress
-from lpanel.routers import admin, auth, client, nodes, public, webdav
+from lpanel.routers import (
+    admin,
+    api_keys,
+    auth,
+    client,
+    nodes,
+    public,
+    resellers,
+    webdav,
+)
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.client.git_repositories import transport_router as git_transport
 from lpanel.routers.dependencies import LicenseRestrictionResponse
@@ -45,6 +54,7 @@ from lpanel.services import (
     waf,
     wordpress,
 )
+from lpanel.services.api_keys import SourceLimiter
 from lpanel.services.auth import run_credential_cleanup
 from lpanel.services.jobs import JobHandler, run_worker
 from lpanel.services.monitoring import metrics, uptime
@@ -287,8 +297,11 @@ def create_app(
     app.state.guard_request_limits = GuardRequestLimits()
     app.state.wordpress_reads = client_budgets.ReadBudget()
     app.state.backup_downloads = backups.DownloadLimiter()
+    app.state.api_key_sources = {"admin": SourceLimiter(), "client": SourceLimiter()}
     app.include_router(auth.router)
+    app.include_router(api_keys.router)
     app.include_router(admin.router)
+    app.include_router(resellers.router)
     app.include_router(client.router)
     app.include_router(git_transport)
     app.include_router(public.router)

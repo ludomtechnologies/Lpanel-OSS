@@ -9,11 +9,15 @@ export const useSessionStore = defineStore('session', () => {
   const signingOut = ref(false)
   const signOutBlocked = ref(false)
 
+  function matchesPanel(account: PanelUser, api: PanelApi) {
+    return account.role === api.role || (api.role === 'client' && account.role === 'reseller')
+  }
+
   async function restore(api: PanelApi, signal?: AbortSignal) {
     restoreError.value = ''
     try {
       const account = await api.currentUser(signal)
-      if (!signal?.aborted) user.value = account.role === api.role ? account : null
+      if (!signal?.aborted) user.value = matchesPanel(account, api) ? account : null
     } catch (error) {
       if (signal?.aborted) return user.value !== null
       user.value = null
@@ -27,7 +31,7 @@ export const useSessionStore = defineStore('session', () => {
   async function signIn(api: PanelApi, data: LoginData) {
     restoreError.value = ''
     const account = await api.login(data)
-    if (account.role !== api.role) throw new Error('Unexpected panel role.')
+    if (!matchesPanel(account, api)) throw new Error('Unexpected panel role.')
   }
 
   async function signOut(api: PanelApi) {

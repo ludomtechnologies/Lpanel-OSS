@@ -18,12 +18,21 @@ from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import AuthAttempt, EmailToken, LoginEvent, OutboxEmail, User
+from lpanel.models import (
+    AccountInvitation,
+    ApiKey,
+    AuthAttempt,
+    EmailToken,
+    LoginEvent,
+    OutboxEmail,
+    User,
+)
 from lpanel.models import Session as LoginSession
 from lpanel.services import login_history
 from lpanel.services.audit import audit
 
 Role = Literal["admin", "client"]
+UserRole = Literal["admin", "client", "reseller"]
 EmailPurpose = Literal["verify", "reset"]
 SESSION_LIFETIME = timedelta(hours=12)
 EMAIL_TOKEN_LIFETIME = timedelta(hours=1)
@@ -58,6 +67,10 @@ DUMMY_HASH = (
     "$argon2id$v=19$m=65536,t=3,p=4$/WwhioI3LISWL1Hhoqs1cQ"
     "$+Q4xQsrPw8mj0v69FUsSM1yUu1kwcuS1W1nOwTMcDOA"
 )
+
+
+def _host_roles(role: Role) -> tuple[UserRole, ...]:
+    return ("client", "reseller") if role == "client" else ("admin",)
 
 
 class RateLimited(Exception):
@@ -179,7 +192,7 @@ def password_hash_slot(*, wait: float = 0, priority: bool = False) -> Iterator[N
 def purge_expired_credentials(engine: Engine) -> None:
     now = utcnow()
     with Session(engine) as db:
-        for model in (LoginSession, EmailToken):
+        for model in (LoginSession, EmailToken, AccountInvitation):
             expired = (
                 select(model.id)
                 .where(model.expires_at <= now)
@@ -213,27 +226,34 @@ def cancel_sessions(
 
 
 def replace_password(
-    db: Session, user: User, password_hash: str, now: datetime
+    db: Session,
+    user: User,
+    password_hash: str,
+    now: datetime,
+    *,
+    keep_session_id: int | None = None,
 ) -> None:
     user.password_hash = password_hash
-    cancel_sessions(db, user.id)
+    cancel_sessions(db, user.id, keep_session_id=keep_session_id)
+    db.execute(delete(ApiKey).where(ApiKey.user_id == user.id))
     consume_email_tokens(db, user.id, "reset", now)
     clear_login_attempts(db, user)
 
 
 def clear_login_attempts(db: Session, user: User) -> None:
+    role = "admin" if user.role == "admin" else "client"
     for identity in {user.email, user.username} - {None}:
         assert identity is not None
         digest = token_hash(identity)
         db.execute(
             delete(AuthAttempt).where(
-                AuthAttempt.scope == f"{user.role}:login:identity",
+                AuthAttempt.scope == f"{role}:login:identity",
                 AuthAttempt.subject == digest,
             )
         )
         db.execute(
             delete(AuthAttempt).where(
-                AuthAttempt.scope == f"{user.role}:login:pair:{digest}"
+                AuthAttempt.scope == f"{role}:login:pair:{digest}"
             )
         )
 
@@ -352,10 +372,7 @@ def change_client_password(
         )
         if current is None:
             return False
-        current.password_hash = new_hash
-        cancel_sessions(db, user_id, keep_session_id=session.id)
-        consume_email_tokens(db, user_id, "reset", now)
-        clear_login_attempts(db, current)
+        replace_password(db, current, new_hash, now, keep_session_id=session.id)
         record_auth_action(db, "auth.password_change", user_id, ip)
     return True
 
@@ -386,7 +403,10 @@ async def login(
 
         def authenticate_priority() -> tuple[bool, tuple[User, str, str] | None]:
             with Session(engine) as db:
-                live = find_session(db, role, previous_token) is not None
+                live = (
+                    find_session(db, role, previous_token, include_reseller=True)
+                    is not None
+                )
             return live, authenticate(priority=True) if live else None
 
         live, result = await _run_login_work(
@@ -430,7 +450,7 @@ def _login(
 ) -> tuple[User, str, str] | None:
     identifier = identifier.strip().casefold()
     field = User.email if "@" in identifier else User.username
-    lookup = select(User).where(field == identifier, User.role == role)
+    lookup = select(User).where(field == identifier, User.role.in_(_host_roles(role)))
     normalized_ip = ip_bucket(ip)
 
     def buckets(user: User | None) -> tuple[list[tuple[str, str]], tuple[str, str]]:
@@ -495,7 +515,7 @@ def _login(
             current is None
             or current.password_hash != stored_hash
             or current.status != "active"
-            or current.role != role
+            or current.role not in _host_roles(role)
             or (role == "client" and current.email_verified_at is None)
         ):
             record_login_result(
@@ -528,16 +548,18 @@ def _login(
 
 
 def find_session(
-    db: Session, role: Role, token: str | None
+    db: Session, role: Role, token: str | None, *, include_reseller: bool = False
 ) -> tuple[LoginSession, User] | None:
     if not token:
         return None
     with db.begin():
-        return find_session_in_transaction(db, role, token)
+        return find_session_in_transaction(
+            db, role, token, include_reseller=include_reseller
+        )
 
 
 def find_session_in_transaction(
-    db: Session, role: Role, token: str
+    db: Session, role: Role, token: str, *, include_reseller: bool = False
 ) -> tuple[LoginSession, User] | None:
     row = db.execute(
         select(LoginSession, User)
@@ -546,7 +568,7 @@ def find_session_in_transaction(
             LoginSession.token_hash == token_hash(token),
             LoginSession.expires_at > utcnow(),
             User.status == "active",
-            User.role == role,
+            User.role.in_(_host_roles(role) if include_reseller else (role,)),
         )
     ).one_or_none()
     return (row[0], row[1]) if row else None
@@ -615,7 +637,7 @@ def queue_email_token(
         {
             "name": user.name,
             "set_password": purpose == "verify"
-            and user.role == "client"
+            and user.role != "admin"
             and user.email_verified_at is None,
         },
     )
@@ -637,7 +659,9 @@ def request_email_token(
         charge_attempt(db, f"request_{purpose}", role, ip, email, utcnow())
         user = db.scalar(
             select(User).where(
-                User.email == email, User.role == role, User.status == "active"
+                User.email == email,
+                User.role.in_(_host_roles(role)),
+                User.status == "active",
             )
         )
         eligible = user is not None and (
@@ -666,7 +690,7 @@ def find_email_token(
             EmailToken.signup_details.is_(None),
             EmailToken.used_at.is_(None),
             EmailToken.expires_at > now,
-            User.role == role,
+            User.role.in_(_host_roles(role)),
             User.status == "active",
         )
     )
@@ -678,13 +702,19 @@ def find_email_token(
     return (row[0], row[1]) if row else None
 
 
-def invalidate_client_credentials(db: Session, user_id: int, now: datetime) -> None:
+def invalidate_user_credentials(db: Session, user_id: int, now: datetime) -> None:
     cancel_sessions(db, user_id)
+    db.execute(delete(ApiKey).where(ApiKey.user_id == user_id))
     db.execute(
         update(EmailToken)
         .where(EmailToken.user_id == user_id, EmailToken.used_at.is_(None))
         .values(used_at=now)
     )
+    revoke_invitations(db, user_id)
+
+
+def revoke_invitations(db: Session, user_id: int) -> None:
+    db.execute(delete(AccountInvitation).where(AccountInvitation.invited_by == user_id))
 
 
 def redeem_email_token(

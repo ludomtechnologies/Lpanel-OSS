@@ -86,6 +86,7 @@ class PanelApiHeaders:
                 "/api/admin/",
                 "/api/client/",
                 "/api/git/",
+                "/api/reseller/",
                 "/api/public/",
                 "/api/internal/phpmyadmin/",
                 "/api/nodes/",

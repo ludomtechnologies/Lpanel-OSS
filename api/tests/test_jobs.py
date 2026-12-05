@@ -14,7 +14,13 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, db_path, migrate, migration_config
+from lpanel.db import (
+    create_db_engine,
+    db_path,
+    migrate,
+    migration_config,
+    migration_transaction,
+)
 from lpanel.main import create_app
 from lpanel.models import Account, AuditLog, Job, Plan, Site, User
 from lpanel.models import Session as LoginSession
@@ -694,7 +700,7 @@ def test_migration_preserves_jobs_from_before_account_scoping(tmp_path: Path) ->
         job = db.scalars(select(Job)).one()
         assert (job.kind, job.status, job.account_id) == ("old", "queued", None)
 
-    with engine.begin() as connection:
+    with migration_transaction(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "0002")
         assert connection.exec_driver_sql("SELECT kind, status FROM jobs").one() == (

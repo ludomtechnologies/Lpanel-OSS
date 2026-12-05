@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 
 from lpanel.models import Account, User
@@ -19,6 +19,7 @@ from lpanel.routers.dependencies import (
 )
 from lpanel.services import accounts, database_quota
 from lpanel.services.database_quota import DatabaseQuotaView
+from lpanel.services.hosting_quota import QuotaView as HostingQuotaView
 
 router = APIRouter(prefix="/accounts")
 AccountId = Annotated[int, Path(ge=1, le=2**63 - 1)]
@@ -37,12 +38,14 @@ class AccountCreate(BaseModel):
 class AccountUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    plan_id: ReferenceId = Field(
-        description=(
-            "Assigns the panel plan. Disk usage monitoring uses its quota. "
-            "The filesystem quota is set at provisioning."
-        )
-    )
+    plan_id: ReferenceId | None = None
+    dedicated_ip: str | None = Field(default=None, max_length=45)
+
+    @model_validator(mode="after")
+    def require_change(self) -> "AccountUpdate":
+        if self.plan_id is None and "dedicated_ip" not in self.model_fields_set:
+            raise ValueError("Supply a plan or a dedicated IP change.")
+        return self
 
 
 class AccountView(BaseModel):
@@ -57,6 +60,8 @@ class AccountView(BaseModel):
     )
     created_at: datetime
     database_quota: DatabaseQuotaView | None = None
+    hosting_quota: HostingQuotaView | None = None
+    dedicated_ip: str | None = None
 
 
 class DiskQuotaSummary(BaseModel):
@@ -145,7 +150,7 @@ def create_account(
         return AccountView.model_validate(account)
 
 
-@router.patch("/{id}")
+@router.patch("/{id}", responses={402: {"model": LicenseRestrictionResponse}})
 def update_account(
     id: AccountId,
     data: AccountUpdate,
@@ -155,6 +160,8 @@ def update_account(
     agent: Agent,
     database_path: DatabasePath,
 ) -> AccountView:
+    if data.dedicated_ip is not None:
+        require_license_active(request)
     with account_errors():
         account = accounts.update(
             db,
@@ -162,6 +169,9 @@ def update_account(
             agent=agent,
             database_path=database_path,
             plan_id=data.plan_id,
+            settings=get_settings(request),
+            dedicated_ip=data.dedicated_ip,
+            change_dedicated_ip="dedicated_ip" in data.model_fields_set,
             user_id=user.id,
             ip=client_ip(request),
         )

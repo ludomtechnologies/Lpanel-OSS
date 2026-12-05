@@ -16,12 +16,13 @@ from lpanel.routers.dependencies import (
     require_csrf,
     require_license_active,
 )
-from lpanel.services import auth, mail_lists, orders
+from lpanel.services import auth, mail_lists, orders, resellers
 from lpanel.services.auth import (
     MAX_NEW_PASSWORD_LENGTH,
     MIN_NEW_PASSWORD_LENGTH,
     EmailPurpose,
     Role,
+    UserRole,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -39,7 +40,7 @@ class UserView(BaseModel):
     id: int
     username: str | None
     email: str | None
-    role: Role
+    role: UserRole
     name: str
     email_verified_at: datetime | None
 
@@ -103,7 +104,9 @@ def password_hash_busy() -> HTTPException:
 
 @router.get("/csrf")
 def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfResponse:
-    current = auth.find_session(db, role, request.cookies.get(SESSION_COOKIE))
+    current = auth.find_session(
+        db, role, request.cookies.get(SESSION_COOKIE), include_reseller=True
+    )
     token = (
         current[0].csrf_token
         if current
@@ -159,6 +162,11 @@ async def login(
     return LoginResponse(user=UserView.model_validate(user), csrf_token=csrf_token)
 
 
+@router.get("/me")
+def me(current: Authenticated) -> UserView:
+    return UserView.model_validate(current[1])
+
+
 @router.post("/logout", status_code=204)
 def logout(request: Request, current: Authenticated, db: Db) -> Response:
     auth.logout(db, current[0], client_ip(request))
@@ -211,6 +219,18 @@ def verify_email(
             return Response(status_code=204)
         raise HTTPException(400, "Invalid or expired signup link. Sign up again.")
     try:
+        if (
+            role == "client"
+            and password is not None
+            and resellers.redeem_invitation(
+                db,
+                token,
+                password,
+                client_ip(request),
+                authorize=lambda: require_license_active(request),
+            )
+        ):
+            return Response(status_code=204)
         redeemed = auth.redeem_email_token(
             db,
             role,
@@ -219,6 +239,8 @@ def verify_email(
             purpose="verify",
             password=password,
         )
+    except auth.RateLimited:
+        raise too_many_attempts() from None
     except auth.PasswordHashBusy:
         raise password_hash_busy() from None
     if not redeemed:

@@ -5,6 +5,7 @@ import logging
 import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -249,7 +250,7 @@ async def run_db_operation[T, **P](
     operation: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
 ) -> T:
     pending = asyncio.get_running_loop().run_in_executor(
-        None, partial(operation, *args, **kwargs)
+        None, copy_context().run, partial(operation, *args, **kwargs)
     )
     try:
         return await asyncio.shield(pending)

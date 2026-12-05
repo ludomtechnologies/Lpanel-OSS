@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     admin_email: str = ""
     public_ip: str = ""
     private_ips: str = ""
+    dedicated_ips: str = ""
     role: Literal["panel", "node"] = "panel"
     web_stack: Literal["fpm", "ols"] = "fpm"
     mysql_provider: Literal["mariadb", "percona"] = "mariadb"

@@ -520,7 +520,7 @@ async fn app_uses_an_isolated_socket_and_limits_and_survives_stop_restart_and_re
     assert!(socket.contains("SocketUser=root\n") && socket.contains("SocketMode=0660\n"));
     let nginx = fs::read_to_string(fixture.path(record.proxy_path())).unwrap();
     assert!(nginx.contains("location = /api {") && nginx.contains("location ^~ /api/ {"));
-    assert!(nginx.contains("proxy_ignore_headers X-Accel-Redirect;"));
+    assert!(nginx.contains("proxy_ignore_headers X-Accel-Redirect X-Accel-Limit-Rate;"));
     let vhost = fs::read_to_string(fixture.path(vhost_path("alice.example.test"))).unwrap();
     assert!(vhost.contains(&proxy_include("alice", "alice.example.test")));
     let logs = json!({"action": "logs", "id": id});

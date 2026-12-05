@@ -90,9 +90,18 @@ function removeRetained(id: number, treeId: string) {
               <UsageBar label="Sites" :used="account.site_count" :limit="account.plan.max_sites" />
               <UsageBar label="Databases" :used="account.database_count" :limit="account.plan.max_databases" />
               <UsageBar v-if="account.disk_used_mb != null" label="Disk" :used="account.disk_used_mb" :limit="account.plan.disk_mb" unit="MiB" />
-              <UsageBar v-if="account.bandwidth_used_gb != null" label="Bandwidth" :used="account.bandwidth_used_gb" :limit="account.plan.bandwidth_gb" unit="GB" />
+              <UsageBar v-if="account.bandwidth_used_gb != null" label="Monthly bandwidth" :used="account.bandwidth_used_gb" :limit="account.plan.bandwidth_gb" unit="GB" />
             </div>
             <dl class="client-details">
+              <template v-if="account.hosting_quota">
+                <dt>Filesystem quotas</dt>
+                <dd>{{ account.hosting_quota.filesystem_enforced ? 'Enforced' : 'Enforcement unavailable' }}</dd>
+                <dt>Inodes</dt>
+                <dd>{{ account.hosting_quota.inodes ?? 'Unavailable' }} / {{ account.hosting_quota.inode_limit ?? 'Unlimited' }}</dd>
+                <template v-if="account.hosting_quota.dedicated_ip">
+                  <dt>Dedicated IP</dt><dd class="mono">{{ account.hosting_quota.dedicated_ip }}</dd>
+                </template>
+              </template>
               <dt>Database storage</dt>
               <dd v-if="account.database_quota">
                 {{ mib.format(account.database_quota.database_bytes / 2 ** 20) }} MiB{{ account.database_quota.database_complete ? '' : ' (partial)' }}
@@ -116,6 +125,11 @@ function removeRetained(id: number, treeId: string) {
                 <dt>Bandwidth</dt><dd>{{ account.plan.bandwidth_gb }} GB allowance</dd>
               </template>
             </dl>
+            <p v-if="account.bandwidth_used_gb != null && account.hosting_quota?.bandwidth_blocked" role="status">
+              The latest scan reached your monthly bandwidth cap. New requests are paused.
+            </p>
+            <p v-else-if="account.hosting_quota?.bandwidth_pending">Bandwidth accounting is catching up.</p>
+            <p class="muted">The monthly cap blocks new requests after the next scan. Long-running responses already in progress can finish.</p>
             <p v-if="account.database_quota && (account.database_quota.file_bytes == null || !account.database_quota.database_complete)">
               Disk usage check incomplete.
             </p>

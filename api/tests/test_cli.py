@@ -32,7 +32,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0061"
+HEAD_REVISION = "0068"
 runner = CliRunner()
 
 
@@ -136,6 +136,9 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "alembic_version",
             "users",
             "sessions",
+            "api_keys",
+            "resellers",
+            "account_invitations",
             "email_tokens",
             "pending_signups",
             "auth_attempts",
@@ -148,6 +151,8 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "plans",
             "orders",
             "accounts",
+            "dedicated_ip_reservations",
+            "reseller_bandwidth_usage",
             "account_backups",
             "account_backup_schedules",
             "wordpress_update_rules",
@@ -696,13 +701,15 @@ def test_auth_migration_preserves_existing_admin(db_path: Path) -> None:
         config = db.migration_config()
         config.attributes["connection"] = connection
         command.upgrade(config, "0001")
-
-    result = runner.invoke(
-        cli.app,
-        ["admin", "create", "--username", "admin", "--password-stdin"],
-        input="existing-password\n",
-    )
-    assert result.exit_code == 0, result.output
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, username, name, role, password_hash) "
+            "VALUES (1, 'admin', 'admin', 'admin', ?)",
+            (PasswordHasher().hash("existing-password"),),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO audit_log (action, target, details) "
+            "VALUES ('admin.create', 'user:1', '{}')"
+        )
 
     result = runner.invoke(cli.app, ["db", "migrate"])
     assert result.exit_code == 0, result.output
@@ -829,6 +836,15 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
             "INSERT INTO users (username, email, name, role, password_hash)"
             " VALUES ('client', 'client@example.test', 'Client', 'client', 'untouched')"
         )
+        connection.executemany(
+            "INSERT INTO api_keys (id, user_id, role, name, token_hash, scopes,"
+            " allowed_ips, created_at, expires_at, rate_window, rate_count)"
+            " VALUES (?, ?, ?, 'Test key', ?, '{}', '[]', CURRENT_TIMESTAMP, ?, 0, 0)",
+            [
+                (role, user_id, role, auth.token_hash(role), expires.isoformat())
+                for user_id, role in ((1, "admin"), (2, "client"))
+            ],
+        )
 
     monkeypatch.setenv("LPANEL_LICENSE_DEV", "0")
     monkeypatch.setenv(
@@ -846,6 +862,7 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
     )
     assert result.exit_code == 0, result.output
     assert "new-password" not in result.output
+    assert "API keys were revoked." in result.output
 
     with closing(sqlite3.connect(db_path)) as connection:
         (password_hash,) = connection.execute(
@@ -856,6 +873,7 @@ def test_admin_reset_password_revokes_credentials_under_restriction(
             "SELECT password_hash FROM users WHERE role = 'client'"
         ).fetchone() == ("untouched",)
         assert connection.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert connection.execute("SELECT id FROM api_keys").fetchall() == [("client",)]
         assert connection.execute("SELECT scope FROM auth_attempts").fetchall() == [
             ("admin:login:ip",)
         ]

@@ -72,18 +72,18 @@ def list_plans(db: Db) -> list[PublicPlanView]:
     ]
 
 
-@router.get("/plans/{slug}", response_model_exclude_none=True)
+@router.get("/plans/{slug}", response_model_exclude_unset=True)
 def get_plan(slug: str, request: Request, db: Db) -> PublicPlanDetailView:
     plan = plans.find_public_plan(db, slug)
     if plan is None:
         raise HTTPException(404, "Plan not found.")
     secret = get_settings(request).secret_key.get_secret_value()
-    return PublicPlanDetailView(
-        **PublicPlanView.model_validate(plan).model_dump(),
-        signup_revision=plans.PlanSnapshot.model_validate(plan).signup_revision(secret)
-        if secret
-        else None,
-    )
+    detail = PublicPlanDetailView(**PublicPlanView.model_validate(plan).model_dump())
+    if secret:
+        detail.signup_revision = plans.PlanSnapshot.model_validate(
+            plan
+        ).signup_revision(secret)
+    return detail
 
 
 @router.get("/site")

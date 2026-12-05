@@ -22,7 +22,12 @@ from typer.testing import CliRunner
 from lpanel import cli
 from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
-from lpanel.db import migrate, migration_config, write_transaction
+from lpanel.db import (
+    migrate,
+    migration_config,
+    migration_transaction,
+    write_transaction,
+)
 from lpanel.license import service as license_service
 from lpanel.main import create_app
 from lpanel.models import (
@@ -623,10 +628,15 @@ def redeem(
         ("period", "yearly"),
         ("disk_mb", 750),
         ("bandwidth_gb", 8),
+        ("inode_limit", 1000),
+        ("dedicated_ips", 1),
         ("max_sites", 2),
         ("max_databases", 1),
         ("is_public", False),
         ("id", None),
+        ("legacy_snapshot", None),
+        ("legacy_snapshot_changed_inode_limit", 1000),
+        ("legacy_snapshot_changed_dedicated_ips", 1),
     ],
 )
 def test_confirmation_requires_saved_plan_terms(
@@ -665,6 +675,20 @@ def test_confirmation_requires_saved_plan_terms(
         assert admin.delete(path).status_code == 204
         new_plan = admin.post("/api/admin/plans", json=plan | {"is_public": True})
         assert new_plan.status_code == 201 and new_plan.json()["id"] != plan_id
+    elif field.startswith("legacy_snapshot"):
+        with Session(app.state.db) as db, db.begin():
+            if field != "legacy_snapshot":
+                setattr(
+                    db.get_one(Plan, plan_id),
+                    field.removeprefix("legacy_snapshot_changed_"),
+                    changed,
+                )
+            pending = db.scalars(select(PendingSignup)).one()
+            pending.plan_snapshot = {
+                name: value
+                for name, value in pending.plan_snapshot.items()
+                if name not in {"inode_limit", "dedicated_ips"}
+            }
     else:
         with Session(app.state.db) as db, db.begin():
             setattr(db.get_one(Plan, plan_id), field, changed)
@@ -672,20 +696,29 @@ def test_confirmation_requires_saved_plan_terms(
         client.post(SIGNUP_DETAILS, json={"token": token}, headers=csrf).json()
         == expected
     )
-    failure = redeem(client, csrf, token)
-    assert failure.status_code == 409 and "Sign up again" in failure.text
+    confirmation = redeem(client, csrf, token)
+    if field == "legacy_snapshot":
+        assert confirmation.status_code == 204, confirmation.text
+        (order,) = admin.get(ORDERS).json()
+        assert order["plan_snapshot"]["inode_limit"] is None
+        assert order["plan_snapshot"]["dedicated_ips"] == 0
+        return
+    assert confirmation.status_code == 409 and "Sign up again" in confirmation.text
     assert admin.get(ORDERS).json() == []
     with Session(app.state.db) as db:
         assert db.scalars(select(User).where(User.role == "client")).all() == []
 
 
+@pytest.mark.parametrize(
+    ("field", "value"), [("disk_mb", 750), ("inode_limit", 1000), ("dedicated_ips", 1)]
+)
 def test_signup_rejects_a_plan_edit_after_the_landing_page_loaded(
-    panel: TYPE_PANEL,
+    panel: TYPE_PANEL, field: str, value: int
 ) -> None:
     app, landing, _ = panel
     revision = landing.get("/api/public/plans/starter").json()["signup_revision"]
     with Session(app.state.db) as db, db.begin():
-        db.scalars(select(Plan)).one().disk_mb = 750
+        setattr(db.scalars(select(Plan)).one(), field, value)
     response = landing.post(
         SIGNUP,
         json=SIGNUP_DATA | {"plan_revision": revision},
@@ -693,6 +726,105 @@ def test_signup_rejects_a_plan_edit_after_the_landing_page_loaded(
     )
     assert response.status_code == 409 and "review it" in response.text
     assert verification_tokens(app) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "legacy"),
+    [
+        ("inode_limit", 150, False),
+        ("dedicated_ips", 0, False),
+        ("inode_limit", 150, True),
+        ("dedicated_ips", 1, True),
+        (None, None, True),
+    ],
+)
+def test_upgrade_approval_compares_normalized_quota_terms(
+    panel: TYPE_PANEL, field: str | None, value: int | None, legacy: bool
+) -> None:
+    app, _, admin = panel
+    with Session(app.state.db) as db, db.begin():
+        current = db.scalars(select(Plan)).one()
+        new_terms = plans.PlanTerms.model_validate(current).model_dump()
+        current.inode_limit = 100
+        new_terms.update(
+            slug="plus",
+            name="Plus",
+            inode_limit=None if legacy else 200,
+            dedicated_ips=0 if legacy else 1,
+        )
+        db.add(Plan(**new_terms, description="", is_public=True))
+        owner = User(
+            role="client",
+            name="Client",
+            email="user@example.net",
+            email_verified_at=auth.utcnow(),
+            password_hash=auth.password_hasher.hash(OWNER_PASSWORD),
+        )
+        db.add(owner)
+        db.flush()
+        db.add(
+            Account(
+                id=1,
+                plan_id=current.id,
+                owner_user_id=owner.id,
+                username="tenant",
+                provisioned_disk_mb=current.disk_mb,
+            )
+        )
+        current_id = current.id
+
+    client, csrf = confirmation_client(app)
+    response = client.post(
+        "/api/auth/login",
+        json={"identifier": "user@example.net", "password": OWNER_PASSWORD},
+        headers=csrf,
+    )
+    assert response.status_code == 200, response.text
+    csrf = {CSRF_HEADER: client.get("/api/auth/csrf").json()["csrf_token"]}
+    (account,) = client.get("/api/client/upgrade-options").json()["accounts"]
+    (plan,) = account["plans"]
+    assert (plan["inode_limit"], plan["dedicated_ips"]) == (
+        (None, 0) if legacy else (200, 1)
+    )
+    submitted = client.post(
+        "/api/client/orders/upgrade",
+        headers=csrf,
+        json={
+            "account_id": 1,
+            "plan_slug": "plus",
+            "plan_revision": plan["plan_revision"],
+        },
+    )
+    assert submitted.status_code == 201, submitted.text
+    (upgrade,) = admin.get(ORDERS).json()
+    if legacy:
+        with Session(app.state.db) as db, db.begin():
+            order = db.get_one(Order, upgrade["id"])
+            order.plan_snapshot = {
+                key: term
+                for key, term in order.plan_snapshot.items()
+                if key not in {"inode_limit", "dedicated_ips"}
+            }
+        (upgrade,) = admin.get(ORDERS).json()
+    if field is not None:
+        assert upgrade["plan_snapshot"][field] == plan[field]
+        changed = admin.patch(
+            f"/api/admin/plans/{upgrade['plan_id']}", json={field: value, "revision": 0}
+        )
+        assert changed.status_code == 200, changed.text
+    approval = admin.post(
+        f"{ORDERS}/{upgrade['id']}/approve", json={"revision": upgrade["revision"]}
+    )
+    if field is None:
+        assert approval.status_code == 202, approval.text
+        with Session(app.state.db) as db:
+            assert db.get_one(Account, 1).plan_id == upgrade["plan_id"]
+        return
+    assert approval.status_code == 409, approval.text
+    assert "review new options" in approval.json()["detail"]
+    with Session(app.state.db) as db:
+        assert db.get_one(Account, 1).plan_id == current_id
+        assert db.get_one(Order, upgrade["id"]).status == "pending"
 
 
 @pytest.mark.parametrize("bucket", ["ip", "email"])
@@ -1200,7 +1332,7 @@ def test_migration_discards_unverified_reservations_and_preserves_verified_histo
                 signup_details={"order_id": order_id},
             )
         )
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0015")
@@ -1301,7 +1433,7 @@ def test_migration_preserves_legacy_order_when_plan_is_deleted(
 ) -> None:
     app, _, admin = panel
     order_id = seed_legacy_order(app, verified=True)
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0016")
@@ -1321,7 +1453,7 @@ def test_migration_preserves_legacy_order_when_plan_is_deleted(
     stale = admin.post(f"{ORDERS}/{order_id}/reject", json={"revision": 7})
     assert stale.status_code == 409 and "review it again" in stale.text
 
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         with pytest.raises(RuntimeError, match="orders reference deleted plans"):

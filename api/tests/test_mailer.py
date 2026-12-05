@@ -26,7 +26,7 @@ from typer.testing import CliRunner
 from lpanel import cli, db
 from lpanel.config import Settings
 from lpanel.main import create_app
-from lpanel.models import EmailToken, Order, OutboxEmail, Plan, User
+from lpanel.models import AccountInvitation, EmailToken, Order, OutboxEmail, Plan, User
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.services import auth, mailer, orders, plans
 from lpanel.services.admin import create_admin
@@ -148,11 +148,49 @@ def process(settings: Settings, lock_path: Path) -> bool:
     )
 
 
+def queue_invitation(
+    session: Session, settings: Settings, inviter: User, address: str
+) -> None:
+    digest, expires = auth.queue_token_message(
+        session,
+        settings,
+        address,
+        settings.panel_domain,
+        "verify",
+        {
+            "invitation": True,
+            "reseller_invitation": False,
+            "reseller_name": inviter.name,
+        },
+    )
+    session.add(
+        AccountInvitation(
+            invited_by=inviter.id,
+            email=address,
+            name="Invited client",
+            token_hash=digest,
+            expires_at=expires,
+        )
+    )
+
+
 def test_authentication_mail_has_priority_over_signup_and_order_mail(
     settings: Settings, smtp: FakeSMTP, tmp_path: Path
 ) -> None:
     queue_order(settings)
     with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        inviter = User(
+            role="reseller",
+            email="reseller@example.test",
+            name="Hosting Co",
+            password_hash="unused",
+        )
+        session.add(inviter)
+        session.flush()
+        for number in range(mailer.INVITATION_QUEUE_LIMIT):
+            queue_invitation(
+                session, settings, inviter, f"invite-{number}@example.test"
+            )
         for address, purpose, context in [
             ("signup@example.test", "verify", {"signup": True}),
             ("reset@example.test", "reset", {}),
@@ -167,10 +205,12 @@ def test_authentication_mail_has_priority_over_signup_and_order_mail(
         "verify@example.test",
         "client@example.test",
         "signup@example.test",
+        "invite-0@example.test",
     ):
         assert process(settings, tmp_path / "mail.lock")
         _, _, message = smtp.attempts.get(timeout=1)
         assert message["To"] == expected
+    assert "client managed by Hosting Co" in message.get_body(("plain",)).get_content()
 
 
 @pytest.mark.parametrize(
@@ -410,11 +450,31 @@ def test_password_reset_for_legacy_international_mailbox(
     assert outbox(settings).status == "sent"
 
 
-def test_accepted_mail_stays_claimed_while_retrying_its_outcome_write(
-    settings: Settings, tmp_path: Path, smtp: FakeSMTP, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("invitation", "exhaust_retries"), [(False, False), (True, False), (True, True)]
+)
+def test_accepted_mail_is_not_resent_when_retrying_its_outcome_write(
+    settings: Settings,
+    tmp_path: Path,
+    smtp: FakeSMTP,
+    monkeypatch: pytest.MonkeyPatch,
+    invitation: bool,
+    exhaust_retries: bool,
 ) -> None:
-    queue_order(settings)
     engine = db.create_db_engine(settings.db_url)
+    if invitation:
+        with Session(engine) as session, session.begin():
+            reseller = User(
+                role="reseller",
+                email="reseller@example.test",
+                name="Hosting Co",
+                password_hash="unused",
+            )
+            session.add(reseller)
+            session.flush()
+            queue_invitation(session, settings, reseller, "invited@example.test")
+    else:
+        queue_order(settings)
     lock_path = tmp_path / "mail.lock"
     writes = 0
 
@@ -425,7 +485,7 @@ def test_accepted_mail_stays_claimed_while_retrying_its_outcome_write(
         nonlocal writes
         if statement.startswith("UPDATE outbox_emails") and "sent" in parameters:
             writes += 1
-            if writes == 1:
+            if exhaust_retries or writes == 1:
                 raise OperationalError(
                     statement, parameters, OSError("transient write failure")
                 )
@@ -434,9 +494,18 @@ def test_accepted_mail_stays_claimed_while_retrying_its_outcome_write(
         assert not process(settings, lock_path)
 
     monkeypatch.setattr(mailer, "sleep", check_worker_lock)
-    assert mailer.process_next(engine, settings, lock_path)
-    assert writes == 2
-    assert outbox(settings).status == "sent" and outbox(settings).attempts == 1
+    if exhaust_retries:
+        with pytest.raises(OperationalError, match="transient write failure"):
+            mailer.process_next(engine, settings, lock_path)
+        assert writes == mailer.OUTCOME_WRITE_ATTEMPTS
+        assert outbox(settings).status == "sending"
+        assert mailer.process_next(engine, settings, lock_path)
+        assert outbox(settings).status == "failed"
+    else:
+        assert mailer.process_next(engine, settings, lock_path)
+        assert writes == 2
+        assert outbox(settings).status == "sent"
+    assert outbox(settings).attempts == 1
     assert not mailer.process_next(engine, settings, lock_path)
     assert smtp.attempts.qsize() == 1
 
@@ -684,7 +753,7 @@ def test_interrupted_delivery_is_recovered_only_after_releasing_lock(
 def test_migrated_outbox_rows_are_immediately_eligible(
     settings: Settings, smtp: FakeSMTP, tmp_path: Path
 ) -> None:
-    with db.create_db_engine(settings.db_url, mode="rwc").begin() as connection:
+    with db.migration_transaction(db.create_db_engine(settings.db_url)) as connection:
         config = db.migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0003")

@@ -3492,3 +3492,465 @@ async fn hosting_cron_limits_creates_but_can_remove_from_a_downgraded_plan() {
     assert_eq!(save(2, 0, Vec::new()).await.unwrap()["legacy_jobs"], 0);
     assert!(fixture.runner.calls().is_empty());
 }
+
+#[tokio::test]
+async fn invalid_quota_config_restores_only_the_affected_accounts_vhost() {
+    let fixture = Fixture::new([0, 1, 0]);
+    let initial = "# managed-by: lpanel\n# lpanel-account: alice\nserver { listen 80; server_name example.com; }\n";
+    let other = "# managed-by: lpanel\n# lpanel-account: bobby\nserver { listen 80; server_name other.example.com; }\n";
+    let target = fixture.path(VHOST);
+    let unrelated = fixture.path("etc/nginx/lpanel/sites/other.example.com.conf");
+    fs::write(&target, initial).unwrap();
+    fs::write(&unrelated, other).unwrap();
+
+    let mut txn = ConfigTxn::new(fixture.ops.fs.clone());
+    let paths = stage_quota(
+        &fixture.ops.fs,
+        &mut txn,
+        "alice",
+        crate::account_quota::VhostQuota {
+            uid: fixture.owner.uid,
+            dedicated_ip: Some("192.0.2.123".parse().unwrap()),
+        },
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .unwrap();
+    assert_eq!(paths, [vhost_path("example.com")]);
+    test_nginx(&mut txn);
+    txn.reload_for(nginx_command("reload"), paths).unwrap();
+    let error = txn
+        .apply(
+            fixture.runner.clone(),
+            Instant::now() + CONFIG_TIMEOUT,
+            fixture.ops.recovery.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        crate::account::config_error(error).code,
+        ErrorCode::ConfigTestFailed
+    ));
+    assert_eq!(fs::read_to_string(target).unwrap(), initial);
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), other);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+fn quota_request() -> Value {
+    json!({
+        "user": "alice", "disk_mb": 512, "inode_limit": 100,
+        "bandwidth_bytes": 1024, "dedicated_ip": null,
+    })
+}
+
+fn fake_quota_usage(
+    fs: &FsRoot,
+    input: &validate::AccountQuota,
+    _owner: Owner,
+    _deadline: Instant,
+) -> Result<Value, ResponseError> {
+    assert!(fs.system_path(QUOTA_POLICY).is_file());
+    Ok(json!({
+        "filesystem_enforced": input.disk_mb.is_some(),
+        "bandwidth_bytes": 0,
+    }))
+}
+
+const QUOTA_POLICY: &str = "/var/lib/lpanel-agent/account-quotas/alice.json";
+const LEGACY_VHOST: &str = "# managed-by: lpanel\n# lpanel-account: alice\nserver { listen 80; server_name example.com; }\n";
+
+#[tokio::test]
+async fn final_bandwidth_requires_no_vhosts_and_drains_old_nginx_workers() {
+    let fixture = Fixture::new([]);
+    let request = json!({"user": "alice"});
+    let finalize = |timeout| {
+        crate::account_quota::finalize_bandwidth(
+            &fixture.ops,
+            request.as_object().unwrap(),
+            Instant::now() + timeout,
+        )
+    };
+    let site = fixture.path(VHOST);
+    fs::write(&site, LEGACY_VHOST).unwrap();
+    assert!(matches!(
+        finalize(CONFIG_TIMEOUT).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+    assert!(fixture.runner.calls().is_empty());
+    fs::remove_file(site).unwrap();
+    assert_eq!(
+        finalize(CONFIG_TIMEOUT).await.unwrap()["bandwidth_bytes"],
+        0
+    );
+    assert!(fixture.runner.calls().is_empty());
+
+    let log = fixture.path(
+        crate::account_quota::log_path(fixture.owner.uid)
+            .to_str()
+            .unwrap(),
+    );
+    quota_log(&fixture, 125);
+    let initial = fs::read_to_string(&log).unwrap();
+    let ledger = fixture.path(&format!(
+        "/var/lib/lpanel-agent/account-quotas/{}.traffic",
+        fixture.owner.uid
+    ));
+    let initial_ledger = fs::read(&ledger).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let old = fixture.path("/proc/123");
+    fs::create_dir_all(old.join("fd")).unwrap();
+    symlink("/usr/sbin/nginx", old.join("exe")).unwrap();
+    symlink(
+        crate::account_quota::log_path(fixture.owner.uid),
+        old.join("fd/7"),
+    )
+    .unwrap();
+    let set_start = |start| {
+        fs::write(
+            old.join("stat"),
+            format!("123 (nginx) S {} {start}\n", "0 ".repeat(18)),
+        )
+        .unwrap();
+    };
+    set_start(42);
+    assert!(matches!(
+        finalize(Duration::from_millis(100)).await.unwrap_err().code,
+        ErrorCode::BandwidthDrainPending
+    ));
+    assert_eq!(fs::read_to_string(&log).unwrap(), initial);
+    assert_eq!(fs::read(&ledger).unwrap(), initial_ledger);
+
+    let reading = finalize(CONFIG_TIMEOUT);
+    tokio::pin!(reading);
+    tokio::select! {
+        result = &mut reading => panic!("read before the old worker exited: {result:?}"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => (),
+    }
+    // The finalizer must release the configuration lock while waiting.
+    let guard = ConfigGuard::acquire_settled(&fixture.ops.fs, Instant::now() + CONFIG_TIMEOUT)
+        .await
+        .unwrap();
+    let complete = format!("{initial}{now}.000 75\n");
+    fs::write(&log, &complete).unwrap();
+    fs::remove_dir_all(old).unwrap();
+    drop(guard);
+    assert_eq!(reading.await.unwrap()["bandwidth_bytes"], 200);
+    assert!(fixture.runner.calls().is_empty());
+
+    fs::write(&log, format!("{complete}{now}.000 25")).unwrap();
+    let error = finalize(CONFIG_TIMEOUT).await.unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    assert!(
+        error.message.contains("not fully accounted for"),
+        "{error:?}"
+    );
+    assert!(fixture.runner.calls().is_empty());
+}
+
+fn quota_log(fixture: &Fixture, bytes: u64) {
+    let log = fixture.path(
+        crate::account_quota::log_path(fixture.owner.uid)
+            .to_str()
+            .unwrap(),
+    );
+    let directory = log.parent().unwrap();
+    fs::create_dir_all(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    fs::write(log, format!("{now}.000 {bytes}\n")).unwrap();
+}
+
+#[tokio::test]
+async fn quota_batch_reloads_once_and_repeated_plan_edits_only_change_markers() {
+    let fixture = Fixture::with_outputs(shared_pool_change());
+    let fs = &fixture.ops.fs;
+    let owner = if geteuid().is_root() {
+        Owner {
+            uid: fixture.owner.uid + 1,
+            gid: fixture.owner.gid + 1,
+        }
+    } else {
+        fixture.owner
+    };
+    let passwd = fixture.path("/etc/passwd");
+    let mut entries = std::fs::read_to_string(&passwd).unwrap();
+    entries.push_str(&format!(
+        "bobby:x:{}:{}:Lpanel hosting account:/home/bobby:/usr/sbin/nologin\n",
+        owner.uid, owner.gid,
+    ));
+    fs::write(passwd, entries).unwrap();
+    let group = fixture.path("/etc/group");
+    let mut groups = std::fs::read_to_string(&group).unwrap();
+    groups.push_str(&format!("bobby:x:{}:\n", owner.gid));
+    fs::write(group, groups).unwrap();
+    fs.write_atomic(
+        "/etc/shadow",
+        b"alice:!:20000:0:99999:7:::\nbobby:!:20000:0:99999:7:::\n",
+        0o600,
+        agent_owner(),
+    )
+    .unwrap();
+    fs.write_atomic(
+        "/var/lib/lpanel-agent/accounts/bobby.json",
+        &serde_json::to_vec(&json!({
+            "disk_mb": null, "state": {"phase": "ready", "owner": owner,
+            "suspended": false, "quota_enforced": false}
+        }))
+        .unwrap(),
+        0o600,
+        agent_owner(),
+    )
+    .unwrap();
+    fs.create_account_home("bobby", owner, agent_owner().gid)
+        .unwrap();
+    fs::write(fixture.path(VHOST), LEGACY_VHOST).unwrap();
+    let other = LEGACY_VHOST
+        .replace("alice", "bobby")
+        .replace("example.com", "other.example.com");
+    let bobby_vhost = fixture.path("/etc/nginx/lpanel/sites/other.example.com.conf");
+    fs::write(&bobby_vhost, &other).unwrap();
+    let ops = &fixture.ops;
+    let sync = |cap| {
+        let mut alice = quota_request();
+        alice["bandwidth_bytes"] = json!(cap);
+        let mut bobby = quota_request();
+        bobby["user"] = json!("bobby");
+        let request = json!({"accounts": [alice, bobby]});
+        async move {
+            crate::account_quota::dispatch_batch_with_usage(
+                ops,
+                request.as_object().unwrap(),
+                Instant::now() + CONFIG_TIMEOUT,
+                |_, _, _, _| Ok(json!({})),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let initial = sync(1024).await;
+    assert_eq!(initial["alice"]["Ok"]["bandwidth_blocked"], false);
+    assert_eq!(initial["bobby"]["Ok"]["bandwidth_blocked"], false);
+    assert_ne!(fs::read_to_string(&bobby_vhost).unwrap(), other);
+    let marker = fixture.path(
+        crate::account_quota::block_path(fixture.owner.uid)
+            .to_str()
+            .unwrap(),
+    );
+    let rate = fixture.path(
+        crate::account_quota::throttle_path(fixture.owner.uid)
+            .to_str()
+            .unwrap(),
+    );
+    quota_log(&fixture, 90);
+    assert_eq!(sync(100).await["alice"]["Ok"]["bandwidth_blocked"], false);
+    assert!(!marker.exists() && !rate.exists());
+    assert_eq!(sync(99).await["alice"]["Ok"]["bandwidth_blocked"], false);
+    assert!(!marker.exists() && rate.exists());
+    assert_eq!(sync(90).await["alice"]["Ok"]["bandwidth_blocked"], true);
+    assert!(marker.exists());
+    assert_eq!(sync(1024).await["alice"]["Ok"]["bandwidth_blocked"], false);
+    assert!(!marker.exists() && !rate.exists());
+    assert_eq!(
+        fixture
+            .runner
+            .calls()
+            .iter()
+            .filter(|call| call.args == ["reload", "nginx.service"])
+            .count(),
+        1
+    );
+    assert!(
+        !fixture
+            .runner
+            .calls()
+            .iter()
+            .any(|call| call.args == ["restart", "nginx.service"])
+    );
+    assert!(fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_quota_validation_or_reload_preserves_bandwidth_markers() {
+    for fail_reload in [false, true] {
+        let outputs = if fail_reload {
+            vec![
+                output(0),
+                output(0),
+                output(0),
+                active(),
+                output(1),
+                output(0),
+                active(),
+                output(0),
+                active(),
+            ]
+        } else {
+            vec![output(0), output(1), output(0)]
+        };
+        let fixture = Fixture::with_outputs(outputs);
+        fs::write(fixture.path(VHOST), LEGACY_VHOST).unwrap();
+        quota_log(&fixture, 1024);
+        let fs = &fixture.ops.fs;
+        let marker = fixture.path(
+            crate::account_quota::block_path(fixture.owner.uid)
+                .to_str()
+                .unwrap(),
+        );
+        let rate = fixture.path(
+            crate::account_quota::throttle_path(fixture.owner.uid)
+                .to_str()
+                .unwrap(),
+        );
+        // Exercise both creation and removal in the same failed transaction.
+        fs::write(&marker, []).unwrap();
+        let mut request = quota_request();
+        request["bandwidth_bytes"] = json!(1100);
+        let error = crate::account_quota::dispatch(
+            &fixture.ops,
+            request.as_object().unwrap(),
+            Instant::now() + CONFIG_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                ErrorCode::ConfigTestFailed | ErrorCode::CommandFailed
+            ),
+            "{error:?}"
+        );
+        assert!(marker.exists());
+        assert!(!rate.exists());
+        assert!(!fixture.path(QUOTA_POLICY).exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.path(VHOST)).unwrap(),
+            LEGACY_VHOST
+        );
+        assert!(
+            !fixture
+                .runner
+                .calls()
+                .iter()
+                .any(|call| call.args == ["restart", "nginx.service"])
+        );
+        assert!(fs.journals().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn first_quota_sync_with_no_live_changes_needs_no_nginx_command() {
+    for existing_vhost in [false, true] {
+        let fixture = Fixture::new([]);
+        if existing_vhost {
+            let mut rendered = render_vhost(
+                &fixture.ops.fs,
+                "alice",
+                "example.com",
+                SiteAttachments {
+                    aliases: &["www.example.com".to_owned()],
+                    pointers: &["parked.example.com".to_owned()],
+                },
+                false,
+            )
+            .unwrap();
+            crate::traffic::enable_logging(
+                &mut rendered.contents,
+                "example.com",
+                "0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+            fs::write(fixture.path(VHOST), rendered.contents).unwrap();
+        }
+        for _ in 0..2 {
+            let reading = crate::account_quota::dispatch_with_usage(
+                &fixture.ops,
+                quota_request().as_object().unwrap(),
+                Instant::now() + CONFIG_TIMEOUT,
+                fake_quota_usage,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reading["bandwidth_bytes"], 0);
+        }
+        assert!(fixture.path(QUOTA_POLICY).is_file());
+        assert!(fixture.ops.fs.journals().unwrap().is_empty());
+        assert!(fixture.runner.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn quota_sync_validates_saved_vhosts_without_reloading_nginx() {
+    let fixture = Fixture::new([0]);
+    let saved = fixture.path(VHOST).with_extension("off");
+    fs::write(&saved, LEGACY_VHOST).unwrap();
+    let mut request = quota_request();
+    request["disk_mb"] = Value::Null;
+    let reading = crate::account_quota::dispatch_with_usage(
+        &fixture.ops,
+        request.as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+        fake_quota_usage,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reading["filesystem_enforced"], false);
+    assert_eq!(reading["bandwidth_bytes"], 0);
+    assert!(fixture.path(QUOTA_POLICY).is_file());
+    assert_ne!(fs::read_to_string(saved).unwrap(), LEGACY_VHOST);
+    let calls = fixture.runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].program, "/usr/sbin/nginx");
+    assert_eq!(&calls[0].args[..2], ["-t", "-c"]);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_invalid_saved_vhost_rolls_back_a_mixed_quota_batch() {
+    let fixture = Fixture::new([0, 0, 1, 0]);
+    let suspended = LEGACY_VHOST.replace("server {", "# lpanel-suspended\nserver {");
+    let active = fixture.path(VHOST);
+    let saved = active.with_extension("off");
+    let other = fixture.path("etc/nginx/lpanel/sites/other.example.com.off");
+    let other_contents = LEGACY_VHOST.replace("example.com", "other.example.com");
+    fs::write(&active, &suspended).unwrap();
+    fs::write(&saved, LEGACY_VHOST).unwrap();
+    fs::write(&other, &other_contents).unwrap();
+    let error = crate::account_quota::dispatch(
+        &fixture.ops,
+        quota_request().as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::ConfigTestFailed));
+    assert_eq!(fs::read_to_string(active).unwrap(), suspended);
+    assert_eq!(fs::read_to_string(saved).unwrap(), LEGACY_VHOST);
+    assert_eq!(fs::read_to_string(other).unwrap(), other_contents);
+    assert!(!fixture.path(QUOTA_POLICY).exists());
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    let calls = fixture.runner.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.args.get(1).is_some_and(|arg| arg == "-c"))
+            .count(),
+        2
+    );
+    assert!(calls.iter().all(|call| call.program == "/usr/sbin/nginx"));
+}
+
+#[tokio::test]
+async fn expired_quota_request_never_publishes_policy() {
+    let fixture = Fixture::new([]);
+    let mut request = quota_request();
+    request["dispatch_deadline_ns"] = json!(1);
+    let error = crate::account_quota::dispatch(
+        &fixture.ops,
+        request.as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Validation));
+    assert!(!fixture.path(QUOTA_POLICY).exists());
+    assert!(fixture.runner.calls().is_empty());
+}

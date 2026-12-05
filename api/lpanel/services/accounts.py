@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, monotonic_ns, sleep
@@ -21,12 +22,14 @@ from sqlalchemy.sql.selectable import ScalarSelect
 from lpanel.agent import (
     BOOT_ID_PATH,
     AgentAccountDeleteRefusedError,
+    AgentBandwidthDrainPendingError,
     AgentClient,
     AgentConflictError,
     AgentError,
     AgentNotFoundError,
     AgentProtocolError,
 )
+from lpanel.config import Settings
 from lpanel.db import write_transaction
 from lpanel.models import (
     Account,
@@ -36,10 +39,11 @@ from lpanel.models import (
     Job,
     PendingAccountCreate,
     Plan,
+    ResellerBandwidthUsage,
     Site,
     User,
 )
-from lpanel.services import hosted_config, webdav_auth
+from lpanel.services import hosted_config, resellers, webdav_auth
 from lpanel.services.audit import audit
 
 log = logging.getLogger(__name__)
@@ -106,7 +110,7 @@ def has_capacity(
 
 
 def valid_disk_quota(disk_mb: int) -> bool:
-    return 1 <= disk_mb <= 2**32 - 1
+    return 1 <= disk_mb <= resellers.MAX_DISK_MB
 
 
 def _get_plan(db: Session, plan_id: int) -> Plan:
@@ -360,6 +364,16 @@ def require_available(account: Account) -> None:
         )
 
 
+def require_quota_dispatch_settled(account: Account, boot_id: str) -> None:
+    dispatch = account.hosting_quota_dispatch
+    if dispatch is not None and dispatch["boot_id"] == boot_id:
+        deadline = dispatch["deadline_ns"]
+        if not isinstance(deadline, int) or monotonic_ns() < deadline:
+            raise AccountConflict(
+                "A previous hosting quota sync may still be applying."
+            )
+
+
 def create(
     db: Session,
     agent: AgentClient,
@@ -424,16 +438,14 @@ def create(
                 raise AccountConflict(
                     "Retry account creation with the original owner and plan."
                 )
-            if (
-                db.scalar(
-                    select(User.id).where(
-                        User.id == owner_user_id, User.role == "client"
-                    )
-                )
-                is None
-            ):
+            owner = db.get(User, owner_user_id)
+            if owner is None or owner.role != "client":
                 raise AccountValidationError(
                     "Account owner must be an existing client."
+                )
+            if owner.reseller_id is not None and owner.email_verified_at is None:
+                raise AccountValidationError(
+                    "The client must accept their invitation before provisioning."
                 )
             if (
                 db.scalar(select(Account.id).where(Account.username == username))
@@ -443,7 +455,15 @@ def create(
 
             if pending is None or job is not None:
                 plan = _get_plan(db, plan_id)
+                if (
+                    plan.reseller_id is not None
+                    and plan.reseller_id != owner.reseller_id
+                ):
+                    raise AccountValidationError(
+                        "This plan belongs to a different reseller."
+                    )
                 disk_mb = plan.disk_mb
+                inode_limit = plan.inode_limit
                 if job is not None and plan.max_sites < 1:
                     raise AccountConflict("The plan must allow at least one site.")
                 if not valid_disk_quota(disk_mb):
@@ -463,10 +483,18 @@ def create(
                     owner_user_id=owner_user_id,
                     plan_id=plan_id,
                     disk_mb=disk_mb,
+                    inode_limit=inode_limit,
                 )
                 db.add(pending)
+            if new_intent and owner.reseller_id is not None:
+                db.flush()
+                try:
+                    resellers.require_account_capacity(db, owner.reseller_id)
+                except resellers.ResellerConflict as exc:
+                    raise AccountConflict(str(exc)) from exc
             account_id = pending.account_id
             disk_mb = pending.disk_mb
+            inode_limit = pending.inode_limit
             if job is not None:
                 # Keep the reservation even if the host changes but the reply is lost.
                 job.params = {**job.params, "account_id": account_id}
@@ -487,7 +515,18 @@ def create(
 
         try:
             result = asyncio.run(
-                agent.call("account.create", {"user": username, "disk_mb": disk_mb})
+                agent.call(
+                    "account.create",
+                    {
+                        "user": username,
+                        "disk_mb": disk_mb,
+                        **(
+                            {"inode_limit": inode_limit}
+                            if inode_limit is not None
+                            else {}
+                        ),
+                    },
+                )
             )
         except AgentError as error:
             if new_intent and error.before_dispatch:
@@ -507,6 +546,10 @@ def create(
                 provisioned_disk_mb=pending.disk_mb,
                 username=pending.username,
             )
+            if owner.reseller_id is not None:
+                resellers.remember_applied_capacity(
+                    account, resellers.provisioning_capacity(pending)
+                )
             db.add(account)
             db.delete(pending)
             if job is not None:
@@ -530,10 +573,19 @@ def update(
     *,
     agent: AgentClient,
     database_path: Path,
-    plan_id: int,
+    plan_id: int | None,
     user_id: int,
     ip: str,
+    settings: Settings,
+    dedicated_ip: str | None = None,
+    change_dedicated_ip: bool = False,
 ) -> Account:
+    def require_plan_owner(plan: Plan, owner: User | None) -> None:
+        if plan.reseller_id is not None and (
+            owner is None or plan.reseller_id != owner.reseller_id
+        ):
+            raise AccountValidationError("This plan belongs to a different reseller.")
+
     with (
         hosted_config.lock(db, database_path),
         lock_existing(db, database_path, account_id),
@@ -541,7 +593,9 @@ def update(
         with db.begin():
             account = get(db, account_id)
             require_available(account)
-            plan = _get_plan(db, plan_id)
+            plan = _get_plan(db, account.plan_id if plan_id is None else plan_id)
+            owner = db.get(User, account.owner_user_id)
+            require_plan_owner(plan, owner)
             previous_plan_id = account.plan_id
             previous_plan = _get_plan(db, previous_plan_id)
             # Reapplying the same plan reconciles an earlier uncertain response.
@@ -557,16 +611,83 @@ def update(
             ),
             write_transaction(db),
         ):
-            account.plan_id = plan_id
+            account = get(db, account_id)
+            require_available(account)
+            plan = _get_plan(db, account.plan_id if plan_id is None else plan_id)
+            owner = db.get(User, account.owner_user_id, populate_existing=True)
+            require_plan_owner(plan, owner)
+            previous_ip = account.dedicated_ip
+            from lpanel.services.hosting_quota import (
+                dedicated_address,
+                reserve_dedicated_ip,
+            )
+
+            if change_dedicated_ip:
+                address = dedicated_address(settings, dedicated_ip)
+                if (
+                    address is not None
+                    and db.scalar(
+                        select(Account.id).where(
+                            Account.dedicated_ip == address, Account.id != account.id
+                        )
+                    )
+                    is not None
+                ):
+                    raise AccountConflict(
+                        "This dedicated IP address is assigned or awaiting release."
+                    )
+                account.dedicated_ip = address
+            if account.dedicated_ip is not None and not plan.dedicated_ips:
+                raise AccountConflict(
+                    "The account plan does not permit a dedicated IP address."
+                )
+            reserved_ip = change_dedicated_ip and reserve_dedicated_ip(db, account)
+            account.plan_id = plan.id
+            if owner is not None and owner.reseller_id is not None:
+                previous = resellers.AllocatedCapacity.model_validate(previous_plan)
+                desired = resellers.AllocatedCapacity.model_validate(plan)
+                if plan.id != previous_plan_id:
+                    resellers.remember_applied_capacity(account, previous)
+                increases = desired.increases_from(previous)
+                if reserved_ip:
+                    increases.add("dedicated_ips")
+                if increases:
+                    db.flush()
+                    try:
+                        resellers.require_account_capacity(
+                            db, owner.reseller_id, increases=increases
+                        )
+                    except resellers.ResellerConflict as exc:
+                        raise AccountConflict(str(exc)) from exc
             audit(
                 db,
                 "account.update",
                 f"account:{account.id}",
                 user_id=user_id,
                 ip=ip,
-                details={"previous_plan_id": previous_plan_id, "plan_id": plan_id},
+                details={
+                    "previous_plan_id": previous_plan_id,
+                    "plan_id": plan.id,
+                    **(
+                        {
+                            "previous_dedicated_ip": previous_ip,
+                            "dedicated_ip": account.dedicated_ip,
+                        }
+                        if change_dedicated_ip
+                        else {}
+                    ),
+                },
             )
     return account
+
+
+async def _finalize_bandwidth(agent: AgentClient, username: str) -> JsonValue:
+    try:
+        return await agent.call("account.finalize_bandwidth", {"user": username})
+    except AgentBandwidthDrainPendingError:
+        # Give the drain a fresh RPC budget before moving the account to deletion.
+        await asyncio.sleep(0.25)
+        return await agent.call("account.finalize_bandwidth", {"user": username})
 
 
 def delete(
@@ -578,6 +699,8 @@ def delete(
     user_id: int | None,
     ip: str | None,
 ) -> None:
+    from lpanel.services.hosting_quota import BandwidthReading
+
     pending_action = Database.pending_operation["action"].as_string()
     unconfirmed_create = or_(
         pending_action == "create",
@@ -592,6 +715,7 @@ def delete(
     ):
         with write_transaction(db):
             account = get(db, account_id)
+            require_quota_dispatch_settled(account, BOOT_ID_PATH.read_text().strip())
             if (
                 db.scalar(select(Site.id).where(Site.account_id == account_id).limit(1))
                 is not None
@@ -610,7 +734,8 @@ def delete(
                 )
             username = account.username
             was_pending = account.deletion_pending
-            account.deletion_pending = True
+            owner = db.get_one(User, account.owner_user_id)
+            reseller_id = owner.reseller_id
             audit(
                 db,
                 "account.delete_requested",
@@ -619,6 +744,28 @@ def delete(
                 ip=ip,
                 details={"username": username},
             )
+
+        bandwidth = None
+        if reseller_id is not None and not was_pending:
+            result = asyncio.run(_finalize_bandwidth(agent, username))
+            try:
+                bandwidth = BandwidthReading.model_validate(result)
+            except ValidationError:
+                raise AgentProtocolError(
+                    "Invalid final account bandwidth reading."
+                ) from None
+
+        with write_transaction(db):
+            account = get(db, account_id)
+            if reseller_id is not None and bandwidth is not None:
+                resellers.record_bandwidth(
+                    db,
+                    account_id,
+                    reseller_id,
+                    bandwidth.bandwidth_month,
+                    bandwidth.bandwidth_bytes,
+                )
+            account.deletion_pending = True
 
         try:
             result = asyncio.run(agent.call("account.delete", {"user": username}))
@@ -670,7 +817,27 @@ def delete(
                     Database.account_id == account_id, unconfirmed_create
                 )
             )
-            db.delete(get(db, account_id))
+            account = get(db, account_id)
+            if (
+                reseller_id is not None
+                and db.get(ResellerBandwidthUsage, account_id) is None
+            ):
+                # A deletion already pending at upgrade may have lost its logs.
+                # Charge its allowance for this month if no final reading exists.
+                capacity = resellers.effective_capacity(
+                    account,
+                    resellers.AllocatedCapacity.model_validate(
+                        db.get_one(Plan, account.plan_id)
+                    ),
+                )
+                resellers.record_bandwidth(
+                    db,
+                    account_id,
+                    reseller_id,
+                    datetime.now(UTC).strftime("%Y-%m"),
+                    capacity.bandwidth_gb * resellers.GIGABYTE,
+                )
+            db.delete(account)
             audit(
                 db,
                 "account.delete",

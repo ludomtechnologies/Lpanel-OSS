@@ -37,6 +37,74 @@ pub(crate) mod waf;
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_MARKER: &str = "# lpanel-create-request: ";
 
+pub(crate) fn stage_quota(
+    fs: &FsRoot,
+    txn: &mut ConfigTxn,
+    user: &str,
+    policy: crate::account_quota::VhostQuota,
+    deadline: Instant,
+) -> Result<Vec<PathBuf>, ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    let mut live = Vec::new();
+    for vhost in vhosts
+        .iter()
+        .filter(|vhost| vhost.owner.as_deref() == Some(user))
+    {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let domain = vhost
+            .names
+            .first()
+            .ok_or_else(|| conflict("managed site has no server name"))?;
+        managed_vhost(&vhosts, user, domain)?;
+        if vhost
+            .names
+            .iter()
+            .any(|name| validate::normalize_domain(name).as_ref().ok() != Some(name))
+        {
+            return Err(conflict("managed site has invalid server names"));
+        }
+        let mut rendered = crate::templates::render_vhost_for_quota(
+            fs,
+            user,
+            domain,
+            vhost.attachments(),
+            vhost.suspended,
+            policy,
+        )?;
+        crate::traffic::preserve_logging(
+            &mut rendered.contents,
+            domain,
+            vhost.traffic_id.as_deref(),
+        )?;
+        append_create_marker(&mut rendered.contents, vhost.create_request.as_deref());
+        let mut previous = Vec::new();
+        fs.open_trusted_file(&vhost.path, 0o022)
+            .and_then(|file| {
+                file.take(rendered.contents.len() as u64 + 1)
+                    .read_to_end(&mut previous)
+            })
+            .map_err(fs_error)?;
+        if previous != rendered.contents.as_bytes() {
+            if vhost.path == rendered.path {
+                txn.stage(&vhost.path, rendered.contents, 0o644, agent_owner())
+                    .map_err(fs_error)?;
+                live.push(vhost.path.clone());
+            } else {
+                txn.stage_saved_vhost_with_live_dependencies(
+                    &vhost.path,
+                    rendered.contents,
+                    0o644,
+                    agent_owner(),
+                )
+                .map_err(fs_error)?;
+            }
+        }
+    }
+    Ok(live)
+}
+
 pub(crate) fn stage_suspension(
     fs: &FsRoot,
     txn: &mut ConfigTxn,

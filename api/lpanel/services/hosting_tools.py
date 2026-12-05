@@ -18,7 +18,7 @@ from lpanel.agent import (
 from lpanel.db import write_transaction
 from lpanel.models import Account, Plan, Site, User
 from lpanel.services import accounts, client_budgets, hosted_config, orders, sites
-from lpanel.services.audit import audit
+from lpanel.services.audit import actor_key_id, audit
 
 Revision = Annotated[int, Field(ge=0, le=2**53 - 1)]
 SitePath = Annotated[str, Field(min_length=1, max_length=200)]
@@ -236,6 +236,12 @@ def save_cron_settings(
                 raise accounts.AccountConflict(
                     "This account has reached its cron job limit."
                 )
+        action = "account.cron_jobs.update"
+        target = f"account:{account_id}"
+        details: dict[str, object] = {
+            "revision": data.revision,
+            "job_count": len(data.jobs),
+        }
         with write_transaction(db):
             account, limit = _account(db, account_id, user.id)
             _require_active(account)
@@ -243,11 +249,12 @@ def save_cron_settings(
             # if the process dies or the agent's reply is lost.
             audit(
                 db,
-                "account.cron_jobs.update",
-                f"account:{account_id}",
+                action,
+                target,
                 user_id=user.id,
                 ip=ip,
-                details={"revision": data.revision, "job_count": len(data.jobs)},
+                details=details,
+                dispatch=True,
             )
         params: dict[str, JsonValue] = {
             **data.model_dump(mode="json"),
@@ -256,6 +263,9 @@ def save_cron_settings(
             "recipient": recipient,
         }
         result = _apply(db, agent, "account.set_cron_jobs", params, AgentCronSettings)
+        if actor_key_id(user.id) is not None and result.revision != current.revision:
+            with write_transaction(db):
+                audit(db, action, target, user_id=user.id, ip=ip, details=details)
         return CronSettingsView(**result.model_dump(), limit=limit)
 
 
@@ -388,6 +398,14 @@ def save_site_tools(
             or {rule.path for rule in intended.protection} != requested_paths
         ):
             raise AgentProtocolError("The agent returned unexpected site rules.")
+        action = "site.tools.update"
+        target = f"site:{site_id}"
+        details: dict[str, object] = {
+            "revision": data.revision,
+            "redirect_count": len(data.redirects),
+            "error_page_count": len(data.errors),
+            "protected_directory_count": len(data.protection),
+        }
         with write_transaction(db):
             site, account = _site(db, site_id, user.id)
             _require_active(account)
@@ -395,16 +413,12 @@ def save_site_tools(
             site.pending_site_tools = intended.model_dump(mode="json")
             audit(
                 db,
-                "site.tools.update",
-                f"site:{site_id}",
+                action,
+                target,
                 user_id=user.id,
                 ip=ip,
-                details={
-                    "revision": data.revision,
-                    "redirect_count": len(data.redirects),
-                    "error_page_count": len(data.errors),
-                    "protected_directory_count": len(data.protection),
-                },
+                details=details,
+                dispatch=True,
             )
         try:
             result = _apply(
@@ -428,6 +442,11 @@ def save_site_tools(
             raise AgentProtocolError("The agent returned unexpected site rules.")
         with write_transaction(db):
             _commit_site_state(site, result)
+            if (
+                actor_key_id(user.id) is not None
+                and result.revision != current.revision
+            ):
+                audit(db, action, target, user_id=user.id, ip=ip, details=details)
         return result.view()
 
 

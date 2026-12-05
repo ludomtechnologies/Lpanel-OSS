@@ -1,24 +1,41 @@
 import asyncio
 import logging
+from collections.abc import Sequence
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic_ns
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentClient, AgentError, AgentProtocolError
+from lpanel.agent import (
+    BOOT_ID_PATH,
+    AgentClient,
+    AgentConnectionError,
+    AgentError,
+    AgentProtocolError,
+    AgentTimeoutError,
+)
 from lpanel.db import write_transaction
 from lpanel.models import Account, OutboxEmail, Plan
-from lpanel.services import accounts, client_budgets
-from lpanel.services.audit import audit
+from lpanel.services import (
+    accounts,
+    client_budgets,
+    hosted_config,
+    hosting_quota,
+    resellers,
+)
+from lpanel.services.audit import actor_key_id, audit
 
 log = logging.getLogger(__name__)
 SCAN_INTERVAL = 120
 PAGE_SIZE = 64
-CONCURRENT_REFRESHES = 4
+QUOTA_BATCH_SIZE = 4
+HOSTING_DISPATCH_NS = 50_000_000_000
 Bytes = Annotated[int, Field(ge=0, le=2**64 - 1)]
 
 
@@ -64,6 +81,7 @@ def refresh(
                     f"account:{account_id}",
                     user_id=user_id,
                     ip=ip,
+                    dispatch=True,
                 )
         result = asyncio.run(agent.call("db.quota_refresh", {"user": username}))
         try:
@@ -103,7 +121,16 @@ def refresh(
             account.database_quota = view.model_dump(mode="json")
             # Commit the transition and its notification together so retrying a
             # refresh cannot lose or duplicate the queued crossing notice.
-            if (previous_status == "over_quota") != (status == "over_quota"):
+            crossed = (previous_status == "over_quota") != (status == "over_quota")
+            if not crossed and actor_key_id(user_id) is not None:
+                audit(
+                    db,
+                    "db.quota_refresh",
+                    f"account:{account_id}",
+                    user_id=user_id,
+                    ip=ip,
+                )
+            if crossed:
                 audit(
                     db,
                     "db.quota_status",
@@ -139,7 +166,156 @@ def _next_page(engine: Engine, after: int) -> list[int]:
         )
 
 
-def _refresh_scheduled(
+def refresh_hosting(
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    admin_email: str,
+    account_id: int,
+) -> None:
+    _refresh_hosting_batch(db, agent, database_path, admin_email, [account_id])
+
+
+def _refresh_hosting_batch(
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    admin_email: str,
+    account_ids: Sequence[int],
+) -> None:
+    with hosted_config.lock(db, database_path), ExitStack() as locks:
+        locked = []
+        for account_id in sorted(account_ids):
+            try:
+                locks.enter_context(
+                    accounts.lock_existing(db, database_path, account_id)
+                )
+            except (accounts.AccountNotFound, accounts.AccountConflict):
+                if len(account_ids) == 1:
+                    raise
+            else:
+                locked.append(account_id)
+
+        boot_id = BOOT_ID_PATH.read_text().strip()
+        policies: dict[int, dict[str, JsonValue]] = {}
+        previous: dict[int, dict[str, object] | None] = {}
+        with write_transaction(db):
+            available = []
+            for account_id in locked:
+                account = accounts.get(db, account_id)
+                try:
+                    accounts.require_available(account)
+                    accounts.require_quota_dispatch_settled(account, boot_id)
+                except accounts.AccountConflict:
+                    if len(account_ids) == 1:
+                        raise
+                    continue
+                plan = db.get_one(Plan, account.plan_id)
+                if plan.bandwidth_gb < 0:
+                    log.warning("Invalid hosting quota plan for account %d", account_id)
+                    continue
+                try:
+                    hosting_quota.reserve_dedicated_ip(db, account)
+                except accounts.AccountConflict:
+                    if len(account_ids) == 1:
+                        raise
+                    continue
+                policies[account_id] = hosting_quota.params(account, plan)
+                previous[account_id] = account.hosting_quota_reservation
+                desired = resellers.AllocatedCapacity.model_validate(plan)
+                # Either the confirmed settings or this dispatch may be in effect.
+                account.hosting_quota_reservation = resellers.effective_capacity(
+                    account, desired
+                ).model_dump()
+                available.append(account)
+            deadline = monotonic_ns() + HOSTING_DISPATCH_NS
+            for account in available:
+                account.hosting_quota_dispatch = {
+                    "boot_id": boot_id,
+                    "deadline_ns": deadline,
+                }
+        if not policies:
+            return
+
+        single = len(policies) == 1
+        first = next(iter(policies.values()))
+        payload: dict[str, JsonValue] = (
+            first if single else {"accounts": list(policies.values())}
+        )
+        try:
+            result = asyncio.run(
+                agent.call(
+                    "account.sync_quota" if single else "account.sync_quota_batch",
+                    {**payload, "dispatch_deadline_ns": deadline},
+                )
+            )
+        except AgentError as error:
+            if error.before_dispatch or not isinstance(
+                error, (AgentConnectionError, AgentProtocolError, AgentTimeoutError)
+            ):
+                with write_transaction(db):
+                    for account_id in policies:
+                        account = accounts.get(db, account_id)
+                        account.hosting_quota_dispatch = None
+                        if error.before_dispatch:
+                            account.hosting_quota_reservation = previous[account_id]
+            raise
+
+        if not single and not isinstance(result, dict):
+            raise AgentProtocolError("Invalid hosting quota batch reading.")
+        invalid = []
+        with write_transaction(db):
+            for account_id, policy in policies.items():
+                account = accounts.get(db, account_id)
+                value = result
+                if not single and isinstance(result, dict):
+                    entry = result.get(account.username)
+                    if isinstance(entry, dict) and set(entry) == {"Err"}:
+                        account.hosting_quota_dispatch = None
+                        log.warning(
+                            "Agent could not refresh hosting quotas for account %d",
+                            account_id,
+                        )
+                        continue
+                    value = entry.get("Ok") if isinstance(entry, dict) else None
+                try:
+                    reading = hosting_quota.QuotaReading.model_validate(value)
+                    if reading.dedicated_ip != policy["dedicated_ip"]:
+                        raise ValueError(
+                            "Agent did not confirm the dedicated IP policy."
+                        )
+                except ValueError:
+                    invalid.append(account_id)
+                    continue
+
+                plan = db.get_one(Plan, account.plan_id)
+                account.hosting_quota_dispatch = None
+                hosting_quota.confirm_dedicated_ip(db, account.id, reading.dedicated_ip)
+                if policy == hosting_quota.params(account, plan):
+                    hosting_quota.save_reading(db, account, plan, reading, admin_email)
+        if invalid:
+            raise AgentProtocolError(
+                f"Invalid hosting quota reading for accounts {invalid}."
+            )
+
+
+def _refresh_scheduled_hosting(
+    engine: Engine,
+    agent: AgentClient,
+    database_path: Path,
+    admin_email: str,
+    account_ids: Sequence[int],
+) -> None:
+    with Session(engine) as db:
+        try:
+            _refresh_hosting_batch(db, agent, database_path, admin_email, account_ids)
+        except (accounts.AccountConflict, accounts.AccountNotFound):
+            return
+        except (AgentError, OSError, SQLAlchemyError):
+            log.warning("Could not refresh hosting quotas for accounts %s", account_ids)
+
+
+def _refresh_scheduled_database(
     engine: Engine,
     agent: AgentClient,
     database_path: Path,
@@ -175,20 +351,29 @@ async def run(
                 page = await asyncio.to_thread(_next_page, engine, after)
                 if not page:
                     break
-                for start in range(0, len(page), CONCURRENT_REFRESHES):
+                for start in range(0, len(page), QUOTA_BATCH_SIZE):
                     if stop.is_set():
                         return
+                    batch = page[start : start + QUOTA_BATCH_SIZE]
+                    await asyncio.to_thread(
+                        _refresh_scheduled_hosting,
+                        engine,
+                        agent,
+                        database_path,
+                        admin_email,
+                        batch,
+                    )
                     await asyncio.gather(
                         *(
                             asyncio.to_thread(
-                                _refresh_scheduled,
+                                _refresh_scheduled_database,
                                 engine,
                                 agent,
                                 database_path,
                                 admin_email,
                                 account_id,
                             )
-                            for account_id in page[start : start + CONCURRENT_REFRESHES]
+                            for account_id in batch
                         )
                     )
                 after = page[-1]

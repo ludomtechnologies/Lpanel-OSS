@@ -231,3 +231,58 @@ fn maximum_length_domains_fit_config_and_log_filenames() {
             .contains(&format!("root /home/alice/web/{domain}/public_html;"))
     );
 }
+
+#[test]
+fn quota_vhost_uses_the_reserved_address_and_account_log() {
+    let fixture = Fixture::new();
+    fixture.certificate();
+    let quota = VhostQuota {
+        uid: 2142,
+        dedicated_ip: Some("2001:db8::123".parse().unwrap()),
+    };
+    let aliases = ["www.example.com".to_owned()];
+    let pointers = ["parked.example.com".to_owned()];
+    let attachments = || SiteAttachments {
+        aliases: &aliases,
+        pointers: &pointers,
+    };
+    let vhost = render_vhost_for_quota(&fixture.fs, "alice", DOMAIN, attachments(), false, quota)
+        .unwrap()
+        .contents;
+    assert!(vhost.contains("listen [2001:db8::123]:80;"));
+    assert!(vhost.contains("listen [2001:db8::123]:443 ssl http2;"));
+    assert!(!vhost.contains("listen 80;"));
+    assert!(!vhost.contains("listen [::]:443"));
+    assert!(vhost.contains("^(?:example[.]com|www[.]example[.]com)$"));
+    assert!(vhost.contains(".lpanel-quota-2142.log lpanel_quota_"));
+    assert!(vhost.contains(" if=$lpanel_log_bandwidth;"));
+    assert!(vhost.contains("set $lpanel_log_bandwidth 0;"));
+    assert!(vhost.contains("'$msec $body_bytes_sent'"));
+    assert!(
+        vhost
+            .contains("set $lpanel_bandwidth_file /etc/nginx/lpanel/sites/.lpanel-bandwidth-2142;")
+    );
+    assert!(vhost.contains(r#"if ($uri !~ "^/[.]well-known/acme-challenge/")"#));
+
+    assert!(vhost.contains("limit_rate $lpanel_bandwidth_rate;"));
+    assert!(vhost.contains("limit_rate_after 1m;"));
+    assert!(vhost.contains("set $lpanel_bandwidth_rate 0;"));
+    assert!(vhost.contains("if (-f /etc/nginx/lpanel/sites/.lpanel-bandwidth-rate-2142) {"));
+    assert!(vhost.contains("set $lpanel_bandwidth_rate 256k;"));
+    assert!(vhost.contains("fastcgi_ignore_headers X-Accel-Limit-Rate;"));
+    assert!(vhost.contains("proxy_ignore_headers X-Accel-Limit-Rate;"));
+    let (_, parked) = vhost.split_once("# lpanel-domain-pointers").unwrap();
+    assert!(parked.contains("listen [2001:db8::123]:443 ssl http2;"));
+    assert!(parked.contains("server_name parked.example.com;"));
+    assert!(parked.contains("^(?:parked[.]example[.]com)$"));
+    assert!(parked.contains("limit_rate $lpanel_bandwidth_rate;"));
+    assert!(parked.contains("return 301 https://example.com$request_uri;"));
+
+    let suspended =
+        render_vhost_for_quota(&fixture.fs, "alice", DOMAIN, attachments(), true, quota)
+            .unwrap()
+            .contents;
+    assert!(suspended.contains("listen [2001:db8::123]:443 ssl http2;"));
+    assert!(suspended.contains("This site is suspended."));
+    assert!(!suspended.contains("Monthly bandwidth quota reached."));
+}

@@ -14,7 +14,13 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
+from lpanel.db import (
+    create_db_engine,
+    migrate,
+    migration_config,
+    migration_transaction,
+    write_transaction,
+)
 from lpanel.main import create_app
 from lpanel.models import (
     Account,
@@ -680,7 +686,7 @@ def test_namespace_check_scales_to_thousands_of_aliases(
 def test_site_namespace_migration_indexes_live_and_pending_names(
     settings: Settings, engine: Engine
 ) -> None:
-    with engine.begin() as connection:
+    with migration_transaction(engine) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0009")
