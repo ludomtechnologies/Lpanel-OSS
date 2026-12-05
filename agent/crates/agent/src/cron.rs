@@ -207,6 +207,24 @@ fn read(fs: &FsRoot, user: &str) -> Result<Option<CronState>, ResponseError> {
     }
 }
 
+fn scope_name(user: &str, id: &str) -> String {
+    format!("lpanel-cron-{user}-{id}.scope")
+}
+
+pub(crate) fn usage_units(fs: &FsRoot, user: &str) -> Result<Vec<(String, String)>, ResponseError> {
+    let state = read(fs, user)?.unwrap_or_default();
+    Ok(state
+        .current_jobs()
+        .filter(|saved| validate::hosted_runtime::valid_id(&saved.job.id))
+        .map(|saved| {
+            (
+                scope_name(user, &saved.job.id),
+                format!("Cron job {}", saved.job.id),
+            )
+        })
+        .collect())
+}
+
 pub(crate) fn stage_removal(
     fs: &FsRoot,
     txn: &mut ConfigTxn,
@@ -512,7 +530,7 @@ async fn execute(ops: &Operations, due: &Due) -> Result<bool, ResponseError> {
         ops.cron_status.missed(due);
         return Err(error);
     }
-    let unit = format!("lpanel-cron-{}-{}.scope", due.user, job.id);
+    let unit = scope_name(&due.user, &job.id);
     let input = serde_json::to_vec(&Launch {
         user: due.user.clone(),
         job,

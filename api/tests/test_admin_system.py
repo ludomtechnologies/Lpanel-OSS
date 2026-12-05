@@ -151,10 +151,14 @@ def test_system_routes_require_admin_host_role_and_csrf(
         ("POST", "/firewall/cancel"),
         ("POST", "/firewall/unban"),
         ("GET", "/system/info"),
+        ("GET", "/system/services"),
         ("GET", "/system/services/nginx"),
         ("GET", "/updates"),
         ("GET", "/jobs/1"),
         ("POST", "/system/services/nginx/restart"),
+        ("POST", "/system/services/nginx/restart/1"),
+        ("POST", "/system/services/nginx/start"),
+        ("POST", "/system/services/nginx/stop"),
         ("POST", "/system/rebuild"),
         ("POST", "/updates/check"),
         ("POST", "/updates/apply"),
@@ -188,6 +192,279 @@ def test_system_routes_require_admin_host_role_and_csrf(
     assert fake_agent.calls == []
     with Session(create_db_engine(settings.db_url)) as db:
         assert db.scalars(select(AuditLog)).all() == []
+
+
+def test_managed_service_inventory_controls_and_audit(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    inventory = {
+        "services": [
+            {"service": "nginx", "status": "active", "critical": True},
+            {"service": "postfix", "status": "inactive", "critical": False},
+        ]
+    }
+    fake_agent.queue_result(inventory)
+    fake_agent.queue_error("validation", "confirmation is required for this service")
+    fake_agent.queue_result({"service": "nginx", "action": "stop"})
+    fake_agent.queue_result({"service": "postfix", "action": "start"})
+    path = "/api/admin/system/services"
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.admin_domain}",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS,
+            ) as api,
+        ):
+            assert (await api.get(path)).json() == inventory
+            assert (await api.post(f"{path}/nginx/reload")).status_code == 422
+            assert (
+                await api.post(f"{path}/nginx/stop", json={"confirmed": "true"})
+            ).status_code == 422
+            refused = await api.post(f"{path}/nginx/stop")
+            assert refused.status_code == 422
+            assert "confirmation is required" in refused.json()["detail"]
+            assert (
+                await api.post(f"{path}/nginx/stop", json={"confirmed": True})
+            ).json() == {"service": "nginx", "action": "stop"}
+            assert (await api.post(f"{path}/postfix/start")).json() == {
+                "service": "postfix",
+                "action": "start",
+            }
+
+    asyncio.run(exercise())
+
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("service.list", {}),
+        ("service.stop", {"service": "nginx", "confirmed": False}),
+        ("service.stop", {"service": "nginx", "confirmed": True}),
+        ("service.start", {"service": "postfix", "confirmed": False}),
+    ]
+    with Session(create_db_engine(settings.db_url)) as db:
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [(row.action, row.target, row.details, row.user_id) for row in rows] == [
+            ("service.stop", "nginx", {"confirmed": False}, 1),
+            ("service.stop", "nginx", {"confirmed": True}, 1),
+            ("service.start", "postfix", {"confirmed": False}, 1),
+        ]
+
+
+@pytest.mark.parametrize(
+    ("agent_reply", "expected_error"),
+    [
+        ({"ok": True, "result": {"service": "nginx", "restarted": True}}, None),
+        (
+            {"ok": True, "result": {"service": "nginx", "restarted": False}},
+            "The agent could not verify the nginx restart.",
+        ),
+        (
+            {
+                "ok": False,
+                "error": {"code": "command_failed", "message": "nginx failed to start"},
+            },
+            "nginx failed to start",
+        ),
+    ],
+)
+def test_nginx_restart_waits_for_the_browser_and_persists_verified_outcome(
+    settings: Settings,
+    fake_agent: FakeAgent,
+    agent_reply: dict[str, JsonValue],
+    expected_error: str | None,
+) -> None:
+    app = create_app(settings)
+    engine = app.state.db
+    path = "system/services/nginx/restart"
+    with Session(engine) as db, db.begin():
+        db.add(
+            User(
+                id=3,
+                username="other-admin",
+                name="Other admin",
+                role="admin",
+                password_hash="unused",
+            )
+        )
+        db.flush()
+        db.add(
+            LoginSession(
+                user_id=3,
+                token_hash=token_hash("other-admin-session"),
+                csrf_token="admin-csrf",
+                ip="192.0.2.2",
+                user_agent="Test",
+                expires_at=utcnow() + timedelta(hours=1),
+            )
+        )
+
+    async def exercise() -> None:
+        dispatched = asyncio.Event()
+        verified = asyncio.Event()
+
+        async def reply() -> dict[str, JsonValue]:
+            dispatched.set()
+            await verified.wait()
+            return agent_reply
+
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.admin_domain}/api/admin/",
+                cookies=ADMIN_COOKIES,
+                headers=ADMIN_HEADERS,
+            ) as api,
+        ):
+            assert (await api.post(path)).status_code == 422
+            assert (await api.post(path, json={"confirmed": "true"})).status_code == 422
+            accepted = await api.post(path, json={"confirmed": True})
+            assert accepted.status_code == 202
+            job_id = accepted.json()["job_id"]
+            assert (await api.get(f"jobs/{job_id}")).json()["status"] == "queued"
+            job = job_service.claim_next_job(engine, include_kind=system.NGINX_RESTART)
+            assert job is not None and str(job.id) == job_id
+            worker = asyncio.create_task(
+                system.run_nginx_restart(app.state.agent, engine, job)
+            )
+            try:
+                api.cookies.set(SESSION_COOKIE, "other-admin-session")
+                assert (await api.post(f"{path}/{job_id}")).status_code == 404
+                api.cookies.set(SESSION_COOKIE, "admin-session")
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(worker), 0.1)
+                assert fake_agent.calls == []
+                fake_agent.queue_response(reply())
+                assert (await api.post(f"{path}/{job_id}")).status_code == 204
+                await asyncio.wait_for(dispatched.wait(), 5)
+                assert (await api.post(f"{path}/{job_id}")).status_code == 204
+                assert (await api.get(f"jobs/{job_id}")).json()["status"] == "running"
+                with Session(engine) as db:
+                    audits = db.scalars(
+                        select(AuditLog).where(AuditLog.action == "service.restart")
+                    ).all()
+                    assert [
+                        (row.user_id, row.target, row.details) for row in audits
+                    ] == [(1, "nginx", {"confirmed": True, "job_id": job_id})]
+                verified.set()
+                outcome = await asyncio.wait_for(worker, 5)
+                job_service.finish_job(engine, job.id, outcome)
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=create_app(settings)),
+            base_url=f"https://{settings.admin_domain}/api/admin/",
+            cookies=ADMIN_COOKIES,
+        ) as reconnected:
+            result = (await reconnected.get(f"jobs/{job_id}")).json()
+            assert result["error"] == expected_error
+            if expected_error is None:
+                assert result["status"] == "ok"
+                assert result["result"] == {"service": "nginx", "restarted": True}
+            else:
+                assert result["status"] == "failed"
+                assert result["result"] is None
+
+    asyncio.run(exercise())
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("service.restart", {"service": "nginx", "confirmed": True}),
+    ]
+
+
+def test_unacknowledged_nginx_restart_expires(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    app = create_app(settings)
+    with Session(app.state.db) as db:
+        prepared = system.prepare_nginx_restart(db, 1, "192.0.2.1")
+        job = job_service.claim_next_job(
+            app.state.db, include_kind=system.NGINX_RESTART
+        )
+        assert job is not None and str(job.id) == prepared.job_id
+        with db.begin():
+            stored = db.get(Job, job.id)
+            assert stored is not None
+            stored.created_at -= timedelta(minutes=1)
+            job.created_at = stored.created_at
+        assert not system.acknowledge_nginx_restart(db, job.id, 1, "192.0.2.1")
+    outcome = asyncio.run(system.run_nginx_restart(app.state.agent, app.state.db, job))
+    assert outcome.error == "The browser did not acknowledge the nginx restart in time."
+    assert fake_agent.calls == []
+
+
+def test_resource_usage_requires_account_ownership_through_agent_reply(
+    settings: Settings, fake_agent: FakeAgent
+) -> None:
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        db.add(
+            User(
+                id=3,
+                email="other@example.test",
+                name="Other",
+                role="client",
+                password_hash="unused",
+            )
+        )
+        db.flush()
+        db.add(Account(id=3, owner_user_id=3, plan_id=1, username="otheruser"))
+
+    report = {
+        "supported": True,
+        "groups": [
+            {
+                "label": "Account sessions",
+                "cpu_usec": 200,
+                "memory_bytes": 4096,
+                "read_bytes": 0,
+                "write_bytes": None,
+            }
+        ],
+    }
+
+    async def change_owner() -> dict[str, JsonValue]:
+        with Session(engine) as db, db.begin():
+            account = db.get_one(Account, 1)
+            account.owner_user_id = 3
+        return {"ok": True, "result": report}
+
+    fake_agent.queue_result(report)
+    path = "/api/client/accounts/{}/resource-usage"
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.panel_domain}",
+            ) as api,
+        ):
+            assert (await api.get(path.format(1))).status_code == 401
+            api.cookies.set(SESSION_COOKIE, "client-session")
+            assert (await api.get(path.format(3))).status_code == 404
+            assert fake_agent.calls == []
+            own = await api.get(path.format(1))
+            assert own.json() == report
+            assert own.headers["cache-control"] == "no-store"
+            fake_agent.queue_result(report)
+            assert (
+                await api.get(path.format(2), params={"client_id": 3})
+            ).json() == report
+            fake_agent.queue_response(change_owner())
+            assert (await api.get(path.format(1))).status_code == 404
+
+    asyncio.run(exercise())
+
+    assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+        ("account.resource_usage", {"user": "activeuser", "client_id": 2}),
+        ("account.resource_usage", {"user": "pauseduser", "client_id": 2}),
+        ("account.resource_usage", {"user": "activeuser", "client_id": 2}),
+    ]
 
 
 @pytest.fixture
@@ -610,7 +887,7 @@ def test_system_routes_use_agent_and_audit_admin_requests(
     }
     fake_agent.queue_result(info)
     fake_agent.queue_result({"service": "nginx", "status": "active"})
-    fake_agent.queue_result({"service": "nginx", "restarted": True})
+    fake_agent.queue_result({"service": "mariadb", "restarted": True})
     fake_agent.queue_result(REBUILD_PLAN)
     fake_agent.queue_result({"exit_code": 10})
     started = {
@@ -634,7 +911,11 @@ def test_system_routes_use_agent_and_audit_admin_requests(
         ):
             assert (await api.get("system/info")).json() == info
             assert (await api.get("system/services/nginx")).json()["status"] == "active"
-            assert (await api.post("system/services/nginx/restart")).json()["restarted"]
+            assert (
+                await api.post(
+                    "system/services/mariadb/restart", json={"confirmed": True}
+                )
+            ).json()["restarted"]
             assert (
                 await api.post("system/rebuild", json={"accounts": []})
             ).status_code == 422
@@ -672,7 +953,7 @@ def test_system_routes_use_agent_and_audit_admin_requests(
     assert [(call["op"], call["params"]) for call in fake_agent.calls[:-1]] == [
         ("system.info", {}),
         ("service.status", {"service": "nginx"}),
-        ("service.restart", {"service": "nginx"}),
+        ("service.restart", {"service": "mariadb", "confirmed": True}),
         ("system.rebuild", {**state, "dry_run": True}),
         ("update.check", {}),
         ("update.apply", {}),
@@ -684,7 +965,7 @@ def test_system_routes_use_agent_and_audit_admin_requests(
         assert db.get(RebuildDispatch, 1) is None
         records = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
         assert [(row.action, row.target, row.details) for row in records] == [
-            ("service.restart", "nginx", {}),
+            ("service.restart", "mariadb", {"confirmed": True}),
             ("system.rebuild", "system", {"dry_run": True}),
             ("update.check", "panel", {}),
             ("update.apply", "panel", {}),

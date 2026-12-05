@@ -1248,6 +1248,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/system/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Managed Services */
+        get: operations["managed_services_api_admin_system_services_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/system/services/{service}": {
         parameters: {
             query?: never;
@@ -1265,6 +1282,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/system/services/{service}/{action}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Control Service */
+        post: operations["control_service_api_admin_system_services__service___action__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/system/services/{service}/restart": {
         parameters: {
             query?: never;
@@ -1276,6 +1310,40 @@ export interface paths {
         put?: never;
         /** Restart Service */
         post: operations["restart_service_api_admin_system_services__service__restart_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/system/services/nginx/restart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Prepare Nginx Restart */
+        post: operations["prepare_nginx_restart_api_admin_system_services_nginx_restart_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/system/services/nginx/restart/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge Nginx Restart */
+        post: operations["acknowledge_nginx_restart_api_admin_system_services_nginx_restart__job_id__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1652,6 +1720,23 @@ export interface paths {
         put?: never;
         /** Refresh Database Quota */
         post: operations["refresh_database_quota_api_client_accounts__id__database_quota_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/resource-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Account Resource Usage */
+        get: operations["account_resource_usage_api_client_accounts__id__resource_usage_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3100,6 +3185,11 @@ export interface components {
             disk_used_mb?: number | null;
             /** Id */
             id: number;
+            /**
+             * Id Exact
+             * @description Exact decimal ID when it exceeds JavaScript's safe integer range.
+             */
+            id_exact?: string | null;
             plan: components["schemas"]["ClientPlanLimits"];
             /** Site Count */
             site_count: number;
@@ -4206,6 +4296,20 @@ export interface components {
              */
             state: "applied" | "pending" | "failed";
         };
+        /** ManagedService */
+        ManagedService: {
+            /** Critical */
+            critical: boolean;
+            /** Service */
+            service: string;
+            /** Status */
+            status: string | null;
+        };
+        /** ManagedServices */
+        ManagedServices: {
+            /** Services */
+            services: components["schemas"]["ManagedService"][];
+        };
         /** ManualUpdateStatus */
         ManualUpdateStatus: {
             /** Attempt Id */
@@ -4251,6 +4355,11 @@ export interface components {
             at: number;
             /** Value */
             value: number;
+        };
+        /** NginxRestartJob */
+        NginxRestartJob: {
+            /** Job Id */
+            job_id: string;
         };
         /** NodeDirectory */
         NodeDirectory: {
@@ -4894,6 +5003,26 @@ export interface components {
             /** Enabled */
             enabled: boolean;
         };
+        /** ResourceGroup */
+        ResourceGroup: {
+            /** Cpu Usec */
+            cpu_usec: number | null;
+            /** Label */
+            label: string;
+            /** Memory Bytes */
+            memory_bytes: number | null;
+            /** Read Bytes */
+            read_bytes: number | null;
+            /** Write Bytes */
+            write_bytes: number | null;
+        };
+        /** ResourceUsage */
+        ResourceUsage: {
+            /** Groups */
+            groups: components["schemas"]["ResourceGroup"][];
+            /** Supported */
+            supported: boolean;
+        };
         /** RestoreInput */
         RestoreInput: {
             /** Database Id */
@@ -5040,6 +5169,24 @@ export interface components {
             live: boolean;
             /** Sampled At */
             sampled_at: number | null;
+        };
+        /** ServiceConfirmation */
+        ServiceConfirmation: {
+            /**
+             * Confirmed
+             * @default false
+             */
+            confirmed?: boolean;
+        };
+        /** ServiceControl */
+        ServiceControl: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "start" | "stop";
+            /** Service */
+            service: string;
         };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
@@ -8204,6 +8351,26 @@ export interface operations {
             };
         };
     };
+    managed_services_api_admin_system_services_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedServices"];
+                };
+            };
+        };
+    };
     service_status_api_admin_system_services__service__get: {
         parameters: {
             query?: never;
@@ -8235,6 +8402,42 @@ export interface operations {
             };
         };
     };
+    control_service_api_admin_system_services__service___action__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                action: "start" | "stop";
+                service: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ServiceConfirmation"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceControl"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     restart_service_api_admin_system_services__service__restart_post: {
         parameters: {
             query?: never;
@@ -8244,7 +8447,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ServiceConfirmation"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -8254,6 +8461,68 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ServiceRestart"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    prepare_nginx_restart_api_admin_system_services_nginx_restart_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ServiceConfirmation"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NginxRestartJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    acknowledge_nginx_restart_api_admin_system_services_nginx_restart__job_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -8929,6 +9198,37 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    account_resource_usage_api_client_accounts__id__resource_usage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceUsage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

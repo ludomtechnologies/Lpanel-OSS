@@ -6,19 +6,22 @@ import stat
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, JsonValue, ValidationError
-from sqlalchemy import select
+from pydantic import BaseModel, Field, JsonValue, StrictBool, ValidationError
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import (
     AgentClient,
+    AgentError,
     AgentProtocolError,
     AgentValidationError,
 )
+from lpanel.db import write_transaction
 from lpanel.license import release_version
-from lpanel.models import Account, Site
-from lpanel.services import accounts, hosted_config, hosting_tools
+from lpanel.models import Account, Job, Site
+from lpanel.services import accounts, hosted_config, hosting_tools, jobs
 from lpanel.services.audit import audit
+from lpanel.services.auth import utcnow
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
@@ -27,6 +30,10 @@ PROC_LOCKS_FILE = Path("/proc/locks")
 _UPDATE_STATUS_MAX_BYTES = 64 * 1024
 _UPDATER_UID = 0
 _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
+NGINX_RESTART = "nginx.restart"
+_NGINX_ACK_TIMEOUT = 30
+# Allow the agent's dispatch, systemctl and state verification budgets.
+_NGINX_REPLY_TIMEOUT = 650.0
 # Leave space below the agent's 1 MiB line limit for the RPC envelope and fields.
 _REBUILD_CHUNK_BYTES = 1024 * 1024 - 1024
 _REBUILD_SESSION_BYTES = 16 * 1024 * 1024
@@ -71,7 +78,105 @@ class ServiceStatus(BaseModel):
 
 class ServiceRestart(BaseModel):
     service: str
-    restarted: bool
+    restarted: StrictBool
+
+
+class NginxRestartJob(BaseModel):
+    job_id: str
+
+
+def prepare_nginx_restart(db: Session, user_id: int, ip: str) -> NginxRestartJob:
+    with db.begin():
+        job = jobs.enqueue(
+            db, NGINX_RESTART, {"user_id": user_id}, user_id=user_id, ip=ip
+        )
+        return NginxRestartJob(job_id=str(job.id))
+
+
+def acknowledge_nginx_restart(db: Session, job_id: int, user_id: int, ip: str) -> bool:
+    with write_transaction(db):
+        job = db.get(Job, job_id)
+        if (
+            job is None
+            or job.kind != NGINX_RESTART
+            or job.params.get("user_id") != user_id
+        ):
+            return False
+        if job.params.get("acknowledged") is True:
+            return True
+        if job.status not in ("queued", "running") or _nginx_ack_expired(job):
+            return False
+        job.params = {**job.params, "acknowledged": True}
+        audit(
+            db,
+            "service.restart",
+            "nginx",
+            user_id=user_id,
+            ip=ip,
+            details={
+                "confirmed": True,
+                "job_id": str(job_id),
+            },
+        )
+        return True
+
+
+def _nginx_ack_expired(job: Job) -> bool:
+    return (utcnow() - job.created_at).total_seconds() >= _NGINX_ACK_TIMEOUT
+
+
+def _nginx_acknowledged(engine: Engine, job_id: int, *, final: bool = False) -> bool:
+    # Serialize the final check with an acknowledgement already committing.
+    with Session(engine) as db, write_transaction(db) if final else db.begin():
+        job = db.get(Job, job_id)
+        return job is not None and job.params.get("acknowledged") is True
+
+
+async def run_nginx_restart(
+    agent: AgentClient, engine: Engine, job: Job
+) -> jobs.JobOutcome:
+    # Wait for proof that the browser received the job ID through nginx.
+    while not await jobs.run_db_operation(_nginx_acknowledged, engine, job.id):
+        if _nginx_ack_expired(job):
+            # Recheck after the deadline in case acknowledgement committed
+            # between the preceding read and the deadline check.
+            if not await jobs.run_db_operation(
+                _nginx_acknowledged, engine, job.id, final=True
+            ):
+                return jobs.JobOutcome(
+                    error="The browser did not acknowledge the nginx restart in time."
+                )
+            break
+        await asyncio.sleep(0.25)
+
+    try:
+        result = await call_agent(
+            agent,
+            "service.restart",
+            ServiceRestart,
+            {"service": "nginx", "confirmed": True},
+            response_timeout=_NGINX_REPLY_TIMEOUT,
+        )
+    except AgentError as error:
+        return jobs.JobOutcome(error=error.message)
+    if result.service != "nginx" or result.restarted is not True:
+        return jobs.JobOutcome(error="The agent could not verify the nginx restart.")
+    return jobs.JobOutcome(result=result.model_dump())
+
+
+class ManagedService(BaseModel):
+    service: str
+    status: str | None
+    critical: bool
+
+
+class ManagedServices(BaseModel):
+    services: list[ManagedService]
+
+
+class ServiceControl(BaseModel):
+    service: str
+    action: Literal["start", "stop"]
 
 
 class RebuildPlan(BaseModel):

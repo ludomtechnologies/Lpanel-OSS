@@ -131,6 +131,22 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         params: { path: { target }, query: { before } }, signal,
       }))
     },
+    async managedServices(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/system/services', { cache: 'no-store', signal }))
+    },
+    async prepareNginxRestart(confirmed: boolean, signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/system/services/nginx/restart', { body: { confirmed }, signal }))
+    },
+    async acknowledgeNginxRestart(job_id: string, signal: AbortSignal) {
+      checkResponse(await api.POST('/api/admin/system/services/nginx/restart/{job_id}', { params: { path: { job_id } }, signal }))
+    },
+    async controlService(service: string, action: AdminSchema['ServiceControl']['action'] | 'restart', confirmed: boolean, signal: AbortSignal) {
+      const body = { confirmed }
+      if (action === 'restart') {
+        return responseData(await api.POST('/api/admin/system/services/{service}/restart', { params: { path: { service } }, body, signal }))
+      }
+      return responseData(await api.POST('/api/admin/system/services/{service}/{action}', { params: { path: { service, action } }, body, signal }))
+    },
     async serviceStatus(service: string, signal: AbortSignal) {
       try {
         return responseData(await api.GET('/api/admin/system/services/{service}', { params: { path: { service } }, signal }))

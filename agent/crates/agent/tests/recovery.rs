@@ -82,7 +82,12 @@ async fn startup_serves_health_and_blocks_config_writes_for_an_unrecoverable_jou
             .contains("broken.json"),
         "{create}"
     );
-    let restart = request(&mut client, "service.restart", json!({"service": "nginx"})).await;
+    let restart = request(
+        &mut client,
+        "service.restart",
+        json!({"service": "nginx", "confirmed": true}),
+    )
+    .await;
     assert_eq!(restart["error"]["code"], "conflict");
     assert_eq!(fs::read(&journal).unwrap(), contents);
     let ping = request(&mut client, "system.ping", json!({})).await;

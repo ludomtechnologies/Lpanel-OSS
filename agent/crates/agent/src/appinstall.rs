@@ -75,6 +75,10 @@ const VENDOR_DOWNLOAD_OWNER: Owner = Owner {
     gid: 65534,
 };
 
+pub(crate) fn laravel_slice(uid: u32) -> String {
+    format!("lpanel-{uid}.slice")
+}
+
 fn check_download_identity(owner: Owner) -> Result<(), ResponseError> {
     if owner.uid == VENDOR_DOWNLOAD_OWNER.uid || owner.gid == VENDOR_DOWNLOAD_OWNER.gid {
         return Err(ResponseError::new(

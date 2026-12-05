@@ -1726,7 +1726,10 @@ async fn blocked_database_cleanup_and_queued_restart_leave_configuration_availab
     .unwrap();
 
     {
-        let restart = fixture.call("service.restart", json!({"service": "mariadb"}));
+        let restart = fixture.call(
+            "service.restart",
+            json!({"service": "mariadb", "confirmed": true}),
+        );
         tokio::pin!(restart);
         assert!(
             timeout(Duration::from_millis(20), &mut restart)

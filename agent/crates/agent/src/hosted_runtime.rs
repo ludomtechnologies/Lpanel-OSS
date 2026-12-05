@@ -431,6 +431,23 @@ fn cache(fs: &FsRoot, user: &str) -> Result<Option<Cache>, ResponseError> {
     Ok(cache)
 }
 
+pub(crate) fn usage_units(fs: &FsRoot, user: &str) -> Result<Vec<(String, String)>, ResponseError> {
+    let mut units = apps(fs, Some(user))?
+        .into_iter()
+        .map(|app| {
+            (
+                app.unit("service"),
+                format!("{}{}", app.domain, app.spec.path),
+            )
+        })
+        .collect::<Vec<_>>();
+    units.sort_unstable_by(|first, second| first.1.cmp(&second.1));
+    if cache(fs, user)?.is_some() {
+        units.push((Cache::unit_for(user), "Redis cache".to_owned()));
+    }
+    Ok(units)
+}
+
 pub(crate) fn valid_unit(unit: &str) -> bool {
     if let Some(stem) = unit.strip_prefix("lpanel-hosted-") {
         stem.rsplit_once('.').is_some_and(|(id, suffix)| {
@@ -644,7 +661,7 @@ impl App {
 fn limits(limits: HostedLimits) -> String {
     format!(
         "NoNewPrivileges=yes\nProtectSystem=strict\nPrivateTmp=yes\nPrivateDevices=yes\n\
-        UMask=0077\nMemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nTasksMax={}\n\
+        UMask=0077\nMemoryMax={}M\nMemorySwapMax=0\nCPUQuota={}%\nIOAccounting=yes\nTasksMax={}\n\
         LimitCORE=0\nLimitNOFILE=4096\nTimeoutStartSec=10s\nTimeoutStopSec=8s\n\
         Restart=on-failure\nRestartSec=2s\nLogRateLimitIntervalSec=30s\nLogRateLimitBurst=100\n",
         limits.memory_mb, limits.cpu_percent, limits.tasks_max

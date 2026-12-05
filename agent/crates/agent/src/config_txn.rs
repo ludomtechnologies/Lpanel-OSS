@@ -59,7 +59,8 @@ pub(crate) mod queue;
 mod rebuild_php;
 mod unix_listener;
 
-pub(crate) use php_unit::{PHP_SERVICE_TIMEOUT, ensure_php_stop_policy};
+use php_unit::ensure_php_stop_policy;
+pub(crate) use php_unit::{PHP_SERVICE_TIMEOUT, verify_php_stop_policy};
 
 pub(crate) use php_switch::fastcgi_probe;
 #[cfg(test)]
@@ -258,7 +259,7 @@ pub enum ConfigError {
     #[error("panel activation holds the configuration lock")]
     ActivationInProgress,
     #[error(
-        "service restart outcome is uncertain at {0:?}; confirm the unit has finished restarting before clearing the guard"
+        "service operation outcome is uncertain at {0:?}; verify the unit state and configuration before clearing the guard"
     )]
     RestartPending(PathBuf),
     #[error(

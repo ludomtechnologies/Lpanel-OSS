@@ -26,6 +26,7 @@ mod php_versions;
 mod phpmyadmin;
 mod pki;
 mod rebuild;
+mod resource_usage;
 mod site;
 mod system_info;
 pub mod templates;

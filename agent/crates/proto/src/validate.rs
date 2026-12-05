@@ -692,6 +692,16 @@ fn empty_params(params: &Map<String, Value>, message: &'static str) -> Result<()
     }
 }
 
+/// Managed services and whether their controls require explicit confirmation.
+pub const MANAGED_SERVICES: &[(&str, bool)] = &[
+    ("nginx", true),
+    ("mariadb", true),
+    ("postfix", false),
+    ("dovecot", false),
+    ("pdns", false),
+    ("clamav-daemon", false),
+];
+
 /// Accept only the named panel services and installed PHP-FPM versions.
 pub fn service_params<'a>(
     params: &'a Map<String, Value>,
@@ -703,17 +713,62 @@ pub fn service_params<'a>(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("expected only a string service parameter"))?;
 
-    match service {
-        "nginx" | "mariadb" | "postfix" => Ok(service),
-        _ => {
-            let version = service
-                .strip_prefix("php")
-                .and_then(|service| service.strip_suffix("-fpm"))
-                .ok_or_else(|| invalid("service is not allowed"))?;
-            php_version_at(version, php_root)?;
-            Ok(service)
-        }
+    service_requires_confirmation(service, php_root)?;
+    Ok(service)
+}
+
+fn service_requires_confirmation(service: &str, php_root: &Path) -> Result<bool, ResponseError> {
+    if let Some((_, critical)) = MANAGED_SERVICES.iter().find(|(name, _)| *name == service) {
+        return Ok(*critical);
     }
+    let version = service
+        .strip_prefix("php")
+        .and_then(|service| service.strip_suffix("-fpm"))
+        .ok_or_else(|| invalid("service is not allowed"))?;
+    php_version_at(version, php_root)?;
+    Ok(true)
+}
+
+pub fn service_list_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "service.list takes no parameters")
+}
+
+pub fn service_control_params<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+) -> Result<&'a str, ResponseError> {
+    let expected = || invalid("expected a service name and optional boolean confirmation");
+    let confirmation = params.get("confirmed");
+    let service = params
+        .get("service")
+        .filter(|_| params.len() == 1 + usize::from(confirmation.is_some()))
+        .and_then(Value::as_str)
+        .ok_or_else(expected)?;
+    let confirmed = match confirmation {
+        Some(value) => value.as_bool().ok_or_else(expected)?,
+        None => false,
+    };
+    if service_requires_confirmation(service, php_root)? && !confirmed {
+        return Err(invalid("confirmation is required for this service"));
+    }
+    Ok(service)
+}
+
+pub fn resource_usage_params(params: &Map<String, Value>) -> Result<(&str, i64), ResponseError> {
+    if params.len() != 2 {
+        return Err(invalid("expected only user and client_id parameters"));
+    }
+    let user = params
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string user parameter"))?;
+    account_name(user)?;
+    let client_id = params
+        .get("client_id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| invalid("client_id: expected a positive integer"))?;
+    Ok((user, client_id))
 }
 
 fn invalid(message: &'static str) -> ResponseError {
