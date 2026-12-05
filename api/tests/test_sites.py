@@ -253,7 +253,7 @@ def test_site_lifecycle(
     assert isinstance(create["request_id"], str) and len(create["request_id"]) == 32
     assert aliases == {**delete, "aliases": ["www.xn--bcher-kva.example"]}
     assert php == {**delete, "php": "8.4"}
-    assert clear == {**delete, "aliases": []}
+    assert clear == {**delete, "aliases": [], "allow_reissue": False}
     assert delete == {"user": "tenant", "domain": "xn--bcher-kva.example"}
     with Session(engine) as db:
         assert db.get(Site, site_id) is None
@@ -963,11 +963,13 @@ def test_reconcile_keeps_pending_pointer_reserved_and_records_its_confirmed_role
 
 
 @pytest.mark.parametrize("job_status", ["queued", "failed"])
-def test_client_can_detach_a_parked_domain_during_certificate_issuance_limits(
+@pytest.mark.parametrize("remove", ["alias", "parked"])
+def test_client_can_detach_a_domain_during_certificate_issuance_limits(
     settings: Settings,
     engine: Engine,
     fake_agent: FakeAgent,
     job_status: str,
+    remove: str,
 ) -> None:
     with Session(engine) as db, db.begin():
         db.add(
@@ -982,7 +984,11 @@ def test_client_can_detach_a_parked_domain_during_certificate_issuance_limits(
             )
         )
     base = f"https://{settings.panel_domain}/api/client/sites/1"
-    desired = {"aliases": ["alias.test"], "pointers": ["retained.test"]}
+    desired = (
+        {"aliases": [], "pointers": ["parked.test", "retained.test"]}
+        if remove == "alias"
+        else {"aliases": ["alias.test"], "pointers": ["retained.test"]}
+    )
     fake_agent.queue_result({**desired, "expires_at": "2099-06-15T12:34:56Z"})
 
     async def exercise() -> None:
@@ -1017,7 +1023,8 @@ def test_client_can_detach_a_parked_domain_during_certificate_issuance_limits(
     }
     with Session(engine) as db:
         site = db.get_one(Site, 1)
-        assert site.pointers == ["retained.test"]
+        assert site.aliases == desired["aliases"]
+        assert site.pointers == desired["pointers"]
         assert site.pending_operation is None
         assert db.scalars(select(Job.status)).one() == job_status
         actions = set(db.scalars(select(AuditLog.action)))
@@ -1034,6 +1041,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
     with Session(engine) as db, db.begin():
         db.add(Account(id=3, owner_user_id=2, plan_id=1, username="second"))
         db.flush()
+        db.add(SiteDomainAssignment(account_id=1, domain="replacement.test"))
         db.add_all(
             [
                 Site(
@@ -1050,7 +1058,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
         )
     base = f"https://{settings.panel_domain}/api/client/sites"
     now = datetime.now(UTC).replace(tzinfo=None)
-    removed = {"aliases": [], "pointers": []}
+    replaced = {"aliases": ["replacement.test"], "pointers": []}
 
     async def exercise() -> None:
         async with fake_agent.serve(), browser(settings) as client:
@@ -1074,7 +1082,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
 
             status, job_id = await issue()
             assert status == 202
-            assert (await edit(removed))[0] == 429
+            assert (await edit(replaced))[0] == 429
             assert fake_agent.calls == []
             # Moving a name between roles preserves the certificate's name set.
             moved = {"aliases": ["alias.test", "parked.test"], "pointers": []}
@@ -1086,7 +1094,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
                 job = db.get_one(Job, job_id)
                 job.status = "failed"
                 job.finished_at = now
-            status, retry = await edit(removed)
+            status, retry = await edit(replaced)
             assert status == 429 and 0 < retry <= 900
             with Session(engine) as db, db.begin():
                 job = db.get_one(Job, job_id)
@@ -1103,7 +1111,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
                 }
 
             fake_agent.queue_response(fail_order())
-            inline = asyncio.create_task(edit(removed))
+            inline = asyncio.create_task(edit(replaced))
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 assert fake_agent.calls[-1]["params"]["allow_reissue"] is True
@@ -1139,7 +1147,7 @@ def test_client_domain_orders_share_the_issuance_budget_across_accounts(
                 job = db.get_one(Job, job_id)
                 job.status = "ok"
                 job.created_at = job.finished_at = now - timedelta(minutes=30)
-            for status, retry in (await issue(), await edit(removed)):
+            for status, retry in (await issue(), await edit(replaced)):
                 assert status == 429 and retry > 900
             assert len(fake_agent.calls) == 2
 

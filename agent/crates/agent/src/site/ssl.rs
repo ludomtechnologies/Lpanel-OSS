@@ -416,15 +416,11 @@ pub(super) async fn set_aliases_with_env(
                 };
                 let old = normal.attachments();
                 let old_names = old.names().collect::<HashSet<_>>();
-                let names_changed = old_names != attachments.names().collect();
+                // The installed certificate still covers the remaining names after a removal.
+                let adds_names = attachments.names().any(|name| !old_names.contains(name));
                 let needs_certificate =
-                    names_changed && has_tls(&fs, &certificate_dir(&domain)).map_err(fs_error)?;
-                // The installed certificate already covers the remaining names
-                // when only parked names are removed.
-                let detach_only = replace_pointers
-                    && old.aliases == aliases
-                    && pointers.iter().all(|name| old.pointers.contains(name));
-                let reissue = if needs_certificate && (allow_reissue || !detach_only) {
+                    adds_names && has_tls(&fs, &certificate_dir(&domain)).map_err(fs_error)?;
+                let reissue = if needs_certificate {
                     if !allow_reissue {
                         return Err(conflict("domain edit requires a certificate order"));
                     }

@@ -948,9 +948,7 @@ def _edit(
                 desired_pointers = (
                     current_pointers if pointers is None else set(pointers)
                 )
-                detach_only = (
-                    value == site.aliases and desired_pointers < current_pointers
-                )
+                added = desired_name_set - current_name_set
                 _check_names(
                     db,
                     account.owner_user_id,
@@ -978,7 +976,6 @@ def _edit(
                         raise SiteConflict(
                             "Reactivate the account before changing domain names."
                         )
-                    added = desired_name_set - current_name_set
                     if added:
                         if authorize_creation is not None:
                             authorize_creation()
@@ -988,11 +985,7 @@ def _edit(
                             db, account, site.id, len(desired_names)
                         )
                     client_budgets.reserve(db, account_id, "sites")
-                    if (
-                        site.ssl_enabled
-                        and desired_name_set != current_name_set
-                        and not detach_only
-                    ):
+                    if site.ssl_enabled and added:
                         domain_order = reserve_client_domain_order(
                             db, user_id, site_id, ip
                         )
@@ -1003,7 +996,7 @@ def _edit(
                     raise SiteValidationError(
                         "The admin editor can only remove parked domains."
                     )
-                elif detach_only:
+                elif desired_name_set < current_name_set:
                     params["allow_reissue"] = False
             previous, cutoff = _record_operation(
                 site, {"action": action, **changes}, agent

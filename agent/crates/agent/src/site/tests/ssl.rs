@@ -563,7 +563,7 @@ async fn tls_parked_domains_share_the_certificate_and_survive_alias_only_edits()
 }
 
 #[tokio::test]
-async fn domain_edits_without_order_permission_can_only_reduce_parked_tls_names() {
+async fn domain_edits_without_order_permission_can_reduce_tls_names() {
     let mut fixture = Fixture::with_outputs(
         successful_change()
             .chain((0..2).flat_map(|_| shared_pool_change()))
@@ -590,7 +590,6 @@ async fn domain_edits_without_order_permission_can_only_reduce_parked_tls_names(
 
     for (aliases, pointers, allowed) in [
         (json!(["alias.test"]), json!(["new.test"]), json!(false)),
-        (json!([]), json!([]), json!(false)),
         (json!(["alias.test"]), json!(["new.test"]), json!("false")),
     ] {
         let error = crate::site::ssl::set_aliases_with_env(
@@ -643,6 +642,31 @@ async fn domain_edits_without_order_permission_can_only_reduce_parked_tls_names(
     }
     assert!(fs::read_to_string(&vhost).unwrap().contains("return 503"));
     assert_eq!(fs::read(cert).unwrap(), certificate);
+    assert_eq!(issuer.orders.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removing_a_tls_alias_reloads_the_vhost_without_ordering_a_certificate() {
+    let mut fixture =
+        Fixture::with_outputs(successful_change().chain((0..2).flat_map(|_| shared_pool_change())));
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture
+        .create("example.com", &["old.test", "keep.test"])
+        .await
+        .unwrap();
+    issue(&fixture).await.unwrap();
+    let cert = fixture.path(TLS_DIR).join(TLS_CERT_FILE);
+    let original = fs::read(&cert).unwrap();
+    // This alias-only entry point allows issuance. A removal must skip it anyway.
+    assert_eq!(
+        fixture.set_aliases(&["keep.test"]).await.unwrap(),
+        json!({"aliases": ["keep.test"]})
+    );
+    let config = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    assert!(config.contains("server_name example.com keep.test;"));
+    assert!(config.contains("ssl_certificate "));
+    assert!(!config.contains("old.test"));
+    assert_eq!(fs::read(cert).unwrap(), original);
     assert_eq!(issuer.orders.lock().unwrap().len(), 1);
 }
 
@@ -714,14 +738,17 @@ async fn tls_alias_change_restores_previous_names_and_pair_on_failed_validation(
     ];
     let before = paths.each_ref().map(|path| fs::read(path).unwrap());
 
-    let error = fixture.set_aliases(&[]).await.unwrap_err();
+    let error = fixture.set_aliases(&["new.example.com"]).await.unwrap_err();
     assert!(
         matches!(error.code, ErrorCode::ConfigTestFailed),
         "{error:?}"
     );
     assert_eq!(
         *issuer.orders.lock().unwrap(),
-        [vec!["example.com", "old.example.com"], vec!["example.com"]]
+        [
+            vec!["example.com", "old.example.com"],
+            vec!["example.com", "new.example.com"]
+        ]
     );
     assert_eq!(paths.each_ref().map(|path| fs::read(path).unwrap()), before);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
