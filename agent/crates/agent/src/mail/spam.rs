@@ -31,7 +31,7 @@ const REDIS_SOCKET: &str = "/run/lpanel-spam-redis/redis.sock";
 const RECOVERY_UNIT: &str = "lpanel-smtp-policy-recovery.service";
 const RECOVERY_HOOK: &str = "/etc/lpanel/mail-recover-on-start.py";
 const RECOVERY_PROGRAM: &str = include_str!("../../../../../packaging/mail-recover-on-start.py");
-const MILTER: &str = "lpanel-rspamd/milter.sock";
+pub(super) const MILTER: &str = "lpanel-rspamd/milter.sock";
 const PROBE_DOMAIN: &str = lpanel_proto::validate::SMTP_PROBE_DOMAIN;
 const PROBE_RECIPIENT: &str = "probe@lpanel-smtp-probe.invalid";
 pub(super) const PROBE_MAP_VARIABLE: &str = "$lpanel_smtp_probe_routes";
@@ -346,7 +346,7 @@ pub(crate) async fn verify_startup_dependency(
 }
 
 // Read the last logical assignment, including indented continuation lines.
-fn postfix_value(config: &str, name: &str, default: &str) -> String {
+pub(super) fn postfix_value(config: &str, name: &str, default: &str) -> String {
     let mut value = default.to_owned();
     let mut matching = false;
     for line in config.lines() {
@@ -368,6 +368,25 @@ fn postfix_value(config: &str, name: &str, default: &str) -> String {
                     false
                 }
             });
+        }
+    }
+    value
+}
+
+pub(super) fn operator_milters(config: &str) -> Option<String> {
+    let operator = super::render::remove_block(config, BEGIN, END)?;
+    Some(postfix_value(&operator, "smtpd_milters", ""))
+}
+
+pub(super) fn operator_transport_maps(config: &str) -> String {
+    let mut value = postfix_value(config, "transport_maps", "");
+    for parameter in [PROBE_MAP_VARIABLE, "$lpanel_mail_delivery_routes"] {
+        if let Some(rest) = value.trim_start().strip_prefix(parameter)
+            && rest.starts_with(char::is_whitespace)
+        {
+            value = rest.trim().to_owned();
+        } else if value.trim() == parameter {
+            value.clear();
         }
     }
     value
@@ -402,6 +421,15 @@ fn hosted_probe_routes(config: &str, enabled: bool) -> String {
             if enabled {
                 adjusted.push_str(&suffix);
             }
+        } else if hosted
+            && line.starts_with("transport_maps = ")
+            && line.contains("$lpanel_mail_delivery_routes")
+        {
+            let probe = if enabled { PROBE_MAP_VARIABLE } else { "" };
+            adjusted.push_str(&format!(
+                "transport_maps = {probe} $lpanel_mail_delivery_routes {}",
+                operator_transport_maps(line)
+            ));
         } else {
             adjusted.push_str(line);
         }
@@ -433,7 +461,30 @@ pub(super) fn postfix_policy(
     if mail_routes.is_some() {
         config = hosted_probe_routes(&config, policy.enabled);
     }
-    let transport = postfix_value(&config, "transport_maps", "");
+    let admission = mail_routes
+        .as_deref()
+        .and_then(super::render::admission_generation);
+    if mail_routes.is_some() {
+        let milters = super::render::smtpd_milters(&config, admission, policy.enabled)?;
+        let mut hosted = false;
+        let mut updated = String::new();
+        for line in config.lines() {
+            if line == super::render::MANAGED_POSTFIX {
+                hosted = true;
+            } else if line == "# END LPANEL MAIL HOSTING" {
+                hosted = false;
+            }
+            if hosted && line.starts_with("smtpd_milters = ") {
+                if admission.is_some() {
+                    writeln!(updated, "smtpd_milters = {milters}").ok()?;
+                }
+            } else {
+                writeln!(updated, "{line}").ok()?;
+            }
+        }
+        config = updated;
+    }
+    let transport = operator_transport_maps(&config);
     let domains = postfix_value(&config, "virtual_mailbox_domains", "$virtual_mailbox_maps");
     let mailboxes = postfix_value(&config, "virtual_mailbox_maps", "");
     writeln!(config, "\n\n{BEGIN}\n{DROP_HEADERS}").ok()?;
@@ -443,20 +494,28 @@ pub(super) fn postfix_policy(
     )
     .ok()?;
     if policy.enabled {
+        if admission.is_none() {
+            writeln!(config, "smtpd_milters = unix:{MILTER}").ok()?;
+        }
         writeln!(
             config,
-            "smtpd_milters = unix:{MILTER}\nmilter_protocol = 6\nmilter_default_action = tempfail"
+            "milter_protocol = 6\nmilter_default_action = tempfail"
         )
         .ok()?;
         // Resolve locally even with no tenant domains yet. If a scanner is
         // detached, a queued probe is discarded without delivering to a mailbox.
         writeln!(config, "lpanel_smtp_probe_routes = inline:{{{PROBE_DOMAIN}=discard: {PROBE_RECIPIENT}=discard:}}").ok()?;
-        writeln!(
-            config,
-            "transport_maps = {}",
-            format!("{PROBE_MAP_VARIABLE} {transport}").trim_end()
-        )
-        .ok()?;
+        if !mail_routes
+            .as_ref()
+            .is_some_and(|routes| routes.len() >= super::render::POSTFIX_MAPS)
+        {
+            writeln!(
+                config,
+                "transport_maps = {}",
+                format!("{PROBE_MAP_VARIABLE} {transport}").trim_end()
+            )
+            .ok()?;
+        }
         if mail_routes.is_none() {
             writeln!(
                 config,
@@ -1463,6 +1522,8 @@ mod tests {
                 mailboxes: Vec::new(),
                 forwarders: Vec::new(),
                 catch_all: Some("elsewhere@example.net".into()),
+                lists: Vec::new(),
+                split_delivery: None,
             },
             revoked: Vec::new(),
             retired: Vec::new(),

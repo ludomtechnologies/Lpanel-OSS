@@ -27,6 +27,7 @@ touch "$repo/install.sh" "$repo/packaging/systemd/panel/"lpanel-cloudflare-ips.{
 cp "$ROOT/uninstall.sh" "$repo/"
 cp "$ROOT/packaging/mail-spam-policy-v1" "$repo/packaging/"
 cp "$ROOT/packaging/mail-filters-v1" "$repo/packaging/"
+cp "$ROOT/packaging/mail-lists-split-v1" "$repo/packaging/"
 touch "$repo/scripts/lpanel-test"
 printf '#!/usr/bin/env bash\nexit 0\n' | tee "$repo/scripts/"lpanel-{update,node-firewall} >/dev/null
 touch "$WEB_DIST/"{admin,panel,landing}/index.html
@@ -255,6 +256,7 @@ tar -xOf "$repo/dist/$name.tar.gz" "$name/api/wheels/$wheel" | cmp "$wheel_path"
 tar -xOf "$repo/dist/$name.tar.gz" "$name/uninstall.sh" | cmp "$ROOT/uninstall.sh" -
 tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-spam-policy-v1" | cmp "$ROOT/packaging/mail-spam-policy-v1" -
 tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-filters-v1" | cmp "$ROOT/packaging/mail-filters-v1" -
+tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-lists-split-v1" | cmp "$ROOT/packaging/mail-lists-split-v1" -
 tar -tvzf "$repo/dist/$name.tar.gz" "$name/web/admin/index.html" >"$fixture/archive-mode"
 grep -q '^-rwxr-xr-x ' "$fixture/archive-mode"
 

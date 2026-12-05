@@ -154,6 +154,7 @@ chmod 0755 "$STAGE/scripts/"lpanel-*
    -s "$STAGE/scripts/lpanel-author-common" ]]
 [[ -f "$ROOT/packaging/mail-spam-policy-v1" ]] || { echo "missing mail spam policy capability" >&2; exit 1; }
 [[ -f "$ROOT/packaging/mail-filters-v1" ]] || { echo "missing mailbox filters capability" >&2; exit 1; }
+[[ -f "$ROOT/packaging/mail-lists-split-v1" ]] || { echo "missing mailing list and split delivery capability" >&2; exit 1; }
 cp -a "$ROOT/packaging" "$STAGE/packaging"
 cp "$ROOT/install.sh" "$ROOT/uninstall.sh" "$STAGE/"
 [[ -f "$ROOT/LICENSE" ]] && cp "$ROOT/LICENSE" "$STAGE/"

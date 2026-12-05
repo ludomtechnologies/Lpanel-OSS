@@ -38,8 +38,10 @@ pub(crate) use spam::{
 mod tests;
 
 pub(crate) use render::{
-    DOVECOT, LEGACY_PASSWD, PASSWD, POSTFIX, ROUTE_BASES, SIEVE_CURRENT, SIEVE_DIR, USERDB,
-    active_routes, is_route_generation, valid_routes,
+    DOVECOT, LEGACY_PASSWD, LIST_SERVICE, PASSWD, POSTFIX, POSTFIX_MAPS, POSTFIX_MASTER,
+    ROUTE_BASES, SIEVE_CURRENT, SIEVE_DIR, TRANSPORTS, USERDB, active_routes, admission_generation,
+    admission_master, admission_service, is_route_generation, prepared_postfix_config,
+    valid_routes,
 };
 use render::{DovecotVersion, HOME};
 
@@ -113,9 +115,7 @@ pub(crate) fn require_empty(
                 || entry.credentials_pending
                 || !entry.retired.is_empty())
     }) {
-        return Err(conflict(
-            "remove the site's mailboxes and forwarding settings first",
-        ));
+        return Err(conflict("clear the site's mail settings first"));
     }
     Ok(())
 }
@@ -189,6 +189,9 @@ async fn publish(
         .sort_by(|left, right| left.local.cmp(&right.local));
     input
         .forwarders
+        .sort_by(|left, right| left.local.cmp(&right.local));
+    input
+        .lists
         .sort_by(|left, right| left.local.cmp(&right.local));
     let mut domains = read_state(fs)?;
     let domain = input.domain.clone();
@@ -374,6 +377,9 @@ fn same_revision(previous: &MailDomain, next: &MailDomain) -> bool {
     previous
         .forwarders
         .sort_by(|left, right| left.local.cmp(&right.local));
+    previous
+        .lists
+        .sort_by(|left, right| left.local.cmp(&right.local));
     previous == *next
 }
 
@@ -382,9 +388,17 @@ fn content_digest(settings: &MailDomain) -> Result<ring::digest::Digest, Respons
     mailboxes.sort_by_key(|mailbox| &mailbox.local);
     let mut forwarders: Vec<_> = settings.forwarders.iter().collect();
     forwarders.sort_by_key(|forwarder| &forwarder.local);
+    let mut lists: Vec<_> = settings.lists.iter().collect();
+    lists.sort_by_key(|list| &list.local);
     let bytes = Zeroizing::new(
-        serde_json::to_vec(&(mailboxes, forwarders, &settings.catch_all))
-            .map_err(|_| internal("could not encode mail settings"))?,
+        serde_json::to_vec(&(
+            mailboxes,
+            forwarders,
+            &settings.catch_all,
+            lists,
+            &settings.split_delivery,
+        ))
+        .map_err(|_| internal("could not encode mail settings"))?,
     );
     Ok(ring::digest::digest(&ring::digest::SHA256, &bytes))
 }
@@ -600,13 +614,47 @@ fn prepare(
     // live proxymap probe distinguish an empty new map from a stale old map.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(&tracking_sequence.to_be_bytes());
-    for map in [&maps.domains, &maps.mailboxes, &maps.aliases] {
+    let mut has_lists = maps
+        .transports
+        .lines()
+        .any(|line| line.ends_with(" lpanel-list:"));
+    if !has_lists
+        && existing
+            .lines()
+            .any(|line| line == "lpanel-list_destination_recipient_limit = 1")
+    {
+        // Postfix has already expanded accepted posts to private recipients.
+        // Keep those queue entries deliverable after removing their last list.
+        maps.transports
+            .push_str(&format!("{} lpanel-list:\n", validate::LIST_DOMAIN));
+        has_lists = true;
+    }
+    let extended_routes = !maps.transports.is_empty();
+    if extended_routes {
+        digest.update(host.as_bytes());
+    }
+    for map in [
+        &maps.domains,
+        &maps.mailboxes,
+        &maps.aliases,
+        &maps.transports,
+        &maps.split_access,
+    ]
+    .into_iter()
+    .take(if extended_routes { 5 } else { 3 })
+    {
         digest.update(&map.len().to_be_bytes());
         digest.update(map.as_bytes());
     }
     let generation = data_encoding::HEXLOWER.encode(digest.finish().as_ref());
-    let postfix_config = render::postfix_config(&existing, &generation, tracking_sequence)
-        .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
+    let postfix_config = render::postfix_config(
+        &existing,
+        &generation,
+        tracking_sequence,
+        extended_routes,
+        has_lists,
+    )
+    .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
     let routes = ROUTE_BASES.map(|base| format!("{base}.{generation}"));
     let marker = format!("@@@@ {generation}\n");
     for map in [&mut maps.domains, &mut maps.mailboxes, &mut maps.aliases] {
@@ -656,6 +704,58 @@ fn prepare(
         (TRACKING_STATE, tracking_state.as_slice(), 0o600, root),
     ] {
         txn.stage(path, bytes, mode, owner).map_err(file_error)?;
+    }
+    if extended_routes {
+        let (_, lpanel_group) = local_ids(&passwd, "lpanel")?;
+        let split: BTreeMap<_, _> = domains
+            .values()
+            .filter_map(|entry| {
+                let settings = &entry.settings;
+                if settings.domain.eq_ignore_ascii_case(validate::LIST_DOMAIN) {
+                    return None;
+                }
+                Some((&settings.domain, settings.split_delivery.as_ref()?))
+            })
+            .collect();
+        let admission = serde_json::to_vec(&(host, &maps.aliases, split))
+            .map_err(|_| internal("could not encode SMTP admission routes"))?;
+        txn.stage(
+            &routes[POSTFIX_MAPS],
+            admission,
+            0o640,
+            Owner {
+                uid: root.uid,
+                gid: lpanel_group,
+            },
+        )
+        .map_err(file_error)?;
+        maps.transports.push_str(&marker);
+        txn.stage(&routes[3], maps.transports.as_bytes(), 0o640, postfix_maps)
+            .map_err(file_error)?;
+        maps.split_access
+            .push_str(&format!("/^{generation}$/ DUNNO\n"));
+        txn.stage(
+            &routes[5],
+            maps.split_access.as_bytes(),
+            0o640,
+            postfix_maps,
+        )
+        .map_err(file_error)?;
+    }
+    if extended_routes
+        || active_routes(&existing).is_some_and(|old| old.is_some_and(|routes| routes.len() > 3))
+    {
+        let previous = read_file(fs, POSTFIX_MASTER, MAX_STATE_BYTES).map_err(file_error)?;
+        let master = render::postfix_master(
+            &previous,
+            has_lists,
+            extended_routes.then_some(generation.as_str()),
+        )
+        .ok_or_else(|| conflict("invalid managed Postfix list transport block"))?;
+        if master != previous {
+            txn.stage(POSTFIX_MASTER, master.as_bytes(), 0o644, root)
+                .map_err(file_error)?;
+        }
     }
     if let Some(rate) = spam::read_policy(fs)?.policy.account_rate {
         spam::stage_accounts(fs, &mut txn, domains, &passwd, rate)?;
@@ -805,9 +905,44 @@ async fn probe_routes(
     if let Some(routes) = active_routes(&read_probe_file(fs, POSTFIX)?)
         .ok_or(ConfigError::PostfixRoutesUnconfirmed)?
     {
-        for path in &routes {
+        for path in routes.iter().take(POSTFIX_MAPS) {
             verify_mail_map(fs, runner, Path::new(path), true, deadline).await?;
         }
+        if let Some(path) = routes.get(5) {
+            verify_split_access(runner, Path::new(path), true, deadline).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_split_access(
+    runner: &dyn CommandRunner,
+    path: &Path,
+    live: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let generation = path
+        .extension()
+        .and_then(|part| part.to_str())
+        .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+    let prefix = if live { "proxy:regexp:" } else { "regexp:" };
+    let query = format!("{generation}\n");
+    let command = Command::new("/usr/sbin/postmap", SERVICE_TIMEOUT)
+        .args(["-q", "-", &format!("{prefix}{}", path.display())])
+        .input(Zeroizing::new(query.into_bytes()))
+        .clear_environment();
+    let output = crate::config_txn::run_before_deadline(
+        runner,
+        &command,
+        "Postfix split recipient verification map probe",
+        deadline,
+    )
+    .await?;
+    if !String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .eq([generation, "DUNNO"])
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
     }
     Ok(())
 }

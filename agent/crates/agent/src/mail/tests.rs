@@ -15,6 +15,11 @@ use std::{
 
 use lpanel_proto::validate::{Forwarder, Mailbox};
 use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixListener,
+    task::JoinHandle,
+};
 
 use super::*;
 use crate::{command::CommandRunner, config_txn::RecoveryHealth};
@@ -45,6 +50,8 @@ fn settings() -> MailDomain {
             destination: "hello@example.net".into(),
         }],
         catch_all: Some("dest@elsewhere.test".into()),
+        lists: Vec::new(),
+        split_delivery: None,
     }
 }
 
@@ -83,9 +90,9 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     assert!(v24.contains("sieve = yes"));
     let original = "myorigin = /etc/mailname\ninet_interfaces = loopback-only\n";
     let generation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let postfix = render::postfix_config(original, generation, 2).unwrap();
+    let postfix = render::postfix_config(original, generation, 2, false, false).unwrap();
     assert_eq!(
-        render::postfix_config(&postfix, generation, 2),
+        render::postfix_config(&postfix, generation, 2, false, false),
         Some(postfix.clone())
     );
     insta::assert_snapshot!(postfix, @r"
@@ -173,21 +180,152 @@ struct MailRunner {
     missing_guard: AtomicBool,
     stale_spam_accounts: AtomicBool,
     lmtp_stopped: AtomicBool,
-    rollback_sieve: Mutex<Option<(PathBuf, [String; 3])>>,
+    skip_list_listener: AtomicBool,
+    list_listener: Mutex<Option<JoinHandle<()>>>,
+    skip_admission_listener: AtomicBool,
+    bypass_admission: AtomicBool,
+    admission_listener: Mutex<Option<(PathBuf, JoinHandle<()>)>>,
+    rewrite_listener: Mutex<Option<JoinHandle<()>>>,
+    reject_split_candidate: AtomicBool,
+    fail_prepared_probe: AtomicBool,
+    fail_rollback_reload: AtomicBool,
+    fail_live_master: AtomicBool,
+    rollback_sieve: Mutex<Option<(PathBuf, Vec<String>)>>,
     verified_addresses: Mutex<BTreeSet<String>>,
 }
 
 const MAIL_JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
 const BOOT: &str = "11111111-2222-4333-8444-555555555555";
 const REBOOT: &str = "66666666-2222-4333-8444-555555555555";
+const LIST_SOCKET: &str = "/var/spool/postfix/private/lpanel-list";
 
 impl MailRunner {
     fn local(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
     }
 
-    fn active_routes(&self) -> Option<[String; 3]> {
+    fn active_routes(&self) -> Option<Vec<String>> {
         active_routes(&fs::read_to_string(self.local(POSTFIX)).unwrap()).unwrap()
+    }
+
+    fn reload_list_listener(&self) {
+        let enabled = fs::read_to_string(self.local(POSTFIX_MASTER))
+            .unwrap()
+            .lines()
+            .any(|line| line == LIST_SERVICE);
+        let path = self.local(LIST_SOCKET);
+        let mut task = self.list_listener.lock().unwrap();
+        if let Some(task) = task.take() {
+            task.abort();
+            fs::remove_file(&path).unwrap();
+        }
+        if enabled && !self.skip_list_listener.load(Ordering::Relaxed) {
+            let listener = UnixListener::bind(path).unwrap();
+            *task = Some(tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream
+                        .write_all(b"protocol\0delivery_request_protocol\0\0")
+                        .await;
+                }
+            }));
+        }
+    }
+
+    fn reload_admission_listener(&self) {
+        let mut task = self.admission_listener.lock().unwrap();
+        if let Some((path, task)) = task.take() {
+            task.abort();
+            fs::remove_file(path).unwrap();
+        }
+        if self.skip_admission_listener.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(generation) = self
+            .active_routes()
+            .as_deref()
+            .and_then(admission_generation)
+        {
+            let path = self
+                .local("/var/spool/postfix/private")
+                .join(admission_service(generation));
+            let listener = UnixListener::bind(&path).unwrap();
+            *task = Some((
+                path,
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut request = [0; 17];
+                        if stream.read_exact(&mut request).await.is_ok() {
+                            assert_eq!(&request, b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0");
+                            let _ = stream
+                                .write_all(b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0")
+                                .await;
+                        }
+                    }
+                }),
+            ));
+        }
+    }
+    fn reload_rewrite_listener(&self, transports: String) {
+        let mut task = self.rewrite_listener.lock().unwrap();
+        let path = self.local("/var/spool/postfix/private/rewrite");
+        if let Some(task) = task.take() {
+            task.abort();
+            fs::remove_file(&path).unwrap();
+        }
+        let listener = UnixListener::bind(path).unwrap();
+        let stale = self.fail_prepared_probe.load(Ordering::Relaxed);
+        *task = Some(tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                if stream
+                    .write_all(b"protocol\0trivial_rewrite_protocol\0\0")
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                'request: loop {
+                    let mut request = Vec::new();
+                    for _ in 0..7 {
+                        if stream.read_until(0, &mut request).await.unwrap_or_default() == 0 {
+                            break 'request;
+                        }
+                    }
+                    let request = std::str::from_utf8(&request).unwrap();
+                    let fields = request.split_terminator('\0').collect::<Vec<_>>();
+                    let ["request", "resolve", "sender", "", "address", address, ""] =
+                        fields.as_slice()
+                    else {
+                        panic!("unexpected rewrite request: {request:?}");
+                    };
+                    let (_, domain) = address.split_once('@').unwrap();
+                    let (transport, next_hop) = transports
+                        .lines()
+                        .filter_map(|line| line.split_once(' '))
+                        .find_map(|(key, value)| {
+                            (key == domain).then(|| value.split_once(':').unwrap())
+                        })
+                        .unwrap();
+                    let next_hop = if next_hop.is_empty() {
+                        domain
+                    } else {
+                        next_hop
+                    };
+                    let transport = if stale && transport == "retry" {
+                        "smtp"
+                    } else {
+                        transport
+                    };
+                    let reply = format!(
+                        "flags\0{}\0transport\0{transport}\0nexthop\0{next_hop}\0recipient\0{address}\0flags\0{}\0\0",
+                        0, 1024
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
     }
 }
 
@@ -205,7 +343,7 @@ impl CommandRunner for MailRunner {
                 ("/usr/sbin/postmap", "-q") => {
                     let map = command.args[2].to_str().unwrap();
                     let (kind, path) = map.rsplit_once(':').unwrap();
-                    let live = kind == "proxy:texthash";
+                    let live = kind.starts_with("proxy:");
                     assert!(self.local(MAIL_JOURNAL).exists());
                     assert!(
                         !live || !self.crash_on_route_check.swap(false, Ordering::Relaxed),
@@ -218,6 +356,13 @@ impl CommandRunner for MailRunner {
                     let keys = std::str::from_utf8(command.stdin_bytes().unwrap()).unwrap();
                     for line in contents.lines() {
                         let (key, value) = line.split_once(' ').unwrap();
+                        let key = if kind.ends_with("regexp") {
+                            key.strip_prefix("/^")
+                                .and_then(|key| key.strip_suffix("$/"))
+                                .unwrap_or(key)
+                        } else {
+                            key
+                        };
                         if keys.lines().any(|query| query == key) {
                             let result = if live
                                 && self.stale_postfix_route.load(Ordering::Relaxed)
@@ -323,6 +468,10 @@ impl CommandRunner for MailRunner {
                     stdout = b"mail.example.net ESMTP Postfix (Lpanel 0123456789abcdef0123456789abcdef)\n".to_vec();
                     0
                 }
+                ("/usr/sbin/postconf", "-M") => {
+                    stdout = fs::read(self.local(POSTFIX_MASTER)).unwrap();
+                    i32::from(self.fail_live_master.swap(false, Ordering::Relaxed))
+                }
                 ("/usr/sbin/runuser", "-u") if command.args.len() == 10 => {
                     let map = fs::read_to_string(self.local(SPAM_ACCOUNTS)).unwrap();
                     assert_eq!(
@@ -359,11 +508,78 @@ impl CommandRunner for MailRunner {
                         }
                         let routes = fs::read_to_string(self.local(&paths[1])).unwrap();
                         let verified = self.verified_addresses.lock().unwrap();
-                        for line in routes.lines().filter(|line| !line.starts_with("@@@@ ")) {
+                        for line in routes.lines().filter(|line| !line.starts_with('@')) {
                             assert!(verified.contains(line.strip_suffix(" OK").unwrap()));
                         }
                     }
-                    i32::from(self.fail_postfix_apply.swap(false, Ordering::Relaxed))
+                    let phase = fs::read_to_string(self.local(MAIL_JOURNAL)).unwrap();
+                    let transport = self
+                        .active_routes()
+                        .and_then(|paths| paths.get(3).cloned())
+                        .map(|path| fs::read_to_string(self.local(&path)).unwrap())
+                        .unwrap_or_default();
+                    if transport.contains("smtp:[new-relay.example.org]:25") {
+                        assert!(phase.contains("\"phase\":\"committed\""));
+                    }
+                    let failed = self.fail_postfix_apply.swap(false, Ordering::Relaxed)
+                        || self.fail_rollback_reload.load(Ordering::Relaxed)
+                            && transport.contains("smtp:[old-relay.example.org]:25")
+                        || self.reject_split_candidate.load(Ordering::Relaxed)
+                            && transport.contains("smtp:[new-relay.example.org]:25");
+                    if !failed {
+                        self.reload_list_listener();
+                        self.reload_admission_listener();
+                        self.reload_rewrite_listener(transport);
+                    }
+                    i32::from(failed)
+                }
+                ("/usr/sbin/postconf", "-c") => {
+                    let preview = Path::new(&command.args[1]);
+                    let main = fs::read_to_string(preview.join("main.cf")).unwrap();
+                    assert!(main.contains(render::MANAGED_POSTFIX));
+                    if command.args[2] == "-M" {
+                        let master = fs::read_to_string(preview.join("master.cf")).unwrap();
+                        stdout = master
+                            .lines()
+                            .filter(|line| !line.starts_with('#'))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .into_bytes();
+                    } else if command.args[2] == "-xh" {
+                        stdout = active_routes(&main)
+                            .unwrap()
+                            .unwrap()
+                            .iter()
+                            .take(POSTFIX_MAPS)
+                            .map(|path| format!("proxy:texthash:{path}\n"))
+                            .collect::<String>()
+                            .into_bytes();
+                        if main
+                            .lines()
+                            .all(|line| !line.starts_with("transport_maps = "))
+                        {
+                            stdout.push(b'\n');
+                        }
+                        for parameter in [
+                            "smtpd_milters",
+                            "non_smtpd_milters",
+                            "smtpd_relay_restrictions",
+                        ] {
+                            let value = spam::postfix_value(&main, parameter, "").replace(
+                                "$lpanel_split_access",
+                                &spam::postfix_value(&main, "lpanel_split_access", ""),
+                            );
+                            stdout.extend_from_slice(value.as_bytes());
+                            stdout.push(b'\n');
+                        }
+                        stdout.extend_from_slice(b"\n\n\n\n");
+                    } else {
+                        assert_eq!(command.args[2], "-P");
+                        if self.bypass_admission.load(Ordering::Relaxed) {
+                            stdout = b"smtp/inet/smtpd_milters = \n".to_vec();
+                        }
+                    }
+                    0
                 }
                 (DOVEADM, "reload") => {
                     assert!(self.local(MAIL_JOURNAL).exists());
@@ -439,6 +655,7 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         "etc/nginx/lpanel/sites",
         "var/lib/lpanel-agent",
         "var/lib/lpanel-agent/accounts",
+        "var/spool/postfix/private",
         "etc/letsencrypt/live/mail.panel.test",
     ] {
         fs::create_dir_all(root.join(directory)).unwrap();
@@ -451,7 +668,7 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
     .unwrap();
     let gid = getegid().as_raw().max(1);
     fs::write(root.join("etc/passwd"), format!(
-        "alice:x:1001:1001::/home/alice:/usr/sbin/nologin\nlpanel-vmail:x:150:{gid}::/var/vmail:/usr/sbin/nologin\ndovecot:x:151:{gid}::/var/run/dovecot:/usr/sbin/nologin\npostfix:x:152:{gid}::/var/spool/postfix:/usr/sbin/nologin\n"
+        "alice:x:1001:1001::/home/alice:/usr/sbin/nologin\nlpanel-vmail:x:150:{gid}::/var/vmail:/usr/sbin/nologin\ndovecot:x:151:{gid}::/var/run/dovecot:/usr/sbin/nologin\npostfix:x:152:{gid}::/var/spool/postfix:/usr/sbin/nologin\nlpanel:x:153:{gid}::/var/lib/lpanel:/usr/sbin/nologin\n"
     )).unwrap();
     fs::write(
         root.join("etc/nginx/lpanel/sites/example.net.conf"),
@@ -461,6 +678,11 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
     fs::write(
         root.join("etc/postfix/main.cf"),
         "inet_interfaces = loopback-only\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/postfix/master.cf"),
+        "lmtp unix - - y - - lmtp\nretry unix - - y - - error\n",
     )
     .unwrap();
     fs::write(root.join("etc/dovecot/dovecot.conf"), "# distro default\n").unwrap();
@@ -496,6 +718,16 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         missing_guard: AtomicBool::new(false),
         stale_spam_accounts: AtomicBool::new(false),
         lmtp_stopped: AtomicBool::new(false),
+        skip_list_listener: AtomicBool::new(false),
+        list_listener: Mutex::default(),
+        skip_admission_listener: AtomicBool::new(false),
+        bypass_admission: AtomicBool::new(false),
+        admission_listener: Mutex::default(),
+        rewrite_listener: Mutex::default(),
+        reject_split_candidate: AtomicBool::new(false),
+        fail_prepared_probe: AtomicBool::new(false),
+        fail_rollback_reload: AtomicBool::new(false),
+        fail_live_master: AtomicBool::new(false),
         rollback_sieve: Mutex::new(None),
         verified_addresses: Mutex::default(),
     });
@@ -586,6 +818,363 @@ fn test_storage(_: &FsRoot, domains: &mut Domains, _: Option<&str>) -> Result<()
         entry.project = Some(1001);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn publishes_list_and_split_routes_and_restores_master_on_failure() {
+    let (_temp, ops, runner) = fixture();
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            test_storage,
+        ))
+    };
+    let old_master = fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap();
+    let old_main = fs::read_to_string(runner.local(POSTFIX)).unwrap();
+    let mut input = settings();
+    input.catch_all = None;
+    input.split_delivery = Some("secondary.example.org".into());
+    input.lists.push(lpanel_proto::validate::MailingList {
+        local: "news".into(),
+        id: ID.into(),
+        generation: NonZeroU64::new(21).unwrap(),
+    });
+    runner.bypass_admission.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(
+        fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap(),
+        old_master
+    );
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    runner.bypass_admission.store(false, Ordering::Relaxed);
+
+    runner.fail_postfix_apply.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(
+        fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap(),
+        old_master
+    );
+    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert!(!runner.local(STATE).exists());
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    runner.fail_live_master.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    runner.skip_list_listener.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(
+        fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap(),
+        old_master
+    );
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    runner.skip_list_listener.store(false, Ordering::Relaxed);
+
+    runner
+        .skip_admission_listener
+        .store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(
+        fs::read_to_string(runner.local(POSTFIX_MASTER)).unwrap(),
+        old_master
+    );
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    runner
+        .skip_admission_listener
+        .store(false, Ordering::Relaxed);
+
+    apply(input.clone()).await.unwrap();
+    let routes = runner.active_routes().unwrap();
+    assert_eq!(routes.len(), 6);
+    let contents = |index: usize| fs::read_to_string(runner.local(&routes[index])).unwrap();
+    assert!(contents(1).contains("@example.net OK\n"));
+    assert!(contents(2).contains("info@example.net hello@example.net\n"));
+    assert!(contents(2).contains(&format!("news@example.net 21-{ID}@lpanel-list.invalid\n")));
+    assert!(contents(3).contains("hello@example.net lmtp:unix:private/lpanel-lmtp\n"));
+    assert!(contents(3).contains("example.net smtp:[secondary.example.org]:25\n"));
+    assert!(contents(3).contains("lpanel-list.invalid lpanel-list:\n"));
+    let access = contents(5);
+    assert!(access.contains(r"/^hello(\+[^@]*)?@example\.net$/ DUNNO"));
+    assert!(access.contains(r"/^news(\+[^@]*)?@example\.net$/ DUNNO"));
+    assert!(access.contains(r"/@example\.net$/ reject_unverified_recipient"));
+    let main = fs::read_to_string(runner.local(POSTFIX)).unwrap();
+    assert!(main.contains("lpanel-list_destination_recipient_limit = 1\n"));
+    assert!(main.contains("smtpd_milters = { unix:private/lpanel-admit-"));
+    assert!(main.contains("non_smtpd_milters = { unix:private/lpanel-admit-"));
+    assert!(main.contains("smtpd_relay_restrictions = check_recipient_access $lpanel_split_access, permit_mynetworks, reject_unauth_destination"));
+    assert!(main.contains("address_verify_transport_maps = $transport_maps"));
+    assert!(main.contains("default_action=tempfail"));
+    assert!(!LIST_SERVICE.contains("size="));
+    assert!(
+        fs::read_to_string(runner.local(POSTFIX_MASTER))
+            .unwrap()
+            .contains(LIST_SERVICE)
+    );
+    let policy = lpanel_proto::validate::SpamPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let spam = spam::postfix_policy(&main, &policy, "probe").unwrap();
+    assert!(
+        spam.contains("transport_maps = $lpanel_smtp_probe_routes $lpanel_mail_delivery_routes")
+    );
+    assert!(
+        spam.contains(
+            "smtpd_milters = unix:lpanel-rspamd/milter.sock { unix:private/lpanel-admit-"
+        )
+    );
+    let off = spam::postfix_policy(&spam, &Default::default(), "probe").unwrap();
+    assert!(off.contains("smtpd_milters = { unix:private/lpanel-admit-"));
+    let detached = render::postfix_config(&spam, &"a".repeat(64), 0, false, false).unwrap();
+    assert!(detached.contains("smtpd_milters = unix:lpanel-rspamd/milter.sock"));
+    assert!(!detached.contains("private/lpanel-admit-"));
+    let reset = spam::postfix_policy(&detached, &Default::default(), "probe").unwrap();
+    assert!(!reset.contains("smtpd_milters ="));
+    assert_eq!(active_routes(&spam), Some(Some(routes)));
+
+    input.revision += 1;
+    input.lists.clear();
+    input.split_delivery = None;
+    apply(input).await.unwrap();
+    let paths = runner.active_routes().unwrap();
+    assert!(
+        !fs::read_to_string(runner.local(&paths[2]))
+            .unwrap()
+            .contains("news@")
+    );
+    assert!(
+        fs::read_to_string(runner.local(&paths[3]))
+            .unwrap()
+            .contains("lpanel-list.invalid lpanel-list:")
+    );
+    assert!(
+        !fs::read_to_string(runner.local(&paths[5]))
+            .unwrap()
+            .contains("reject_unverified_recipient")
+    );
+}
+
+#[tokio::test]
+async fn split_delivery_rolls_back_failed_apply_and_commit() {
+    use crate::fs_root::TransactionWrite;
+
+    let (_temp, ops, runner) = fixture();
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            test_storage,
+        ))
+    };
+    let mut input = settings();
+    input.catch_all = None;
+    input.split_delivery = Some("old-relay.example.org".into());
+    apply(input.clone()).await.unwrap();
+    let old_main = fs::read(runner.local(POSTFIX)).unwrap();
+    let old_master = fs::read(runner.local(POSTFIX_MASTER)).unwrap();
+    let old_dovecot = fs::read(runner.local(DOVECOT)).unwrap();
+    input.revision = 2;
+    input.split_delivery = Some("new-relay.example.org".into());
+
+    runner.fail_prepared_probe.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
+    assert_eq!(fs::read(runner.local(DOVECOT)).unwrap(), old_dovecot);
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    runner.fail_prepared_probe.store(false, Ordering::Relaxed);
+
+    let mut journal_writes = 0;
+    let running = runner.clone();
+    let previous = old_main.clone();
+    ops.fs.on_transaction_write(move |path, write| {
+        if path == Path::new(MAIL_JOURNAL) && write == TransactionWrite::Write {
+            journal_writes += 1;
+            if journal_writes == 3 {
+                assert_ne!(fs::read(running.local(POSTFIX)).unwrap(), previous);
+                let routes = running.active_routes().unwrap();
+                let staged = fs::read_to_string(running.local(&routes[3])).unwrap();
+                assert!(staged.contains("example.net retry:4.3.0 Mail route activation pending"));
+                assert!(!staged.contains("new-relay.example.org"));
+                assert!(
+                    fs::read_to_string(running.local(MAIL_JOURNAL))
+                        .unwrap()
+                        .contains("\"phase\":\"publishing\"")
+                );
+                return Err(io::Error::other("could not persist the mail commit"));
+            }
+            if journal_writes == 4 {
+                return Err(io::Error::other("could not rearm the rollback journal"));
+            }
+        }
+        Ok(())
+    });
+    assert!(apply(input.clone()).await.is_err());
+    assert_eq!(fs::read(runner.local(POSTFIX)).unwrap(), old_main);
+    assert_eq!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
+    assert_eq!(fs::read(runner.local(DOVECOT)).unwrap(), old_dovecot);
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    assert_eq!(read_state(&ops.fs).unwrap()[DOMAIN].settings.revision, 1);
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    ops.fs.on_transaction_write(|_, _| Ok(()));
+    apply(input.clone()).await.unwrap();
+    let routes = runner.active_routes().unwrap();
+    let transports = fs::read_to_string(runner.local(&routes[3])).unwrap();
+    assert!(transports.contains("example.net smtp:[new-relay.example.org]:25\n"));
+    assert_eq!(read_state(&ops.fs).unwrap()[DOMAIN].settings.revision, 2);
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    let running = runner.clone();
+    let mut writes = 0;
+    ops.fs.on_transaction_write(move |path, write| {
+        if path == Path::new(MAIL_JOURNAL) && write == TransactionWrite::Write {
+            writes += 1;
+            if writes == 3 {
+                let routes = running.active_routes().unwrap();
+                assert_eq!(routes.len(), 4);
+                assert!(
+                    fs::read_to_string(running.local(&routes[3]))
+                        .unwrap()
+                        .contains("example.net retry:4.3.0 Mail route activation pending")
+                );
+            }
+        }
+        Ok(())
+    });
+    input.revision = 3;
+    input.split_delivery = None;
+    apply(input).await.unwrap();
+    assert_eq!(runner.active_routes().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn persistent_postfix_failure_leaves_lmtp_running_in_both_journal_phases() {
+    let (_temp, ops, runner) = fixture();
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            test_storage,
+        ))
+    };
+    let mut input = settings();
+    input.catch_all = None;
+    input.split_delivery = Some("old-relay.example.org".into());
+    apply(input.clone()).await.unwrap();
+    let prior = [POSTFIX, POSTFIX_MASTER, DOVECOT, PASSWD, STATE]
+        .map(|path| (path, fs::read(runner.local(path)).unwrap()));
+    input.revision = 2;
+    input.split_delivery = Some("new-relay.example.org".into());
+
+    runner.fail_prepared_probe.store(true, Ordering::Relaxed);
+    runner.fail_rollback_reload.store(true, Ordering::Relaxed);
+    assert!(apply(input.clone()).await.is_err());
+    for (path, expected) in &prior {
+        assert_eq!(&fs::read(runner.local(path)).unwrap(), expected);
+    }
+    let journal = || fs::read_to_string(runner.local(MAIL_JOURNAL)).unwrap();
+    assert!(journal().contains("\"phase\":\"publishing\""));
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    crate::config_txn::recover_mail_on_start(&ops.fs)
+        .await
+        .unwrap();
+    assert!(journal().contains("\"phase\":\"publishing\""));
+
+    runner.fail_prepared_probe.store(false, Ordering::Relaxed);
+    runner.fail_rollback_reload.store(false, Ordering::Relaxed);
+    crate::config_txn::recover(ops.fs.clone(), runner.clone()).await;
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    runner.reject_split_candidate.store(true, Ordering::Relaxed);
+    assert!(apply(input).await.is_err());
+    assert!(journal().contains("\"phase\":\"committed\""));
+    assert!(!runner.lmtp_stopped.load(Ordering::Relaxed));
+    assert_eq!(fs::read(runner.local(DOVECOT)).unwrap(), prior[2].1);
+    assert_eq!(read_state(&ops.fs).unwrap()[DOMAIN].settings.revision, 2);
+    crate::config_txn::recover_mail_on_start(&ops.fs)
+        .await
+        .unwrap();
+    assert!(journal().contains("\"phase\":\"committed\""));
+    runner
+        .reject_split_candidate
+        .store(false, Ordering::Relaxed);
+    crate::config_txn::recover(ops.fs.clone(), runner.clone()).await;
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    let active = runner.active_routes().unwrap();
+    assert!(
+        fs::read_to_string(runner.local(&active[3]))
+            .unwrap()
+            .contains("smtp:[new-relay.example.org]:25")
+    );
+}
+
+#[tokio::test]
+async fn legacy_reserved_domain_catch_all_is_ignored_during_publication() {
+    let (_temp, ops, runner) = fixture();
+    let reserved = lpanel_proto::validate::LIST_DOMAIN;
+    let legacy = MailDomain {
+        domain: reserved.into(),
+        user: "legacy".into(),
+        site_id: 99,
+        mailboxes: Vec::new(),
+        forwarders: Vec::new(),
+        ..settings()
+    };
+    let published = PublishedDomain {
+        settings: legacy,
+        revoked: Vec::new(),
+        retired: Vec::new(),
+        credentials_pending: false,
+        project: None,
+    };
+    write_state(&ops.fs, &Domains::from([(reserved.into(), published)])).unwrap();
+    let mut input = settings();
+    input.lists.push(lpanel_proto::validate::MailingList {
+        local: "news".into(),
+        id: ID.into(),
+        generation: NonZeroU64::new(21).unwrap(),
+    });
+    publish(
+        &ops,
+        input,
+        Some(HOST),
+        Instant::now() + Duration::from_secs(20),
+        false,
+        test_storage,
+    )
+    .await
+    .unwrap();
+    let routes = runner.active_routes().unwrap();
+    let domains = fs::read_to_string(runner.local(&routes[0])).unwrap();
+    let aliases = fs::read_to_string(runner.local(&routes[2])).unwrap();
+    assert!(!domains.contains(reserved));
+    assert!(
+        !aliases
+            .lines()
+            .any(|line| line.starts_with("@lpanel-list.invalid "))
+    );
+    assert!(aliases.contains(&format!("news@example.net 21-{ID}@{reserved}")));
+    assert!(!runner.local(MAIL_JOURNAL).exists());
 }
 
 #[tokio::test]
@@ -1177,10 +1766,18 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     .await
     .unwrap();
     let committed = runner.active_routes().unwrap();
+    let old_master = fs::read(runner.local(POSTFIX_MASTER)).unwrap();
     let state = fs::read(runner.local(STATE)).unwrap();
     let passwords = fs::read(runner.local(PASSWD)).unwrap();
     let mut candidate = settings();
     candidate.revision = 2;
+    candidate.catch_all = None;
+    candidate.split_delivery = Some("secondary.example.org".into());
+    candidate.lists.push(lpanel_proto::validate::MailingList {
+        local: "news".into(),
+        id: ID.into(),
+        generation: NonZeroU64::new(21).unwrap(),
+    });
     candidate.mailboxes[0].password_hash = "candidate-hash".into();
     candidate.forwarders[0].destination = "updated@elsewhere.test".into();
     runner.crash_on_route_check.store(true, Ordering::Relaxed);
@@ -1200,9 +1797,16 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     .await;
     assert!(crash.unwrap_err().is_panic());
     let partial = runner.active_routes().unwrap();
+    assert_eq!(partial.len(), 6);
     assert_ne!(partial, committed);
+    assert_ne!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
     assert!(runner.local(MAIL_JOURNAL).exists());
     assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), passwords);
+    assert!(
+        !fs::read_to_string(runner.local(DOVECOT))
+            .unwrap()
+            .contains("protocols = imap pop3 lmtp")
+    );
 
     fs::write(temp.path().join("proc/sys/kernel/random/boot_id"), REBOOT).unwrap();
     runner.calls.lock().unwrap().clear();
@@ -1210,9 +1814,15 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
         .await
         .unwrap();
     assert_eq!(runner.active_routes().unwrap(), committed);
+    assert_eq!(fs::read(runner.local(POSTFIX_MASTER)).unwrap(), old_master);
     assert!(partial.iter().all(|path| !runner.local(path).exists()));
     assert_eq!(fs::read(runner.local(STATE)).unwrap(), state);
     assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), passwords);
+    assert!(
+        fs::read_to_string(runner.local(DOVECOT))
+            .unwrap()
+            .contains("protocols = imap pop3 lmtp")
+    );
     assert!(runner.calls.lock().unwrap().is_empty());
     assert!(!runner.local(MAIL_JOURNAL).exists());
 }

@@ -167,6 +167,16 @@ pub struct Forwarder {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct MailingList {
+    pub local: String,
+    pub id: String,
+    pub generation: NonZeroU64,
+}
+
+pub const LIST_DOMAIN: &str = "lpanel-list.invalid";
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MailDomain {
     pub user: String,
     pub domain: String,
@@ -180,11 +190,19 @@ pub struct MailDomain {
     pub mailboxes: Vec<Mailbox>,
     pub forwarders: Vec<Forwarder>,
     pub catch_all: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<MailingList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_delivery: Option<String>,
 }
 
 impl MailDomain {
     pub fn is_empty(&self) -> bool {
-        self.mailboxes.is_empty() && self.forwarders.is_empty() && self.catch_all.is_none()
+        self.mailboxes.is_empty()
+            && self.forwarders.is_empty()
+            && self.catch_all.is_none()
+            && self.lists.is_empty()
+            && self.split_delivery.is_none()
     }
 }
 
@@ -280,8 +298,8 @@ pub fn mail_apply_params(
     username_at(&input.user, passwd)?;
     input.domain = normalize_domain(&input.domain)?;
     if !input.is_empty() {
-        if input.domain == SMTP_PROBE_DOMAIN {
-            return Err(invalid("domain is reserved for SMTP policy verification"));
+        if matches!(input.domain.as_str(), SMTP_PROBE_DOMAIN | LIST_DOMAIN) {
+            return Err(invalid("domain is reserved for internal mail delivery"));
         }
         domain_with_env(&input.domain, &read_env)?;
         for key in ["LPANEL_SMTP_FROM", "LPANEL_ADMIN_EMAIL"] {
@@ -299,6 +317,7 @@ pub fn mail_apply_params(
         || input.mail_quota_mb.is_some_and(|limit| limit > 1_048_576)
         || input.mailboxes.len() > MAX_ENTRIES
         || input.forwarders.len() > MAX_ENTRIES
+        || input.lists.len() > 5
     {
         return Err(invalid("invalid mail domain revision or entry count"));
     }
@@ -369,6 +388,34 @@ pub fn mail_apply_params(
     if let Some(value) = &mut input.catch_all {
         check_destination(value)?;
     }
+    let mut list_ids = BTreeSet::new();
+    for list in &input.lists {
+        local_part(&list.local, false)?;
+        if list.local.len() + 1 + input.domain.len() > 254
+            || !names.insert(list.local.clone())
+            || !is_hex_id(&list.id)
+            || !list_ids.insert(&list.id)
+            || Some(list.generation) != input.ownership_generation
+        {
+            return Err(invalid("duplicate address or invalid mailing list"));
+        }
+    }
+    if let Some(relay) = &mut input.split_delivery {
+        *relay = normalize_domain(relay)?;
+        if input.catch_all.is_some()
+            || *relay == input.domain
+            || matches!(relay.as_str(), LIST_DOMAIN | SMTP_PROBE_DOMAIN)
+            || read_env("LPANEL_MAIL_HOST")
+                .ok()
+                .and_then(|host| normalize_domain(&host).ok())
+                .as_ref()
+                == Some(relay)
+        {
+            return Err(invalid(
+                "invalid split delivery host or conflicting catch-all",
+            ));
+        }
+    }
     Ok(input)
 }
 
@@ -416,7 +463,7 @@ fn destination(value: &str) -> Result<String, ResponseError> {
         .ok_or_else(|| invalid("invalid destination address"))?;
     local_part(local, true)?;
     let domain = normalize_domain(domain)?;
-    if local.len() + 1 + domain.len() > 254 {
+    if local.len() + 1 + domain.len() > 254 || domain == LIST_DOMAIN {
         return Err(invalid("destination address is too long"));
     }
     Ok(format!("{local}@{domain}"))
@@ -560,5 +607,52 @@ mod tests {
         let mut raw_path = params();
         raw_path.insert("path".into(), json!("/etc/shadow"));
         assert!(mail_apply_params(&raw_path, passwd.path(), env).is_err());
+    }
+
+    #[test]
+    fn validates_list_identity_and_split_delivery_host() {
+        let passwd = tempfile::NamedTempFile::new().unwrap();
+        let mut request = params();
+        request["catch_all"] = Value::Null;
+        request.insert("ownership_generation".into(), json!(2));
+        request.insert(
+            "lists".into(),
+            json!([{ "local": "news", "generation": 2,
+            "id": "0123456789abcdef0123456789abcdef" }]),
+        );
+        request.insert("split_delivery".into(), json!("Secondary.example.org"));
+        let valid = mail_apply_params(&request, passwd.path(), env).unwrap();
+        assert_eq!(
+            valid.split_delivery.as_deref(),
+            Some("secondary.example.org")
+        );
+        for relay in [
+            "127.0.0.1",
+            "[::1]",
+            "example.org]:25",
+            "customer.example",
+            "lpanel-list.invalid",
+            "lpanel-mail-host.system.test",
+            "host.example\nignored = yes",
+        ] {
+            let mut invalid = request.clone();
+            invalid["split_delivery"] = json!(relay);
+            assert!(
+                mail_apply_params(&invalid, passwd.path(), env).is_err(),
+                "{relay}"
+            );
+        }
+        for (field, value) in [
+            ("local", json!("hello")),
+            ("local", json!("support")),
+            ("generation", json!(1)),
+            ("id", json!("bad@example.net")),
+        ] {
+            let mut invalid = request.clone();
+            invalid["lists"][0][field] = value;
+            assert!(mail_apply_params(&invalid, passwd.path(), env).is_err());
+        }
+        request["catch_all"] = json!("archive@example.org");
+        assert!(mail_apply_params(&request, passwd.path(), env).is_err());
     }
 }

@@ -440,6 +440,36 @@ class MailTrackingOwnership(Base):
     )
 
 
+class MailListMember(Base):
+    __tablename__ = "mail_list_members"
+
+    generation: Mapped[int] = mapped_column(
+        ForeignKey("mail_tracking_ownership.generation", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    list_id: Mapped[str] = mapped_column(primary_key=True)
+    address: Mapped[str] = mapped_column(primary_key=True)
+    # Confirmed members have no token or expiration.
+    token_digest: Mapped[str | None] = mapped_column(unique=True)
+    expires_at: Mapped[int | None]
+
+
+class MailListPost(Base):
+    __tablename__ = "mail_list_posts"
+    __table_args__ = (Index("ix_mail_list_posts_received_at", "received_at"),)
+
+    generation: Mapped[int] = mapped_column(
+        ForeignKey("mail_tracking_ownership.generation", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    list_id: Mapped[str] = mapped_column(primary_key=True)
+    queue_id: Mapped[str] = mapped_column(primary_key=True)
+    received_at: Mapped[int]
+    subject: Mapped[str]
+    state: Mapped[str]
+    message: Mapped[bytes | None]
+
+
 class MailSpamSettings(Base):
     __tablename__ = "mail_spam_settings"
 

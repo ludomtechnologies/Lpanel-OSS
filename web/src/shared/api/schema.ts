@@ -762,6 +762,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/mail/{site_id}/split-delivery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Split Delivery */
+        put: operations["split_delivery_api_admin_mail__site_id__split_delivery_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/mail/{site_id}/usage/{local}": {
         parameters: {
             query?: never;
@@ -1487,6 +1504,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/confirm-mail-list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Mail List */
+        post: operations["confirm_mail_list_api_auth_confirm_mail_list_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/confirm-order": {
         parameters: {
             query?: never;
@@ -2112,6 +2146,92 @@ export interface paths {
         get?: never;
         /** Save Mail */
         put: operations["save_mail_api_client_mail__site_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/lists/{local}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Details */
+        get: operations["list_details_api_client_mail__site_id__lists__local__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/lists/{local}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Invite Member */
+        post: operations["invite_member_api_client_mail__site_id__lists__local__members_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/lists/{local}/members/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove Member */
+        post: operations["remove_member_api_client_mail__site_id__lists__local__members_remove_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/lists/{local}/posts/{queue_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview Post */
+        get: operations["preview_post_api_client_mail__site_id__lists__local__posts__queue_id__get"];
+        put?: never;
+        /** Moderate Post */
+        post: operations["moderate_post_api_client_mail__site_id__lists__local__posts__queue_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/lists/{local}/posts/{queue_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download Post */
+        get: operations["download_post_api_client_mail__site_id__lists__local__posts__queue_id__download_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -4167,6 +4287,18 @@ export interface components {
             /** Token Expires At */
             token_expires_at: string | null;
         };
+        /** ListPostPreview */
+        ListPostPreview: {
+            /** Text */
+            text: string;
+        };
+        /** ListView */
+        ListView: {
+            /** Members */
+            members: components["schemas"]["MemberView"][];
+            /** Posts */
+            posts: components["schemas"]["PostView"][];
+        };
         /** LoginRequest */
         LoginRequest: {
             /** Identifier */
@@ -4226,6 +4358,8 @@ export interface components {
             catch_all: string | null;
             /** Forwarders */
             forwarders: components["schemas"]["Forwarder"][];
+            /** Lists */
+            lists?: string[] | null;
             /** Mailboxes */
             mailboxes: components["schemas"]["MailboxEdit"][];
             /** Revision */
@@ -4296,12 +4430,18 @@ export interface components {
             domain: string;
             /** Forwarders */
             forwarders: components["schemas"]["Forwarder"][];
+            /** Lists */
+            lists: string[];
             /** Mailboxes */
             mailboxes: components["schemas"]["MailboxSettings"][];
+            /** Published Lists */
+            published_lists: string[];
             /** Revision */
             revision: number;
             /** Site Id */
             site_id: number;
+            /** Split Delivery */
+            split_delivery: string | null;
             /**
              * State
              * @enum {string}
@@ -4330,6 +4470,18 @@ export interface components {
              */
             state: "updated" | "up_to_date" | "blocked" | "failed" | "rolled_back" | "rollback_failed" | "needs_attention";
         };
+        /** MemberEdit */
+        MemberEdit: {
+            /** Address */
+            address: string;
+        };
+        /** MemberView */
+        MemberView: {
+            /** Address */
+            address: string;
+            /** Confirmed */
+            confirmed: boolean;
+        };
         /** MetricHistory */
         MetricHistory: {
             /** End */
@@ -4353,6 +4505,19 @@ export interface components {
             at: number;
             /** Value */
             value: number;
+        };
+        /** ModeratePost */
+        ModeratePost: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "reject";
+        };
+        /** ModerationResult */
+        ModerationResult: {
+            /** Refused Members */
+            refused_members: string[];
         };
         /** NodeDirectory */
         NodeDirectory: {
@@ -4854,6 +5019,17 @@ export interface components {
              * @enum {string}
              */
             state: "applied" | "pending" | "failed";
+        };
+        /** PostView */
+        PostView: {
+            /** Queue Id */
+            queue_id: string;
+            /** Received At */
+            received_at: number;
+            /** State */
+            state: string;
+            /** Subject */
+            subject: string;
         };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
@@ -5480,6 +5656,13 @@ export interface components {
              * @default false
              */
             require_helo?: boolean;
+        };
+        /** SplitDeliveryEdit */
+        SplitDeliveryEdit: {
+            /** Host */
+            host: string | null;
+            /** Revision */
+            revision: number;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -7254,6 +7437,41 @@ export interface operations {
             };
         };
     };
+    split_delivery_api_admin_mail__site_id__split_delivery_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SplitDeliveryEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     admin_usage_api_admin_mail__site_id__usage__local__get: {
         parameters: {
             query?: never;
@@ -8754,6 +8972,37 @@ export interface operations {
             };
         };
     };
+    confirm_mail_list_api_auth_confirm_mail_list_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     confirm_order_api_auth_confirm_order_post: {
         parameters: {
             query?: never;
@@ -9986,6 +10235,209 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_details_api_client_mail__site_id__lists__local__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    invite_member_api_client_mail__site_id__lists__local__members_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemberEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_member_api_client_mail__site_id__lists__local__members_remove_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemberEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_post_api_client_mail__site_id__lists__local__posts__queue_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                queue_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPostPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    moderate_post_api_client_mail__site_id__lists__local__posts__queue_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                queue_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModeratePost"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModerationResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_post_api_client_mail__site_id__lists__local__posts__queue_id__download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                local: string;
+                queue_id: string;
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

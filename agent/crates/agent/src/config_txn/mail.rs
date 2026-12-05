@@ -1,16 +1,23 @@
 //! A single durable decision for Postfix routing and Dovecot users/credentials.
 use super::*;
 use crate::mail::{
-    DOVEADM, DOVECOT, PASSWD, POSTFIX, ROUTE_BASES, SERVICE_TIMEOUT, SIEVE_CURRENT, SIEVE_DIR,
-    SPAM_ACCOUNTS, STATE, SYSTEMCTL, SieveScripts, TRACKING_STATE, USERDB, active_routes,
-    is_route_generation, read_probe_file, reload_spam_accounts, valid_routes, verify_mail_map,
-    verify_routes, verify_users,
+    DOVEADM, DOVECOT, LIST_SERVICE, PASSWD, POSTFIX, POSTFIX_MAPS, POSTFIX_MASTER, ROUTE_BASES,
+    SERVICE_TIMEOUT, SIEVE_CURRENT, SIEVE_DIR, SPAM_ACCOUNTS, STATE, SYSTEMCTL, SieveScripts,
+    TRACKING_STATE, USERDB, active_routes, admission_generation, admission_master,
+    admission_service, is_route_generation, prepared_postfix_config, read_probe_file,
+    reload_spam_accounts, valid_routes, verify_mail_map, verify_routes, verify_split_access,
+    verify_users,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub(super) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
 const STARTUP_HOOK: &str = "/etc/lpanel/mail-recover-on-start.py";
 const STARTUP_COMMAND: &str = "/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py";
 const ROUTE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const POSTFIX_LIST_SOCKET: &str = "/var/spool/postfix/private/lpanel-list";
+const DELIVERY_GREETING: &[u8] = b"protocol\0delivery_request_protocol\0\0";
+const REWRITE_SOCKET: &str = "/var/spool/postfix/private/rewrite";
+const REWRITE_GREETING: &[u8] = b"protocol\0trivial_rewrite_protocol\0\0";
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,8 +39,10 @@ struct MailJournal {
     #[serde(default)]
     accounts_changed: bool,
     routes_changed: bool,
-    previous_routes: Option<[String; 3]>,
-    next_routes: [String; 3],
+    previous_routes: Option<Vec<String>>,
+    next_routes: Vec<String>,
+    #[serde(default)]
+    prepared_transport: Option<String>,
     users_removed: bool,
     users_added: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -69,6 +78,7 @@ impl MailJournal {
                             | USERDB
                             | DOVECOT
                             | POSTFIX
+                            | POSTFIX_MASTER
                             | SPAM_ACCOUNTS
                     )
                 ) || sieve_link
@@ -76,6 +86,10 @@ impl MailJournal {
                         .next_routes
                         .iter()
                         .any(|path| target == Path::new(path))
+                    || journal
+                        .prepared_transport
+                        .as_deref()
+                        .is_some_and(|path| target == Path::new(path))
                     || is_sieve(target))
             {
                 return Err(journal_error(path, io::Error::other("invalid mail backup")));
@@ -97,6 +111,12 @@ impl MailJournal {
                 .next_routes
                 .iter()
                 .any(|route| !targets.contains(Path::new(route)))
+            || journal.prepared_transport.as_ref().is_some_and(|route| {
+                !is_route_generation(crate::mail::TRANSPORTS, route)
+                    || journal.next_routes.contains(route)
+                    || !targets.contains(Path::new(route))
+                    || !extended_postfix(&journal)
+            })
             || !targets.contains(Path::new(POSTFIX))
             || !rebuild_php::valid_boot_id(&journal.boot_id)
             || !targets.contains(Path::new(STATE))
@@ -184,11 +204,37 @@ async fn finish_committed(
     fs: &FsRoot,
     runner: Option<&dyn CommandRunner>,
     journal: &MailJournal,
+    cleanup_finished: bool,
 ) -> Result<(), ConfigError> {
     // Confirm the commit is durable before permitting delivery or releasing
     // candidate credentials.
     fs.sync_journals()
         .map_err(|source| journal_error(Path::new(JOURNAL), source))?;
+    let files = publish_committed_files(fs, journal);
+    let delivery = enable_committed_delivery(fs, runner, journal).await;
+    if let Err(error) = files {
+        return Err(with_rollback(error, delivery.err().into_iter().collect()));
+    }
+    delivery?;
+    if journal.prepared_transport.is_some() {
+        publish_if_staged(fs, journal.backup(POSTFIX)?)?;
+        if let Some(runner) = runner {
+            let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+            reload_and_verify_postfix(fs, runner, &journal.next_routes, true, deadline).await?;
+        }
+    }
+    if !cleanup_finished {
+        return Ok(());
+    }
+    if journal.routes_changed
+        && let Err(error) = retire_routes(fs, journal)
+    {
+        tracing::warn!(%error, "could not clean up inactive Postfix maps");
+    }
+    cleanup(fs, journal)
+}
+
+fn publish_committed_files(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
     for backup in journal
         .backups
         .iter()
@@ -210,35 +256,32 @@ async fn finish_committed(
                 .map_err(|source| file_error("remove Sieve script", backup.path(), source))?;
             continue;
         }
-        if is_staged(fs, backup.path(), "next")? {
-            publish(fs, backup, "next")?;
-        } else {
-            fs.sync_published(backup).map_err(|source| {
-                file_error("confirm committed mail file", backup.path(), source)
-            })?;
-        }
+        publish_if_staged(fs, backup)?;
     }
+    Ok(())
+}
+
+async fn enable_committed_delivery(
+    fs: &FsRoot,
+    runner: Option<&dyn CommandRunner>,
+    journal: &MailJournal,
+) -> Result<(), ConfigError> {
     if journal.next_sieve.is_some() {
-        let config = journal.backup(DOVECOT)?;
-        if is_staged(fs, config.path(), "next")? {
-            publish(fs, config, "next")?;
-        } else {
-            fs.sync_published(config).map_err(|source| {
-                file_error("confirm committed Dovecot config", config.path(), source)
-            })?;
-        }
+        publish_if_staged(fs, journal.backup(DOVECOT)?)?;
         if let Some(runner) = runner {
-            let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
-            reload_dovecot(runner, deadline).await?;
-            wait_for_lmtp(runner, deadline).await?;
+            resume_delivery(runner, Instant::now() + crate::REQUEST_TIMEOUT).await?;
         }
     }
-    if journal.routes_changed
-        && let Err(error) = retire_routes(fs, journal)
-    {
-        tracing::warn!(%error, "could not clean up inactive Postfix maps");
+    Ok(())
+}
+
+fn publish_if_staged(fs: &FsRoot, backup: &Backup) -> Result<(), ConfigError> {
+    if is_staged(fs, backup.path(), "next")? {
+        publish(fs, backup, "next")
+    } else {
+        fs.sync_published(backup)
+            .map_err(|source| file_error("confirm committed mail file", backup.path(), source))
     }
-    cleanup(fs, journal)
 }
 
 fn retire_routes(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
@@ -247,7 +290,12 @@ fn retire_routes(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
     let now = SystemTime::now();
     // Postfix's graceful reload allows existing processes to finish on the
     // previous map generation. Start its retention window at withdrawal.
-    for path in journal.previous_routes.iter().flatten() {
+    for path in journal
+        .previous_routes
+        .iter()
+        .flatten()
+        .chain(&journal.prepared_transport)
+    {
         if !journal.next_routes.contains(path) {
             fs.open_trusted_file(Path::new(path), 0o022)?
                 .set_times(std::fs::FileTimes::new().set_modified(now))?;
@@ -371,6 +419,7 @@ fn cleanup(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
             "bootstrap",
             "validation",
             "delivery-paused",
+            "prepared-routes",
         ] {
             if is_staged(fs, backup.path(), kind)? {
                 let path = staged(backup.path(), kind);
@@ -385,8 +434,8 @@ fn cleanup(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
 }
 
 // Both mail units run this command before starting. On reboot no process can
-// have authenticated or loaded the in-flight files. During the same boot the
-// agent owns recovery, since the other daemon may still be running.
+// have authenticated or loaded the in-flight files. During the same boot keep
+// the journal for the agent to verify the other daemon and retire its maps.
 pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
     if !journal_exists(fs)? {
         return Ok(());
@@ -404,11 +453,35 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
         return Ok(());
     }
     let journal = MailJournal::load(fs)?;
-    if journal.boot_id == rebuild_php::boot_id(fs)?
-        && (journal.phase == MailPhase::Publishing
-            || journal.phase == MailPhase::Committed && journal.next_sieve.is_some())
-    {
-        return Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()));
+    if journal.boot_id == rebuild_php::boot_id(fs)? {
+        match journal.phase {
+            MailPhase::Publishing if extended_postfix(&journal) => {
+                if journal.users_removed {
+                    let users = journal.backup(USERDB)?;
+                    if journal.users_added && is_staged(fs, users.path(), "union")? {
+                        publish_union(fs, users)?;
+                    } else {
+                        restore_files(fs, &journal, |path| path == Path::new(USERDB))?;
+                    }
+                }
+                return restore_files(fs, &journal, |path| {
+                    matches!(
+                        path.to_str(),
+                        Some(POSTFIX | POSTFIX_MASTER | PASSWD | DOVECOT | SIEVE_CURRENT)
+                    )
+                });
+            }
+            MailPhase::Committed if extended_postfix(&journal) => {
+                return finish_committed(fs, None, &journal, false).await;
+            }
+            MailPhase::Publishing => {
+                return Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()));
+            }
+            MailPhase::Committed if journal.next_sieve.is_some() => {
+                return Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()));
+            }
+            _ => (),
+        }
     }
     recover(fs, None, journal, false).await
 }
@@ -437,14 +510,24 @@ async fn recover(
     retain_after_restore: bool,
 ) -> Result<(), ConfigError> {
     match journal.phase {
-        MailPhase::Committed => return finish_committed(fs, runner, &journal).await,
+        MailPhase::Committed => return finish_committed(fs, runner, &journal, true).await,
         MailPhase::Staging | MailPhase::Restored => return cleanup(fs, &journal),
         MailPhase::Publishing => (),
     }
     let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
     let routes = async {
-        if journal.next_sieve.is_some()
-            && let Some(runner) = runner
+        if let (Some(generation), Some(runner)) = (&journal.next_sieve, runner)
+            && fs
+                .read_trusted_symlink(Path::new(SIEVE_CURRENT))
+                .map_err(|source| {
+                    file_error(
+                        "inspect live Sieve generation",
+                        Path::new(SIEVE_CURRENT),
+                        source,
+                    )
+                })?
+                .as_deref()
+                == Some(Path::new(generation))
         {
             pause_delivery(runner, deadline).await?;
         }
@@ -464,36 +547,46 @@ async fn recover(
                 verify_users(fs, runner, deadline).await?;
             }
         }
-        restore_files(fs, &journal, |path| path == Path::new(POSTFIX))?;
+        restore_files(fs, &journal, |path| {
+            matches!(path.to_str(), Some(POSTFIX | POSTFIX_MASTER))
+        })?;
         if journal.routes_changed
             && let Some(runner) = runner
         {
-            reload_postfix(runner, deadline).await?;
-            verify_routes(fs, runner, deadline).await?;
+            reload_and_verify_postfix(
+                fs,
+                runner,
+                journal.previous_routes.as_deref().unwrap_or_default(),
+                extended_postfix(&journal),
+                deadline,
+            )
+            .await?;
         }
-        // Keep candidate filters in place until Postfix is back on the old
-        // routes. LMTP stays paused through both reversals.
-        restore_files(fs, &journal, |path| path == Path::new(SIEVE_CURRENT))?;
         Ok::<_, ConfigError>(())
     }
     .await;
-    // Do not let a route or reload failure skip restoring the committed
-    // password file or leave revocation unattempted.
+    // Keep the journal armed for an unverified Postfix rollback. Restore
+    // LMTP and the prior filters and credentials even on that error path.
     let files = restore_files(fs, &journal, |path| {
-        path == Path::new(PASSWD)
-            || routes.is_ok() && !matches!(path.to_str(), Some(POSTFIX | SIEVE_CURRENT))
+        matches!(path.to_str(), Some(PASSWD | DOVECOT | SIEVE_CURRENT))
+            || routes.is_ok() && !matches!(path.to_str(), Some(POSTFIX | POSTFIX_MASTER))
     });
     let mut failures = Vec::new();
     if let Some(runner) = runner {
         if files.is_ok() && routes.is_ok() && journal.accounts_changed {
             failures.extend(reload_spam_accounts(fs, runner, deadline).await.err());
         }
-        if files.is_ok()
-            && routes.is_ok()
-            && (journal.dovecot_changed || journal.next_sieve.is_some())
-        {
+        if journal.dovecot_changed || journal.next_sieve.is_some() {
+            // A Postfix or other rollback error must never keep LMTP disabled.
+            let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
             let result = async {
-                reload_dovecot(runner, deadline).await?;
+                if journal.next_sieve.is_some()
+                    && read_probe_file(fs, DOVECOT)?.contains("private/lpanel-lmtp")
+                {
+                    resume_delivery(runner, deadline).await?;
+                } else {
+                    reload_dovecot(runner, deadline).await?;
+                }
                 verify_users(fs, runner, deadline).await
             }
             .await;
@@ -652,12 +745,406 @@ async fn wait_for_lmtp(runner: &dyn CommandRunner, deadline: Instant) -> Result<
     }
 }
 
+async fn resume_delivery(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
+    if let Err(first) = reload_dovecot(runner, deadline).await {
+        reload_dovecot(runner, deadline)
+            .await
+            .map_err(|second| with_rollback(first, vec![second]))?;
+    }
+    wait_for_lmtp(runner, deadline).await
+}
+
 async fn reload_postfix(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
     let command = Command::new("/usr/sbin/postfix", SERVICE_TIMEOUT)
         .args(["reload"])
         .clear_environment();
     run_before_deadline(runner, &command, "reload Postfix", deadline).await?;
     Ok(())
+}
+
+async fn reload_and_verify_postfix(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    routes: &[String],
+    extended: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    reload_postfix(runner, deadline).await?;
+    verify_routes(fs, runner, deadline).await?;
+    if extended {
+        verify_postfix_services(fs, runner, routes, deadline).await?;
+    }
+    Ok(())
+}
+
+fn list_transport_enabled(fs: &FsRoot) -> Result<bool, ConfigError> {
+    Ok(read_probe_file(fs, POSTFIX_MASTER)?
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some("lpanel-list")))
+}
+
+fn extended_postfix(journal: &MailJournal) -> bool {
+    journal.routes_changed
+        && (journal.next_routes.len() > 3
+            || journal
+                .previous_routes
+                .as_ref()
+                .is_some_and(|routes| routes.len() > 3))
+}
+
+async fn validate_postfix_candidate(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    routes: &[String],
+    main_kind: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let parent = Path::new("/etc/postfix");
+    fs.trusted_directory(parent)
+        .map_err(|source| file_error("open Postfix directory", parent, source))?;
+    let preview = tempfile::Builder::new()
+        .prefix(".lpanel-mail-validation-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(fs.system_path("/etc/postfix"))
+        .map_err(|source| file_error("create Postfix validation directory", parent, source))?;
+    let preview_name = preview.path().file_name().unwrap_or_default();
+    let preview_dir = parent.join(preview_name);
+    let master = if is_staged(fs, Path::new(POSTFIX_MASTER), "next")? {
+        staged(Path::new(POSTFIX_MASTER), "next")
+    } else {
+        PathBuf::from(POSTFIX_MASTER)
+    };
+    let master = read_probe_file(fs, master)?;
+    let enabled = master.lines().any(|line| line == LIST_SERVICE);
+    for (name, config) in [
+        ("master.cf", master),
+        (
+            "main.cf",
+            read_probe_file(fs, staged(Path::new(POSTFIX), main_kind))?,
+        ),
+    ] {
+        let path = preview_dir.join(name);
+        fs.write_atomic(
+            &path,
+            config.as_bytes(),
+            0o600,
+            Owner {
+                uid: geteuid().as_raw(),
+                gid: getegid().as_raw(),
+            },
+        )
+        .map_err(|source| file_error("stage Postfix validation config", &path, source))?;
+    }
+    let postconf = Command::new("/usr/sbin/postconf", SERVICE_TIMEOUT)
+        .args([OsString::from("-c"), preview.path().as_os_str().to_owned()])
+        .clear_environment();
+    let output = run_before_deadline(
+        runner,
+        &postconf.clone().args([
+            "-xh",
+            "virtual_mailbox_domains",
+            "virtual_mailbox_maps",
+            "virtual_alias_maps",
+            "transport_maps",
+            "smtpd_milters",
+            "non_smtpd_milters",
+            "smtpd_relay_restrictions",
+            "receive_override_options",
+            "smtpd_milter_maps",
+            "smtpd_proxy_filter",
+        ]),
+        "validate staged Postfix routing configuration",
+        deadline,
+    )
+    .await?;
+    let mut parameters = std::str::from_utf8(&output.stdout)
+        .map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?
+        .lines();
+    for route in routes.iter().take(POSTFIX_MAPS) {
+        if !parameters.next().is_some_and(|value| {
+            value
+                .split_whitespace()
+                .any(|map| map.strip_prefix("proxy:texthash:") == Some(route))
+        }) {
+            return Err(ConfigError::PostfixRoutesUnconfirmed);
+        }
+    }
+    let milters = if routes.len() == 3 {
+        parameters.nth(1)
+    } else {
+        parameters.next()
+    };
+    let generation = admission_generation(routes);
+    if let Some(generation) = generation {
+        let expected = format!("unix:private/{},", admission_service(generation));
+        let expected_milter = |value: &str| value.split_whitespace().any(|part| part == expected);
+        let split_access = format!("check_recipient_access proxy:regexp:{},", routes[5]);
+        if !milters.is_some_and(expected_milter)
+            || !parameters.next().is_some_and(expected_milter)
+            || !parameters
+                .next()
+                .is_some_and(|value| value.starts_with(&split_access))
+            || parameters.next().is_none_or(disables_admission)
+            || !(parameters.next() == Some("") && parameters.next() == Some(""))
+        {
+            return Err(ConfigError::PostfixRoutesUnconfirmed);
+        }
+        let overrides = run_before_deadline(
+            runner,
+            &postconf.clone().args(["-P"]),
+            "validate SMTP filter overrides",
+            deadline,
+        )
+        .await?;
+        if String::from_utf8_lossy(&overrides.stdout)
+            .lines()
+            .any(|line| {
+                let (name, value) = line.split_once('=').unwrap_or_default();
+                let name = name.trim_end();
+                name.ends_with("/smtpd_milters")
+                    || name.ends_with("/non_smtpd_milters")
+                    || name.ends_with("/smtpd_relay_restrictions")
+                    || name.ends_with("/milter_rcpt_macros")
+                    || name.ends_with("/milter_end_of_data_macros")
+                    || name.ends_with("/smtpd_milter_maps") && !value.trim().is_empty()
+                    || name.ends_with("/smtpd_proxy_filter") && !value.trim().is_empty()
+                    || name.ends_with("/receive_override_options") && disables_admission(value)
+            })
+        {
+            return Err(ConfigError::PostfixRoutesUnconfirmed);
+        }
+    }
+    let output = run_before_deadline(
+        runner,
+        &postconf.args(["-M"]),
+        "validate Postfix master services",
+        deadline,
+    )
+    .await?;
+    verify_master(
+        &output.stdout,
+        enabled,
+        generation,
+        main_kind == "prepared-routes",
+    )
+}
+
+fn verify_master(
+    output: &[u8],
+    enabled: bool,
+    generation: Option<&str>,
+    deferred: bool,
+) -> Result<(), ConfigError> {
+    let output = std::str::from_utf8(output).map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?;
+    let mut services = output
+        .lines()
+        .filter(|line| line.split_whitespace().next() == Some("lpanel-list"));
+    let matched = match services.next() {
+        Some(line) => enabled && line.split_whitespace().eq(LIST_SERVICE.split_whitespace()),
+        None => !enabled,
+    };
+    if !matched
+        || services.next().is_some()
+        || !output
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("lmtp"))
+        || deferred
+            && !output.lines().any(|line| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                fields.first() == Some(&"retry") && fields.get(7) == Some(&"error")
+            })
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
+    }
+    let mut admission = output.lines().filter(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|name| name.starts_with("lpanel-admit-"))
+    });
+    if let Some(generation) = generation
+        && !admission.next().is_some_and(|line| {
+            line.split_whitespace()
+                .eq(admission_master(generation).split_whitespace())
+        })
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
+    }
+    if admission.next().is_some() {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
+    }
+    Ok(())
+}
+
+fn disables_admission(options: &str) -> bool {
+    options
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .any(|option| matches!(option, "no_milters" | "no_address_mappings"))
+}
+
+async fn verify_postfix_services(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    routes: &[String],
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let enabled = list_transport_enabled(fs)?;
+    let generation = admission_generation(routes);
+    let output = run_before_deadline(
+        runner,
+        &Command::new("/usr/sbin/postconf", SERVICE_TIMEOUT)
+            .args(["-M"])
+            .clear_environment(),
+        "verify published Postfix master services",
+        deadline,
+    )
+    .await?;
+    let deferred = if let Some(path) = routes.get(3) {
+        read_probe_file(fs, path)?.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(_, value)| value.starts_with("retry:"))
+        })
+    } else {
+        false
+    };
+    verify_master(&output.stdout, enabled, generation, deferred)?;
+    let expected = enabled.then_some(DELIVERY_GREETING);
+    verify_postfix_socket(
+        fs.system_path(POSTFIX_LIST_SOCKET),
+        expected,
+        None,
+        deadline,
+    )
+    .await?;
+    if let Some(generation) = generation {
+        let socket = fs
+            .system_path("/var/spool/postfix/private")
+            .join(admission_service(generation));
+        // Milter OPTNEG: version 6, no message modifications or optional callbacks.
+        let request = b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0";
+        let response = b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0";
+        verify_postfix_socket(socket, Some(response), Some(request), deadline).await?;
+    }
+    if let Some(path) = routes.get(3) {
+        verify_delivery_routes(fs, &read_probe_file(fs, path)?, deadline).await?;
+    }
+    Ok(())
+}
+
+async fn verify_delivery_routes(
+    fs: &FsRoot,
+    transport_map: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    // Ask the same resolver as qmgr, using the private list domain after
+    // alias expansion. No message is queued and no network delivery occurs.
+    let probes = transport_map
+        .lines()
+        .filter_map(|line| {
+            let (domain, destination) = line.split_once(' ')?;
+            let (transport, next_hop) = destination.split_once(':')?;
+            matches!(transport, "smtp" | "retry" | "lpanel-list").then_some((
+                domain,
+                transport,
+                if next_hop.is_empty() {
+                    domain
+                } else {
+                    next_hop
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let until = deadline.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        let probe = async {
+            let mut stream =
+                BufReader::new(UnixStream::connect(fs.system_path(REWRITE_SOCKET)).await?);
+            let mut greeting = [0; REWRITE_GREETING.len()];
+            stream.read_exact(&mut greeting).await?;
+            if greeting != REWRITE_GREETING {
+                return Ok::<_, io::Error>(false);
+            }
+            for (domain, transport, next_hop) in &probes {
+                // The '~' local part cannot be provisioned as a hosted mailbox.
+                let address = format!("lpanel~route-probe@{domain}");
+                let request = format!("request\0resolve\0sender\0\0address\0{address}\0\0");
+                stream.write_all(request.as_bytes()).await?;
+                let mut response = Vec::new();
+                let mut limited = (&mut stream).take(4096);
+                for _ in 0..10 {
+                    if limited.read_until(0, &mut response).await? == 0 {
+                        return Ok(false);
+                    }
+                }
+                if limited.read_u8().await? != 0
+                    || !matches!(
+                        std::str::from_utf8(&response).unwrap_or_default().split_terminator('\0')
+                            .collect::<Vec<_>>().as_slice(),
+                        ["flags", _, "transport", actual_transport, "nexthop", actual_hop,
+                            "recipient", actual_address, "flags", flags]
+                        if actual_transport == transport && actual_hop == next_hop
+                            && actual_address == &address
+                            && flags.parse::<u32>().is_ok_and(|flags| flags & 0b1100 == 0)
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if matches!(timeout_at(until, probe).await, Ok(Ok(true))) {
+            return Ok(());
+        }
+        if until.saturating_duration_since(Instant::now()) <= Duration::from_millis(50) {
+            return Err(ConfigError::PostfixRoutesUnconfirmed);
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn verify_postfix_socket(
+    socket: PathBuf,
+    expected: Option<&[u8]>,
+    request: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let until = deadline.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        check_deadline(deadline)?;
+        let attempt = async {
+            match (UnixStream::connect(&socket).await, expected) {
+                (Ok(mut stream), Some(expected)) => {
+                    if let Some(request) = request
+                        && stream.write_all(request).await.is_err()
+                    {
+                        return false;
+                    }
+                    let mut reply = vec![0; expected.len()];
+                    stream.read_exact(&mut reply).await.is_ok() && reply == expected
+                }
+                (Err(error), None) => matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ),
+                _ => false,
+            }
+        };
+        if timeout_at(
+            until.min(Instant::now() + Duration::from_millis(500)),
+            attempt,
+        )
+        .await
+        .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if until.saturating_duration_since(Instant::now()) <= Duration::from_millis(50) {
+            return Err(ConfigError::PostfixRoutesUnconfirmed);
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn verify_auth_gate(
@@ -745,9 +1232,92 @@ fn encode_records<'a>(records: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
         .collect()
 }
 
+fn read_mail_candidate(txn: &ConfigTxn, path: &str) -> Result<String, ConfigError> {
+    let target = Path::new(path);
+    let contents = txn
+        .files
+        .iter()
+        .find(|file| file.path == target)
+        .and_then(|file| file.content.as_ref())
+        .ok_or(ConfigError::MissingCommand("mail candidate file"))?
+        .saved_bytes(&txn.fs, target)?;
+    std::str::from_utf8(&contents)
+        .map(str::to_owned)
+        .map_err(|_| ConfigError::PostfixRoutesUnconfirmed)
+}
+
+fn prepare_deferred_transport(
+    txn: &mut ConfigTxn,
+    previous: Option<&[String]>,
+    next: &[String],
+) -> Result<Option<String>, ConfigError> {
+    if previous == Some(next) {
+        return Ok(None);
+    }
+    let retry = "retry:4.3.0 Mail route activation pending";
+    let mut staged_routes = std::collections::BTreeMap::new();
+    if let Some(path) = previous.and_then(|routes| routes.get(3)) {
+        for line in read_probe_file(&txn.fs, path)?.lines() {
+            let (key, value) = line
+                .split_once(' ')
+                .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+            if value.starts_with("smtp:[") {
+                staged_routes.insert(key.to_owned(), retry.to_owned());
+            }
+        }
+    }
+    let Some(transport) = next
+        .get(3)
+        .or_else(|| previous.and_then(|routes| routes.get(3)))
+    else {
+        return Ok(None);
+    };
+    if let Some(next_transport) = next.get(3) {
+        for line in read_mail_candidate(txn, next_transport)?.lines() {
+            let (key, route) = line
+                .split_once(' ')
+                .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+            if key != "@@@@" {
+                let route = if route == "lpanel-list:" || route.starts_with("smtp:[") {
+                    retry
+                } else {
+                    route
+                };
+                staged_routes.insert(key.to_owned(), route.to_owned());
+            }
+        }
+    }
+    if staged_routes.is_empty() {
+        return Ok(None);
+    }
+    let mut deferred = String::new();
+    for (key, route) in staged_routes {
+        deferred.push_str(&format!("{key} {route}\n"));
+    }
+    let generation = data_encoding::HEXLOWER
+        .encode(ring::digest::digest(&ring::digest::SHA256, deferred.as_bytes()).as_ref());
+    let path = format!("{}.{generation}", crate::mail::TRANSPORTS);
+    deferred.push_str(&format!("@@@@ {generation}\n"));
+    let owner = if next.get(3).is_some() {
+        txn.files
+            .iter()
+            .find(|file| file.path == Path::new(transport))
+            .and_then(|file| file.content.as_ref())
+            .ok_or(ConfigError::MissingCommand("mail transport owner"))?
+            .owner
+    } else {
+        owner_of(&txn.fs, Path::new(transport))?
+    };
+    txn.stage(&path, deferred.as_bytes(), 0o640, owner)
+        .map_err(|source| {
+            file_error("plan deferred Postfix transport", Path::new(&path), source)
+        })?;
+    Ok(Some(path))
+}
+
 impl ConfigTxn {
     pub(crate) async fn apply_mail_locked(
-        self,
+        mut self,
         _guard: &ConfigGuard,
         sieve: SieveScripts,
         runner: &dyn CommandRunner,
@@ -755,12 +1325,19 @@ impl ConfigTxn {
         deadline: Instant,
         health: &RecoveryHealth,
     ) -> Result<(), ConfigError> {
-        let fs = &self.fs;
+        let fs = &self.fs.clone();
         fs.open_trusted_file(Path::new(STARTUP_HOOK), 0o022)
             .map_err(|_| ConfigError::MailStartupGuardMissing(STARTUP_HOOK.into()))?;
         for service in ["dovecot.service", postfix_unit] {
             verify_guard(runner, service, deadline).await?;
         }
+        let previous_routes = active_routes(&read_probe_file(fs, POSTFIX)?)
+            .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+        let next_routes = active_routes(&read_mail_candidate(&self, POSTFIX)?)
+            .flatten()
+            .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+        let prepared_transport =
+            prepare_deferred_transport(&mut self, previous_routes.as_deref(), &next_routes)?;
         let file = |name: &str| {
             self.files
                 .iter()
@@ -826,14 +1403,6 @@ impl ConfigTxn {
                 Ok(format!("{address}:*:{userdb}\n"))
             })
             .collect::<Result<String, ConfigError>>()?;
-        let previous_routes = active_routes(&read_probe_file(fs, POSTFIX)?)
-            .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
-        let next_routes = active_routes(
-            std::str::from_utf8(&next(POSTFIX)?)
-                .map_err(|_| ConfigError::PostfixRoutesUnconfirmed)?,
-        )
-        .flatten()
-        .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
         let mut changed = HashSet::new();
         let mut backups = Vec::new();
         for file in &self.files {
@@ -873,6 +1442,11 @@ impl ConfigTxn {
                     )
                 })?,
         );
+        let routes_changed = changed.contains(Path::new(POSTFIX))
+            || changed.contains(Path::new(POSTFIX_MASTER))
+            || next_routes
+                .iter()
+                .any(|name| changed.contains(Path::new(name)));
         let mut journal = MailJournal {
             boot_id: rebuild_php::boot_id(fs)?,
             phase: MailPhase::Staging,
@@ -882,12 +1456,10 @@ impl ConfigTxn {
                 .iter()
                 .any(|name| changed.contains(Path::new(name))),
             accounts_changed: changed.contains(Path::new(SPAM_ACCOUNTS)),
-            routes_changed: changed.contains(Path::new(POSTFIX))
-                || next_routes
-                    .iter()
-                    .any(|name| changed.contains(Path::new(name))),
+            routes_changed,
             previous_routes,
             next_routes,
+            prepared_transport,
             users_removed,
             users_added,
             sieve_removals: self
@@ -918,6 +1490,43 @@ impl ConfigTxn {
             write_candidate(fs, file(USERDB)?, "union", union.as_bytes())?;
             let sources = stage_sieve(fs, &generation, &sieve, deadline)?;
             validate_candidates(fs, runner, &journal.next_routes, &generation, deadline).await?;
+            if extended_postfix(&journal) {
+                validate_postfix_candidate(fs, runner, &journal.next_routes, "next", deadline)
+                    .await?;
+            }
+            let mut prepared_routes = journal.next_routes.clone();
+            if let Some(path) = &journal.prepared_transport {
+                let main = prepared_postfix_config(
+                    &read_mail_candidate(&self, POSTFIX)?,
+                    journal.next_routes.get(3).map(String::as_str),
+                    path,
+                );
+                if let Some(transport) = prepared_routes.get_mut(3) {
+                    *transport = path.clone();
+                } else {
+                    prepared_routes.push(path.clone());
+                }
+                if active_routes(&main).flatten().as_ref() != Some(&prepared_routes) {
+                    return Err(ConfigError::PostfixRoutesUnconfirmed);
+                }
+                write_candidate(fs, file(POSTFIX)?, "prepared-routes", main.as_bytes())?;
+                verify_mail_map(
+                    fs,
+                    runner,
+                    &staged(Path::new(path), "next"),
+                    false,
+                    deadline,
+                )
+                .await?;
+                validate_postfix_candidate(
+                    fs,
+                    runner,
+                    &prepared_routes,
+                    "prepared-routes",
+                    deadline,
+                )
+                .await?;
+            }
             for source in sources {
                 let binary = source.with_extension("svbin");
                 let command = Command::new("/usr/bin/sievec", SERVICE_TIMEOUT)
@@ -990,20 +1599,34 @@ impl ConfigTxn {
                     file_error("publish Sieve generation", Path::new(SIEVE_CURRENT), source)
                 })?;
             if journal.routes_changed {
-                // Postfix workers already using the old config keep its
-                // complete map generation. Switch all three routes at once.
-                for route in journal
+                // Publish the complete maps and master services before selecting
+                // the candidate in main.cf. Keep the rollback journal armed
+                // until Postfix has loaded and verified the new configuration.
+                for path in journal
                     .next_routes
                     .iter()
+                    .chain(&journal.prepared_transport)
                     .map(String::as_str)
-                    .chain([POSTFIX])
+                    .chain([POSTFIX_MASTER])
                 {
-                    if changed.contains(Path::new(route)) {
-                        publish(fs, journal.backup(route)?, "next")?;
+                    if changed.contains(Path::new(path)) {
+                        publish(fs, journal.backup(path)?, "next")?;
                     }
                 }
-                reload_postfix(runner, deadline).await?;
-                verify_routes(fs, runner, deadline).await?;
+                let main_kind = if journal.prepared_transport.is_some() {
+                    "prepared-routes"
+                } else {
+                    "next"
+                };
+                publish(fs, journal.backup(POSTFIX)?, main_kind)?;
+                reload_and_verify_postfix(
+                    fs,
+                    runner,
+                    &prepared_routes,
+                    extended_postfix(&journal),
+                    deadline,
+                )
+                .await?;
             }
             if !journal.revoke.is_empty() {
                 publish(fs, journal.backup(PASSWD)?, "gate")?;
@@ -1029,14 +1652,25 @@ impl ConfigTxn {
                 }
                 return Err(error);
             }
-            finish_committed(fs, Some(runner), &journal).await
+            finish_committed(fs, Some(runner), &journal, true).await
         }
         .await;
         if let Err(cause) = result {
             let revocation_failed = matches!(cause, ConfigError::MailRevocation(_));
             let recovery = if journal.phase == MailPhase::Committed {
-                // A durable commit is always completed forward.
-                Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()))
+                async {
+                    // If both decision writes failed, the on-disk journal still
+                    // decides whether the candidate can deliver.
+                    let persisted = MailJournal::load(fs)?;
+                    if persisted.phase != MailPhase::Committed {
+                        return recover(fs, Some(runner), persisted, revocation_failed).await;
+                    }
+                    fs.sync_journals()
+                        .map_err(|source| journal_error(Path::new(JOURNAL), source))?;
+                    enable_committed_delivery(fs, Some(runner), &persisted).await?;
+                    Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()))
+                }
+                .await
             } else {
                 recover(fs, Some(runner), journal, revocation_failed).await
             };
@@ -1062,7 +1696,7 @@ fn publish_union(fs: &FsRoot, backup: &Backup) -> Result<(), ConfigError> {
 async fn validate_candidates(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
-    routes: &[String; 3],
+    routes: &[String],
     generation: &str,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
@@ -1085,7 +1719,7 @@ async fn validate_candidates(
     )
     .map_err(|source| file_error("stage Dovecot validation config", &validation, source))?;
     validate_dovecot(runner, &validation, deadline).await?;
-    for route in routes {
+    for route in routes.iter().take(POSTFIX_MAPS) {
         verify_mail_map(
             fs,
             runner,
@@ -1094,6 +1728,9 @@ async fn validate_candidates(
             deadline,
         )
         .await?;
+    }
+    if let Some(route) = routes.get(5) {
+        verify_split_access(runner, &staged(Path::new(route), "next"), false, deadline).await?;
     }
     Ok(())
 }

@@ -248,6 +248,19 @@ def send_test(settings: Settings, to: str) -> None:
     _send(host, settings.smtp_port, message)
 
 
+def send_list_invitation(settings: Settings, to: str, address: str, url: str) -> None:
+    host, sender = validate_relay(settings)
+    message = _message(
+        sender,
+        to,
+        f"Confirm your subscription to {address}",
+        f"You were invited to subscribe to {address}.\n\n"
+        f"To receive its messages, confirm your subscription within 48 hours:\n{url}\n\n"
+        "If you did not expect this invitation, you can ignore it.",
+    )
+    _send(host, settings.smtp_port, message)
+
+
 def _record_failure(email: OutboxEmail, error: str, *, retry: bool) -> None:
     email.last_error = error
     if retry and email.attempts < MAX_ATTEMPTS:

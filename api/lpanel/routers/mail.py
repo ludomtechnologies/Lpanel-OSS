@@ -1,7 +1,9 @@
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from lpanel.models import User
@@ -18,7 +20,14 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import auth, client_budgets, mail, mail_delivery, mail_spam
+from lpanel.services import (
+    auth,
+    client_budgets,
+    mail,
+    mail_delivery,
+    mail_lists,
+    mail_spam,
+)
 
 client_router = APIRouter(prefix="/mail")
 admin_router = APIRouter(prefix="/mail")
@@ -199,6 +208,147 @@ def save_mail(
         raise password_hash_busy() from None
     except client_budgets.RateLimited as exc:
         raise rate_limit(exc) from None
+
+
+@admin_router.put("/{site_id}/split-delivery", status_code=202)
+def split_delivery(
+    site_id: SiteId, data: mail.SplitDeliveryEdit, request: Request, user: Admin, db: Db
+) -> mail.MailView:
+    settings = get_settings(request)
+    if not settings.mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    with mail_action_errors():
+        return mail.save_split_delivery(
+            db,
+            site_id,
+            data,
+            settings=settings,
+            actor_id=user.id,
+            ip=client_ip(request),
+            require_license=get_license(request).require_active,
+        )
+
+
+@contextmanager
+def mail_action_errors() -> Iterator[None]:
+    try:
+        yield
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except mail.InvalidMail as exc:
+        raise HTTPException(422, str(exc)) from None
+    except mail_lists.SubmissionFailed as exc:
+        raise HTTPException(503, str(exc)) from None
+    except client_budgets.RateLimited as exc:
+        raise rate_limit(exc) from None
+
+
+QueuePostId = Annotated[
+    str, Path(min_length=5, max_length=64, pattern=r"^[A-Za-z0-9]+$")
+]
+
+
+@client_router.get("/{site_id}/lists/{local}")
+def list_details(
+    site_id: SiteId, local: mail.LocalPart, user: Client, db: Db
+) -> mail_lists.ListView:
+    with mail_action_errors():
+        return mail_lists.view(db, site_id, local, user.id)
+
+
+@client_router.post("/{site_id}/lists/{local}/members", status_code=204)
+def invite_member(
+    site_id: SiteId,
+    local: mail.LocalPart,
+    data: mail_lists.MemberEdit,
+    request: Request,
+    user: Client,
+    db: Db,
+) -> None:
+    settings = get_settings(request)
+    if not settings.mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    require_license_active(request)
+    with mail_action_errors():
+        mail_lists.invite(
+            db, settings, site_id, local, user.id, client_ip(request), data.address
+        )
+
+
+@client_router.post("/{site_id}/lists/{local}/members/remove", status_code=204)
+def remove_member(
+    site_id: SiteId,
+    local: mail.LocalPart,
+    data: mail_lists.MemberEdit,
+    request: Request,
+    user: Client,
+    db: Db,
+) -> None:
+    with mail_action_errors():
+        mail_lists.remove(db, site_id, local, user.id, client_ip(request), data.address)
+
+
+class ListPostPreview(BaseModel):
+    text: str
+
+
+@client_router.get("/{site_id}/lists/{local}/posts/{queue_id}")
+def preview_post(
+    site_id: SiteId,
+    local: mail.LocalPart,
+    queue_id: QueuePostId,
+    user: Client,
+    db: Db,
+) -> ListPostPreview:
+    with mail_action_errors():
+        content = mail_lists.post_content(db, site_id, local, user.id, queue_id)
+        return ListPostPreview(text=mail_lists.preview(content))
+
+
+@client_router.get("/{site_id}/lists/{local}/posts/{queue_id}/download")
+def download_post(
+    site_id: SiteId,
+    local: mail.LocalPart,
+    queue_id: QueuePostId,
+    user: Client,
+    db: Db,
+) -> Response:
+    with mail_action_errors():
+        content = mail_lists.post_content(db, site_id, local, user.id, queue_id)
+    return Response(
+        content,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": 'attachment; filename="pending-post.eml"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@client_router.post("/{site_id}/lists/{local}/posts/{queue_id}")
+def moderate_post(
+    site_id: SiteId,
+    local: mail.LocalPart,
+    queue_id: QueuePostId,
+    data: mail_lists.ModeratePost,
+    request: Request,
+    user: Client,
+    db: Db,
+) -> mail_lists.ModerationResult:
+    if data.action == "approve" and not get_settings(request).mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    with mail_action_errors():
+        return mail_lists.moderate(
+            db,
+            site_id,
+            local,
+            user.id,
+            client_ip(request),
+            queue_id,
+            data.action == "approve",
+        )
 
 
 def rate_limit(exc: client_budgets.RateLimited) -> HTTPException:

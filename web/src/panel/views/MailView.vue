@@ -6,6 +6,7 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/ResourceState.vue'
 import { useResource } from '../../shared/resource'
 import MailEditor from '../components/MailEditor.vue'
+import MailLists from '../components/MailLists.vue'
 import MailTracking from '../components/MailTracking.vue'
 import { useClientApi } from '../api'
 
@@ -50,6 +51,8 @@ watch(
           </button>
         </div>
         <MailTracking v-if="canTrack && showTracking" :key="trackingKey" :site-id="domain.site_id" />
+        <MailLists v-if="domain.authorized && domain.published_lists?.length"
+          :key="domain.site_id" :site-id="domain.site_id" :domain="domain.domain" :lists="domain.published_lists" />
         <MailEditor v-if="domain.authorized" :key="`${domain.site_id}:${domain.revision}`"
           :domain="domain" @saved="refresh" />
         <EmptyState v-else title="An administrator must authorize mail hosting for this domain." />

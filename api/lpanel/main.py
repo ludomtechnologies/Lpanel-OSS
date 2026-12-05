@@ -25,6 +25,7 @@ from lpanel.services import (
     dns,
     guard,
     mail,
+    mail_lists,
     mail_spam,
     mailer,
     node_health,
@@ -140,6 +141,7 @@ def create_app(
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
+        mail_list_cleanup = asyncio.create_task(mail_lists.run_cleanup(engine, stop))
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         app_password_cleanup = asyncio.create_task(
             appinstall.run_password_cleanup(engine, stop)
@@ -182,6 +184,7 @@ def create_app(
                     mail_worker,
                     license_worker,
                     signup_cleanup,
+                    mail_list_cleanup,
                     credential_cleanup,
                     app_password_cleanup,
                     phpmyadmin_schedule,

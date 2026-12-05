@@ -26,6 +26,7 @@ const verifyEmailRoute = {
 
 const clientAuthRoutes = [
   verifyEmailRoute,
+  { path: '/confirm-mail-list', name: 'confirm-mail-list', meta: { public: true }, component: () => import('./views/ConfirmMailListView.vue') },
   { ...verifyEmailRoute, path: '/confirm-order', name: 'confirm-order' },
   {
     path: '/reset-password',

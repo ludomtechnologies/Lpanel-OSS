@@ -43,6 +43,11 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         params: { path: { site_id } }, body: { revision, confirm_local_delivery: true }, signal,
       }))
     },
+    async saveSplitDelivery(site_id: number, body: AdminSchema['SplitDeliveryEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/mail/{site_id}/split-delivery', {
+        params: { path: { site_id } }, body, signal,
+      }))
+    },
     async clearMail(site_id: number, revision: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/mail/{site_id}/clear', {
         params: { path: { site_id } }, body: { revision, confirm_delete_messages: true }, signal,

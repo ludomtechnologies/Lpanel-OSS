@@ -569,7 +569,8 @@ if [[ "$ROLE" == panel ]]; then
   fi
   if [[ -n "$old_release" ]] && {
     [[ -f "$old_release/packaging/mail-publication-v1" && ! -f "$unpacked/packaging/mail-publication-v1" ]] ||
-    [[ -f "$old_release/packaging/mail-filters-v1" && ! -f "$unpacked/packaging/mail-filters-v1" ]];
+    [[ -f "$old_release/packaging/mail-filters-v1" && ! -f "$unpacked/packaging/mail-filters-v1" ]] ||
+    [[ -f "$old_release/packaging/mail-lists-split-v1" && ! -f "$unpacked/packaging/mail-lists-split-v1" ]];
   }; then
     activator="$old_release/scripts/lpanel-activate"
     candidate_activator=0

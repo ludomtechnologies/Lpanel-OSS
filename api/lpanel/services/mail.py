@@ -17,7 +17,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient, AgentError, AgentNotFoundError, AgentProtocolError
@@ -28,6 +28,7 @@ from lpanel.models import (
     Account,
     Job,
     MailDomainAuthorization,
+    MailListMember,
     MailSettings,
     MailTrackingOwnership,
     Plan,
@@ -40,6 +41,8 @@ from lpanel.site_names import domain_key
 APPLY = "mail.apply"
 RECONCILE = "mail.reconcile"
 MAX_ENTRIES = 20
+MAX_LISTS = 5
+LIST_DOMAIN = "lpanel-list.invalid"
 LocalPart = Annotated[
     str,
     StringConstraints(min_length=1, max_length=64, pattern=r"^[a-z0-9_][a-z0-9_.-]*$"),
@@ -207,10 +210,18 @@ class Forwarder(BaseModel):
     destination: Destination
 
 
+class MailingList(BaseModel):
+    local: LocalPart
+    id: str
+    generation: int
+
+
 class PublishedMail(BaseModel):
     mailboxes: list[MailboxSettings] = Field(default_factory=list)
     forwarders: list[Forwarder] = Field(default_factory=list)
     catch_all: str | None = None
+    lists: list[MailingList] = Field(default_factory=list)
+    split_delivery: str | None = None
 
     @classmethod
     def from_record(cls, record: MailSettings) -> PublishedMail:
@@ -221,9 +232,21 @@ class MailConfig(BaseModel):
     mailboxes: list[SavedMailbox] = Field(default_factory=list)
     forwarders: list[Forwarder] = Field(default_factory=list)
     catch_all: str | None = None
+    lists: list[MailingList] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    split_delivery: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def has_entries(self) -> bool:
-        return bool(self.mailboxes or self.forwarders or self.catch_all)
+        return bool(
+            self.mailboxes
+            or self.forwarders
+            or self.catch_all
+            or self.lists
+            or self.split_delivery
+        )
 
     def published(self) -> PublishedMail:
         return PublishedMail(
@@ -239,6 +262,8 @@ class MailConfig(BaseModel):
             ],
             forwarders=self.forwarders,
             catch_all=self.catch_all,
+            lists=self.lists,
+            split_delivery=self.split_delivery,
         )
 
 
@@ -249,6 +274,14 @@ class MailEdit(BaseModel):
     mailboxes: list[MailboxEdit] = Field(max_length=MAX_ENTRIES)
     forwarders: list[Forwarder] = Field(max_length=MAX_ENTRIES)
     catch_all: Destination | None
+    lists: list[LocalPart] | None = Field(default=None, max_length=MAX_LISTS)
+
+
+class SplitDeliveryEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=0, strict=True)
+    host: str | None = Field(max_length=253)
 
 
 class MailView(BaseModel):
@@ -263,6 +296,9 @@ class MailView(BaseModel):
     mailboxes: list[MailboxSettings]
     forwarders: list[Forwarder]
     catch_all: str | None
+    lists: list[str]
+    published_lists: list[str]
+    split_delivery: str | None
 
 
 def _site(db: Session, site_id: int, owner_user_id: int | None) -> tuple[Site, Account]:
@@ -315,6 +351,11 @@ def _view(
         mailboxes=config.mailboxes,
         forwarders=config.forwarders,
         catch_all=config.catch_all,
+        lists=[item.local for item in config.lists],
+        published_lists=[item.local for item in PublishedMail.from_record(record).lists]
+        if record
+        else [],
+        split_delivery=config.split_delivery,
     )
 
 
@@ -358,7 +399,7 @@ def _destination(address: str, domain: str, mailboxes: set[str]) -> str:
         host = domain_key(host)
     except (IDNAError, ValueError):
         raise InvalidMail("Enter a valid forwarding destination.") from None
-    if "." not in host or len(local) + 1 + len(host) > 254:
+    if "." not in host or len(local) + 1 + len(host) > 254 or host == LIST_DOMAIN:
         raise InvalidMail("Enter a valid forwarding destination.")
     if host == domain:
         local = local.lower()
@@ -367,17 +408,21 @@ def _destination(address: str, domain: str, mailboxes: set[str]) -> str:
     return f"{local}@{host}"
 
 
-def _validate_edit(edit: MailEdit, domain: str) -> tuple[list[Forwarder], str | None]:
-    names = [item.local for item in edit.mailboxes] + [
-        item.local for item in edit.forwarders
-    ]
+def _validate_edit(
+    edit: MailEdit, domain: str, list_names: list[str]
+) -> tuple[list[Forwarder], str | None]:
+    names = (
+        [item.local for item in edit.mailboxes]
+        + [item.local for item in edit.forwarders]
+        + list_names
+    )
     if len(set(names)) != len(names):
         raise InvalidMail("Each mail address can appear only once.")
     if any(
         ".." in local or local.endswith(".") or len(local) + len(domain) + 1 > 254
         for local in names
     ):
-        raise InvalidMail("Enter a valid mailbox or forwarding address.")
+        raise InvalidMail("Enter a valid mailbox, forwarding or list address.")
     mailboxes = {item.local for item in edit.mailboxes}
     forwarders = [
         Forwarder(
@@ -416,6 +461,8 @@ def _creates_entries(
         or {item.local for item in config.forwarders}
         - {item.local for item in applied.forwarders}
         or (config.catch_all and not applied.catch_all)
+        or {item.id for item in config.lists} - {item.id for item in applied.lists}
+        or (config.split_delivery and not applied.split_delivery)
     )
 
 
@@ -507,6 +554,8 @@ def authorize(
                 raise MailConflict(
                     "This domain is reserved for SMTP policy verification."
                 )
+            if domain_key(site.domain) == LIST_DOMAIN:
+                raise MailConflict("This domain is reserved for mailing list delivery.")
             for address in (settings.smtp_from, settings.admin_email):
                 host = address.rpartition("@")[2] if "@" in address else ""
                 if host and domain_key(host) == site.domain:
@@ -606,11 +655,70 @@ def _clear_site(
 def _same_mail(left: MailConfig, right: MailConfig) -> bool:
     return (
         left.catch_all == right.catch_all
+        and left.split_delivery == right.split_delivery
+        and {item.local: item for item in left.lists}
+        == {item.local: item for item in right.lists}
         and {item.local: item for item in left.mailboxes}
         == {item.local: item for item in right.mailboxes}
         and {item.local: item for item in left.forwarders}
         == {item.local: item for item in right.forwarders}
     )
+
+
+def save_split_delivery(
+    db: Session,
+    site_id: int,
+    edit: SplitDeliveryEdit,
+    *,
+    settings: Settings,
+    actor_id: int,
+    ip: str,
+    require_license: Callable[[], None],
+) -> MailView:
+    relay = edit.host
+    if relay is not None:
+        try:
+            relay = domain_key(relay)
+        except (IDNAError, ValueError):
+            raise InvalidMail("Enter a fully qualified mail server hostname.") from None
+        if "." not in relay or relay in {
+            settings.mail_host.lower(),
+            LIST_DOMAIN,
+            "lpanel-smtp-probe.invalid",
+        }:
+            raise InvalidMail("Enter a different mail server hostname.")
+
+    db.rollback()
+    with write_transaction(db):
+        site, account, record = _edit_target(db, site_id, None, edit.revision)
+        authorized = db.get(MailDomainAuthorization, site_id) is not None
+        if not authorized:
+            raise MailConflict("Authorize local mail for the domain first.")
+        config = MailConfig.model_validate(record.config) if record else MailConfig()
+        if relay is not None and (relay == site.domain or config.catch_all):
+            raise InvalidMail(
+                "Use a different mail server and remove catch-all forwarding first."
+            )
+        if relay == config.split_delivery and (
+            record is None or record.revision == record.applied_revision
+        ):
+            return _view(site, account, record, None, authorized)
+        config.split_delivery = relay
+        if _creates_entries(
+            config, PublishedMail.from_record(record) if record else PublishedMail()
+        ):
+            require_license()
+        return _queue(
+            db,
+            site,
+            account,
+            record,
+            config,
+            authorized=authorized,
+            actor_id=actor_id,
+            ip=ip,
+            action="mail.split_delivery",
+        )
 
 
 def _same_password(password: str, previous: SavedMailbox | None) -> bool:
@@ -636,9 +744,31 @@ def save(
         site, account, record = _edit_target(db, site_id, owner_user_id, edit.revision)
         current = MailConfig.model_validate(record.config) if record else MailConfig()
         applied = PublishedMail.from_record(record) if record else PublishedMail()
-        forwarders, catch_all = _validate_edit(edit, site.domain)
+        names = (
+            edit.lists
+            if edit.lists is not None
+            else [item.local for item in current.lists]
+        )
+        generation = tracking_generation(db, site.id)
+        identities = {
+            item.local: item
+            for item in [*current.lists, *applied.lists]
+            if item.generation == generation
+        }
+        lists = [
+            identities.get(local)
+            or MailingList(local=local, id=uuid4().hex, generation=generation)
+            for local in sorted(names)
+        ]
+        forwarders, catch_all = _validate_edit(edit, site.domain, names)
+        if catch_all and current.split_delivery:
+            raise InvalidMail(
+                "Split delivery and catch-all forwarding cannot be used together."
+            )
         authorized = db.get(MailDomainAuthorization, site_id) is not None
-        has_entries = bool(edit.mailboxes or forwarders or catch_all)
+        has_entries = bool(
+            edit.mailboxes or forwarders or catch_all or lists or current.split_delivery
+        )
         if has_entries and not authorized:
             raise MailConflict(
                 "An administrator must authorize mail hosting for this domain."
@@ -666,7 +796,11 @@ def save(
         if record is None and not has_entries:
             return _view(site, account, None, None, authorized)
         proposed = PublishedMail(
-            mailboxes=list(edit.mailboxes), forwarders=forwarders, catch_all=catch_all
+            mailboxes=list(edit.mailboxes),
+            forwarders=forwarders,
+            catch_all=catch_all,
+            lists=lists,
+            split_delivery=current.split_delivery,
         )
         if _creates_entries(proposed, applied):
             require_license()
@@ -706,11 +840,21 @@ def save(
                 else existing[item.local].password_hash,
             )
         )
-    config = MailConfig(mailboxes=mailboxes, forwarders=forwarders, catch_all=catch_all)
+    config = MailConfig(
+        mailboxes=mailboxes,
+        forwarders=forwarders,
+        catch_all=catch_all,
+        lists=lists,
+        split_delivery=current.split_delivery,
+    )
 
     # Another write may have changed the site or the revision during hashing.
     with write_transaction(db):
         site, account, record = _edit_target(db, site_id, owner_user_id, edit.revision)
+        if lists and tracking_generation(db, site.id) != generation:
+            raise MailConflict(
+                "The mail domain ownership has changed. Refresh and try again."
+            )
         authorized = db.get(MailDomainAuthorization, site_id) is not None
         if config.has_entries() and not authorized:
             raise MailConflict(
@@ -845,6 +989,15 @@ async def _publish(
         record = db.get(MailSettings, site_id)
         if record is None or record.revision != revision or record.job_id != job.id:
             return False
+        retained = {item.id for item in MailConfig.model_validate(record.config).lists}
+        for item in PublishedMail.from_record(record).lists:
+            if item.id not in retained:
+                db.execute(
+                    delete(MailListMember).where(
+                        MailListMember.generation == item.generation,
+                        MailListMember.list_id == item.id,
+                    )
+                )
         record.applied_revision = revision
         record.applied_config = record.config
         return True

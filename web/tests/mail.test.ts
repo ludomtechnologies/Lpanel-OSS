@@ -93,6 +93,7 @@ test('saving a mailbox password sends a CSRF-verified update to the selected sit
     mailboxes: [{ local: 'hello', quota_mb: 100, vacation: 'Back on Monday.', password: 'replacement password' }],
     forwarders: domain.forwarders,
     catch_all: domain.catch_all,
+    lists: [],
   }))
   expect(fetch).toHaveBeenCalled()
 })
@@ -327,4 +328,55 @@ test('administrator opens queued headers and sends a confirmed single-message de
   root.button('Delete queued message').click()
   await vi.waitFor(() => expect(change).toEqual([{ token, operation: 'delete' }]))
   await vi.waitFor(() => expect(root.content).toContain('The mail queue is empty.'))
+})
+
+test('a client can invite a list member and see permanent refusals after approval', async () => {
+  const requests: unknown[] = []
+  const listApi = '/api/client/mail/7/lists/news'
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const { pathname } = new URL(request.url)
+    if (pathname === '/api/client/mail') {
+      return Response.json({ enabled: true, host: 'mail.example.org', domains: [{
+        ...domain, lists: ['news'], published_lists: ['news'],
+      }] })
+    }
+    if (pathname === listApi) return Response.json({
+      members: [{ address: 'member@example.org', confirmed: true }],
+      posts: requests.length < 2 ? [{ queue_id: 'ABCDE1234', subject: 'Community news', state: 'pending' }] : [],
+    })
+    if (pathname === `${listApi}/posts/ABCDE1234` && request.method === 'GET') {
+      return Response.json({ text: 'Review this body.' })
+    }
+    if (pathname === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (request.method === 'POST' && [`${listApi}/members`, `${listApi}/posts/ABCDE1234`].includes(pathname)) {
+      expect(request.headers.get('X-CSRF-Token')).toBe('session-csrf')
+      requests.push(await request.json())
+      return pathname.endsWith('/members')
+        ? new Response(null, { status: 204 })
+        : Response.json({ refused_members: ['refused@example.org'] })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${pathname}`)
+  })
+  const app = renderer.createApp(ClientMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('news@customer.example.net'))
+  const list = root.findAll('select').find((node) => node.content.includes('Select a list'))
+  ;(list?.props['onUpdate:modelValue'] as (value: string) => void)('news')
+  await vi.waitFor(() => expect(root.content).toContain('member@example.org'))
+  const member = root.findAll('input').find((node) => node.props.type === 'email' && node.props.required === '')
+  ;(member?.props['onUpdate:modelValue'] as (value: string) => void)('new@example.org')
+  const form = root.findAll('form').find((node) => node.content.includes('Send invitation'))
+  ;(form?.props.onSubmit as (event: Event) => void)(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(requests).toEqual([{ address: 'new@example.org' }]))
+  await vi.waitFor(() => root.button('Review post').click())
+  await vi.waitFor(() => expect(root.content).toContain('Review this body.'))
+  root.button('Approve and send').click()
+  await vi.waitFor(() => expect(requests).toEqual([{ address: 'new@example.org' }, { action: 'approve' }]))
+  await vi.waitFor(() => expect(root.content).toContain('No posts awaiting moderation.'))
+  expect(root.content).toContain('Postfix permanently refused delivery to refused@example.org.')
 })

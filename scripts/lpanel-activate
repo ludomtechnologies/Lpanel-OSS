@@ -72,10 +72,18 @@ mail_release_compatible() {
   fi
   if [[ -f "$source/packaging/mail-filters-v1" && ! -f "$target/packaging/mail-filters-v1" ]]; then
     if [[ -e "$published" || -L "$published" ]]; then
-      mail_filters_empty published "$published" || return 1
+      mail_config_feature_empty published "$published" filters || return 1
     fi
-    mail_filters_empty live "$DB_FILE" || return 1
-    if [[ -n "$backup" ]]; then mail_filters_empty backup "$backup" || return 1; fi
+    mail_config_feature_empty live "$DB_FILE" filters || return 1
+    if [[ -n "$backup" ]]; then mail_config_feature_empty backup "$backup" filters || return 1; fi
+  fi
+  if [[ -f "$source/packaging/mail-lists-split-v1" && ! -f "$target/packaging/mail-lists-split-v1" ]]; then
+    [[ ! -e "$AGENT_STATE/transactions/mail.json" && ! -L "$AGENT_STATE/transactions/mail.json" ]] || return 1
+    if [[ -e "$published" || -L "$published" ]]; then
+      mail_config_feature_empty published "$published" lists || return 1
+    fi
+    mail_config_feature_empty live "$DB_FILE" lists || return 1
+    if [[ -n "$backup" ]]; then mail_config_feature_empty backup "$backup" lists || return 1; fi
   fi
   if [[ -f "$target/$capability" && $RESTORE_DB -eq 0 ]]; then return 0; fi
   if [[ ! -f "$source/$capability" && ! -f "$target/$capability" && ! -e "$published" && ! -L "$published" ]]; then return 0; fi
@@ -99,31 +107,33 @@ PY
   if [[ -n "$backup" ]]; then mail_db_empty backup "$backup" || return 1; fi
 }
 
-mail_filters_empty() {
-  local kind="$1" path="$2"
+mail_config_feature_empty() {
+  local kind="$1" path="$2" feature="$3"
   local -a mail_python=(/usr/bin/python3 -I -)
   if [[ "$kind" == live ]]; then mail_python=(as_service_user "${mail_python[@]}"); fi
-  "${mail_python[@]}" "$kind" "$path" <<'PYFILTERS'
+  "${mail_python[@]}" "$kind" "$path" "$feature" <<'PYFILTERS'
 import json
 from pathlib import Path
 import sqlite3
 import sys
 
-kind, filename = sys.argv[1:]
+kind, filename, feature = sys.argv[1:]
 path = Path(filename)
 
-def has_filters(config):
+def uses_feature(config):
+    if feature == "lists":
+        return "lists" in config or "split_delivery" in config
     # Older agents reject the field even if an external tool stored it empty.
     return any("filters" in mailbox for mailbox in config.get("mailboxes", []))
 
 if kind == "published":
     state = json.loads(path.read_text())
-    sys.exit(any(has_filters(entry["settings"]) for entry in state.values()))
+    sys.exit(any(uses_feature(entry["settings"]) for entry in state.values()))
 if path.exists():
     with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_settings'").fetchone():
             sys.exit(any(
-                has_filters(json.loads(config))
+                uses_feature(json.loads(config))
                 for row in db.execute("SELECT config, applied_config FROM mail_settings")
                 for config in row
             ))
@@ -728,7 +738,10 @@ api_guard_loaded() {
 }
 
 hold_api() {
-  local directory="${API_SWITCH_GUARD%/*}" temporary activity
+  local directory="${API_SWITCH_GUARD%/*}" temporary activity intake_lock
+  # Postfix's list intake also writes SQLite. Drain it before taking the
+  # backup and hold the directory lock until the release switch exits.
+  exec {intake_lock}<"$ETC" && flock -x -w 5 "$intake_lock" || return 1
   mkdir -p -- "$directory" || return 1
   [[ ! -L "$directory" && "$(stat -c %u -- "$directory")" == "$EUID" ]] || return 1
   temporary="$(mktemp "$directory/.lpanel-db-rollback.XXXXXX")" || return 1
@@ -1339,7 +1352,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
   fi
   if [[ "$ROLE" == panel ]]; then
     mail_release_compatible "$old" "$new" ||
-      die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters"
+      die "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
@@ -1642,7 +1655,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     fi
     hold_api || { rollback_now; return 1; }
     if ! mail_release_compatible "$old" "$new" "$rollback_backup"; then
-      log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters"
+      log "release switch would detach hosted mail from its database or abandon SMTP policy or mailbox filters, mailing lists, or split delivery"
       rollback_now
       return 1
     fi

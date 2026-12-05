@@ -1796,6 +1796,11 @@ rm "$new/packaging/mail-spam-policy-v1"
 cp "$ROOT/packaging/mail-publication-v1" "$old/packaging/"
 cp "$ROOT/packaging/mail-publication-v1" "$new/packaging/"
 cp "$ROOT/packaging/mail-filters-v1" "$new/packaging/"
+cp "$ROOT/packaging/mail-lists-split-v1" "$new/packaging/"
+printf '%s\n' '{"example.test":{"settings":{"mailboxes":[],"forwarders":[],"catch_all":null,"split_delivery":"secondary.example.test"}}}' >"$state/mail.json"
+if activate "$old" >"$test_root/split-published-output" 2>&1; then exit 1; fi
+grep -Fq 'mailing lists, or split delivery' "$test_root/split-published-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
 printf '%s\n' '{"example.test":{"settings":{"mailboxes":[{"filters":[{}]}],"forwarders":[],"catch_all":null}}}' >"$state/mail.json"
 if activate "$old" >"$test_root/filters-published-output" 2>&1; then exit 1; fi
 grep -Fq 'abandon SMTP policy or mailbox filters' "$test_root/filters-published-output"
@@ -1817,13 +1822,23 @@ import sqlite3
 import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE mail_settings SET config = ?", ('{"lists":[{"local":"news"}]}',))
+PY
+if activate "$old" >"$test_root/lists-draft-output" 2>&1; then exit 1; fi
+grep -Fq 'mailing lists, or split delivery' "$test_root/lists-draft-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
     db.execute("DROP TABLE mail_settings")
 PY
 activate "$old"
 [[ "$(readlink "$prefix/current")" == "$old" ]]
 activate "$new"
 [[ "$(readlink "$prefix/current")" == "$new" ]]
-rm "$state/mail.json" "$new/packaging/mail-filters-v1" \
+rm "$state/mail.json" "$new/packaging/mail-filters-v1" "$new/packaging/mail-lists-split-v1" \
   "$old/packaging/mail-publication-v1" "$new/packaging/mail-publication-v1"
 
 # A healthy Unix socket is insufficient when nginx returns 502.
