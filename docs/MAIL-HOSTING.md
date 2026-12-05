@@ -24,6 +24,10 @@ Use these steps on a dedicated panel host with the installer-managed Postfix con
    Add this systemd drop-in to the active Postfix service. On systems with a `postfix@-.service` instance, add it to that instance. Otherwise use `postfix.service`.
 
    ```ini
+   [Unit]
+   Requires=lpanel-smtp-policy-recovery.service
+   After=lpanel-smtp-policy-recovery.service
+
    [Service]
    ExecStartPre=+/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py
    ```
@@ -65,3 +69,11 @@ Removing a mailbox deletes its stored messages after the change commits. Adminis
 Back up the panel database and `/var/vmail` together. Keep the associated privileged mail state at `/var/lib/lpanel-agent/mail.json` when backing up or restoring a server. It holds the published configuration revision and any interrupted mailbox cleanup.
 
 If upgrading a preview installation with flat or numeric account directories, schedule a maintenance window and back up the mail volume before switching layouts. Prepare an enforced project for each account on the new volume using the account's reserved numeric UID as the project ID. Set both hard limits as above, enable project inheritance on `/var/vmail/<account>`, and give `lpanel-vmail` ownership and mode `0700` on that directory. Restore active mailbox trees under their account directories as `lpanel-vmail` so the restored files inherit the project and count against its limits. Match mailbox IDs to accounts using the backed-up mail state. Keep the old trees in the backup and publish a mail settings change to regenerate Dovecot's mailbox paths before reopening mail traffic.
+
+## SMTP spam policy
+
+For installations that already use hosted mail, install the current recovery hook and add the dependencies from step 3 to the active Postfix unit. Run `systemctl daemon-reload` before saving an SMTP policy. The agent validates candidate files in a private mount namespace before installing them. It updates persistent service enablement, reloads the policy and requires a reply from a marked message submitted to Postfix on `127.0.0.1:25`. The reserved probe recipient uses an agent-owned virtual domain, a discard transport, and a private per-policy credential. With rate limiting enabled, the probe confirms both a Redis charge and exhaustion of its dedicated bucket. The recovery unit restores an interrupted change before Postfix or Rspamd starts. The agent verifies the restored policy once SMTP is available.
+
+Tenant mail changes atomically replace the account map. Rspamd watches the map and the agent verifies the new generation through Postfix without restarting the scanner. Hosted mail does not configure SMTP AUTH, so the panel does not accept mailbox sender allow lists. Junk filtering can still use the scanner's score and the mailbox's sender block list.
+
+Before rolling back to a release without SMTP policy support, select **Reset SMTP policy** and wait for it to apply. The reset removes the managed SMTP restrictions, disables the scanner and its Redis service at boot, and records a receipt for that specific reset. The downgrade also requires clearing mailbox spam settings.

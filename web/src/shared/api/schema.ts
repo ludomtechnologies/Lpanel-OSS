@@ -796,6 +796,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/mail/spam-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Spam Policy */
+        put: operations["set_spam_policy_api_admin_mail_spam_policy_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/me": {
         parameters: {
             query?: never;
@@ -2676,6 +2693,16 @@ export interface components {
             /** Username */
             username: string;
         };
+        /** AdminMailOverview */
+        AdminMailOverview: {
+            /** Domains */
+            domains: components["schemas"]["MailView"][];
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+            spam_policy: components["schemas"]["PolicyView"];
+        };
         /** AdminPlanView */
         AdminPlanView: {
             /** Bandwidth Gb */
@@ -4073,6 +4100,7 @@ export interface components {
             password?: string | null;
             /** Quota Mb */
             quota_mb: number;
+            spam?: components["schemas"]["MailboxSpam"] | null;
             /** Vacation */
             vacation?: string | null;
         };
@@ -4082,8 +4110,20 @@ export interface components {
             local: string;
             /** Quota Mb */
             quota_mb: number;
+            spam?: components["schemas"]["MailboxSpam"] | null;
             /** Vacation */
             vacation?: string | null;
+        };
+        /** MailboxSpam */
+        MailboxSpam: {
+            /** Allow */
+            allow: string[];
+            /** Block */
+            block: string[];
+            /** Move To Junk */
+            move_to_junk: boolean;
+            /** Threshold */
+            threshold: number;
         };
         /** MailEdit */
         MailEdit: {
@@ -4664,6 +4704,27 @@ export interface components {
             /** Sort Order */
             sort_order?: number;
         };
+        /** PolicyEdit */
+        PolicyEdit: {
+            policy: components["schemas"]["SpamPolicy"];
+            /** Revision */
+            revision: number;
+        };
+        /** PolicyView */
+        PolicyView: {
+            /** Applied Enabled */
+            applied_enabled: boolean;
+            /** Error */
+            error?: string | null;
+            policy: components["schemas"]["SpamPolicy"];
+            /** Revision */
+            revision: number;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "applied" | "pending" | "failed";
+        };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
             /** Bandwidth Gb */
@@ -5207,6 +5268,33 @@ export interface components {
             ssl_job?: components["schemas"]["ClientSslJob"] | null;
             /** Ssl Pending */
             readonly ssl_pending: boolean;
+        };
+        /** SpamPolicy */
+        SpamPolicy: {
+            /** Account Rate */
+            account_rate?: number | null;
+            /**
+             * Check Recipient
+             * @default false
+             */
+            check_recipient?: boolean;
+            /**
+             * Check Sender
+             * @default false
+             */
+            check_sender?: boolean;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled?: boolean;
+            /** Rbls */
+            rbls?: string[];
+            /**
+             * Require Helo
+             * @default false
+             */
+            require_helo?: boolean;
         };
         /** SystemHealth */
         SystemHealth: {
@@ -6906,7 +6994,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MailOverview"];
+                    "application/json": components["schemas"]["AdminMailOverview"];
                 };
             };
         };
@@ -7035,6 +7123,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_spam_policy_api_admin_mail_spam_policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyView"];
                 };
             };
             /** @description Validation Error */

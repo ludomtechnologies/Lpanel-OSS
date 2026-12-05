@@ -18,7 +18,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import auth, client_budgets, mail
+from lpanel.services import auth, client_budgets, mail, mail_spam
 
 client_router = APIRouter(prefix="/mail")
 admin_router = APIRouter(prefix="/mail")
@@ -41,14 +41,31 @@ def client_domains(request: Request, user: Client, db: Db) -> MailOverview:
     )
 
 
+class AdminMailOverview(MailOverview):
+    spam_policy: mail_spam.PolicyView
+
+
 @admin_router.get("")
-def admin_domains(request: Request, db: Db) -> MailOverview:
+def admin_domains(request: Request, db: Db) -> AdminMailOverview:
     settings = get_settings(request)
-    return MailOverview(
+    return AdminMailOverview(
+        spam_policy=mail_spam.view(db),
         enabled=settings.mail_hosting,
         host=settings.mail_host,
         domains=mail.list_domains(db),
     )
+
+
+@admin_router.put("/spam-policy", status_code=202)
+def set_spam_policy(
+    data: mail_spam.PolicyEdit, request: Request, user: Admin, db: Db
+) -> mail_spam.PolicyView:
+    if not get_settings(request).mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    try:
+        return mail_spam.save(db, data, user.id, client_ip(request))
+    except mail.MailConflict as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 def require_confirmation(value: object) -> Literal[True]:

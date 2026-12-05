@@ -1,9 +1,9 @@
 //! A single durable decision for Postfix routing and Dovecot users/credentials.
 use super::*;
 use crate::mail::{
-    DOVEADM, DOVECOT, PASSWD, POSTFIX, ROUTE_BASES, SERVICE_TIMEOUT, STATE, SYSTEMCTL, USERDB,
-    active_routes, is_route_generation, read_probe_file, valid_routes, verify_mail_map,
-    verify_routes, verify_users,
+    DOVEADM, DOVECOT, PASSWD, POSTFIX, ROUTE_BASES, SERVICE_TIMEOUT, SPAM_ACCOUNTS, STATE,
+    SYSTEMCTL, USERDB, active_routes, is_route_generation, read_probe_file, reload_spam_accounts,
+    valid_routes, verify_mail_map, verify_routes, verify_users,
 };
 
 pub(super) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
@@ -28,6 +28,8 @@ struct MailJournal {
     backups: Vec<Backup>,
     revoke: Vec<String>,
     dovecot_changed: bool,
+    #[serde(default)]
+    accounts_changed: bool,
     routes_changed: bool,
     previous_routes: Option<[String; 3]>,
     next_routes: [String; 3],
@@ -50,7 +52,7 @@ impl MailJournal {
                 || backup.symlink().is_some()
                 || !(matches!(
                     target.to_str(),
-                    Some(STATE | PASSWD | USERDB | DOVECOT | POSTFIX)
+                    Some(STATE | PASSWD | USERDB | DOVECOT | POSTFIX | SPAM_ACCOUNTS)
                 ) || journal
                     .next_routes
                     .iter()
@@ -117,7 +119,7 @@ fn file_error(action: &'static str, path: &Path, source: io::Error) -> ConfigErr
     }
 }
 
-fn staged(path: &Path, kind: &str) -> PathBuf {
+pub(super) fn staged(path: &Path, kind: &str) -> PathBuf {
     let mut name = OsString::from(".lpanel-mail-");
     name.push(kind);
     name.push("-");
@@ -125,7 +127,7 @@ fn staged(path: &Path, kind: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write_candidate(
+pub(super) fn write_candidate(
     fs: &FsRoot,
     file: &StagedFile,
     kind: &str,
@@ -140,12 +142,12 @@ fn write_candidate(
         .map_err(|source| file_error("stage mail file", &path, source))
 }
 
-fn publish(fs: &FsRoot, backup: &Backup, kind: &str) -> Result<(), ConfigError> {
+pub(super) fn publish(fs: &FsRoot, backup: &Backup, kind: &str) -> Result<(), ConfigError> {
     fs.publish_staged(&staged(backup.path(), kind), backup)
         .map_err(|source| file_error("publish mail file", backup.path(), source))
 }
 
-fn is_staged(fs: &FsRoot, target: &Path, kind: &str) -> Result<bool, ConfigError> {
+pub(super) fn is_staged(fs: &FsRoot, target: &Path, kind: &str) -> Result<bool, ConfigError> {
     let path = staged(target, kind);
     fs.path_exists(&path)
         .map_err(|source| file_error("locate mail candidate", &path, source))
@@ -316,6 +318,9 @@ async fn recover(
     });
     let mut failures = Vec::new();
     if let Some(runner) = runner {
+        if files.is_ok() && routes.is_ok() && journal.accounts_changed {
+            failures.extend(reload_spam_accounts(fs, runner, deadline).await.err());
+        }
         if files.is_ok() && journal.dovecot_changed {
             let result = async {
                 reload_dovecot(runner, deadline).await?;
@@ -643,6 +648,7 @@ impl ConfigTxn {
             dovecot_changed: [DOVECOT, USERDB, PASSWD]
                 .iter()
                 .any(|name| changed.contains(Path::new(name))),
+            accounts_changed: changed.contains(Path::new(SPAM_ACCOUNTS)),
             routes_changed: changed.contains(Path::new(POSTFIX))
                 || next_routes
                     .iter()
@@ -671,6 +677,20 @@ impl ConfigTxn {
             write_candidate(fs, file(PASSWD)?, "bootstrap", bootstrap.as_bytes())?;
             write_candidate(fs, file(USERDB)?, "union", union.as_bytes())?;
             validate_candidates(fs, runner, &journal.next_routes, deadline).await?;
+            for file in self.files.iter().filter(|file| {
+                file.path.starts_with("/etc/dovecot/lpanel-sieve") && file.content.is_some()
+            }) {
+                let command = Command::new("/usr/bin/sievec", SERVICE_TIMEOUT)
+                    .args([
+                        "-c".into(),
+                        staged(Path::new(DOVECOT), "validation").into_os_string(),
+                        "-d".into(),
+                        staged(&file.path, "next").into_os_string(),
+                        "-".into(),
+                    ])
+                    .clear_environment();
+                run_before_deadline(runner, &command, "validate mailbox Sieve", deadline).await?;
+            }
 
             check_deadline(deadline)?;
             journal.phase = MailPhase::Publishing;
@@ -708,6 +728,10 @@ impl ConfigTxn {
             }
             if prepare_users || changed.contains(Path::new(PASSWD)) && !users_removed {
                 verify_users(fs, runner, deadline).await?;
+            }
+            if journal.accounts_changed {
+                publish(fs, journal.backup(SPAM_ACCOUNTS)?, "next")?;
+                reload_spam_accounts(fs, runner, deadline).await?;
             }
             if journal.routes_changed {
                 // Postfix workers already using the old config keep its

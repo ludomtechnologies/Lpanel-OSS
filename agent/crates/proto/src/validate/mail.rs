@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, env, path::Path};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use super::{domain_with_env, invalid, is_hex_id, normalize_domain, username_at};
+use super::{domain_with_env, empty_params, invalid, is_hex_id, normalize_domain, username_at};
 use crate::ResponseError;
 
 const MAX_ENTRIES: usize = 20;
@@ -17,6 +17,86 @@ pub struct Mailbox {
     pub password_hash: String,
     pub quota_mb: u32,
     pub vacation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spam: Option<MailboxSpam>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxSpam {
+    pub threshold: u8,
+    pub move_to_junk: bool,
+    pub allow: Vec<String>,
+    pub block: Vec<String>,
+}
+
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpamPolicy {
+    pub enabled: bool,
+    pub require_helo: bool,
+    pub check_sender: bool,
+    pub check_recipient: bool,
+    pub rbls: Vec<String>,
+    pub account_rate: Option<u32>,
+}
+
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpamPolicyRevision {
+    pub revision: u64,
+    pub policy: SpamPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_id: Option<String>,
+}
+
+pub fn spam_status_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "mail.spam_status takes no parameters")
+}
+
+pub fn spam_policy_params(
+    params: &Map<String, Value>,
+) -> Result<SpamPolicyRevision, ResponseError> {
+    let mut input: SpamPolicyRevision = decode(params)?;
+    if (input.policy == SpamPolicy::default()) != input.reset_id.is_some()
+        || input.reset_id.as_deref().is_some_and(|id| !is_hex_id(id))
+    {
+        return Err(invalid("SMTP policy resets require a unique reset ID"));
+    }
+    let policy = &mut input.policy;
+    if input.revision == 0
+        || policy.rbls.len() > 16
+        || policy
+            .account_rate
+            .is_some_and(|rate| !(1..=60_000).contains(&rate))
+        || !policy.enabled && policy.account_rate.is_some()
+    {
+        return Err(invalid("invalid SMTP policy limits"));
+    }
+    let mut seen = BTreeSet::new();
+    for name in &mut policy.rbls {
+        *name = normalize_domain(name)?;
+        if !seen.insert(name.clone()) {
+            return Err(invalid("duplicate DNS blocklist"));
+        }
+    }
+    Ok(input)
+}
+
+impl MailboxSpam {
+    fn validate(&mut self) -> Result<(), ResponseError> {
+        if !(1..=100).contains(&self.threshold) || self.allow.len() > 5 || self.block.len() > 5 {
+            return Err(invalid("invalid mailbox spam threshold or list length"));
+        }
+        let mut seen = BTreeSet::new();
+        for address in self.allow.iter_mut().chain(&mut self.block) {
+            *address = destination(address)?.to_ascii_lowercase();
+            if !seen.insert(address.clone()) {
+                return Err(invalid("a spam sender can appear only once"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -55,6 +135,8 @@ pub struct MailUsage {
     pub local: String,
 }
 
+pub const SMTP_PROBE_DOMAIN: &str = "lpanel-smtp-probe.invalid";
+
 pub fn mail_apply_params(
     params: &Map<String, Value>,
     passwd: &Path,
@@ -64,6 +146,9 @@ pub fn mail_apply_params(
     username_at(&input.user, passwd)?;
     input.domain = normalize_domain(&input.domain)?;
     if !input.is_empty() {
+        if input.domain == SMTP_PROBE_DOMAIN {
+            return Err(invalid("domain is reserved for SMTP policy verification"));
+        }
         domain_with_env(&input.domain, &read_env)?;
         for key in ["LPANEL_SMTP_FROM", "LPANEL_ADMIN_EMAIL"] {
             if let Ok(value) = read_env(key)
@@ -86,7 +171,7 @@ pub fn mail_apply_params(
 
     let mut names = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for mailbox in &input.mailboxes {
+    for mailbox in &mut input.mailboxes {
         local_part(&mailbox.local, false)?;
         if mailbox.local.len() + 1 + input.domain.len() > 254 {
             return Err(invalid("mailbox address is too long"));
@@ -100,6 +185,14 @@ pub fn mail_apply_params(
         if !argon2id_hash(&mailbox.password_hash) || !(1..=MAX_QUOTA_MB).contains(&mailbox.quota_mb)
         {
             return Err(invalid("invalid mailbox password hash or quota"));
+        }
+        if let Some(spam) = &mut mailbox.spam {
+            if !spam.allow.is_empty() {
+                return Err(invalid(
+                    "sender allow lists require trusted SMTP AUTH, which hosted mail does not configure",
+                ));
+            }
+            spam.validate()?;
         }
         if let Some(message) = &mailbox.vacation
             && (message.trim().is_empty()
@@ -238,6 +331,35 @@ mod tests {
             "forwarders": [{"local": "support", "destination": "hello@customer.example"}],
             "catch_all": "Archive+tag@bücher.example"
         }).as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn spam_policy_and_mailbox_rules_reject_untrusted_config_tokens() {
+        let policy = |rbls| {
+            json!({
+                "revision": 1,
+                "policy": { "enabled": true, "require_helo": true, "check_sender": true,
+                    "check_recipient": true, "rbls": rbls, "account_rate": 60 },
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        assert!(spam_policy_params(&policy(json!(["zen.spamhaus.org"]))).is_ok());
+        assert!(spam_policy_params(&policy(json!(["list.test, permit"]))).is_err());
+        assert!(spam_policy_params(&policy(json!(["list.test", "LIST.TEST"]))).is_err());
+        let passwd = tempfile::NamedTempFile::new().unwrap();
+        let mut request = params();
+        request["mailboxes"][0]["spam"] = json!({
+            "threshold": 6, "move_to_junk": true,
+            "allow": ["person@example.org"], "block": ["person@example.org"]
+        });
+        assert!(mail_apply_params(&request, passwd.path(), env).is_err());
+        request["mailboxes"][0]["spam"]["allow"] = json!([]);
+        request["mailboxes"][0]["spam"]["block"] = json!(["bad\"@example.org"]);
+        assert!(mail_apply_params(&request, passwd.path(), env).is_err());
+        request["mailboxes"][0]["spam"]["block"] = json!(["other@example.org"]);
+        assert!(mail_apply_params(&request, passwd.path(), env).is_ok());
     }
 
     #[test]

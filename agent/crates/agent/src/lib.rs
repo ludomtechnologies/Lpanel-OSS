@@ -225,7 +225,9 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
-        "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
+        "php.install" | "php.remove" | "php.enable_source" | "mail.configure_spam" => {
+            php_versions::PACKAGE_TIMEOUT
+        }
         "system.rebuild"
             if request
                 .params

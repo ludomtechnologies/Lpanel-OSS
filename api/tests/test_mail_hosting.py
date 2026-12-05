@@ -573,3 +573,158 @@ def test_plan_quota_and_confirmed_account_cleanup(client_app: FastAPI) -> None:
         assert db.scalar(
             select(AuditLog).where(AuditLog.action == "mail.clear_account")
         )
+
+
+def test_spam_policy_is_admin_only_and_recovers_committed_agent_revision(
+    client_app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from lpanel.services import mail_spam
+
+    path = f"{ADMIN_MAIL}/spam-policy"
+    admin = TestClient(client_app, base_url=ADMIN_ORIGIN, headers=headers("admin"))
+    data = {
+        "revision": 0,
+        "policy": {
+            "enabled": True,
+            "require_helo": True,
+            "check_sender": True,
+            "check_recipient": True,
+            "rbls": ["ZEN.Spamhaus.org"],
+            "account_rate": 120,
+        },
+    }
+    wrong_host = TestClient(client_app, base_url=ORIGIN, headers=headers("admin"))
+    assert wrong_host.put(path, json=data).status_code == 403
+    assert admin.put(path, json=data, headers=headers("bob")).status_code == 401
+    no_csrf = headers("admin")
+    del no_csrf[CSRF_HEADER]
+    assert (
+        TestClient(client_app, base_url=ADMIN_ORIGIN, headers=no_csrf)
+        .put(path, json=data)
+        .status_code
+        == 403
+    )
+    assert (
+        admin.put(
+            path, json={"revision": 0, "policy": {"rbls": ["list.test, permit"]}}
+        ).status_code
+        == 422
+    )
+    queued = admin.put(path, json=data)
+    assert queued.status_code == 202, queued.text
+    assert queued.json()["state"] == "pending"
+    assert queued.json()["policy"]["rbls"] == ["zen.spamhaus.org"]
+    assert admin.put(path, json=data).status_code == 409
+
+    engine = client_app.state.db
+
+    async def publish() -> None:
+        async with fake_agent.serve():
+            job = jobs.claim_next_job(engine, include_kind=mail_spam.CONFIGURE)
+            assert job is not None
+            agent = AgentClient(fake_agent.socket_path)
+            fake_agent.queue_result({"revision": 1})
+            result = await mail_spam.configure_spam(agent, job)
+            assert result.error is None
+            assert fake_agent.calls[-1]["op"] == "mail.configure_spam"
+            fake_agent.queue_result({"revision": 1})
+            recovered = await mail_spam.recover(agent, job)
+            assert recovered is not None and recovered.error is None
+            jobs.finish_job(engine, job.id, recovered)
+
+    asyncio.run(publish())
+    assert admin.get(ADMIN_MAIL).json()["spam_policy"]["applied_enabled"] is True
+    assert admin.get(ADMIN_MAIL).json()["spam_policy"]["state"] == "applied"
+    with Session(engine) as db:
+        assert any(
+            row.details.get("action") == mail_spam.CONFIGURE
+            for row in db.scalars(select(AuditLog))
+        )
+
+    reset = {"revision": 1, "policy": {}}
+    queued_reset = admin.put(path, json=reset)
+    assert queued_reset.status_code == 202
+    assert queued_reset.json()["applied_enabled"] is True
+    assert admin.put(path, json=reset).status_code == 409
+
+    async def recover_reset() -> None:
+        async with fake_agent.serve():
+            job = jobs.claim_next_job(engine, include_kind=mail_spam.CONFIGURE)
+            assert job is not None
+            agent = AgentClient(fake_agent.socket_path)
+            # A successful transport reply for the request revision does not
+            # confirm that the privileged policy has actually been cleared.
+            fake_agent.queue_result({"revision": 2})
+            result = await mail_spam.configure_spam(agent, job)
+            assert result.error is not None and result.reconcile
+            reset_id = mail_spam.PolicyJob.model_validate(job.params).reset_id
+            assert reset_id is not None
+            for reply in (
+                {"revision": 0},
+                {"revision": 2, "reset": True, "reset_id": "0" * 32},
+            ):
+                fake_agent.queue_result(reply)
+                interrupted = await mail_spam.recover(agent, job)
+                assert interrupted is not None and interrupted.error is not None
+            fake_agent.queue_result(
+                {"revision": 2, "reset": True, "reset_id": reset_id}
+            )
+            recovered = await mail_spam.recover(agent, job)
+            assert recovered is not None and recovered.error is None
+            jobs.finish_job(engine, job.id, recovered)
+
+    asyncio.run(recover_reset())
+    policy = admin.get(ADMIN_MAIL).json()["spam_policy"]
+    assert policy["revision"] == 2
+    assert policy["state"] == "applied"
+    assert policy["applied_enabled"] is False
+    assert admin.put(path, json={"revision": 2, "policy": {}}).json() == policy
+    assert admin.put(path, json=data).status_code == 409
+
+
+def test_mailbox_spam_settings_are_scoped_and_validate_senders(
+    client_app: FastAPI,
+) -> None:
+    authorize(client_app)
+    bob = TestClient(client_app, base_url=ORIGIN, headers=headers("bob"))
+    alice = TestClient(client_app, base_url=ORIGIN, headers=headers("alice"))
+    invalid = configuration()
+    invalid["mailboxes"] = [
+        {
+            "local": "support",
+            "password": PASSWORD,
+            "quota_mb": 100,
+            "spam": {
+                "threshold": 7,
+                "move_to_junk": True,
+                "allow": ["trusted@example.net"],
+                "block": ["TRUSTED@example.net"],
+            },
+        }
+    ]
+    assert bob.put(f"{MAIL}/2", json=invalid).status_code == 422
+    data = configuration()
+    data["mailboxes"] = [
+        {
+            "local": "support",
+            "password": PASSWORD,
+            "quota_mb": 100,
+            "spam": {
+                "threshold": 7,
+                "move_to_junk": True,
+                "allow": ["Trusted@example.net"],
+                "block": ["unknown@example.net"],
+            },
+        }
+    ]
+    refused = bob.put(f"{MAIL}/2", json=data)
+    assert refused.status_code == 422
+    assert "Sender allow lists require SMTP AUTH" in refused.text
+    data["mailboxes"][0]["spam"]["allow"] = []
+    assert alice.put(f"{MAIL}/2", json=data).status_code == 404
+    assert alice.get(MAIL).json()["domains"] == []
+    saved = bob.put(f"{MAIL}/2", json=data)
+    assert saved.status_code == 202, saved.text
+    mailbox = saved.json()["mailboxes"][0]
+    assert mailbox["spam"]["allow"] == []
+    assert mailbox["spam"]["block"] == ["unknown@example.net"]

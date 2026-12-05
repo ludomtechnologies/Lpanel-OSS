@@ -1586,6 +1586,71 @@ grep -Fq 'release switch would detach hosted mail from its database' "$test_root
 [[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
 rm "$state/mail.json" "$new/packaging/mail-publication-v1"
 
+# Releases without R4.2 cannot take over a published SMTP policy.
+cp "$ROOT/packaging/mail-spam-policy-v1" "$new/packaging/"
+printf '%s\n' '{"revision":1,"policy":{"enabled":true}}' >"$state/spam-policy.json"
+if activate "$old" >"$test_root/spam-downgrade-output" 2>&1; then exit 1; fi
+grep -Fq 'abandon SMTP policy' "$test_root/spam-downgrade-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+rm "$state/spam-policy.json"
+
+set_spam_history() {
+  python3 - "$db" "$@" <<'PY'
+import json
+import sqlite3
+import sys
+
+path, status, applied, restrictions = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, kind TEXT, status TEXT);
+        CREATE TABLE IF NOT EXISTS mail_spam_settings (
+            id INTEGER PRIMARY KEY, revision INTEGER, applied_revision INTEGER,
+            applied_enabled INTEGER, policy TEXT, job_id INTEGER
+        );
+    """)
+    db.execute("INSERT OR REPLACE INTO jobs VALUES (1, 'mail.configure_spam', ?)", (status,))
+    policy = dict(enabled=False, require_helo=restrictions == "yes", check_sender=False,
+                  check_recipient=False, rbls=[], account_rate=None)
+    db.execute("INSERT OR REPLACE INTO mail_spam_settings VALUES (1, 1, ?, 0, ?, 1)",
+               (int(applied), json.dumps(policy)))
+PY
+}
+
+# An interrupted reset cannot authorize a downgrade even when the policy file
+# is absent and database history would otherwise permit rollback.
+set_spam_history ok 1 no
+mkdir -p "$state/transactions"
+printf '%s\n' '{"phase":"applying"}' >"$state/transactions/smtp-policy.json"
+if activate "$old" >"$test_root/spam-journal-output" 2>&1; then exit 1; fi
+grep -Fq "configuration recovery is pending: $state/transactions/smtp-policy.json" "$test_root/spam-journal-output"
+rm "$state/transactions/smtp-policy.json"
+
+set_spam_history queued 0 yes
+if activate "$old" >"$test_root/spam-pending-output" 2>&1; then exit 1; fi
+grep -Fq 'abandon SMTP policy' "$test_root/spam-pending-output"
+set_spam_history ok 1 yes
+if activate "$old" >"$test_root/spam-active-output" 2>&1; then exit 1; fi
+grep -Fq 'abandon SMTP policy' "$test_root/spam-active-output"
+set_spam_history failed 0 yes
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$old" ]]
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$new" ]]
+set_spam_history ok 1 no
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$old" ]]
+update --rollback --restore-db
+[[ "$(readlink "$prefix/current")" == "$new" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("DROP TABLE mail_spam_settings; DROP TABLE jobs;")
+PY
+rm "$new/packaging/mail-spam-policy-v1"
+
 # A healthy Unix socket is insufficient when nginx returns 502.
 printf '1.2.3\n' >"$test_root/api-writes-on-start"
 printf '1.2.3\n' >"$test_root/fail-proxy"

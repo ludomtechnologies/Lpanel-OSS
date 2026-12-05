@@ -430,6 +430,17 @@ class MailSettings(Base):
     job_id: Mapped[int]
 
 
+class MailSpamSettings(Base):
+    __tablename__ = "mail_spam_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    revision: Mapped[int]
+    applied_revision: Mapped[int]
+    applied_enabled: Mapped[bool]
+    policy: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    job_id: Mapped[int]
+
+
 class SiteName(Base):
     __tablename__ = "site_names"
     __table_args__ = (

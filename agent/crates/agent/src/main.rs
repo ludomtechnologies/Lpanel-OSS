@@ -160,6 +160,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::config_txn::recover_mail_on_start(&fs).await?;
             return Ok(());
         }
+        Some(action) if action == "recover-smtp-policy-on-start" => {
+            let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+            lpanel_agent::config_txn::recover_smtp_policy_on_start(
+                &fs,
+                &lpanel_agent::command::RealRunner,
+            )
+            .await?;
+            lpanel_agent::config_txn::recover_mail_on_start(&fs).await?;
+            return Ok(());
+        }
         Some(action) if action == "backup-worker" => {
             let mut args = env::args().skip(2);
             let action = args

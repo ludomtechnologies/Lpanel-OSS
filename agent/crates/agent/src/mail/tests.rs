@@ -34,6 +34,7 @@ fn settings() -> MailDomain {
             id: ID.into(),
             password_hash: "hashed-fixture".into(),
             quota_mb: 500,
+            spam: None,
             vacation: Some("Away this week.\n.\n.;".into()),
         }],
         forwarders: vec![Forwarder {
@@ -93,6 +94,7 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     mynetworks = 127.0.0.0/8, [::1]/128
     smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
     smtpd_reject_unlisted_recipient = yes
+    message_drop_headers = bcc, content-length, resent-bcc, return-path, x-lpanel-spam-score, x-lpanel-authenticated-sender
     smtpd_tls_security_level = may
     recipient_delimiter = +
     virtual_mailbox_domains = proxy:texthash:/etc/postfix/lpanel-domains.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -103,7 +105,7 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     # END LPANEL MAIL HOSTING
     ");
     assert_eq!(
-        render::vacation(mail.mailboxes[0].vacation.as_deref().unwrap()).unwrap(),
+        render::sieve(&mail.mailboxes[0]).unwrap().unwrap(),
         "require \"vacation\";\nvacation :days 7 :subject \"Automatic reply\" text:\nAway this week.\n..\n..;\n.\n;\n"
     );
 }
@@ -127,6 +129,7 @@ struct MailRunner {
     fail_revocation: AtomicBool,
     stale_userdb: AtomicBool,
     missing_guard: AtomicBool,
+    stale_spam_accounts: AtomicBool,
     verified_addresses: Mutex<BTreeSet<String>>,
 }
 
@@ -227,13 +230,43 @@ impl CommandRunner for MailRunner {
                     assert!(journal.contains("\"phase\":\"staging\""));
                     i32::from(self.fail_validation.swap(false, Ordering::Relaxed))
                 }
+                ("/usr/bin/sievec", "-c") => {
+                    assert_eq!(command.args[2], "-d");
+                    assert!(self.local(command.args[3].to_str().unwrap()).is_file());
+                    0
+                }
                 (SYSTEMCTL, "is-active") => 0,
                 (SYSTEMCTL, "show") => {
-                    assert_eq!(command.args[1], "--property=ExecStartPre");
-                    if !self.missing_guard.load(Ordering::Relaxed) {
+                    if command.args[1] == "--property=ActiveState" {
+                        assert_eq!(command.args.last().unwrap(), "rspamd.service");
+                        stdout = b"active\n".to_vec();
+                    } else if !self.missing_guard.load(Ordering::Relaxed) {
+                        assert_eq!(command.args[1], "--property=ExecStartPre");
                         stdout = b"{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py ; ignore_errors=no ; }\n".to_vec();
                     }
                     0
+                }
+                ("/usr/sbin/postconf", "-xh") => {
+                    stdout = b"mail.example.net ESMTP Postfix (Lpanel 0123456789abcdef0123456789abcdef)\n".to_vec();
+                    0
+                }
+                ("/usr/sbin/runuser", "-u") if command.args.len() == 10 => {
+                    let map = fs::read_to_string(self.local(SPAM_ACCOUNTS)).unwrap();
+                    assert_eq!(
+                        map.lines()
+                            .last()
+                            .unwrap()
+                            .strip_prefix("_lpanel_generation ")
+                            .unwrap(),
+                        command.args[9].to_str().unwrap()
+                    );
+                    assert_eq!(command.args[7], "probe@lpanel-smtp-probe.invalid");
+                    if self.stale_spam_accounts.swap(false, Ordering::Relaxed) {
+                        assert!(!map.contains("example.net alice"));
+                        1
+                    } else {
+                        0
+                    }
                 }
                 ("/usr/sbin/postfix", "reload") => {
                     assert!(self.local(MAIL_JOURNAL).exists());
@@ -353,6 +386,7 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         fail_revocation: AtomicBool::new(false),
         stale_userdb: AtomicBool::new(false),
         missing_guard: AtomicBool::new(false),
+        stale_spam_accounts: AtomicBool::new(false),
         verified_addresses: Mutex::default(),
     });
     let ops = Operations::new(
@@ -361,6 +395,80 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         RecoveryHealth::default(),
     );
     (temp, ops, runner)
+}
+
+#[tokio::test]
+async fn mailbox_publication_restores_map_and_credentials_when_rspamd_has_the_old_map() {
+    let (_temp, ops, runner) = fixture();
+    let passwd_path = runner.local("/etc/passwd");
+    let mut passwd = fs::read_to_string(&passwd_path).unwrap();
+    let gid = getegid().as_raw().max(1);
+    passwd.push_str(&format!(
+        "_rspamd:x:155:{gid}::/var/lib/rspamd:/usr/sbin/nologin\n"
+    ));
+    fs::write(passwd_path, &passwd).unwrap();
+    fs::create_dir_all(runner.local("/etc/rspamd")).unwrap();
+    fs::write(runner.local("/etc/rspamd/lpanel-enabled"), "").unwrap();
+    fs::write(
+        runner.local(SPAM_POLICY),
+        r#"{"revision":1,"policy":{"enabled":true,"account_rate":10,"require_helo":false,"check_sender":false,"check_recipient":false,"rbls":[]}}"#,
+    ).unwrap();
+    let original = fs::read_to_string(runner.local(POSTFIX)).unwrap();
+    let policy = spam::read_policy(&ops.fs).unwrap().policy;
+    fs::write(
+        runner.local(POSTFIX),
+        spam::postfix_policy(&original, &policy, "0123456789abcdef0123456789abcdef").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        runner.local("/etc/rspamd/rspamd.local.lua"),
+        "local probe_key = 'abcdef0123456789abcdef0123456789'\n",
+    )
+    .unwrap();
+    let map = runner.local(SPAM_ACCOUNTS);
+    let deadline = || Instant::now() + Duration::from_secs(20);
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            deadline(),
+            false,
+            test_storage,
+        ))
+    };
+    apply(settings()).await.unwrap();
+    let previous_map = fs::read(&map).unwrap();
+    let previous_state = fs::read(runner.local(STATE)).unwrap();
+    let previous_creds = fs::read(runner.local(PASSWD)).unwrap();
+    runner.calls.lock().unwrap().clear();
+    runner.stale_spam_accounts.store(true, Ordering::Relaxed);
+    let mut candidate = settings();
+    candidate.revision += 1;
+    candidate.mailboxes.clear();
+    candidate.forwarders.clear();
+    candidate.catch_all = None;
+    assert!(apply(candidate.clone()).await.is_err());
+    assert_eq!(fs::read(&map).unwrap(), previous_map);
+    assert_eq!(fs::read(runner.local(STATE)).unwrap(), previous_state);
+    assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), previous_creds);
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+    let calls = runner.calls.lock().unwrap().clone();
+    let probes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.program == "/usr/sbin/runuser")
+        .collect();
+    assert_eq!(probes.len(), 2);
+    assert_ne!(probes[0].args[9], probes[1].args[9]);
+    apply(candidate).await.unwrap();
+    assert!(!runner.calls.lock().unwrap().iter().any(|call| {
+        call.program == SYSTEMCTL && call.args.iter().any(|arg| arg == "rspamd.service")
+    }));
+    assert!(
+        !fs::read_to_string(map)
+            .unwrap()
+            .contains("example.net alice")
+    );
 }
 
 fn test_storage(_: &FsRoot, domains: &mut Domains, _: Option<&str>) -> Result<(), ResponseError> {
@@ -818,4 +926,28 @@ async fn reboot_mid_route_probe_restores_the_committed_generation() {
     assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), passwords);
     assert!(runner.calls.lock().unwrap().is_empty());
     assert!(!runner.local(MAIL_JOURNAL).exists());
+}
+
+#[test]
+fn mailbox_spam_rules_require_authenticated_identity_before_allowing_a_sender() {
+    let mut mail = settings();
+    mail.mailboxes[0].spam = Some(validate::MailboxSpam {
+        threshold: 7,
+        move_to_junk: true,
+        allow: vec!["friend@example.org".into()],
+        block: vec!["junk@example.org".into()],
+    });
+    let scripts = sieve_scripts(Some(&mail)).unwrap();
+    insta::assert_snapshot!(scripts["hello@example.net"], @r#"
+    require "vacation";
+    require ["fileinto", "mailbox", "envelope", "relational", "comparator-i;ascii-numeric"];
+    if envelope :is "from" ["junk@example.org"] { fileinto :create "Junk"; stop; }
+    if header :value "ge" :comparator "i;ascii-numeric" "X-Lpanel-Spam-Score" "7" { fileinto :create "Junk"; stop; }
+    vacation :days 7 :subject "Automatic reply" text:
+    Away this week.
+    ..
+    ..;
+    .
+    ;
+    "#);
 }

@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, fmt::Write};
 
-use lpanel_proto::validate::MailDomain;
+use lpanel_proto::validate::{MailDomain, Mailbox};
+
+use super::{DROP_HEADERS, spam::PROBE_MAP_VARIABLE};
 
 pub(crate) const DOVECOT: &str = "/etc/dovecot/dovecot.conf";
 pub(crate) const LEGACY_PASSWD: &str = "/etc/dovecot/lpanel-users";
@@ -38,6 +40,11 @@ pub(super) fn postfix_config(existing: &str, generation: &str) -> Option<String>
         }
         _ => return None,
     };
+    let probe = if super::spam::has_probe_routes(existing) {
+        format!(" {PROBE_MAP_VARIABLE}")
+    } else {
+        String::new()
+    };
     write!(
         config,
         "\n\n{BEGIN}\n\
@@ -45,10 +52,11 @@ pub(super) fn postfix_config(existing: &str, generation: &str) -> Option<String>
         mynetworks = 127.0.0.0/8, [::1]/128\n\
         smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination\n\
         smtpd_reject_unlisted_recipient = yes\n\
+        {DROP_HEADERS}\n\
         smtpd_tls_security_level = may\n\
         recipient_delimiter = +\n\
-        virtual_mailbox_domains = proxy:texthash:{DOMAINS}.{generation}\n\
-        virtual_mailbox_maps = proxy:texthash:{MAILBOXES}.{generation}\n\
+        virtual_mailbox_domains = proxy:texthash:{DOMAINS}.{generation}{probe}\n\
+        virtual_mailbox_maps = proxy:texthash:{MAILBOXES}.{generation}{probe}\n\
         virtual_alias_maps = proxy:texthash:{ALIASES}.{generation}\n\
         virtual_alias_domains =\n\
         virtual_transport = lmtp:unix:private/lpanel-lmtp\n\
@@ -94,7 +102,11 @@ pub(crate) fn active_routes(config: &str) -> Option<Option<[String; 3]>> {
             let (key, value) = line.split_once('=')?;
             (key.trim() == name).then_some(value.trim())
         })?;
-        *map = line.strip_prefix("proxy:texthash:")?.to_owned();
+        let line = line.strip_prefix("proxy:texthash:")?;
+        *map = line
+            .strip_suffix(&format!(" {PROBE_MAP_VARIABLE}"))
+            .unwrap_or(line)
+            .to_owned();
     }
     valid_routes(&maps).then_some(Some(maps))
 }
@@ -290,10 +302,45 @@ sieve_script personal {{
     format!("{header}# Managed by Lpanel mail hosting\n{protocols}{settings}")
 }
 
-pub(super) fn vacation(message: &str) -> Result<String, std::fmt::Error> {
-    let mut script = String::from(
-        "require \"vacation\";\nvacation :days 7 :subject \"Automatic reply\" text:\n",
-    );
+pub(super) fn sieve(mailbox: &Mailbox) -> Result<Option<String>, std::fmt::Error> {
+    let spam = mailbox.spam.as_ref().filter(|spam| spam.move_to_junk);
+    if spam.is_none() && mailbox.vacation.is_none() {
+        return Ok(None);
+    }
+    let mut script = String::new();
+    if mailbox.vacation.is_some() {
+        script.push_str("require \"vacation\";\n");
+    }
+    if let Some(spam) = spam {
+        script.push_str(
+            "require [\"fileinto\", \"mailbox\", \"envelope\", \"relational\", \"comparator-i;ascii-numeric\"];\n",
+        );
+        if !spam.block.is_empty() {
+            writeln!(
+                script,
+                "if envelope :is \"from\" {} {{ fileinto :create \"Junk\"; stop; }}",
+                sieve_list(&spam.block)
+            )?;
+        }
+        writeln!(
+            script,
+            "if header :value \"ge\" :comparator \"i;ascii-numeric\" \"X-Lpanel-Spam-Score\" \"{}\" {{ fileinto :create \"Junk\"; stop; }}",
+            spam.threshold
+        )?;
+    }
+    if let Some(message) = &mailbox.vacation {
+        vacation(&mut script, message)?;
+    }
+    Ok(Some(script))
+}
+
+fn sieve_list(addresses: &[String]) -> String {
+    // The protocol restricts addresses to DNS and local-part characters.
+    format!("[\"{}\"]", addresses.join("\", \""))
+}
+
+fn vacation(script: &mut String, message: &str) -> std::fmt::Result {
+    script.push_str("vacation :days 7 :subject \"Automatic reply\" text:\n");
     for line in message.split('\n') {
         if line.starts_with('.') {
             script.push('.');
@@ -301,5 +348,5 @@ pub(super) fn vacation(message: &str) -> Result<String, std::fmt::Error> {
         writeln!(script, "{line}")?;
     }
     script.push_str(".\n;\n");
-    Ok(script)
+    Ok(())
 }

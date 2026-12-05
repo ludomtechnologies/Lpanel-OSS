@@ -26,7 +26,12 @@ use crate::{
 };
 
 mod render;
+pub(crate) mod spam;
 mod storage;
+pub(crate) use spam::{
+    SMTP_POLICY_JOURNAL, SPAM_ACCOUNTS, SPAM_INSTALL_JOURNAL, SPAM_POLICY, SPAM_RESET_RECEIPT,
+    configure_spam, recover_spam_install, reload_spam_accounts, spam_status,
+};
 #[cfg(test)]
 mod tests;
 
@@ -42,6 +47,7 @@ pub(crate) const DOVEADM: &str = "/usr/bin/doveadm";
 pub(crate) const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const VMAIL: &str = "lpanel-vmail";
 pub(crate) const SERVICE_TIMEOUT: Duration = Duration::from_secs(20);
+const DROP_HEADERS: &str = "message_drop_headers = bcc, content-length, resent-bcc, return-path, x-lpanel-spam-score, x-lpanel-authenticated-sender";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -250,16 +256,15 @@ async fn publish(
     let project = current
         .filter(|entry| entry.settings.site_id == input.site_id)
         .and_then(|entry| entry.project);
-    let previous_scripts = vacation_scripts(
+    let previous_scripts = sieve_scripts(
         current
             .filter(|entry| !entry.credentials_pending)
             .map(|entry| &entry.settings),
-    );
-    let new_scripts = vacation_scripts(Some(&input));
+    )?;
+    let new_scripts = sieve_scripts(Some(&input))?;
     let new_files = new_scripts
         .iter()
-        .filter(|(address, body)| previous_scripts.get(*address) != Some(body))
-        .map(|(address, body)| (address.clone(), (*body).to_owned()))
+        .map(|(address, body)| (address.clone(), body.clone()))
         .collect::<Vec<_>>();
     let removed_files = previous_scripts
         .keys()
@@ -395,18 +400,18 @@ fn retired_mailboxes(current: Option<&PublishedDomain>, input: &MailDomain) -> V
     retired
 }
 
-fn vacation_scripts(domain: Option<&MailDomain>) -> BTreeMap<String, &str> {
-    domain
-        .iter()
-        .flat_map(|domain| {
-            domain.mailboxes.iter().filter_map(|mailbox| {
-                mailbox
-                    .vacation
-                    .as_deref()
-                    .map(|body| (format!("{}@{}", mailbox.local, domain.domain), body))
-            })
-        })
-        .collect()
+fn sieve_scripts(domain: Option<&MailDomain>) -> Result<BTreeMap<String, String>, ResponseError> {
+    let mut scripts = BTreeMap::new();
+    if let Some(domain) = domain {
+        for mailbox in &domain.mailboxes {
+            if let Some(script) = render::sieve(mailbox)
+                .map_err(|_| internal("could not render mailbox Sieve script"))?
+            {
+                scripts.insert(format!("{}@{}", mailbox.local, domain.domain), script);
+            }
+        }
+    }
+    Ok(scripts)
 }
 
 async fn finish_cleanup(
@@ -642,9 +647,10 @@ fn prepare(
     ] {
         txn.stage(path, bytes, mode, owner).map_err(file_error)?;
     }
+    if let Some(rate) = spam::read_policy(fs)?.policy.account_rate {
+        spam::stage_accounts(fs, &mut txn, domains, &passwd, rate)?;
+    }
     for (address, body) in new_files {
-        let script =
-            render::vacation(&body).map_err(|_| internal("could not render vacation script"))?;
         let (local, domain) = address
             .split_once('@')
             .ok_or_else(|| internal("invalid Sieve identity"))?;
@@ -653,7 +659,7 @@ fn prepare(
             .map_err(file_error)?;
         txn.stage(
             format!("{directory}/{local}.sieve"),
-            script.as_bytes(),
+            body.as_bytes(),
             0o640,
             Owner { uid: root.uid, gid },
         )

@@ -292,6 +292,7 @@ preflight() {
   load_paths
   check_mounts "${mount_policy}" "${mount_paths[@]}"
   if [[ "$role" == panel ]]; then
+    check_mail_recovery
     if [[ "$managed_pma_mount" == 1 && ! -f "$SYSTEMD_DIR/lpanel-phpmyadmin-storage-rollback.service" ]]; then
       die "the phpMyAdmin storage rollback unit is required to unmount $PMA_TMP"
     fi
@@ -330,6 +331,15 @@ preflight() {
       esac
     done
   fi
+}
+
+check_mail_recovery() {
+  local name
+  for name in smtp-policy.json rspamd-install.json mail.json; do
+    if exists "$AGENT_STATE/transactions/$name"; then
+      die "finish mail recovery before uninstalling: $name is pending"
+    fi
+  done
 }
 
 guard_path() {
@@ -849,6 +859,14 @@ main() {
         lpanel-phpmyadmin-exchange.socket lpanel-api.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
         lpanel-phpmyadmin-update.service)
+      # Configured mail services require this unit even after the panel is removed.
+      if exists "$ETC/mail-recover-on-start.py"; then
+        if [[ "$purge_config" == 1 ]]; then
+          die "detach the mail services from Lpanel recovery and remove $ETC/mail-recover-on-start.py before using --purge-config"
+        fi
+      else
+        services+=(lpanel-smtp-policy-recovery.service)
+      fi
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
       firewall_unit=(lpanel-panel-firewall.service)
@@ -941,6 +959,7 @@ main() {
   fi
   if [[ "$role" == panel && ! -f "$STATE/units.done" ]]; then
     stop_units "${agent_unit[@]}"
+    check_mail_recovery
     if grep -Fxq '# lpanel-panel-firewall-v1' "$PREFIX/current/packaging/systemd/panel/lpanel-agent.service" 2>/dev/null; then
       for entry in "$AGENT_STATE/firewall/"{generation-0,generation-1,state,rollback,commit-guard}.json; do
         [[ -f "$entry" ]] || continue

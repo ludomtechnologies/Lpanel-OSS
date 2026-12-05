@@ -21,20 +21,20 @@ struct Package {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PackageState {
+pub(crate) struct PackageState {
     packages: BTreeMap<String, Package>,
     automatic: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PackageChange {
+pub(crate) enum PackageChange {
     Install(InstallPlan),
     Remove(RemovePlan),
 }
 
 impl PackageChange {
-    pub(super) fn validate(&self, before: &PackageState) -> io::Result<()> {
+    pub(crate) fn validate(&self, before: &PackageState) -> io::Result<()> {
         let valid_key = |key: &str| {
             key.split_once(':')
                 .is_some_and(|(name, arch)| valid_package_name(name) && valid_arch(arch))
@@ -80,7 +80,7 @@ impl PackageChange {
         Ok(())
     }
 
-    pub(super) async fn rollback(
+    pub(crate) async fn rollback(
         &self,
         host: &PhpHost<'_>,
         before: &PackageState,
@@ -94,7 +94,7 @@ impl PackageChange {
 }
 
 impl PackageState {
-    pub(super) async fn read(ops: &PhpHost<'_>, deadline: Instant) -> Result<Self, ResponseError> {
+    pub(crate) async fn read(ops: &PhpHost<'_>, deadline: Instant) -> Result<Self, ResponseError> {
         let inventory = inventory_output(
             ops,
             DPKG_QUERY,
@@ -160,7 +160,7 @@ impl PackageState {
                 })
     }
 
-    pub(super) async fn verify_restored(
+    pub(crate) async fn verify_restored(
         &self,
         ops: &PhpHost<'_>,
         deadline: Instant,
@@ -260,14 +260,14 @@ async fn verify_sources(
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct InstallPlan {
+pub(crate) struct InstallPlan {
     pub(super) requests: Vec<String>,
     changes: BTreeMap<String, String>,
     archives: BTreeMap<String, PathBuf>,
 }
 
 impl InstallPlan {
-    pub(super) async fn verify_sources(
+    pub(crate) async fn verify_sources(
         &self,
         ops: &PhpHost<'_>,
         deadline: Instant,
@@ -297,7 +297,7 @@ impl InstallPlan {
         Ok(())
     }
 
-    pub(super) async fn verify(
+    pub(crate) async fn verify(
         &self,
         ops: &PhpHost<'_>,
         before: &PackageState,
@@ -337,7 +337,7 @@ impl InstallPlan {
     }
 }
 
-pub(super) fn install_args(requests: &[String]) -> Vec<&str> {
+pub(crate) fn install_args(requests: &[String]) -> Vec<&str> {
     [
         "--yes",
         "--no-install-recommends",
@@ -370,6 +370,16 @@ pub(super) async fn plan_install(
             _ => requests.push(format!("{name}={candidate}")),
         }
     }
+    plan_install_requests(ops, before, requests, Some((branch, candidate)), deadline).await
+}
+
+pub(crate) async fn plan_install_requests(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    requests: Vec<String>,
+    php_upgrade: Option<(&str, &str)>,
+    deadline: Instant,
+) -> Result<InstallPlan, ResponseError> {
     let plan = simulate(ops, &install_args(&requests), deadline).await?;
     let mut changes = BTreeMap::new();
     for (action, name, details) in plan_actions(&plan) {
@@ -380,7 +390,11 @@ pub(super) async fn plan_install(
                 let previous = before.packages.get(&key);
                 let allowed = match previous {
                     None => details.starts_with('('),
-                    Some(pkg) if package_name(&key).starts_with(branch) && version == candidate => {
+                    Some(pkg)
+                        if php_upgrade.is_some_and(|(branch, candidate)| {
+                            package_name(&key).starts_with(branch) && version == candidate
+                        }) =>
+                    {
                         match pkg.status.as_str() {
                             "rc " => details.starts_with('('),
                             "ii " => {
@@ -467,7 +481,7 @@ pub(super) async fn rollback_install(
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RemovePlan {
+pub(crate) struct RemovePlan {
     keys: Vec<String>,
     archives: BTreeMap<String, PathBuf>,
 }

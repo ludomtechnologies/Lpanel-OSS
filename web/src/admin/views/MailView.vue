@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useAdminApi, type AdminSchema } from '../api'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -8,6 +8,8 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/ResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
+
+const SpamPolicy = defineAsyncComponent(() => import('../components/SpamPolicy.vue'))
 
 const api = useAdminApi()
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mailboxes.')
@@ -28,7 +30,9 @@ const mailAccounts = computed(() => {
 const usage = ref<Record<string, number>>({})
 const action = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const updating = computed(() => data.value?.domains.some(({ state }) => state === 'pending'))
+const updating = computed(() =>
+  data.value?.spam_policy?.state === 'pending' || data.value?.domains.some(({ state }) => state === 'pending'),
+)
 
 watch([updating, pending, error], ([updating, loading, failure], _previous, cleanup) => {
   if (!updating || loading || failure) return
@@ -88,6 +92,8 @@ function checkUsage(site: number, local: string, address: string) {
       <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
     </PageHeader>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
+      <SpamPolicy v-if="data?.enabled && data.spam_policy" :key="data.spam_policy.revision"
+        :settings="data.spam_policy" @saved="refresh" />
       <DataTable v-if="data?.domains.length" label="Mail domains">
         <thead role="rowgroup"><tr role="row">
           <th role="columnheader" scope="col">Domain</th>

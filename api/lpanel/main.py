@@ -25,6 +25,7 @@ from lpanel.services import (
     dns,
     guard,
     mail,
+    mail_spam,
     mailer,
     node_health,
     orders,
@@ -78,6 +79,7 @@ def create_app(
             php_versions.run_job, agent, engine, database_path
         ),
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
+        mail_spam.CONFIGURE: partial(mail_spam.configure_spam, agent),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         guard.SCAN: guard_scan,
@@ -111,6 +113,7 @@ def create_app(
                     php_versions.MANAGE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
+                    mail_spam.CONFIGURE: 1,
                     backups.KIND: 1,
                 },
                 recovery_handlers={
@@ -125,6 +128,7 @@ def create_app(
                         guard.resume_scan, engine, agent, settings.admin_email
                     ),
                     mail.APPLY: partial(mail.recover, engine, agent),
+                    mail_spam.CONFIGURE: partial(mail_spam.recover, recovery_agent),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),

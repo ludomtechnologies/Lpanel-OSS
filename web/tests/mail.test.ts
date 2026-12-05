@@ -169,3 +169,75 @@ test('the administrator confirms local routing and permanent message deletion', 
   root.button('Clear mail and delete messages').click()
   await vi.waitFor(() => expect(actions[1]).toEqual({ revision: 1, confirm_delete_messages: true }))
 })
+
+test('admin SMTP policy submits a DNS blocklist through the admin endpoint', async () => {
+  let body: unknown
+  const settings = {
+    revision: 1, state: 'applied', applied_enabled: false,
+    policy: { enabled: false, require_helo: false, check_sender: false, check_recipient: false, rbls: [], account_rate: null },
+  }
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === '/api/admin/mail') {
+      return Response.json({ enabled: true, host: 'mail.example.org', spam_policy: settings, domains: [] })
+    }
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (path === '/api/admin/mail/spam-policy' && request.method === 'PUT') {
+      expect(request.headers.get('X-CSRF-Token')).toBe('session-csrf')
+      body = await request.json()
+      return Response.json({ ...settings, revision: 2, state: 'pending' }, { status: 202 })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp(AdminMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('admin', 'https://admin.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('Spam and SMTP policy'))
+  root.button('Add Spamhaus ZEN').click()
+  const [form] = root.findAll('form')
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(body).toEqual({
+    revision: 1, policy: { ...settings.policy, rbls: ['zen.spamhaus.org'] },
+  }))
+  await vi.waitFor(() => root.button('Reset SMTP policy').click())
+  await vi.waitFor(() => expect(body).toEqual({ revision: 1, policy: {} }))
+})
+
+test('client saves mailbox Junk filtering without offering an SMTP allow list', async () => {
+  let body: unknown
+  const mailbox = {
+    ...domain.mailboxes[0],
+    spam: { threshold: 8, move_to_junk: true, allow: ['trusted@example.org'], block: ['unwanted@example.org'] },
+  }
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/mail') {
+      return Response.json({ enabled: true, host: 'mail.example.org', domains: [{ ...domain, mailboxes: [mailbox] }] })
+    }
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (path === '/api/client/mail/7' && request.method === 'PUT') {
+      body = await request.json()
+      return Response.json({ ...domain, revision: 2, state: 'pending' }, { status: 202 })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp(ClientMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('Spam score threshold'))
+  expect(root.content).not.toContain('Allowed SMTP-authenticated senders')
+  expect(root.content).toContain('Blocked senders')
+  const [form] = root.findAll('form')
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(body).toMatchObject({ mailboxes: [{ spam: { ...mailbox.spam, allow: [] } }] }))
+})

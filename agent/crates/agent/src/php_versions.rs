@@ -35,13 +35,13 @@ const REPOSITORY_KEY: &str = include_str!("../templates/php-sury-signing-key.asc
 // Allow versioned PHP packages and the shared helper. Prefer the distro's
 // packages whenever it ships the same PHP branch.
 const PREFERENCES: &[u8] = b"Package: php[0-9]* php-common\nPin: release o=deb.sury.org\nPin-Priority: 100\n\nPackage: *\nPin: release o=deb.sury.org\nPin-Priority: -1\n";
-const APT_CACHE: &str = "/usr/bin/apt-cache";
-const APT_GET: &str = "/usr/bin/apt-get";
+pub(crate) const APT_CACHE: &str = "/usr/bin/apt-cache";
+pub(crate) const APT_GET: &str = "/usr/bin/apt-get";
 const BASE_PACKAGES: &[&str] = &[
     "fpm", "cli", "mysql", "curl", "gd", "mbstring", "xml", "zip", "intl", "bcmath",
 ];
 
-mod packages;
+pub(crate) mod packages;
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 
 pub(crate) struct PhpHost<'a> {
@@ -109,12 +109,12 @@ pub(crate) fn default_version(
 }
 
 #[derive(Debug)]
-struct Distribution {
+pub(crate) struct Distribution {
     origin: &'static str,
     suite: &'static str,
 }
 
-fn distribution(fs: &FsRoot) -> Option<Distribution> {
+pub(crate) fn distribution(fs: &FsRoot) -> Option<Distribution> {
     let release = fs::read_to_string(fs.system_path("/etc/os-release"))
         .or_else(|_| fs::read_to_string(fs.system_path("/usr/lib/os-release")))
         .ok()?;
@@ -211,7 +211,10 @@ pub(crate) async fn list(
     }))
 }
 
-async fn source_policy(ops: &PhpHost<'_>, deadline: Instant) -> Result<String, ResponseError> {
+pub(crate) async fn source_policy(
+    ops: &PhpHost<'_>,
+    deadline: Instant,
+) -> Result<String, ResponseError> {
     apt_output(
         ops,
         APT_CACHE,
@@ -278,7 +281,7 @@ async fn catalog(
     Ok(offers)
 }
 
-fn package_offers(output: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+pub(crate) fn package_offers(output: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     output.lines().filter_map(|line| {
         let (package, fields) = line.split_once('|')?;
         let (version, index) = fields.split_once('|')?;
@@ -286,7 +289,7 @@ fn package_offers(output: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     })
 }
 
-fn official_indexes<'a>(policy: &'a str, platform: &Distribution) -> HashSet<&'a str> {
+pub(crate) fn official_indexes<'a>(policy: &'a str, platform: &Distribution) -> HashSet<&'a str> {
     let mut indexes = HashSet::new();
     let mut index = None;
     for line in policy.lines().map(str::trim) {
@@ -331,7 +334,7 @@ fn fpm_version(package: &str) -> Option<&str> {
     (version.len() <= 7 && validate::php_version_name(version).is_ok()).then_some(version)
 }
 
-fn valid_package_version(version: &str) -> bool {
+pub(crate) fn valid_package_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 200
         && version
@@ -694,7 +697,10 @@ fn ensure_unused(fs: &FsRoot, version: &str) -> Result<(), ResponseError> {
     Ok(())
 }
 
-async fn check_package_database(ops: &PhpHost<'_>, deadline: Instant) -> Result<(), ResponseError> {
+pub(crate) async fn check_package_database(
+    ops: &PhpHost<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
     let output = apt_output(
         ops,
         "/usr/bin/dpkg",
@@ -930,7 +936,7 @@ fn apt_command(
     command.args(args)
 }
 
-async fn apt_output(
+pub(crate) async fn apt_output(
     ops: &PhpHost<'_>,
     program: &str,
     args: &[&str],
@@ -962,7 +968,7 @@ async fn inventory_output(
     String::from_utf8(output.stdout).map_err(|_| package_failed(step))
 }
 
-async fn package_run(
+pub(crate) async fn package_run(
     ops: &PhpHost<'_>,
     args: &[&str],
     deadline: Instant,

@@ -15,6 +15,7 @@ from pydantic import (
     SecretStr,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
@@ -60,12 +61,39 @@ class MailSiteNotFound(ValueError):
     pass
 
 
+class MailboxSpam(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: int = Field(ge=1, le=100, strict=True)
+    move_to_junk: bool = Field(strict=True)
+    allow: list[Destination] = Field(max_length=5)
+    block: list[Destination] = Field(max_length=5)
+
+    @field_validator("allow", "block")
+    @classmethod
+    def validate_senders(cls, addresses: list[str]) -> list[str]:
+        try:
+            return [_destination(address, "", set()).lower() for address in addresses]
+        except InvalidMail:
+            raise ValueError("Enter a full sender email address.") from None
+
+    @model_validator(mode="after")
+    def unique_senders(self) -> MailboxSpam:
+        senders = self.allow + self.block
+        if len(set(senders)) != len(senders):
+            raise ValueError("A spam sender can appear only once.")
+        return self
+
+
 class MailboxSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     local: LocalPart
     quota_mb: QuotaMb
     vacation: str | None = Field(default=None, max_length=4096)
+    spam: MailboxSpam | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("vacation")
     @classmethod
@@ -92,6 +120,17 @@ class MailboxSettings(BaseModel):
 
 class MailboxEdit(MailboxSettings):
     password: SecretStr | None = Field(default=None, min_length=12, max_length=128)
+
+    @field_validator("spam")
+    @classmethod
+    def require_trusted_smtp_identity(
+        cls, value: MailboxSpam | None
+    ) -> MailboxSpam | None:
+        if value is not None and value.allow:
+            raise ValueError(
+                "Sender allow lists require SMTP AUTH. Hosted mail does not configure it."
+            )
+        return value
 
     @field_validator("password")
     @classmethod
@@ -142,7 +181,10 @@ class MailConfig(BaseModel):
         return PublishedMail(
             mailboxes=[
                 MailboxSettings(
-                    local=item.local, quota_mb=item.quota_mb, vacation=item.vacation
+                    local=item.local,
+                    quota_mb=item.quota_mb,
+                    vacation=item.vacation,
+                    spam=item.spam,
                 )
                 for item in self.mailboxes
             ],
@@ -404,6 +446,10 @@ def authorize(
         site, account, record = _edit_target(db, site_id, None, revision)
         try:
             sites.check_system_names({site.domain}, settings)
+            if site.domain == "lpanel-smtp-probe.invalid":
+                raise MailConflict(
+                    "This domain is reserved for SMTP policy verification."
+                )
             for address in (settings.smtp_from, settings.admin_email):
                 host = address.rpartition("@")[2] if "@" in address else ""
                 if host and domain_key(host) == site.domain:
@@ -591,6 +637,9 @@ def save(
                 local=item.local,
                 quota_mb=item.quota_mb,
                 vacation=item.vacation,
+                spam=item.spam
+                if "spam" in item.model_fields_set or previous is None
+                else previous.spam,
                 id=previous.id if previous else uuid4().hex,
                 password_hash=hashes[item.local]
                 if item.local in hashes

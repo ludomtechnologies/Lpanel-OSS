@@ -8,8 +8,20 @@ import { type ClientSchema, useClientApi } from '../api'
 
 const props = defineProps<{ domain: ClientSchema['MailView'] }>()
 const emit = defineEmits<{ saved: [] }>()
+function spamFields(spam?: ClientSchema['MailboxSpam'] | null) {
+  return {
+    move_to_junk: spam?.move_to_junk ?? false,
+    threshold: spam?.threshold ?? 6,
+    block: spam?.block.join('\n') ?? '',
+  }
+}
+
+function senderLines(value: string) {
+  return value.split('\n').map((line) => line.trim()).filter(Boolean)
+}
+
 const mailboxes = ref(props.domain.mailboxes.map((item, index) => ({
-  key: index, local: item.local, quota_mb: item.quota_mb, vacation: item.vacation ?? '', password: '', existing: true,
+  key: index, local: item.local, quota_mb: item.quota_mb, vacation: item.vacation ?? '', password: '', existing: true, spam: spamFields(item.spam),
 })))
 const forwarders = ref(props.domain.forwarders.map((item, index) => ({ ...item, key: index })))
 const catchAll = ref(props.domain.catch_all ?? '')
@@ -22,7 +34,7 @@ const usageAction = useAction()
 let nextKey = Math.max(mailboxes.value.length, forwarders.value.length)
 
 function addMailbox() {
-  mailboxes.value.push({ key: nextKey++, local: '', quota_mb: 100, vacation: '', password: '', existing: false })
+  mailboxes.value.push({ key: nextKey++, local: '', quota_mb: 100, vacation: '', password: '', existing: false, spam: spamFields() })
 }
 
 function requestSave() {
@@ -38,9 +50,15 @@ function save() {
   void saveAction.run(async (signal) => {
     await api.saveMail(props.domain.site_id, {
       revision: props.domain.revision,
-      mailboxes: mailboxes.value.map(({ local, quota_mb, vacation, password }) => ({
-        local, quota_mb, vacation: vacation.trim() ? vacation : null, password: password || null,
-      })),
+      mailboxes: mailboxes.value.map(({ local, quota_mb, vacation, password, spam }) => {
+        const mailbox: ClientSchema['MailboxEdit'] = {
+          local, quota_mb, vacation: vacation.trim() ? vacation : null, password: password || null,
+        }
+        if (spam.move_to_junk || props.domain.mailboxes.some((item) => item.local === local && item.spam)) {
+          mailbox.spam = { ...spam, allow: [], block: senderLines(spam.block) }
+        }
+        return mailbox
+      }),
       forwarders: forwarders.value.map(({ local, destination }) => ({ local, destination })),
       catch_all: catchAll.value || null,
     }, signal)
@@ -79,6 +97,17 @@ function loadUsage(local: string) {
         <label class="field">Automatic reply
           <textarea v-model="item.vacation" maxlength="4096" rows="3" />
         </label>
+        <div class="client-form">
+          <label><input v-model="item.spam.move_to_junk" type="checkbox"> Move spam to Junk</label>
+          <template v-if="item.spam.move_to_junk">
+            <label class="field">Spam score threshold
+              <input v-model.number="item.spam.threshold" type="number" required min="1" max="100">
+            </label>
+            <label class="field">Blocked senders
+              <textarea v-model="item.spam.block" maxlength="1274" rows="2" placeholder="One email address per line, up to five" />
+            </label>
+          </template>
+        </div>
         <div>
           <button v-if="item.existing && domain.state === 'applied'" type="button"
             :disabled="usageAction.busy.value" @click="loadUsage(item.local)">Check usage</button>
