@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import sys
+from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import timedelta
 from io import BytesIO
@@ -9,10 +11,11 @@ from types import SimpleNamespace
 from typing import Self
 
 import pytest
+from botocore.stub import ANY, Stubber
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
@@ -87,9 +90,15 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     uploads: list[tuple[bytes, str, int]] = []
 
     async def upload(
-        config: backup_targets.TargetConfig, account_id: int, archive_id: str, size: int
+        worker_engine: Engine,
+        selected: backups.RemoteConfiguration,
+        account_id: int,
+        archive_id: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
     ) -> None:
-        assert config == target
+        assert worker_engine is engine and selected.config == target
         with backups.open_archive(account_id, archive_id, size) as source:
             uploads.append(
                 (source.read(), backups.filename(account_id, archive_id), size)
@@ -193,17 +202,23 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     assert saved_databases[1]["restore_unsupported_reason"] == dump_warning
     assert saved_databases[2]["restore_unsupported_reason"] is None
 
-    async def upload_pending() -> None:
-        worker = asyncio.create_task(backups.run_remote(engine, SECRET))
+    async def upload_pending(archive_id: str) -> None:
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
         try:
             async with asyncio.timeout(3):
-                while backups._next_upload(engine) is not None:
+                while True:
+                    with Session(engine) as db:
+                        saved = db.get_one(AccountBackup, archive_id)
+                        if saved.remote_status != "pending":
+                            break
                     await asyncio.sleep(0.01)
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
 
-    asyncio.run(upload_pending())
+    asyncio.run(upload_pending(archive))
     assert uploads == [(payload, filename.name, len(payload))]
     assert (
         browser.get("/api/client/backups").json()[0]["backups"][0]["remote_status"]
@@ -286,6 +301,29 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
         "user": "alice",
     }
 
+    queued = browser.post("/api/client/backups/1")
+    assert queued.status_code == 202, queued.text
+    delta_job = jobs.claim_next_job(engine, include_kind=backups.KIND)
+    assert delta_job is not None
+    delta = delta_job.params["archive"]
+    assert isinstance(delta, str)
+    delta_path = tmp_path / backups.filename(1, delta)
+    delta_path.write_bytes(b"delta")
+    delta_path.chmod(0o640)
+    fake_agent.queue_result({"uid": 1200})
+    fake_agent.queue_result({"size_bytes": 5, "base_archive": archive, "databases": []})
+    asyncio.run(run_job(delta_job))
+    assert fake_agent.calls[-1]["params"]["base_archive"] == archive
+    assert browser.get("/api/client/backups").json()[0]["backups"][0][
+        "base_archive"
+    ] == (archive)
+    uploads.clear()
+    asyncio.run(upload_pending(delta))
+    assert uploads == [
+        (payload, filename.name, len(payload)),
+        (b"delta", delta_path.name, 5),
+    ]
+
 
 def test_schedules_keep_newest_archives_and_retire_deleted_accounts(
     app: FastAPI,
@@ -340,9 +378,170 @@ def test_schedules_keep_newest_archives_and_retire_deleted_accounts(
         assert account is not None
         db.delete(account)
         db.commit()
-    assert set(archives[2:]).issubset(
-        {item[1] for item in backups._maintenance(engine, current, True)}
-    )
+    pruned = backups._maintenance(engine, current, True)
+    assert archives[2] in {archive_id for _, archive_id in pruned}
+    assert archives[3] not in {archive_id for _, archive_id in pruned}
+    for _, archive_id in pruned:
+        backups._finish_prune(engine, archive_id)
+    assert backups._maintenance(engine, current, True) == [(1, archives[3])]
+
+
+def test_retention_protects_the_full_until_the_last_incremental_is_deleted(
+    app: FastAPI,
+) -> None:
+    engine = app.state.db
+    current = backups.now()
+    full, first, last = [f"{value:032x}" for value in range(3)]
+    with Session(engine) as db, write_transaction(db):
+        db.add(AccountBackupSchedule(account_id=1, frequency="disabled", keep=1))
+        for archive_id, base in [(full, None), (first, full), (last, full)]:
+            job = Job(kind=backups.KIND, status="ok", params={}, account_id=1)
+            db.add(job)
+            db.flush()
+            db.add(
+                AccountBackup(
+                    id=archive_id,
+                    account_id=1,
+                    job_id=job.id,
+                    base_archive=base,
+                    databases=[],
+                    size_bytes=100,
+                    remote_status="disabled",
+                )
+            )
+    assert backups._maintenance(engine, current, False) == [(1, first)]
+    # An in-use or interrupted deletion leaves the dependency intact.
+    assert backups._maintenance(engine, current, False) == [(1, first)]
+    backups._finish_prune(engine, first)
+    assert backups._maintenance(engine, current, False) == []
+    with Session(engine) as db, write_transaction(db):
+        account = db.get(Account, 1)
+        assert account is not None
+        job = backups.queue_backup(db, account, None, None)
+        replacement = db.scalar(
+            select(AccountBackup).where(AccountBackup.job_id == job.id)
+        )
+        assert replacement is not None and replacement.base_archive is None
+        job.status = "ok"
+        replacement.size_bytes = 100
+    assert backups._maintenance(engine, current, False) == [(1, last)]
+    assert backups._maintenance(engine, current, False) == [(1, last)]
+    backups._finish_prune(engine, last)
+    assert backups._maintenance(engine, current, False) == [(1, full)]
+
+
+@pytest.mark.parametrize(
+    ("full_age", "point_count", "incremental"),
+    [
+        (timedelta(days=1), 1, True),
+        (timedelta(days=1), backups.MAX_POINTS_PER_FULL, False),
+        (backups.MAX_FULL_AGE + timedelta(seconds=1), 1, False),
+    ],
+)
+def test_backup_queue_rotates_the_full_by_count_and_age(
+    app: FastAPI, full_age: timedelta, point_count: int, incremental: bool
+) -> None:
+    current = backups.now()
+    full = f"{0:032x}"
+    with Session(app.state.db) as db, write_transaction(db):
+        db.add(AccountBackupSchedule(account_id=1, frequency="disabled", keep=30))
+        for index in range(point_count):
+            job = Job(
+                kind=backups.KIND,
+                status="ok",
+                account_id=1,
+                params={},
+                created_at=current - full_age if index == 0 else current,
+            )
+            db.add(job)
+            db.flush()
+            db.add(
+                AccountBackup(
+                    id=f"{index:032x}",
+                    account_id=1,
+                    job_id=job.id,
+                    base_archive=full if index else None,
+                    databases=[],
+                    size_bytes=100,
+                    remote_status="disabled",
+                )
+            )
+        account = db.get(Account, 1)
+        assert account is not None
+        job = backups.queue_backup(db, account, None, None)
+        new = db.scalar(select(AccountBackup).where(AccountBackup.job_id == job.id))
+        assert new is not None
+        assert new.base_archive == (full if incremental else None)
+
+
+def test_failed_incremental_attempts_keep_retrying_full_until_one_succeeds(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    engine = app.state.db
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    with Session(engine) as db, write_transaction(db):
+        full = Job(kind=backups.KIND, status="ok", params={}, account_id=1)
+        db.add(full)
+        db.flush()
+        db.add(
+            AccountBackup(
+                id=ARCHIVE,
+                account_id=1,
+                job_id=full.id,
+                size_bytes=100,
+                databases=[],
+                remote_status="disabled",
+            )
+        )
+
+    async def scenario() -> None:
+        async with fake_agent.serve():
+            for expected_base, succeeds in [
+                (ARCHIVE, False),
+                (None, False),
+                (None, True),
+            ]:
+                reply = browser.post("/api/client/backups/1")
+                assert reply.status_code == 202, reply.text
+                job = jobs.claim_next_job(engine, include_kind=backups.KIND)
+                assert job is not None
+                archive = job.params["archive"]
+                assert isinstance(archive, str)
+                fake_agent.queue_result({"uid": 1200})
+                if succeeds:
+                    fake_agent.queue_result({"size_bytes": 100, "databases": []})
+                else:
+                    fake_agent.queue_error("internal", "request timed out")
+                outcome = await backups.run_job(
+                    engine,
+                    AgentClient(fake_agent.socket_path),
+                    db_path(app.state.settings.db_url),
+                    SECRET,
+                    app.state.license,
+                    job,
+                )
+                assert fake_agent.calls[-1]["op"] == "backup.create"
+                assert (
+                    fake_agent.calls[-1]["params"].get("base_archive") == expected_base
+                )
+                assert outcome.error == (None if succeeds else "request timed out")
+                jobs.finish_job(engine, job.id, outcome)
+                if not succeeds:
+                    # Scheduled retries can occur after retention prunes the failed row.
+                    assert backups._maintenance(
+                        engine, backups.now() + timedelta(days=2), False
+                    ) == [(1, archive)]
+                    backups._finish_prune(engine, archive)
+
+            reply = browser.post("/api/client/backups/1")
+            assert reply.status_code == 202, reply.text
+            job = jobs.claim_next_job(engine, include_kind=backups.KIND)
+            assert job is not None
+            with Session(engine) as db:
+                queued = db.get(AccountBackup, job.params["archive"])
+                assert queued is not None and queued.base_archive == archive
+
+    asyncio.run(scenario())
 
 
 def test_slow_remote_upload_does_not_delay_another_accounts_local_backup(
@@ -377,17 +576,28 @@ def test_slow_remote_upload_does_not_delay_another_accounts_local_backup(
         entered = asyncio.Event()
 
         async def slow_upload(
-            config: backup_targets.TargetConfig,
+            worker_engine: Engine,
+            selected: backups.RemoteConfiguration,
             account_id: int,
             archive: str,
             size: int,
         ) -> None:
-            assert (config, account_id, archive, size) == (target, 1, ARCHIVE, 10)
+            assert worker_engine is engine
+            if account_id == 2:
+                return
+            assert (selected.config, account_id, archive, size) == (
+                target,
+                1,
+                ARCHIVE,
+                10,
+            )
             entered.set()
             await asyncio.Event().wait()
 
         monkeypatch.setattr(backups, "_upload", slow_upload)
-        worker = asyncio.create_task(backups.run_remote(engine, SECRET))
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
             job = jobs.claim_next_job(engine, include_kind=backups.KIND)
@@ -473,7 +683,7 @@ def test_retention_reaches_other_accounts_when_an_archive_is_in_use(
 
 
 def test_remote_timeout_kills_the_transfer_process(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(backups, "STORAGE_DIR", tmp_path)
     monkeypatch.setattr(backups, "REMOTE_TIMEOUT", 0.2)
@@ -483,6 +693,11 @@ def test_remote_timeout_kills_the_transfer_process(
     target = backup_targets.S3Config(
         kind="s3", bucket="account-copies", access_key="fake", secret_key="fake"
     )
+    engine = app.state.db
+    with Session(engine) as db:
+        backups.set_remote(db, target, SECRET, user_id=1, ip="127.0.0.1")
+        selected = backups.remote_config(db, SECRET)
+        assert selected is not None
     create_subprocess = asyncio.create_subprocess_exec
     children = []
 
@@ -496,7 +711,7 @@ def test_remote_timeout_kills_the_transfer_process(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     with pytest.raises(TimeoutError):
-        asyncio.run(backups._upload(target, 1, ARCHIVE, 4))
+        asyncio.run(backups._upload(engine, selected, 1, ARCHIVE, 4))
     assert len(children) == 1 and children[0].returncode == -9
 
 
@@ -522,8 +737,10 @@ def test_target_credentials_are_encrypted_and_never_returned(app: FastAPI) -> No
             and "fake-access-key" not in stored.value
         )
         recovered = backups.remote_config(db, SECRET)
-        assert isinstance(recovered, backup_targets.S3Config)
-        assert recovered.secret_key.get_secret_value() == "fake-secret-key"
+        assert recovered is not None and isinstance(
+            recovered.config, backup_targets.S3Config
+        )
+        assert recovered.config.secret_key.get_secret_value() == "fake-secret-key"
 
 
 def test_s3_upload_uses_a_verified_https_endpoint(
@@ -558,12 +775,230 @@ def test_s3_upload_uses_a_verified_https_endpoint(
     ]
 
 
-@pytest.mark.parametrize("protect_upload", [True, False])
+@pytest.fixture
+def s3_requests(monkeypatch: pytest.MonkeyPatch) -> Iterator[Stubber]:
+    client = backup_targets.boto3.client(
+        "s3",
+        region_name="us-east-1",
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        config=backup_targets.Config(request_checksum_calculation="when_required"),
+    )
+    monkeypatch.setattr(backup_targets.boto3, "client", lambda *_args, **_kw: client)
+    with Stubber(client) as stub:
+        yield stub
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    ("remote_full", "has_digest", "lookup_denied", "remote_child", "child_race"),
+    [
+        (None, False, False, None, False),
+        (b"full", True, False, None, False),
+        (b"full", False, False, b"incremental", False),
+        (b"fake", True, False, None, False),
+        (b"fake", False, False, None, False),
+        (b"full", True, True, None, False),
+        (b"full", False, False, b"incremental", True),
+        (b"full", False, False, b"decremental", True),
+    ],
+)
+def test_remote_incremental_requires_an_identical_full_on_the_current_s3_target(
+    app: FastAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    s3_requests: Stubber,
+    remote_full: bytes | None,
+    has_digest: bool,
+    lookup_denied: bool,
+    remote_child: bytes | None,
+    child_race: bool,
+) -> None:
+    engine = app.state.db
+    child = "11111111111111111111111111111111"
+    full_key, child_key = (
+        f"copies/{backups.filename(1, item)}" for item in (ARCHIVE, child)
+    )
+    target = backup_targets.S3Config(
+        kind="s3",
+        bucket="account-copies",
+        prefix="copies",
+        access_key="fake",
+        secret_key="fake",
+    )
+    with Session(engine) as db:
+        backups.set_remote(db, target, SECRET, user_id=1, ip="127.0.0.1")
+    monkeypatch.setattr(backups, "STORAGE_DIR", tmp_path)
+    with Session(engine) as db, write_transaction(db):
+        for archive, data in [(ARCHIVE, b"full"), (child, b"incremental")]:
+            path = tmp_path / backups.filename(1, archive)
+            path.write_bytes(data)
+            path.chmod(0o640)
+            job = Job(kind=backups.KIND, status="ok", params={}, account_id=1)
+            db.add(job)
+            db.flush()
+            db.add(
+                AccountBackup(
+                    id=archive,
+                    account_id=1,
+                    job_id=job.id,
+                    base_archive=ARCHIVE if archive == child else None,
+                    size_bytes=len(data),
+                    databases=[],
+                    remote_status="pending" if archive == child else "uploaded",
+                )
+            )
+
+    def read_object(
+        key: str, content: bytes | None, metadata: dict[str, str] | None = None
+    ) -> None:
+        params = {"Bucket": target.bucket, "Key": key}
+        if content is None:
+            # With object-scoped credentials a missing key also returns 403.
+            s3_requests.add_client_error(
+                "get_object",
+                "AccessDenied",
+                http_status_code=403,
+                expected_params=params,
+            )
+        else:
+            s3_requests.add_response(
+                "get_object",
+                {
+                    "ContentLength": len(content),
+                    "Body": BytesIO(content),
+                    "Metadata": metadata or {},
+                },
+                params,
+            )
+
+    def create_object(key: str, *, conflict: bool = False) -> None:
+        params = {"Bucket": target.bucket, "Key": key, "IfNoneMatch": "*", "Body": ANY}
+        if conflict:
+            s3_requests.add_client_error(
+                "put_object",
+                "PreconditionFailed",
+                http_status_code=412,
+                expected_params=params,
+            )
+        else:
+            s3_requests.add_response("put_object", {}, params)
+
+    metadata = (
+        {"lpanel-sha256": hashlib.sha256(b"full").hexdigest()} if has_digest else {}
+    )
+    read_object(full_key, None if lookup_denied else remote_full, metadata)
+    if lookup_denied or remote_full is None:
+        create_object(full_key, conflict=lookup_denied)
+        read_object(full_key, None if lookup_denied else b"full")
+    if not lookup_denied and remote_full != b"fake":
+        read_object(child_key, None if child_race else remote_child)
+        if remote_child is None or child_race:
+            create_object(child_key, conflict=child_race)
+            read_object(child_key, remote_child or b"incremental")
+
+    async def upload(
+        worker_engine: Engine,
+        selected: backups.RemoteConfiguration,
+        account_id: int,
+        archive_id: str,
+        size: int,
+        *,
+        verify_existing: bool,
+    ) -> None:
+        with backups.open_archive(account_id, archive_id, size) as source:
+            assert worker_engine is engine
+            backup_targets.remote_target(selected.config).upload(
+                source,
+                backups.filename(account_id, archive_id),
+                size,
+                verify_existing=verify_existing,
+            )
+
+    monkeypatch.setattr(backups, "_upload", upload)
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
+        try:
+            async with asyncio.timeout(3):
+                while True:
+                    with Session(engine) as db:
+                        if db.get_one(AccountBackup, child).remote_status != "pending":
+                            break
+                    await asyncio.sleep(0.01)
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+
+    asyncio.run(scenario())
+    with Session(engine) as db:
+        saved = db.get(AccountBackup, child)
+        assert saved is not None
+        assert saved.remote_status == (
+            "failed"
+            if lookup_denied or remote_full == b"fake" or remote_child == b"decremental"
+            else "uploaded"
+        )
+
+
+def test_s3_verified_multipart_upload_creates_key_conditionally(
+    s3_requests: Stubber,
+) -> None:
+    target = backup_targets.S3Config(
+        kind="s3", bucket="account-copies", access_key="fake", secret_key="fake"
+    )
+    data = b"a" * (8 * 1024 * 1024)  # Default managed-transfer multipart threshold.
+    filename = f"{ARCHIVE}.tar.gz"
+    key = {"Bucket": target.bucket, "Key": filename}
+    part = {"ETag": '"archive-part"'}
+    s3_requests.add_client_error(
+        "get_object", "NoSuchKey", http_status_code=404, expected_params=key
+    )
+    s3_requests.add_response("create_multipart_upload", {"UploadId": "upload"}, key)
+    s3_requests.add_response(
+        "upload_part", part, {**key, "UploadId": "upload", "PartNumber": 1, "Body": ANY}
+    )
+    s3_requests.add_response(
+        "complete_multipart_upload",
+        {},
+        {
+            **key,
+            "UploadId": "upload",
+            "IfNoneMatch": "*",
+            "MultipartUpload": {"Parts": [{**part, "PartNumber": 1}]},
+        },
+    )
+    s3_requests.add_response(
+        "get_object", {"ContentLength": len(data), "Body": BytesIO(data)}, key
+    )
+    with BytesIO(data) as source:
+        backup_targets.remote_target(target).upload(
+            source, filename, len(data), verify_existing=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("protect_upload", "existing_data", "verify_existing"),
+    [
+        (True, None, False),
+        (False, None, False),
+        (True, None, True),
+        (True, b"archive", True),
+        (True, b"corrupt", True),
+    ],
+)
 def test_sftp_upload_pins_the_host_key_and_renames_completed_archive(
     monkeypatch: pytest.MonkeyPatch,
     protect_upload: bool,
+    existing_data: bytes | None,
+    verify_existing: bool,
 ) -> None:
     calls = []
+    filename = f"{ARCHIVE}.tar.gz"
+    final = f"/copies/{filename}"
     key = SimpleNamespace(asbytes=lambda: b"test public host key")
     fingerprint = (
         backup_targets.base64.b64encode(
@@ -611,19 +1046,26 @@ def test_sftp_upload_pins_the_host_key_and_renames_completed_archive(
                 return SimpleNamespace(st_mode=S_IFDIR | 0o755)
             if path == self.private:
                 return SimpleNamespace(st_mode=S_IFDIR | 0o700)
+            if path == final and existing_data is not None:
+                return self.stat()
             raise FileNotFoundError(path)
 
         private = ""
-        mode = 0o644
-        data = b""
+        mode = 0o644 if existing_data is None else 0o600
+        data = existing_data or b""
+        offset = 0
 
         def mkdir(self, path: str, mode: int) -> None:
             assert mode == 0o700
             self.private = path
 
         def open(self, path: str, mode: str) -> Self:
-            assert path.startswith(self.private + "/")
-            assert mode == "wx"
+            if path == final:
+                assert mode == "rb"
+                assert existing_data is not None
+            else:
+                assert self.private and path == f"{self.private}/{filename}"
+                assert mode == ("w+x" if verify_existing else "wx")
             return self
 
         def chmod(self, mode: int) -> None:
@@ -645,13 +1087,24 @@ def test_sftp_upload_pins_the_host_key_and_renames_completed_archive(
         def flush(self) -> None:
             pass
 
-        def rename(self, temporary: str, final: str) -> None:
+        def seek(self, offset: int) -> None:
+            self.offset = offset
+
+        def read(self, count: int) -> bytes:
+            data = self.data[self.offset : self.offset + count]
+            self.offset += len(data)
+            if data:
+                calls.append(("read", data))
+            return data
+
+        def rename(self, temporary: str, destination: str) -> None:
             assert self.data == b"archive"
-            assert temporary == f"{self.private}/{ARCHIVE}.tar.gz"
-            calls.append((final,))
+            assert temporary == f"{self.private}/{filename}"
+            assert destination == final
+            calls.append((destination,))
 
         def remove(self, path: str) -> None:
-            assert path == f"{self.private}/{ARCHIVE}.tar.gz"
+            assert path == f"{self.private}/{filename}"
 
         def rmdir(self, path: str) -> None:
             assert path == self.private
@@ -669,14 +1122,22 @@ def test_sftp_upload_pins_the_host_key_and_renames_completed_archive(
     )
     with BytesIO(b"archive") as source:
         adapter = backup_targets.remote_target(target)
-        if protect_upload:
-            adapter.upload(source, f"{ARCHIVE}.tar.gz", 7)
-            assert calls[1:] == [(b"archive",), (f"/copies/{ARCHIVE}.tar.gz",)]
-        else:
+        if not protect_upload:
             with pytest.raises(OSError, match="permissions"):
-                adapter.upload(source, f"{ARCHIVE}.tar.gz", 7)
+                adapter.upload(source, filename, 7, verify_existing=verify_existing)
             assert source.tell() == 0
-            assert len(calls) == 1
+            assert calls[1:] == []
+        elif existing_data == b"corrupt":
+            with pytest.raises(OSError, match="does not match"):
+                adapter.upload(source, filename, 7, verify_existing=verify_existing)
+            assert calls[1:] == [("read", existing_data)]
+        else:
+            adapter.upload(source, filename, 7, verify_existing=verify_existing)
+            reads = [("read", b"archive")] if verify_existing else []
+            if existing_data is None:
+                assert calls[1:] == [(b"archive",), *reads, (final,)]
+            else:
+                assert calls[1:] == reads
     assert calls[0] == ("backup.example.test", False, False)
 
 

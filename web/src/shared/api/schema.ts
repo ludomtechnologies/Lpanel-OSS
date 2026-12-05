@@ -3471,6 +3471,8 @@ export interface components {
         };
         /** ArchiveView */
         ArchiveView: {
+            /** Base Archive */
+            base_archive: string | null;
             /**
              * Created At
              * Format: date-time
@@ -4187,6 +4189,42 @@ export interface components {
             /** Domain */
             domain: string;
         };
+        /** DriveConfig */
+        DriveConfig: {
+            /** Client Id */
+            client_id: string;
+            /** Client Secret */
+            client_secret?: string | null;
+            /** Folder Id */
+            folder_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "drive";
+            /**
+             * Refresh Token
+             * Format: password
+             */
+            refresh_token: string;
+        };
+        /** DriveTargetView */
+        DriveTargetView: {
+            /**
+             * Authorization Failed
+             * @default false
+             */
+            authorization_failed?: boolean;
+            /** Client Id */
+            client_id: string;
+            /** Folder Id */
+            folder_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "drive";
+        };
         /** EmailRequest */
         EmailRequest: {
             /** Email */
@@ -4384,6 +4422,33 @@ export interface components {
             /** Local */
             local: string;
         };
+        /** FtpConfig */
+        FtpConfig: {
+            /** Host */
+            host: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "ftp" | "ftps";
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /**
+             * Port
+             * @default 21
+             */
+            port?: number;
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /** Username */
+            username: string;
+        };
         /** FtpCreate */
         FtpCreate: {
             /** Name */
@@ -4439,6 +4504,28 @@ export interface components {
             port: number;
             /** Sites */
             sites: components["schemas"]["FtpSite"][];
+        };
+        /** FtpLocation */
+        FtpLocation: {
+            /** Host */
+            host: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "ftp" | "ftps";
+            /**
+             * Port
+             * @default 21
+             */
+            port?: number;
+            /**
+             * Prefix
+             * @default
+             */
+            prefix?: string;
+            /** Username */
+            username: string;
         };
         /** FtpLogin */
         FtpLogin: {
@@ -7103,7 +7190,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": (components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"]) | null;
+                    "application/json": (components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"] | components["schemas"]["FtpLocation"] | components["schemas"]["DriveTargetView"]) | null;
                 };
             };
         };
@@ -7117,7 +7204,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["S3Config"] | components["schemas"]["SftpConfig"];
+                "application/json": components["schemas"]["S3Config"] | components["schemas"]["SftpConfig"] | components["schemas"]["FtpConfig"] | components["schemas"]["DriveConfig"];
             };
         };
         responses: {
@@ -7127,7 +7214,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"];
+                    "application/json": components["schemas"]["S3Location"] | components["schemas"]["SftpLocation"] | components["schemas"]["FtpLocation"] | components["schemas"]["DriveTargetView"];
                 };
             };
             /** @description Validation Error */

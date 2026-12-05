@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use lpanel_proto::{
     ErrorCode, ResponseError,
     validate::{self, BackupCreate, BackupDatabase, BackupKey, BackupRestore, DatabaseEngine},
@@ -34,6 +34,7 @@ use crate::{
 
 mod files;
 mod homes;
+mod incremental;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
@@ -41,6 +42,7 @@ pub(crate) use worker::verify_database_dump;
 
 const STORE: &str = "/var/lib/lpanel-backups";
 const FILES: &str = "files.tar";
+const DELTA: &str = "files.incremental.tar";
 const MANIFEST: &str = "manifest.json";
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 2 * 1024 * 1024;
@@ -70,6 +72,33 @@ struct Manifest {
     account: BackupCreate,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     failed_databases: BTreeSet<i64>,
+}
+
+impl Manifest {
+    fn files_member(&self) -> &'static str {
+        if self.account.base_archive.is_some() {
+            DELTA
+        } else {
+            FILES
+        }
+    }
+
+    fn check_identity(
+        &self,
+        (owner, account, id, user): (Owner, i64, &str, &str),
+    ) -> io::Result<()> {
+        if self.owner != owner
+            || self.account.account_uid != owner.uid
+            || self.account.account_id != account
+            || self.account.archive != id
+            || self.account.user != user
+        {
+            return Err(io::Error::other(
+                "backup does not match the current account",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Store(File);
@@ -110,6 +139,15 @@ impl Store {
         Ok(file)
     }
 
+    fn locked_archive(&self, account_id: i64, id: &str) -> io::Result<File> {
+        let file = self.open_archive(account_id, id)?;
+        flock(&file, FlockOperation::NonBlockingLockShared)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(file)
+    }
+
     fn available_scratch(&self) -> io::Result<u64> {
         let stats = rustix::fs::fstatvfs(&self.0)?;
         Ok(available_scratch(&stats))
@@ -129,6 +167,7 @@ impl Store {
         let limit = self.archive_limit(disk_mb)?;
         let mut retained = 0u64;
         let mut count = 0;
+        let mut archives = Vec::with_capacity(2);
         let prefix = format!("{account_id}-");
         for entry in fs::read_dir(self.path())? {
             check_deadline(deadline)?;
@@ -142,9 +181,12 @@ impl Store {
             };
             if validate::backup_key(account_id, archive).is_ok() {
                 match self.open_archive(account_id, archive) {
-                    Ok(archive) => {
-                        retained = retained.saturating_add(archive_usage(&archive.metadata()?));
+                    Ok(file) => {
+                        retained = retained.saturating_add(archive_usage(&file.metadata()?));
                         count += 1;
+                        if count <= 2 {
+                            archives.push(archive.to_owned());
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                     Err(error) => return Err(error),
@@ -152,13 +194,49 @@ impl Store {
             }
         }
         // Only one replacement may overlap the retained byte budget.
-        // Even after a plan downgrade, keep the sole usable archive until
-        // its replacement has been verified.
-        Ok(if count <= 1 || retained <= limit {
-            limit
+        // After a plan downgrade, the last usable point may occupy two
+        // archives (its delta and base). Allow a verified full replacement.
+        Ok(
+            if retained <= limit
+                || count <= 1
+                || (count == 2 && self.is_full_and_delta(account_id, &archives, deadline)?)
+            {
+                limit
+            } else {
+                0
+            },
+        )
+    }
+
+    fn is_full_and_delta(
+        &self,
+        account_id: i64,
+        ids: &[String],
+        deadline: Instant,
+    ) -> io::Result<bool> {
+        let read = |id: &str| {
+            let mut archive = open_tar(self.locked_archive(account_id, id)?, deadline)?;
+            let manifest = read_manifest(&mut archive.entries()?.raw(true))?;
+            manifest.check_identity((manifest.owner, account_id, id, &manifest.account.user))?;
+            Ok::<_, io::Error>(manifest)
+        };
+        let (first, second) = match (read(&ids[0]), read(&ids[1])) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(error);
+            }
+            _ => return Ok(false),
+        };
+        let (full, delta) = if first.account.base_archive.is_none() {
+            (first, second)
         } else {
-            0
-        })
+            (second, first)
+        };
+        Ok(full.account.base_archive.is_none()
+            && delta.account.base_archive.as_ref() == Some(&full.account.archive)
+            && full.owner == delta.owner
+            && full.account.account_id == delta.account.account_id
+            && full.account.user == delta.account.user)
     }
 
     fn delete(&self, key: &BackupKey) -> io::Result<()> {
@@ -328,22 +406,29 @@ enum Preparation {
 fn prepare_create(
     fs: &FsRoot,
     input: &BackupCreate,
+    owner: Owner,
     group: u32,
     deadline: Instant,
-    verify: impl FnOnce(&File, u64, Instant) -> Result<Value, ResponseError>,
+    verify: impl FnOnce(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>,
 ) -> Result<Preparation, ResponseError> {
     time_left(deadline)?;
     let store = Store::open(fs, group).map_err(storage_error)?;
     let limit = store.archive_limit(input.disk_mb).map_err(storage_error)?;
-    match store.open_archive(input.account_id, &input.archive) {
+    match store.locked_archive(input.account_id, &input.archive) {
         Ok(file) => {
-            flock(&file, FlockOperation::NonBlockingLockShared)
-                .map_err(io::Error::from)
+            let reader = File::open(directory_path(&file)).map_err(storage_error)?;
+            let mut archive = open_tar(reader, deadline).map_err(storage_error)?;
+            let manifest = read_manifest(&mut archive.entries().map_err(storage_error)?.raw(true))
                 .map_err(storage_error)?;
-            if file.metadata().map_err(storage_error)?.nlink() != 1 {
-                return Err(storage_error(io::ErrorKind::NotFound.into()));
+            manifest
+                .check_identity((owner, input.account_id, &input.archive, &input.user))
+                .map_err(storage_error)?;
+            if manifest.account.base_archive.is_some()
+                && manifest.account.base_archive != input.base_archive
+            {
+                return Err(storage_error(io::Error::other("backup base changed")));
             }
-            return verify(&file, limit, deadline).map(Preparation::Existing);
+            return verify(&file, limit, fs, deadline).map(Preparation::Existing);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(storage_error(error)),
@@ -374,7 +459,10 @@ async fn create(
     input: BackupCreate,
     group: u32,
     deadline: Instant,
-    verify: impl Fn(&File, u64, Instant) -> Result<Value, ResponseError> + Clone + Send + 'static,
+    verify: impl Fn(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>
+    + Clone
+    + Send
+    + 'static,
 ) -> Result<Value, ResponseError> {
     let _lock = ops.lock_account_database(&input.user, deadline).await?;
     let (owner, suspended) = account::ready_account(&ops.fs, &input.user)?;
@@ -385,7 +473,7 @@ async fn create(
     let fs = ops.fs.clone();
     let verify_existing = verify.clone();
     let (input, preparation) = blocking(move || {
-        let preparation = prepare_create(&fs, &input, group, deadline, verify_existing)?;
+        let preparation = prepare_create(&fs, &input, owner, group, deadline, verify_existing)?;
         Ok((input, preparation))
     })
     .await?;
@@ -439,10 +527,17 @@ async fn create(
         account: input,
         failed_databases,
     };
+    let fs = ops.fs.clone();
     blocking(move || {
-        publish(store, manifest, files, dumps, group, deadline, |file| {
-            verify(file, limit, deadline)
-        })
+        publish(
+            store,
+            manifest,
+            files,
+            dumps,
+            group,
+            deadline,
+            |file, verify_deadline| verify(file, limit, &fs, verify_deadline),
+        )
     })
     .await
 }
@@ -523,16 +618,51 @@ fn mysql_dump_command(
 
 fn publish(
     store: Store,
-    manifest: Manifest,
+    mut manifest: Manifest,
     files: File,
     dumps: Vec<File>,
     group: u32,
     deadline: Instant,
-    verify: impl FnOnce(&File) -> Result<Value, ResponseError>,
+    mut verify: impl FnMut(&File, Instant) -> Result<Value, ResponseError>,
 ) -> Result<Value, ResponseError> {
-    let stage =
-        stage_archive(&store, &manifest, files, dumps, group, deadline).map_err(storage_error)?;
-    let result = verify(stage.as_file())?;
+    let mut incremental = None;
+    if let Some(base) = manifest.account.base_archive.clone() {
+        manifest.version = 2;
+        // Reserve half of the remaining time for writing and verifying a full archive.
+        let incremental_deadline = deadline - time_left(deadline)? / 2;
+        let attempt = stage_incremental(
+            &store,
+            &manifest,
+            &base,
+            &files,
+            &dumps,
+            group,
+            incremental_deadline,
+        )
+        .map_err(storage_error)
+        .and_then(|stage| {
+            let result = verify(stage.as_file(), incremental_deadline)?;
+            time_left(incremental_deadline)?;
+            Ok((result, stage))
+        });
+        match attempt {
+            Ok(verified) => incremental = Some(verified),
+            Err(error) => {
+                time_left(deadline)?;
+                tracing::info!(code = ?error.code, "using a full backup because the incremental could not be completed");
+                manifest.account.base_archive = None;
+                manifest.version = 1;
+            }
+        }
+    }
+    let (result, stage) = match incremental {
+        Some(verified) => verified,
+        None => {
+            let stage = stage_archive(&store, &manifest, &files, &dumps, group, 0, deadline)
+                .map_err(storage_error)?;
+            (verify(stage.as_file(), deadline)?, stage)
+        }
+    };
     let name = Store::filename(manifest.account.account_id, &manifest.account.archive);
     time_left(deadline)?;
     stage
@@ -542,23 +672,51 @@ fn publish(
     Ok(result)
 }
 
+fn stage_incremental(
+    store: &Store,
+    manifest: &Manifest,
+    base: &str,
+    files: &File,
+    dumps: &[File],
+    group: u32,
+    deadline: Instant,
+) -> io::Result<tempfile::NamedTempFile> {
+    let (base_files, base_usage) = load_base(store, manifest, base, deadline)?;
+    let mut delta = tempfile::tempfile_in(store.path())?;
+    base_files.write_delta(
+        files,
+        LimitedWriter {
+            inner: &mut delta,
+            quota: MAX_PAYLOAD,
+            scratch: store.available_scratch()?,
+        },
+        deadline,
+    )?;
+    // Verification will reopen the base. Release the current scratch copy.
+    drop(base_files);
+    stage_archive(store, manifest, &delta, dumps, group, base_usage, deadline)
+}
+
 fn stage_archive(
     store: &Store,
     manifest: &Manifest,
-    files: File,
-    dumps: Vec<File>,
+    files: &File,
+    dumps: &[File],
     group: u32,
+    base_usage: u64,
     deadline: Instant,
 ) -> io::Result<tempfile::NamedTempFile> {
     check_deadline(deadline)?;
     let mut stage = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempfile_in(store.path())?;
-    let allowance = store.replacement_allowance(
-        manifest.account.account_id,
-        manifest.account.disk_mb,
-        deadline,
-    )?;
+    let allowance = store
+        .replacement_allowance(
+            manifest.account.account_id,
+            manifest.account.disk_mb,
+            deadline,
+        )?
+        .saturating_sub(base_usage);
     let writer = LimitedWriter {
         inner: &mut stage,
         quota: allowance,
@@ -573,7 +731,7 @@ fn stage_archive(
     header.set_size(metadata.len() as u64);
     header.set_mode(0o600);
     archive.append_data(&mut header, MANIFEST, &metadata[..])?;
-    append(&mut archive, FILES, files, deadline)?;
+    append(&mut archive, manifest.files_member(), files, deadline)?;
     for (db, dump) in manifest
         .account
         .databases
@@ -598,13 +756,14 @@ fn stage_archive(
 fn append(
     archive: &mut tar::Builder<impl Write>,
     name: &str,
-    file: File,
+    file: &File,
     deadline: Instant,
 ) -> io::Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(file.metadata()?.len());
     header.set_mode(0o600);
-    archive.append_data(&mut header, name, DeadlineReader(file, deadline))
+    let reader = File::open(directory_path(file))?;
+    archive.append_data(&mut header, name, DeadlineReader(reader, deadline))
 }
 
 async fn restore(
@@ -639,14 +798,8 @@ async fn restore(
         }
         let store = Store::open(&fs, group).map_err(storage_error)?;
         let file = store
-            .open_archive(account_id, &archive)
+            .locked_archive(account_id, &archive)
             .map_err(storage_error)?;
-        flock(&file, FlockOperation::NonBlockingLockShared)
-            .map_err(io::Error::from)
-            .map_err(storage_error)?;
-        if file.metadata().map_err(storage_error)?.nlink() != 1 {
-            return Err(storage_error(io::ErrorKind::NotFound.into()));
-        }
         extract(
             &store,
             file,
@@ -795,19 +948,62 @@ fn extract(
     database: Option<&BackupDatabase>,
     deadline: Instant,
 ) -> io::Result<File> {
+    let (manifest, source) = extract_member(store, file, identity, database, false, deadline)?;
+    let Some(base) = &manifest.account.base_archive else {
+        return Ok(source);
+    };
+    if database.is_some() {
+        return Ok(source);
+    }
+    let (mut base_files, _) = load_base(store, &manifest, base, deadline)?;
+    let mut full = tempfile::tempfile_in(store.path())?;
+    base_files.resolve(
+        source,
+        LimitedWriter {
+            inner: &mut full,
+            quota: MAX_PAYLOAD,
+            scratch: store.available_scratch()?,
+        },
+        deadline,
+    )?;
+    full.rewind()?;
+    Ok(full)
+}
+
+fn load_base(
+    store: &Store,
+    manifest: &Manifest,
+    base: &str,
+    deadline: Instant,
+) -> io::Result<(incremental::FullFiles, u64)> {
+    let account = &manifest.account;
+    let file = store.locked_archive(account.account_id, base)?;
+    let usage = archive_usage(&file.metadata()?);
+    let (_, source) = extract_member(
+        store,
+        file,
+        (manifest.owner, account.account_id, base, &account.user),
+        None,
+        true,
+        deadline,
+    )?;
+    Ok((incremental::FullFiles::index(source, deadline)?, usage))
+}
+
+fn extract_member(
+    store: &Store,
+    file: File,
+    identity: (Owner, i64, &str, &str),
+    database: Option<&BackupDatabase>,
+    require_full: bool,
+    deadline: Instant,
+) -> io::Result<(Manifest, File)> {
     let mut archive = open_tar(file, deadline)?;
     let mut entries = archive.entries()?.raw(true);
     let manifest = read_manifest(&mut entries)?;
-    let (owner, account, id, user) = identity;
-    if manifest.version != 1
-        || manifest.owner != owner
-        || manifest.account.account_id != account
-        || manifest.account.archive != id
-        || manifest.account.user != user
-    {
-        return Err(io::Error::other(
-            "backup does not match the current account",
-        ));
+    manifest.check_identity(identity)?;
+    if require_full && manifest.account.base_archive.is_some() {
+        return Err(io::Error::other("incremental base must be a full backup"));
     }
     let target = if let Some(db) = database {
         if !manifest.account.databases.iter().any(|saved| {
@@ -829,7 +1025,7 @@ fn extract(
         }
         db_entry(db)
     } else {
-        FILES.into()
+        manifest.files_member().into()
     };
     // Stage the selected member and verify the complete gzip stream before
     // making any changes to the live account.
@@ -854,8 +1050,10 @@ fn extract(
             source = Some(file);
         }
     }
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    source.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "backup contents not found"))
+    verify_tar_tail(archive.into_inner())?;
+    let source = source
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "backup contents not found"))?;
+    Ok((manifest, source))
 }
 
 fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> io::Result<Manifest> {
@@ -878,6 +1076,17 @@ fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> io::Result<Manif
         return Err(io::Error::other(
             "invalid failed database in backup manifest",
         ));
+    }
+    let valid = match (manifest.version, &manifest.account.base_archive) {
+        (1, None) => true,
+        (2, Some(base)) => {
+            base != &manifest.account.archive
+                && validate::backup_key(manifest.account.account_id, base).is_ok()
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(io::Error::other("invalid backup chain metadata"));
     }
     Ok(manifest)
 }
@@ -967,21 +1176,26 @@ fn consume(remaining: &mut u64, file: &mut File) -> io::Result<()> {
     file.rewind()
 }
 
-fn archive_result(file: &File, limit: u64, deadline: Instant) -> Result<Value, ResponseError> {
-    verify_archive(file, limit, deadline).map_err(storage_error)
+fn archive_result(
+    file: &File,
+    limit: u64,
+    fs: &FsRoot,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    verify_archive(file, limit, fs, deadline).map_err(storage_error)
 }
 
-fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Value> {
+fn verify_archive(file: &File, limit: u64, fs: &FsRoot, deadline: Instant) -> io::Result<Value> {
     let meta = file.metadata()?;
     let mut reader = file.try_clone()?;
     reader.rewind()?;
     let mut archive = open_tar(reader, deadline)?;
     let mut entries = archive.entries()?.raw(true);
     let manifest = read_manifest(&mut entries)?;
-    let databases = manifest.account.databases;
+    let databases = &manifest.account.databases;
     let mut reported = Vec::with_capacity(databases.len());
     let mut remaining = MAX_PAYLOAD;
-    for (name, db) in std::iter::once((FILES.to_owned(), None))
+    for (name, db) in std::iter::once((manifest.files_member().to_owned(), None))
         .chain(databases.iter().map(|db| (db_entry(db), Some(db))))
     {
         if let Some(db) = db
@@ -1005,6 +1219,16 @@ fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Valu
             .ok_or_else(|| io::Error::other("backup exceeds the payload limit"))?;
         let size = entry.size();
         let mut contents = entry.take(size);
+        if name == DELTA {
+            let store = Store(fs.trusted_directory(Path::new(STORE))?);
+            let base = manifest
+                .account
+                .base_archive
+                .as_deref()
+                .ok_or_else(|| io::Error::other("missing incremental base"))?;
+            let (mut full, _) = load_base(&store, &manifest, base, deadline)?;
+            full.resolve(&mut contents, io::sink(), deadline)?;
+        }
         if let Some(db) = db {
             let reason = match db.engine {
                 DatabaseEngine::Mariadb => {
@@ -1035,16 +1259,17 @@ fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Valu
     if entries.next().transpose()?.is_some() {
         return Err(io::Error::other("unexpected backup member"));
     }
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    verify_tar_tail(archive.into_inner())?;
     Ok(json!({
         "size_bytes": meta.len(),
         "storage_bytes": archive_usage(&meta),
         "storage_limit": limit,
+        "base_archive": manifest.account.base_archive,
         "databases": reported
     }))
 }
 
-type ArchiveReader = DeadlineReader<GzDecoder<DeadlineReader<File>>>;
+type ArchiveReader = DeadlineReader<MultiGzDecoder<DeadlineReader<File>>>;
 
 fn open_tar(
     file: File,
@@ -1054,7 +1279,7 @@ fn open_tar(
     if file.metadata()?.len() > MAX_COMPRESSED_ARCHIVE {
         return Err(io::Error::other("backup exceeds the compressed size limit"));
     }
-    let decoder = GzDecoder::new(DeadlineReader(file, deadline));
+    let decoder = MultiGzDecoder::new(DeadlineReader(file, deadline));
     Ok(tar::Archive::new(BoundedReader(
         DeadlineReader(decoder, deadline),
         MAX_ARCHIVE_STREAM,
@@ -1066,6 +1291,21 @@ fn check_deadline(deadline: Instant) -> io::Result<()> {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
+}
+
+fn verify_tar_tail(mut reader: impl Read) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if buffer[..count].iter().any(|&byte| byte != 0) {
+            return Err(io::Error::other(
+                "unexpected data after the backup tar archive",
+            ));
+        }
+    }
 }
 
 fn storage_error(error: io::Error) -> ResponseError {

@@ -11,12 +11,12 @@ use std::{
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 
 use crate::{
     account::config_error,
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
-    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host, wait_for_service},
+    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host},
     fs_root::FsRoot,
     operations::Operations,
     phpmyadmin,
@@ -634,9 +634,7 @@ impl Snapshot {
     ) -> Result<(), ResponseError> {
         if let Some((before, plan)) = &self.packages {
             // A killed APT/systemctl client can leave a systemd job in flight.
-            // Let a settling job finish without releasing the recovery locks
-            // and waiting for another pass through the retry queue.
-            UnitState::wait_for_recovery(host, &self.version, deadline).await?;
+            UnitState::wait_until_settled(host, &self.version, deadline).await?;
             plan.rollback(host, before, deadline).await?;
         }
         Ok(())
@@ -785,29 +783,42 @@ impl UnitState {
         version: &str,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
-        Self::probe(ops, version, deadline)
+        Self::read_or_pending(ops, version, deadline)
             .await?
             .ok_or_else(interrupted)
     }
 
-    async fn wait_for_recovery(
+    async fn wait_until_settled(
         ops: &PhpHost<'_>,
         version: &str,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
-        if Self::probe(ops, version, deadline).await?.is_some() {
+        if Self::read_or_pending(ops, version, deadline)
+            .await?
+            .is_some()
+        {
             return Ok(());
         }
-        // Recheck once before deferring to the outer recovery retries. The
-        // retained journal blocks mutations until rollback is verified.
-        let recheck_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
-        if !wait_for_service(recheck_deadline).await {
-            return Err(interrupted());
+
+        // Give a finishing job a brief chance to settle while we still hold
+        // the configuration lock. Longer jobs retain the journal for replay.
+        let settle_until = deadline.min(Instant::now() + Duration::from_millis(250));
+        loop {
+            let next_check = Instant::now() + Duration::from_millis(50);
+            if next_check >= settle_until {
+                return Err(interrupted());
+            }
+            sleep_until(next_check).await;
+            if Self::read_or_pending(ops, version, settle_until)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
         }
-        Self::read(ops, version, recheck_deadline).await.map(drop)
     }
 
-    async fn probe(
+    async fn read_or_pending(
         ops: &PhpHost<'_>,
         version: &str,
         deadline: Instant,
@@ -831,8 +842,10 @@ impl UnitState {
         ) else {
             return Err(interrupted());
         };
-        if !matches!(job, "" | "0") {
-            return Ok(None);
+        match job {
+            "" | "0" => (),
+            id if id.parse::<u32>().is_ok_and(|id| id > 0) => return Ok(None),
+            _ => return Err(interrupted()),
         }
         if !matches!(load, "loaded" | "not-found")
             || !matches!(active, "active" | "inactive" | "failed")

@@ -35,6 +35,7 @@ fn database() -> BackupDatabase {
 }
 
 fn publish_test_archive(
+    fs: &FsRoot,
     store: &Store,
     manifest: Manifest,
     files: File,
@@ -48,7 +49,7 @@ fn publish_test_archive(
         dumps,
         owner().gid,
         deadline,
-        |file| archive_result(file, 16 * 1024 * 1024, deadline),
+        |file, verify_deadline| archive_result(file, 16 * 1024 * 1024, fs, verify_deadline),
     )
 }
 
@@ -59,6 +60,7 @@ fn input(owner: Owner) -> BackupCreate {
         account_id: 91,
         archive: ID.into(),
         plan_id: 3,
+        base_archive: None,
         disk_mb: 16,
         sites: vec![],
         databases: vec![],
@@ -136,14 +138,14 @@ async fn another_accounts_rpc_completes_during_publish_and_retry_verification() 
         let (started, observed) = oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let gate = Arc::new(std::sync::Mutex::new(Some((started, wait))));
-        let verify = move |file: &File, limit, deadline| {
+        let verify = move |file: &File, limit, fs: &FsRoot, deadline| {
             let (started, wait) = gate.lock().unwrap().take().unwrap();
             let begin = std::time::Instant::now();
             started.send(begin).unwrap();
             // Stop waiting on a regression so the test reports a failure.
             wait.recv_timeout(Duration::from_secs(2))
                 .expect("independent RPC stalled");
-            archive_result(file, limit, deadline)
+            archive_result(file, limit, fs, deadline)
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let probe = async {
@@ -240,6 +242,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
             account_id: 91,
             archive: ID.into(),
             plan_id: 3,
+            base_archive: None,
             disk_mb: 16,
             sites: vec![validate::BackupSite {
                 domain: "alice.example.net".into(),
@@ -260,6 +263,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let result = publish_test_archive(
+        &FsRoot::new(root.path()).unwrap(),
         &store,
         manifest,
         files,
@@ -349,6 +353,234 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
 }
 
 #[test]
+fn incrementals_reference_the_full_backup_and_restore_each_selected_snapshot() {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    const FIRST: &str = "11111111111111111111111111111111";
+    const SECOND: &str = "22222222222222222222222222222222";
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let fs = FsRoot::new(root.path()).unwrap();
+    let source = root.path().join("source");
+    fs::create_dir_all(source.join("web")).unwrap();
+    let home = files::open_home(&source).unwrap();
+    let mut unchanged = vec![0; 2 * 1024 * 1024];
+    SystemRandom::new().fill(&mut unchanged).unwrap();
+    // Exercise GNU long-name handling and byte paths as well as ordinary files.
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = vec![b'x'; 120];
+    name.push(0xff);
+    let unchanged_path = Path::new(std::ffi::OsStr::from_bytes(&name));
+    fs::write(source.join(unchanged_path), &unchanged).unwrap();
+    fs::write(source.join("web/index"), b"base").unwrap();
+    fs::write(source.join("removed"), b"before deletion").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let create = |id: &str, base: Option<&str>, sql: &[u8]| {
+        let mut account = input(owner());
+        account.archive = id.into();
+        account.base_archive = base.map(str::to_owned);
+        account.databases.push(database());
+        let files = tempfile::tempfile_in(store.path()).unwrap();
+        files::archive(&home, &files).unwrap();
+        let mut dump = tempfile::tempfile_in(store.path()).unwrap();
+        dump.write_all(sql).unwrap();
+        publish_test_archive(
+            &fs,
+            &store,
+            Manifest {
+                version: 1,
+                owner: owner(),
+                suspended: false,
+                failed_databases: BTreeSet::new(),
+                account,
+            },
+            files,
+            vec![dump],
+            deadline,
+        )
+        .unwrap()
+    };
+    let full = create(ID, None, SQL);
+    assert!(full["base_archive"].is_null());
+
+    fs::write(source.join("web/index"), b"edit").unwrap();
+    fs::remove_file(source.join("removed")).unwrap();
+    fs::write(source.join("first-only"), b"new").unwrap();
+    fs::set_permissions(source.join(unchanged_path), Permissions::from_mode(0o600)).unwrap();
+    let first = create(FIRST, Some(ID), b"SELECT 2;\n");
+    assert_eq!(first["base_archive"], ID);
+    assert!(first["size_bytes"].as_u64().unwrap() < full["size_bytes"].as_u64().unwrap() / 4);
+
+    fs::write(source.join("web/index"), b"base").unwrap();
+    fs::remove_file(source.join("first-only")).unwrap();
+    let second = create(SECOND, Some(ID), b"SELECT 3;\n");
+    assert_eq!(second["base_archive"], ID);
+    let restore_snapshot = |id| {
+        let target = tempfile::tempdir().unwrap();
+        let resolved = extract(
+            &store,
+            store.locked_archive(91, id).unwrap(),
+            (owner(), 91, id, "alice"),
+            None,
+            deadline,
+        )
+        .unwrap();
+        files::prepare(
+            &files::open_home(target.path()).unwrap(),
+            resolved,
+            files::MAX_ENTRIES,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(target.path().join(unchanged_path)).unwrap(),
+            unchanged
+        );
+        target
+    };
+    let at_full = restore_snapshot(ID);
+    assert!(at_full.path().join("removed").exists());
+    let at_first = restore_snapshot(FIRST);
+    assert_eq!(
+        fs::read(at_first.path().join("web/index")).unwrap(),
+        b"edit"
+    );
+    assert!(!at_first.path().join("removed").exists());
+    assert!(at_first.path().join("first-only").exists());
+    assert_eq!(
+        fs::metadata(at_first.path().join(unchanged_path))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    store
+        .delete(&BackupKey {
+            account_id: 91,
+            archive: FIRST.into(),
+        })
+        .unwrap();
+    assert_eq!(
+        store.replacement_allowance(91, 1, deadline).unwrap(),
+        1024 * 1024
+    );
+    let at_second = restore_snapshot(SECOND);
+    assert_eq!(
+        fs::read(at_second.path().join("web/index")).unwrap(),
+        b"base"
+    );
+    assert!(!at_second.path().join("first-only").exists());
+    assert!(!at_second.path().join("removed").exists());
+
+    let open_second = || store.locked_archive(91, SECOND).unwrap();
+    let mut selected = String::new();
+    extract(
+        &store,
+        open_second(),
+        (owner(), 91, SECOND, "alice"),
+        Some(&database()),
+        deadline,
+    )
+    .unwrap()
+    .read_to_string(&mut selected)
+    .unwrap();
+    assert_eq!(selected, "SELECT 3;\n");
+
+    store
+        .delete(&BackupKey {
+            account_id: 91,
+            archive: ID.into(),
+        })
+        .unwrap();
+    assert!(archive_result(&open_second(), MAX_PAYLOAD, &fs, deadline).is_err());
+    // A structurally valid archive with the same identity but different base
+    // contents cannot satisfy the selected point's SHA-256 references.
+    fs::write(source.join(unchanged_path), vec![0; unchanged.len()]).unwrap();
+    create(ID, None, SQL);
+    assert!(archive_result(&open_second(), MAX_PAYLOAD, &fs, deadline).is_err());
+    assert!(
+        extract(
+            &store,
+            open_second(),
+            (owner(), 91, SECOND, "alice"),
+            None,
+            deadline
+        )
+        .is_err()
+    );
+    // Incrementals can never serve as the base of another incremental.
+    let fallback = create(FIRST, Some(SECOND), SQL);
+    assert!(fallback["base_archive"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn incremental_verification_timeout_leaves_time_for_a_verified_full() {
+    blocking(|| {
+        const NEXT: &str = "11111111111111111111111111111111";
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let fs = FsRoot::new(root.path()).unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("index"), b"snapshot").unwrap();
+        let home = files::open_home(&source).unwrap();
+        let archive_files = || {
+            let files = tempfile::tempfile_in(store.path()).unwrap();
+            files::archive(&home, &files).unwrap();
+            files
+        };
+        let manifest = Manifest {
+            version: 1,
+            owner: owner(),
+            suspended: false,
+            failed_databases: BTreeSet::new(),
+            account: input(owner()),
+        };
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        publish_test_archive(&fs, &store, manifest, archive_files(), vec![], deadline).unwrap();
+
+        let mut account = input(owner());
+        account.archive = NEXT.into();
+        account.base_archive = Some(ID.into());
+        let mut verifications = Vec::new();
+        let result = publish(
+            Store(store.0.try_clone().unwrap()),
+            Manifest {
+                version: 1,
+                owner: owner(),
+                suspended: false,
+                failed_databases: BTreeSet::new(),
+                account,
+            },
+            archive_files(),
+            vec![],
+            owner().gid,
+            deadline,
+            |file, verify_deadline| {
+                verifications.push(verify_deadline);
+                if verifications.len() == 1 {
+                    tokio::runtime::Handle::current()
+                        .block_on(tokio::time::advance(Duration::from_secs(5)));
+                }
+                archive_result(file, MAX_PAYLOAD, &fs, verify_deadline)
+            },
+        )
+        .unwrap();
+        assert_eq!(verifications, [start + Duration::from_secs(5), deadline]);
+        assert!(result["base_archive"].is_null());
+        let saved = store.locked_archive(91, NEXT).unwrap();
+        assert_eq!(
+            archive_result(&saved, MAX_PAYLOAD, &fs, deadline).unwrap(),
+            result
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn verification_enforces_the_stream_byte_limit_and_deadline() {
     let mut output = Vec::new();
     let error = BoundedReader(&b"abc"[..], 2)
@@ -408,6 +640,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
     let files = tempfile::tempfile_in(store.path()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     publish_test_archive(
+        &FsRoot::new(root.path()).unwrap(),
         &store,
         Manifest {
             version: 1,
@@ -420,6 +653,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
                 account_id: 91,
                 archive: ID.into(),
                 plan_id: 3,
+                base_archive: None,
                 disk_mb: 16,
                 sites: vec![],
                 databases: vec![],
@@ -438,7 +672,15 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
     archive
         .set_len(archive.metadata().unwrap().len() - 4)
         .unwrap();
-    assert!(archive_result(&archive, 16 * 1024 * 1024, deadline).is_err());
+    assert!(
+        archive_result(
+            &archive,
+            16 * 1024 * 1024,
+            &FsRoot::new(root.path()).unwrap(),
+            deadline
+        )
+        .is_err()
+    );
 
     let store = self::store(root.path());
     assert!(
@@ -560,6 +802,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
         source.write_all(&incompressible).unwrap();
         source.rewind().unwrap();
         publish_test_archive(
+            &FsRoot::new(root.path()).unwrap(),
             &store,
             Manifest {
                 version: 1,
@@ -572,6 +815,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
                     user: "alice".into(),
                     account_uid: owner().uid,
                     plan_id: 3,
+                    base_archive: None,
                     disk_mb: 1,
                     sites: vec![],
                     databases: vec![],
@@ -650,6 +894,7 @@ fn mixed_backups_preserve_the_archive_engine_and_restore_only_the_matching_membe
     postgres_dump.rewind().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = publish_test_archive(
+        &FsRoot::new(root.path()).unwrap(),
         &store,
         manifest,
         tempfile::tempfile().unwrap(),

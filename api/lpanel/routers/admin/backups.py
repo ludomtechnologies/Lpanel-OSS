@@ -55,12 +55,11 @@ def set_schedule(
 @router.get("/target")
 def get_target(request: Request, db: Db) -> backup_targets.TargetLocation | None:
     try:
-        config = backups.remote_config(
+        return backups.remote_target_view(
             db, get_settings(request).secret_key.get_secret_value()
         )
     except backups.BackupConflict as error:
         raise HTTPException(409, str(error)) from None
-    return backup_targets.location(config) if config is not None else None
 
 
 @router.put("/target")
@@ -70,13 +69,16 @@ def set_target(
     db: Db,
     admin: Admin,
 ) -> backup_targets.TargetLocation:
-    backups.set_remote(
-        db,
-        config,
-        get_settings(request).secret_key.get_secret_value(),
-        admin.id,
-        client_ip(request),
-    )
+    try:
+        backups.set_remote(
+            db,
+            config,
+            get_settings(request).secret_key.get_secret_value(),
+            admin.id,
+            client_ip(request),
+        )
+    except backups.BackupConflict as error:
+        raise HTTPException(409, str(error)) from None
     return backup_targets.location(config)
 
 

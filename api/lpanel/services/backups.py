@@ -8,7 +8,9 @@ import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -25,9 +27,19 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from sqlalchemy import ColumnElement, Engine, case, func, literal, select
+from sqlalchemy import (
+    ColumnElement,
+    Engine,
+    Select,
+    case,
+    func,
+    literal,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
@@ -40,6 +52,7 @@ from lpanel.models import (
     DatabaseEngine,
     Job,
     Plan,
+    RemoteBackupCopy,
     Setting,
     Site,
 )
@@ -50,9 +63,22 @@ from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 KIND = "account.backup"
 STORAGE_DIR = Path("/var/lib/lpanel-backups")
 DEFAULT_KEEP = 3
+MAX_POINTS_PER_FULL = 7
+MAX_FULL_AGE = timedelta(days=28)
 POLL_INTERVAL = 30.0
 REMOTE_POLL_INTERVAL = 2.0
+REMOTE_UPLOAD_SLOTS = 2
 REMOTE_TIMEOUT = 15 * 60.0
+REMOTE_CONTROL_TIMEOUT = 60.0
+FTP_TRANSFER_BYTES_PER_SECOND = 4 * 1024**2
+MAX_ARCHIVE_BYTES = 10 * 1024**3
+REMOTE_UPLOAD_RETRIES = (15, 60)
+# Give an archive that has already been attempted time for retries.
+REMOTE_ATTEMPT_WINDOW = timedelta(
+    seconds=2 * (REMOTE_TIMEOUT + REMOTE_CONTROL_TIMEOUT) + REMOTE_POLL_INTERVAL
+)
+REMOTE_PRUNE_RETRY = timedelta(minutes=5)
+DRIVE_AUTHORIZATION_SETTING = "backup.remote.drive_authorization_failed"
 # The agent's five-minute work budget plus time for cleanup and the reply.
 BACKUP_RPC_TIMEOUT = 5 * 60 + 40
 PERIODS = {"daily": timedelta(days=1), "weekly": timedelta(weeks=1)}
@@ -70,6 +96,16 @@ class ArchiveNotFound(Exception):
 
 class BackupConflict(Exception):
     pass
+
+
+class RemoteTargetChanged(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class RemoteConfiguration:
+    config: backup_targets.TargetConfig
+    token: str = field(repr=False)
 
 
 class ScheduleInput(BaseModel):
@@ -99,6 +135,7 @@ class ArchiveView(BaseModel):
     created_at: datetime
     status: Literal["queued", "running", "ok", "failed"]
     size_bytes: int | None
+    base_archive: BackupId | None
     databases: list[SavedDatabase]
     remote_status: RemoteStatus
 
@@ -148,9 +185,10 @@ class RestoreInput(BaseModel):
 
 
 class AgentArchive(BaseModel):
-    size_bytes: int = Field(strict=True, gt=0, le=10 * 1024**3)
+    size_bytes: int = Field(strict=True, gt=0, le=MAX_ARCHIVE_BYTES)
     storage_bytes: int | None = Field(default=None, strict=True, gt=0)
     storage_limit: int | None = Field(default=None, strict=True, gt=0)
+    base_archive: BackupId | None = None
     databases: list[SavedDatabase]
 
 
@@ -232,6 +270,7 @@ def inventory(db: Session, owner: int) -> list[BackupAccountView]:
                     "created_at": job.created_at.replace(tzinfo=UTC),
                     "status": job.status,
                     "size_bytes": archive.size_bytes,
+                    "base_archive": archive.base_archive,
                     "databases": archive.databases,
                     "remote_status": archive.remote_status,
                 }
@@ -275,11 +314,12 @@ def queue_backup(
 ) -> Job:
     accounts.require_available(account)
     require_idle(db, account.id)
-    keep = db.scalar(
+    configured_keep = db.scalar(
         select(AccountBackupSchedule.keep).where(
             AccountBackupSchedule.account_id == account.id
         )
     )
+    keep = configured_keep if configured_keep is not None else DEFAULT_KEEP
     archives = db.execute(
         select(AccountBackup, Job)
         .join(Job, Job.id == AccountBackup.job_id)
@@ -290,15 +330,59 @@ def queue_backup(
         .order_by(Job.id.desc())
     ).all()
     budget = retention_budget(account, db.get(Plan, account.plan_id))
-    if len(archives) > 1 and (
-        any(archive.removing for archive, _ in archives)
-        or len(archives) > (keep if keep is not None else DEFAULT_KEEP)
-        or sum(archive_storage(archive, job) for archive, job in archives)
-        > archive_budget(archives[0][1], budget)
-    ):
-        raise BackupConflict(
-            "Backup retention is removing older archives. Try again shortly."
+    base_archive = None
+    if archives:
+        newest, job = archives[0]
+        protected = {newest.id, newest.base_archive}
+        effective_budget = archive_budget(job, budget)
+        offsite = {
+            archive_id
+            for row, job in archives
+            if _pending_offsite(row, job)
+            for archive_id in (row.id, row.base_archive)
+        }
+        sizes = {row.id: archive_storage(row, job) for row, job in archives}
+        local = sizes.keys() - offsite
+        used = sum(sizes.values())
+        over_budget = used > effective_budget
+        # Pending copies can exceed the ordinary retention count. The agent
+        # still enforces its filesystem limit, and maintenance enforces the
+        # account's configured byte cap.
+        if (
+            any(row.removing for row, _ in archives)
+            or (used > budget and bool(sizes.keys() - protected))
+            or (
+                (
+                    len(local) > keep
+                    or sum(sizes[item] for item in local) > effective_budget
+                )
+                and bool(local - protected)
+            )
+        ):
+            raise BackupConflict(
+                "Backup retention is removing older archives. Try again shortly."
+            )
+        # Failed create jobs survive archive pruning. Keep trying a full backup
+        # until a verified replacement gives the account a new starting point.
+        failed_since_newest = db.scalar(
+            select(Job.id)
+            .where(
+                Job.account_id == account.id,
+                Job.kind == KIND,
+                Job.id > newest.job_id,
+                Job.status == "failed",
+                Job.params["action"].as_string() == "create",
+            )
+            .limit(1)
         )
+        if not over_budget and failed_since_newest is None:
+            for count, (row, job) in enumerate(archives, start=1):
+                if count >= min(keep, MAX_POINTS_PER_FULL):
+                    break
+                if row.base_archive is None:
+                    if job.status == "ok" and job.created_at >= now() - MAX_FULL_AGE:
+                        base_archive = row.id
+                    break
     archive_id = uuid4().hex
     job = enqueue(
         db,
@@ -314,6 +398,7 @@ def queue_backup(
             id=archive_id,
             account_id=account.id,
             job_id=job.id,
+            base_archive=base_archive,
             databases=[],
             remote_status="disabled",
         )
@@ -463,18 +548,49 @@ def stream(source: BinaryIO) -> Iterator[bytes]:
         yield data
 
 
-def remote_config(db: Session, secret: str) -> backup_targets.TargetConfig | None:
+def remote_config(db: Session, secret: str) -> RemoteConfiguration | None:
     stored = db.get(Setting, backup_targets.TARGET_SETTING)
     if stored is None:
         return None
     if not isinstance(stored.value, str):
         raise BackupConflict("The remote backup configuration could not be read.")
     try:
-        return backup_targets.decrypt(stored.value, secret)
+        return RemoteConfiguration(
+            backup_targets.decrypt(stored.value, secret), stored.value
+        )
     except (InvalidToken, ValidationError):
         raise BackupConflict(
             "The remote backup configuration could not be read."
         ) from None
+
+
+def remote_target_view(
+    db: Session, secret: str
+) -> backup_targets.TargetLocation | None:
+    target = remote_config(db, secret)
+    if target is None:
+        return None
+    return backup_targets.location(
+        target.config,
+        authorization_failed=db.get(Setting, DRIVE_AUTHORIZATION_SETTING) is not None,
+    )
+
+
+def _require_remote_target(db: Session, target: RemoteConfiguration | None) -> None:
+    stored = db.get(Setting, backup_targets.TARGET_SETTING)
+    if (stored is None and target is None) or (
+        stored is not None and target is not None and stored.value == target.token
+    ):
+        return
+    raise RemoteTargetChanged
+
+
+def _set_drive_authorization_failed(db: Session, failed: bool) -> None:
+    stored = db.get(Setting, DRIVE_AUTHORIZATION_SETTING)
+    if failed and stored is None:
+        db.add(Setting(key=DRIVE_AUTHORIZATION_SETTING, value=True))
+    elif not failed and stored is not None:
+        db.delete(stored)
 
 
 def set_remote(
@@ -486,6 +602,30 @@ def set_remote(
 ) -> None:
     with write_transaction(db):
         stored = db.get(Setting, backup_targets.TARGET_SETTING)
+        if isinstance(config, backup_targets.DriveConfig) and stored is not None:
+            try:
+                previous = remote_config(db, secret)
+            except BackupConflict:
+                if "client_secret" not in config.model_fields_set:
+                    raise
+                previous = None
+            if previous is not None and isinstance(
+                previous.config, backup_targets.DriveConfig
+            ):
+                existing = previous.config
+                if (
+                    existing.client_id == config.client_id
+                    and "client_secret" not in config.model_fields_set
+                ):
+                    config = config.model_copy(
+                        update={"client_secret": existing.client_secret}
+                    )
+                if (
+                    existing.client_id == config.client_id
+                    and existing.folder_id == config.folder_id
+                    and existing != config
+                ):
+                    _retry_drive_uploads(db)
         if config is not None:
             token = backup_targets.encrypt(config, secret)
             if stored is None:
@@ -494,6 +634,7 @@ def set_remote(
                 stored.value = token
         elif stored is not None:
             db.delete(stored)
+        _set_drive_authorization_failed(db, False)
         audit(
             db,
             "backup.remote",
@@ -502,6 +643,28 @@ def set_remote(
             ip=ip,
             details={"kind": config.kind if config is not None else None},
         )
+
+
+def _retry_drive_uploads(db: Session) -> None:
+    current = now()
+    rows = db.execute(
+        select(AccountBackup, Job)
+        .join(Job, Job.id == AccountBackup.job_id)
+        .join(Account, Account.id == AccountBackup.account_id)
+        .where(
+            Job.status == "ok",
+            Account.deletion_pending.is_(False),
+            AccountBackup.removing.is_(False),
+            AccountBackup.size_bytes.is_not(None),
+            AccountBackup.remote_status.in_(("pending", "failed")),
+        )
+    )
+    for archive, job in rows:
+        archive.remote_status = "pending"
+        archive.remote_retry_at = current
+        archive.remote_attempts = 0
+        if isinstance(job.result, dict):
+            job.result = {**job.result, "remote_status": "pending"}
 
 
 def retention_budget(account: Account, plan: Plan | None) -> int:
@@ -574,34 +737,92 @@ def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
 
 
 async def _upload(
-    config: backup_targets.TargetConfig, account_id: int, archive_id: str, size: int
+    engine: Engine,
+    target: RemoteConfiguration,
+    account_id: int,
+    archive_id: str,
+    size: int,
+    *,
+    verify_existing: bool = False,
+    file_id: str | None = None,
 ) -> None:
     with open_archive(account_id, archive_id, size) as source:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "lpanel.services.backup_targets",
-            str(source.fileno()),
+        await _remote_process(
+            engine,
+            target,
+            "verify-existing" if verify_existing else "upload",
             filename(account_id, archive_id),
-            str(size),
-            pass_fds=(source.fileno(),),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            source=source,
+            size=size,
+            file_id=file_id,
         )
-        try:
-            await asyncio.wait_for(
-                process.communicate(backup_targets.serialize(config)), REMOTE_TIMEOUT
-            )
-        finally:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                await process.wait()
-        if process.returncode != 0:
-            raise OSError("Remote backup upload failed.")
+
+
+def _remote_transfer_timeout(config: backup_targets.TargetConfig, size: int) -> float:
+    if isinstance(config, backup_targets.FtpConfig):
+        # FTP verification reads the whole archive back before publishing it.
+        return REMOTE_TIMEOUT + 2 * size / FTP_TRANSFER_BYTES_PER_SECOND
+    return REMOTE_TIMEOUT
+
+
+async def _remote_process(
+    engine: Engine,
+    target: RemoteConfiguration,
+    operation: str,
+    name: str = "",
+    *,
+    source: BinaryIO | None = None,
+    size: int = 0,
+    file_id: str | None = None,
+) -> bytes:
+    descriptor = source.fileno() if source is not None else -1
+    credentials = backup_targets.serialize(target.config)
+    args = [str(descriptor), name, str(size), operation]
+    if file_id is not None:
+        args.append(file_id)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "lpanel.services.backup_targets",
+        *args,
+        pass_fds=(descriptor,) if source is not None else (),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE
+        if operation == "allocate"
+        else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        # The child cannot contact the provider until it receives its config.
+        # Serialize that handoff with target writes without waiting for SQLite
+        # or holding its writer lock during the transfer.
+        with Session(engine) as db, write_transaction(db, busy_timeout_ms=0):
+            _require_remote_target(db, target)
+            if process.stdin is None or process.stdin.is_closing():
+                raise OSError("Remote backup worker input is unavailable.")
+            process.stdin.write(credentials)
+            process.stdin.close()
+        output, _ = await asyncio.wait_for(
+            process.communicate(),
+            _remote_transfer_timeout(target.config, size)
+            if source is not None
+            else REMOTE_CONTROL_TIMEOUT,
+        )
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+    if (
+        isinstance(target.config, backup_targets.DriveConfig)
+        and process.returncode == backup_targets.DRIVE_AUTHORIZATION_EXIT
+    ):
+        raise backup_targets.DriveAuthorizationError
+    if process.returncode != 0:
+        raise OSError("Remote backup operation failed.")
+    return output or b""
 
 
 def _delete_credential(db: Session, job_id: int) -> None:
@@ -674,6 +895,8 @@ async def run_job(
                 elif archive.size_bytes is None:
                     licensing.require_active()
                     params.update(_create_params(db, account))
+                    if archive.base_archive is not None:
+                        params["base_archive"] = archive.base_archive
             if action == "restore" or archive.size_bytes is None:
                 identity = await agent.call(
                     "backup.identity", {"user": account.username}
@@ -690,11 +913,16 @@ async def run_job(
                 if action == "restore":
                     return JobOutcome(result={"archive": archive_id})
                 confirmed = AgentArchive.model_validate(result)
+                if confirmed.base_archive not in (None, archive.base_archive):
+                    raise BackupConflict(
+                        "The agent confirmed an unexpected backup base."
+                    )
                 with write_transaction(db):
                     updated = db.get(AccountBackup, archive_id, populate_existing=True)
                     if updated is None:
                         raise ArchiveNotFound("Backup archive not found.")
                     updated.size_bytes = confirmed.size_bytes
+                    updated.base_archive = confirmed.base_archive
                     current = db.get(Job, job.id)
                     if current is None:
                         raise ArchiveNotFound("Backup job not found.")
@@ -732,20 +960,41 @@ async def run_job(
     return JobOutcome(result={"archive": archive_id, "remote_status": remote_status})
 
 
-def _next_upload(engine: Engine) -> tuple[int, str, int] | None:
+def _eligible_uploads(current: datetime) -> Select[tuple[AccountBackup]]:
+    return (
+        select(AccountBackup)
+        .join(Job, Job.id == AccountBackup.job_id)
+        .join(Account, Account.id == AccountBackup.account_id)
+        .where(
+            Job.status == "ok",
+            Account.deletion_pending.is_(False),
+            AccountBackup.remote_status == "pending",
+            or_(
+                AccountBackup.remote_retry_at.is_(None),
+                AccountBackup.remote_retry_at <= current,
+            ),
+            or_(
+                AccountBackup.remote_upload_until.is_(None),
+                AccountBackup.remote_upload_until <= current,
+            ),
+            AccountBackup.removing.is_(False),
+            AccountBackup.size_bytes.is_not(None),
+        )
+    )
+
+
+def _next_upload(
+    engine: Engine, after_account: int = 0, active_accounts: tuple[int, ...] = ()
+) -> tuple[int, str, int] | None:
     with Session(engine) as db:
         row = db.scalars(
-            select(AccountBackup)
-            .join(Job, Job.id == AccountBackup.job_id)
-            .join(Account, Account.id == AccountBackup.account_id)
-            .where(
-                Job.status == "ok",
-                Account.deletion_pending.is_(False),
-                AccountBackup.remote_status == "pending",
-                AccountBackup.removing.is_(False),
-                AccountBackup.size_bytes.is_not(None),
+            _eligible_uploads(now())
+            .where(AccountBackup.account_id.not_in(active_accounts))
+            .order_by(
+                AccountBackup.account_id <= after_account,
+                AccountBackup.account_id,
+                AccountBackup.job_id,
             )
-            .order_by(AccountBackup.job_id)
             .limit(1)
         ).first()
         if row is not None and row.size_bytes is not None:
@@ -753,49 +1002,452 @@ def _next_upload(engine: Engine) -> tuple[int, str, int] | None:
     return None
 
 
-def _read_remote_config(
-    engine: Engine, secret: str
-) -> backup_targets.TargetConfig | None:
+def _claim_upload(
+    engine: Engine, target: RemoteConfiguration | None, archive_id: str, until: datetime
+) -> bool:
+    with Session(engine) as db, write_transaction(db):
+        _require_remote_target(db, target)
+        current = now()
+        archive = db.scalar(
+            _eligible_uploads(current).where(AccountBackup.id == archive_id)
+        )
+        if archive is None:
+            return False
+        archive.remote_upload_until = until
+        return True
+
+
+def _release_upload(engine: Engine, archive_id: str, until: datetime) -> None:
+    with Session(engine) as db, write_transaction(db):
+        db.execute(
+            update(AccountBackup)
+            .where(
+                AccountBackup.id == archive_id,
+                AccountBackup.remote_upload_until == until,
+            )
+            .values(remote_upload_until=None)
+        )
+
+
+def _recover_uploads(engine: Engine) -> None:
+    # The worker holds the process lock, so every existing claim is abandoned.
+    with Session(engine) as db, write_transaction(db):
+        db.execute(
+            update(AccountBackup)
+            .where(AccountBackup.remote_upload_until.is_not(None))
+            .values(remote_upload_until=None)
+        )
+
+
+def _read_remote_config(engine: Engine, secret: str) -> RemoteConfiguration | None:
     with Session(engine) as db:
         return remote_config(db, secret)
 
 
-def _finish_upload(engine: Engine, archive_id: str, status: RemoteStatus) -> None:
+def _read_upload_base(
+    engine: Engine, account_id: int, archive_id: str
+) -> tuple[int, str, int] | None:
+    with Session(engine) as db:
+        archive = ready_archive(db, account_id, archive_id)
+        if archive.base_archive is None:
+            return None
+        base = ready_archive(db, account_id, archive.base_archive)
+        if base.size_bytes is None or base.base_archive is not None:
+            raise ArchiveNotFound(
+                "Full backup required for the remote copy is unavailable."
+            )
+        return account_id, base.id, base.size_bytes
+
+
+def _finish_upload(
+    engine: Engine,
+    target: RemoteConfiguration | None,
+    archive_id: str,
+    status: RemoteStatus,
+    *,
+    retry: bool = False,
+    authorization_failed: bool = False,
+) -> None:
     with Session(engine) as db, write_transaction(db):
+        _require_remote_target(db, target)
+        if (
+            target is not None
+            and isinstance(target.config, backup_targets.DriveConfig)
+            and (authorization_failed or status == "uploaded")
+        ):
+            _set_drive_authorization_failed(db, authorization_failed)
         row = db.get(AccountBackup, archive_id)
         if row is not None and row.remote_status == "pending":
+            if status != "disabled":
+                row.remote_attempted = True
+            if (
+                retry
+                and status == "failed"
+                and row.remote_attempts < len(REMOTE_UPLOAD_RETRIES)
+            ):
+                row.remote_retry_at = now() + timedelta(
+                    seconds=REMOTE_UPLOAD_RETRIES[row.remote_attempts]
+                )
+                row.remote_attempts += 1
+                return
+            row.remote_retry_at = None
             row.remote_status = status
             job = db.get(Job, row.job_id)
             if job is not None and isinstance(job.result, dict):
                 job.result = {**job.result, "remote_status": status}
 
 
-async def run_remote(engine: Engine, secret: str) -> None:
+def _record_remote_copy(
+    engine: Engine,
+    target: RemoteConfiguration,
+    destination: str,
+    account_id: int,
+    archive_id: str,
+) -> str | None:
+    with Session(engine) as db, write_transaction(db):
+        _require_remote_target(db, target)
+        archive = ready_archive(db, account_id, archive_id)
+        copy = db.get(RemoteBackupCopy, (destination, archive_id))
+        if copy is None:
+            # This record survives local pruning, including interrupted writes.
+            db.add(
+                RemoteBackupCopy(
+                    destination=destination,
+                    archive_id=archive_id,
+                    account_id=account_id,
+                    job_id=archive.job_id,
+                    base_archive=archive.base_archive,
+                )
+            )
+            return None
+        return copy.file_id
+
+
+def _set_remote_file_id(
+    engine: Engine, destination: str, archive_id: str, file_id: str
+) -> str:
+    with Session(engine) as db, write_transaction(db):
+        copy = db.get_one(RemoteBackupCopy, (destination, archive_id))
+        if copy.file_id is None:
+            copy.file_id = file_id
+        return copy.file_id
+
+
+def _verify_remote_copy(engine: Engine, destination: str, archive_id: str) -> None:
+    with Session(engine) as db, write_transaction(db):
+        db.get_one(RemoteBackupCopy, (destination, archive_id)).verified = True
+
+
+async def _upload_managed(
+    engine: Engine,
+    target: RemoteConfiguration,
+    config: backup_targets.ManagedConfig,
+    item: tuple[int, str, int],
+) -> None:
+    account_id, archive_id, _ = item
+    destination = backup_targets.destination(config)
+    file_id = await run_db_operation(
+        _record_remote_copy, engine, target, destination, account_id, archive_id
+    )
+    if isinstance(config, backup_targets.DriveConfig) and file_id is None:
+        raw = (await _remote_process(engine, target, "allocate")).strip()
+        if not re.fullmatch(backup_targets.DRIVE_ID.encode(), raw):
+            raise OSError("Remote backup worker returned an invalid Drive file ID.")
+        file_id = await run_db_operation(
+            _set_remote_file_id, engine, destination, archive_id, raw.decode("ascii")
+        )
+    await _upload(engine, target, *item, verify_existing=True, file_id=file_id)
+    await run_db_operation(_verify_remote_copy, engine, destination, archive_id)
+
+
+def _next_remote_prune(
+    engine: Engine, destination: str
+) -> tuple[int, str, str | None] | None:
+    child = aliased(RemoteBackupCopy)
+    newer = aliased(RemoteBackupCopy)
+    with Session(engine) as db:
+        copy = db.scalars(
+            select(RemoteBackupCopy)
+            .outerjoin(AccountBackup, AccountBackup.id == RemoteBackupCopy.archive_id)
+            .outerjoin(Account, Account.id == RemoteBackupCopy.account_id)
+            .where(
+                RemoteBackupCopy.destination == destination,
+                AccountBackup.id.is_(None),
+                or_(
+                    RemoteBackupCopy.retry_at.is_(None),
+                    RemoteBackupCopy.retry_at <= now(),
+                ),
+                ~select(child.archive_id)
+                .where(
+                    child.destination == destination,
+                    child.base_archive == RemoteBackupCopy.archive_id,
+                )
+                .exists(),
+                # Keep the last verified offsite recovery point for live accounts,
+                # even if local retention has already removed its archive.
+                or_(
+                    Account.id.is_(None),
+                    RemoteBackupCopy.verified.is_(False),
+                    select(newer.archive_id)
+                    .where(
+                        newer.destination == destination,
+                        newer.account_id == RemoteBackupCopy.account_id,
+                        newer.job_id > RemoteBackupCopy.job_id,
+                        newer.verified.is_(True),
+                    )
+                    .exists(),
+                ),
+            )
+            .order_by(RemoteBackupCopy.job_id)
+            .limit(1)
+        ).first()
+        if copy is not None:
+            return copy.account_id, copy.archive_id, copy.file_id
+    return None
+
+
+def _finish_remote_prune(
+    engine: Engine,
+    target: RemoteConfiguration,
+    destination: str,
+    archive_id: str,
+    deleted: bool,
+    authorization_failed: bool,
+) -> None:
+    with Session(engine) as db, write_transaction(db):
+        copy = db.get_one(RemoteBackupCopy, (destination, archive_id))
+        if deleted:
+            db.delete(copy)
+            audit(
+                db,
+                "backup.remote.prune",
+                f"account:{copy.account_id}",
+                details={"archive": archive_id},
+            )
+        else:
+            copy.retry_at = now() + REMOTE_PRUNE_RETRY
+            if authorization_failed:
+                try:
+                    _require_remote_target(db, target)
+                except RemoteTargetChanged:
+                    return
+                _set_drive_authorization_failed(db, True)
+
+
+async def _prune_remote(
+    engine: Engine, target: RemoteConfiguration, config: backup_targets.ManagedConfig
+) -> bool:
+    destination = backup_targets.destination(config)
+    item = await run_db_operation(_next_remote_prune, engine, destination)
+    if item is None:
+        return False
+    account_id, archive_id, file_id = item
+    authorization_failed = False
+    try:
+        await _remote_process(
+            engine, target, "delete", filename(account_id, archive_id), file_id=file_id
+        )
+        deleted = True
+    except (OSError, TimeoutError) as error:
+        logger.warning("Remote backup retention failed (%s)", type(error).__name__)
+        deleted = False
+        authorization_failed = isinstance(error, backup_targets.DriveAuthorizationError)
+    await run_db_operation(
+        _finish_remote_prune,
+        engine,
+        target,
+        destination,
+        archive_id,
+        deleted,
+        authorization_failed,
+    )
+    return True
+
+
+async def _attempt_upload(
+    engine: Engine,
+    target: RemoteConfiguration | None,
+    managed: backup_targets.ManagedConfig | None,
+    item: tuple[int, str, int],
+) -> None:
+    account_id, archive_id, size = item
+    # Reserve enough time for a full base and the archive, including cleanup.
+    transfer = (
+        _remote_transfer_timeout(target.config, MAX_ARCHIVE_BYTES) if target else 0
+    )
+    until = now() + timedelta(seconds=2 * (transfer + REMOTE_CONTROL_TIMEOUT) + 120)
+    # A cancelled DB await can still commit. Compute the claim value before
+    # entering the cleanup scope so it can be released even in that case.
+    try:
+        if not await run_db_operation(_claim_upload, engine, target, archive_id, until):
+            return
+        status: RemoteStatus = "disabled"
+        authorization_failed = False
+        try:
+            if target is not None:
+                base = await run_db_operation(
+                    _read_upload_base, engine, account_id, archive_id
+                )
+                control = (
+                    REMOTE_CONTROL_TIMEOUT
+                    if isinstance(managed, backup_targets.DriveConfig)
+                    else 0.0
+                )
+                timeout = _remote_transfer_timeout(target.config, size) + control
+                if base is not None:
+                    timeout += (
+                        _remote_transfer_timeout(target.config, base[2]) + control
+                    )
+                async with asyncio.timeout(timeout):
+                    if managed is not None:
+                        if base is not None:
+                            await _upload_managed(engine, target, managed, base)
+                        await _upload_managed(engine, target, managed, item)
+                    elif base is not None:
+                        await _upload(engine, target, *base, verify_existing=True)
+                        await _upload(engine, target, *item, verify_existing=True)
+                    else:
+                        await _upload(engine, target, *item)
+                    status = "uploaded"
+        except (ArchiveNotFound, OSError, TimeoutError) as error:
+            status = "failed"
+            authorization_failed = isinstance(
+                error, backup_targets.DriveAuthorizationError
+            )
+            logger.warning("Remote backup upload failed (%s)", type(error).__name__)
+        await run_db_operation(
+            _finish_upload,
+            engine,
+            target,
+            archive_id,
+            status,
+            retry=managed is not None,
+            authorization_failed=authorization_failed,
+        )
+    finally:
+        await run_db_operation(_release_upload, engine, archive_id, until)
+
+
+def _managed_target(
+    target: RemoteConfiguration | None,
+) -> backup_targets.ManagedConfig | None:
+    config = target.config if target is not None else None
+    return (
+        config
+        if isinstance(config, (backup_targets.FtpConfig, backup_targets.DriveConfig))
+        else None
+    )
+
+
+async def _run_upload(engine: Engine, secret: str, item: tuple[int, str, int]) -> None:
+    try:
+        target = await run_db_operation(_read_remote_config, engine, secret)
+        await _attempt_upload(engine, target, _managed_target(target), item)
+    except RemoteTargetChanged:
+        pass
+    except BackupConflict:
+        logger.warning("Remote backup configuration could not be read.")
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+    except SQLAlchemyError as error:
+        logger.warning(
+            "Remote backup queue could not access SQLite (%s)", type(error).__name__
+        )
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def _run_uploads(engine: Engine, secret: str) -> None:
+    active: dict[int, asyncio.Task[None]] = {}
+    after_account = 0
+    async with asyncio.TaskGroup() as transfers:
+        while True:
+            active = {
+                account: task for account, task in active.items() if not task.done()
+            }
+            if len(active) < REMOTE_UPLOAD_SLOTS:
+                try:
+                    item = await run_db_operation(
+                        _next_upload, engine, after_account, tuple(active)
+                    )
+                except SQLAlchemyError as error:
+                    logger.warning(
+                        "Remote backup queue could not access SQLite (%s)",
+                        type(error).__name__,
+                    )
+                else:
+                    if item is not None:
+                        after_account = item[0]
+                        active[after_account] = transfers.create_task(
+                            _run_upload(engine, secret, item)
+                        )
+                        continue
+            if active:
+                await asyncio.wait(
+                    active.values(),
+                    timeout=REMOTE_POLL_INTERVAL,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            else:
+                await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def _run_remote_pruning(engine: Engine, secret: str) -> None:
     while True:
         try:
-            item = await run_db_operation(_next_upload, engine)
-            if item is not None:
-                status: RemoteStatus = "failed"
-                try:
-                    config = await run_db_operation(_read_remote_config, engine, secret)
-                    if config is not None:
-                        await _upload(config, *item)
-                    status = "disabled" if config is None else "uploaded"
-                except (
-                    ArchiveNotFound,
-                    BackupConflict,
-                    OSError,
-                    TimeoutError,
-                ) as error:
-                    logger.warning(
-                        "Remote backup upload failed (%s)", type(error).__name__
-                    )
-                await run_db_operation(_finish_upload, engine, item[1], status)
+            target = await run_db_operation(_read_remote_config, engine, secret)
+            managed = _managed_target(target)
+            if (
+                target is not None
+                and managed is not None
+                and await _prune_remote(engine, target, managed)
+            ):
                 continue
+        except RemoteTargetChanged:
+            continue
+        except BackupConflict:
+            logger.warning("Remote backup configuration could not be read.")
         except SQLAlchemyError as error:
             logger.warning(
                 "Remote backup queue could not access SQLite (%s)", type(error).__name__
             )
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def run_remote(engine: Engine, path: Path, secret: str) -> None:
+    path = path.resolve()
+    lock_path = path.with_name(f"{path.name}.backup-remote")
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            logger.error(
+                "Remote backup worker could not open its lock (%s)",
+                type(error).__name__,
+            )
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                logger.error(
+                    "Remote backup worker could not acquire its lock (%s)",
+                    type(error).__name__,
+                )
+            else:
+                try:
+                    await run_db_operation(_recover_uploads, engine)
+                except SQLAlchemyError as error:
+                    logger.warning(
+                        "Remote backup claims could not be recovered (%s)",
+                        type(error).__name__,
+                    )
+                else:
+                    async with asyncio.TaskGroup() as workers:
+                        workers.create_task(_run_uploads(engine, secret))
+                        workers.create_task(_run_remote_pruning(engine, secret))
+                    return
+            finally:
+                os.close(fd)
         await asyncio.sleep(REMOTE_POLL_INTERVAL)
 
 
@@ -821,6 +1473,105 @@ async def recover(
     return await run_job(engine, agent, path, secret, licensing, job)
 
 
+def _pending_offsite(backup: AccountBackup, job: Job) -> bool:
+    return backup.remote_status == "pending" and job.status == "ok"
+
+
+def _prunable(
+    rows: list[tuple[AccountBackup, Job]],
+    keep: int,
+    budget: int,
+    current: datetime,
+    remote_enabled: bool,
+) -> Iterator[AccountBackup]:
+    by_id = {backup.id: (backup, job) for backup, job in rows}
+    chains: dict[str, set[str]] = {}
+    candidates: set[str] = set()
+    first_attempts: list[str] = []
+    retries: list[str] = []
+    for backup, job in rows:
+        if backup.removing:
+            candidates.add(backup.id)
+            continue
+        if backup.size_bytes is None:
+            if job.created_at < current - timedelta(days=1):
+                candidates.add(backup.id)
+            continue
+        chain = {backup.id}
+        if backup.base_archive is not None:
+            base = by_id.get(backup.base_archive)
+            if (
+                base is None
+                or base[0].size_bytes is None
+                or base[0].removing
+                or base[0].base_archive is not None
+            ):
+                candidates.add(backup.id)
+            else:
+                chain.add(backup.base_archive)
+        chains[backup.id] = chain
+        if _pending_offsite(backup, job):
+            if not backup.remote_attempted:
+                first_attempts.append(backup.id)
+            elif remote_enabled and current < (
+                (backup.remote_retry_at or job.finished_at or job.created_at)
+                + REMOTE_ATTEMPT_WINDOW
+            ):
+                retries.append(backup.id)
+
+    retained: set[str] = set()
+    sizes = {
+        backup.id: archive_storage(backup, job)
+        for backup, job in rows
+        if backup.id in chains
+    }
+    used = 0
+    local_budget = budget
+
+    # Preserve the latest usable local recovery point and its full base.
+    for backup, job in rows:
+        if backup.id in chains and backup.id not in candidates:
+            retained.update(chains[backup.id])
+            used = sum(sizes[archive_id] for archive_id in retained)
+            local_budget = archive_budget(job, budget)
+            break
+
+    # Reserve first attempts and their bases under the configured byte cap.
+    # Retries also get a grace period within the ordinary storage budget.
+    offsite: set[str] = set()
+    for pending, limit in ((first_attempts, budget), (retries, local_budget)):
+        for archive_id in pending:
+            needed = chains[archive_id] - retained
+            size = sum(sizes[item] for item in needed)
+            if not needed or used + size <= limit:
+                retained.update(needed)
+                offsite.update(chains[archive_id])
+                used += size
+            else:
+                candidates.add(archive_id)
+
+    # Apply regular local retention to the remaining points, newest first.
+    over_limit = False
+    for archive_id, chain in chains.items():
+        if archive_id in retained or archive_id in candidates:
+            continue
+        needed = chain - retained
+        size = sum(sizes[item] for item in needed)
+        if (
+            over_limit
+            or len(retained) - len(offsite) + len(needed) > keep
+            or used + size > local_budget
+        ):
+            over_limit = True
+            candidates.add(archive_id)
+        else:
+            retained.update(needed)
+            used += size
+    for backup, _ in rows:
+        if backup.id in candidates and backup.id not in retained:
+            yield backup
+
+
 def _maintenance(
     engine: Engine,
     current: datetime,
@@ -844,10 +1595,8 @@ def _maintenance(
             return []
 
     with Session(engine) as db, write_transaction(db):
-        kept: dict[int, int] = {}
-        budgets: dict[int, int] = {}
-        used: dict[int, int] = {}
         pruning: list[AccountBackup] = []
+        remote_enabled = db.get(Setting, backup_targets.TARGET_SETTING) is not None
         archives = db.execute(
             select(AccountBackup, Job, Account, Plan, AccountBackupSchedule.keep)
             .join(Job, Job.id == AccountBackup.job_id)
@@ -860,30 +1609,35 @@ def _maintenance(
             .order_by(AccountBackup.account_id, Job.id.desc())
         )
         active = set(db.scalars(select(Job.account_id).where(_active_backup_work())))
-        for backup, job, account, plan, keep in archives:
-            account_id = backup.account_id
+        for account_id, group in groupby(archives, lambda row: row[0].account_id):
+            items = list(group)
+            _, _, account, plan, keep = items[0]
             if account is not None and account_id in active:
                 continue
-            remove = backup.removing or account is None
-            if not remove and account is not None:
-                if backup.size_bytes is None:
-                    remove = job.created_at < current - timedelta(days=1)
-                else:
-                    count = kept.get(account_id, 0) + 1
-                    kept[account_id] = count
-                    if count == 1:
-                        budgets[account_id] = archive_budget(
-                            job, retention_budget(account, plan)
-                        )
-                    used[account_id] = used.get(account_id, 0) + archive_storage(
-                        backup, job
-                    )
-                    remove = count > 1 and (
-                        count > (keep if keep is not None else DEFAULT_KEEP)
-                        or used[account_id] > budgets[account_id]
-                    )
-            if remove:
-                pruning.append(backup)
+            rows = [(backup, job) for backup, job, *_ in items]
+            candidates: Iterator[AccountBackup]
+            if account is None:
+                candidates = (backup for backup, _ in rows)
+            else:
+                candidates = _prunable(
+                    rows,
+                    keep if keep is not None else DEFAULT_KEEP,
+                    retention_budget(account, plan),
+                    current,
+                    remote_enabled and not account.deletion_pending,
+                )
+            # A failed or interrupted physical deletion leaves its row in
+            # place. Retry children before ever marking their full base.
+            bases = {backup.base_archive for backup, _ in rows}
+            pruning.extend(
+                backup
+                for backup in candidates
+                if backup.id not in bases
+                and (
+                    backup.remote_upload_until is None
+                    or backup.remote_upload_until <= current
+                )
+            )
 
         if schedule_enabled:
             schedules = db.execute(
@@ -918,6 +1672,28 @@ def _finish_prune(engine: Engine, archive_id: str) -> None:
     with Session(engine) as db, write_transaction(db):
         backup = db.get(AccountBackup, archive_id)
         if backup is not None and backup.removing:
+            job = db.get(Job, backup.job_id)
+            if job is not None and _pending_offsite(backup, job):
+                reason = (
+                    "account_deleted"
+                    if db.get(Account, backup.account_id) is None
+                    else "local_retention"
+                )
+                job.result = {
+                    **(job.result if isinstance(job.result, dict) else {}),
+                    "remote_status": "failed",
+                    "remote_error": reason,
+                }
+                audit(
+                    db,
+                    "backup.remote.missed",
+                    f"account:{backup.account_id}",
+                    details={
+                        "archive": archive_id,
+                        "reason": reason,
+                        "attempted": backup.remote_attempted,
+                    },
+                )
             db.delete(backup)
             audit(
                 db,
