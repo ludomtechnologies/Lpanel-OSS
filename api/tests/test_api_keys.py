@@ -858,7 +858,10 @@ def test_scoped_methods_match_real_routes(app: FastAPI) -> None:
         with browser(app, admin=role == "admin") as script:
             for method, path in routes:
                 assert method.lower() in paths[path], (method, path)
-                url = sub(r"\{[^{}]+\}", "123", path.replace("{action}", "restart"))
+                example = path.replace("{action}", "restart").replace(
+                    "{service}", "mariadb"
+                )
+                url = sub(r"\{[^{}]+\}", "123", example)
                 response = script.request(
                     method, url, headers={"Authorization": "Bearer invalid"}, json={}
                 )
@@ -875,6 +878,12 @@ def test_service_keys_cannot_start_or_stop_services(app: FastAPI) -> None:
                 headers=headers,
             )
             assert response.status_code == 403
+        assert (
+            script.post(
+                "/api/admin/system/services/redis/restart", headers=headers
+            ).status_code
+            == 403
+        )
 
 
 def test_wordpress_keys_keep_only_core_update_permissions(app: FastAPI) -> None:

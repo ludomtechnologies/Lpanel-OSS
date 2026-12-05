@@ -19,10 +19,9 @@ from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services import api_keys
 from lpanel.services.api_key_scopes import (
-    ADMIN_RESTART_ROUTES,
     READ_METHODS,
-    ROUTES,
     Access,
+    scope_for_route,
 )
 from lpanel.services.audit import api_key_actor
 from lpanel.services.auth import Role, find_session
@@ -182,11 +181,8 @@ def resolve_panel_auth(
 
     role = require_auth_host(request)
     template = panel_route_template(request, role)
-    area = ROUTES[role].get((request.method, template))
-    if area is None or (
-        template in ADMIN_RESTART_ROUTES
-        and request.path_params.get("action") != "restart"
-    ):
+    area = scope_for_route(role, request.method, template, request.path_params)
+    if area is None:
         raise HTTPException(403, "API keys cannot access this operation.")
     if get_settings(request).maintenance:
         raise HTTPException(503, "Panel maintenance in progress.")

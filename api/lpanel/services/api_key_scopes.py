@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+from re import fullmatch
 from typing import Literal, TypeGuard
 
 from lpanel.services.auth import Role
@@ -24,12 +26,9 @@ Area = Literal[
 ]
 Access = Literal["read", "full"]
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-ADMIN_RESTART_ROUTES = frozenset(
-    {
-        "/api/admin/system/services/{service}/{action}",
-        "/api/admin/system/services/nginx/{action}/{job_id}",
-    }
-)
+_SERVICE_STATUS = "/api/admin/system/services/{service}"
+_SERVICE_CONTROL = "/api/admin/system/services/{service}/{action}"
+_NGINX_ACKNOWLEDGE = "/api/admin/system/services/nginx/{action}/{job_id}"
 
 # Use resolved route templates and explicit methods. New operations require
 # review before they become available to existing keys. Browser sign-in,
@@ -205,3 +204,20 @@ for role, routes in ROUTES.items():
 
 def permits(granted: str | None, method: str) -> TypeGuard[Access]:
     return granted == "full" or (granted == "read" and method in READ_METHODS)
+
+
+def scope_for_route(
+    role: Role, method: str, template: str, path_params: Mapping[str, object]
+) -> Area | None:
+    if template in {_SERVICE_CONTROL, _NGINX_ACKNOWLEDGE} and (
+        path_params.get("action") != "restart"
+    ):
+        return None
+    if template in {_SERVICE_CONTROL, _SERVICE_STATUS}:
+        service = path_params.get("service")
+        if not isinstance(service, str) or (
+            service not in {"nginx", "mariadb", "postfix"}
+            and not fullmatch(r"php[0-9]+\.[0-9]+-fpm", service)
+        ):
+            return None
+    return ROUTES[role].get((method, template))
