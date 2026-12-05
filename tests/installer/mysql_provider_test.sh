@@ -379,6 +379,9 @@ rejected 'requires a fresh MySQL data directory' bash "$work/installer" --mysql-
 source <(sed -n '/^install_units()/,/^)/p' "$repo/scripts/lpanel-activate")
 retired_panel_unit() { return 1; }
 setup_api_proxy_group() { :; }
+change_ftp_bind_policy() { [[ "$1" == "$repo" && "$2" == install ]]; }
+realize_ftp_bind_policy() { :; }
+FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service
 getent() { return 0; }
 systemctl() { [[ "$*" == daemon-reload ]]; }
 export ROLE=panel
