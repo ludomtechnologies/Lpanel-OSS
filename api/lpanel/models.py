@@ -626,6 +626,7 @@ class AccountBackup(Base):
     account_id: Mapped[int] = mapped_column(index=True)
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id"), unique=True)
     size_bytes: Mapped[int | None]
+    base_archive: Mapped[str | None]
     databases: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
     remote_status: Mapped[str]
     removing: Mapped[bool] = mapped_column(server_default="0")

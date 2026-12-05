@@ -187,21 +187,10 @@ fn unpack(
             return Err(invalid("account file inventory exceeds the restore limit"));
         }
         let mut entry = entry?;
-        let raw = entry.path()?;
-        let mut path = PathBuf::new();
-        for component in raw.components() {
-            match component {
-                Component::Normal(name) => path.push(name),
-                Component::CurDir => (),
-                _ => return Err(invalid("invalid archive path")),
-            }
-        }
+        let path = archive_path(&entry.path()?)?;
         let name = path
             .file_name()
             .ok_or_else(|| invalid("empty archive path"))?;
-        if path.components().count() > MAX_DEPTH {
-            return Err(invalid("archive path is too deep"));
-        }
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         let parent = open_inside(
             home,
@@ -237,6 +226,21 @@ fn unpack(
         }
     }
     Ok(())
+}
+
+pub(super) fn archive_path(raw: &Path) -> io::Result<PathBuf> {
+    let mut path = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => (),
+            _ => return Err(invalid("invalid archive path")),
+        }
+    }
+    if path.as_os_str().is_empty() || path.components().count() > MAX_DEPTH {
+        return Err(invalid("invalid archive path depth"));
+    }
+    Ok(path)
 }
 
 fn invalid(message: &str) -> io::Error {

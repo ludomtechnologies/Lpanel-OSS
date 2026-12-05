@@ -36,7 +36,9 @@ pub struct BackupCreate {
     pub user: String,
     pub account_uid: u32,
     pub plan_id: i64,
-    // The current quota is an RPC input. Keep the archive format unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_archive: Option<String>,
+    // The current quota is an RPC input.
     #[serde(default, skip_serializing)]
     pub disk_mb: u32,
     pub sites: Vec<BackupSite>,
@@ -73,6 +75,12 @@ pub fn backup_create(
 ) -> Result<BackupCreate, ResponseError> {
     let input: BackupCreate = backup_params(params)?;
     backup_key(input.account_id, &input.archive)?;
+    if let Some(base) = &input.base_archive {
+        backup_key(input.account_id, base)?;
+        if base == &input.archive {
+            return Err(invalid("a backup cannot depend on itself"));
+        }
+    }
     username_at(&input.user, passwd)?;
     if input.account_uid < 1000
         || input.plan_id < 1
@@ -149,6 +157,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn backup_create_validates_the_optional_full_base() {
+        let passwd = tempfile::NamedTempFile::new().unwrap();
+        let archive = "64ef1459562c47ac90a0a1ae35bd3d1c";
+        let base = "0123456789abcdef0123456789abcdef";
+        let params = json!({
+            "account_id": 42,
+            "archive": archive,
+            "base_archive": base,
+            "user": "alice",
+            "account_uid": 1200,
+            "plan_id": 1,
+            "disk_mb": 16,
+            "sites": [],
+            "databases": [],
+        });
+        let mut params = params.as_object().unwrap().clone();
+        let input = backup_create(&params, passwd.path()).unwrap();
+        assert_eq!(input.base_archive.as_deref(), Some(base));
+        for invalid in [archive, "../outside", "ABCDEF0123456789ABCDEF0123456789"] {
+            params.insert("base_archive".into(), json!(invalid));
+            assert!(backup_create(&params, passwd.path()).is_err());
+        }
+        params.remove("base_archive");
+        assert!(
+            backup_create(&params, passwd.path())
+                .unwrap()
+                .base_archive
+                .is_none()
+        );
+    }
 
     #[test]
     fn backup_restore_validates_the_archive_and_database_identity() {

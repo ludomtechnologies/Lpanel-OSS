@@ -2909,6 +2909,8 @@ export interface components {
         };
         /** ArchiveView */
         ArchiveView: {
+            /** Base Archive */
+            base_archive: string | null;
             /**
              * Created At
              * Format: date-time

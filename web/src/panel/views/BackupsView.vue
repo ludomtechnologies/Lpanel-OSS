@@ -108,7 +108,7 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
             :disabled="busy || !account.available || account.backups.some(isPending)" @click="create(account)">Create backup</button>
         </div>
         <DataTable v-if="account.backups.length" :label="`Backups for ${account.username}`">
-          <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col">Size</th><th scope="col">Remote copy</th><th scope="col">Actions</th></tr></thead>
+          <thead><tr><th scope="col">Created</th><th scope="col">Status</th><th scope="col">Type</th><th scope="col">Size</th><th scope="col">Remote copy</th><th scope="col">Actions</th></tr></thead>
           <tbody>
             <tr v-for="archive in account.backups" :key="archive.id">
               <td>{{ formatDate(archive.created_at) }}</td>
@@ -121,11 +121,13 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
                   </template>
                 </ul>
               </td>
+              <td>{{ archive.size_bytes ? (archive.base_archive ? 'Incremental' : 'Full') : '—' }}</td>
               <td>{{ archive.size_bytes ? size(archive.size_bytes) : '—' }}</td>
               <td>{{ remoteLabels[archive.remote_status] }}</td>
               <td>
                 <div v-if="archive.size_bytes" class="actions">
                   <a :href="`/api/client/backups/${account.id}/${archive.id}/download`">Download</a>
+                  <a v-if="archive.base_archive" :href="`/api/client/backups/${account.id}/${archive.base_archive}/download`">Download required full backup</a>
                   <button type="button" :disabled="busy || !account.active || !account.available || account.backups.some(isPending)"
                     @click="chooseRestore(account, archive)">Restore</button>
                 </div>

@@ -9,6 +9,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from stat import S_ISREG
 from threading import Lock
@@ -49,6 +50,8 @@ from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 KIND = "account.backup"
 STORAGE_DIR = Path("/var/lib/lpanel-backups")
 DEFAULT_KEEP = 3
+MAX_POINTS_PER_FULL = 7
+MAX_FULL_AGE = timedelta(days=28)
 POLL_INTERVAL = 30.0
 REMOTE_POLL_INTERVAL = 2.0
 REMOTE_TIMEOUT = 15 * 60.0
@@ -97,6 +100,7 @@ class ArchiveView(BaseModel):
     created_at: datetime
     status: Literal["queued", "running", "ok", "failed"]
     size_bytes: int | None
+    base_archive: BackupId | None
     databases: list[SavedDatabase]
     remote_status: RemoteStatus
 
@@ -134,6 +138,7 @@ class AgentArchive(BaseModel):
     size_bytes: int = Field(strict=True, gt=0, le=10 * 1024**3)
     storage_bytes: int | None = Field(default=None, strict=True, gt=0)
     storage_limit: int | None = Field(default=None, strict=True, gt=0)
+    base_archive: BackupId | None = None
     databases: list[SavedDatabase]
 
 
@@ -215,6 +220,7 @@ def inventory(db: Session, owner: int) -> list[BackupAccountView]:
                     "created_at": job.created_at.replace(tzinfo=UTC),
                     "status": job.status,
                     "size_bytes": archive.size_bytes,
+                    "base_archive": archive.base_archive,
                     "databases": archive.databases,
                     "remote_status": archive.remote_status,
                 }
@@ -246,11 +252,12 @@ def queue_backup(
 ) -> Job:
     accounts.require_available(account)
     require_idle(db, account.id)
-    keep = db.scalar(
+    configured_keep = db.scalar(
         select(AccountBackupSchedule.keep).where(
             AccountBackupSchedule.account_id == account.id
         )
     )
+    keep = configured_keep if configured_keep is not None else DEFAULT_KEEP
     archives = db.execute(
         select(AccountBackup, Job)
         .join(Job, Job.id == AccountBackup.job_id)
@@ -261,15 +268,41 @@ def queue_backup(
         .order_by(Job.id.desc())
     ).all()
     budget = retention_budget(account, db.get(Plan, account.plan_id))
-    if len(archives) > 1 and (
-        any(archive.removing for archive, _ in archives)
-        or len(archives) > (keep if keep is not None else DEFAULT_KEEP)
-        or sum(archive_storage(archive, job) for archive, job in archives)
-        > archive_budget(archives[0][1], budget)
-    ):
-        raise BackupConflict(
-            "Backup retention is removing older archives. Try again shortly."
+    base_archive = None
+    if archives:
+        newest, job = archives[0]
+        protected = {newest.id, newest.base_archive}
+        over_budget = sum(archive_storage(row, job) for row, job in archives) > (
+            archive_budget(job, budget)
         )
+        if any(row.removing for row, _ in archives) or (
+            (len(archives) > keep or over_budget)
+            and any(row.id not in protected for row, _ in archives)
+        ):
+            raise BackupConflict(
+                "Backup retention is removing older archives. Try again shortly."
+            )
+        # Failed create jobs survive archive pruning. Keep trying a full backup
+        # until a verified replacement gives the account a new starting point.
+        failed_since_newest = db.scalar(
+            select(Job.id)
+            .where(
+                Job.account_id == account.id,
+                Job.kind == KIND,
+                Job.id > newest.job_id,
+                Job.status == "failed",
+                Job.params["action"].as_string() == "create",
+            )
+            .limit(1)
+        )
+        if not over_budget and failed_since_newest is None:
+            for count, (row, job) in enumerate(archives, start=1):
+                if count >= min(keep, MAX_POINTS_PER_FULL):
+                    break
+                if row.base_archive is None:
+                    if job.status == "ok" and job.created_at >= now() - MAX_FULL_AGE:
+                        base_archive = row.id
+                    break
     archive_id = uuid4().hex
     job = enqueue(
         db,
@@ -285,6 +318,7 @@ def queue_backup(
             id=archive_id,
             account_id=account.id,
             job_id=job.id,
+            base_archive=base_archive,
             databases=[],
             remote_status="disabled",
         )
@@ -533,7 +567,12 @@ def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
 
 
 async def _upload(
-    config: backup_targets.TargetConfig, account_id: int, archive_id: str, size: int
+    config: backup_targets.TargetConfig,
+    account_id: int,
+    archive_id: str,
+    size: int,
+    *,
+    verify_existing: bool = False,
 ) -> None:
     with open_archive(account_id, archive_id, size) as source:
         process = await asyncio.create_subprocess_exec(
@@ -543,6 +582,7 @@ async def _upload(
             str(source.fileno()),
             filename(account_id, archive_id),
             str(size),
+            "verify-existing" if verify_existing else "upload",
             pass_fds=(source.fileno(),),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
@@ -637,6 +677,8 @@ async def run_job(
                 elif archive.size_bytes is None:
                     licensing.require_active()
                     params.update(_create_params(db, account))
+                    if archive.base_archive is not None:
+                        params["base_archive"] = archive.base_archive
             if action == "restore" or archive.size_bytes is None:
                 identity = await agent.call(
                     "backup.identity", {"user": account.username}
@@ -653,11 +695,16 @@ async def run_job(
                 if action == "restore":
                     return JobOutcome(result={"archive": archive_id})
                 confirmed = AgentArchive.model_validate(result)
+                if confirmed.base_archive not in (None, archive.base_archive):
+                    raise BackupConflict(
+                        "The agent confirmed an unexpected backup base."
+                    )
                 with write_transaction(db):
                     updated = db.get(AccountBackup, archive_id, populate_existing=True)
                     if updated is None:
                         raise ArchiveNotFound("Backup archive not found.")
                     updated.size_bytes = confirmed.size_bytes
+                    updated.base_archive = confirmed.base_archive
                     current = db.get(Job, job.id)
                     if current is None:
                         raise ArchiveNotFound("Backup job not found.")
@@ -723,6 +770,21 @@ def _read_remote_config(
         return remote_config(db, secret)
 
 
+def _read_upload_base(
+    engine: Engine, account_id: int, archive_id: str
+) -> tuple[int, str, int] | None:
+    with Session(engine) as db:
+        archive = ready_archive(db, account_id, archive_id)
+        if archive.base_archive is None:
+            return None
+        base = ready_archive(db, account_id, archive.base_archive)
+        if base.size_bytes is None or base.base_archive is not None:
+            raise ArchiveNotFound(
+                "Full backup required for the remote copy is unavailable."
+            )
+        return account_id, base.id, base.size_bytes
+
+
 def _finish_upload(engine: Engine, archive_id: str, status: RemoteStatus) -> None:
     with Session(engine) as db, write_transaction(db):
         row = db.get(AccountBackup, archive_id)
@@ -742,7 +804,14 @@ async def run_remote(engine: Engine, secret: str) -> None:
                 try:
                     config = await run_db_operation(_read_remote_config, engine, secret)
                     if config is not None:
-                        await _upload(config, *item)
+                        base = await run_db_operation(
+                            _read_upload_base, engine, item[0], item[1]
+                        )
+                        if base is not None:
+                            await _upload(config, *base, verify_existing=True)
+                            await _upload(config, *item, verify_existing=True)
+                        else:
+                            await _upload(config, *item)
                     status = "disabled" if config is None else "uploaded"
                 except (
                     ArchiveNotFound,
@@ -784,6 +853,48 @@ async def recover(
     return await run_job(engine, agent, path, secret, licensing, job)
 
 
+def _prunable(
+    rows: list[tuple[AccountBackup, Job]], keep: int, budget: int, current: datetime
+) -> Iterator[AccountBackup]:
+    by_id = {backup.id: (backup, job) for backup, job in rows}
+    retained: set[str] = set()
+    used = 0
+    over_limit = False
+    for backup, job in rows:
+        if backup.removing:
+            yield backup
+            continue
+        if backup.size_bytes is None:
+            if job.created_at < current - timedelta(days=1):
+                yield backup
+            continue
+        if backup.id in retained:
+            continue
+
+        needed = {backup.id}
+        if backup.base_archive is not None:
+            base = by_id.get(backup.base_archive)
+            if (
+                base is None
+                or base[0].size_bytes is None
+                or base[0].removing
+                or base[0].base_archive is not None
+            ):
+                yield backup
+                continue
+            needed.add(backup.base_archive)
+        needed.difference_update(retained)
+        size = sum(archive_storage(*by_id[archive_id]) for archive_id in needed)
+        if not retained:
+            budget = archive_budget(job, budget)
+        elif over_limit or len(retained) + len(needed) > keep or used + size > budget:
+            over_limit = True
+            yield backup
+            continue
+        retained.update(needed)
+        used += size
+
+
 def _maintenance(
     engine: Engine,
     current: datetime,
@@ -807,9 +918,6 @@ def _maintenance(
             return []
 
     with Session(engine) as db, write_transaction(db):
-        kept: dict[int, int] = {}
-        budgets: dict[int, int] = {}
-        used: dict[int, int] = {}
         pruning: list[AccountBackup] = []
         archives = db.execute(
             select(AccountBackup, Job, Account, Plan, AccountBackupSchedule.keep)
@@ -827,30 +935,26 @@ def _maintenance(
                 select(Job.account_id).where(Job.kind == KIND, Job.status.in_(PENDING))
             )
         )
-        for backup, job, account, plan, keep in archives:
-            account_id = backup.account_id
+        for account_id, group in groupby(archives, lambda row: row[0].account_id):
+            items = list(group)
+            _, _, account, plan, keep = items[0]
             if account is not None and account_id in active:
                 continue
-            remove = backup.removing or account is None
-            if not remove and account is not None:
-                if backup.size_bytes is None:
-                    remove = job.created_at < current - timedelta(days=1)
-                else:
-                    count = kept.get(account_id, 0) + 1
-                    kept[account_id] = count
-                    if count == 1:
-                        budgets[account_id] = archive_budget(
-                            job, retention_budget(account, plan)
-                        )
-                    used[account_id] = used.get(account_id, 0) + archive_storage(
-                        backup, job
-                    )
-                    remove = count > 1 and (
-                        count > (keep if keep is not None else DEFAULT_KEEP)
-                        or used[account_id] > budgets[account_id]
-                    )
-            if remove:
-                pruning.append(backup)
+            rows = [(backup, job) for backup, job, *_ in items]
+            candidates: Iterator[AccountBackup]
+            if account is None:
+                candidates = (backup for backup, _ in rows)
+            else:
+                candidates = _prunable(
+                    rows,
+                    keep if keep is not None else DEFAULT_KEEP,
+                    retention_budget(account, plan),
+                    current,
+                )
+            # A failed or interrupted physical deletion leaves its row in
+            # place. Retry children before ever marking their full base.
+            bases = {backup.base_archive for backup, _ in rows}
+            pruning.extend(backup for backup in candidates if backup.id not in bases)
 
         if schedule_enabled:
             schedules = db.execute(

@@ -8,13 +8,17 @@ import os
 import posixpath
 import shutil
 import sys
+from contextlib import closing
 from stat import S_ISDIR, S_ISREG
 from typing import Annotated, BinaryIO, Literal, Protocol
 from uuid import uuid4
 
 import boto3  # type: ignore[import-untyped]
 import paramiko  # type: ignore[import-untyped]
+from boto3.s3.transfer import TransferConfig  # type: ignore[import-untyped]
+from botocore.client import BaseClient  # type: ignore[import-untyped]
 from botocore.config import Config  # type: ignore[import-untyped]
+from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 from cryptography.fernet import Fernet
 from pydantic import (
     BaseModel,
@@ -123,14 +127,35 @@ def location(config: TargetConfig) -> TargetLocation:
 
 
 class RemoteTarget(Protocol):
-    def upload(self, source: BinaryIO, filename: str, size: int) -> None: ...
+    def upload(
+        self,
+        source: BinaryIO,
+        filename: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
+    ) -> None: ...
 
 
 class S3Target:
     def __init__(self, config: S3Config) -> None:
         self.config = config
 
-    def upload(self, source: BinaryIO, filename: str, size: int) -> None:
+    @staticmethod
+    def _archive_digest(source: BinaryIO) -> str:
+        digest = hashlib.sha256()
+        while chunk := source.read(256 * 1024):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    def upload(
+        self,
+        source: BinaryIO,
+        filename: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
+    ) -> None:
         config = self.config
         client = boto3.client(
             "s3",
@@ -149,9 +174,64 @@ class S3Target:
         )
         key = "/".join(filter(None, (config.prefix.strip("/"), filename)))
         try:
-            client.upload_fileobj(source, config.bucket, key)
+            if verify_existing:
+                try:
+                    self._upload_verified(client, key, source, size)
+                except ClientError:
+                    raise OSError(
+                        "Could not upload and verify the S3 archive."
+                    ) from None
+            else:
+                client.upload_fileobj(source, config.bucket, key)
         finally:
             client.close()
+
+    def _upload_verified(
+        self, client: BaseClient, key: str, source: BinaryIO, size: int
+    ) -> None:
+        digest = self._archive_digest(source)
+        source.seek(0)
+        try:
+            self._verify_object(client, key, size, digest)
+            return
+        except ClientError as error:
+            # A missing key may return 403 without ListBucket. Creation still
+            # has to be conditional because 403 can also mean read access was denied.
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] not in (403, 404):
+                raise
+
+        # The classic managed transfer uses botocore for both publication calls.
+        # Its ExtraArgs do not expose IfNoneMatch, so set it on this client's calls.
+        for operation in ("PutObject", "CompleteMultipartUpload"):
+            client.meta.events.register(
+                f"provide-client-params.s3.{operation}", self._require_absent_key
+            )
+        try:
+            client.upload_fileobj(
+                source,
+                self.config.bucket,
+                key,
+                Config=TransferConfig(preferred_transfer_client="classic"),
+            )
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise
+        self._verify_object(client, key, size, digest)
+
+    @staticmethod
+    def _require_absent_key(params: dict[str, object], **_kwargs: object) -> None:
+        params["IfNoneMatch"] = "*"
+
+    def _verify_object(
+        self, client: BaseClient, key: str, size: int, digest: str
+    ) -> None:
+        response = client.get_object(Bucket=self.config.bucket, Key=key)
+        with closing(response["Body"]) as body:
+            if (
+                response["ContentLength"] != size
+                or self._archive_digest(body) != digest
+            ):
+                raise OSError("S3 archive does not match the local backup.")
 
 
 class HostKeyPin(paramiko.MissingHostKeyPolicy):  # type: ignore[misc]
@@ -176,7 +256,14 @@ class SftpTarget:
     def __init__(self, config: SftpConfig) -> None:
         self.config = config
 
-    def upload(self, source: BinaryIO, filename: str, size: int) -> None:
+    def upload(
+        self,
+        source: BinaryIO,
+        filename: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
+    ) -> None:
         config = self.config
         with paramiko.SSHClient() as client:
             client.set_missing_host_key_policy(HostKeyPin(config.fingerprint))
@@ -219,6 +306,10 @@ class SftpTarget:
                     pass
                 else:
                     self._verify_file(existing, size)
+                    if verify_existing:
+                        with sftp.open(path, "rb") as archive:
+                            self._verify_file(archive.stat(), size)
+                            self._verify_contents(source, archive)
                     return
 
                 private = posixpath.join(parent, f".lpanel-{uuid4().hex}")
@@ -228,13 +319,19 @@ class SftpTarget:
                     mode = sftp.lstat(private).st_mode
                     if mode is None or not S_ISDIR(mode) or mode & 0o077:
                         raise OSError("SFTP upload directory is not private.")
-                    with sftp.open(temporary, "wx") as upload:
+                    with sftp.open(
+                        temporary, "w+x" if verify_existing else "wx"
+                    ) as upload:
                         upload.chmod(0o600)
                         self._verify_file(upload.stat(), 0)
                         upload.set_pipelined()
                         shutil.copyfileobj(source, upload, length=256 * 1024)
                         upload.flush()
                         self._verify_file(upload.stat(), size)
+                        if verify_existing:
+                            source.seek(0)
+                            upload.seek(0)
+                            self._verify_contents(source, upload)
                     sftp.rename(temporary, path)
                 finally:
                     try:
@@ -245,6 +342,15 @@ class SftpTarget:
                         sftp.rmdir(private)
                     except (OSError, paramiko.SSHException):
                         pass
+
+    @staticmethod
+    def _verify_contents(source: BinaryIO, remote: BinaryIO) -> None:
+        mismatch = "SFTP archive does not match the local backup."
+        while chunk := source.read(256 * 1024):
+            if remote.read(len(chunk)) != chunk:
+                raise OSError(mismatch)
+        if remote.read(1):
+            raise OSError(mismatch)
 
     @staticmethod
     def _verify_file(attributes: paramiko.SFTPAttributes, size: int) -> None:
@@ -263,10 +369,14 @@ def remote_target(config: TargetConfig) -> RemoteTarget:
 
 
 def _upload_from_parent() -> None:
-    fd, name, size = sys.argv[1:]
+    fd, name, size, mode = sys.argv[1:]
+    if mode not in {"upload", "verify-existing"}:
+        raise ValueError("Invalid remote upload mode.")
     with os.fdopen(int(fd), "rb") as source:
         config = target_config.validate_json(sys.stdin.buffer.read(16 * 1024))
-        remote_target(config).upload(source, name, int(size))
+        remote_target(config).upload(
+            source, name, int(size), verify_existing=mode == "verify-existing"
+        )
 
 
 if __name__ == "__main__":
