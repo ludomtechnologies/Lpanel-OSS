@@ -610,21 +610,15 @@ fn leave_hot_journal(db_path: &Path) {
     let journal = db_path.with_file_name(format!("{DATABASE}-journal"));
     let mut connection = Connection::open(db_path).unwrap();
     connection
-        .execute_batch(
-            "CREATE TABLE ballast (bytes BLOB);
-         INSERT INTO ballast SELECT randomblob(262144);
-         PRAGMA cache_size=1;",
-        )
+        .execute_batch("PRAGMA synchronous=FULL;")
         .unwrap();
     let transaction = connection.transaction().unwrap();
     transaction
-        .execute_batch(
-            "UPDATE cryptokeys SET active = 0;
-         UPDATE ballast SET bytes = randomblob(262144);",
-        )
+        .execute_batch("UPDATE cryptokeys SET active = 0;")
         .unwrap();
-    // Cache spill writes dirty pages and a usable rollback journal before
-    // commit. Recreate that on-disk image without killing a test process.
+    // Force dirty pages and the hot journal to disk before capturing the
+    // interrupted transaction. This does not depend on SQLite's cache spill.
+    transaction.cache_flush().unwrap();
     let interrupted_db = fs::read(db_path).unwrap();
     let interrupted_journal = fs::read(&journal).unwrap();
     transaction.rollback().unwrap();

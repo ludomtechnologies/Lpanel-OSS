@@ -140,6 +140,26 @@ fn browses_with_cursor_and_performs_file_and_directory_actions() {
 
 #[test]
 fn text_saves_require_the_revision_that_was_read() {
+    const ISOLATED: &str = "LPANEL_TEST_TEXT_REVISION_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        // Other tests fork worker processes. A child between fork and exec
+        // can inherit a writable descriptor and prevent a Linux read lease.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "files::tests::text_saves_require_the_revision_that_was_read",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     fs::write(root.join("draft"), "original").unwrap();

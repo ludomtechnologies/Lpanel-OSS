@@ -130,13 +130,17 @@ class TerminalWorker:
                 self.launches.append(name)
                 writer.write(b"\x00prompt$ ")
                 await writer.drain()
-                while size := await reader.read(2):
-                    data = await reader.readexactly(int.from_bytes(size, "big"))
-                    self.input.append(data)
-                    if data == b"\x00exit\n":
-                        return
-                    writer.write(b"reply")
-                    await writer.drain()
+                try:
+                    while True:
+                        size = await reader.readexactly(2)
+                        data = await reader.readexactly(int.from_bytes(size, "big"))
+                        self.input.append(data)
+                        if data == b"\x00exit\n":
+                            return
+                        writer.write(b"reply")
+                        await writer.drain()
+                except asyncio.IncompleteReadError as error:
+                    assert not error.partial
             finally:
                 self.active.remove(name)
         finally:
@@ -257,7 +261,12 @@ def test_open_budget_limits_accounts_and_owners_without_auditing_denials(
 def test_owner_concurrency_limit_leaves_slots_for_other_clients(
     transport: tuple[TestClient, TerminalWorker],
     more_accounts: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The slot test synchronizes through WebSocket frames. Keep periodic
+    # access checks and output timeouts outside its observation window.
+    monkeypatch.setattr(terminal, "RECHECK_SECONDS", 300)
+    monkeypatch.setattr(terminal, "ACK_SECONDS", 300)
     client, worker = transport
     with client.websocket_connect(
         PATH, headers=dict(WS_HEADERS), subprotocols=PROTOCOLS

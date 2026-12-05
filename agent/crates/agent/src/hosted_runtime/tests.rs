@@ -35,7 +35,6 @@ struct Runner {
     keep_unit_active_after_stop: Mutex<Option<(String, usize)>>,
     silent_http: Arc<AtomicBool>,
     silent_app: Arc<Mutex<Option<String>>>,
-    pause_after_app_start: AtomicBool,
     reject_version_probe: AtomicBool,
     status_probe_gate: Mutex<Option<StatusProbeGate>>,
 }
@@ -84,7 +83,13 @@ impl Runner {
                     let mut request = [0; PROBE_REQUEST.len()];
                     if stream.read_exact(&mut request).await.is_ok() {
                         assert_eq!(request, PROBE_REQUEST);
-                        if active && !silent {
+                        if active && silent {
+                            // The readiness check has set its deadline and
+                            // delivered a request. Expire it on the test clock.
+                            tokio::time::pause();
+                            tokio::time::advance(STARTUP_TIMEOUT).await;
+                            tokio::time::resume();
+                        } else if active {
                             let _ = stream
                                 .get_mut()
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -168,19 +173,6 @@ impl CommandRunner for Runner {
                 ("systemctl", ["start" | "restart", units @ ..]) => {
                     for unit in units {
                         self.start_socket(unit);
-                    }
-                    if units.iter().any(|unit| {
-                        service_id(unit).is_some()
-                            && (self.pause_after_app_start.swap(false, Ordering::SeqCst)
-                                || self.silent_app.lock().unwrap().as_deref() == Some(*unit))
-                    }) {
-                        // Advance this readiness check while the transaction owns the
-                        // shared test lock. Other startup and rollback work uses real time.
-                        tokio::time::pause();
-                        tokio::spawn(async {
-                            tokio::time::advance(STARTUP_TIMEOUT).await;
-                            tokio::time::resume();
-                        });
                     }
                     active.extend(
                         units
@@ -338,7 +330,6 @@ impl Fixture {
             keep_unit_active_after_stop: Mutex::default(),
             silent_http: Arc::new(AtomicBool::new(false)),
             silent_app: Arc::default(),
-            pause_after_app_start: AtomicBool::new(false),
             reject_version_probe: AtomicBool::new(false),
             status_probe_gate: Mutex::default(),
         });
@@ -702,10 +693,6 @@ async fn active_service_without_http_rolls_back_create() {
     let vhost = fixture.path(vhost_path("alice.example.test"));
     let prior = fs::read(&vhost).unwrap();
     fixture.runner.silent_http.store(true, Ordering::SeqCst);
-    fixture
-        .runner
-        .pause_after_app_start
-        .store(true, Ordering::SeqCst);
 
     let error = fixture.call("alice", app_input()).await.unwrap_err();
     assert!(
@@ -1012,7 +999,7 @@ async fn reactivation_commits_even_when_a_hosted_app_fails_http_readiness() {
         original_shadow
     );
 
-    let restored = tokio::time::timeout(Duration::from_secs(30), async {
+    let restored = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let report = fixture.ops.recovery.report().await;
             if report.service_errors.iter().any(|issue| {

@@ -23,6 +23,7 @@ from lpanel import cli
 from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
 from lpanel.db import (
+    db_path,
     migrate,
     migration_config,
     migration_transaction,
@@ -1729,8 +1730,22 @@ def test_provisioning_enforces_plan_limits_after_preflight(
     monkeypatch.setattr(AgentClient, "call", change_plan)
 
     async def exercise() -> dict:
-        async with fake_agent.serve(), app.router.lifespan_context(app):
-            return await asyncio.to_thread(wait_for_job, admin, job_id)
+        job = jobs.claim_next_job(app.state.db, include_kind=orders.PROVISION)
+        assert job is not None and job.id == job_id
+        settings = app.state.settings
+        async with fake_agent.serve():
+            outcome = await orders.provision(
+                app.state.agent,
+                app.state.db,
+                db_path(settings.db_url),
+                settings,
+                app.state.license,
+                job,
+            )
+        jobs.finish_job(app.state.db, job.id, outcome)
+        response = admin.get(f"/api/admin/jobs/{job_id}")
+        assert response.status_code == 200, response.text
+        return response.json()
 
     outcome = asyncio.run(exercise())
     operations = [request["op"] for request in fake_agent.calls]

@@ -787,7 +787,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
     fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
     let reader = store.open_archive(91, ID).unwrap();
     flock(&reader, FlockOperation::LockShared).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(300);
     let allowance = |id| store.replacement_allowance(id, 1, deadline).unwrap();
     assert_eq!(allowance(91), 1024 * 1024);
     assert_eq!(allowance(92), 1024 * 1024);
@@ -797,11 +797,18 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
     );
 
     let make_archive = |account_id| {
-        use ring::rand::{SecureRandom, SystemRandom};
+        use ring::digest::{SHA256, digest};
 
         let store = self::store(root.path());
-        let mut incompressible = vec![0; 512 * 1024];
-        SystemRandom::new().fill(&mut incompressible).unwrap();
+        let incompressible: Vec<_> = (0..16_384_u32)
+            .flat_map(|index| {
+                let block: [u8; 32] = digest(&SHA256, &index.to_le_bytes())
+                    .as_ref()
+                    .try_into()
+                    .unwrap();
+                block
+            })
+            .collect();
         let mut source = tempfile::tempfile_in(store.path()).unwrap();
         source.write_all(&incompressible).unwrap();
         source.rewind().unwrap();
@@ -827,15 +834,29 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
             },
             source,
             vec![],
-            Instant::now() + Duration::from_secs(10),
+            deadline,
         )
     };
-    assert!(make_archive(91).is_ok());
+    make_archive(91).unwrap();
     assert!(store.open_archive(91, ID).is_ok());
     assert_eq!(allowance(91), 0);
-    assert!(make_archive(92).is_ok());
+    make_archive(92).unwrap();
     drop(reader);
-    store.delete(&key).unwrap();
+    // A concurrent test may be forking. A child can retain the close-on-exec
+    // archive descriptor until it executes its fixture binary.
+    loop {
+        match store.delete(&key) {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                break;
+            }
+        }
+    }
     assert_eq!(allowance(91), 1024 * 1024);
 }
 

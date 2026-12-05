@@ -1019,7 +1019,7 @@ async fn a_clean_dpkg_audit_cannot_clear_an_incomplete_install_rollback() {
     assert_eq!(journals[0].extension().unwrap(), "json");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn uncertain_package_change_retains_a_guard_against_following_mutations() {
     let (root, ops, runner) = package_setup(PackageScenario {
         removal_times_out: true,
@@ -1055,7 +1055,7 @@ async fn uncertain_package_change_retains_a_guard_against_following_mutations() 
         let runner = runner.clone();
         tokio::spawn(async move { health.retry_services(&restarted, runner.as_ref()).await })
     };
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while health.is_degraded().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

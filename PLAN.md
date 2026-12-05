@@ -1276,3 +1276,10 @@ Do not implement another task's feature to satisfy a dependency: use the interfa
 - R8.1 P2 — Probe the actual Postfix instance for uptime where present (resolved in MR2 fix batch).
 - R4.4 P3 — Report a nonresponding Postfix admission milter in doctor and agent health (resolved in MR2 fix batch).
 - R7.4 P3 — Report sites with missing WAF audit storage in doctor, health, and site settings (resolved in MR2 fix batch).
+- MR2 backup tests — Make archive quota data reproducible and wait for the archive lock to release (resolved in MR2 fix batch).
+- MR2 PHP version tests — Drive uncertain package recovery with a virtual clock (resolved in MR2 fix batch).
+- MR2 file manager tests — Isolate text revision and lease assertions from unrelated subprocesses (resolved in MR2 fix batch).
+- MR2 hosted runtime tests — Expire readiness only after the fake app receives the HTTP probe (resolved in MR2 fix batch).
+- MR2 DNSSEC tests — Flush the interrupted SQLite transaction explicitly when building the hot journal fixture (resolved in MR2 fix batch).
+- MR2 order tests — Run the claimed provisioning job directly during the plan-limit race test (resolved in MR2 fix batch).
+- MR2 terminal tests — Read complete control frames and give the concurrency scenario its own bounds (resolved in MR2 fix batch).
