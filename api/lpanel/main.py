@@ -147,6 +147,9 @@ def create_app(
         node_worker = asyncio.create_task(node_health.run(engine, settings, stop))
         dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
         guard_schedule = asyncio.create_task(guard.run_schedule(engine, agent, stop))
+        guard_uploads = asyncio.create_task(
+            guard.run_uploads(engine, agent, settings.admin_email, stop)
+        )
         metrics_worker = asyncio.create_task(
             metrics.run(engine, recovery_agent, settings, stop)
         )
@@ -173,6 +176,7 @@ def create_app(
                     raise
             finally:
                 guard_schedule.cancel()
+                guard_uploads.cancel()
                 await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
@@ -187,7 +191,9 @@ def create_app(
                     uptime_worker,
                     backup_schedule,
                 )
-                await asyncio.gather(guard_schedule, return_exceptions=True)
+                await asyncio.gather(
+                    guard_schedule, guard_uploads, return_exceptions=True
+                )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings

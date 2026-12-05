@@ -3858,6 +3858,11 @@ export interface components {
         };
         /** GuardPolicy */
         GuardPolicy: {
+            /**
+             * On Upload
+             * @default false
+             */
+            on_upload?: boolean;
             /** Quarantine */
             quarantine: ("low" | "medium" | "high")[];
             /** Retention Days */

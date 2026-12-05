@@ -2278,6 +2278,8 @@ def test_quick_app_update_queues_the_installed_recipe(
     async def call(
         _agent: AgentClient, op: str, params: dict[str, JsonValue]
     ) -> JsonValue:
+        if op == "guard.audit":
+            return {"event": None}
         assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
         if op == "appinstall.list":
             return [

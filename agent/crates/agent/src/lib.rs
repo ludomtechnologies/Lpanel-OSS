@@ -87,6 +87,7 @@ pub async fn serve_with_recovery(
     let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
     let firewall = ops.clone();
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
+    let uploads = tokio::spawn(guard::watch_uploads(ops.clone()));
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let result = serve_with_context(
         allowed_uid,
@@ -101,6 +102,7 @@ pub async fn serve_with_recovery(
     hosted.abort();
     firewall.abort();
     metrics.abort();
+    uploads.abort();
     result
 }
 

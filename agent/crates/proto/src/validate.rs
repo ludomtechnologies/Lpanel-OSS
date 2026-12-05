@@ -796,6 +796,9 @@ pub enum GuardListKind {
 #[derive(Clone, Copy)]
 pub enum GuardAction {
     Scan,
+    UploadPending,
+    UploadScan,
+    Audit,
     List,
     Quarantine,
     Restore,
@@ -815,6 +818,19 @@ pub enum GuardParams {
         scan_id: String,
         start: bool,
         quarantine: Vec<GuardSeverity>,
+    },
+    UploadPending {
+        enabled: bool,
+    },
+    UploadScan {
+        user: String,
+        account_id: std::num::NonZeroU64,
+        incarnation: String,
+        quarantine: Vec<GuardSeverity>,
+        ack: Option<String>,
+    },
+    Audit {
+        ack: Option<String>,
     },
     List {
         user: String,
@@ -867,6 +883,9 @@ pub fn guard_params(
     }
     let action = match action {
         GuardAction::Scan => "scan",
+        GuardAction::UploadPending => "upload_pending",
+        GuardAction::UploadScan => "upload_scan",
+        GuardAction::Audit => "audit",
         GuardAction::List => "list",
         GuardAction::Quarantine => "quarantine",
         GuardAction::Restore => "restore",
@@ -891,6 +910,26 @@ pub fn guard_params(
                 return Err(invalid("invalid Guard scan policy or ID"));
             }
             (user, None)
+        }
+        GuardParams::UploadPending { .. } => return Ok(decoded),
+        GuardParams::Audit { ack } => {
+            return if ack.as_deref().is_none_or(guard_id) {
+                Ok(decoded)
+            } else {
+                Err(invalid("invalid Guard audit ID"))
+            };
+        }
+        GuardParams::UploadScan {
+            user,
+            incarnation,
+            quarantine,
+            ack,
+            ..
+        } => {
+            if quarantine.len() > 3 || !guard_id(incarnation) {
+                return Err(invalid("invalid Guard scan policy or home incarnation"));
+            }
+            (user, ack.as_deref())
         }
         GuardParams::List { user, before, .. } => (user, before.as_deref()),
         GuardParams::Quarantine { user, id, .. }

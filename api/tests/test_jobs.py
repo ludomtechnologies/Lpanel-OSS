@@ -556,6 +556,8 @@ def test_wordpress_jobs_require_ownership_csrf_and_per_client_admission(
     async def agent_call(
         _agent: AgentClient, op: str, params: dict[str, JsonValue]
     ) -> JsonValue:
+        if op == "guard.audit":
+            return {"event": None}
         calls.append((op, params))
         identity = params["site_id"]
         assert isinstance(identity, dict)

@@ -180,7 +180,7 @@ impl RecoveryHealth {
             .0
             .startup_suspensions_pending
             .store(true, Ordering::Relaxed);
-        let _lock = CONFIG_LOCK.lock().await;
+        let _lock = fs.lock_configuration_in_process().await;
         loop {
             match prepare_configuration(fs, runner, &health).await {
                 Ok(_) => break,
@@ -208,7 +208,7 @@ impl RecoveryHealth {
         fs: &FsRoot,
         runner: &dyn CommandRunner,
     ) -> Result<(), ConfigError> {
-        // The caller holds CONFIG_LOCK. Most restarts use their own guard;
+        // The caller holds the in-process configuration lock. Most restarts use their own guard;
         // finish any outstanding startup work before taking that guard.
         if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
             prepare_configuration(fs, runner, self).await?;
@@ -223,7 +223,7 @@ impl RecoveryHealth {
             loop {
                 sleep(delay).await;
                 {
-                    let _lock = CONFIG_LOCK.lock().await;
+                    let _lock = fs.lock_configuration_in_process().await;
                     let result = if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
                         prepare_configuration(fs, runner, self).await.map(drop)
                     } else {
@@ -252,10 +252,6 @@ pub struct ServiceRecoveryError {
     pub service: String,
     pub message: String,
 }
-
-// The agent can receive several requests concurrently. Keep each snapshot,
-// config test, reload and rollback isolated from other config transactions.
-pub(crate) static CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -1274,7 +1270,7 @@ pub struct ConfigTxn {
 }
 
 pub(crate) struct ConfigGuard {
-    _lock: tokio::sync::MutexGuard<'static, ()>,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
     activation_lock: Arc<nix::fcntl::Flock<std::fs::File>>,
 }
 
@@ -1285,7 +1281,7 @@ impl ConfigGuard {
         deadline: Instant,
         health: &RecoveryHealth,
     ) -> Result<Self, ConfigError> {
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, fs.lock_configuration_in_process())
             .await
             .map_err(|_| ConfigError::TimedOut)?;
         check_deadline(deadline)?;
@@ -1584,7 +1580,7 @@ impl ConfigTxn {
         self.check_commands()?;
 
         // Expired or cancelled waiters must never acquire the lock and write later.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, self.fs.lock_configuration_in_process())
             .await
             .map_err(|_| ConfigError::TimedOut)?;
         check_deadline(deadline)?;
@@ -3317,7 +3313,7 @@ fn finish_rollback(fs: &FsRoot, path: &Path, mut journal: Arc<Journal>) -> Resul
 /// Attempt recovery before binding the socket. Pending journals block writes
 /// through the configuration guard while health RPCs report recovery errors.
 pub async fn recover(fs: FsRoot, runner: Arc<dyn CommandRunner>) -> RecoveryReport {
-    let _lock = CONFIG_LOCK.lock().await;
+    let _lock = fs.lock_configuration_in_process().await;
     replay_configuration(&fs, runner.as_ref()).await.0
 }
 

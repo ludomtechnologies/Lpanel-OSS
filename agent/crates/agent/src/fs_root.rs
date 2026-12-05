@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, Permissions},
@@ -11,7 +12,7 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +30,10 @@ use nix::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::{
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    time::Instant,
+};
 
 use crate::templates::TLS_KEY_FILE;
 
@@ -75,6 +79,7 @@ pub struct FsRoot {
     root: Arc<File>,
     root_identity: (u64, u64),
     root_filesystem: Option<FilesystemId>,
+    configuration_mutex: Arc<AsyncMutex<()>>,
     #[cfg(test)]
     test_backup_filesystem: Option<FilesystemId>,
     #[cfg(test)]
@@ -88,6 +93,9 @@ pub struct FsRoot {
     #[cfg(test)]
     transaction_write: Arc<std::sync::Mutex<Option<TransactionWriteHook>>>,
 }
+
+type ConfigurationMutexes = HashMap<(u64, u64), Weak<AsyncMutex<()>>>;
+static CONFIGURATION_MUTEXES: LazyLock<Mutex<ConfigurationMutexes>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -193,10 +201,26 @@ impl FsRoot {
         let root = File::from(open(root, DIRECTORY, Mode::empty())?);
         let metadata = root.metadata()?;
         let root_filesystem = stable_filesystem_id(&root)?;
+        let root_identity = (metadata.dev(), metadata.ino());
+        let configuration_mutex = {
+            let mut mutexes = CONFIGURATION_MUTEXES
+                .lock()
+                .map_err(|_| io::Error::other("configuration mutex registry is poisoned"))?;
+            mutexes.retain(|_, mutex| mutex.strong_count() != 0);
+            match mutexes.get(&root_identity).and_then(Weak::upgrade) {
+                Some(mutex) => mutex,
+                None => {
+                    let mutex = Arc::new(AsyncMutex::default());
+                    mutexes.insert(root_identity, Arc::downgrade(&mutex));
+                    mutex
+                }
+            }
+        };
         Ok(Self {
             root: Arc::new(root),
-            root_identity: (metadata.dev(), metadata.ino()),
+            root_identity,
             root_filesystem,
+            configuration_mutex,
             #[cfg(test)]
             test_backup_filesystem: None,
             #[cfg(test)]
@@ -1408,6 +1432,12 @@ impl FsRoot {
         #[cfg(test)]
         self.inject_transaction_write(path, TransactionWrite::Remove)?;
         Ok(())
+    }
+
+    /// Serialize configuration work in this process for the same opened root.
+    /// The journal directory flock also coordinates with activation and other processes.
+    pub(crate) async fn lock_configuration_in_process(&self) -> OwnedMutexGuard<()> {
+        self.configuration_mutex.clone().lock_owned().await
     }
 
     /// Lock the same directory inode as panel activation. Make its path durable

@@ -16,14 +16,22 @@ from sqlalchemy import Engine, and_, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentClient, AgentError, AgentProtocolError
+from lpanel.agent import (
+    AgentClient,
+    AgentConflictError,
+    AgentError,
+    AgentNotFoundError,
+    AgentProtocolError,
+)
 from lpanel.db import write_transaction
-from lpanel.models import Account, GuardAlert, Job, OutboxEmail, Setting, User
+from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail, Setting, User
 from lpanel.services.audit import audit
 from lpanel.services.jobs import JobOutcome, enqueue, run_db_operation
 
 SCAN = "guard.scan"
+AUTO_QUARANTINE = "guard.auto_quarantine"
 SETTING = "guard_policy"
+UPLOAD_SETTING = "guard_on_upload"
 POLL_SECONDS = 60
 SCAN_SLICE_SECONDS = 30
 HTTP_RPC_LIMIT = 4
@@ -42,6 +50,7 @@ class GuardPolicy(BaseModel):
     scheduled: bool
     quarantine: list[Severity] = Field(max_length=3)
     retention_days: int = Field(ge=1, le=365)
+    on_upload: bool = False
 
 
 class GuardDetection(BaseModel):
@@ -114,21 +123,55 @@ class ScanBatch(BaseModel):
     first_unrecorded_path: str | None = None
 
 
+class UploadPending(BaseModel):
+    user: str | None
+    incarnation: GuardId | None
+
+
+class UploadResult(BaseModel):
+    alert: GuardId | None
+
+
+class QuarantineAudit(BaseModel):
+    id: GuardId
+    account_id: int = Field(gt=0)
+    path: str
+    severity: Severity
+
+
+class QuarantineAuditResult(BaseModel):
+    event: QuarantineAudit | None
+
+
 class ScanRateLimited(Exception):
     pass
 
 
 def policy(db: Session) -> GuardPolicy:
     setting = db.get(Setting, SETTING)
-    if setting is None:
-        return GuardPolicy(scheduled=True, quarantine=["high"], retention_days=30)
-    return GuardPolicy.model_validate(setting.value)
+    upload = db.get(Setting, UPLOAD_SETTING)
+    value = (
+        GuardPolicy.model_validate(setting.value)
+        if setting is not None
+        else GuardPolicy(scheduled=True, quarantine=["high"], retention_days=30)
+    )
+    if upload is not None:
+        value = GuardPolicy.model_validate(
+            {**value.model_dump(), "on_upload": upload.value}
+        )
+    return value
 
 
 def save_policy(db: Session, value: GuardPolicy, user_id: int, ip: str) -> GuardPolicy:
     db.rollback()
     with write_transaction(db):
-        db.merge(Setting(key=SETTING, value=value.model_dump(mode="json")))
+        # Previous releases strictly decode the original policy setting.
+        db.merge(
+            Setting(
+                key=SETTING, value=value.model_dump(mode="json", exclude={"on_upload"})
+            )
+        )
+        db.merge(Setting(key=UPLOAD_SETTING, value=value.on_upload))
         audit(
             db,
             "guard.policy",
@@ -273,6 +316,146 @@ def _record_alerts(
         return True
 
 
+async def _deliver_alerts(
+    engine: Engine,
+    agent: AgentClient,
+    account_id: int,
+    username: str,
+    admin_email: str,
+) -> bool:
+    before = None
+    while True:
+        page = await findings(agent, account_id, username, before)
+        if not await run_db_operation(
+            _record_alerts, engine, account_id, username, admin_email, page.items
+        ):
+            return False
+        if page.next_before is None:
+            return True
+        if before is not None and page.next_before >= before:
+            raise AgentProtocolError("Guard pagination did not advance.")
+        before = page.next_before
+
+
+def _record_quarantine(engine: Engine, event: QuarantineAudit) -> None:
+    # The account and finding can both be gone by the time the event arrives.
+    with Session(engine) as db, write_transaction(db):
+        target = f"guard:{event.id}"
+        if (
+            db.scalar(
+                select(AuditLog.id)
+                .where(AuditLog.action == AUTO_QUARANTINE, AuditLog.target == target)
+                .limit(1)
+            )
+            is None
+        ):
+            audit(
+                db,
+                AUTO_QUARANTINE,
+                target,
+                details={
+                    "account_id": event.account_id,
+                    "path": event.path,
+                    "severity": event.severity,
+                    "status": "quarantined",
+                },
+            )
+
+
+async def _deliver_quarantine_audit(engine: Engine, agent: AgentClient) -> bool:
+    result = QuarantineAuditResult.model_validate(await agent.call("guard.audit", {}))
+    if result.event is None:
+        return False
+    await run_db_operation(_record_quarantine, engine, result.event)
+    await agent.call("guard.audit", {"ack": result.event.id})
+    return True
+
+
+def _upload_target(engine: Engine, username: str) -> int | None:
+    with Session(engine) as db:
+        return db.scalar(
+            select(Account.id).where(
+                Account.username == username, Account.deletion_pending.is_(False)
+            )
+        )
+
+
+def _upload_policy(engine: Engine) -> GuardPolicy:
+    with Session(engine) as db:
+        return policy(db)
+
+
+async def _upload_turn(
+    engine: Engine, agent: AgentClient, admin_email: str, value: GuardPolicy
+) -> float:
+    try:
+        pending = UploadPending.model_validate(
+            await agent.call("guard.upload_pending", {"enabled": True})
+        )
+        if pending.user is None:
+            return 1.0
+        if pending.incarnation is None:
+            raise AgentProtocolError("Guard omitted the upload home incarnation.")
+        username = pending.user
+        # Read the SQL ID after the agent identifies the home. The agent must
+        # still see that incarnation under its lifecycle lock before scanning.
+        account_id = await run_db_operation(_upload_target, engine, username)
+        if account_id is None:
+            return 0.1
+        params: dict[str, JsonValue] = {
+            "user": username,
+            "account_id": account_id,
+            "incarnation": pending.incarnation,
+            "quarantine": list(value.quarantine),
+        }
+        result = UploadResult.model_validate(
+            await agent.call("guard.upload_scan", params)
+        )
+        if result.alert is not None and await _deliver_alerts(
+            engine, agent, account_id, username, admin_email
+        ):
+            await agent.call("guard.upload_scan", {**params, "ack": result.alert})
+    except (AgentConflictError, AgentNotFoundError):
+        # The agent keeps its work until a later turn can acquire the account.
+        pass
+    return 0.1
+
+
+async def run_uploads(
+    engine: Engine, agent: AgentClient, admin_email: str, stop: asyncio.Event
+) -> None:
+    enabled = False
+    while not stop.is_set():
+        delay = 1.0
+        try:
+            if await _deliver_quarantine_audit(engine, agent):
+                delay = 0.1
+        except AgentConflictError:
+            # A retry can acknowledge the audit after the account operation ends.
+            pass
+        except (AgentError, SQLAlchemyError, ValidationError):
+            logger.warning("Guard quarantine audit delivery failed", exc_info=True)
+        try:
+            value = await run_db_operation(_upload_policy, engine)
+            if value.on_upload:
+                enabled = True
+                delay = min(
+                    delay, await _upload_turn(engine, agent, admin_email, value)
+                )
+            elif enabled:
+                await agent.call("guard.upload_pending", {"enabled": False})
+                enabled = False
+        except (AgentError, SQLAlchemyError, ValidationError):
+            logger.warning(
+                "Guard upload scanning or alert delivery failed", exc_info=True
+            )
+            delay = 5.0
+        try:
+            await asyncio.wait_for(stop.wait(), delay)
+        except TimeoutError:
+            continue
+
+
 def _scan_target(engine: Engine, account_id: int) -> tuple[str, GuardPolicy] | None:
     with Session(engine) as db:
         target = account(db, account_id)
@@ -338,26 +521,13 @@ async def run_scan(
         failure = " ".join(issues) or None
     # List durable records even after an interrupted batch. Queue account-scoped
     # alerts and their deduplication markers in the same transaction.
-    before = None
     try:
-        while True:
-            page = await findings(agent, job.account_id, username, before)
-            if not await run_db_operation(
-                _record_alerts,
-                engine,
-                job.account_id,
-                username,
-                admin_email,
-                page.items,
-            ):
-                return JobOutcome(
-                    error="Guard account changed before alerts could be queued."
-                )
-            if page.next_before is None:
-                break
-            if before is not None and page.next_before >= before:
-                raise AgentProtocolError("Guard pagination did not advance.")
-            before = page.next_before
+        if not await _deliver_alerts(
+            engine, agent, job.account_id, username, admin_email
+        ):
+            return JobOutcome(
+                error="Guard account changed before alerts could be queued."
+            )
     except AgentError:
         if batch.complete or failure is not None:
             failure = failure or "Guard could not read findings for alerts."

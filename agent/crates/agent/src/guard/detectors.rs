@@ -96,9 +96,13 @@ impl Clamav {
         fs: &FsRoot,
         bytes: &[u8],
         deadline: Instant,
-    ) -> Option<Detection> {
+    ) -> io::Result<Option<Detection>> {
         if self.connect_failed {
-            return None;
+            return if self.status == ClamStatus::Failed {
+                Err(io::Error::other("Guard ClamAV could not connect"))
+            } else {
+                Ok(None)
+            };
         }
         let socket = fs.system_path(CLAMD_SOCKET);
         Handle::current().block_on(async {
@@ -113,12 +117,11 @@ impl Clamav {
                 {
                     self.connect_failed = true;
                     self.status = ClamStatus::Unavailable;
-                    return None;
+                    return Ok(None);
                 }
                 error => {
                     self.connect_failed = true;
-                    self.failed(format_args!("{error:?}"));
-                    return None;
+                    return Err(self.failed(format_args!("{error:?}")));
                 }
             };
             match timeout_at(deadline, scan_stream(stream, bytes)).await {
@@ -126,21 +129,19 @@ impl Clamav {
                     if self.status != ClamStatus::Failed {
                         self.status = ClamStatus::Active;
                     }
-                    rule
+                    Ok(rule)
                 }
-                error => {
-                    self.failed(format_args!("{error:?}"));
-                    None
-                }
+                error => Err(self.failed(format_args!("{error:?}"))),
             }
         })
     }
 
-    fn failed(&mut self, error: std::fmt::Arguments<'_>) {
+    fn failed(&mut self, error: std::fmt::Arguments<'_>) -> io::Error {
         if self.status != ClamStatus::Failed {
             tracing::warn!(%error, "Guard ClamAV scan failed");
         }
         self.status = ClamStatus::Failed;
+        io::Error::other("Guard ClamAV did not return a verdict")
     }
 }
 

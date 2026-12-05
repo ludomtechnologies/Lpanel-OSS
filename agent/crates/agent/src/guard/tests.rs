@@ -11,18 +11,46 @@ use nix::unistd::{getegid, geteuid};
 use super::*;
 use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth, dispatch_with_context};
 
-const FIXTURE: &[u8] = b"GIF89a inert <?php marker";
+pub(super) const FIXTURE: &[u8] = b"GIF89a inert <?php marker";
 const DETECT_ONLY_FIXTURE: &[u8] = b"<?php /* Inert Guard test token: system($_GET['example']) */";
 const SCAN_ID: &str = "0123456789abcdef0123456789abcdef";
 
-struct Fixture {
+#[test]
+fn capture_detects_a_waiting_writer_without_signaling_the_agent() {
+    use std::{fs::File, os::unix::fs::OpenOptionsExt, thread};
+
+    let fixture = Fixture::new();
+    let path = fixture.path("home/alice/public/writer.php");
+    fs::write(&path, FIXTURE).unwrap();
+    let dir = File::open(path.parent().unwrap()).unwrap();
+    let name = path.file_name().unwrap();
+    let file = files::fingerprint(&dir, name).unwrap();
+    let lease = files::capture_preflight(&dir, name, file, Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let retry = path.clone();
+    let error = thread::spawn(move || {
+        File::options()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(retry)
+            .unwrap_err()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(lease.check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(lease);
+    assert!(File::options().write(true).open(path).is_ok());
+}
+
+pub(super) struct Fixture {
     root: tempfile::TempDir,
-    ops: Operations,
+    pub(super) ops: Operations,
     owner: Owner,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let fs = FsRoot::new(root.path()).unwrap();
         let owner = Owner {
@@ -49,11 +77,11 @@ impl Fixture {
         Self { root, ops, owner }
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub(super) fn path(&self, path: &str) -> PathBuf {
         self.root.path().join(path)
     }
 
-    async fn call(&self, op: &str, mut params: Value) -> Value {
+    pub(super) async fn call(&self, op: &str, mut params: Value) -> Value {
         if let Some(fields) = params.as_object_mut()
             && !fields.contains_key("account_id")
             && let Some(user) = fields.get("user").and_then(Value::as_str)
@@ -74,7 +102,7 @@ impl Fixture {
         serde_json::to_value(reply).unwrap()
     }
 
-    async fn scan(&self, user: &str, quarantine: &[&str]) -> Value {
+    pub(super) async fn scan(&self, user: &str, quarantine: &[&str]) -> Value {
         let mut start = true;
         let scan_id = store::new_id().unwrap();
         loop {
@@ -92,7 +120,7 @@ impl Fixture {
         }
     }
 
-    fn store(&self) -> Store<'_> {
+    pub(super) fn store(&self) -> Store<'_> {
         let home = files::home(&self.ops.fs, "alice", self.owner).unwrap();
         Store::account(&self.ops.fs, "alice", NonZeroU64::new(1).unwrap(), &home).unwrap()
     }
@@ -103,7 +131,7 @@ impl Fixture {
             .join(self.store().path().strip_prefix("/").unwrap())
     }
 
-    async fn findings(&self, user: &str) -> Value {
+    pub(super) async fn findings(&self, user: &str) -> Value {
         let response = self.call("guard.list", json!({"user":user})).await;
         assert_eq!(response["ok"], true, "{response}");
         response["result"]["items"].clone()
@@ -118,6 +146,107 @@ impl Fixture {
         fs::write(private.join(format!("{}.payload", finding.id)), FIXTURE).unwrap();
         private.join(format!("{}.captured", finding.id))
     }
+}
+
+#[tokio::test]
+async fn automatic_quarantine_finding_uses_the_previous_release_format() {
+    let fixture = Fixture::new();
+    let path = fixture.path("home/alice/public/rollback.php");
+    fs::write(&path, FIXTURE).unwrap();
+    fixture.scan("alice", &["medium"]).await;
+    let store = fixture.store();
+    let [finding] = store.records().unwrap().try_into().unwrap();
+    let persisted: Value = serde_json::from_slice(
+        &fs::read(fixture.store_path().join(format!("{}.json", finding.id))).unwrap(),
+    )
+    .unwrap();
+    let fields: HashSet<&str> = persisted
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        HashSet::from([
+            "acl_verified",
+            "changed_at",
+            "detected_at",
+            "detections",
+            "file",
+            "id",
+            "relative",
+            "severity",
+            "sha256",
+            "source_parent",
+            "status",
+        ])
+    );
+    assert_eq!(persisted["status"], "quarantined");
+    store.allow(&finding, GuardListKind::Path).unwrap();
+    let restored = fixture
+        .call("guard.restore", json!({"user": "alice", "id": finding.id}))
+        .await;
+    assert_eq!(restored["result"]["status"], "restored", "{restored}");
+    assert_eq!(fs::read(path).unwrap(), FIXTURE);
+}
+
+#[tokio::test]
+async fn automatic_quarantine_requires_a_writable_audit_queue() {
+    let fixture = Fixture::new();
+    let path = fixture.path("home/alice/public/unrecorded.php");
+    fs::write(&path, FIXTURE).unwrap();
+    let audit = fixture.path("var/lib/lpanel-agent/guard-quarantine-audit");
+    fs::write(&audit, b"unavailable queue").unwrap();
+
+    let report = fixture.scan("alice", &["medium"]).await;
+    assert_eq!(report["errors"], 1);
+    assert_eq!(fs::read(&path).unwrap(), FIXTURE);
+    assert_eq!(fixture.findings("alice").await[0]["status"], "detected");
+
+    fs::remove_file(audit).unwrap();
+    fixture.scan("alice", &["medium"]).await;
+    assert!(!path.exists());
+    let pending = fixture.call("guard.audit", json!({})).await;
+    assert_eq!(
+        pending["result"]["event"]["path"],
+        "/home/alice/public/unrecorded.php"
+    );
+}
+
+#[tokio::test]
+async fn audit_acknowledgment_finishes_an_interrupted_capture_decision() {
+    let fixture = Fixture::new();
+    let path = fixture.path("home/alice/public/interrupted.php");
+    fs::write(&path, FIXTURE).unwrap();
+    fixture.scan("alice", &["medium"]).await;
+    let store = fixture.store();
+    let [mut finding] = store.records().unwrap().try_into().unwrap();
+
+    // Recreate the filesystem state after the audit commits but before the
+    // finding state and removal of the verified original are published.
+    let captured = fixture
+        .store_path()
+        .join(format!("{}.captured", finding.id));
+    fs::write(&captured, FIXTURE).unwrap();
+    finding.acl_verified = false;
+    finding.status = Status::Conflict;
+    store.save(&finding).unwrap();
+
+    // There is no current home or incarnation to resolve when delivering this event.
+    fs::rename(fixture.path("home/alice"), fixture.path("archived-home")).unwrap();
+    let event = fixture.call("guard.audit", json!({})).await;
+    assert_eq!(event["result"]["event"]["id"], finding.id);
+    let ack = fixture
+        .call("guard.audit", json!({"ack": finding.id}))
+        .await;
+    assert_eq!(ack["ok"], true, "{ack}");
+    let recovered = store.read(&finding.id).unwrap();
+    assert_eq!(recovered.status, Status::Quarantined);
+    assert_eq!(store.read_payload(&recovered).unwrap(), FIXTURE);
+    assert!(!captured.exists());
+    let empty = fixture.call("guard.audit", json!({})).await;
+    assert_eq!(empty["result"]["event"], Value::Null);
 }
 
 #[tokio::test]

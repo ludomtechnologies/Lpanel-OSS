@@ -26,7 +26,7 @@ use crate::{
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     appinstall, backup,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError},
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
@@ -311,6 +311,30 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
         Box::pin(guard::dispatch(
             ops,
             validate::GuardAction::Scan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.upload_pending", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadPending,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.upload_scan", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadScan,
+            params,
+            deadline,
+        ))
+    }),
+    ("guard.audit", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::Audit,
             params,
             deadline,
         ))
@@ -691,7 +715,7 @@ impl Operations {
             None
         };
         // A manual restart must never load a config being staged or rolled back.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, self.fs.lock_configuration_in_process())
             .await
             .map_err(|_| timed_out())?;
         let unit = format!("{service}.service");

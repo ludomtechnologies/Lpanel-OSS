@@ -828,7 +828,7 @@ pub(crate) async fn usage(
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Value, ResponseError> {
     let input = validate::mail_usage_params(params, &ops.fs.system_path("/etc/passwd"), read_env)?;
-    let _guard = timeout_at(deadline, crate::config_txn::CONFIG_LOCK.lock())
+    let _guard = timeout_at(deadline, ops.fs.lock_configuration_in_process())
         .await
         .map_err(|_| timed_out())?;
     site::require_mail_owner(&ops.fs, &input.user, &input.domain, deadline)?;
