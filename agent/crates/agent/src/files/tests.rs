@@ -418,3 +418,56 @@ fn assert_clean(root: &Path) {
             .starts_with(STAGING_PREFIX)
     }));
 }
+
+#[test]
+fn wordpress_file_copy_omits_site_credentials_and_refuses_links() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let source_path = source.path();
+    let target_path = target.path();
+    fs::create_dir_all(source_path.join("wp-content/mu-plugins")).unwrap();
+    fs::write(source_path.join("wp-config.php"), b"secret config").unwrap();
+    fs::write(source_path.join("index.php"), b"site content").unwrap();
+    fs::write(
+        source_path.join("wp-content/mu-plugins/lpanel-admin-login.php"),
+        b"login helper",
+    )
+    .unwrap();
+    let source = File::open(source_path).unwrap();
+    tree::copy_wordpress(&source, &File::open(target_path).unwrap()).unwrap();
+    assert_eq!(
+        fs::read(target_path.join("index.php")).unwrap(),
+        b"site content"
+    );
+    assert!(!target_path.join("wp-config.php").exists());
+    assert!(
+        !target_path
+            .join("wp-content/mu-plugins/lpanel-admin-login.php")
+            .exists()
+    );
+
+    std::os::unix::fs::symlink("/etc/passwd", source_path.join("escape")).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    assert!(tree::copy_wordpress(&source, &File::open(target.path()).unwrap()).is_err());
+    assert!(!target.path().join("escape").exists());
+}
+
+#[test]
+fn wordpress_snapshot_handles_more_entries_than_a_file_manager_copy() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    for index in 0..=tree::MAX_ENTRIES {
+        File::create(source.path().join(index.to_string())).unwrap();
+    }
+    let source = File::open(source.path()).unwrap();
+    let fingerprint = tree::fingerprint_wordpress(&source).unwrap();
+    tree::copy_wordpress(&source, &File::open(target.path()).unwrap()).unwrap();
+    assert_eq!(
+        fs::read_dir(target.path()).unwrap().count(),
+        tree::MAX_ENTRIES + 1
+    );
+    assert_eq!(
+        tree::fingerprint_wordpress(&source).unwrap().as_ref(),
+        fingerprint.as_ref()
+    );
+}

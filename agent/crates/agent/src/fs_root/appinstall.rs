@@ -317,6 +317,13 @@ impl Destination {
     pub(crate) fn source_path(&self) -> io::Result<PathBuf> {
         Ok(fs::read_link(directory_path(&self.parent))?.join(&self.name))
     }
+
+    pub(crate) fn check_update_source(&self, expected: Identity) -> io::Result<()> {
+        if self.placeholder != Some(expected) {
+            return Err(io::Error::other("site document root changed"));
+        }
+        Ok(())
+    }
 }
 
 impl Workspace {

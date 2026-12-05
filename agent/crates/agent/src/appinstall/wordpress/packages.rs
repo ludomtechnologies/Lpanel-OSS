@@ -229,7 +229,8 @@ impl<'a> Vendor<'a> {
 
     pub async fn theme(
         &mut self,
-        update: &mut Update<'_>,
+        update: Option<&mut Update<'_>>,
+        owner: Owner,
         slug: &str,
         offer: Option<(&str, &str)>,
     ) -> Result<(), ResponseError> {
@@ -269,11 +270,11 @@ impl<'a> Vendor<'a> {
         }
         let checksum = theme_checksum(&headers).ok_or_else(unverified)?;
 
-        let source = self.source(Some(update), &url).await?;
+        let source = self.source(update, &url).await?;
         vendor_readable(&source)?;
         self.inspect(&["theme", slug, &info.version, checksum])
             .await?;
-        self.extract("", update.site.owner).await
+        self.extract("", owner).await
     }
 
     pub async fn plugin(

@@ -45,8 +45,15 @@ pub(crate) async fn list(
         };
         let mut item =
             json!({"app": app, "version": version(fs, &site, &install, app), "path": install.path});
-        if install.wordpress.is_some() {
-            item["installation_id"] = json!(install.id);
+        if let Some(id) = install.wordpress_id() {
+            item["installation_id"] = json!(id);
+            if let Some(staging) = install
+                .wordpress
+                .as_ref()
+                .and_then(|wp| wp.staging_for.as_ref())
+            {
+                item["staging_for"] = json!(staging.domain);
+            }
         }
         items.push((install.path, item));
     }
@@ -79,9 +86,9 @@ pub(super) fn wordpress_by_id(
     let identity = site.app_site_identity(fs).map_err(fs_error)?;
     for file in state::records(fs, &state::site_dir(&site.user, &site.domain))? {
         check_deadline(deadline)?;
-        if let Some(app) = state::read(fs, &file)?.filter(|app| {
-            app.site == identity && app.id == installation_id && app.wordpress.is_some()
-        }) {
+        if let Some(app) = state::read(fs, &file)?
+            .filter(|app| app.site == identity && app.wordpress_id() == Some(installation_id))
+        {
             return Ok((app, None));
         }
     }
@@ -109,8 +116,29 @@ pub(super) fn external_wordpress(site: &SiteDocroot, identity: Identity, path: &
         wordpress: Some(super::wordpress::InstalledWordPress {
             locale: "en_US".into(),
             schedule: None,
+            installation_id: None,
+            staging_for: None,
         }),
     }
+}
+
+pub(super) fn root_wordpress(
+    fs: &FsRoot,
+    site: &SiteDocroot,
+    deadline: Instant,
+) -> Result<(Installed, String), ResponseError> {
+    let identity = site.app_site_identity(fs).map_err(fs_error)?;
+    if let Some(app) = state::read(fs, &state::install_file(&site.user, &site.domain, "/"))?
+        .filter(|app| app.site == identity)
+    {
+        let id = app.wordpress_id().ok_or_else(missing)?.to_owned();
+        return Ok((app, id));
+    }
+    discovered_wordpress(fs, site, None, deadline)?
+        .into_iter()
+        .find(|detected| detected.app.path == "/")
+        .map(|detected| (detected.app, detected.id))
+        .ok_or_else(missing)
 }
 
 struct DiscoveredWordPress {

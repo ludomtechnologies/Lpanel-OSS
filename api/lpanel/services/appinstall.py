@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable
 from datetime import timedelta
 from time import monotonic_ns
-from typing import cast
+from typing import Literal, cast
 
 from cryptography.fernet import Fernet, InvalidToken
 from idna import IDNAError, encode
@@ -26,8 +26,16 @@ from sqlalchemy.orm import Session
 from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
 from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted, LicenseService
-from lpanel.models import Account, Database, Job, Plan, Site, User
-from lpanel.services import accounts, auth, client_budgets, jobs, plans, quick_apps
+from lpanel.models import Account, AccountBackup, Database, Job, Plan, Site, User
+from lpanel.services import (
+    accounts,
+    auth,
+    backups,
+    client_budgets,
+    jobs,
+    plans,
+    quick_apps,
+)
 from lpanel.services.audit import audit
 
 INSTALL = "appinstall.run"
@@ -49,6 +57,7 @@ PHASES = {
     "rollback_complete",
     "prepare",
     "tools",
+    "copy",
 }
 ERRORS = {
     "validation": "The agent rejected the installation settings.",
@@ -70,10 +79,13 @@ class AppInstallRequest(BaseModel):
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$"
     )
     admin_email: str | None = Field(default=None, max_length=254)
+    wordpress_set: quick_apps.WordPressSlug | None = None
 
     @model_validator(mode="after")
     def check_recipe(self) -> "AppInstallRequest":
         quick_apps.validate_version(self.app, self.version)
+        if self.wordpress_set is not None and self.app != "wordpress":
+            raise ValueError("Extension sets are available only for WordPress.")
         if self.app == "laravel":
             if (
                 self.path != "/"
@@ -108,6 +120,13 @@ class SiteNotFound(Exception):
     pass
 
 
+class WordPressCopyRequest(quick_apps.WordPressTarget):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    mode: Literal["clone", "staging", "push"]
+    destination_site_id: int = Field(ge=1, le=2**63 - 1)
+
+
 def latest_job_id() -> ScalarSelect[int]:
     return (
         select(Job.id)
@@ -130,7 +149,8 @@ def pending_for_site(db: Session, account_id: int, site_id: int) -> bool:
             .where(
                 Job.kind == INSTALL,
                 Job.account_id == account_id,
-                Job.params["site_id"].as_integer() == site_id,
+                (Job.params["site_id"].as_integer() == site_id)
+                | (Job.params["source_site_id"].as_integer() == site_id),
                 Job.status.in_(("queued", "running")),
             )
             .limit(1)
@@ -159,6 +179,112 @@ def _require_app_enabled(db: Session, app: quick_apps.QuickApp) -> None:
         raise accounts.AccountConflict("New installations of this app are disabled.")
 
 
+def _ensure_install_capacity(db: Session, account: Account, owner_id: int) -> None:
+    outstanding = (
+        select(Job.id)
+        .join(Account)
+        .where(
+            Account.owner_user_id == owner_id,
+            Job.kind == INSTALL,
+            Job.status.in_(("queued", "running")),
+        )
+    )
+    if db.scalar(outstanding.limit(1)) is not None:
+        raise accounts.AccountConflict(
+            "You already have an app installation in progress."
+        )
+    if not accounts.has_capacity(db, account.id, Database):
+        raise accounts.AccountConflict(
+            "The account has reached its plan's database limit."
+        )
+
+
+def queue_wordpress_copy(
+    db: Session,
+    site_id: int,
+    owner_id: int,
+    ip: str,
+    body: WordPressCopyRequest,
+    authorize: Callable[[], None],
+) -> Job:
+    with write_transaction(db):
+        target = quick_apps.owned_site(db, site_id, owner_id)
+        if target is None:
+            raise SiteNotFound
+        source, account = target
+        destination = db.scalar(
+            select(Site).where(
+                Site.id == body.destination_site_id, Site.account_id == account.id
+            )
+        )
+        if destination is None:
+            raise SiteNotFound
+        if (
+            account.status != "active"
+            or account.deletion_pending
+            or source.pending_operation is not None
+            or destination.pending_operation is not None
+            or source.id == destination.id
+            or not destination.ssl_enabled
+        ):
+            raise accounts.AccountConflict(
+                "Choose a separate, active HTTPS destination site."
+            )
+        if body.mode == "staging" and not destination.domain.endswith(
+            f".{source.domain}"
+        ):
+            raise accounts.AccountConflict(
+                "The staging site must be a subdomain of the source."
+            )
+        if body.mode == "push" and not source.domain.endswith(f".{destination.domain}"):
+            raise accounts.AccountConflict("Push staging to its original live site.")
+        authorize()
+        _require_app_enabled(db, "wordpress")
+        _ensure_install_capacity(db, account, owner_id)
+        client_budgets.reserve(db, account.id, "databases")
+        backup_id = None
+        if body.mode == "push":
+            try:
+                backup_id = backups.queue_backup(db, account, owner_id, ip).id
+            except backups.BackupConflict as error:
+                raise accounts.AccountConflict(str(error)) from None
+        request_id = secrets.token_hex(16)
+        return jobs.enqueue(
+            db,
+            INSTALL,
+            {
+                "site_id": destination.id,
+                "source_site_id": source.id,
+                "owner_id": owner_id,
+                "wordpress_backup_job_id": backup_id,
+                "agent_params": {
+                    "site_id": {"user": account.username, "domain": destination.domain},
+                    "request_id": request_id,
+                    "app": "wordpress",
+                    "version": "0.0",
+                    "path": "/",
+                    "db_name": f"{account.username}_{request_id[:16]}",
+                    "locale": "en_US",
+                    "admin_user": "admin",
+                    "admin_email": "admin@example.invalid",
+                    "wordpress_copy": {
+                        "mode": body.mode,
+                        "source_domain": source.domain,
+                        "installation_id": body.installation_id,
+                    },
+                },
+            },
+            account_id=account.id,
+            user_id=owner_id,
+            ip=ip,
+            audit_details={
+                "action": f"wordpress.{body.mode}",
+                "source": source.id,
+                "destination": destination.id,
+            },
+        )
+
+
 def queue(
     db: Session,
     site_id: int,
@@ -185,23 +311,21 @@ def queue(
         ):
             raise accounts.AccountConflict("The site is unavailable for installation.")
         _require_app_enabled(db, body.app)
-        outstanding = (
-            select(Job.id)
-            .join(Account)
-            .where(
-                Account.owner_user_id == owner_id,
-                Job.kind == INSTALL,
-                Job.status.in_(("queued", "running")),
+        extensions = None
+        if body.wordpress_set is not None:
+            extensions = next(
+                (
+                    item
+                    for item in quick_apps.wordpress_sets(db)
+                    if item.slug == body.wordpress_set
+                ),
+                None,
             )
-        )
-        if db.scalar(outstanding.limit(1)) is not None:
-            raise accounts.AccountConflict(
-                "You already have an app installation in progress."
-            )
-        if not accounts.has_capacity(db, account.id, Database):
-            raise accounts.AccountConflict(
-                "The account has reached its plan's database limit."
-            )
+            if extensions is None:
+                raise accounts.AccountConflict(
+                    "The WordPress extension set is unavailable."
+                )
+        _ensure_install_capacity(db, account, owner_id)
         if body.app == "laravel":
             _require_laravel_limits(db, account.plan_id)
         client_budgets.reserve(db, account.id, "databases")
@@ -237,11 +361,23 @@ def queue(
                     "locale": "en_US",
                     "admin_user": body.admin_user or "admin",
                     "admin_email": body.admin_email or "admin@example.invalid",
+                    **(
+                        {
+                            "wordpress_extensions": extensions.model_dump(
+                                exclude={"slug"}
+                            )
+                        }
+                        if extensions is not None
+                        else {}
+                    ),
                 },
             },
             account_id=account.id,
             user_id=owner_id,
             ip=ip,
+            audit_details={"wordpress_set": extensions.slug}
+            if extensions is not None
+            else None,
         )
         if password is not None:
             job.app_install_credential = (
@@ -371,6 +507,51 @@ def _authorized_params(
         raise accounts.AccountConflict("The site is unavailable for installation.")
     app = cast(quick_apps.QuickApp, params["app"])
     _require_app_enabled(db, app)
+    copy = params.get("wordpress_copy")
+    if isinstance(copy, dict):
+        source = db.scalar(select(Site).where(Site.id == job.params["source_site_id"]))
+        if (
+            source is None
+            or source.account_id != account.id
+            or source.pending_operation is not None
+            or source.domain != copy["source_domain"]
+            or not site.ssl_enabled
+        ):
+            raise accounts.AccountConflict("The WordPress copy sites are unavailable.")
+        if copy["mode"] == "push":
+            backup = db.get(Job, job.params["wordpress_backup_job_id"])
+            archive = db.scalar(
+                select(AccountBackup).where(
+                    AccountBackup.job_id == job.params["wordpress_backup_job_id"]
+                )
+            )
+            if (
+                backup is None
+                or backup.kind != backups.KIND
+                or backup.account_id != account.id
+                or backup.status != "ok"
+                or archive is None
+                or archive.account_id != account.id
+                or archive.removing
+                or archive.size_bytes is None
+                or archive.size_bytes <= 0
+            ):
+                raise accounts.AccountConflict(
+                    "The live site backup did not complete. No files were published."
+                )
+            names: list[JsonValue] = [
+                item.name
+                for item in (
+                    backups.SavedDatabase.model_validate(value)
+                    for value in archive.databases
+                )
+                if item.restore_unsupported_reason is None
+            ]
+            if not names:
+                raise accounts.AccountConflict(
+                    "The backup contains no restorable WordPress database."
+                )
+            params["wordpress_copy"] = {**copy, "backup_databases": names}
     plan = db.get_one(Plan, account.plan_id)
     params["max_user_connections"] = plan.max_db_user_connections
     if app == "laravel":
@@ -396,6 +577,26 @@ def _dispatch(
         if job is None or job.status != "running":
             return None
         params = _authorized_params(db, job, licensing)
+        if "wordpress_copy" in params:
+            if job.account_id is None or not accounts.has_capacity(
+                db, job.account_id, Database
+            ):
+                raise accounts.AccountConflict(
+                    "The account has reached its plan's database limit."
+                )
+            name = cast(str, params["db_name"])
+            database = Database(
+                account_id=job.account_id,
+                name=name,
+                db_user=name,
+                pending_operation={
+                    "action": "appinstall",
+                    "install_id": params["request_id"],
+                },
+            )
+            db.add(database)
+            db.flush()
+            job.params = {**job.params, "database_id": database.id}
         cutoff = monotonic_ns() + 60_000_000_000
         job.params = {
             **job.params,
@@ -418,13 +619,14 @@ def _outcome(
     version: str | None = None,
 ) -> jobs.JobOutcome:
     params = _agent_params(job)
-    database_id = job.params["database_id"]
-    assert isinstance(database_id, int)
 
     def persist(db: Session) -> bool:
         current = db.get(Job, job.id)
         assert current is not None
         current.app_install_credential = None
+        database_id = current.params.get("database_id")
+        if database_id is None and "wordpress_copy" in params:
+            return error is not None
         database = db.get(Database, database_id)
         if (
             database is None
@@ -473,7 +675,11 @@ async def run_job(
             if token is not None
             else secrets.token_hex(24)
         )
-        if token is None and params["app"] != "laravel":
+        if (
+            token is None
+            and params["app"] != "laravel"
+            and "wordpress_copy" not in params
+        ):
             raise InvalidToken
     except InvalidToken:
         return _outcome(
@@ -529,6 +735,12 @@ async def run_job(
         )
     except AgentError as error:
         message = ERRORS.get(error.code, "The app installation could not be completed.")
+        if "wordpress_copy" in params and error.code in {
+            "validation",
+            "not_found",
+            "conflict",
+        }:
+            message = error.message
         if last_phase == "rollback_complete":
             return _outcome(job, error=message, phase=last_phase)
         if error.before_dispatch or (

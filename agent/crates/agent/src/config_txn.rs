@@ -54,6 +54,7 @@ pub(crate) mod php_host;
 pub use mail::recover_mail_on_start;
 mod php_switch;
 pub(crate) use php_switch::{drain_php, managed_php_probe};
+pub(crate) mod nginx_workers;
 mod php_unit;
 pub(crate) mod queue;
 mod rebuild_php;
@@ -281,6 +282,8 @@ pub enum ConfigError {
     NginxInactive,
     #[error("hosted app {0} did not confirm HTTP readiness")]
     HostedAppNotReady(String),
+    #[error("WordPress copy verification failed: {0}")]
+    WordPressCopyVerification(String),
     #[error("PHP-FPM destination {0} must be persistently enabled at boot")]
     PhpDestinationDisabled(String),
     #[error("PHP-FPM unit {0} does not have the managed stop policy")]
@@ -670,6 +673,8 @@ struct Journal {
     app_publication: Option<AppPublication>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_publication_started: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wordpress_cutover: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phpmyadmin: Option<PhpMyAdminActivation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1209,12 +1214,15 @@ impl Journal {
                 return Err(io::Error::other("invalid PHP-FPM pool switch"));
             }
         }
-        if (self.nginx_alias_update || self.site_tools_update)
+        if (self.nginx_alias_update || self.site_tools_update || self.wordpress_cutover)
             && (!self.has_nginx_probe()
                 || !matches!((&self.reloads[..], &expected[..]), ([command], [service])
                     if command.is_reload() && service.is_nginx()))
         {
             return Err(io::Error::other("invalid nginx alias transaction"));
+        }
+        if self.wordpress_cutover && self.app_publication.is_none() {
+            return Err(io::Error::other("missing WordPress cutover publication"));
         }
         for reload in &self.reloads {
             if let Some(pool) = &reload.php_pool
@@ -1248,6 +1256,13 @@ impl Journal {
     }
 }
 
+type AppVerification = Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send>>;
+
+struct WordPressCutover {
+    verify_gate: AppVerification,
+    verify_site: AppVerification,
+}
+
 pub struct ConfigTxn {
     fs: FsRoot,
     files: Vec<StagedFile>,
@@ -1259,6 +1274,7 @@ pub struct ConfigTxn {
     account_deletion: Option<AccountDeletion>,
     site_docroot: Option<SiteDocroot>,
     staged_app: Option<StagedApp>,
+    wordpress_cutover: Option<WordPressCutover>,
     phpmyadmin: Option<PhpMyAdminActivation>,
     require_active_services: bool,
     require_active_nginx: bool,
@@ -1311,6 +1327,7 @@ impl ConfigTxn {
             account_deletion: None,
             site_docroot: None,
             staged_app: None,
+            wordpress_cutover: None,
             phpmyadmin: None,
             require_active_services: false,
             require_active_nginx: false,
@@ -1711,6 +1728,17 @@ impl ConfigTxn {
         self.staged_app = Some(app);
     }
 
+    pub(crate) fn verify_wordpress_cutover(
+        &mut self,
+        verify_gate: impl Future<Output = Result<(), ConfigError>> + Send + 'static,
+        verify_site: impl Future<Output = Result<(), ConfigError>> + Send + 'static,
+    ) {
+        self.wordpress_cutover = Some(WordPressCutover {
+            verify_gate: Box::pin(verify_gate),
+            verify_site: Box::pin(verify_site),
+        });
+    }
+
     async fn apply_inner(
         self,
         runner: &dyn CommandRunner,
@@ -1810,6 +1838,7 @@ impl ConfigTxn {
             account_deletion,
             site_docroot,
             staged_app,
+            wordpress_cutover,
             phpmyadmin,
             require_active_services,
             require_active_nginx,
@@ -1839,6 +1868,7 @@ impl ConfigTxn {
         let prepare_tests = tests.clone();
         let staged_app = staged_app.map(Arc::new);
         let app_record = staged_app.as_ref().map(|app| app.record.clone());
+        let gated_app = wordpress_cutover.is_some();
         queue::snapshot(runner, &mut queue_workers, deadline).await?;
         let (mut journal, files) = spawn_blocking(move || {
             let mut journal = plan_journal(
@@ -1867,6 +1897,7 @@ impl ConfigTxn {
                 journal.version = APP_JOURNAL_VERSION;
                 journal.app_publication = app_record;
             }
+            journal.wordpress_cutover = gated_app;
             Ok::<_, ConfigError>((journal, files))
         })
         .await??;
@@ -2057,18 +2088,8 @@ impl ConfigTxn {
             if site_transaction && !rebuild {
                 snapshot_services(&mut journal, runner, deadline).await?;
             }
-            if let Some(app) = &staged_app {
-                check_deadline(deadline)?;
-                journal.app_publication_started = true;
-                journal = persist(&fs, &path, journal).await?;
-                let app = app.clone();
-                let fs = fs.clone();
-                spawn_blocking(move || {
-                    check_deadline(deadline)?;
-                    app.publish(&fs)
-                        .map_err(|error| app_file_error(&app.record, error))
-                })
-                .await??;
+            if !gated_app && let Some(app) = &staged_app {
+                journal = publish_staged_app(&fs, &path, journal, app, deadline).await?;
             }
             queue::validate(&fs, runner, &journal.queue_workers, false, deadline).await?;
             let mut first_reload = 0;
@@ -2179,6 +2200,15 @@ impl ConfigTxn {
                         verify_restart(runner, service, false, deadline).await?;
                     }
                 }
+            }
+            if let Some(cutover) = wordpress_cutover {
+                let app = staged_app
+                    .as_ref()
+                    .ok_or(ConfigError::MissingCommand("WordPress copy publication"))?;
+                nginx_workers::wait(&fs, runner, &app.record.id, deadline).await?;
+                cutover.verify_gate.await?;
+                journal = publish_staged_app(&fs, &path, journal, app, deadline).await?;
+                cutover.verify_site.await?;
             }
             queue::apply(&fs, runner, &journal.queue_workers, deadline).await?;
             if let Some(app) = &staged_app {
@@ -2481,6 +2511,27 @@ impl ConfigTxn {
     }
 }
 
+async fn publish_staged_app(
+    fs: &FsRoot,
+    path: &Path,
+    mut journal: Journal,
+    app: &Arc<StagedApp>,
+    deadline: Instant,
+) -> Result<Journal, ConfigError> {
+    check_deadline(deadline)?;
+    journal.app_publication_started = true;
+    let journal = persist(fs, path, journal).await?;
+    let app = app.clone();
+    let fs = fs.clone();
+    spawn_blocking(move || {
+        check_deadline(deadline)?;
+        app.publish(&fs)
+            .map_err(|error| app_file_error(&app.record, error))
+    })
+    .await??;
+    Ok(journal)
+}
+
 fn is_php_repository_configuration(preferences: &Path, source: &Path) -> bool {
     preferences == Path::new(crate::php_versions::PREFERENCES_PATH)
         && source == Path::new(crate::php_versions::SOURCE_PATH)
@@ -2613,6 +2664,7 @@ fn plan_journal(
         site_publication: None,
         app_publication: None,
         app_publication_started: false,
+        wordpress_cutover: false,
         phpmyadmin,
         php_host: php_host.map(Box::new),
         php_pool_switch: false,
@@ -3989,6 +4041,7 @@ impl JournalService {
         startup: bool,
         alias_update: bool,
         restart: bool,
+        reload_only: bool,
     ) -> Result<(), ConfigError> {
         let state = self.settled_restart_state(runner).await?;
         let deadline = Instant::now() + self.timeout;
@@ -4017,6 +4070,12 @@ impl JournalService {
                 verify_nginx_generation(fs, socket, generation, deadline).await
             }
         };
+        if reload_only {
+            if state != ServiceState::Active {
+                return Err(ConfigError::NginxInactive);
+            }
+            return apply("reload", deadline).await;
+        }
         if restart || state != ServiceState::Active || startup && !alias_update {
             return apply("restart", deadline).await;
         }
@@ -4486,6 +4545,7 @@ async fn reapply_verified_services(
                                         .flatten()
                                         .any(|path| is_disabled_vhost(path))
                             }),
+                        journal.wordpress_cutover,
                     )
                     .await
             } else {
@@ -4646,7 +4706,9 @@ async fn reapply_rebuild_services(
             if nginx.was_active != Some(false) {
                 validate_restored_service(fs, runner, journal, nginx).await?;
             }
-            nginx.restore_nginx(fs, runner, false, false, false).await
+            nginx
+                .restore_nginx(fs, runner, false, false, false, false)
+                .await
         }
         .await;
         if let Err(error) = result {

@@ -64,6 +64,29 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
+{% if wordpress_gate %}
+    # The inherited file descriptor identifies workers that loaded this gate.
+    access_log {{ wordpress_worker_log }} combined if=0;
+    open_file_cache off;
+    set $lpanel_wordpress_maintenance 0;
+    set $lpanel_wordpress_probe "";
+    set $lpanel_wordpress_cutover "";
+    add_header X-Lpanel-WordPress-Maintenance $lpanel_wordpress_cutover always;
+    if (-f {{ wordpress_gate }}) {
+        set $lpanel_wordpress_maintenance 1;
+    }
+    if ($realip_remote_addr ~ "^(127[.]0[.]0[.]1|::1)$") {
+        set $lpanel_wordpress_probe "$request_method:$request_uri:$http_x_lpanel_health";
+    }
+    if ($lpanel_wordpress_probe ~ "^GET:/:copy-[0-9a-f]+$") {
+        set $lpanel_wordpress_maintenance 0;
+    }
+    if ($lpanel_wordpress_maintenance = 1) {
+        set $lpanel_wordpress_cutover nginx;
+        # A fixed response body avoids serving a site-managed error page.
+        return 503 "WordPress maintenance";
+    }
+{% endif %}
 {% if tools %}
 {% if tools.protection %}
     set $lpanel_directory_auth_site_key $lpanel_auth_site_{{ tools.key }};

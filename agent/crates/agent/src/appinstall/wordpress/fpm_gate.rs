@@ -38,6 +38,18 @@ fn gate_script(version: &str, user: &str) -> String {
     if (!is_file($marker)) {{ return; }}
     if (in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true)
         && hash_equals((string) file_get_contents($marker), hash('sha256', $_SERVER['HTTP_X_LPANEL_HEALTH'] ?? ''))) {{
+        $token = $_SERVER['HTTP_X_LPANEL_HEALTH'];
+        if (str_starts_with($token, 'copy-')) {{
+            unset($_SERVER['HTTP_X_LPANEL_HEALTH']);
+            header_register_callback(static function () use ($token) {{
+                if (defined('DB_NAME') && isset($GLOBALS['wp_version'], $GLOBALS['wpdb'])
+                    && function_exists('did_action') && did_action('wp_loaded')
+                    && !$GLOBALS['wpdb']->last_error) {{
+                    header('X-Lpanel-WordPress-Copy: ' .
+                        hash('sha256', $token . ':' . DB_NAME . ':' . $GLOBALS['wp_version']));
+                }}
+            }});
+        }}
         return;
     }}
     header('Cache-Control: no-store');
@@ -65,7 +77,11 @@ pub(super) fn arm(
     .map_err(fs_error)
 }
 
-pub(super) fn release(fs: &FsRoot, version: &str, user: &str) -> Result<(), ResponseError> {
+pub(in crate::appinstall) fn release(
+    fs: &FsRoot,
+    version: &str,
+    user: &str,
+) -> Result<(), ResponseError> {
     match fs.remove_file(&marker_path(version, user)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -105,40 +121,52 @@ pub(super) async fn install_and_drain(
             "The account has no supported managed PHP-FPM pool.",
         ));
     }
-    if !contents.lines().any(|line| line == prepend) {
-        if contents
-            .lines()
-            .any(|line| line.contains("[auto_prepend_file]"))
-        {
+    let script = gate_script(version, user);
+    let mut prepends = contents
+        .lines()
+        .filter(|line| line.contains("[auto_prepend_file]"));
+    let pool_has_gate = match (prepends.next(), prepends.next()) {
+        (None, _) => false,
+        (Some(line), None) if line == prepend => true,
+        _ => {
             return Err(update_conflict(
                 "The PHP-FPM pool already uses a custom prepend file.",
             ));
         }
-        let basedir = contents
-            .lines()
-            .find(|line| line.starts_with("php_admin_value[open_basedir] = "))
-            .ok_or_else(|| update_conflict("The PHP-FPM pool has no managed open_basedir."))?;
-        let updated = contents.replacen(
-            basedir,
-            &format!("{basedir}:{}:{}", guard.display(), marker.display()),
-            1,
-        );
+    };
+    let script_matches = if pool_has_gate {
+        let mut installed = Vec::new();
+        fs.open_trusted_file(&guard, 0o022)
+            .map_err(fs_error)?
+            .take(64 * 1024)
+            .read_to_end(&mut installed)
+            .map_err(fs_error)?;
+        installed == script.as_bytes()
+    } else {
+        false
+    };
+    if !script_matches {
         let mut txn = ConfigTxn::new(fs.clone());
         txn.require_active_services();
-        txn.stage(
-            &guard,
-            gate_script(version, user),
-            0o644,
-            site::agent_owner(),
-        )
-        .map_err(fs_error)?;
-        txn.stage(
-            &pool,
-            format!("{updated}\n{prepend}\n"),
-            0o644,
-            site::agent_owner(),
-        )
-        .map_err(fs_error)?;
+        txn.stage(&guard, script, 0o644, site::agent_owner())
+            .map_err(fs_error)?;
+        let pool_contents = if pool_has_gate {
+            contents
+        } else {
+            let basedir = contents
+                .lines()
+                .find(|line| line.starts_with("php_admin_value[open_basedir] = "))
+                .ok_or_else(|| update_conflict("The PHP-FPM pool has no managed open_basedir."))?;
+            let updated = contents.replacen(
+                basedir,
+                &format!("{basedir}:{}:{}", guard.display(), marker.display()),
+                1,
+            );
+            format!("{updated}\n{prepend}\n")
+        };
+        // The reload must also recover after an interrupted guard-script upgrade.
+        txn.stage(&pool, pool_contents, 0o644, site::agent_owner())
+            .map_err(fs_error)?;
         txn.test(site::php_test(version));
         txn.apply_php_pool(site::php_command("reload", version), &pool, [&*guard])
             .map_err(fs_error)?;
@@ -149,7 +177,7 @@ pub(super) async fn install_and_drain(
     drain(ops, version, deadline).await
 }
 
-pub(super) async fn drain(
+pub(in crate::appinstall) async fn drain(
     ops: &Operations,
     version: &str,
     deadline: Instant,

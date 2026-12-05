@@ -1,5 +1,6 @@
+pub(super) mod copy;
 mod core_database;
-mod fpm_gate;
+pub(super) mod fpm_gate;
 mod health;
 pub(crate) mod manager;
 mod packages;
@@ -107,6 +108,11 @@ impl InstallEnvironment {
 pub(super) struct InstalledWordPress {
     pub locale: String,
     pub schedule: Option<WordPressSchedule>,
+    // A push gets a new publication receipt while keeping the live policy key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_for: Option<copy::StagingSite>,
 }
 
 pub(super) fn interval(schedule: WordPressSchedule) -> u64 {
@@ -131,6 +137,47 @@ pub(super) async fn install_litespeed(
     )
     .map_err(fs_error)?;
     move_update_entry(&stage, &plugins, "litespeed-cache".as_ref(), false).map_err(fs_error)
+}
+
+pub(super) async fn stage_extension(
+    install: &mut super::Install<'_>,
+    kind: &str,
+    slug: &str,
+) -> Result<(), ResponseError> {
+    let mut vendor = Vendor::new(install.ops, install.deadline)?;
+    let owner = install.site.owner;
+    let directory = if kind == "plugin" {
+        let offer = vendor.plugin_info(slug).await?;
+        vendor.plugin(None, owner, &offer).await?;
+        "wp-content/plugins"
+    } else {
+        vendor.theme(None, owner, slug, None).await?;
+        "wp-content/themes"
+    };
+    let stage = vendor.workspace.payload().map_err(fs_error)?;
+    let destination = open_directory(
+        &install.workspace.payload().map_err(fs_error)?,
+        Path::new(directory),
+    )
+    .map_err(fs_error)?;
+    let bundled = open_update_entry(&destination, slug.as_ref()).map_err(fs_error)?;
+    if let Some(entry) = &bundled
+        && !entry.metadata().map_err(fs_error)?.is_dir()
+    {
+        return Err(update_conflict("The WordPress extension path is occupied."));
+    }
+    move_update_entry(&stage, &destination, slug.as_ref(), bundled.is_some()).map_err(fs_error)
+}
+
+pub(super) async fn activate_extension(
+    install: &mut super::Install<'_>,
+    kind: &str,
+    slug: &str,
+) -> Result<(), ResponseError> {
+    install
+        .run_step(wp([kind, "activate", slug]), None, 60, 256)
+        .await?;
+    Ok(())
 }
 
 fn wp<const N: usize>(args: [&str; N]) -> Vec<OsString> {
@@ -280,6 +327,11 @@ pub(crate) fn check_rebuild(fs: &FsRoot) -> Result<(), ResponseError> {
             ));
         }
     }
+    for user in super::pending::accounts(fs)? {
+        if super::wordpress_copy_gate_pending(fs, &user)? {
+            return Err(update_conflict("A WordPress copy or recovery is pending."));
+        }
+    }
     Ok(())
 }
 
@@ -324,7 +376,14 @@ async fn run_wordpress(
     if UpdateRecord::load(fs, &app.user)?.is_some() {
         return Err(update_conflict("WordPress update recovery is pending"));
     }
-    if Pending::load(fs, &app.user)?.is_some_and(|record| {
+    let pending = Pending::load(fs, &app.user)?;
+    if pending
+        .as_ref()
+        .is_some_and(|record| record.wordpress_maintenance_php.is_some())
+    {
+        return Err(update_conflict("WordPress copy recovery is pending"));
+    }
+    if pending.is_some_and(|record| {
         record.site.domain == app.domain && !record.committed && record.update_database.is_some()
     }) {
         return Err(update_conflict("Joomla update recovery is pending"));

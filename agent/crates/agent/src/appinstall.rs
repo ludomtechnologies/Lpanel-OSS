@@ -136,13 +136,14 @@ pub(crate) async fn status(
             })
         })
     };
-    // A durable commit settles the install even while cleanup holds the account lock.
-    if matching_record()?.is_some_and(|record| record.committed) {
+    // A WordPress copy is ready once its maintenance markers are clear.
+    let ready = |record: &Pending| record.committed && record.wordpress_maintenance_php.is_none();
+    if matching_record()?.as_ref().is_some_and(ready) {
         return Ok(json!({"state": "installed"}));
     }
     let _account = ops.lock_account_database(user, deadline).await?;
     if let Some(record) = matching_record()? {
-        return Ok(json!({"state": if record.committed { "installed" } else { "pending" }}));
+        return Ok(json!({"state": if ready(&record) { "installed" } else { "pending" }}));
     }
     let path = state::install_file(user, &input.site_id.domain, &input.path);
     let committed = state::read(&ops.fs, &path)?.is_some_and(|app| app.id == input.request_id);
@@ -203,6 +204,10 @@ pub(crate) fn database_publication_committed(
     id: &str,
 ) -> Result<bool, ResponseError> {
     Pending::publication_committed(fs, user, id)
+}
+
+pub(crate) fn wordpress_copy_gate_pending(fs: &FsRoot, user: &str) -> Result<bool, ResponseError> {
+    Ok(Pending::load(fs, user)?.is_some_and(|record| record.wordpress_maintenance_php.is_some()))
 }
 
 pub(crate) fn database_update_pending(
@@ -286,7 +291,17 @@ async fn install_with_env(
         .await
         .map_err(config_error)?;
     let (site, _) = site::active_app_site(&ops.fs, user, domain)?;
-    let php = (input.app == "laravel")
+    let _wordpress_update = input
+        .wordpress_copy
+        .as_ref()
+        .map(|_| schedule::lock_wordpress_update(&ops.fs, user).map_err(schedule::schedule_busy))
+        .transpose()?;
+    let copy = input
+        .wordpress_copy
+        .as_ref()
+        .map(|input| wordpress::copy::prepare(&ops.fs, input, &site, environment, deadline))
+        .transpose()?;
+    let php = (input.app == "laravel" || copy.is_some())
         .then(|| laravel::Php::for_site(&ops.fs, user))
         .transpose()?;
     let identity = site.app_site_identity(&ops.fs).map_err(fs_error)?;
@@ -300,8 +315,10 @@ async fn install_with_env(
             "this recipe requires the root path",
         ));
     }
-    if state::read(&ops.fs, &state::install_file(user, domain, &input.path))?
-        .is_some_and(|installed| installed.site == identity)
+    let replacing = copy.as_ref().is_some_and(|copy| copy.live.is_some());
+    if !replacing
+        && state::read(&ops.fs, &state::install_file(user, domain, &input.path))?
+            .is_some_and(|installed| installed.site == identity)
     {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
@@ -324,9 +341,16 @@ async fn install_with_env(
             .unwrap_or_default()
     };
     let root = app_root(project.as_deref(), base.as_deref());
-    let target = site
-        .app_destination(&ops.fs, &input.path, &root)
-        .map_err(fs_error)?;
+    let target = if replacing {
+        site.open_app_destination(&ops.fs, &input.path, &root)
+            .and_then(|target| target.for_update(site.owner))
+    } else {
+        site.app_destination(&ops.fs, &input.path, &root)
+    }
+    .map_err(fs_error)?;
+    if let Some(live) = copy.as_ref().and_then(|copy| copy.live) {
+        target.check_update_source(live).map_err(fs_error)?;
+    }
     let has_tls = templates::has_tls(&ops.fs, &certificate_dir(domain)).map_err(fs_error)?;
     let scheme = if has_tls { "https" } else { "http" };
     // Downloads and recipe commands work on a private tree. Release the
@@ -352,6 +376,9 @@ async fn install_with_env(
         url => format!("{scheme}://{domain}{}", input.path),
         queue_connection => queue_connection,
     };
+    let live_schedule = copy
+        .as_ref()
+        .and_then(wordpress::copy::Prepared::live_schedule);
     let mut manifest = Installed {
         id: id.clone(),
         user: user.clone(),
@@ -362,12 +389,18 @@ async fn install_with_env(
         project: project.clone(),
         docroot: None,
         cron: Vec::new(),
-        scheduled_from: None,
+        scheduled_from: live_schedule.map(|(_, from)| from),
         queue_limits: input.queue_limits,
         queue_worker: None,
         wordpress: (input.app == "wordpress").then_some(wordpress::InstalledWordPress {
-            locale: input.locale.clone(),
-            schedule: None,
+            locale: copy
+                .as_ref()
+                .map_or_else(|| input.locale.clone(), |copy| copy.locale().to_owned()),
+            schedule: live_schedule.map(|(schedule, _)| schedule),
+            installation_id: copy
+                .as_ref()
+                .and_then(|copy| copy.live_installation_id.clone()),
+            staging_for: copy.as_ref().and_then(|copy| copy.staging_for()),
         }),
     };
     for step in &recipe.steps {
@@ -385,7 +418,9 @@ async fn install_with_env(
         }
     }
     // Reserve the maximum serialized width of the eventual start minute.
-    manifest.scheduled_from = (!manifest.cron.is_empty()).then_some(u64::MAX);
+    if !manifest.cron.is_empty() {
+        manifest.scheduled_from = Some(u64::MAX);
+    }
     manifest.encode()?;
     let db_password = Zeroizing::new(database::new_operation_lock()?);
     let pending = Pending {
@@ -398,6 +433,7 @@ async fn install_with_env(
         update_database: None,
         publication: None,
         laravel_update: None,
+        wordpress_maintenance_php: None,
         scope: None,
         committed: false,
         transactional: true,
@@ -434,7 +470,16 @@ async fn install_with_env(
         state: manifest,
     };
     let ready = async {
-        for (index, step) in recipe.steps.into_iter().enumerate() {
+        if let Some(copy) = &copy {
+            progress(1, "copy");
+            copy.apply(&mut install).await?;
+        }
+        for (index, step) in recipe
+            .steps
+            .into_iter()
+            .enumerate()
+            .filter(|_| copy.is_none())
+        {
             if matches!(step, Step::QueueWorker) && !input.queue_worker {
                 continue;
             }
@@ -458,16 +503,41 @@ async fn install_with_env(
             install.step(step, &public).await?;
         }
         if install.state.wordpress.is_some() {
+            if let Some(extensions) = &input.wordpress_extensions {
+                for slug in &extensions.plugins {
+                    if slug != "litespeed-cache" || !environment.open_lite_speed {
+                        wordpress::stage_extension(&mut install, "plugin", slug).await?;
+                    }
+                }
+                if let Some(theme) = &extensions.theme {
+                    wordpress::stage_extension(&mut install, "theme", theme).await?;
+                }
+                for slug in &extensions.plugins {
+                    if slug != "litespeed-cache" || !environment.open_lite_speed {
+                        wordpress::activate_extension(&mut install, "plugin", slug).await?;
+                    }
+                }
+                if let Some(theme) = &extensions.theme {
+                    wordpress::activate_extension(&mut install, "theme", theme).await?;
+                }
+            }
             install
                 .workspace
                 .check_private_file("wp-config.php", install.site.owner)
                 .map_err(fs_error)?;
         }
         let workspace = install.workspace.clone();
-        spawn_blocking(move || workspace.sync_payload(deadline))
-            .await
-            .map_err(|error| fs_error(error.into()))?
-            .map_err(fs_error)?;
+        let copied = copy.is_some();
+        spawn_blocking(move || {
+            if copied {
+                workspace.sync_update_payload(deadline)
+            } else {
+                workspace.sync_payload(deadline)
+            }
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))?
+        .map_err(fs_error)?;
         ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
             .await
             .map_err(config_error)
@@ -476,7 +546,7 @@ async fn install_with_env(
     let (result, guard) = match ready {
         Ok(guard) => {
             progress(0, "publish");
-            let result = install.publish(&guard).await;
+            let result = install.publish(&guard, copy.as_ref()).await;
             (result, Some(guard))
         }
         Err(error) => (Err(error), None),
@@ -484,14 +554,29 @@ async fn install_with_env(
     if result.is_err() {
         progress(0, "rollback");
     }
-    let settled = match guard {
-        Some(_guard) => install
+    let settled = async {
+        let _guard = match guard {
+            Some(guard) => guard,
+            None if install.pending.wordpress_maintenance_php.is_some() => ConfigGuard::acquire(
+                &ops.fs,
+                ops.runner.as_ref(),
+                Instant::now() + CLEANUP_TIMEOUT,
+                &ops.recovery,
+            )
+            .await
+            .map_err(config_error)?,
+            None => return Ok(None),
+        };
+        let file_error = install
             .pending
-            .settle_publication(&ops.fs, Some((&install.workspace, &install.target))),
-        None => Ok(None),
-    };
+            .settle_publication(&ops.fs, Some((&install.workspace, &install.target)))?;
+        install.pending.settle_wordpress_gate(ops).await?;
+        Ok(file_error)
+    }
+    .await;
 
     let database_created = install.pending.database.is_some();
+    let maintenance_pending = install.pending.wordpress_maintenance_php.is_some();
     let cleanup = match settled {
         Ok(file_error) => install.pending.finish(ops, file_error).await,
         Err(error) => Err(error),
@@ -509,6 +594,9 @@ async fn install_with_env(
             ));
         }
         (Ok(()), Err(error)) => {
+            if maintenance_pending {
+                return Err(error);
+            }
             tracing::warn!(user, domain, error = %error.message, "committed quick app staging cleanup is pending");
         }
         _ => (),
@@ -761,7 +849,11 @@ impl Install<'_> {
             .await
     }
 
-    async fn publish(&mut self, guard: &ConfigGuard) -> Result<(), ResponseError> {
+    async fn publish(
+        &mut self,
+        guard: &ConfigGuard,
+        copy: Option<&wordpress::copy::Prepared<'_>>,
+    ) -> Result<(), ResponseError> {
         let fs = &self.ops.fs;
         let (site, names) = site::active_app_site(fs, &self.site.user, &self.site.domain)?;
         if let Some(php) = &self.php
@@ -769,7 +861,13 @@ impl Install<'_> {
         {
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
-                "site PHP-FPM version changed during Laravel installation",
+                "site PHP-FPM version changed during application setup",
+            ));
+        }
+        if copy.is_some() && !inventory::https(fs, &site.domain)? {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                "WordPress copy destination lost HTTPS during setup",
             ));
         }
         if site.owner != self.site.owner
@@ -821,7 +919,12 @@ impl Install<'_> {
         if self.app == "joomla" {
             self.state.stage_joomla_receipt(&mut txn)?;
         }
-        stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
+        if let Some(copy) = copy {
+            copy.stage_publication_gate(self, guard, &mut txn, &site, &names, &docroot)
+                .await?;
+        } else {
+            stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
+        }
 
         let publication = self.workspace.publication(&self.target).map_err(fs_error)?;
         self.pending.publication = Some(publication.clone());

@@ -23,7 +23,7 @@ use crate::{
     site, tools,
 };
 
-const CONTENT_LAYOUT: &str = r#"
+pub(super) const CONTENT_LAYOUT: &str = r#"
 if (WP_CONTENT_DIR !== ABSPATH . 'wp-content' ||
     WP_PLUGIN_DIR !== WP_CONTENT_DIR . '/plugins' ||
     get_theme_root() !== WP_CONTENT_DIR . '/themes') {
@@ -607,9 +607,11 @@ impl Update<'_> {
                 } else {
                     None
                 };
+                let owner = self.site.owner;
                 vendor
                     .theme(
-                        self,
+                        Some(self),
+                        owner,
                         slug,
                         offered.as_ref().map(|item| {
                             (item.update_version.as_str(), item.update_package.as_str())

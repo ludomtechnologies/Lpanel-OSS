@@ -11,8 +11,9 @@ from lpanel.routers.dependencies import (
     LicenseRestrictionResponse,
     client_ip,
     get_license,
+    require_license_active,
 )
-from lpanel.services import wordpress
+from lpanel.services import accounts, appinstall, wordpress
 from lpanel.services.quick_apps import (
     AppUpdateJob,
     WordPressInstallationId,
@@ -65,6 +66,35 @@ class WordPressManagementRequest(WordPressTarget):
         | WordPressExtensionAutoUpdates,
         Field(discriminator="action"),
     ]
+
+
+@router.post(
+    "/copy",
+    status_code=202,
+    responses={402: {"model": LicenseRestrictionResponse}, 429: RATE_LIMITED},
+)
+def copy(
+    site_id: SiteId,
+    body: appinstall.WordPressCopyRequest,
+    request: Request,
+    user: Client,
+    db: Db,
+) -> AppUpdateJob:
+    try:
+        with client_budget_errors():
+            job = appinstall.queue_wordpress_copy(
+                db,
+                site_id,
+                user.id,
+                client_ip(request),
+                body,
+                lambda: require_license_active(request),
+            )
+    except appinstall.SiteNotFound:
+        raise HTTPException(404, "Site not found.") from None
+    except accounts.AccountConflict as error:
+        raise HTTPException(409, str(error)) from None
+    return AppUpdateJob(id=str(job.id))
 
 
 @router.get("/{installation_id}", responses={429: RATE_LIMITED})

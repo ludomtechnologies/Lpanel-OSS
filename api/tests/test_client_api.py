@@ -3394,3 +3394,211 @@ def test_redis_settings_admin_host_and_private_account_credentials(
         )
         assert len(entries) == 6
         assert all("redis test secret" not in str(entry.details) for entry in entries)
+
+
+@pytest.mark.parametrize("backup_state", ["restorable", "failed", "unrestorable"])
+def test_wordpress_push_waits_for_a_verified_backup(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, backup_state: str
+) -> None:
+    from lpanel.models import AccountBackup
+    from lpanel.services import backups
+
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Plan, 1).max_databases = 3
+        db.add(Account(id=3, owner_user_id=1, plan_id=1, username="aliceother"))
+        db.flush()
+        db.add_all(
+            [
+                Database(id=1, account_id=1, name="alice_live", db_user="alice_live"),
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain="alice.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=4,
+                    account_id=1,
+                    domain="stage.alice.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=5,
+                    account_id=3,
+                    domain="other.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    body = {"mode": "push", "destination_site_id": 1, "installation_id": "1" * 32}
+    path = BASE + "/sites/4/wordpress/copy"
+    assert (
+        browser.post(path, json={**body, "destination_site_id": 2}).status_code == 404
+    )
+    assert (
+        browser.post(path, json={**body, "destination_site_id": 5}).status_code == 404
+    )
+    assert browser.post(path, json=body, headers={CSRF_HEADER: ""}).status_code == 403
+    assert browser.post(path, json=body, headers=headers("bob")).status_code == 404
+    assert browser.post(path, json=body).status_code == 202
+    assert jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL) is None
+
+    backup = jobs.claim_next_job(app.state.db, include_kind=backups.KIND)
+    assert backup is not None
+    assert jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL) is None
+    if backup_state != "failed":
+        with Session(app.state.db) as db, db.begin():
+            archive = db.get_one(AccountBackup, backup.params["archive"])
+            archive.size_bytes = 100
+            archive.databases = [
+                {
+                    "id": "1",
+                    "name": "alice_live",
+                    "restore_unsupported_reason": "Unsupported storage engine"
+                    if backup_state == "unrestorable"
+                    else None,
+                }
+            ]
+    jobs.finish_job(
+        app.state.db,
+        backup.id,
+        jobs.JobOutcome(error="Backup failed" if backup_state == "failed" else None),
+    )
+    push = jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL)
+    assert push is not None
+    calls = []
+
+    async def agent_call(op, params=None, **_kwargs):
+        calls.append(op)
+        if op == "tools.ensure":
+            return {}
+        assert op == appinstall.INSTALL
+        assert params["wordpress_copy"] == {
+            "mode": "push",
+            "source_domain": "stage.alice.example.test",
+            "installation_id": "1" * 32,
+            "backup_databases": ["alice_live"],
+        }
+        assert params["db_name"] != "alice_live"
+        return {
+            "database": params["db_name"],
+            "app": "wordpress",
+            "path": "/",
+            "version": "7.0",
+        }
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    outcome = asyncio.run(
+        appinstall.run_job(
+            app.state.db, app.state.agent, "test-secret", app.state.license, push
+        )
+    )
+    jobs.finish_job(app.state.db, push.id, outcome)
+    backup_ok = backup_state == "restorable"
+    with Session(app.state.db) as db:
+        record = db.get_one(Job, push.id)
+        assert db.get_one(Database, 1).name == "alice_live"
+        assert record.status == ("ok" if backup_ok else "failed")
+        if backup_ok:
+            assert (
+                db.get_one(Database, record.params["database_id"]).pending_operation
+                is None
+            )
+        else:
+            reason = (
+                "backup did not complete"
+                if backup_state == "failed"
+                else "no restorable WordPress database"
+            )
+            assert reason in (record.error or "")
+            assert list(
+                db.scalars(select(Database.id).where(Database.account_id == 1))
+            ) == [1]
+    assert calls == (["tools.ensure", appinstall.INSTALL] if backup_ok else [])
+
+
+@pytest.mark.parametrize(
+    ("mode", "domain", "status"),
+    [
+        ("staging", "staging.alice.example.test", 202),
+        ("staging", "destination.example.test", 409),
+        ("clone", "destination.example.test", 202),
+    ],
+)
+def test_wordpress_copy_queues_only_eligible_destinations(
+    app: FastAPI, mode: str, domain: str, status: int
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=3,
+                    account_id=1,
+                    domain=domain,
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+    response = TestClient(app, base_url=ORIGIN, headers=headers()).post(
+        f"{BASE}/sites/1/wordpress/copy",
+        json={"mode": mode, "destination_site_id": 3, "installation_id": "a" * 32},
+    )
+    assert response.status_code == status
+    with Session(app.state.db) as db:
+        job = db.scalar(select(Job).where(Job.kind == appinstall.INSTALL))
+        if status == 202:
+            assert job is not None and str(job.id) == response.json()["id"]
+            assert job.params["source_site_id"] == 1
+            assert job.params["site_id"] == 3
+            assert job.params["wordpress_backup_job_id"] is None
+        else:
+            assert job is None
+
+
+def test_wordpress_install_snapshots_an_admin_extension_set(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    endpoint = "/api/admin/apps/wordpress"
+    selected = {"slug": "store", "plugins": ["woocommerce"], "theme": "storefront"}
+    settings = {"enabled": True, "default_version": None, "wordpress_sets": [selected]}
+    assert (
+        client.put(endpoint, json=settings, headers=headers("admin")).status_code == 403
+    )
+    assert admin.put(endpoint, json=settings).status_code == 200
+    catalog = client.get(f"{BASE}/apps").json()
+    assert catalog[0]["wordpress_sets"] == [selected]
+    body = {
+        **APP_INSTALL,
+        "app": "wordpress",
+        "version": "7.0",
+        "wordpress_set": "store",
+    }
+    assert (
+        client.post(
+            f"{BASE}/sites/1/appinstall", json={**body, "wordpress_set": "missing"}
+        ).status_code
+        == 409
+    )
+    response = client.post(f"{BASE}/sites/1/appinstall", json=body)
+    assert response.status_code == 202
+    assert (
+        admin.put(endpoint, json={**settings, "wordpress_sets": []}).status_code == 200
+    )
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, int(response.json()["job_id"]))
+        assert job.params["agent_params"]["wordpress_extensions"] == {
+            "plugins": ["woocommerce"],
+            "theme": "storefront",
+        }

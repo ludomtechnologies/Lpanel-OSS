@@ -129,6 +129,11 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { site_id } }, body, signal,
       }))
     },
+    async copyWordPress(site_id: number, body: ClientSchema['WordPressCopyRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/wordpress/copy', {
+        params: { path: { site_id } }, body, signal,
+      }))
+    },
     async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites', { body, signal }))
     },

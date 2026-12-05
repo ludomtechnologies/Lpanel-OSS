@@ -47,6 +47,7 @@ mod archive;
 #[cfg(test)]
 mod tests;
 mod tree;
+pub(crate) use tree::{copy_wordpress, fingerprint_wordpress};
 
 static MANAGE_WORKERS: Semaphore = Semaphore::const_new(4);
 static UPLOADS: Semaphore = Semaphore::const_new(4);

@@ -2463,6 +2463,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{site_id}/wordpress/copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Copy */
+        post: operations["copy_api_client_sites__site_id__wordpress_copy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/sites/php-versions": {
         parameters: {
             query?: never;
@@ -2844,6 +2861,8 @@ export interface components {
             path?: string;
             /** Version */
             version: string;
+            /** Wordpress Set */
+            wordpress_set?: string | null;
         };
         /** AppLogin */
         AppLogin: {
@@ -2868,6 +2887,8 @@ export interface components {
             default_version: string | null;
             /** Enabled */
             enabled: boolean;
+            /** Wordpress Sets */
+            wordpress_sets?: components["schemas"]["WordPressSet"][];
         };
         /** AppSettingsInput */
         AppSettingsInput: {
@@ -2875,6 +2896,8 @@ export interface components {
             default_version: string | null;
             /** Enabled */
             enabled: boolean;
+            /** Wordpress Sets */
+            wordpress_sets?: components["schemas"]["WordPressSet"][];
         };
         /** AppTarget */
         AppTarget: {
@@ -3927,6 +3950,8 @@ export interface components {
             installation_id?: string | null;
             /** Path */
             path: string;
+            /** Staging For */
+            staging_for?: string | null;
             /** Version */
             version: string | null;
         };
@@ -5373,6 +5398,18 @@ export interface components {
              */
             token: string;
         };
+        /** WordPressCopyRequest */
+        WordPressCopyRequest: {
+            /** Destination Site Id */
+            destination_site_id: number;
+            /** Installation Id */
+            installation_id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "clone" | "staging" | "push";
+        };
         /** WordPressCoreAutoUpdates */
         WordPressCoreAutoUpdates: {
             /**
@@ -5472,6 +5509,15 @@ export interface components {
             change: components["schemas"]["WordPressSimpleAction"] | components["schemas"]["WordPressExtensionAction"] | components["schemas"]["WordPressDeactivatePlugin"] | components["schemas"]["WordPressCoreAutoUpdates"] | components["schemas"]["WordPressExtensionAutoUpdates"];
             /** Installation Id */
             installation_id: string;
+        };
+        /** WordPressSet */
+        WordPressSet: {
+            /** Plugins */
+            plugins?: string[];
+            /** Slug */
+            slug: string;
+            /** Theme */
+            theme?: string | null;
         };
         /** WordPressSimpleAction */
         WordPressSimpleAction: {
@@ -10686,6 +10732,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WordPressInventory"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    copy_api_client_sites__site_id__wordpress_copy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WordPressCopyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppUpdateJob"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */

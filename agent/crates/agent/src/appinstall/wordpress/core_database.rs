@@ -24,7 +24,7 @@ const DUMP_DIRECTORY: &str = "/var/lib/lpanel-agent/wordpress-dumps";
 const RETENTION: Duration = Duration::from_secs(7 * 86400);
 const DUMP_LIMIT: u64 = 512 * 1024 * 1024;
 
-const PREFLIGHT: &str = r#"
+pub(super) const PREFLIGHT: &str = r#"
 if (is_multisite()) {
     echo '{"multisite":true}';
     return;
@@ -74,11 +74,25 @@ echo wp_json_encode([
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Backup {
-    name: String,
-    user: String,
-    host: String,
-    prefix: String,
+    pub(super) name: String,
+    pub(super) user: String,
+    pub(super) host: String,
+    pub(super) prefix: String,
     version: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Login {
+    #[serde(flatten)]
+    pub(super) backup: Backup,
+    #[serde(deserialize_with = "database_password")]
+    pub(super) password: Zeroizing<String>,
+}
+
+fn database_password<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(decoder).map(Zeroizing::new)
 }
 
 impl Backup {
@@ -195,12 +209,6 @@ impl Update<'_> {
                 "WordPress Multisite core updates are unsupported",
             ));
         }
-        #[derive(Deserialize)]
-        struct Login<'a> {
-            #[serde(flatten)]
-            backup: Backup,
-            password: &'a str,
-        }
         let Login { backup, password } = serde_json::from_slice(&output)
             .map_err(|_| update_conflict("Could not read the WordPress database configuration"))?;
         backup.validate(&self.app.user)?;
@@ -209,10 +217,11 @@ impl Update<'_> {
                 "Core updates require a local WordPress database and PHP-FPM site.",
             ));
         }
-        validate::db_password(password)?;
+        validate::db_password(&password)?;
         let options = Zeroizing::new(format!(
-            "[client]\nuser={}\npassword=\"{password}\"\nprotocol=socket\n",
-            backup.user
+            "[client]\nuser={}\npassword=\"{}\"\nprotocol=socket\n",
+            backup.user,
+            password.as_str(),
         ));
         workspace
             .write_protected(OPTIONS, options.as_bytes(), self.site.owner.gid)

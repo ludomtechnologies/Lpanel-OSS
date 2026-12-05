@@ -28,6 +28,7 @@ const installPhases = new Map([
   ['composer_project', 'Creating the Laravel project'],
   ['create_database', 'Creating the database'],
   ['run', 'Running the application setup'],
+  ['copy', 'Copying WordPress files and database'],
   ['write_file', 'Writing application settings'],
   ['set_docroot', 'Setting the document root'],
   ['cron', 'Setting up the scheduler'],

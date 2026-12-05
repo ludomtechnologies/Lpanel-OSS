@@ -10,12 +10,12 @@ from lpanel.services.quick_apps import AppSettings, AppSettingsInput, QuickApp
 router = APIRouter(prefix="/apps")
 
 
-@router.get("")
+@router.get("", response_model_exclude_defaults=True)
 def app_settings(db: Db) -> list[AppSettings]:
     return quick_apps.read_settings(db)
 
 
-@router.put("/{app}")
+@router.put("/{app}", response_model_exclude_defaults=True)
 def set_app_settings(
     app: QuickApp,
     body: AppSettingsInput,

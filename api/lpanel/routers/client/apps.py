@@ -16,7 +16,7 @@ from lpanel.services.quick_apps import (
 router = APIRouter()
 
 
-@router.get("/apps")
+@router.get("/apps", response_model_exclude_defaults=True)
 def catalog(_user: Client, db: Db) -> list[AppSettings]:
     return [app for app in quick_apps.read_settings(db) if app.enabled]
 

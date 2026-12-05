@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     account::config_error,
-    config_txn::{ConfigGuard, stop_transient_unit},
+    config_txn::{ConfigGuard, nginx_workers, stop_transient_unit},
     database,
     fs_root::{
         FsRoot, SiteDocroot,
@@ -47,6 +47,8 @@ pub(super) struct Pending {
     pub publication: Option<Publication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laravel_update: Option<super::laravel::Publication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wordpress_maintenance_php: Option<String>,
     pub scope: Option<String>,
     pub committed: bool,
     #[serde(default)]
@@ -154,6 +156,16 @@ impl Pending {
                     || record.update_database.is_some()
                     || record.publication.is_some()
             })
+            || record
+                .wordpress_maintenance_php
+                .as_ref()
+                .is_some_and(|version| {
+                    validate::php_version_name(version).is_err()
+                        || record.path != "/"
+                        || record.project.is_some()
+                        || !record.transactional
+                        || record.laravel_update.is_some()
+                })
         {
             return Err(invalid());
         }
@@ -320,6 +332,51 @@ impl Pending {
         Ok(None)
     }
 
+    // The configuration guard settles the journal before the marker can be removed.
+    pub fn release_wordpress_gate(&mut self, fs: &FsRoot) -> Result<(), ResponseError> {
+        if let Some(version) = &self.wordpress_maintenance_php {
+            super::wordpress::fpm_gate::release(fs, version, &self.site.user)?;
+            match fs.remove_file(&super::wordpress::copy::nginx_marker(&self.id)) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(fs_error(error)),
+            }
+            let version = self.wordpress_maintenance_php.take();
+            if let Err(error) = self.store(fs) {
+                self.wordpress_maintenance_php = version;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn settle_wordpress_gate(&mut self, ops: &Operations) -> Result<(), ResponseError> {
+        if let Some(version) = &self.wordpress_maintenance_php {
+            if !ops.fs.journals().map_err(fs_error)?.is_empty() {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "configuration recovery is pending",
+                ));
+            }
+            // A committed cutover drained FPM and verified the new code already.
+            if !self.committed {
+                let deadline = Instant::now() + CLEANUP_TIMEOUT;
+                if ops
+                    .fs
+                    .path_exists(&super::wordpress::copy::nginx_marker(&self.id))
+                    .map_err(fs_error)?
+                {
+                    nginx_workers::wait_retired(&ops.fs, ops.runner.as_ref(), &self.id, deadline)
+                        .await
+                        .map_err(config_error)?;
+                }
+                super::wordpress::fpm_gate::drain(ops, version, deadline).await?;
+            }
+            self.release_wordpress_gate(&ops.fs)?;
+        }
+        Ok(())
+    }
+
     // The caller holds the account database lock. Install and Joomla callers
     // release the configuration guard before database compensation.
     pub async fn finish(
@@ -328,7 +385,9 @@ impl Pending {
         file_error: Option<ResponseError>,
     ) -> Result<bool, ResponseError> {
         let fs = &ops.fs;
-        if self.publication.is_some() && !self.committed && file_error.is_none() {
+        if self.wordpress_maintenance_php.is_some()
+            || (self.publication.is_some() && !self.committed && file_error.is_none())
+        {
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
                 "quick app publication recovery is pending",
@@ -423,12 +482,16 @@ impl Pending {
         ops: &Operations,
         deadline: Instant,
     ) -> Result<(), ResponseError> {
-        let file_error = if self.publication.is_some() && !self.committed {
+        let file_error = if (self.publication.is_some() && !self.committed)
+            || self.wordpress_maintenance_php.is_some()
+        {
             let _guard =
                 ConfigGuard::acquire(&ops.fs, ops.runner.as_ref(), deadline, &ops.recovery)
                     .await
                     .map_err(config_error)?;
-            self.settle_publication(&ops.fs, None)?
+            let error = self.settle_publication(&ops.fs, None)?;
+            self.settle_wordpress_gate(ops).await?;
+            error
         } else {
             None
         };
@@ -437,21 +500,26 @@ impl Pending {
     }
 }
 
-pub(super) async fn recover_all(ops: &Operations) -> Result<(), ResponseError> {
-    let users = match ops.fs.protected_names(Path::new(DIRECTORY)) {
+pub(super) fn accounts(fs: &FsRoot) -> Result<Vec<String>, ResponseError> {
+    let users = match fs.protected_names(Path::new(DIRECTORY)) {
         Ok(names) => names,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(fs_error(error)),
     };
-    let mut users = users
+    Ok(users
         .iter()
         .filter_map(|name| name.to_str()?.strip_suffix(".json"))
-        .filter(|user| validate::account_name(user).is_ok());
+        .filter(|user| validate::account_name(user).is_ok())
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(super) async fn recover_all(ops: &Operations) -> Result<(), ResponseError> {
+    let mut users = accounts(&ops.fs)?.into_iter();
     let mut retries = JoinSet::new();
     loop {
         while retries.len() < 8 {
             let Some(user) = users.next() else { break };
-            let user = user.to_owned();
             let ops = ops.clone();
             retries.spawn(async move {
                 if let Err(error) = recover_account(&ops, &user).await {

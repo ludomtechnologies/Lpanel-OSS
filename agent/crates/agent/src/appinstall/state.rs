@@ -62,6 +62,12 @@ pub(super) fn site_dir(user: &str, domain: &str) -> PathBuf {
 }
 
 impl Installed {
+    pub fn wordpress_id(&self) -> Option<&str> {
+        self.wordpress
+            .as_ref()
+            .map(|wordpress| wordpress.installation_id.as_deref().unwrap_or(&self.id))
+    }
+
     pub fn worker_enabled(&self) -> bool {
         self.queue_worker.unwrap_or_else(|| {
             self.cron
@@ -197,6 +203,13 @@ pub(super) fn read(fs: &FsRoot, path: &Path) -> Result<Option<Installed>, Respon
             !state.cron.is_empty()
                 || validate::appinstall_locale(&wordpress.locale).is_err()
                 || (wordpress.schedule.is_some() && state.scheduled_from.is_none())
+                || wordpress.installation_id.as_ref().is_some_and(|id| {
+                    state.path != "/" || !crate::database::valid_operation_lock(id)
+                })
+                || wordpress
+                    .staging_for
+                    .as_ref()
+                    .is_some_and(|staging| state.path != "/" || !staging.valid_for(&state.domain))
         })
     {
         return Err(invalid());

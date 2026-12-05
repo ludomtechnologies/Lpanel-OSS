@@ -525,6 +525,9 @@ fn prepare_delete(
     pool_changes: PoolChanges,
     deadline: Instant,
 ) -> Result<(ConfigTxn, Value), ResponseError> {
+    if crate::appinstall::wordpress_copy_gate_pending(fs, user)? {
+        return Err(conflict("A WordPress copy or recovery is pending."));
+    }
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
     crate::mail::require_empty(fs, user, Some(domain))?;
@@ -595,6 +598,9 @@ fn prepare_php_switch(
     }
     if crate::appinstall::wordpress::core_update_pending(fs, user)? {
         return Err(conflict("A WordPress core update or recovery is pending."));
+    }
+    if crate::appinstall::wordpress_copy_gate_pending(fs, user)? {
+        return Err(conflict("A WordPress copy or recovery is pending."));
     }
     let new = render_php_pool(user, php)?;
     let mut txn = ConfigTxn::new(fs.clone());

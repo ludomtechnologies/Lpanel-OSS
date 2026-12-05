@@ -93,6 +93,7 @@ function login(app: ClientSchema['InstalledApp']) {
   <WordPressManager
     v-if="active && wordpressApp"
     :key="wordpressId" :site-id="site.id" :path="wordpressApp.path" :installation-id="wordpressId"
+    :account-id="site.account_id" :domain="site.domain" :staging-for="wordpressApp.staging_for"
     @close="wordpressId = ''" @settled="refresh"
   />
 </template>

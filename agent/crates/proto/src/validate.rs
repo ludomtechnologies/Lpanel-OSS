@@ -341,6 +341,33 @@ pub struct AppInstallParams {
     pub queue_limits: Option<AppQueueLimits>,
     pub request_id: Option<String>,
     pub dispatch_deadline_ns: Option<std::num::NonZeroU64>,
+    pub wordpress_extensions: Option<WordPressExtensions>,
+    pub wordpress_copy: Option<WordPressCopy>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WordPressCopyMode {
+    Clone,
+    Staging,
+    Push,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordPressCopy {
+    pub mode: WordPressCopyMode,
+    pub source_domain: String,
+    pub installation_id: String,
+    #[serde(default)]
+    pub backup_databases: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordPressExtensions {
+    pub plugins: Vec<String>,
+    pub theme: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -418,6 +445,64 @@ pub fn appinstall_params(
     }
     if input.app != "wordpress" && input.load_balanced {
         return Err(invalid("load_balanced: supported only for WordPress"));
+    }
+    if let Some(set) = &input.wordpress_extensions
+        && (input.app != "wordpress"
+            || set.plugins.len() > 5
+            || set.plugins.is_empty() && set.theme.is_none()
+            || set
+                .plugins
+                .iter()
+                .enumerate()
+                .any(|(index, slug)| !wordpress_slug(slug) || set.plugins[..index].contains(slug))
+            || set
+                .theme
+                .as_deref()
+                .is_some_and(|slug| !wordpress_slug(slug)))
+    {
+        return Err(invalid(
+            "wordpress_extensions: invalid WordPress extension set",
+        ));
+    }
+    if let Some(copy) = &mut input.wordpress_copy {
+        let mut source = AppInstallSite {
+            user: input.site_id.user.clone(),
+            domain: copy.source_domain.clone(),
+        };
+        validate_app_site(&mut source, "/", passwd_path, &read_env)?;
+        copy.source_domain = source.domain;
+        wordpress_installation_id(&copy.installation_id)?;
+        let destination = &input.site_id.domain;
+        let subdomain = |child: &str, parent: &str| {
+            child
+                .strip_suffix(parent)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        };
+        if input.app != "wordpress"
+            || input.path != "/"
+            || input.load_balanced
+            || input.wordpress_extensions.is_some()
+            || copy.source_domain == *destination
+            || match copy.mode {
+                WordPressCopyMode::Clone => !copy.backup_databases.is_empty(),
+                WordPressCopyMode::Staging => {
+                    !copy.backup_databases.is_empty()
+                        || !subdomain(destination, &copy.source_domain)
+                }
+                WordPressCopyMode::Push => {
+                    copy.backup_databases.is_empty()
+                        || copy.backup_databases.len() > 256
+                        || !subdomain(&copy.source_domain, destination)
+                }
+            }
+        {
+            return Err(invalid(
+                "wordpress_copy: invalid WordPress copy destination or mode",
+            ));
+        }
+        for name in &copy.backup_databases {
+            db_identifier(&input.site_id.user, name)?;
+        }
     }
     db_identifier(&input.site_id.user, &input.db_name)?;
     if !short_token(&input.admin_user, 60, b"_.-")

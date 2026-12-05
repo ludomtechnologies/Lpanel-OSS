@@ -2,7 +2,14 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -22,6 +29,7 @@ AppPath = Annotated[
     ),
 ]
 WordPressInstallationId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+WordPressSlug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 # Numeric release constraints supported by the managed installer. Composer
 # treats OR, AND, hyphen ranges, wildcards and comparisons separately.
 _COMPOSER_VERSION = r"[0-9]{1,5}(?:\.[0-9]+){0,3}"
@@ -49,6 +57,7 @@ class InstalledApp(AppTarget):
     version: str | None
     installation_id: WordPressInstallationId | None = None
     discovered: bool = False
+    staging_for: str | None = None
 
 
 class AppLogin(BaseModel):
@@ -69,10 +78,27 @@ class _AgentLogin(BaseModel):
     path: AppPath | None = None
 
 
+class WordPressSet(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    slug: WordPressSlug
+    plugins: list[WordPressSlug] = Field(default_factory=list, max_length=5)
+    theme: WordPressSlug | None = None
+
+    @model_validator(mode="after")
+    def check_extensions(self) -> "WordPressSet":
+        if len(set(self.plugins)) != len(self.plugins) or not (
+            self.plugins or self.theme
+        ):
+            raise ValueError("Select at least one extension and list each plugin once.")
+        return self
+
+
 class AppSettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
     default_version: Annotated[str, Field(min_length=1, max_length=128)] | None
+    wordpress_sets: list[WordPressSet] = Field(default_factory=list, max_length=20)
 
 
 class AppSettings(AppSettingsInput):
@@ -114,14 +140,29 @@ def install_enabled(db: Session, app: QuickApp) -> bool:
     return _app_settings(app, value).enabled
 
 
+def wordpress_sets(db: Session) -> list[WordPressSet]:
+    setting = db.get(Setting, _settings_key("wordpress"))
+    return _app_settings("wordpress", setting.value if setting else None).wordpress_sets
+
+
 def save_settings(
     db: Session, app: QuickApp, data: AppSettingsInput, user_id: int, ip: str
 ) -> AppSettings:
     validate_version(app, data.default_version)
+    if data.wordpress_sets and app != "wordpress":
+        raise InvalidVersion("Extension sets are available only for WordPress.")
+    if len({item.slug for item in data.wordpress_sets}) != len(data.wordpress_sets):
+        raise InvalidVersion("WordPress set names must be unique.")
     with write_transaction(db):
         key = _settings_key(app)
-        values = data.model_dump(mode="json")
         setting = db.get(Setting, key)
+        if setting is not None and "wordpress_sets" not in data.model_fields_set:
+            data = data.model_copy(
+                update={
+                    "wordpress_sets": _app_settings(app, setting.value).wordpress_sets
+                }
+            )
+        values = data.model_dump(mode="json")
         if setting is None:
             db.add(Setting(key=key, value=values))
         else:

@@ -24,8 +24,11 @@ type App = ClientSchema['AppInstallRequest']['app']
 const { data: catalog, pending, error, refresh } = useResource(appCatalog, 'Could not load available apps.')
 const app = ref<App | null>(null)
 const version = ref('')
+const extensionSet = ref('')
+const extensionSets = computed(() => catalog.value?.find(entry => entry.app === 'wordpress')?.wordpress_sets ?? [])
 watch(catalog, (apps) => { app.value = apps?.[0]?.app ?? null })
 watch(app, (recipe) => {
+  extensionSet.value = ''
   version.value = catalog.value?.find((entry) => entry.app === recipe)?.default_version ?? ''
 })
 const subfolder = ref('/')
@@ -56,6 +59,7 @@ function submit() {
     version: version.value,
     path: path.value,
     ...(app.value !== 'laravel' ? { admin_user: username.value, admin_email: email.value } : {}),
+    ...(app.value === 'wordpress' && extensionSet.value ? { wordpress_set: extensionSet.value } : {}),
   }
   void run(async (signal) => {
     const queued = await installApp(props.site.id, body, signal)
@@ -95,11 +99,18 @@ function submit() {
           <label v-if="app !== 'laravel'" class="field">Install path
             <input v-model.trim="subfolder" required maxlength="201" :pattern="pathPattern">
           </label>
+          <label v-if="app === 'wordpress' && extensionSets.length" class="field">Extension set
+            <select v-model="extensionSet">
+              <option value="">None</option>
+              <option v-for="set in extensionSets" :key="set.slug" :value="set.slug">{{ set.slug }}</option>
+            </select>
+          </label>
           <p v-if="app === 'laravel'">Laravel installs at the site root.</p>
           <p v-else>Use / for the site root or a subfolder such as /blog.</p>
         </template>
         <template v-else>
           <p>{{ appLabels[app] }} {{ version }} on <strong>{{ site.domain }}{{ path }}</strong></p>
+          <p v-if="app === 'wordpress' && extensionSet">Extension set {{ extensionSet }}</p>
           <template v-if="app !== 'laravel'">
             <label class="field">Administrator username
               <input v-model.trim="username" required maxlength="60" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,59}">

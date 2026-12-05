@@ -252,6 +252,7 @@ async fn update_install(
             restart_queue: false,
             maintenance_php: Some(php.version.clone()),
         }),
+        wordpress_maintenance_php: None,
         scope: None,
         committed: false,
         transactional: true,
@@ -660,7 +661,9 @@ impl Php {
         {
             return Err(ResponseError::new(
                 ErrorCode::Conflict,
-                format!("Laravel requires PHP {version} CLI and the site's FPM configuration"),
+                format!(
+                    "The application requires PHP {version} CLI and the site's FPM configuration"
+                ),
             ));
         }
         // Pass the FPM INI and module directory explicitly so Composer checks

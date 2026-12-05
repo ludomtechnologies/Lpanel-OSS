@@ -12,7 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import Engine, case, func, literal, select, update
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from lpanel.db import write_transaction
 from lpanel.models import Account, Job
@@ -111,7 +111,20 @@ def claim_next_job(
     include_kind: str | None = None,
     exclude_kinds: tuple[str, ...] = (),
 ) -> Job | None:
-    queued = select(Job.id).where(Job.status == "queued")
+    backup = aliased(Job)
+    params = case((func.json_valid(Job.params) == 1, Job.params), else_=literal("{}"))
+    waiting_for_backup = (
+        select(backup.id)
+        .where(
+            Job.kind == "appinstall.run",
+            backup.id == func.json_extract(params, "$.wordpress_backup_job_id"),
+            backup.account_id == Job.account_id,
+            backup.kind == "account.backup",
+            backup.status.in_(("queued", "running")),
+        )
+        .exists()
+    )
+    queued = select(Job.id).where(Job.status == "queued", ~waiting_for_backup)
     if include_kind is not None:
         queued = queued.where(Job.kind == include_kind)
     if exclude_kinds:

@@ -41,7 +41,8 @@ pub(super) async fn check(
     token: Option<&str>,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let (headers, code) = request(ops, app, token, deadline).await?;
+    let path = format!("{}/", app.path.trim_end_matches('/'));
+    let (headers, code) = request(ops, &app.domain, &path, token, deadline).await?;
     if !(200..500).contains(&code)
         || token.is_some() && !header(&headers, "X-Lpanel-WordPress-Version", version)
     {
@@ -55,12 +56,52 @@ pub(super) async fn verify_gate(
     app: &Installed,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let (headers, code) = request(ops, app, None, deadline).await?;
+    let path = format!("{}/", app.path.trim_end_matches('/'));
+    verify_gate_at(ops, &app.domain, &path, deadline).await
+}
+
+pub(super) async fn verify_gate_at(
+    ops: &Operations,
+    domain: &str,
+    path: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let (headers, code) = request(ops, domain, path, None, deadline).await?;
     if code == 503 && header(&headers, "X-Lpanel-WordPress-Maintenance", "yes") {
         return Ok(());
     }
     Err(update_conflict(
         "PHP-FPM did not enter WordPress maintenance mode.",
+    ))
+}
+
+pub(super) async fn verify_copy(
+    ops: &Operations,
+    domain: &str,
+    token: &str,
+    database: &str,
+    version: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let (headers, code) = request(ops, domain, "/", Some(token), deadline).await?;
+    let proof = token_hash(&format!("{token}:{database}:{version}"));
+    if (200..400).contains(&code) && header(&headers, "X-Lpanel-WordPress-Copy", &proof) {
+        return Ok(());
+    }
+    Err(unhealthy())
+}
+
+pub(super) async fn verify_cutover_gate(
+    ops: &Operations,
+    domain: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    let (headers, code) = request(ops, domain, "/", None, deadline).await?;
+    if code == 503 && header(&headers, "X-Lpanel-WordPress-Maintenance", "nginx") {
+        return Ok(());
+    }
+    Err(update_conflict(
+        "nginx did not enter WordPress maintenance mode.",
     ))
 }
 
@@ -73,17 +114,14 @@ fn header(headers: &str, name: &str, expected: &str) -> bool {
 
 async fn request(
     ops: &Operations,
-    app: &Installed,
+    domain: &str,
+    path: &str,
     token: Option<&str>,
     deadline: Instant,
 ) -> Result<(String, u16), ResponseError> {
-    let tls = inventory::https(&ops.fs, &app.domain)?;
+    let tls = inventory::https(&ops.fs, domain)?;
     let (scheme, port) = if tls { ("https", 443) } else { ("http", 80) };
-    let url = format!(
-        "{scheme}://{}{}/",
-        app.domain,
-        app.path.trim_end_matches('/')
-    );
+    let url = format!("{scheme}://{domain}{path}");
     let command = Command::new("/usr/bin/curl", Duration::from_secs(10))
         .clear_environment()
         .args([
@@ -95,7 +133,7 @@ async fn request(
             "*",
             "--insecure",
             "--resolve",
-            &format!("{}:{port}:127.0.0.1", app.domain),
+            &format!("{domain}:{port}:127.0.0.1"),
             "--output",
             "/dev/null",
             "--dump-header",

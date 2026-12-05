@@ -10,7 +10,9 @@ import RowActions from '../../shared/components/RowActions.vue'
 import { useAction, useResource } from '../../shared/resource'
 import { useClientApi, type ClientSchema } from '../api'
 
-const props = defineProps<{ siteId: number; path: string; installationId: string }>()
+const props = defineProps<{
+  siteId: number; path: string; installationId: string; accountId: number; domain: string; stagingFor?: string | null
+}>()
 const emit = defineEmits<{ close: []; settled: [] }>()
 const api = useClientApi()
 const { job } = usePanelApi()
@@ -23,6 +25,16 @@ const jobId = ref('')
 const jobPending = ref(false)
 const slugs = reactive({ plugin: '', theme: '' })
 const locked = computed(() => busy.value || jobPending.value || pending.value)
+type CopyMode = ClientSchema['WordPressCopyRequest']['mode']
+const copyMode = ref<CopyMode>()
+const destination = ref<number>()
+const confirmed = ref(false)
+const sites = useResource(signal => copyMode.value ? api.sites(signal) : Promise.resolve([]), 'Could not load destination sites.')
+const destinations = computed(() => sites.data.value?.filter(site =>
+  site.id !== props.siteId && site.account_id === props.accountId && site.ssl_enabled && !site.pending_action
+  && (copyMode.value !== 'staging' || site.domain.endsWith(`.${props.domain}`))
+  && (copyMode.value !== 'push' || site.domain === props.stagingFor),
+) ?? [])
 const sections = computed(() => [
   { kind: 'plugin' as const, title: 'Plugins', items: data.value?.plugins ?? [] },
   { kind: 'theme' as const, title: 'Themes', items: data.value?.themes ?? [] },
@@ -56,6 +68,29 @@ function settled() {
   emit('settled')
 }
 
+function openCopy(mode: CopyMode) {
+  copyMode.value = mode
+  destination.value = undefined
+  confirmed.value = false
+  void sites.refresh()
+}
+
+function copy() {
+  const mode = copyMode.value
+  const siteId = mode === 'push' ? destinations.value[0]?.id : destination.value
+  if (locked.value || !mode || !siteId || !destinations.value.some(site => site.id === siteId)
+    || (mode === 'push' && !confirmed.value)) return
+  return run(async signal => {
+    const queued = await api.copyWordPress(props.siteId, {
+      mode, installation_id: props.installationId, destination_site_id: siteId,
+    }, signal)
+    if (signal.aborted) return
+    copyMode.value = undefined
+    jobPending.value = true
+    jobId.value = queued.id
+  }, 'Could not queue the WordPress copy.')
+}
+
 </script>
 
 <template>
@@ -72,7 +107,34 @@ function settled() {
       <template v-else-if="data?.ready">
         <div class="client-heading">
           <button type="button" :disabled="locked" @click="change({ action: 'update_core' })">Update WordPress core</button>
+          <template v-if="path === '/'">
+            <button type="button" :disabled="locked" @click="openCopy('clone')">Clone WordPress</button>
+            <button v-if="!stagingFor" type="button" :disabled="locked" @click="openCopy('staging')">Create staging copy</button>
+            <button v-if="stagingFor" type="button" :disabled="locked" @click="openCopy('push')">Push to live</button>
+          </template>
         </div>
+        <form v-if="copyMode" method="post" @submit.prevent="copy">
+          <fieldset :disabled="locked">
+            <legend>{{ copyMode === 'push' ? 'Push to live' : copyMode === 'staging' ? 'Create staging copy' : 'Clone WordPress' }}</legend>
+            <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
+              <template v-if="destinations.length">
+                <template v-if="copyMode === 'push'">
+                  <p>Lpanel backs up your account, then replaces WordPress on {{ stagingFor }} with this copy. The push uses another database slot and keeps the former live database.</p>
+                  <label><input v-model="confirmed" type="checkbox" required> Replace the live WordPress files and database content</label>
+                </template>
+                <label v-else class="field">Destination site
+                  <select v-model="destination" required>
+                    <option :value="undefined" disabled>Select a site</option>
+                    <option v-for="site in destinations" :key="site.id" :value="site.id">{{ site.domain }}</option>
+                  </select>
+                </label>
+                <button class="primary" type="submit">{{ copyMode === 'push' ? 'Back up and push' : 'Copy WordPress' }}</button>
+              </template>
+              <p v-else>{{ copyMode === 'staging' ? 'Create an empty HTTPS subdomain of this site first.' : 'No eligible HTTPS destination sites.' }}</p>
+            </ResourceState>
+            <button type="button" @click="copyMode = undefined">Cancel</button>
+          </fieldset>
+        </form>
         <div v-if="data.native_updates === 'on'" class="client-heading">
           <p>WordPress native automatic updates are enabled.</p>
           <button type="button" :disabled="locked" @click="change({ action: 'disable_native_updates' })">Disable native updates</button>

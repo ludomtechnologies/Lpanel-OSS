@@ -14,6 +14,7 @@ import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
 import PhpVersions from '../src/admin/views/PhpVersions.vue'
+import QuickAppSettings from '../src/admin/views/QuickAppSettings.vue'
 import SitesView from '../src/admin/views/SitesView.vue'
 import ToolsView from '../src/admin/views/ToolsView.vue'
 import UpdatesView from '../src/admin/views/UpdatesView.vue'
@@ -40,6 +41,49 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('Quick apps saves and removes a WordPress extension set', async () => {
+  const settings = { app: 'wordpress', enabled: true, default_version: null }
+  const writes: unknown[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/admin/apps': return Response.json([settings])
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/apps/wordpress': {
+        expect(request.method).toBe('PUT')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        const body = await request.json()
+        writes.push(body)
+        return Response.json(writes.length === 1 ? { ...settings, ...body } : settings)
+      }
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const app = renderer.createApp(QuickAppSettings)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('Add extension set'))
+  root.button('Add extension set').click()
+  await nextTick()
+  const fields = root.findAll('input').slice(2)
+  for (const [index, value] of ['store', 'woocommerce, jetpack', 'storefront'].entries()) {
+    fields[index].value = value
+    fields[index].dispatchEvent(new Event('input'))
+  }
+  const submit = root.findAll('form')[0].props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(writes).toEqual([{
+    enabled: true, default_version: null,
+    wordpress_sets: [{ slug: 'store', plugins: ['woocommerce', 'jetpack'], theme: 'storefront' }],
+  }]))
+  root.button('Remove set').click()
+  await nextTick()
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(writes[1]).toEqual({ enabled: true, default_version: null, wordpress_sets: [] }))
 })
 
 test('Servers lists nodes, shows a new token only until dismissed, and confirms removal', async () => {
