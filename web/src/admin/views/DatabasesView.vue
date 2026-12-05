@@ -6,7 +6,9 @@ import Badge from '../../shared/components/StatusPill.vue'
 import DataTable from '../../shared/components/DataTable.vue'
 import RowActions from '../../shared/components/RowActions.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import JobProgress from '../../shared/components/JobProgress.vue'
+import { usePanelApi } from '../../shared/api/panel'
 
 import DatabaseCredential from '../../shared/components/DatabaseCredential.vue'
 import { useDatabaseCredential } from '../../shared/databaseCredential'
@@ -22,6 +24,12 @@ const api = useAdminApi()
 const session = useSessionStore()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.databases, 'Could not load databases.')
+const component = useResource(api.postgresql, 'Could not load PostgreSQL status.')
+const { job } = usePanelApi()
+const { busy: enabling, run: runEnable } = useAction()
+const enableJob = ref<string>()
+const tracking = ref(false)
+const engine = ref<AdminSchema['DatabaseView']['engine']>('mariadb')
 const accounts = useResource(api.accounts, 'Could not load accounts.')
 const { busy: generatingPassword, run: runWithPassword } = useAction()
 const { busy: deleting, run: runDelete } = useAction()
@@ -35,11 +43,38 @@ const { credential, passwordProtected, copyPassword } = useDatabaseCredential('d
 const busy = computed(() => generatingPassword.value || deleting.value || opening.value)
 const locked = computed(() => passwordProtected.value || deleting.value || opening.value || session.signingOut)
 
+function trackEnable(id: string) {
+  enableJob.value = id
+  tracking.value = true
+}
+
+watch(() => component.data.value?.pending_job_id, (id) => {
+  if (id) trackEnable(id)
+})
+
+function requestEnable() {
+  confirmation.value = {
+    title: 'Enable PostgreSQL',
+    message: 'Install PostgreSQL from the distribution and start the local database service?',
+    action: 'Enable PostgreSQL',
+    run: () => runEnable(async (signal) => {
+      const result = await api.enablePostgresql(signal)
+      if (!signal.aborted) trackEnable(result.job_id)
+    }, 'Could not queue PostgreSQL installation.'),
+  }
+}
+
+function enableSettled() {
+  tracking.value = false
+  void component.refresh()
+}
+
 function create() {
   const owner = account.value
   if (!owner || locked.value) return
   const body = {
     account_id: owner.id,
+    ...(engine.value === 'postgresql' ? { engine: engine.value } : {}),
     name: `${owner.username}_${databaseSuffix.value}`,
     db_user: `${owner.username}_${userSuffix.value}`,
   }
@@ -50,6 +85,7 @@ function create() {
     else toast.show('Database created.')
     creating.value = false
     accountId.value = null
+    engine.value = 'mariadb'
     databaseSuffix.value = ''
     userSuffix.value = ''
     void refresh()
@@ -105,6 +141,19 @@ function remove(database: AdminSchema['DatabaseView']) {
       <button class="primary" type="button" :disabled="locked || creating || !data" @click="creating = true">New database</button>
     </PageHeader>
 
+    <section class="admin-surface" aria-labelledby="postgresql-heading">
+      <h3 id="postgresql-heading">PostgreSQL</h3>
+      <ResourceState :pending="component.pending.value" :error="component.error.value" @retry="component.refresh">
+        <template v-if="component.data.value">
+          <p v-if="component.data.value.enabled">
+            Unix socket directory <code>{{ component.data.value.socket }}</code>, port <code>{{ component.data.value.port }}</code>.
+          </p>
+          <button v-else type="button" :disabled="enabling || tracking || locked" @click="requestEnable">Enable PostgreSQL</button>
+        </template>
+      </ResourceState>
+      <JobProgress v-if="enableJob" :job-id="enableJob" :load-job="job" @settled="enableSettled" />
+    </section>
+
     <DatabaseCredential v-if="credential" v-bind="credential" class="admin-surface admin-form"
       @copy="copyPassword" @done="credential = null" />
 
@@ -116,6 +165,12 @@ function remove(database: AdminSchema['DatabaseView']) {
             <select v-model="accountId" required>
               <option :value="null" disabled>Select an account</option>
               <option v-for="item in accounts.data.value" :key="item.id" :value="item.id">{{ item.username }}</option>
+            </select>
+          </label>
+          <label v-if="component.data.value?.enabled" class="field">Engine
+            <select v-model="engine">
+              <option value="mariadb">MySQL / MariaDB</option>
+              <option value="postgresql">PostgreSQL</option>
             </select>
           </label>
           <p v-if="account">Names start with <code>{{ account.username }}_</code>.</p>
@@ -137,12 +192,12 @@ function remove(database: AdminSchema['DatabaseView']) {
         <tbody role="rowgroup">
           <tr role="row" v-for="database in data" :key="database.id">
             <th role="rowheader" scope="row">
-              {{ database.name }}
+              {{ database.name }} <span v-if="database.engine === 'postgresql'">(PostgreSQL)</span>
               <Badge v-if="database.pending_action === 'appinstall'" tone="warning">App installation pending</Badge>
             </th><td class="mono" role="cell" data-label="User">{{ database.db_user }}</td><td class="mono" role="cell" data-label="Account ID">{{ database.account_id }}</td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${database.name}`">
-                <button type="button" :disabled="locked || creating || !database.phpmyadmin_available"
+                <button v-if="database.engine !== 'postgresql'" type="button" :disabled="locked || creating || !database.phpmyadmin_available"
                   :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                 <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestReset(database)">Reset password</button>
                 <button type="button" :disabled="locked || creating || database.pending_action === 'appinstall'" @click="requestRemove(database)">Delete</button>

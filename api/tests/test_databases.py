@@ -23,7 +23,7 @@ from lpanel.middleware import (
     PMA_EXCHANGE_PATH,
     PMA_EXCHANGE_SOCKET,
 )
-from lpanel.models import Account, AuditLog, Database, PhpMyAdminToken, User
+from lpanel.models import Account, AuditLog, Database, PhpMyAdminToken, Plan, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import accounts, auth, databases, phpmyadmin
@@ -154,12 +154,15 @@ def browser_proof(token: str, role: str) -> bool:
     )
 
 
+@pytest.mark.parametrize("username", [PMA_LOGIN["username"], f"pma${'a' * 28}"])
 def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
     settings: Settings,
     engine: Engine,
     fake_agent: FakeAgent,
     installed_phpmyadmin: Path,
+    username: str,
 ) -> None:
+    pma_login = {**PMA_LOGIN, "username": username}
     with Session(engine) as db, db.begin():
         db.add(Database(id=13, account_id=1, **PAIR))
         db.add(
@@ -177,7 +180,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
         app = create_app(settings)
         panel_url = f"https://{settings.panel_domain}"
         client_db = "/api/client/databases"
-        fake_agent.queue_result(PMA_LOGIN)
+        fake_agent.queue_result(pma_login)
         external = ASGITransport(app=app, client=("192.0.2.42", 50000))
         local = exchange_transport(app)
         async with (
@@ -263,7 +266,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             assert sorted(result.status_code for result in results) == [200, 404]
             assert (
                 next(result for result in results if result.status_code == 200).json()
-                == PMA_LOGIN
+                == pma_login
             )
             assert len(fake_agent.calls) == 1
             assert fake_agent.calls[0]["op"] == "db.temp_user_create"
@@ -552,14 +555,114 @@ def test_restricted_license_blocks_databases_creation(
     assert fake_agent.calls == []
 
 
+def previous_limits(user: str) -> dict[str, dict[str, int]]:
+    return {"mariadb": {f"{user}_db": 17}, "postgresql": {f"{user}_pg": 19}}
+
+
+@pytest.mark.parametrize("refusal", ["capacity", "account"])
+def test_plan_refusal_preserves_plan_and_restores_earlier_account_limits(
+    refusal: str, settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                Database(
+                    account_id=1,
+                    name="tenant_pg",
+                    db_user="tenant_pg",
+                    engine="postgresql",
+                ),
+                Database(
+                    account_id=2,
+                    name="other_pg",
+                    db_user="other_pg",
+                    engine="postgresql",
+                ),
+            ]
+        )
+    if refusal == "capacity":
+        fake_agent.queue_error("conflict", "Insufficient tenant connection capacity")
+    else:
+        fake_agent.queue_result({"available": True})
+        fake_agent.queue_result(
+            {
+                "user": "tenant",
+                "max_user_connections": 45,
+                "previous": previous_limits("tenant"),
+            }
+        )
+        fake_agent.queue_error("conflict", "PostgreSQL refused the new limit")
+        fake_agent.queue_result({"restored": True})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.patch(
+                "/api/admin/plans/1",
+                json={
+                    "max_db_user_connections": 45,
+                    "description": "changed",
+                    "revision": 0,
+                },
+            )
+            assert response.status_code == 409, response.text
+
+    asyncio.run(exercise())
+    check, *updates = fake_agent.calls
+    assert check["op"] == "postgresql.validate_connection_limits"
+    assert check["params"] == {"users": ["other", "tenant"], "max_user_connections": 45}
+    assert [entry["op"] for entry in updates] == ["db.set_connection_limit"] * len(
+        updates
+    )
+    params = [
+        {
+            key: value
+            for key, value in entry["params"].items()
+            if key != "dispatch_deadline_ns"
+        }
+        for entry in updates
+    ]
+    assert params == (
+        []
+        if refusal == "capacity"
+        else [
+            {"user": "tenant", "max_user_connections": 45, "capture_previous": True},
+            {"user": "other", "max_user_connections": 45, "capture_previous": True},
+            {"user": "tenant", "previous": previous_limits("tenant")},
+        ]
+    )
+    with Session(engine) as db:
+        plan = db.get(Plan, 1)
+        assert plan is not None
+        assert (plan.max_db_user_connections, plan.revision, plan.description) == (
+            20,
+            0,
+            "",
+        )
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "plan.update")) is None
+        )
+
+
 def test_plan_changes_and_rebuild_reconcile_database_logins(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
     plan = {"create": [], "change": [], "delete": [], "unmanaged": []}
     for result in (
-        {"user": "tenant", "max_user_connections": 7},
-        {"user": "other", "max_user_connections": 7},
-        {"user": "other", "max_user_connections": 13},
+        {
+            "user": "tenant",
+            "max_user_connections": 7,
+            "previous": previous_limits("tenant"),
+        },
+        {
+            "user": "other",
+            "max_user_connections": 7,
+            "previous": previous_limits("other"),
+        },
+        {
+            "user": "other",
+            "max_user_connections": 13,
+            "previous": previous_limits("other"),
+        },
         plan,
         plan,
         {"user": "tenant", "max_user_connections": 7},
@@ -625,7 +728,13 @@ def test_plan_changes_and_rebuild_reconcile_database_logins(
     ]:
         params = fake_agent.calls[index]["params"].copy()
         assert isinstance(params.pop("dispatch_deadline_ns"), int)
-        assert params == {"user": user, "max_user_connections": limit}
+        expected: dict[str, str | int | bool] = {
+            "user": user,
+            "max_user_connections": limit,
+        }
+        if index < 3:
+            expected["capture_previous"] = True
+        assert params == expected
 
 
 def test_database_lifecycle(
@@ -655,6 +764,7 @@ def test_database_lifecycle(
             assert database == {
                 **CREATE,
                 "id": database_id,
+                "engine": "mariadb",
                 "pending_action": None,
                 "password_reset_required": False,
                 "created_at": database["created_at"],
@@ -1255,3 +1365,155 @@ def test_agent_side_deadline_maps_to_gateway_timeout(
             assert rows[-1]["pending_action"] == "create"
 
     asyncio.run(exercise())
+
+
+def test_postgresql_enable_is_admin_only_and_runs_as_an_audited_job(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    from lpanel.services import jobs, postgresql
+
+    async def exercise() -> None:
+        app = create_app(settings)
+        target = f"{DATABASES}/postgresql"
+        async with (
+            fake_agent.serve(),
+            browser(settings) as admin,
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=f"https://{settings.panel_domain}",
+            ) as client,
+        ):
+            assert (
+                await client.post(target, headers=headers("admin"))
+            ).status_code == 403
+            assert (
+                await admin.post(target, headers=headers("client"))
+            ).status_code == 401
+            assert (
+                await admin.post(target, headers={CSRF_HEADER: "wrong"})
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/api/client/databases/postgresql", headers=headers("client")
+                )
+            ).status_code == 405
+            reserved = await admin.post(
+                "/api/admin/accounts",
+                json={"owner_user_id": 2, "plan_id": 1, "username": "postgres"},
+            )
+            assert reserved.status_code == 422
+            fake_agent.queue_result(
+                {"enabled": False, "socket": "/run/postgresql", "port": 55432}
+            )
+            response = await admin.get(target)
+            assert response.json()["enabled"] is False
+            assert response.json()["pending_job_id"] is None
+            queued = await admin.post(target)
+            assert queued.status_code == 202
+            assert (await admin.post(target)).json() == queued.json()
+            job = jobs.claim_next_job(engine, include_kind=postgresql.ENABLE)
+            assert job is not None and str(job.id) == queued.json()["job_id"]
+            fake_agent.queue_result(
+                {"enabled": True, "socket": "/run/postgresql", "port": 55432}
+            )
+            outcome = await postgresql.run_job(app.state.agent, app.state.license, job)
+            assert outcome.error is None, outcome
+            assert [call["op"] for call in fake_agent.calls] == [
+                "postgresql.status",
+                "postgresql.enable",
+            ]
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        entry = db.scalar(select(AuditLog).where(AuditLog.action == "job.enqueue"))
+        assert entry is not None and entry.details == {"action": "postgresql.enable"}
+
+
+def test_postgresql_crud_reuses_plan_limits_and_scopes_access(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    installed_phpmyadmin: Path,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(
+            Database(
+                id=13,
+                account_id=2,
+                name="other_pg",
+                db_user="other_pg",
+                engine="postgresql",
+            )
+        )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            browser(settings) as admin,
+            AsyncClient(
+                transport=ASGITransport(app=create_app(settings)),
+                base_url=f"https://{settings.panel_domain}",
+                headers=headers("client"),
+            ) as client,
+        ):
+            path = "/api/client/databases"
+            assert (
+                await client.post(
+                    path, json={**CREATE, "account_id": 2, "engine": "postgresql"}
+                )
+            ).status_code == 404
+            assert (await client.delete(f"{path}/13")).status_code == 404
+            assert (await client.post(f"{path}/13/reset-password")).status_code == 404
+            assert fake_agent.calls == []
+
+            fake_agent.queue_result(PAIR)
+            response = await client.post(path, json={**CREATE, "engine": "postgresql"})
+            assert response.status_code == 201, response.text
+            assert response.headers["cache-control"] == "no-store"
+            assert (
+                response.json()["password"]
+                == fake_agent.calls[-1]["params"]["password"]
+            )
+            assert fake_agent.calls[-1]["params"]["max_user_connections"] == 20
+
+            listing = (await client.get(path)).json()
+            assert len(listing) == 1
+            database = listing[0]
+            assert database["engine"] == "postgresql"
+            assert database["phpmyadmin_available"] is False
+            assert (
+                await client.post(f"{path}/{database['id']}/phpmyadmin")
+            ).status_code == 404
+            assert (
+                await admin.post(f"{DATABASES}/{database['id']}/phpmyadmin")
+            ).status_code == 404
+
+            extra = {"account_id": 1, "name": "tenant_extra", "db_user": "tenant_extra"}
+            assert (await client.post(path, json=extra)).status_code == 409
+            assert (
+                await admin.post(DATABASES, json={**extra, "engine": "postgresql"})
+            ).status_code == 409
+
+            fake_agent.queue_result(PAIR)
+            assert (
+                await client.post(f"{path}/{database['id']}/reset-password")
+            ).status_code == 200
+            fake_agent.queue_result({"deleted": True})
+            assert (await client.delete(f"{path}/{database['id']}")).status_code == 204
+            assert (await client.get(path)).json() == []
+            assert [call["op"] for call in fake_agent.calls] == [
+                "postgresql.create",
+                "postgresql.set_password",
+                "postgresql.delete",
+            ]
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        assert db.get_one(Database, 12).engine == "mariadb"
+        assert db.get_one(Database, 13).engine == "postgresql"
+        logs = db.scalars(
+            select(AuditLog).where(AuditLog.action.in_(["db.create", "db.delete"]))
+        ).all()
+        assert len(logs) == 2 and all(
+            log.details == {**CREATE, "engine": "postgresql"} for log in logs
+        )

@@ -1424,8 +1424,11 @@ def approve(panel: TYPE_PANEL) -> tuple[int, int, str]:
         job = db.scalars(select(Job)).one()
         assert job.id == job_id and job.status == "queued"
         username = job.params["username"]
+        prefix = (
+            "ali" if app.state.settings.mysql_provider == "percona" else "alicetest"
+        )
         assert isinstance(username, str) and re.fullmatch(
-            r"alicetest[a-f0-9]{12}", username
+            rf"{prefix}[a-f0-9]{{12}}", username
         )
     return order_id, job_id, username
 
@@ -1612,6 +1615,13 @@ def test_provisioning_enforces_plan_limits_after_preflight(
         assert "site" in outcome["error"].lower()
         with Session(app.state.db) as db:
             assert db.scalars(select(Site)).all() == []
+
+
+def test_percona_order_account_name_fits_full_database_login(panel: TYPE_PANEL) -> None:
+    app, _, _ = panel
+    app.state.settings.mysql_provider = "percona"
+    _, _, username = approve(panel)
+    assert len(f"{username}_{'a' * 16}") <= 32
 
 
 @pytest.mark.parametrize("failure", [None, "site", "limit"])

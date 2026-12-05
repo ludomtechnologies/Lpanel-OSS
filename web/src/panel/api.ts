@@ -196,6 +196,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async issueSsl(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/ssl', { params: { path: { id } }, signal }))
     },
+    async postgresql(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/databases/postgresql', { signal }))
+    },
     async databases(signal: AbortSignal): Promise<ClientDatabase[]> {
       const databases = responseData(await api.GET('/api/client/databases', { signal }))
       return databases.flatMap((database) => {

@@ -8,6 +8,7 @@
 # lpanel-node-install-config-v1
 # lpanel-node-activation-transaction-v1
 # lpanel-panel-firewall-v1
+# lpanel-percona-v1
 # lpanel-activate — switch the server to an extracted release, with automatic rollback.
 # lpanel-dns-db-restore-v1
 #
@@ -251,6 +252,11 @@ if [[ "$ROLE" == panel ]]; then
   # The installer can enable the author site between the first read and the lock.
   unset LPANEL_AUTHOR_DOMAIN
   load_env
+  case "${LPANEL_MYSQL_PROVIDER:-mariadb}" in
+    mariadb) MYSQL_UNIT=mariadb.service ;;
+    percona) MYSQL_UNIT=mysql.service ;;
+    *) die "invalid LPANEL_MYSQL_PROVIDER" ;;
+  esac
   # shellcheck source=scripts/lpanel-update-license
   . "$script_dir/lpanel-update-license"
   BACKUP_DIR="$AGENT_STATE/update-backups"
@@ -311,11 +317,12 @@ defer_phpmyadmin_revocation() (
   cat >"$work/lpanel-phpmyadmin-recovery.service" <<EOF
 [Unit]
 Description=Retry revoking temporary database logins after Lpanel recovery
-After=mariadb.service
+After=$MYSQL_UNIT
 ConditionPathExists=$recovery/agent
 
 [Service]
 Type=oneshot
+EnvironmentFile=$ETC/lpanel.conf
 ExecStart=$recovery/agent recover-phpmyadmin-logins
 TimeoutStartSec=55
 EOF
@@ -1000,7 +1007,7 @@ realize_ftp_bind_policy() {
 }
 
 install_units() (
-  local r="$1" changed="${2:-0}" f name work
+  local r="$1" changed="${2:-0}" f name work unit
   if [[ "$ROLE" == panel ]] && grep -Fxq 'SupplementaryGroups=lpanel-proxy' \
       "$r/packaging/systemd/panel/lpanel-api.service" 2>/dev/null; then
     setup_api_proxy_group || return 1
@@ -1015,8 +1022,14 @@ install_units() (
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
     if retired_panel_unit "$name"; then continue; fi
-    if ! cmp -s -- "$f" "$SYSTEMD_DIR/$name"; then
-      install -m 0644 -- "$f" "$work/next" &&
+    unit="$f"
+    if [[ "$ROLE" == panel && "$MYSQL_UNIT" == mysql.service &&
+          ( "$name" == lpanel-agent.service || "$name" == lpanel-phpmyadmin-cleanup.service ) ]]; then
+      unit="$work/rendered"
+      sed 's/mariadb\.service/mysql.service/g' "$f" >"$unit" || return 1
+    fi
+    if ! cmp -s -- "$unit" "$SYSTEMD_DIR/$name"; then
+      install -m 0644 -- "$unit" "$work/next" &&
         sync -- "$work/next" && mv -fT -- "$work/next" "$SYSTEMD_DIR/$name" || return 1
       changed=1
     fi
@@ -1267,6 +1280,10 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     node_config_files=(release.pub "${node_config_files[@]}")
   fi
   new="$(readlink -f "$new")"
+  if [[ "$ROLE" == panel && "$MYSQL_UNIT" == mysql.service ]]; then
+    grep -Fxq '# lpanel-percona-v1' "$new/scripts/lpanel-activate" ||
+      die "target release does not support the configured Percona Server"
+  fi
   new_ver="$(cat "$new/VERSION")"
   old="$(current_dir)"
   driver="$(dirname -- "$(dirname -- "$(readlink -f -- "$0")")")"

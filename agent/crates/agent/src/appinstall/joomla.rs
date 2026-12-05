@@ -351,7 +351,8 @@ impl Update<'_> {
 
     async fn backup_database(&mut self, name: &str, password: &str) -> Result<(), ResponseError> {
         let options = Zeroizing::new(format!(
-            "[client]\nuser={name}\npassword=\"{password}\"\nprotocol=socket\n"
+            "[client]\nuser={name}\npassword=\"{password}\"\nprotocol=socket\nsocket={}\n",
+            database::SOCKET,
         ));
         self.workspace
             .write_protected(DB_OPTIONS, options.as_bytes(), self.pending.site.owner.gid)
@@ -361,20 +362,22 @@ impl Update<'_> {
             .workspace
             .staging_file("database-dump")
             .map_err(fs_error)?;
+        let (program, flags) = self.ops.mysql_provider.dump_client();
+        let mut argv = vec![program.into(), env_arg("--defaults-file=", &options_path)];
+        argv.extend(flags.iter().copied().map(OsString::from));
+        argv.extend([
+            "--single-transaction".into(),
+            "--skip-lock-tables".into(),
+            "--no-tablespaces".into(),
+            "--routines".into(),
+            "--events".into(),
+            "--hex-blob".into(),
+            "--add-drop-database".into(),
+            "--databases".into(),
+            name.into(),
+        ]);
         self.run(
-            vec![
-                "/usr/bin/mariadb-dump".into(),
-                env_arg("--defaults-file=", &options_path),
-                "--single-transaction".into(),
-                "--skip-lock-tables".into(),
-                "--no-tablespaces".into(),
-                "--routines".into(),
-                "--events".into(),
-                "--hex-blob".into(),
-                "--add-drop-database".into(),
-                "--databases".into(),
-                name.into(),
-            ],
+            argv,
             40,
             Some((output.try_clone().map_err(fs_error)?, DUMP_LIMIT)),
         )
@@ -494,6 +497,10 @@ pub(super) async fn restore_database(
         return Err(update_error("Joomla database backup is empty"));
     }
     let options = workspace.path(DB_OPTIONS).map_err(fs_error)?;
+    let (program, flags) = ops.mysql_provider.client();
+    let mut argv = vec![program.into(), env_arg("--defaults-file=", &options)];
+    argv.extend(flags.iter().copied().map(OsString::from));
+    argv.extend(["--binary-mode".into(), "--skip-reconnect".into()]);
     pending
         .run_recovery_scope(
             ops,
@@ -501,12 +508,7 @@ pub(super) async fn restore_database(
                 workdir: Path::new("/"),
                 home: Path::new("/nonexistent"),
                 owner: pending.site.owner,
-                argv: vec![
-                    "/usr/bin/mariadb".into(),
-                    env_arg("--defaults-file=", &options),
-                    "--binary-mode".into(),
-                    "--skip-reconnect".into(),
-                ],
+                argv,
                 input: None,
                 input_file: Some(dump),
                 output: None,

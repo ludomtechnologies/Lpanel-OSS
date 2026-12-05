@@ -1,8 +1,8 @@
-use std::{future::Future, time::Duration};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, DbIdentity},
+    validate::{self, DbConnectionLimitChange, DbConnectionLimits, DbIdentity},
 };
 use mysql_async::{Conn, Error, OptsBuilder, Value as SqlValue, prelude::Queryable};
 use nix::time::{ClockId, clock_gettime};
@@ -33,11 +33,99 @@ pub(crate) use quota::refresh as refresh_quota;
 #[cfg(test)]
 pub(crate) mod tests;
 
-const SOCKET: &str = "/run/mysqld/mysqld.sock";
+pub(crate) const SOCKET: &str = "/run/mysqld/mysqld.sock";
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_BATCH: usize = 64;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Provider {
+    #[default]
+    MariaDb,
+    Percona,
+}
+
+impl Provider {
+    pub(crate) fn configured() -> Self {
+        std::env::var("LPANEL_MYSQL_PROVIDER")
+            .ok()
+            .and_then(|name| Self::from_name(&name))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "mariadb" => Some(Self::MariaDb),
+            "percona" => Some(Self::Percona),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::MariaDb => "mariadb",
+            Self::Percona => "percona",
+        }
+    }
+
+    pub(crate) const fn service_unit(self) -> &'static str {
+        match self {
+            Self::MariaDb => "mariadb.service",
+            Self::Percona => "mysql.service",
+        }
+    }
+
+    // The caller supplies --no-defaults or --defaults-file before these options.
+    pub(crate) const fn client(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::MariaDb => ("/usr/bin/mariadb", &[]),
+            Self::Percona => ("/usr/bin/mysql", &["--no-login-paths"]),
+        }
+    }
+
+    pub(crate) const fn dump_client(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::MariaDb => ("/usr/bin/mariadb-dump", &[]),
+            Self::Percona => (
+                "/usr/bin/mysqldump",
+                &[
+                    "--no-login-paths",
+                    "--set-gtid-purged=OFF",
+                    "--column-statistics=0",
+                ],
+            ),
+        }
+    }
+
+    const fn logins(self) -> &'static str {
+        match self {
+            Self::MariaDb => "mysql.global_priv",
+            Self::Percona => "mysql.user",
+        }
+    }
+
+    fn regexp(self, value: &str, pattern: &str, negated: bool) -> String {
+        let not = if negated { " NOT" } else { "" };
+        match self {
+            Self::MariaDb => format!("{value}{not} REGEXP '{pattern}'"),
+            // MySQL rejects binary arguments to its regular expression engine.
+            Self::Percona => {
+                format!(
+                    "{not} REGEXP_LIKE(CONVERT({value} USING utf8mb4) COLLATE utf8mb4_bin, '{pattern}', 'c')"
+                )
+            }
+        }
+    }
+
+    fn bounded_select(self) -> &'static str {
+        match self {
+            Self::MariaDb => "SET STATEMENT max_statement_time=0.2 FOR SELECT",
+            Self::Percona => "SELECT /*+ MAX_EXECUTION_TIME(200) */",
+        }
+    }
+}
+
 trait SqlSession {
+    fn provider(&self) -> Provider;
     fn execute(&mut self, sql: &str) -> impl Future<Output = Result<(), Error>> + Send;
     fn predicate(&mut self, sql: &str) -> impl Future<Output = Result<bool, Error>> + Send;
     fn names(
@@ -54,6 +142,10 @@ trait SqlSession {
 }
 
 impl SqlSession for Conn {
+    fn provider(&self) -> Provider {
+        Provider::configured()
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<(), Error> {
         self.query_drop(sql).await
     }
@@ -71,8 +163,7 @@ impl SqlSession for Conn {
         let sizes = result.collect::<u64>().await?;
         let warnings = result.warnings();
         result.drop_result().await?;
-        // Incomplete information_schema metadata can be returned with a warning.
-        Ok(sizes.first().copied().filter(|_| warnings == 0))
+        Ok(verified_table_size(&sizes, warnings))
     }
 
     async fn authenticates(
@@ -138,7 +229,7 @@ enum Request {
     List,
     Reconcile(Names, Option<String>),
     TempUserCreate(Names, String, bool),
-    SetConnectionLimit(u16),
+    SetConnectionLimit(DbConnectionLimitChange),
 }
 
 #[derive(serde::Serialize)]
@@ -165,6 +256,23 @@ impl Names {
     }
 }
 
+pub(crate) fn dispatch_deadline(
+    params: &mut Map<String, Value>,
+    deadline: Instant,
+) -> Result<Instant, ResponseError> {
+    let Some(cutoff) = validate::take_dispatch_deadline(params)? else {
+        return Ok(deadline);
+    };
+    let start = Instant::now();
+    let now = clock_gettime(ClockId::CLOCK_MONOTONIC)
+        .map_err(|_| ResponseError::new(ErrorCode::Internal, "cannot read monotonic clock"))?;
+    let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
+    let remaining = Duration::from_nanos(cutoff)
+        .checked_sub(now)
+        .ok_or_else(timed_out)?;
+    Ok(deadline.min(start + remaining))
+}
+
 pub(crate) async fn dispatch(
     ops: &Operations,
     action: Action,
@@ -175,20 +283,7 @@ pub(crate) async fn dispatch(
     let deadline = if matches!(action, Action::List) {
         deadline
     } else {
-        match validate::take_dispatch_deadline(&mut params)? {
-            Some(cutoff) => {
-                let start = Instant::now();
-                let now = clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|_| {
-                    ResponseError::new(ErrorCode::Internal, "cannot read monotonic clock")
-                })?;
-                let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
-                let remaining = Duration::from_nanos(cutoff)
-                    .checked_sub(now)
-                    .ok_or_else(timed_out)?;
-                deadline.min(start + remaining)
-            }
-            None => deadline,
-        }
+        dispatch_deadline(&mut params, deadline)?
     };
     let passwd = ops.fs.system_path("/etc/passwd");
     let connection_limit = if matches!(action, Action::Create | Action::SetPassword) {
@@ -231,8 +326,7 @@ pub(crate) async fn dispatch(
             Request::TempUserCreate(db.into(), browser.to_owned(), admin)
         }
         Action::SetConnectionLimit => {
-            let (_, limit) = validate::db_connection_limit_params(params, &passwd)?;
-            Request::SetConnectionLimit(limit)
+            Request::SetConnectionLimit(validate::db_connection_limit_params(params, &passwd)?)
         }
     };
     let user = if matches!(request, Request::List) {
@@ -262,22 +356,105 @@ pub(crate) async fn dispatch(
         }
         #[cfg(test)]
         if let Some(session) = &ops.database_session {
-            return run_request(
-                &ops.fs,
-                &mut *session.lock().await,
-                &user,
-                request,
-                deadline,
-            )
-            .await;
+            return run_account_request(&ops, &mut *session.lock().await, &user, request, deadline)
+                .await;
         }
         let mut session = connect_before_deadline(&ops.fs, deadline).await?;
-        run_request(&ops.fs, &mut session, &user, request, deadline).await
+        run_account_request(&ops, &mut session, &user, request, deadline).await
     });
     timeout_at(deadline, worker)
         .await
         .map_err(|_| timed_out())?
         .map_err(|_| ResponseError::new(ErrorCode::Internal, "database operation interrupted"))?
+}
+
+async fn run_account_request(
+    ops: &Operations,
+    session: &mut impl SqlSession,
+    user: &str,
+    request: Request,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let Request::SetConnectionLimit(change) = request else {
+        return run_request(&ops.fs, session, user, request, deadline).await;
+    };
+    recover_pending(&ops.fs, session, user).await?;
+    let mariadb = connection_limits(session, user, deadline).await?;
+    let mut response;
+    let desired: BTreeMap<String, u32> = match &change {
+        DbConnectionLimitChange::Set {
+            limit,
+            capture_previous,
+        } => {
+            response = json!({"user": user, "max_user_connections": limit});
+            if *capture_previous {
+                let postgresql = crate::postgresql::connection_limits(ops, user, deadline).await?;
+                response["previous"] = json!(DbConnectionLimits {
+                    mariadb: mariadb.clone(),
+                    postgresql
+                });
+            }
+            mariadb
+                .keys()
+                .map(|login| (login.clone(), u32::from(*limit)))
+                .collect()
+        }
+        DbConnectionLimitChange::Restore(previous) => {
+            if previous.mariadb.keys().ne(mariadb.keys()) {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "MySQL-compatible logins changed during the plan update",
+                ));
+            }
+            response = json!({"restored": true});
+            previous.mariadb.clone()
+        }
+    };
+    let mut attempted = Vec::new();
+    let result = async {
+        for (login, previous) in &mariadb {
+            check_deadline(deadline)?;
+            let limit = desired.get(login).copied().ok_or_else(invalid_inventory)?;
+            if *previous != limit {
+                attempted.push((login, *previous));
+                set_connection_limit(session, login, limit).await?;
+            }
+        }
+        match change {
+            DbConnectionLimitChange::Set { limit, .. } => {
+                crate::postgresql::apply_connection_limit(ops, user, limit, deadline).await
+            }
+            DbConnectionLimitChange::Restore(previous) => {
+                crate::postgresql::restore_connection_limits(
+                    ops,
+                    user,
+                    &previous.postgresql,
+                    deadline,
+                )
+                .await
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        // An ALTER USER can commit before its reply is lost. Reapply the
+        // exact previous values, including the last attempted login.
+        let mut failed = false;
+        for (login, previous) in attempted.into_iter().rev() {
+            if let Err(error) = set_connection_limit(session, login, previous).await {
+                tracing::error!(user, reason = %error.message, "MySQL connection limit rollback failed");
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(ResponseError::new(
+                ErrorCode::Internal,
+                "Could not restore the previous MySQL connection limits",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(response)
 }
 
 async fn run_request(
@@ -349,10 +526,10 @@ async fn run_request(
         Request::TempUserCreate(db, browser, admin) => {
             temporary::create(fs, session, &db.identity(), &browser, admin, deadline).await
         }
-        Request::SetConnectionLimit(limit) => {
-            reconcile_connection_limit(session, user, limit, deadline).await?;
-            Ok(json!({"user": user, "max_user_connections": limit}))
-        }
+        Request::SetConnectionLimit(_) => Err(ResponseError::new(
+            ErrorCode::Internal,
+            "database connection limit requires an account operation",
+        )),
     }
 }
 
@@ -392,16 +569,42 @@ async fn connect(fs: &FsRoot) -> Result<Conn, ResponseError> {
     let socket = fs.system_path(SOCKET);
     let socket = socket
         .to_str()
-        .ok_or_else(|| ResponseError::new(ErrorCode::Internal, "invalid MariaDB socket path"))?;
+        .ok_or_else(|| ResponseError::new(ErrorCode::Internal, "invalid MySQL socket path"))?;
+    let provider = Provider::configured();
+    let limits = match provider {
+        Provider::MariaDb => "SET SESSION lock_wait_timeout = 5, max_statement_time = 30",
+        Provider::Percona => {
+            "SET SESSION lock_wait_timeout = 5, innodb_lock_wait_timeout = 5, max_execution_time = 30000, information_schema_stats_expiry = 0"
+        }
+    };
     let opts = OptsBuilder::default()
         .socket(Some(socket))
         .user(Some("root"))
-        .init(vec![
-            "SET SESSION lock_wait_timeout = 5, max_statement_time = 30",
-        ]);
-    Conn::new(opts)
+        .init(vec![limits]);
+    let mut conn = Conn::new(opts)
         .await
-        .map_err(|error| sql_error("connect to MariaDB", &error))
+        .map_err(|error| sql_error("connect to the MySQL server", &error))?;
+    if provider == Provider::Percona
+        && !conn
+            .predicate(
+                "SELECT @@version_comment LIKE 'Percona Server%' AND @@GLOBAL.partial_revokes = 0",
+            )
+            .await
+            .map_err(|error| sql_error("verify Percona grant semantics", &error))?
+    {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "Percona Server requires partial_revokes=OFF",
+        ));
+    }
+    Ok(conn)
+}
+
+pub async fn check_mysql(fs: &FsRoot) -> Result<(), ResponseError> {
+    let conn = connect_before_deadline(fs, Instant::now() + Duration::from_secs(10)).await?;
+    conn.disconnect()
+        .await
+        .map_err(|error| sql_error("disconnect from the MySQL server", &error))
 }
 
 pub(crate) fn new_operation_lock() -> Result<String, ResponseError> {
@@ -431,7 +634,7 @@ async fn lock_named_operation(
             "invalid database operation lock",
         ));
     }
-    // MariaDB holds this random lock until the connection finishes, including
+    // The database holds this random lock until the connection finishes, including
     // any in-flight DDL after the agent exits or loses its connection.
     if session
         .predicate(&format!(
@@ -629,7 +832,7 @@ async fn create_database_with_owner(
             && is_paired(session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
-            set_connection_limit(session, db.db_user, limit).await?;
+            set_connection_limit(session, db.db_user, limit.into()).await?;
             return Ok(());
         }
         return Err(ResponseError::new(
@@ -702,7 +905,7 @@ async fn create_database_with_owner(
 
     let result = async {
         check_deadline(deadline).map_err(|error| (error, true))?;
-        // MariaDB treats underscores in database-level grants as wildcards.
+        // Database-level grants interpret unescaped underscores as wildcards.
         let grant_name = exact_grant_name(db);
         session
             .execute(&format!(
@@ -861,15 +1064,15 @@ async fn set_password_with_limit(
     }
     check_deadline(deadline)?;
     if let Some(limit) = limit {
-        set_connection_limit(session, db.db_user, limit).await?;
+        set_connection_limit(session, db.db_user, limit.into()).await?;
         check_deadline(deadline)?;
     }
     let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
-    let sql = Zeroizing::new(format!(
-        "SET PASSWORD FOR {} = PASSWORD({})",
-        local_user(db.db_user),
-        password.as_str(),
-    ));
+    let user = local_user(db.db_user);
+    let sql = Zeroizing::new(match session.provider() {
+        Provider::MariaDb => format!("SET PASSWORD FOR {user} = PASSWORD({})", password.as_str()),
+        Provider::Percona => format!("ALTER USER {user} IDENTIFIED BY {}", password.as_str()),
+    });
     session
         .execute(&sql)
         .await
@@ -879,7 +1082,7 @@ async fn set_password_with_limit(
 async fn set_connection_limit(
     session: &mut impl SqlSession,
     login: &str,
-    limit: u16,
+    limit: u32,
 ) -> Result<(), ResponseError> {
     session
         .execute(&format!(
@@ -890,26 +1093,33 @@ async fn set_connection_limit(
         .map_err(|error| sql_error("set database user connection limit", &error))
 }
 
-async fn reconcile_connection_limit(
+async fn connection_limits(
     session: &mut impl SqlSession,
     user: &str,
-    limit: u16,
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<BTreeMap<String, u32>, ResponseError> {
     check_deadline(deadline)?;
-    let managed = managed_name("User", user);
+    let provider = session.provider();
+    let managed = managed_name(provider, "User", user);
+    let logins = provider.logins();
+    let limit = match provider {
+        Provider::MariaDb => "COALESCE(JSON_VALUE(Priv, '$.max_user_connections'), 0)",
+        Provider::Percona => "max_user_connections",
+    };
     let rows = session
         .names(&format!(
-            "SELECT 'login', User FROM mysql.global_priv WHERE Host = 'localhost' AND {managed}"
+            "SELECT CAST({limit} AS CHAR), User
+             FROM {logins} WHERE Host = 'localhost' AND {managed} ORDER BY User"
         ))
         .await
         .map_err(|error| sql_error("inspect account database logins", &error))?;
-    for (_, login) in rows {
-        check_deadline(deadline)?;
-        validate::db_identifier(user, &login).map_err(|_| invalid_inventory())?;
-        set_connection_limit(session, &login, limit).await?;
-    }
-    Ok(())
+    rows.into_iter()
+        .map(|(limit, login)| {
+            validate::db_identifier(user, &login).map_err(|_| invalid_inventory())?;
+            let limit = limit.parse().map_err(|_| invalid_inventory())?;
+            Ok((login, limit))
+        })
+        .collect()
 }
 
 fn namespace(column: &str, user: &str) -> String {
@@ -920,7 +1130,10 @@ fn namespace(column: &str, user: &str) -> String {
     )
 }
 
-fn permanent_login_namespace(user: &str) -> String {
+fn permanent_login_namespace(provider: Provider, user: &str) -> String {
+    if provider == Provider::Percona {
+        return namespace("User", user);
+    }
     // A temporary login starts with pma_ regardless of the account that owns its schema.
     format!(
         "({} AND NOT ({}))",
@@ -929,11 +1142,11 @@ fn permanent_login_namespace(user: &str) -> String {
     )
 }
 
-fn namespace_grants_filter(user: &str) -> String {
+fn namespace_grants_filter(provider: Provider, user: &str) -> String {
     format!(
         "{} OR {} OR LEFT(BINARY Db, {}) = CONCAT('{user}', X'5c5f')",
         namespace("Db", user),
-        permanent_login_namespace(user),
+        permanent_login_namespace(provider, user),
         user.len() + 2,
     )
 }
@@ -967,13 +1180,15 @@ async fn check_namespace_with_session(
     session: &mut impl SqlSession,
     user: &str,
 ) -> Result<(), ResponseError> {
+    let provider = session.provider();
+    let logins = provider.logins();
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE {})
-         OR EXISTS(SELECT 1 FROM mysql.global_priv WHERE {})
+         OR EXISTS(SELECT 1 FROM {logins} WHERE {})
          OR EXISTS(SELECT 1 FROM mysql.db WHERE {})",
         namespace("SCHEMA_NAME", user),
-        permanent_login_namespace(user),
-        namespace_grants_filter(user),
+        permanent_login_namespace(provider, user),
+        namespace_grants_filter(provider, user),
     );
     if session
         .predicate(&sql)
@@ -992,11 +1207,13 @@ async fn list_databases(
     session: &mut impl SqlSession,
     user: &str,
 ) -> Result<Vec<Names>, ResponseError> {
+    let provider = session.provider();
+    let logins = provider.logins();
     let sql = format!(
         "SELECT s.SCHEMA_NAME, g.User
          FROM information_schema.SCHEMATA AS s
          JOIN mysql.db AS g ON BINARY g.Db = BINARY REPLACE(s.SCHEMA_NAME, '_', X'5c5f')
-         JOIN mysql.global_priv AS p ON BINARY p.User = BINARY g.User AND p.Host = g.Host
+         JOIN {logins} AS p ON BINARY p.User = BINARY g.User AND p.Host = g.Host
          WHERE g.Host = 'localhost' AND {} AND {}
          AND NOT EXISTS (
              SELECT 1 FROM mysql.db AS other
@@ -1009,7 +1226,11 @@ async fn list_databases(
          ORDER BY BINARY s.SCHEMA_NAME, BINARY g.User",
         namespace("s.SCHEMA_NAME", user),
         namespace("g.User", user),
-        temporary::schema_login_filter("other.", "LEFT(SHA2(BINARY s.SCHEMA_NAME, 256), 32)"),
+        temporary::schema_login_filter(
+            provider,
+            "other.",
+            "LEFT(SHA2(BINARY s.SCHEMA_NAME, 256), 32)"
+        ),
     );
     let rows = session
         .names(&sql)
@@ -1073,18 +1294,20 @@ async fn revoke_with_session(
     {
         lock_operation(session, pending.lock()).await?;
     }
-    let managed = managed_name("User", user);
+    let provider = session.provider();
+    let managed = managed_name(provider, "User", user);
+    let logins = provider.logins();
     let prefix = format!("{user}_");
     loop {
         if let Some(name) = &after {
             validate::db_identifier(user, name).map_err(|_| invalid_inventory())?;
         }
         let cursor = after.as_deref().unwrap_or(&prefix);
-        // global_priv has a binary User collation and a primary key on
+        // Both grant tables have a binary User collation and a primary key on
         // (Host, User). The backtick is immediately after '_' in that order.
         let rows = session
             .names(&format!(
-                "SELECT 'login', User FROM mysql.global_priv
+                "SELECT 'login', User FROM {logins}
                  WHERE Host = 'localhost' AND User > '{cursor}' AND User < '{user}`' AND {managed}
                  ORDER BY User LIMIT {CLEANUP_BATCH}",
             ))
@@ -1146,13 +1369,15 @@ async fn cleanup_with_session(
     }
     Pending::sync_directory(fs)?;
 
+    let provider = session.provider();
+    let logins = provider.logins();
     let sql = format!(
-        "SELECT 'login' AS kind, User AS name FROM mysql.global_priv WHERE Host = 'localhost' AND {}
+        "SELECT 'login' AS kind, User AS name FROM {logins} WHERE Host = 'localhost' AND {}
          UNION ALL
          SELECT 'schema', SCHEMA_NAME FROM information_schema.SCHEMATA WHERE {}
          ORDER BY kind, name LIMIT {CLEANUP_BATCH}",
-        managed_name("User", user),
-        managed_name("SCHEMA_NAME", user),
+        managed_name(provider, "User", user),
+        managed_name(provider, "SCHEMA_NAME", user),
     );
     loop {
         check_deadline(deadline)?;
@@ -1162,7 +1387,7 @@ async fn cleanup_with_session(
             .map_err(|error| sql_error("inspect account databases and users", &error))?;
         if rows.is_empty() {
             check_deadline(deadline)?;
-            if has_grant(session, &namespace_grants_filter(user)).await? {
+            if has_grant(session, &namespace_grants_filter(provider, user)).await? {
                 return Err(ResponseError::new(
                     ErrorCode::Conflict,
                     "account database namespace still has grants that require administrator review",
@@ -1191,13 +1416,23 @@ async fn cleanup_with_session(
     }
 }
 
-fn managed_name(column: &str, user: &str) -> String {
+fn verified_table_size(sizes: &[u64], warnings: u16) -> Option<u64> {
+    // Incomplete information_schema metadata can be returned with a warning.
+    sizes.first().copied().filter(|_| warnings == 0)
+}
+
+fn managed_name(provider: Provider, column: &str, user: &str) -> String {
     let suffix_start = user.len() + 2;
     let max_length = user.len() + 17;
     format!(
         "{} AND OCTET_LENGTH({column}) BETWEEN {suffix_start} AND {max_length}
-         AND SUBSTRING(BINARY {column}, {suffix_start}) NOT REGEXP '[^a-z0-9]'",
+         AND {}",
         namespace(column, user),
+        provider.regexp(
+            &format!("SUBSTRING(BINARY {column}, {suffix_start})"),
+            "[^a-z0-9]",
+            true
+        ),
     )
 }
 
@@ -1228,9 +1463,10 @@ async fn login_exists(
     session: &mut impl SqlSession,
     db: &DbIdentity<'_>,
 ) -> Result<bool, ResponseError> {
+    let logins = session.provider().logins();
     session
         .predicate(&format!(
-            "SELECT EXISTS(SELECT 1 FROM mysql.global_priv WHERE {})",
+            "SELECT EXISTS(SELECT 1 FROM {logins} WHERE {})",
             local_grantee(db),
         ))
         .await
@@ -1258,7 +1494,7 @@ async fn check_effective_grants(
          AND NOT ({}) AND NOT ({})",
         db.name,
         local_grantee(db),
-        temporary::schema_grant_filter(db),
+        temporary::schema_grant_filter(session.provider(), db),
     );
     if has_grant(session, &condition).await? {
         return Err(ResponseError::new(
@@ -1300,7 +1536,7 @@ async fn is_paired(
             session,
             &format!(
                 "{related} AND NOT {matching} AND NOT ({})",
-                temporary::schema_grant_filter(db),
+                temporary::schema_grant_filter(session.provider(), db),
             ),
         )
         .await?)
@@ -1339,6 +1575,24 @@ async fn drain_sessions(session: &mut impl SqlSession, user: &str) -> Result<(),
 }
 
 async fn kill_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
+    if session.provider() == Provider::Percona {
+        let condition = local_session_filter(Provider::Percona, user);
+        let ids = session
+            .names(&format!(
+                "SELECT CAST(ID AS CHAR), '' FROM information_schema.PROCESSLIST WHERE {condition}"
+            ))
+            .await
+            .map_err(|error| sql_error("inspect database user sessions", &error))?;
+        for (id, _) in ids {
+            let id: u64 = id.parse().map_err(|_| invalid_inventory())?;
+            if let Err(error) = session.execute(&format!("KILL CONNECTION {id}")).await
+                && server_code(&error) != Some(1094)
+            {
+                return Err(sql_error("disconnect database user", &error));
+            }
+        }
+        return Ok(());
+    }
     session
         .execute(&format!("KILL USER {}", local_user(user)))
         .await
@@ -1347,12 +1601,23 @@ async fn kill_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), 
 
 async fn has_sessions(session: &mut impl SqlSession, user: &str) -> Result<bool, ResponseError> {
     // Ignore new authentication attempts that the account lock will reject.
+    let condition = local_session_filter(session.provider(), user);
     session
         .predicate(&format!(
-            "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = '{user}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')",
+            "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE {condition})",
         ))
         .await
         .map_err(|error| sql_error("inspect database user sessions", &error))
+}
+
+fn local_session_filter(provider: Provider, user: &str) -> String {
+    let loopback = match provider {
+        Provider::MariaDb => "",
+        Provider::Percona => " OR HOST LIKE '127.0.0.1:%' OR HOST LIKE '::1:%'",
+    };
+    format!(
+        "BINARY USER = '{user}' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%'{loopback}) AND COMMAND <> 'Connect'"
+    )
 }
 
 async fn wait_for_sessions(session: &mut impl SqlSession, user: &str) -> Result<(), ResponseError> {
@@ -1387,7 +1652,7 @@ fn server_code(error: &Error) -> Option<u16> {
 
 fn sql_error(operation: &str, error: &Error) -> ResponseError {
     // Server errors can echo the password-bearing statement.
-    tracing::warn!(operation, code = ?server_code(error), "MariaDB operation failed");
+    tracing::warn!(operation, code = ?server_code(error), "MySQL operation failed");
     ResponseError::new(ErrorCode::CommandFailed, format!("could not {operation}"))
 }
 

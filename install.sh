@@ -8,7 +8,7 @@
 #   sudo bash install.sh --role panel --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
 #        --admin-domain admin.example.com --panel-domain panel.example.com \
 #        --mail-host mail.example.com --landing-domain example.com \
-#        [--web-stack fpm|ols] [--admin-email you@example.com] [--channel stable] [--yes]
+#        [--web-stack fpm|ols] [--mysql-provider mariadb|percona] [--admin-email you@example.com] [--channel stable] [--yes]
 #
 # AUTHOR install (only the Lpanel author): panel + the account/licensing portal on this server.
 #   LPANEL_ACCOUNT_GITHUB_TOKEN=github_pat_xxx sudo -E bash install.sh --with-account-portal \
@@ -68,6 +68,8 @@ Panel server options:
   --account-url URL         Account/licensing portal (default: $LPANEL_ACCOUNT_URL_DEFAULT)
   --web-stack fpm|ols       PHP web server for hosted sites: fpm = nginx + PHP-FPM (default),
                             ols = OpenLiteSpeed (.htaccess support, LSCache) behind nginx
+  --mysql-provider mariadb|percona
+                            MySQL-compatible server for a fresh panel (default: mariadb)
   --admin-domain DOMAIN     Admin panel domain, for you and your staff (e.g. admin.example.com)
   --panel-domain DOMAIN     Client panel domain, where your hosting clients log in (e.g. panel.example.com)
   --mail-host HOST          Mail server host for SMTP (e.g. mail.example.com)
@@ -127,6 +129,7 @@ PANEL_URL=""; JOIN_TOKEN=""; NODE_NAME=""; NODE_NETWORK=""; NODE_ADDRESS=""; NOD
 NODE_BIND_ADDRESS=""
 PANEL_IP=""; INSECURE_TLS=0
 LICENSE_KEY=""; ACCOUNT_URL="$LPANEL_ACCOUNT_URL_DEFAULT"; WEB_STACK=""; SERVER_TYPES=""
+MYSQL_PROVIDER=""
 ADMIN_DOMAIN=""; WITH_ACCOUNT=0; ACCOUNT_DOMAIN=""; SIGNING_KEY_FILE=""; AUTHOR_EMAIL=""
 ACCOUNT_REPO="ludomtechnologies/Lpanel-Account"; ACCOUNT_GH_TOKEN="${LPANEL_ACCOUNT_GITHUB_TOKEN:-}"
 ACCOUNT_SRC=/opt/lpanel-account/src; ACCOUNT_ETC=/etc/lpanel-account
@@ -147,6 +150,9 @@ while [[ $# -gt 0 ]]; do
     --license-key)    LICENSE_KEY="${2:-}"; shift 2 ;;
     --account-url)    ACCOUNT_URL="${2:-}"; shift 2 ;;
     --web-stack)      WEB_STACK="${2:-}"; shift 2 ;;
+    --mysql-provider)
+      [[ "${2:-}" == mariadb || "${2:-}" == percona ]] || die "--mysql-provider must be 'mariadb' or 'percona'"
+      MYSQL_PROVIDER="$2"; shift 2 ;;
     --server-types)   SERVER_TYPES="${2:-}"; shift 2 ;;
     --panel-url)      PANEL_URL="${2:-}"; shift 2 ;;
     --join-token)     die "use --join-token-stdin to keep the token out of process arguments" ;;
@@ -788,6 +794,7 @@ print_summary_and_confirm() {
     printf '  PHP web server       nginx + PHP-FPM\n'
   fi
   printf '  Server IP            %s   OS %s %s (%s)\n' "$PUBLIC_IP" "$OS_ID" "$OS_VER" "$ARCH"
+  printf '  MySQL provider       %s\n' "$MYSQL_PROVIDER"
   if [[ -n "$LOCAL_RELEASE" ]]; then
     printf '  Release tarball      %s\n' "$LOCAL_RELEASE"
   fi
@@ -815,22 +822,586 @@ print_summary_and_confirm() {
 # ---------------------------------------------------------------------------
 # Packages
 # ---------------------------------------------------------------------------
+database_package_present() {
+  local state
+  state="$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" || return 1
+  [[ -n "$state" && "$state" != not-installed && "$state" != config-files ]]
+}
+
+check_mysql_provider() {
+  local package stamp="$ETC/mysql-provider"
+  if [[ -e "$stamp" || -L "$stamp" ]]; then
+    [[ -f "$stamp" && ! -L "$stamp" && -O "$stamp" && "$(cat "$stamp")" == "$MYSQL_PROVIDER" ]] ||
+      die "the MySQL provider was already selected on this server; use the original provider"
+  elif [[ "$MYSQL_PROVIDER" == percona ]]; then
+    if [[ -e /var/lib/mysql || -L /var/lib/mysql ]]; then
+      local contents
+      [[ -d /var/lib/mysql && ! -L /var/lib/mysql ]] &&
+        contents="$(ls -A /var/lib/mysql)" && [[ -z "$contents" ]] ||
+        die "Percona requires a fresh MySQL data directory"
+    fi
+    systemctl is-active --quiet mysql.service && die "a MySQL service is already active"
+  fi
+  local conflicting=(mysql-server mysql-server-8.0 mysql-server-8.4 mysql-community-server)
+  if [[ "$MYSQL_PROVIDER" == percona ]]; then
+    conflicting+=(mariadb-server mariadb-server-core)
+    if [[ ! -f "$stamp" ]]; then conflicting+=(percona-server-server percona-server-server-core); fi
+  else
+    conflicting+=(percona-server-server)
+  fi
+  for package in "${conflicting[@]}"; do
+    if database_package_present "$package"; then
+      die "found $package; the installer does not replace existing MySQL providers"
+    fi
+  done
+}
+
+install_mysql_setting() {
+  local source="$1" target="$2"
+  if [[ -e "$target" || -L "$target" ]]; then
+    if [[ ! -f "$target" || -L "$target" || ! -O "$target" ]] || ! cmp -s -- "$source" "$target"; then
+      warn "existing MySQL provisioning file differs: $target"
+      return 1
+    fi
+  else
+    atomic_install "$source" "$target" "$3"
+  fi
+}
+
+configure_percona_repository() {
+  local key="$RELEASE_DIR/packaging/percona-archive-keyring.asc" suite
+  case "$OS_ID:$OS_VER" in
+    debian:12) suite=bookworm ;;
+    debian:13) suite=trixie ;;
+    ubuntu:24.04) suite=noble ;;
+    ubuntu:26.04) suite=resolute ;;
+    *) die "Percona packages are unavailable for this OS" ;;
+  esac
+  local dir
+  for dir in /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d; do
+    [[ -d "$dir" ]] || install -d -m 0755 "$dir" || return 1
+  done
+  install_mysql_setting "$key" /etc/apt/keyrings/lpanel-percona.asc 0644 || return 1
+  # The server package depends on percona-telemetry-agent, which has a separate
+  # signed repository. The installer disables telemetry during package setup.
+  local repo
+  for repo in ps-84-lts telemetry; do
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/lpanel-percona.asc] https://repo.percona.com/%s/apt %s main\n' \
+      "$ARCH" "$repo" "$suite"
+  done >"$work/source" || return 1
+  cat >"$work/preferences" <<'EOF' || return 1
+Package: percona-server-* libperconaserverclient* percona-telemetry-agent
+Pin: origin repo.percona.com
+Pin-Priority: 500
+
+Package: *
+Pin: origin repo.percona.com
+Pin-Priority: -1
+EOF
+  install_mysql_setting "$work/preferences" /etc/apt/preferences.d/lpanel-percona 0644 || return 1
+  install_mysql_setting "$work/source" /etc/apt/sources.list.d/lpanel-percona.list 0644
+}
+
+prepare_percona() {
+  cat >"$work/config" <<'EOF' || return 1
+[mysqld]
+skip-networking = ON
+socket = /run/mysqld/mysqld.sock
+mysqlx = OFF
+local-infile = OFF
+partial-revokes = OFF
+percona-telemetry-disable = ON
+skip-log-bin
+EOF
+  [[ -d "${mysql_config%/*}" ]] || install -d -m 0755 "${mysql_config%/*}" || return 1
+  install_mysql_setting "$work/config" "$mysql_config" 0644
+}
+
+validate_percona_config() {
+  awk -v directory="${mysql_config%/*}" '
+    $1 == "!includedir" && ($2 == directory || $2 == directory "/") { included = 1 }
+    END { exit !included }
+  ' /etc/mysql/my.cnf ||
+    die "Percona my.cnf does not include the Lpanel drop-in directory"
+  # Use the same option file and arguments for the checks and the service.
+  # Exclude ambient MYSQLD_OPTS, home option files and persisted overrides.
+  local args=(--defaults-file=/etc/mysql/my.cnf --defaults-group-suffix=
+    --persisted-globals-load=OFF --mysqlx=OFF)
+  local mysqld=/usr/sbin/mysqld
+  runuser -u mysql -- "$mysqld" "${args[@]}" --validate-config >>"$LOG/install.log" 2>&1
+  runuser -u mysql -- "$mysqld" "${args[@]}" --verbose --help >"$work/effective" 2>>"$LOG/install.log"
+  awk '
+    /^Variables \(--variable-name=value\)$/ { values = 1 }
+    !values { next }
+    $1 == "skip-networking" { network++; if (NF != 2 || $2 != "TRUE") invalid = 1 }
+    $1 == "admin-address" { admin++; if ($0 !~ /^admin-address[[:space:]]+\(No default value\)$/) invalid = 1 }
+    $1 == "socket" { socket++; if (NF != 2 || $2 !~ /^(\/var)?\/run\/mysqld\/mysqld\.sock$/) invalid = 1 }
+    $1 == "datadir" { datadir++; if (NF != 2 || $2 !~ /^\/var\/lib\/mysql\/?$/) invalid = 1 }
+    END { exit (invalid || network != 1 || admin != 1 || socket != 1 || datadir != 1) }
+  ' "$work/effective" || die "Percona effective configuration does not match the local database settings"
+
+  # Package setup already initialized the database inside the private network.
+  # Start only the validated command, without the vendor pre-start bootstrap.
+  {
+    printf '[Service]\nExecStartPre=\nExecStart=\nExecStart=%s' "$mysqld"
+    printf ' %s' "${args[@]}"
+    printf '\n'
+  } >"$work/startup"
+}
+
+database_files() {
+  # Snapshot only provider-owned entries. Never follow config or unit symlinks.
+  python3 -I - "$@" <<'PY'
+import filecmp
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+action, snapshot, kind, *paths = sys.argv[1:]
+snapshot = Path(snapshot)
+paths = list(map(Path, paths))
+
+def walk_error(error):
+    raise error
+
+def unit_paths():
+    persistent, runtime, etc = paths
+    names = {"mysql.service", "mysqld.service", "mariadb.service", "percona-telemetry-agent.service"}
+    for root in (persistent, runtime, *etc.glob("rc[0-6S].d")):
+        if not root.is_dir():
+            continue
+        for directory, dirs, files in os.walk(root, onerror=walk_error):
+            for name in dirs + files:
+                path = Path(directory, name)
+                if path.is_symlink() and (
+                    name in names or Path(os.readlink(path)).name in names
+                    or re.fullmatch(r"[SK][0-9]{2}(mysql|mysqld|mariadb|percona-telemetry-agent)", name)
+                ):
+                    yield path
+
+def exists(path):
+    return path.exists() or path.is_symlink()
+
+def same(left, right):
+    if not exists(left) or not exists(right):
+        return not exists(left) and not exists(right)
+    first, second = left.lstat(), right.lstat()
+    if (first.st_mode, first.st_uid, first.st_gid) != (second.st_mode, second.st_uid, second.st_gid):
+        return False
+    if left.is_symlink():
+        return os.readlink(left) == os.readlink(right)
+    if left.is_dir():
+        names = {child.name for child in left.iterdir()}
+        return names == {child.name for child in right.iterdir()} and all(
+            same(left / name, right / name) for name in names
+        )
+    if not stat.S_ISREG(first.st_mode):
+        raise ValueError(f"unexpected database configuration entry: {left}")
+    return first.st_mtime_ns == second.st_mtime_ns and filecmp.cmp(left, right, shallow=False)
+
+def copy(source, dest):
+    subprocess.run(["cp", "-aT", "--", source, dest], check=True)
+
+def remove(path):
+    subprocess.run(["rm", "-rf", "--one-file-system", "--", path], check=True)
+
+def restore(source, dest):
+    if same(source, dest):
+        return
+    if not exists(source):
+        remove(dest)
+    elif source.is_dir() and not source.is_symlink():
+        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+            remove(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        for child in dest.iterdir():
+            if not exists(source / child.name):
+                remove(child)
+        for child in source.iterdir():
+            restore(child, dest / child.name)
+        owner = source.stat()
+        os.chown(dest, owner.st_uid, owner.st_gid)
+        shutil.copystat(source, dest)
+    else:
+        if dest.is_dir() and not dest.is_symlink():
+            remove(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".lpanel-", dir=dest.parent) as temporary:
+            staged = Path(temporary, "entry")
+            copy(source, staged)
+            if not staged.is_symlink():
+                with staged.open("rb") as file:
+                    os.fsync(file.fileno())
+            os.replace(staged, dest)
+    parent = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+if kind == "units":
+    entries = set(unit_paths())
+    parents = {
+        root: sorted(str(path) for path in root.iterdir() if path.is_dir() and not path.is_symlink())
+        for root in paths[:2] if root.is_dir()
+    }
+    parents.update({paths[2]: sorted(str(path) for path in paths[2].glob("rc[0-6S].d"))})
+else:
+    entries = set(paths)
+    parents = {}
+
+if action == "save":
+    manifest = {}
+    missing_dirs = set()
+    for index, path in enumerate(sorted(entries)):
+        filename = str(index)
+        manifest[str(path)] = filename
+        if exists(path):
+            copy(path, snapshot / filename)
+        for parent in path.parents:
+            if parent.is_dir():
+                break
+            missing_dirs.add(str(parent))
+    (snapshot / "files.json").write_text(json.dumps([manifest, sorted(missing_dirs),
+                                                      {str(k): v for k, v in parents.items()}]))
+else:
+    manifest, missing_dirs, previous_parents = json.loads((snapshot / "files.json").read_text())
+    new_entries = entries - {Path(name) for name in manifest}
+    changed = new_entries or any(Path(name).is_dir() for name in missing_dirs) or any(
+        not same(Path(name), snapshot / filename) for name, filename in manifest.items()
+    )
+    if action == "changed":
+        sys.exit(0 if changed else 3)
+    for entry in new_entries:
+        entry.unlink()
+    for name, filename in manifest.items():
+        restore(snapshot / filename, Path(name))
+    if kind == "units":
+        for root, current_dirs in parents.items():
+            for name in set(current_dirs) - set(previous_parents.get(str(root), [])):
+                if not any(Path(name).iterdir()):
+                    Path(name).rmdir()
+    for name in sorted(missing_dirs, key=len, reverse=True):
+        path = Path(name)
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+PY
+}
+
+database_packages() {
+  dpkg-query -W -f='${binary:Package}\t${db:Status-Status}\n' |
+    awk -F '\t' '
+      $2 == "not-installed" { next }
+      /^percona-server-server[[:space:]:]/ { print "1", $0; next }
+      /^percona-server-client[[:space:]:]/ { print "2", $0; next }
+      /^percona-server-common[[:space:]:]/ { print "5", $0; next }
+      /^percona-server-/ { print "3", $0; next }
+      /^(libperconaserverclient|percona-telemetry-agent[[:space:]:]|mysql-common[[:space:]:])/ { print "4", $0 }
+    ' | sort | cut -d' ' -f2-
+}
+
+restore_database_packages() {
+  local before="$1" package state previous action
+  database_packages >"$work/package-rollback" || return 1
+  # Restore package selections in dependency order. Keep downloaded archives
+  # and shared distribution dependencies for a retry.
+  while IFS=$'\t' read -r package state; do
+    previous="$(awk -F '\t' -v package="$package" '$1 == package { print $2 }' "$before")"
+    case "$previous:$state" in
+      :*) action=--purge ;;
+      config-files:config-files) continue ;;
+      config-files:*) action=--remove ;;
+      *) continue ;;
+    esac
+    if [[ "$action" == --purge && "${package%%:*}" == percona-server-server ]]; then
+      # Restore the saved bootstrap paths ourselves, including an empty data mount.
+      printf 'percona-server-server percona-server-server/remove-data-dir boolean false\n' |
+        debconf-set-selections >>"$LOG/install.log" 2>&1 || return 1
+    fi
+    dpkg --force-remove-reinstreq "$action" -- "$package" >>"$LOG/install.log" 2>&1 || return 1
+  done <"$work/package-rollback"
+}
+
+database_activity() {
+  local unit state
+  for unit in mysql.service mariadb.service percona-telemetry-agent.service; do
+    state="$(systemctl show --property=ActiveState --value "$unit")" || return 1
+    case "$state" in
+      inactive|active) ;;
+      *) return 1 ;;
+    esac
+    printf '%s %s\n' "$unit" "$state"
+  done
+}
+
+restore_database_activity() {
+  local unit state current
+  while read -r unit state; do
+    current="$(systemctl show --property=ActiveState --value "$unit")" || return 1
+    [[ "$current" != "$state" ]] || continue
+    if [[ "$state" == active ]]; then
+      systemctl start "$unit" || return 1
+    else
+      systemctl stop "$unit" || return 1
+      # A start can fail without a running process but leave a failed unit.
+      if [[ "$(systemctl show --property=ActiveState --value "$unit")" == failed ]]; then
+        systemctl reset-failed "$unit" || return 1
+      fi
+    fi
+    [[ "$(systemctl show --property=ActiveState --value "$unit")" == "$state" ]] || return 1
+  done <"$1/activity"
+}
+
+database_checkpoint() {
+  local action="$1" kind="$2" snapshot="$3" status=0
+  local paths=()
+  case "$kind" in
+    repository) paths=(/etc/apt/keyrings/lpanel-percona.asc /etc/apt/preferences.d/lpanel-percona
+      /etc/apt/sources.list.d/lpanel-percona.list) ;;
+    config) paths=(/etc/mysql) ;;
+    startup) paths=("${mysql_startup%/*}") ;;
+    policy) paths=("$database_policy") ;;
+    stamp) paths=("$ETC/mysql-provider") ;;
+    units) paths=(/etc/systemd/system /run/systemd/system /etc) ;;
+    packages) paths=(/etc/mysql /etc/alternatives/my.cnf /var/lib/dpkg/alternatives/my.cnf
+      /etc/init.d/mysql /etc/init/mysql.conf /etc/default/mysql /var/lib/mysql /var/lib/mysql-files
+      /var/lib/mysql-keyring /var/log/mysql /run/mysqld
+      /etc/apparmor.d/usr.sbin.mysqld /etc/apparmor.d/usr.sbin.mysqld.in2 /etc/apparmor.d/old_apparmor
+      /etc/apparmor.d/local/usr.sbin.mysqld /etc/apparmor.d/local/usr.sbin.mysqld.in) ;;
+  esac
+  case "$action:$kind" in
+    save:activity) database_activity >"$snapshot/activity"; return ;;
+    changed:activity)
+      # Include transient/failed states when observing a partial start.
+      local unit state current
+      while read -r unit state; do
+        current="$(systemctl show --property=ActiveState --value "$unit")" || return 1
+        [[ "$current" == "$state" ]] || return 0
+      done <"$snapshot/activity"
+      return 3 ;;
+    restore:activity) restore_database_activity "$snapshot"; return ;;
+    save:packages)
+      database_packages >"$snapshot/packages" || return 1
+      mkdir -- "$snapshot/units" "$snapshot/config" || return 1
+      database_activity >"$snapshot/activity" || return 1
+      database_files save "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc &&
+        database_files save "$snapshot/config" files "${paths[@]}"
+      return ;;
+    changed:packages)
+      database_packages >"$work/packages-now" || return 1
+      cmp -s "$work/packages-now" "$snapshot/packages" || return 0
+      database_checkpoint changed activity "$snapshot" || status=$?
+      [[ "$status" == 3 ]] || return "$status"
+      status=0
+      database_files changed "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc || status=$?
+      [[ "$status" == 3 ]] || return "$status"
+      database_files changed "$snapshot/config" files "${paths[@]}"
+      return ;;
+    restore:packages)
+      restore_database_activity "$snapshot" || return 1
+      restore_database_packages "$snapshot/packages" || return 1
+      database_files restore "$snapshot/config" files "${paths[@]}" || return 1
+      database_files restore "$snapshot/units" units /etc/systemd/system /run/systemd/system /etc &&
+        systemctl daemon-reload
+      return ;;
+  esac
+  database_files "$action" "$snapshot" "$kind" "${paths[@]}" || return "$?"
+  if [[ "$action:$kind" == restore:units || "$action:$kind" == restore:startup ]]; then
+    systemctl daemon-reload
+  fi
+}
+
+record_database_step() {
+  local status=0
+  [[ -n "$pending_snapshot" ]] || return 0
+  database_checkpoint changed "$pending_kind" "$pending_snapshot" || status=$?
+  case "$status" in
+    0) undo_kinds+=("$pending_kind"); undo_paths+=("$pending_snapshot") ;;
+    3) ;;
+    *) return 1 ;;
+  esac
+  pending_snapshot=
+}
+
+database_step() {
+  local kind="$1" snapshot status=0
+  shift
+  snapshot="$work/initial-$kind"
+  if [[ -n "${used_checkpoint[$kind]:-}" || "$kind" == config || "$kind" == packages ]]; then
+    snapshot="$work/step-$((++step_number))"
+    mkdir -- "$snapshot"
+    database_checkpoint save "$kind" "$snapshot"
+  fi
+  used_checkpoint[$kind]=1
+  pending_kind="$kind"
+  pending_snapshot="$snapshot"
+  "$@" || status=$?
+  record_database_step
+  return "$status"
+}
+
+finish_database_install() {
+  local status="$1" n rollback_failed=0
+  trap - EXIT ERR
+  trap '' HUP INT TERM
+  if [[ "$committed" == 0 ]]; then
+    record_database_step || rollback_failed=1
+    for ((n=${#undo_kinds[@]} - 1; rollback_failed == 0 && n >= 0; n--)); do
+      # Do not unwind safety guards or restore data if an earlier undo could
+      # not stop the service or restore its prerequisites.
+      database_checkpoint restore "${undo_kinds[n]}" "${undo_paths[n]}" || rollback_failed=1
+    done
+    [[ "$rollback_failed" == 0 ]] ||
+      die "Percona configuration rollback incomplete; inspect $work and $LOG/install.log"
+  fi
+  rm -rf -- "$work"
+  exit "$status"
+}
+
+install_percona() (
+  local work mysql_state telemetry_state fragment kind
+  local committed=0 step_number=0 pending_snapshot='' pending_kind=''
+  local undo_kinds=() undo_paths=()
+  local -A used_checkpoint=()
+  local mysql_config=/etc/mysql/mysql.conf.d/zz-lpanel.cnf
+  local mysql_startup=/etc/systemd/system/mysql.service.d/lpanel.conf
+  local database_policy=/usr/sbin/policy-rc.d
+  local stamp="$ETC/mysql-provider"
+  work="$(mktemp -d)"
+  trap 'finish_database_install "$?"' EXIT
+  trap 'exit 1' HUP INT TERM
+  # The whole baseline is captured before changing repositories, files or units.
+  local checkpoints=(repository policy config startup stamp units activity)
+  if [[ ! -f "$stamp" ]]; then checkpoints+=(packages); fi
+  for kind in "${checkpoints[@]}"; do
+    mkdir -- "$work/initial-$kind"
+    database_checkpoint save "$kind" "$work/initial-$kind"
+  done
+  mysql_state="$(awk '$1 == "mysql.service" { print $2 }' "$work/initial-activity/activity")"
+  telemetry_state="$(awk '$1 == "percona-telemetry-agent.service" { print $2 }' "$work/initial-activity/activity")"
+
+  if [[ "$mysql_state" == active && -f "$stamp" ]]; then
+    [[ "$telemetry_state" == inactive && "$(systemctl is-enabled percona-telemetry-agent.service)" == masked ]] ||
+      die "Percona telemetry is enabled on the running installation"
+    setup_percona
+    committed=1
+    ok "Percona Server ready"
+    exit 0
+  fi
+
+  [[ "$mysql_state" == inactive && "$(systemctl show --property=LoadState --value mysql.service)" != masked ]] ||
+    die "MySQL must be stopped and unmasked before installation"
+  [[ "$(systemctl show --property=ActiveState --value mariadb.service)" == inactive ]] ||
+    die "MariaDB must be stopped before installing Percona"
+  if [[ "$telemetry_state" == active &&
+        "$(systemctl show --property=LoadState --value percona-telemetry-agent.service)" != loaded ]]; then
+    die "cannot restore the running telemetry service after installation failure"
+  fi
+  fragment="$(systemctl show --property=FragmentPath --value mysql.service)"
+  case "$fragment" in
+    ''|/lib/systemd/system/mysql.service|/usr/lib/systemd/system/mysql.service) ;;
+    *) die "Percona requires the packaged MySQL service unit" ;;
+  esac
+
+  if [[ ! -f "$stamp" ]]; then
+    database_step repository configure_percona_repository
+    apt-get -o APT::Update::Error-Mode=any update -qq
+    local packages=(apt-get install -y -qq --no-remove --no-install-recommends
+      percona-server-server percona-server-client)
+    "${packages[@]}" --download-only >>"$LOG/install.log" 2>&1
+    printf '#!/bin/sh\nexit 101\n' >"$work/deny-start"
+    database_step policy atomic_install "$work/deny-start" "$database_policy" 0755
+  fi
+
+  if [[ "$telemetry_state" == active ]]; then
+    database_step activity systemctl stop percona-telemetry-agent.service
+  fi
+  database_step units systemctl mask percona-telemetry-agent.service
+  database_step units systemctl mask mysql.service
+  [[ "$(systemctl show --property=LoadState --value mysql.service)" == masked ]] ||
+    die "could not defer Percona service startup during installation"
+
+  if [[ ! -f "$stamp" ]]; then
+    # Percona's postinst also runs a private bootstrap directly. Keep it off
+    # the host network while policy-rc.d and the masks block service starts.
+    PERCONA_TELEMETRY_DISABLE=1 database_step packages unshare --net -- python3 -I -c '
+import os
+import subprocess
+import sys
+
+subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
+os.execvp(sys.argv[1], sys.argv[1:])
+' "${packages[@]}" --no-download >>"$LOG/install.log" 2>&1
+  fi
+  [[ "$(systemctl is-enabled percona-telemetry-agent.service)" == masked &&
+     "$(systemctl show --property=ActiveState --value percona-telemetry-agent.service)" == inactive ]] ||
+    die "Percona telemetry was not disabled during installation"
+  [[ "$(systemctl show --property=LoadState --value mysql.service)" == masked &&
+     "$(systemctl show --property=ActiveState --value mysql.service)" == inactive ]] ||
+    die "Percona service was not held inactive during installation"
+
+  database_step config prepare_percona
+  validate_percona_config
+  if [[ ! -d "${mysql_startup%/*}" ]]; then
+    database_step startup install -d -m 0755 "${mysql_startup%/*}"
+  fi
+  database_step startup install_mysql_setting "$work/startup" "$mysql_startup" 0644
+  database_step units systemctl unmask mysql.service
+  systemctl daemon-reload
+  fragment="$(systemctl show --property=FragmentPath --value mysql.service)"
+  [[ "$fragment" == /lib/systemd/system/mysql.service || "$fragment" == /usr/lib/systemd/system/mysql.service ]] ||
+    die "Percona requires the packaged MySQL service unit"
+  [[ "$(systemctl show --property=DropInPaths --value mysql.service)" == "$mysql_startup" ]] ||
+    die "unexpected MySQL service overrides; cannot verify the startup command"
+  database_step activity systemctl start mysql.service
+  [[ "$(systemctl show --property=ActiveState --value mysql.service)" == active ]] ||
+    die "Percona service did not start"
+  setup_percona
+  database_step units systemctl enable mysql.service
+  if [[ ! -f "$stamp" ]]; then
+    printf 'percona\n' >"$work/provider"
+    if [[ ! -d "$ETC" ]]; then database_step stamp install -d -m 0750 "$ETC"; fi
+    database_step stamp install_mysql_setting "$work/provider" "$stamp" 0600
+    database_checkpoint restore policy "$work/initial-policy"
+  fi
+  committed=1
+  ok "Percona Server ready"
+)
+
+install_database_packages() (
+  # Serialize the provider check and package transaction with other installs.
+  exec 9>>/run/lpanel-update.lock
+  flock -n 9 || die "another Lpanel installation or update is running"
+  check_mysql_provider
+  if [[ "$MYSQL_PROVIDER" == percona ]]; then
+    install_percona
+  else
+    apt-get install -y -qq --no-remove --no-install-recommends mariadb-server mariadb-client >>"$LOG/install.log" 2>&1
+  fi
+)
+
 install_packages() {
   info "Installing system packages (this can take a few minutes)"
   export DEBIAN_FRONTEND=noninteractive
   echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections
   echo "postfix postfix/mailname string $MAIL_HOST"           | debconf-set-selections
 
-  apt-get update -qq
   local pkgs=(
     ca-certificates curl jq tar gzip unzip coreutils acl sqlite3 ssl-cert python3 git
     nginx libnginx-mod-http-lua certbot gpgv nftables
-    mariadb-server mariadb-client
     php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-redis
     postfix
   )
   [[ -n "$CLOUDFLARE_TOKEN" ]] && pkgs+=(python3-certbot-dns-cloudflare)
+  apt-get update -qq
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >>"$LOG/install.log" 2>&1
+  install_database_packages
   ok "packages installed"
   if [[ "$WEB_STACK" == ols ]]; then install_openlitespeed; fi
 }
@@ -1078,6 +1649,7 @@ LPANEL_ADMIN_EMAIL="$ADMIN_EMAIL"
 LPANEL_PUBLIC_IP="$PUBLIC_IP"
 LPANEL_ROLE="panel"
 LPANEL_WEB_STACK="$WEB_STACK"
+LPANEL_MYSQL_PROVIDER="$MYSQL_PROVIDER"
 LPANEL_ACCOUNT_URL="$ACCOUNT_URL"
 LPANEL_SERVER_FINGERPRINT="$SERVER_FP"
 LPANEL_LICENSE_TOKEN_FILE="$ETC/license.token"
@@ -1199,6 +1771,34 @@ DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
 FLUSH PRIVILEGES;
 SQL
   ok "MariaDB ready"
+}
+
+setup_percona() {
+  info "Configuring Percona Server for MySQL"
+  local verified
+  local mysql_root=(mysql --no-defaults --no-login-paths --protocol=socket --socket=/run/mysqld/mysqld.sock
+    -uroot --batch --skip-column-names)
+  verified="$("${mysql_root[@]}" <<'SQL'
+SELECT @@version_comment LIKE 'Percona Server%' AND @@GLOBAL.skip_networking = 1
+AND @@GLOBAL.admin_address IS NULL
+AND @@GLOBAL.partial_revokes = 0 AND @@GLOBAL.log_bin = 0 AND @@GLOBAL.local_infile = 0
+AND @@GLOBAL.percona_telemetry_disable = 1
+AND NOT EXISTS(SELECT 1 FROM information_schema.PLUGINS WHERE PLUGIN_NAME='mysqlx' AND PLUGIN_STATUS='ACTIVE')
+AND EXISTS(SELECT 1 FROM mysql.user WHERE User='root' AND Host='localhost' AND plugin='auth_socket')
+AND NOT EXISTS(SELECT 1 FROM mysql.user WHERE User='' OR (User='root' AND Host<>'localhost'));
+SQL
+)"
+  [[ "$verified" == 1 ]] || die "Percona failed the local configuration and authentication check"
+  LPANEL_MYSQL_PROVIDER=percona "$RELEASE_DIR/bin/lpanel-agent" check-mysql
+  "${mysql_root[@]}" <<'SQL' >>"$LOG/install.log" 2>&1
+CREATE DATABASE IF NOT EXISTS lpanel_internal;
+CREATE TABLE IF NOT EXISTS lpanel_internal.phpmyadmin_logins (
+  username VARBINARY(32) PRIMARY KEY,
+  logical_name VARBINARY(80) NOT NULL,
+  expires_at BIGINT UNSIGNED NOT NULL,
+  INDEX (expires_at)
+) ENGINE=InnoDB;
+SQL
 }
 
 setup_postfix() {
@@ -1560,6 +2160,7 @@ EOF
 }
 
 panel_main() {
+  check_mysql_provider
   # curl/jq/openssl are needed for questions (signing key check), DNS and release lookup
   ensure_bootstrap_tools
   ask_questions
@@ -1573,6 +2174,11 @@ panel_main() {
     download_and_verify
   fi
   ok "will install $REL_TAG"
+  if [[ "$MYSQL_PROVIDER" == percona ]]; then
+    grep -Fxq '# lpanel-percona-v1' "$UNPACKED/scripts/lpanel-activate" &&
+      [[ -s "$UNPACKED/packaging/percona-archive-keyring.asc" ]] ||
+      die "this release does not support Percona Server"
+  fi
   if [[ $WITH_ACCOUNT -eq 1 ]]; then
     check_account_repo_access
     RELEASE_DIR="$UNPACKED" check_signing_key_trusted
@@ -1591,7 +2197,7 @@ panel_main() {
     ln -sfn "$PREFIX/current/scripts/lpanel-account-update" /usr/local/sbin/lpanel-account-update
   fi
   setup_pki
-  setup_mariadb
+  if [[ "$MYSQL_PROVIDER" == mariadb ]]; then setup_mariadb; fi
   setup_postfix
   setup_nginx_base
   install_panel_license
@@ -1631,7 +2237,7 @@ ensure_bootstrap_tools() {
   command -v jq >/dev/null      || need+=(jq)
   command -v openssl >/dev/null || need+=(openssl)
   command -v python3 >/dev/null || need+=(python3)
-  if [[ "$ROLE" == node ]] && ! command -v ip >/dev/null; then
+  if [[ "$ROLE" == node || "$MYSQL_PROVIDER" == percona ]] && ! command -v ip >/dev/null; then
     need+=(iproute2)
   fi
   if [[ $ALLOW_UNSIGNED -eq 0 || -n "$LPANEL_PUBKEY" || -e "$ETC/release.pub" || -L "$ETC/release.pub" ]]; then
@@ -2170,6 +2776,7 @@ main() {
     [[ "$ROLE" != node ]] || die "--with-author is only available on panel servers"
     valid_domain "$AUTHOR_DOMAIN" || die "--with-author requires a valid --author-domain"
     if [[ -e "$PREFIX/current" ]]; then
+      [[ -z "$MYSQL_PROVIDER" ]] || die "--mysql-provider applies only to new panel installs"
       install_author_site
       return
     fi
@@ -2179,6 +2786,8 @@ main() {
   fi
   preflight
   choose_role
+  [[ "$ROLE" == panel || -z "$MYSQL_PROVIDER" ]] || die "--mysql-provider is only available on panel servers"
+  MYSQL_PROVIDER="${MYSQL_PROVIDER:-mariadb}"
   if [[ -n "$LOCAL_RELEASE" ]]; then
     ensure_bootstrap_tools
     resolve_release

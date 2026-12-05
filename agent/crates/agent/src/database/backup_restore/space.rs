@@ -96,7 +96,7 @@ impl Storage {
     pub(super) fn release_for_rename(&self, schema: &str) -> Result<(), ResponseError> {
         let dir = self.schema_dir(schema)?;
         // The import login has already been revoked. Clear inheritance
-        // first so MariaDB can also rename files back on statement rollback.
+        // first so the server can also rename files back on statement rollback.
         let mut root_project = file_project(&dir).map_err(storage_error)?;
         if root_project.id != self.project || root_project.flags & PROJECT_INHERIT == 0 {
             return Err(unavailable());
@@ -147,7 +147,7 @@ impl Storage {
                 live_bytes.saturating_add(meta.len().max(meta.blocks().saturating_mul(512)));
         }
         // Leave room for the transaction's row copies and undo records on
-        // the actual MariaDB filesystem, while the old pages are still live.
+        // the actual database filesystem, while the old pages are still live.
         check_headroom(&self.datadir, live_bytes.saturating_add(self.limit)).map_err(storage_error)
     }
 
@@ -366,7 +366,7 @@ fn set_project(file: &File, project: &FileProject) -> io::Result<()> {
 fn unavailable() -> ResponseError {
     ResponseError::new(
         ErrorCode::Conflict,
-        "database restore requires enforced project quotas on the MariaDB volume and a supported MariaDB storage configuration",
+        "database restore requires enforced project quotas on the MySQL-compatible volume and a supported storage configuration",
     )
 }
 
@@ -375,7 +375,7 @@ fn storage_error(error: io::Error) -> ResponseError {
     if error.kind() == io::ErrorKind::StorageFull {
         return ResponseError::new(
             ErrorCode::Conflict,
-            "not enough restore space on the MariaDB volume",
+            "not enough restore space on the MySQL-compatible volume",
         );
     }
     unavailable()

@@ -74,24 +74,19 @@ impl Reading {
         }
 
         let mountinfo = read("/proc/self/mountinfo");
+        let postgres = crate::postgresql::STORAGE_PATHS
+            .into_iter()
+            .chain(std::iter::once(crate::postgresql::TEMP_STORAGE_PATH));
         for (device, mount) in std::iter::once(("root", "/".to_owned()))
             .chain(mountinfo.lines().filter_map(local_mount).take(255))
         {
-            if let Ok([bytes, free_bytes, inodes, free_inodes]) = fs.mount_usage(&mount) {
-                capacity(
-                    &mut values,
-                    &format!("disk.space.{device} {mount}"),
-                    bytes,
-                    free_bytes,
-                );
-                if inodes > 0 {
-                    capacity(
-                        &mut values,
-                        &format!("disk.inodes.{device} {mount}"),
-                        inodes,
-                        free_inodes,
-                    );
-                }
+            if let Ok(usage) = fs.mount_usage(&mount) {
+                disk_capacity(&mut values, device, &mount, usage);
+            }
+        }
+        for path in postgres {
+            if let Ok(usage) = fs.mount_usage(path) {
+                disk_capacity(&mut values, "postgresql", path, usage);
             }
         }
         Self {
@@ -261,6 +256,28 @@ fn percent(value: u64, total: u64) -> f64 {
     }
 }
 
+fn disk_capacity(
+    values: &mut Metrics,
+    device: &str,
+    path: &str,
+    [bytes, free_bytes, inodes, free_inodes]: [u64; 4],
+) {
+    capacity(
+        values,
+        &format!("disk.space.{device} {path}"),
+        bytes,
+        free_bytes,
+    );
+    if inodes > 0 {
+        capacity(
+            values,
+            &format!("disk.inodes.{device} {path}"),
+            inodes,
+            free_inodes,
+        );
+    }
+}
+
 fn capacity(values: &mut Metrics, name: &str, total: u64, available: u64) {
     let used = total.saturating_sub(available);
     values.insert(format!("{name}.total"), total as f64);
@@ -355,6 +372,23 @@ mod tests {
         assert!(values["disk.inodes.root /.total"] > 0.0);
         assert!(values["disk.space.8:1 /local data.total"] > 0.0);
         assert!(!values.contains_key("disk.space.8:2 /escape.total"));
+    }
+
+    #[test]
+    fn collects_postgresql_data_wal_and_temporary_volume_threshold_metrics() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(root.path()).unwrap();
+        let paths = crate::postgresql::STORAGE_PATHS
+            .into_iter()
+            .chain([crate::postgresql::TEMP_STORAGE_PATH]);
+        for path in paths.clone() {
+            std::fs::create_dir_all(root.path().join(path.trim_start_matches('/'))).unwrap();
+        }
+        let metrics = Reading::collect(&fs, Instant::now()).sample(None).values;
+        for path in paths {
+            assert!(metrics.contains_key(&format!("disk.space.postgresql {path}.percent")));
+            assert!(metrics.contains_key(&format!("disk.inodes.postgresql {path}.percent")));
+        }
     }
 
     #[test]

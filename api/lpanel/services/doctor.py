@@ -31,7 +31,7 @@ from lpanel.services.author_host import origin_tls as _origin_tls
 from lpanel.site_names import domain_key
 
 _TIMEOUT = 5
-_SERVICES = ("lpanel-agent", "lpanel-api", "nginx", "mariadb")
+_SERVICES = ("lpanel-agent", "lpanel-api", "nginx")
 _PHP_ROOT = Path("/etc/php")
 _NGINX_PROXY_WARNING = Path("/var/lib/lpanel-agent/nginx-proxy-group.warning")
 _CLOUDFLARE_CACHE = Path("/var/lib/lpanel/cloudflare-ips.txt")
@@ -343,7 +343,8 @@ def _update_status() -> str:
 
 
 def _checks(settings: Settings) -> Iterator[tuple[str, Callable[[], str]]]:
-    for name in _SERVICES:
+    mysql_unit = "mysql" if settings.mysql_provider == "percona" else "mariadb"
+    for name in (*_SERVICES, mysql_unit):
         yield f"Service {name}", partial(_service, name)
     yield "Service postfix", _postfix
 

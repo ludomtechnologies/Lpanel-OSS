@@ -392,6 +392,16 @@ sed -i '2i# lpanel-license-switch-v1' "$test_root/package/lpanel/scripts/lpanel-
 tar -czf "$test_root/assets/$asset" -C "$test_root/package" lpanel
 (cd "$test_root/assets" && sha256sum "$asset" >SHA256SUMS)
 
+# A package compatible with MariaDB can still predate Percona support.
+if output="$(LPANEL_MYSQL_PROVIDER=percona UPDATE_TEST_RELEASE=yes bash "$test_root/update" --yes 2>&1)"; then
+  echo 'updater accepted a release without Percona support' >&2
+  exit 1
+fi
+[[ "$output" == *'target release does not support the configured Percona Server'* ]]
+[[ ! -e "$test_root/activation.called" && ! -e "$test_root/opt/releases/1.2.4" ]]
+[[ "$(cat "$test_root/opt/current/VERSION")" == 1.2.3 ]]
+jq -e '.state == "blocked"' "$status" >/dev/null
+
 download_attempt=1123456789abcdef0123456789abcdef
 if UPDATE_TEST_RELEASE=yes UPDATE_TEST_FAIL_DOWNLOAD=yes bash "$test_root/update" --yes --notify-ready "--attempt-id=$download_attempt"; then
   echo "updater succeeded after a failed download" >&2

@@ -902,22 +902,19 @@ impl Prepared<'_> {
         let dump = workspace
             .staging_file("wordpress-copy.sql")
             .map_err(fs_error)?;
-        let mut export = wp_command(
-            home,
-            home,
-            owner,
-            vec![
-                "/usr/bin/mariadb-dump".into(),
-                env_arg("--defaults-file=", &source_options),
-                "--single-transaction".into(),
-                "--skip-lock-tables".into(),
-                "--no-tablespaces".into(),
-                "--skip-triggers".into(),
-                "--hex-blob".into(),
-                "--".into(),
-                source.backup.name.clone().into(),
-            ],
-        );
+        let (program, flags) = install.ops.mysql_provider.dump_client();
+        let mut argv = vec![program.into(), env_arg("--defaults-file=", &source_options)];
+        argv.extend(flags.iter().copied().map(OsString::from));
+        argv.extend([
+            "--single-transaction".into(),
+            "--skip-lock-tables".into(),
+            "--no-tablespaces".into(),
+            "--skip-triggers".into(),
+            "--hex-blob".into(),
+            "--".into(),
+            source.backup.name.clone().into(),
+        ]);
+        let mut export = wp_command(home, home, owner, argv);
         export.output = Some((dump.try_clone().map_err(fs_error)?, DUMP_LIMIT));
         install.run_scoped(export).await?;
         Ok(dump)
@@ -939,20 +936,20 @@ impl Prepared<'_> {
             owner,
         )?;
         let destination_options = workspace.path(DESTINATION_OPTIONS).map_err(fs_error)?;
-        let mut import = wp_command(
-            home,
-            home,
-            owner,
-            vec![
-                "/usr/bin/mariadb".into(),
-                env_arg("--defaults-file=", &destination_options),
-                "--binary-mode".into(),
-                "--local-infile=0".into(),
-                "--skip-reconnect".into(),
-                "--".into(),
-                install.db_name.into(),
-            ],
-        );
+        let (program, flags) = install.ops.mysql_provider.client();
+        let mut argv = vec![
+            program.into(),
+            env_arg("--defaults-file=", &destination_options),
+        ];
+        argv.extend(flags.iter().copied().map(OsString::from));
+        argv.extend([
+            "--binary-mode".into(),
+            "--local-infile=0".into(),
+            "--skip-reconnect".into(),
+            "--".into(),
+            install.db_name.into(),
+        ]);
+        let mut import = wp_command(home, home, owner, argv);
         import.input_file = Some(dump);
         install.run_scoped(import).await?;
         Ok(())

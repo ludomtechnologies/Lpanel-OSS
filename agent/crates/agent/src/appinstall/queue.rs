@@ -17,6 +17,7 @@ use super::{
 use crate::{
     account::{config_error, ready_account, web_group},
     config_txn::{ConfigError, ConfigGuard, ConfigTxn, queue},
+    database::Provider,
     fs_root::{FsRoot, SiteDocroot, appinstall::app_root},
     operations::Operations,
     site,
@@ -99,8 +100,9 @@ fn render_worker(
     let gid = site.owner.gid;
     let slice = laravel_slice(uid);
     let stop_seconds = queue::STOP_SECONDS;
+    let mysql_unit = Provider::configured().service_unit();
     Ok(format!(
-        "[Unit]\nDescription=Lpanel Laravel queue worker for {domain}\nAfter=mariadb.service\nStartLimitIntervalSec=0\n\n\
+        "[Unit]\nDescription=Lpanel Laravel queue worker for {domain}\nAfter={mysql_unit}\nStartLimitIntervalSec=0\n\n\
          [Service]\nType=exec\nUser={uid}\nGroup={gid}\nSlice={slice}\n\
          WorkingDirectory={project}\nEnvironment=HOME={home}\nEnvironment=TMPDIR={home}\nEnvironment=PATH=/usr/bin:/bin:/opt/lpanel/tools/bin\n\
          Environment=PHP_INI_SCAN_DIR=/etc/php/{version}/fpm/conf.d\n\

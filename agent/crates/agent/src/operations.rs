@@ -31,7 +31,8 @@ use crate::{
     config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError, verify_php_stop_policy},
     database, dns, firewall,
     fs_root::FsRoot,
-    guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
+    guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, postgresql,
+    rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -85,6 +86,7 @@ enum ServiceOutcome {
 
 #[derive(Clone)]
 pub(crate) struct Operations {
+    pub(crate) mysql_provider: database::Provider,
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
@@ -550,6 +552,44 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("dns.validate", |_, params, _| {
         Box::pin(async move { dns::validate(params) })
     }),
+    ("postgresql.status", |ops, params, _| {
+        Box::pin(async move { postgresql::component::status(ops, params) })
+    }),
+    ("postgresql.enable", |ops, params, deadline| {
+        Box::pin(postgresql::component::enable(ops, params, deadline))
+    }),
+    ("postgresql.create", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Create,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.delete", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.reconcile", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Reconcile,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.set_password", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::SetPassword,
+            params,
+            deadline,
+        ))
+    }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -582,6 +622,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    (
+        "postgresql.validate_connection_limits",
+        |ops, params, deadline| {
+            Box::pin(postgresql::validate_connection_limits(
+                ops, params, deadline,
+            ))
+        },
+    ),
     ("db.set_connection_limit", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -622,6 +670,7 @@ impl Operations {
             .map_err(Arc::new);
         Self {
             firewall_boot_issue: firewall::boot_restore_issue(&fs),
+            mysql_provider: database::Provider::configured(),
             fs,
             runner,
             recovery,
@@ -775,7 +824,7 @@ impl Operations {
         deadline: Instant,
     ) -> Result<String, ResponseError> {
         let (status, exited) = self
-            .read_unit_status(&format!("{service}.service"), deadline)
+            .read_unit_status(&service_unit(service, self.mysql_provider), deadline)
             .await?;
         if service == "postfix" && status == "active" && exited {
             // Older Postfix packages use an active/exited wrapper for all instances.
@@ -887,7 +936,7 @@ impl Operations {
         } else {
             None
         };
-        let unit = format!("{service}.service");
+        let unit = service_unit(service, self.mysql_provider);
         let prepare_by = deadline.min(Instant::now() + JOB_PROBE_TIMEOUT);
         if !matches!(action, ServiceAction::Start) {
             verify_php_stop_policy(self.runner.as_ref(), &unit, prepare_by)
@@ -1235,6 +1284,15 @@ async fn service_state(
 
 pub(crate) fn timed_out() -> ResponseError {
     ResponseError::new(ErrorCode::Internal, "request timed out")
+}
+
+fn service_unit(service: &str, mysql_provider: database::Provider) -> String {
+    if service == "mariadb" {
+        // Keep the existing service ID for callers and monitoring history.
+        mysql_provider.service_unit().into()
+    } else {
+        format!("{service}.service")
+    }
 }
 
 pub(crate) fn command_error(program: &str, error: io::Error) -> ResponseError {

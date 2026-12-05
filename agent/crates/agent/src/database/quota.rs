@@ -39,7 +39,24 @@ pub(crate) async fn refresh(
         return sample(&ops.fs, &mut *session, user, owner.uid, files, deadline).await;
     }
     let mut session = connect_before_deadline(&ops.fs, deadline).await?;
-    sample(&ops.fs, &mut session, user, owner.uid, files, deadline).await
+    let (reading, postgres) = tokio::join!(
+        sample(&ops.fs, &mut session, user, owner.uid, files, deadline),
+        crate::postgresql::quota_bytes(ops, user, deadline),
+    );
+    let mut reading = reading?;
+    let (bytes, complete) = postgres.unwrap_or_else(|error| {
+        tracing::warn!(reason = %error.message, "PostgreSQL usage reading incomplete");
+        (0, false)
+    });
+    reading["database_bytes"] = json!(
+        reading["database_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(bytes)
+    );
+    reading["database_complete"] =
+        json!(reading["database_complete"].as_bool() == Some(true) && complete);
+    Ok(reading)
 }
 
 pub(super) async fn sample(
@@ -156,6 +173,8 @@ impl Scan {
         user: &str,
         deadline: Instant,
     ) -> Result<bool, ResponseError> {
+        let provider = session.provider();
+        let select = provider.bounded_select();
         let mut budget = BATCH;
         if self.listed_all {
             self.retry_passes = self.retry_passes.saturating_add(1);
@@ -178,10 +197,10 @@ impl Scan {
                 let prefix = format!("{user}_");
                 let after = self.schema.as_deref().unwrap_or(&prefix);
                 let sql = format!(
-                    "SET STATEMENT max_statement_time=0.2 FOR SELECT SCHEMA_NAME, '' FROM information_schema.SCHEMATA
+                    "{select} SCHEMA_NAME, '' FROM information_schema.SCHEMATA
                      WHERE BINARY SCHEMA_NAME > BINARY '{after}' AND {}
                      ORDER BY BINARY SCHEMA_NAME LIMIT 1",
-                    managed_name("SCHEMA_NAME", user),
+                    managed_name(provider, "SCHEMA_NAME", user),
                 );
                 let Ok(Ok(rows)) = timeout_at(deadline, session.names(&sql)).await else {
                     break;
@@ -197,7 +216,7 @@ impl Scan {
             let schema = self.schema.clone().ok_or_else(invalid_state)?;
             let after = self.table.as_deref().ok_or_else(invalid_state)?;
             let sql = format!(
-                "SET STATEMENT max_statement_time=0.2 FOR SELECT HEX(TABLE_NAME), '' FROM information_schema.TABLES
+                "{select} HEX(TABLE_NAME), '' FROM information_schema.TABLES
                  WHERE TABLE_SCHEMA = '{schema}' AND BINARY TABLE_SCHEMA = '{schema}'
                  AND BINARY HEX(TABLE_NAME) > BINARY '{after}'
                  ORDER BY BINARY HEX(TABLE_NAME) LIMIT {budget}",
@@ -239,13 +258,17 @@ impl Scan {
         deadline: Instant,
     ) -> bool {
         // Exact predicates avoid requesting size metadata for unrelated tables.
+        // Keep the plain equality predicates for metadata lookup and use explicit
+        // binary casts to disambiguate names without MySQL's unary BINARY warning.
         // A table removed since enumeration contributes zero.
+        let select = session.provider().bounded_select();
         let sql = format!(
-            "SET STATEMENT max_statement_time=0.2 FOR SELECT COALESCE((
+            "{select} COALESCE((
              SELECT CAST(COALESCE(DATA_LENGTH, 0) + COALESCE(INDEX_LENGTH, 0) AS UNSIGNED)
              FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{schema}'
-             AND BINARY TABLE_SCHEMA = '{schema}' AND TABLE_NAME = CONVERT(UNHEX('{table}') USING utf8mb3)
-             AND BINARY HEX(TABLE_NAME) = BINARY '{table}' LIMIT 1
+             AND CAST(TABLE_SCHEMA AS BINARY) = CAST('{schema}' AS BINARY)
+             AND TABLE_NAME = _utf8mb4 X'{table}'
+             AND CAST(HEX(TABLE_NAME) AS BINARY) = CAST('{table}' AS BINARY) LIMIT 1
              ), 0)",
         );
         if let Ok(Ok(Some(bytes))) = timeout_at(deadline, session.bytes(&sql)).await {

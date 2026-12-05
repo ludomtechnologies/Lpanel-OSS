@@ -895,15 +895,161 @@ impl FsRoot {
     }
 
     pub(crate) fn trusted_directory(&self, path: &Path) -> io::Result<File> {
+        self.service_directory(path, geteuid().as_raw())
+    }
+
+    // Some distribution services own their configuration directories.
+    // Allow only this specific service UID in addition to the agent UID.
+    fn service_directory(&self, path: &Path, uid: u32) -> io::Result<File> {
         let mut directory = self.root.try_clone()?;
         for component in path.components() {
             if let Component::Normal(name) = component {
-                check_directory(&directory, 0o022)?;
+                check_directory_owner(&directory, 0o022, uid)?;
                 directory = openat(&directory, name, DIRECTORY, Mode::empty())?.into();
             }
         }
-        check_directory(&directory, 0o022)?;
+        check_directory_owner(&directory, 0o022, uid)?;
         Ok(directory)
+    }
+
+    pub(crate) fn service_path_exists(&self, path: &Path, uid: u32) -> io::Result<bool> {
+        let (parent, name) = self.service_target(path, uid)?;
+        Ok(symlink_metadata_optional(&directory_path(&parent).join(name))?.is_some())
+    }
+
+    pub(crate) fn write_service_config(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        uid: u32,
+    ) -> io::Result<()> {
+        let (directory, name) = self.service_target(path, uid)?;
+        Target { directory, name }.write_atomic(
+            bytes,
+            0o644,
+            Owner {
+                uid: geteuid().as_raw(),
+                gid: getegid().as_raw(),
+            },
+        )
+    }
+
+    pub(crate) fn sync_service_files(
+        &self,
+        path: &Path,
+        uid: u32,
+        files: &[&str],
+    ) -> io::Result<()> {
+        let directory = self.service_directory(path, uid)?;
+        for name in files {
+            let (file, _) = open_existing_at(&directory, OsStr::new(name))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing service config"))?;
+            file.sync_all()?;
+        }
+        directory.sync_all()?;
+        for ancestor in path.ancestors().skip(1) {
+            self.service_directory(ancestor, uid)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn service_target(&self, path: &Path, uid: u32) -> io::Result<(File, OsString)> {
+        let path = file_path(path)?;
+        let parent = self.service_directory(path.parent().ok_or_else(not_regular)?, uid)?;
+        let name = path.file_name().ok_or_else(not_regular)?.to_owned();
+        Ok((parent, name))
+    }
+
+    pub(crate) fn remove_service_tree(
+        &self,
+        path: &Path,
+        uid: u32,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let (parent, name) = self.service_target(path, uid)?;
+        let root = File::from(open_same_mount(&parent, &name)?);
+        check_directory_owner(&root, 0o022, uid)?;
+        let meta = root.metadata()?;
+        while !remove_account_tree_batch(&root, meta.dev(), deadline, 4096)? {}
+        open_tree_directory(&parent, &name, meta.dev(), meta.ino())?;
+        unlinkat(&parent, name.as_os_str(), UnlinkatFlags::RemoveDir)?;
+        parent.sync_all()
+    }
+
+    pub(crate) fn remove_empty_service_directory(&self, path: &Path, uid: u32) -> io::Result<()> {
+        let (parent, name) = match self.service_target(path, uid) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match unlinkat(&parent, name.as_os_str(), UnlinkatFlags::RemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) | Err(Errno::ENOTEMPTY) => parent.sync_all(),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // Debian permits the postgres group to write its log and socket directories.
+    pub(crate) fn postgresql_entries(
+        &self,
+        path: &Path,
+        owner: Owner,
+        matches: impl Fn(&OsStr) -> bool,
+        remove: bool,
+    ) -> io::Result<bool> {
+        let (parent, name) = match self.service_target(path, owner.uid) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let directory = match openat(&parent, name.as_os_str(), DIRECTORY, Mode::empty()) {
+            Ok(directory) => File::from(directory),
+            Err(Errno::ENOENT) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let info = directory.metadata()?;
+        let forbidden = if info.gid() == owner.gid {
+            0o002
+        } else {
+            0o022
+        };
+        check_directory_owner(&directory, forbidden, owner.uid)?;
+        let mut found = false;
+        for entry in fs::read_dir(directory_path(&directory))? {
+            let name = entry?.file_name();
+            if matches(&name) {
+                found = true;
+                if remove {
+                    match unlinkat(&directory, name.as_os_str(), UnlinkatFlags::NoRemoveDir) {
+                        Ok(()) | Err(Errno::ENOENT) => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        if remove {
+            directory.sync_all()?;
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn verify_service_config(
+        &self,
+        path: &Path,
+        expected: &[u8],
+        uid: u32,
+    ) -> io::Result<()> {
+        let (directory, name) = self.service_target(path, uid)?;
+        let (file, _) = open_existing_at(&directory, &name)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing service config"))?;
+        let mut actual = Vec::with_capacity(expected.len() + 1);
+        (&file)
+            .take((expected.len() + 1) as u64)
+            .read_to_end(&mut actual)?;
+        if actual != expected {
+            return Err(io::Error::other("unexpected service config contents"));
+        }
+        file.sync_all()?;
+        directory.sync_all()
     }
 
     pub(crate) fn ensure_public_directory(&self, path: &Path) -> io::Result<PathBuf> {
@@ -926,10 +1072,7 @@ impl FsRoot {
     }
 
     pub(crate) fn path_exists(&self, path: &Path) -> io::Result<bool> {
-        let path = file_path(path)?;
-        let parent = self.trusted_directory(path.parent().ok_or_else(not_regular)?)?;
-        let name = path.file_name().ok_or_else(not_regular)?;
-        Ok(symlink_metadata_optional(&directory_path(&parent).join(name))?.is_some())
+        self.service_path_exists(path, geteuid().as_raw())
     }
 
     pub(crate) fn replace_from_reserved_file(
@@ -1249,6 +1392,36 @@ impl FsRoot {
         Ok(names)
     }
 
+    /// The caller holds the lock for the private state being written here.
+    pub(crate) fn private_names_recovering_atomic_writes(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<OsString>> {
+        let directory = match self.trusted_directory(path) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        check_directory(&directory, 0o077)?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(directory_path(&directory))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".lpanel-") {
+                if entry.file_type()?.is_dir() {
+                    remove_atomic_staging(&directory, &name)?;
+                } else {
+                    unlinkat(&directory, name.as_os_str(), UnlinkatFlags::NoRemoveDir)?;
+                }
+            } else {
+                names.push(name);
+            }
+        }
+        directory.sync_all()?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
     pub(crate) fn private_directory(&self, path: &Path) -> io::Result<File> {
         self.ensure_protected_directory(path, 0o077, false)
     }
@@ -1318,28 +1491,12 @@ impl FsRoot {
         for entry in fs::read_dir(directory_path(&directory))? {
             let entry = entry?;
             let name = entry.file_name();
-            let temporary_name = |prefix: &[u8]| {
-                name.as_bytes().strip_prefix(prefix).is_some_and(|suffix| {
-                    suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
-                })
-            };
-            if (temporary_name(b".pending-") || temporary_name(b".pending-rebuild-"))
+            if (staging_name(&name, b".pending-") || staging_name(&name, b".pending-rebuild-"))
                 && entry.file_type()?.is_file()
             {
                 unlinkat(&directory, name.as_os_str(), UnlinkatFlags::NoRemoveDir)?;
-            } else if temporary_name(b".lpanel-") && entry.file_type()?.is_dir() {
-                let staging = File::from(openat(
-                    &directory,
-                    name.as_os_str(),
-                    DIRECTORY,
-                    Mode::empty(),
-                )?);
-                check_directory(&staging, 0o077)?;
-                match unlinkat(&staging, "content", UnlinkatFlags::NoRemoveDir) {
-                    Ok(()) | Err(Errno::ENOENT) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                unlinkat(&directory, name.as_os_str(), UnlinkatFlags::RemoveDir)?;
+            } else if staging_name(&name, b".lpanel-") && entry.file_type()?.is_dir() {
+                remove_atomic_staging(&directory, &name)?;
             }
         }
         directory.sync_all()
@@ -1850,8 +2007,14 @@ fn set_attributes(file: &File, mode: u32, owner: Owner) -> io::Result<()> {
 }
 
 fn check_directory(directory: &File, forbidden_mode: u32) -> io::Result<()> {
+    check_directory_owner(directory, forbidden_mode, geteuid().as_raw())
+}
+
+fn check_directory_owner(directory: &File, forbidden_mode: u32, uid: u32) -> io::Result<()> {
     let metadata = directory.metadata()?;
-    if metadata.uid() != geteuid().as_raw() || metadata.mode() & forbidden_mode != 0 {
+    if (metadata.uid() != geteuid().as_raw() && metadata.uid() != uid)
+        || metadata.mode() & forbidden_mode != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "untrusted config or backup directory",
@@ -1863,6 +2026,23 @@ fn check_directory(directory: &File, forbidden_mode: u32) -> io::Result<()> {
 pub(crate) fn directory_path(directory: &File) -> PathBuf {
     // Keep the parent pinned while tempfile creates and renames entries in it.
     Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
+}
+
+fn staging_name(name: &OsStr, prefix: &[u8]) -> bool {
+    name.as_bytes()
+        .strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
+}
+
+fn remove_atomic_staging(directory: &File, name: &OsStr) -> io::Result<()> {
+    let staging = File::from(open_same_mount(directory, name)?);
+    check_directory(&staging, 0o077)?;
+    match unlinkat(&staging, "content", UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => (),
+        Err(error) => return Err(error.into()),
+    }
+    unlinkat(directory, name, UnlinkatFlags::RemoveDir)?;
+    Ok(())
 }
 
 fn snapshot_group(path: &Path) -> io::Result<&OsStr> {

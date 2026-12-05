@@ -3591,6 +3591,13 @@ async fn recover_inner(
             }
             continue;
         }
+        if path == Path::new(crate::postgresql::component::JOURNAL) {
+            if let Err(error) = crate::postgresql::component::recover(fs, runner).await {
+                record_service_error(report, "PostgreSQL enablement", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(mail::JOURNAL) {
             if let Err(error) = mail::recover_locked(fs, runner).await {
                 record_service_error(report, "mail publication", error.to_string());

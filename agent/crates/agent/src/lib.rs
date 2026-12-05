@@ -10,7 +10,7 @@ mod database;
 mod dns;
 pub use database::cleanup_backup_database_staging;
 pub use database::{
-    cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
+    check_mysql, cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
 pub mod files;
 mod firewall;
@@ -30,6 +30,7 @@ mod operations;
 mod php_versions;
 mod phpmyadmin;
 mod pki;
+mod postgresql;
 mod rebuild;
 mod resource_usage;
 mod site;
@@ -236,6 +237,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
         "php.install" | "php.remove" | "php.enable_source" | "ftp.configure" => {

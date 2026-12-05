@@ -571,7 +571,7 @@ def _available_database(
     query = (
         select(Database, Account)
         .join(Account, Database.account_id == Account.id)
-        .where(Database.id == database_id)
+        .where(Database.id == database_id, Database.engine == "mariadb")
         .execution_options(populate_existing=True)
     )
     if user.role == "client":
@@ -697,7 +697,8 @@ def exchange(
     if (
         login.database != database.name
         or not re.fullmatch(
-            r"pma_[0-9]{10}_[a-f0-9]{32}_[xy][a-f0-9]{31}", login.username
+            r"(?:pma_[0-9]{10}_[a-f0-9]{32}_[xy][a-f0-9]{31}|pma\$[a-f0-9]{28})",
+            login.username,
         )
         or not re.fullmatch(r"[a-f0-9]{32}", login.password)
     ):

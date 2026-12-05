@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Permissions},
     io::{self, BufReader, Read, Seek, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -10,7 +11,7 @@ use std::{
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, BackupCreate, BackupDatabase, BackupKey, BackupRestore},
+    validate::{self, BackupCreate, BackupDatabase, BackupKey, BackupRestore, DatabaseEngine},
 };
 use nix::unistd::{Gid, User, fchown, geteuid};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat, unlinkat};
@@ -25,9 +26,10 @@ use zeroize::Zeroizing;
 use crate::{
     account,
     command::Command,
-    database,
+    database::{self, SOCKET},
     fs_root::{FsRoot, Owner, directory_path},
     operations::{Operations, timed_out},
+    postgresql,
 };
 
 mod files;
@@ -38,7 +40,6 @@ mod worker;
 pub(crate) use worker::verify_database_dump;
 
 const STORE: &str = "/var/lib/lpanel-backups";
-const SOCKET: &str = "/run/mysqld/mysqld.sock";
 const FILES: &str = "files.tar";
 const MANIFEST: &str = "manifest.json";
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024 * 1024;
@@ -48,6 +49,7 @@ const MAX_COMPRESSED_ARCHIVE: u64 = 10 * 1024 * 1024 * 1024;
 const FREE_SPACE_RESERVE: u64 = 256 * 1024 * 1024;
 const STORE_SHARE_DIVISOR: u64 = 10;
 const STAGING_PREFIX: &str = ".backup-";
+const FAILED_DUMP_REASON: &str = "the database dump failed when this archive was created";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy)]
@@ -66,6 +68,8 @@ struct Manifest {
     owner: Owner,
     suspended: bool,
     account: BackupCreate,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    failed_databases: BTreeSet<i64>,
 }
 
 struct Store(File);
@@ -250,14 +254,14 @@ pub(crate) async fn dispatch(
             .await;
             if let Ok(archive) = &mut result
                 && let Some(databases) = archive["databases"].as_array_mut()
-                && !databases.is_empty()
+                && databases.iter().any(|db| db["engine"] == "mariadb")
             {
                 let warning = match database::backup_restore_storage_status(&ops.fs, deadline).await
                 {
                     Ok(status) => status.reason,
                     Err(_) => Some("the database restore storage could not be checked".into()),
                 };
-                for db in databases {
+                for db in databases.iter_mut().filter(|db| db["engine"] == "mariadb") {
                     db["restore_storage_warning"] = json!(warning);
                 }
             }
@@ -404,28 +408,73 @@ async fn create(
     run(ops, &save, deadline, "could not back up account files").await?;
     consume(&mut remaining, &mut files).map_err(storage_error)?;
     let mut dumps = Vec::new();
-    if !input.databases.is_empty() {
-        let _service = timeout_at(deadline, ops.database_service.read())
+    let mut failed_databases = BTreeSet::new();
+    for db in &input.databases {
+        // Keep time to publish the files and successful dumps if a DB stalls.
+        let budget = (time_left(deadline)? / 2).min(Duration::from_secs(60));
+        let result = dump_database(
+            ops,
+            &input.user,
+            db,
+            &store,
+            remaining,
+            Instant::now() + budget,
+        )
+        .await;
+        match result {
+            Ok(mut dump) => {
+                consume(&mut remaining, &mut dump).map_err(storage_error)?;
+                dumps.push(dump);
+            }
+            Err(error) => {
+                tracing::warn!(database = %db.name, reason = %error.message, "database backup failed");
+                failed_databases.insert(db.id);
+            }
+        }
+    }
+    let manifest = Manifest {
+        version: 1,
+        owner,
+        suspended,
+        account: input,
+        failed_databases,
+    };
+    blocking(move || {
+        publish(store, manifest, files, dumps, group, deadline, |file| {
+            verify(file, limit, deadline)
+        })
+    })
+    .await
+}
+
+async fn dump_database(
+    ops: &Operations,
+    user: &str,
+    db: &BackupDatabase,
+    store: &Store,
+    remaining: u64,
+    deadline: Instant,
+) -> Result<File, ResponseError> {
+    let mut dump = tempfile::tempfile_in(store.path()).map_err(storage_error)?;
+    let output = dump.try_clone().map_err(storage_error)?;
+    match db.engine {
+        DatabaseEngine::Postgresql => {
+            postgresql::dump(ops, user, db, output, remaining, deadline).await?;
+            postgresql::check_dump(&mut dump).map_err(storage_error)?;
+        }
+        DatabaseEngine::Mariadb => {
+            let _service = timeout_at(deadline, ops.database_service.read())
+                .await
+                .map_err(|_| timed_out())?;
+            timeout_at(
+                deadline,
+                database::verify_backup_database(ops, db, deadline),
+            )
             .await
-            .map_err(|_| timed_out())?;
-        for db in &input.databases {
-            database::verify_backup_database(ops, db, deadline).await?;
-            let mut dump = tempfile::tempfile_in(store.path()).map_err(storage_error)?;
-            let command = Command::new("/usr/bin/mariadb-dump", time_left(deadline)?)
-                .args([
-                    "--no-defaults",
-                    "--protocol=SOCKET",
-                    "--user=root",
-                    "--single-transaction",
-                    "--quick",
-                    "--hex-blob",
-                    "--default-character-set=utf8mb4",
-                    "--routines",
-                    "--events",
-                    "--skip-add-locks",
-                ])
-                .args([socket_arg(&ops.fs)?, "--".into(), db.name.clone().into()])
-                .with_output_file(dump.try_clone().map_err(storage_error)?);
+            .map_err(|_| timed_out())??;
+            let command =
+                mysql_dump_command(ops.mysql_provider, &ops.fs, &db.name, time_left(deadline)?)?
+                    .with_output_file(output);
             let command = size_limit(command, remaining, deadline)?;
             run(
                 ops,
@@ -434,28 +483,42 @@ async fn create(
                 "could not dump the account database",
             )
             .await?;
-            consume(&mut remaining, &mut dump).map_err(storage_error)?;
-            if dump.metadata().map_err(storage_error)?.len() == 0 {
-                return Err(ResponseError::new(
-                    ErrorCode::CommandFailed,
-                    "database dump is empty",
-                ));
-            }
-            dumps.push(dump);
         }
     }
-    let manifest = Manifest {
-        version: 1,
-        owner,
-        suspended,
-        account: input,
-    };
-    blocking(move || {
-        publish(store, manifest, files, dumps, group, deadline, |file| {
-            verify(file, limit, deadline)
-        })
-    })
-    .await
+    let size = dump.metadata().map_err(storage_error)?.len();
+    if size == 0 || size > remaining {
+        return Err(ResponseError::new(
+            ErrorCode::CommandFailed,
+            "database dump has invalid size",
+        ));
+    }
+    Ok(dump)
+}
+
+fn mysql_dump_command(
+    provider: database::Provider,
+    fs: &FsRoot,
+    name: &str,
+    timeout: Duration,
+) -> Result<Command, ResponseError> {
+    let (tool, options) = provider.dump_client();
+    Ok(Command::new(tool, timeout)
+        .clear_environment()
+        .args(["--no-defaults"])
+        .args(options.iter().copied())
+        .args((provider == database::Provider::Percona).then_some("--no-tablespaces"))
+        .args([
+            "--protocol=SOCKET",
+            "--user=root",
+            "--single-transaction",
+            "--quick",
+            "--hex-blob",
+            "--default-character-set=utf8mb4",
+            "--routines",
+            "--events",
+            "--skip-add-locks",
+        ])
+        .args([socket_arg(fs)?, "--".into(), name.into()]))
 }
 
 fn publish(
@@ -511,7 +574,13 @@ fn stage_archive(
     header.set_mode(0o600);
     archive.append_data(&mut header, MANIFEST, &metadata[..])?;
     append(&mut archive, FILES, files, deadline)?;
-    for (db, dump) in manifest.account.databases.iter().zip(dumps) {
+    for (db, dump) in manifest
+        .account
+        .databases
+        .iter()
+        .filter(|db| !manifest.failed_databases.contains(&db.id))
+        .zip(dumps)
+    {
         append(&mut archive, &db_entry(db), dump, deadline)?;
     }
     archive.into_inner()?.finish()?;
@@ -589,6 +658,13 @@ async fn restore(
     })
     .await?;
     if let (Some(db), Some(password)) = (&input.database, input.password) {
+        if db.engine == DatabaseEngine::Postgresql {
+            // Pass only a read-only descriptor to the unprivileged restore client.
+            let source = File::open(directory_path(&source)).map_err(storage_error)?;
+            return postgresql::restore(ops, &input.user, db, password, owner, source, deadline)
+                .await
+                .map(|()| json!({}));
+        }
         let _service = timeout_at(deadline, ops.database_service.read())
             .await
             .map_err(|_| timed_out())?;
@@ -621,6 +697,7 @@ async fn restore(
         )?
         .args([std::env::current_exe().map_err(storage_error)?])
         .args(["backup-worker", "stage-database"])
+        .args([ops.mysql_provider.name()])
         .args([client_socket(&ops.fs)?])
         // FD 1 carries a read-only copy of the selected SQL to the worker.
         .with_output_file(source);
@@ -732,20 +809,28 @@ fn extract(
             "backup does not match the current account",
         ));
     }
-    let target =
-        if let Some(db) = database {
-            if !manifest.account.databases.iter().any(|saved| {
-                saved.id == db.id && saved.name == db.name && saved.db_user == db.db_user
-            }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "database is absent from the backup",
-                ));
-            }
-            db_entry(db)
-        } else {
-            FILES.into()
-        };
+    let target = if let Some(db) = database {
+        if !manifest.account.databases.iter().any(|saved| {
+            saved.id == db.id
+                && saved.name == db.name
+                && saved.db_user == db.db_user
+                && saved.engine == db.engine
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "database is absent from the backup",
+            ));
+        }
+        if manifest.failed_databases.contains(&db.id) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "database dump failed in this backup",
+            ));
+        }
+        db_entry(db)
+    } else {
+        FILES.into()
+    };
     // Stage the selected member and verify the complete gzip stream before
     // making any changes to the live account.
     let mut source = None;
@@ -784,11 +869,25 @@ fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> io::Result<Manif
     {
         return Err(io::Error::other("invalid backup manifest"));
     }
-    Ok(serde_json::from_reader(manifest)?)
+    let manifest: Manifest = serde_json::from_reader(manifest)?;
+    if manifest
+        .failed_databases
+        .iter()
+        .any(|id| !manifest.account.databases.iter().any(|db| db.id == *id))
+    {
+        return Err(io::Error::other(
+            "invalid failed database in backup manifest",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn db_entry(db: &BackupDatabase) -> String {
-    format!("databases/{}-{}.sql", db.id, db.name)
+    let suffix = match db.engine {
+        DatabaseEngine::Mariadb => "sql",
+        DatabaseEngine::Postgresql => "pgdump",
+    };
+    format!("databases/{}-{}.{suffix}", db.id, db.name)
 }
 
 fn verify_uid(owner: Owner, expected: u32) -> Result<(), ResponseError> {
@@ -885,6 +984,15 @@ fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Valu
     for (name, db) in std::iter::once((FILES.to_owned(), None))
         .chain(databases.iter().map(|db| (db_entry(db), Some(db))))
     {
+        if let Some(db) = db
+            && manifest.failed_databases.contains(&db.id)
+        {
+            reported.push(json!({
+                "id": db.id, "name": db.name, "db_user": db.db_user, "engine": db.engine,
+                "restore_unsupported_reason": FAILED_DUMP_REASON,
+            }));
+            continue;
+        }
         let entry = entries
             .next()
             .transpose()?
@@ -898,11 +1006,24 @@ fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Valu
         let size = entry.size();
         let mut contents = entry.take(size);
         if let Some(db) = db {
-            let reason = worker::database_restore_reason(BufReader::new(&mut contents))?;
+            let reason = match db.engine {
+                DatabaseEngine::Mariadb => {
+                    worker::database_restore_reason(BufReader::new(&mut contents))?
+                }
+                DatabaseEngine::Postgresql => {
+                    let mut magic = [0; 5];
+                    contents.read_exact(&mut magic)?;
+                    if &magic != b"PGDMP" {
+                        return Err(io::Error::other("invalid PostgreSQL backup member"));
+                    }
+                    None
+                }
+            };
             reported.push(json!({
                 "id": db.id,
                 "name": db.name,
                 "db_user": db.db_user,
+                "engine": db.engine,
                 "restore_unsupported_reason": reason,
             }));
         }

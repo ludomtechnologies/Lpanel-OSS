@@ -591,14 +591,15 @@ def _record_decision(
     audit(db, action, f"order:{order.id}", user_id=user_id, ip=ip, details=details)
 
 
-def _account_name(db: Session, email: str) -> str:
+def _account_name(db: Session, email: str, settings: Settings) -> str:
     prefix = re.sub(r"[^a-z0-9]", "", email.lower().split("@", 1)[0])
     if not prefix[:1].isalpha():
         prefix = f"u{prefix}"
     # A suffix distinguishes clients who have the same mailbox name, including
     # reserved and already installed system usernames.
+    prefix_limit = 3 if settings.mysql_provider == "percona" else 20
     while True:
-        username = prefix[:20] + token_hex(6)
+        username = prefix[:prefix_limit] + token_hex(6)
         if (
             db.get(PendingAccountCreate, username) is None
             and db.scalar(select(Account.id).where(Account.username == username))
@@ -795,7 +796,7 @@ def _approve_hosting(
             order_id=order.id,
             approver_id=approver_id,
             ip=job_ip,
-            username=_account_name(db, user.email),
+            username=_account_name(db, user.email, settings),
         )
         action = "order.approve"
     order.status = "approved"
@@ -937,7 +938,7 @@ def _outcome(
     return jobs.JobOutcome(result=result, error=error, persist=persist)
 
 
-def _invalid_provision_job(job: Job) -> jobs.JobOutcome:
+def _invalid_provision_job(job: Job, settings: Settings) -> jobs.JobOutcome:
     def persist(db: Session) -> bool:
         params = job.params if isinstance(job.params, dict) else {}
         enqueued = db.scalar(
@@ -1013,7 +1014,7 @@ def _invalid_provision_job(job: Job) -> jobs.JobOutcome:
                 user = db.get(User, order.user_id)
                 if user is None or user.email is None:
                     return True
-                username = _account_name(db, user.email)
+                username = _account_name(db, user.email, settings)
             pending = db.get(PendingAccountCreate, username)
             if pending is not None:
                 if (pending.owner_user_id, pending.plan_id) != (
@@ -1054,7 +1055,7 @@ def _provision(
     try:
         request = ProvisionRequest.model_validate(job.params)
     except ValidationError:
-        return _invalid_provision_job(job)
+        return _invalid_provision_job(job, settings)
     result: dict[str, object] = {"username": request.username}
     stage = "Provisioning preflight"
     try:
@@ -1065,10 +1066,10 @@ def _provision(
                     request.approver_id is not None
                     and db.get(User, request.approver_id) is None
                 ):
-                    return _invalid_provision_job(job)
+                    return _invalid_provision_job(job, settings)
                 order = db.get(Order, request.order_id)
                 if order is None or order.status != "approved":
-                    return _invalid_provision_job(job)
+                    return _invalid_provision_job(job, settings)
                 _confirmed_client(db, order)
                 plan = (
                     db.get(Plan, order.plan_id) if order.plan_id is not None else None
@@ -1167,21 +1168,21 @@ async def provision(
     )
 
 
-def _recover(engine: Engine, job: Job) -> jobs.JobOutcome:
+def _recover(engine: Engine, settings: Settings, job: Job) -> jobs.JobOutcome:
     try:
         request = ProvisionRequest.model_validate(job.params)
     except ValidationError:
-        return _invalid_provision_job(job)
+        return _invalid_provision_job(job, settings)
     result: dict[str, object] = {"username": request.username}
     with Session(engine) as db:
         if (
             request.approver_id is not None
             and db.get(User, request.approver_id) is None
         ):
-            return _invalid_provision_job(job)
+            return _invalid_provision_job(job, settings)
         order = db.get(Order, request.order_id)
         if order is None or order.status != "approved":
-            return _invalid_provision_job(job)
+            return _invalid_provision_job(job, settings)
         if job.account_id is not None:
             result["account_id"] = job.account_id
             site_id = db.scalar(
@@ -1210,5 +1211,5 @@ def _recover(engine: Engine, job: Job) -> jobs.JobOutcome:
     )
 
 
-async def recover(engine: Engine, job: Job) -> jobs.JobOutcome:
-    return await jobs.run_db_operation(_recover, engine, job)
+async def recover(engine: Engine, settings: Settings, job: Job) -> jobs.JobOutcome:
+    return await jobs.run_db_operation(_recover, engine, settings, job)

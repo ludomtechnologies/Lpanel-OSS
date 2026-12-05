@@ -105,7 +105,10 @@ try:
     else:
         domain = env.get("LPANEL_PANEL_URL", "").removeprefix("https://")
         socket = database = ""
-    for field in (role, domain, socket, database):
+    mysql_provider = env.get("LPANEL_MYSQL_PROVIDER", "mariadb")
+    if mysql_provider not in ("mariadb", "percona"):
+        sys.exit("Invalid LPANEL_MYSQL_PROVIDER")
+    for field in (role, domain, socket, database, mysql_provider):
         if "\n" in field or "\r" in field:
             sys.exit("Invalid line break in Lpanel uninstall settings")
         print(field)
@@ -675,7 +678,7 @@ revoke_pma_logins() {
   elif ! exists "$agent"; then
     return 0
   fi
-  LPANEL_ROOT="${ROOT:-/}" "$agent" revoke-phpmyadmin-logins ||
+  LPANEL_ROOT="${ROOT:-/}" LPANEL_MYSQL_PROVIDER="$mysql_provider" "$agent" revoke-phpmyadmin-logins ||
     die "could not revoke temporary phpMyAdmin logins"
 }
 
@@ -776,7 +779,7 @@ save_runner() {
     install -m 0700 -- "$PREFIX/current/scripts/lpanel-system" "$PREFIX/current/scripts/lpanel-update-lock" "$staged/scripts/"
     sync -- "$staged/scripts/"* "$staged/scripts"
   fi
-  printf '%s\n' "$purge" "$purge_config" "$role" "$socket" "$database" >"$staged/options"
+  printf '%s\n' "$purge" "$purge_config" "$role" "$socket" "$database" "$mysql_provider" >"$staged/options"
   sync -- "$staged/options" "$staged/uninstall.sh" "$staged"
   mv -T -- "$staged" "$STATE"
   sync -- "${STATE%/*}"
@@ -825,7 +828,7 @@ main() {
   fi
   if [[ "$resume" == 1 ]]; then
     mapfile -t fields <"$STATE/options"
-    [[ "${#fields[@]}" == 5 ]] || die "invalid uninstall journal options"
+    [[ "${#fields[@]}" == 5 || "${#fields[@]}" == 6 ]] || die "invalid uninstall journal options"
     if [[ "$explicit" == 1 && ( "$purge" != "${fields[0]}" || "$purge_config" != "${fields[1]}" ) ]]; then
       die "uninstall options are already recorded; re-run to resume: sudo bash $STATE/uninstall.sh"
     fi
@@ -834,6 +837,7 @@ main() {
     role="${fields[2]}"
     socket="${fields[3]}"
     database="${fields[4]}"
+    mysql_provider="${fields[5]:-mariadb}"
   else
     config="$(read_config)" || die "could not load the service configuration"
     mapfile -t fields <<<"$config"
@@ -841,6 +845,7 @@ main() {
     domain="${fields[1]}"
     socket="${fields[2]}"
     database="${fields[3]}"
+    mysql_provider="${fields[4]}"
     if [[ "$role" == panel ]]; then
       socket="$ROOT/${socket#/}"
       database="$ROOT/${database#/}"

@@ -1233,12 +1233,13 @@ async fn recover_update(
                     .restore(
                         home,
                         site.owner,
+                        ops.mysql_provider,
                         core_database::open_dump(fs, user, &record.home, home)?,
                     )?
                     .run(ops, deadline, &unit, &mut unsettled)
                     .await?;
                 let output = backup
-                    .verify(home, site.owner)?
+                    .verify(home, site.owner, ops.mysql_provider)?
                     .run(ops, deadline, &unit, &mut unsettled)
                     .await?;
                 backup.verify_restore(&output.stdout)?;

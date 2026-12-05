@@ -22,7 +22,7 @@ from lpanel.agent import (
     AgentValidationError,
 )
 from lpanel.db import write_transaction
-from lpanel.models import Account, Database, Plan
+from lpanel.models import Account, Database, DatabaseEngine, Plan
 from lpanel.services import accounts, client_budgets, hosted_config
 from lpanel.services.audit import audit
 
@@ -152,6 +152,11 @@ def _create_request_id(pending: dict[str, JsonValue]) -> str | None:
     return request_id
 
 
+def _operation(database: Database, action: str) -> str:
+    engine = "postgresql" if database.engine == "postgresql" else "db"
+    return f"{engine}.{action}"
+
+
 def _apply(
     db: Session,
     agent: AgentClient,
@@ -177,7 +182,7 @@ def _apply(
     if (request_id := _create_request_id(database.pending_operation)) is not None:
         params["request_id"] = request_id
     try:
-        result = asyncio.run(agent.call(f"db.{action}", params))
+        result = asyncio.run(agent.call(_operation(database, action), params))
     except AgentError as error:
         if error.before_dispatch or isinstance(
             error, (AgentValidationError, AgentNotFoundError, AgentConflictError)
@@ -213,6 +218,7 @@ def _audit(
             "account_id": database.account_id,
             "name": database.name,
             "db_user": database.db_user,
+            **({"engine": database.engine} if database.engine == "postgresql" else {}),
         },
     )
 
@@ -230,6 +236,7 @@ def create(
     user_id: int | None,
     ip: str | None,
     owner_user_id: int | None = None,
+    engine: DatabaseEngine = "mariadb",
 ) -> tuple[Database, str | None]:
     _check_password(password)
     generated = password is None
@@ -262,6 +269,7 @@ def create(
                 previous = database.pending_operation
                 if (
                     len(matches) != 1
+                    or database.engine != engine
                     or database.account_id != account_id
                     or database.name != name
                     or database.db_user != db_user
@@ -279,13 +287,15 @@ def create(
                     nonce = stored_nonce
                 request_id = _create_request_id(previous)
             else:
-                if owner_user_id is not None and not accounts.has_capacity(
-                    db, account_id, Database
-                ):
+                if (
+                    owner_user_id is not None or engine == "postgresql"
+                ) and not accounts.has_capacity(db, account_id, Database):
                     raise DatabaseConflict(
                         "The account has reached its plan's database limit."
                     )
-                database = Database(account_id=account_id, name=name, db_user=db_user)
+                database = Database(
+                    account_id=account_id, name=name, db_user=db_user, engine=engine
+                )
                 db.add(database)
                 previous = None
                 request_id = secrets.token_hex(16)
@@ -360,7 +370,7 @@ def reconcile(
                 params["request_id"] = request_id
             _audit(db, database, "reconcile_requested", user_id, ip)
 
-        result = asyncio.run(agent.call("db.reconcile", params))
+        result = asyncio.run(agent.call(_operation(database, "reconcile"), params))
         created = result.get("created") if isinstance(result, dict) else None
         if not isinstance(created, bool) or result != {**pair, "created": created}:
             raise AgentProtocolError(

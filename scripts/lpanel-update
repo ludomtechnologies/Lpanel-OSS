@@ -556,6 +556,10 @@ fi
 
 if [[ "$ROLE" == panel ]]; then
   # Keep the panel-owned nginx worker migration when selecting older media.
+  if [[ "${LPANEL_MYSQL_PROVIDER:-mariadb}" == percona ]]; then
+    grep -Fxq '# lpanel-percona-v1' "$unpacked/scripts/lpanel-activate" ||
+      die "target release does not support the configured Percona Server"
+  fi
   if ! grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$activator" &&
       grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$script_dir/lpanel-activate" 2>/dev/null; then
     activator="$script_dir/lpanel-activate"

@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 use super::{Update, fs_error, update_conflict, wp, wp_command};
 use crate::{
     appinstall::{ScopedCommand, env_arg},
+    database::Provider,
     fs_root::{FsRoot, Owner, appinstall::Workspace},
 };
 
@@ -135,12 +136,13 @@ impl Backup {
         &self,
         workspace: &Workspace,
         owner: Owner,
+        provider: Provider,
         dump: File,
     ) -> Result<ScopedCommand<'a>, ResponseError> {
         if !(1..=DUMP_LIMIT).contains(&dump.metadata().map_err(fs_error)?.len()) {
             return Err(update_conflict("Invalid WordPress database backup size"));
         }
-        let mut command = self.client(workspace, owner)?;
+        let mut command = self.client(workspace, owner, provider)?;
         command.input_file = Some(dump);
         Ok(command)
     }
@@ -149,8 +151,9 @@ impl Backup {
         &self,
         workspace: &Workspace,
         owner: Owner,
+        provider: Provider,
     ) -> Result<ScopedCommand<'a>, ResponseError> {
-        let mut command = self.client(workspace, owner)?;
+        let mut command = self.client(workspace, owner, provider)?;
         command.argv.extend([
             "--batch".into(),
             "--skip-column-names".into(),
@@ -178,18 +181,18 @@ impl Backup {
         &self,
         workspace: &Workspace,
         owner: Owner,
+        provider: Provider,
     ) -> Result<ScopedCommand<'a>, ResponseError> {
         let options = workspace.path(OPTIONS).map_err(fs_error)?;
+        let (program, flags) = provider.client();
+        let mut argv = vec![program.into(), env_arg("--defaults-file=", &options)];
+        argv.extend(flags.iter().copied().map(OsString::from));
+        argv.extend(["--binary-mode".into(), "--skip-reconnect".into()]);
         Ok(wp_command(
             Path::new("/"),
             Path::new("/nonexistent"),
             owner,
-            vec![
-                "/usr/bin/mariadb".into(),
-                env_arg("--defaults-file=", &options),
-                "--binary-mode".into(),
-                "--skip-reconnect".into(),
-            ],
+            argv,
         ))
     }
 }
@@ -240,22 +243,24 @@ impl Update<'_> {
         let operation = self.record.home.clone();
         let export = dump_file(fs, user, &operation, "raw")?;
         let mut output = export.try_clone().map_err(fs_error)?;
+        let (program, flags) = self.ops.mysql_provider.dump_client();
+        let mut argv = vec![program.into(), env_arg("--defaults-file=", &options)];
+        argv.extend(flags.iter().copied().map(OsString::from));
+        argv.extend([
+            "--single-transaction".into(),
+            "--skip-lock-tables".into(),
+            "--no-tablespaces".into(),
+            "--skip-triggers".into(),
+            "--hex-blob".into(),
+            "--add-drop-database".into(),
+            "--databases".into(),
+            OsString::from(&backup.name),
+        ]);
         let mut command = wp_command(
             Path::new("/"),
             Path::new("/nonexistent"),
             self.site.owner,
-            vec![
-                "/usr/bin/mariadb-dump".into(),
-                env_arg("--defaults-file=", &options),
-                "--single-transaction".into(),
-                "--skip-lock-tables".into(),
-                "--no-tablespaces".into(),
-                "--skip-triggers".into(),
-                "--hex-blob".into(),
-                "--add-drop-database".into(),
-                "--databases".into(),
-                OsString::from(&backup.name),
-            ],
+            argv,
         );
         command.output = Some((output.try_clone().map_err(fs_error)?, DUMP_LIMIT));
         let exported = self.run_scoped(command).await;

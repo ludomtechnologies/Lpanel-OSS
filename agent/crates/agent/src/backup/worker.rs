@@ -18,11 +18,10 @@ use zeroize::Zeroizing;
 
 use super::files;
 use crate::{
+    database::Provider,
     files::{ACCOUNT_FILE_ACCESS, ACCOUNT_FILE_READ, confine},
     fs_root::directory_path,
 };
-
-pub(super) const CLIENT: &str = "/usr/bin/mariadb";
 
 pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
     if geteuid().is_root() || geteuid() != getuid() {
@@ -64,12 +63,16 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
                 .lock()
                 .write_all(crate::files::fingerprint_wordpress(&source)?.as_ref())
         }
-        ("stage-database", [socket, schema]) => stage_database(socket, schema),
+        ("stage-database", [provider, socket, schema]) => {
+            let provider = Provider::from_name(provider)
+                .ok_or_else(|| io::Error::other("invalid MySQL provider"))?;
+            stage_database(provider, socket, schema)
+        }
         _ => Err(io::Error::other("invalid backup worker command")),
     }
 }
 
-fn stage_database(socket: &str, schema: &str) -> io::Result<()> {
+fn stage_database(provider: Provider, socket: &str, schema: &str) -> io::Result<()> {
     let mut password = Zeroizing::new(String::new());
     io::stdin().take(129).read_to_string(&mut password)?;
     let options = database_options(&password)?;
@@ -78,12 +81,27 @@ fn stage_database(socket: &str, schema: &str) -> io::Result<()> {
     if !sql.metadata()?.is_file() || sql.metadata()?.st_size() == 0 {
         return Err(io::Error::other("database dump is empty"));
     }
-    Err(Command::new(CLIENT)
+    Err(stage_database_command(provider, socket, schema, &options)
+        .stdin(Stdio::from(sql))
+        .stdout(Stdio::null())
+        .exec())
+}
+
+fn stage_database_command(
+    provider: Provider,
+    socket: &str,
+    schema: &str,
+    options: &File,
+) -> Command {
+    let (client, client_options) = provider.client();
+    let mut command = Command::new(client);
+    command
         .env_clear()
         .arg(format!(
             "--defaults-file={}",
-            directory_path(&options).display()
+            directory_path(options).display()
         ))
+        .args(client_options)
         .args([
             "--protocol=SOCKET",
             "--binary-mode",
@@ -95,10 +113,8 @@ fn stage_database(socket: &str, schema: &str) -> io::Result<()> {
         ])
         .arg(format!("--socket={socket}"))
         .arg(format!("--user={schema}"))
-        .args(["--", schema])
-        .stdin(Stdio::from(sql))
-        .stdout(Stdio::null())
-        .exec())
+        .args(["--", schema]);
+    command
 }
 
 // mariadb-dump emits location and index options from SHOW CREATE TABLE.
@@ -241,6 +257,41 @@ fn restore_credentials_use_a_private_options_file() {
         "[client]\npassword=\" test backup # password \"\n"
     );
     assert!(database_options("invalid\nbackup password").is_err());
+}
+
+#[test]
+fn restore_clients_use_the_staging_identity_and_disable_local_file_import() {
+    const PASSWORD: &str = "a-test-backup-password";
+    let options = database_options(PASSWORD).unwrap();
+    for (provider, expected) in [
+        (Provider::MariaDb, "/usr/bin/mariadb"),
+        (Provider::Percona, "/usr/bin/mysql"),
+    ] {
+        let command = stage_database_command(
+            provider,
+            crate::database::SOCKET,
+            "lpanelr2stage1000",
+            &options,
+        );
+        assert_eq!(command.get_program(), expected);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args[0].starts_with("--defaults-file=/proc/self/fd/"));
+        assert_eq!(
+            args.contains(&"--no-login-paths"),
+            provider == Provider::Percona
+        );
+        assert!(args.contains(&"--binary-mode"));
+        assert!(args.contains(&"--local-infile=0"));
+        assert!(args.contains(&"--skip-reconnect"));
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["--user=lpanelr2stage1000", "--", "lpanelr2stage1000"]
+        );
+        assert!(args.iter().all(|arg| !arg.contains(PASSWORD)));
+    }
 }
 
 #[cfg(test)]

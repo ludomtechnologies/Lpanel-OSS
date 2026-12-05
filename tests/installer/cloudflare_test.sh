@@ -150,6 +150,7 @@ store_cloudflare_token
 # Token presence installs the plugin, without exposing credentials to apt.
 apt-get() { printf '%s\n' "$*" >>"$test_tmp/apt"; }
 debconf-set-selections() { cat >/dev/null; }
+install_database_packages() { :; }
 CLOUDFLARE_TOKEN=test_CF-token-123
 install_packages >/dev/null
 grep -q python3-certbot-dns-cloudflare "$test_tmp/apt"
