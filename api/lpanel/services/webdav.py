@@ -16,7 +16,15 @@ from sqlalchemy.orm import Session
 from lpanel.agent import AgentClient, AgentProtocolError, AgentTimeoutError
 from lpanel.db import write_transaction
 from lpanel.models import Account, Site, User, WebdavLogin
-from lpanel.services import accounts, auth, client_budgets, files, hosted_config, sites
+from lpanel.services import (
+    accounts,
+    auth,
+    client_budgets,
+    files,
+    hosted_config,
+    sites,
+    webdav_auth,
+)
 from lpanel.services.audit import audit
 
 PREFIX = "/.well-known/lpanel-webdav/"
@@ -125,7 +133,7 @@ def hash_password(password: SecretStr | None, *, priority: bool = False) -> str 
         raise sites.SiteValidationError(
             "Use 16–128 printable ASCII characters without spaces."
         )
-    with auth.password_hash_slot(wait=5 if priority else 0, priority=priority):
+    with webdav_auth.hash_slot(wait=5 if priority else 0):
         return auth.password_hasher.hash(value)
 
 
@@ -243,12 +251,16 @@ def change(
             if data is None:
                 db.delete(login)
                 record(db, "delete", account_id, owner, ip, name)
-                return None
-            login.read_only = data.read_only
-            if digest is not None:
-                login.password_hash = digest
-            record(db, "update", account_id, owner, ip, name)
-            return view(login, site, account, key)
+                result = None
+            else:
+                login.read_only = data.read_only
+                if digest is not None:
+                    login.password_hash = digest
+                record(db, "update", account_id, owner, ip, name)
+                result = view(login, site, account, key)
+        if data is None or digest is not None:
+            webdav_auth.invalidate(account_id, name)
+        return result
 
 
 def record(
@@ -300,30 +312,36 @@ def authenticated(
     database_path: Path,
     host: str,
     name: str,
-    password: str,
+    password: str | None,
     ip: str,
     *,
     read_request: bool,
     admit: Callable[[int], None],
 ) -> Iterator[tuple[WebdavLogin, Account]]:
-    # Only failed verifications consume the failed-login budget. A mount
-    # authenticates every request, including each entry fetched by a client.
-    # A remote source can exhaust its own budget without locking out the share.
     with db.begin():
         found = lookup(db, host, name)
         if found is None:
             raise AccessDenied
         login, account = found
+        webdav_auth.account_budget.charge(str(account.id))
+        if password is None:
+            raise AccessDenied
         admit(account.id)
-        digest = login.password_hash
+        epoch = login.password_hash
+        site_id = login.site_id
         auth.check_attempt(db, AUTH_ACTION, "client", ip, None, auth.utcnow())
-    with auth.password_hash_slot(wait=0.01):
-        try:
-            auth.password_hasher.verify(digest, password)
-        except (VerificationError, InvalidHashError):
-            with write_transaction(db):
-                auth.charge_attempt(db, AUTH_ACTION, "client", ip, None, auth.utcnow())
-            raise AccessDenied from None
+    proof = webdav_auth.proof(account.id, site_id, name, epoch, password)
+    verified = not webdav_auth.cached(proof)
+    if verified:
+        with webdav_auth.hash_slot(wait=0.01):
+            try:
+                auth.password_hasher.verify(epoch, password)
+            except (VerificationError, InvalidHashError):
+                with write_transaction(db):
+                    auth.charge_attempt(
+                        db, AUTH_ACTION, "client", ip, None, auth.utcnow()
+                    )
+                raise AccessDenied from None
     with accounts.lock_existing(
         db,
         database_path,
@@ -337,9 +355,13 @@ def authenticated(
             if (
                 current is None
                 or current[1].id != account.id
-                or current[0].password_hash != digest
+                or current[0].site_id != site_id
+                or current[0].password_hash != epoch
             ):
                 raise AccessDenied
+        # Publish only under the account lock after rechecking the live row.
+        if verified:
+            webdav_auth.remember(proof, account.id, name)
         yield current
 
 

@@ -2,10 +2,11 @@ import asyncio
 from base64 import b64encode
 from collections.abc import AsyncIterator
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 
 import pytest
 import test_client_api
+from argon2 import PasswordHasher
 from conftest import AgentReply, FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -17,11 +18,11 @@ from starlette.types import Receive, Scope, Send
 from test_client_api import ORIGIN, headers
 
 from lpanel.main import create_app
-from lpanel.models import Account, AuditLog, Site, WebdavLogin
+from lpanel.models import Account, AuditLog, Site, User, WebdavLogin
 from lpanel.routers import webdav as dav_router
 from lpanel.routers.dependencies import CSRF_HEADER
 from lpanel.routers.webdav import WRITE, XML_LIMIT
-from lpanel.services import auth, client_budgets, webdav
+from lpanel.services import auth, client_budgets, webdav, webdav_auth
 
 app = test_client_api.app
 PANEL = "/api/client/accounts/2/webdav"
@@ -304,6 +305,161 @@ def test_failed_passwords_throttle_the_source_without_locking_the_share(
             assert (await dav.options(PATH, headers=credentials())).status_code == 429
             other_source = {**credentials(), "X-Real-IP": "198.51.100.66"}
             assert (await dav.options(PATH, headers=other_source)).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_webdav_auth_load_leaves_capacity_for_fresh_panel_sign_in(
+    app: FastAPI, monkeypatch: MonkeyPatch
+) -> None:
+    seed_login(app)
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(User, 1).email_verified_at = auth.utcnow()
+
+    active = {
+        "wrong-webdav-password-1": Event(),
+        "wrong-webdav-password-2": Event(),
+    }
+    release = Event()
+    verify = auth.password_hasher.verify
+
+    def hold_webdav(_hasher: PasswordHasher, digest: str, password: str) -> bool:
+        if password in active:
+            active[password].set()
+            assert release.wait(10), "WebDAV verification was not released"
+        return verify(digest, password)
+
+    monkeypatch.setattr(PasswordHasher, "verify", hold_webdav)
+
+    async def scenario() -> None:
+        async with (
+            AsyncClient(transport=ingress(app), base_url=HOST) as dav,
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as panel,
+        ):
+            csrf = (await panel.get("/api/auth/csrf")).json()["csrf_token"]
+            pending = [
+                asyncio.create_task(dav.options(PATH, headers=credentials(password)))
+                for password in active
+            ]
+            try:
+                for started in active.values():
+                    assert await asyncio.to_thread(started.wait, 5)
+                login = asyncio.create_task(
+                    panel.post(
+                        "/api/auth/login",
+                        headers={CSRF_HEADER: csrf},
+                        json={
+                            "identifier": "alice@example.test",
+                            "password": test_client_api.PASSWORD,
+                        },
+                    )
+                )
+                async with asyncio.timeout(2):
+                    for _ in range(10):
+                        response = await dav.options(PATH, headers=credentials())
+                        assert response.status_code == 429
+                    assert (await login).status_code == 200
+                assert all(not attempt.done() for attempt in pending)
+            finally:
+                release.set()
+                assert [
+                    reply.status_code for reply in await asyncio.gather(*pending)
+                ] == [401, 401]
+
+    asyncio.run(scenario())
+
+
+def test_webdav_cache_expires_and_is_invalidated_on_rotation(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: MonkeyPatch
+) -> None:
+    seed_login(app)
+    calls: list[str] = []
+    verify = auth.password_hasher.verify
+    now = 100.0
+    monkeypatch.setattr(webdav_auth, "monotonic", lambda: now)
+    monkeypatch.setattr(webdav_auth, "account_budget", webdav_auth.Budget(120, 10))
+    monkeypatch.setattr(webdav_auth, "source_budget", webdav_auth.Budget(240, 20))
+
+    def count(_hasher: PasswordHasher, digest: str, password: str) -> bool:
+        calls.append(password)
+        return verify(digest, password)
+
+    monkeypatch.setattr(PasswordHasher, "verify", count)
+    rotated = "a-rotated-webdav-password"
+    with Session(app.state.db) as db:
+        old_epoch = db.get_one(WebdavLogin, (2, "share")).password_hash
+    old_proof = webdav_auth.proof(2, 2, "share", old_epoch, PASSWORD)
+
+    async def scenario() -> None:
+        nonlocal now
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ingress(app), base_url=HOST) as dav,
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as panel,
+        ):
+            for _ in range(10):
+                assert (
+                    await dav.options(PATH, headers=credentials())
+                ).status_code == 200
+            assert calls == [PASSWORD]
+            now += webdav_auth.CACHE_TTL + 1
+            assert (await dav.options(PATH, headers=credentials())).status_code == 200
+            assert calls == [PASSWORD, PASSWORD]
+            assert webdav_auth.cached(old_proof)
+
+            fake_agent.queue_result({"drained": True})
+            response = await panel.put(
+                f"{PANEL}/share", json={"read_only": False, "password": rotated}
+            )
+            assert response.status_code == 200
+            assert not webdav_auth.cached(old_proof)
+            assert (await dav.options(PATH, headers=credentials())).status_code == 401
+            for _ in range(10):
+                assert (
+                    await dav.options(PATH, headers=credentials(rotated))
+                ).status_code == 200
+            assert calls == [PASSWORD, PASSWORD, PASSWORD, rotated]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("limited_by", ["account", "source"])
+def test_webdav_budgets_include_cache_hits_and_failed_credentials(
+    app: FastAPI, monkeypatch: MonkeyPatch, limited_by: str
+) -> None:
+    seed_login(app)
+    monkeypatch.setattr(webdav_auth, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(webdav_auth, "account_budget", webdav_auth.Budget(10, 1))
+    monkeypatch.setattr(webdav_auth, "source_budget", webdav_auth.Budget(10, 1))
+    monkeypatch.setattr(webdav_auth, f"{limited_by}_budget", webdav_auth.Budget(3, 1))
+
+    async def scenario() -> None:
+        async with AsyncClient(transport=ingress(app), base_url=HOST) as dav:
+            for index, (password, expected) in enumerate(
+                [(PASSWORD, 200), (PASSWORD, 200), ("wrong-webdav-password", 401)]
+            ):
+                ip = (
+                    f"198.51.100.{index + 1}"
+                    if limited_by == "account"
+                    else "192.0.2.123"
+                )
+                response = await dav.options(
+                    PATH, headers={**credentials(password), "X-Real-IP": ip}
+                )
+                assert response.status_code == expected
+            response = await dav.options(PATH, headers=credentials())
+            assert response.status_code == 429
+            assert response.headers["retry-after"] == "1"
+            if limited_by == "source":
+                assert (
+                    await dav.options(
+                        PATH, headers={**credentials(), "X-Real-IP": "198.51.100.1"}
+                    )
+                ).status_code == 200
 
     asyncio.run(scenario())
 

@@ -367,6 +367,16 @@ fn worker_request(
     let root = tree::webdav_directory(home, OsStr::new(&name)).map_err(io_error)?;
     let access = if scope.read_only {
         ACCOUNT_FILE_READ
+    } else if matches!(
+        work,
+        Work::Request(Action::DavTransfer {
+            copy: false,
+            overwrite: true,
+            ..
+        })
+    ) {
+        // The overwrite transaction uses a fixed symlink as its source marker.
+        ACCOUNT_FILE_ACCESS | AccessFs::MakeSym
     } else {
         ACCOUNT_FILE_ACCESS
     };

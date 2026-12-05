@@ -36,7 +36,7 @@ from lpanel.models import (
     Site,
     User,
 )
-from lpanel.services import hosted_config
+from lpanel.services import hosted_config, webdav_auth
 from lpanel.services.audit import audit
 
 USERNAME_PATTERN = r"^[a-z][a-z0-9]{2,31}$"
@@ -630,4 +630,6 @@ def _set_suspended(
             account = get(db, account_id)
             account.status = "suspended" if suspended else "active"
             audit(db, op, f"account:{account_id}", user_id=user_id, ip=ip)
-            return account
+        if suspended:
+            webdav_auth.invalidate(account_id)
+        return account

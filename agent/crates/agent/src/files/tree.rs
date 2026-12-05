@@ -29,7 +29,7 @@ use ring::{
 use rustix::{
     fs::{
         Access, AtFlags, CWD, Dir, RenameFlags, XattrFlags, accessat, fgetxattr, fremovexattr,
-        fsetxattr, linkat, renameat_with,
+        fsetxattr, linkat, renameat_with, symlinkat,
     },
     io::Errno as FsErrno,
 };
@@ -113,13 +113,8 @@ pub(super) fn execute(
                 } else {
                     true
                 }
-            } else if let Some(previous) =
-                publish_dav_transfer(&from, name, &to, target, overwrite)?
-            {
-                retire_dav_destination(&from, name, &to, &previous)?;
-                false
             } else {
-                true
+                move_dav_transfer(&from, name, &to, target, overwrite, |_| Ok(()))?
             };
             Ok(json!({"created": created}))
         }
@@ -197,29 +192,22 @@ fn publish_dav_transfer(
     match renameat_with(from, source, to, target, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(None),
         Err(FsErrno::EXIST) if overwrite => {
-            exchange_dav_destination(from, source, to, target, &original, || {
-                Ok(renameat_with(
-                    from,
-                    source,
-                    to,
-                    target,
-                    RenameFlags::EXCHANGE,
-                )?)
-            })
-            .map(Some)
-            .map_err(io_error)
+            let previous =
+                check_dav_destination(from, source, to, target, &original).map_err(io_error)?;
+            renameat_with(from, source, to, target, RenameFlags::EXCHANGE)
+                .map_err(|error| io_error(error.into()))?;
+            Ok(Some(previous))
         }
         Err(error) => Err(io_error(error.into())),
     }
 }
 
-fn exchange_dav_destination(
+fn check_dav_destination(
     from: &File,
     source: &OsStr,
     to: &File,
     target: &OsStr,
     original: &Metadata,
-    exchange: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<File> {
     let previous = open_file(to, target, OFlag::O_PATH, 0)?;
     let destination = previous.metadata()?;
@@ -230,10 +218,139 @@ fn exchange_dav_destination(
     if !same_file(original, &current) || !same_file(&destination, &inspect(to, target)?) {
         return Err(Errno::EEXIST.into());
     }
-    // The swap keeps the destination mapped at the commit point. Until
-    // retirement, the old destination occupies the source name or COPY stage.
-    exchange()?;
     Ok(previous)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveStep {
+    RecoveryEntry,
+    SyncRecovery,
+    StageSource,
+    Publish,
+    RetireDestination,
+    RemoveMarker,
+}
+
+fn move_dav_transfer(
+    from: &File,
+    source: &OsStr,
+    to: &File,
+    target: &OsStr,
+    overwrite: bool,
+    check: impl Fn(MoveStep) -> io::Result<()>,
+) -> Result<bool, ResponseError> {
+    let source_handle = open_file(from, source, OFlag::O_PATH, 0).map_err(io_error)?;
+    let original = source_handle.metadata().map_err(io_error)?;
+    dav_kind(&original).map_err(io_error)?;
+    match renameat_with(from, source, to, target, RenameFlags::NOREPLACE) {
+        Ok(()) => return Ok(true),
+        Err(FsErrno::EXIST) if overwrite => (),
+        Err(error) => return Err(io_error(error.into())),
+    }
+
+    // Reserve an inode and a directory entry as the account user before
+    // touching either live name. Staging beside the source keeps the move's
+    // original directory permissions, including for read-only collections.
+    check(MoveStep::RecoveryEntry).map_err(io_error)?;
+    let mut stage = MoveRecovery::reserve(from).map_err(io_error)?;
+    let staged = OsStr::new(&stage.name);
+    check(MoveStep::SyncRecovery).map_err(io_error)?;
+    from.sync_all().map_err(io_error)?;
+    let previous = check_dav_destination(from, source, to, target, &original).map_err(io_error)?;
+    require_entry(from, staged, &stage.entry).map_err(io_error)?;
+    check(MoveStep::StageSource).map_err(io_error)?;
+    renameat_with(from, source, from, staged, RenameFlags::EXCHANGE)
+        .map_err(|error| io_error(error.into()))?;
+
+    stage.retained = true;
+    let mut published = false;
+    let result = (|| {
+        require_entry(from, source, &stage.entry)?;
+        require_entry(from, staged, &source_handle)?;
+        require_entry(to, target, &previous)?;
+        check(MoveStep::Publish)?;
+        renameat_with(from, staged, to, target, RenameFlags::EXCHANGE)?;
+        published = true;
+        // Retire the old destination in recovery before removing the marker.
+        // Both rollback exchanges reuse directory entries reserved up front.
+        check(MoveStep::RetireDestination)?;
+        to.sync_all()?;
+        from.sync_all()?;
+        require_entry(from, staged, &previous)?;
+        require_entry(to, target, &source_handle)?;
+        require_entry(from, source, &stage.entry)?;
+        check(MoveStep::RemoveMarker)?;
+        Ok(unlinkat(from, source, UnlinkatFlags::NoRemoveDir)?)
+    })();
+    if let Err(error) = result {
+        let rollback = (|| {
+            if published {
+                require_entry(to, target, &source_handle)?;
+                require_entry(from, staged, &previous)?;
+                renameat_with(from, staged, to, target, RenameFlags::EXCHANGE)?;
+            }
+            require_entry(from, staged, &source_handle)?;
+            require_entry(from, source, &stage.entry)?;
+            renameat_with(from, staged, from, source, RenameFlags::EXCHANGE)?;
+            Ok::<_, io::Error>(())
+        })();
+        if rollback.is_err() {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Could not restore the MOVE. Check recovery entry {}.",
+                    stage.name
+                ),
+            ));
+        }
+        stage.retained = false;
+        let _ = from.sync_all();
+        let _ = to.sync_all();
+        return Err(io_error(error));
+    }
+    // The old tree can now be removed without affecting the committed MOVE.
+    stage.entry = previous;
+    stage.retained = false;
+    Ok(false)
+}
+
+struct MoveRecovery<'a> {
+    parent: &'a File,
+    name: String,
+    entry: File,
+    retained: bool,
+}
+
+impl<'a> MoveRecovery<'a> {
+    fn reserve(parent: &'a File) -> io::Result<Self> {
+        let name = staging_name(DELETE_PREFIX)?;
+        // A stopped worker may leave this marker at the source. WebDAV rejects
+        // symlinks as transfer sources, so retries cannot move it over the target.
+        symlinkat(".lpanel-files-move-pending", parent, name.as_str())?;
+        let entry = open_file(parent, OsStr::new(&name), OFlag::O_PATH, 0)?;
+        Ok(Self {
+            parent,
+            name,
+            entry,
+            retained: false,
+        })
+    }
+}
+
+impl Drop for MoveRecovery<'_> {
+    fn drop(&mut self) {
+        let name = OsStr::new(&self.name);
+        if !self.retained && require_entry(self.parent, name, &self.entry).is_ok() {
+            let _ = walk(self.parent, name, 0, &mut Budget::default(), true);
+        }
+    }
+}
+
+fn require_entry(parent: &File, name: &OsStr, expected: &File) -> io::Result<()> {
+    if !same_file(&expected.metadata()?, &inspect(parent, name)?) {
+        return Err(Errno::EEXIST.into());
+    }
+    Ok(())
 }
 
 fn retire_dav_destination(
@@ -1014,17 +1131,21 @@ struct Stage<'a> {
     retained: bool,
 }
 
+fn staging_name(prefix: &str) -> io::Result<String> {
+    let mut random = [0; 16];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| io::Error::other("random source unavailable"))?;
+    Ok(format!("{prefix}{}", HEXLOWER.encode(&random)))
+}
+
 impl<'a> Stage<'a> {
     fn new(parent: &'a File) -> io::Result<Self> {
         Self::with_prefix(parent, files::STAGING_PREFIX)
     }
 
     fn with_prefix(parent: &'a File, prefix: &str) -> io::Result<Self> {
-        let mut random = [0; 16];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| io::Error::other("random source unavailable"))?;
-        let name = format!("{prefix}{}", HEXLOWER.encode(&random));
+        let name = staging_name(prefix)?;
         mkdirat(parent, name.as_str(), Mode::from_bits_truncate(0o700))?;
         let dir = directory(parent, OsStr::new(&name))?;
         Ok(Self {
@@ -1083,7 +1204,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dav_overwrite_keeps_destination_mapped_if_worker_stops_before_retirement() {
+    fn dav_copy_overwrite_keeps_destination_mapped_before_retirement() {
         for duplicate in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let source_parent = root.path().join(if duplicate {
@@ -1106,23 +1227,6 @@ mod tests {
             assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
             assert_eq!(fs::read(source.join("new")).unwrap(), b"replacement");
 
-            let original = fs::metadata(&source).unwrap();
-            let error = exchange_dav_destination(
-                &from,
-                OsStr::new("data"),
-                &to,
-                OsStr::new("target"),
-                &original,
-                || {
-                    // A worker interrupted just before publication leaves the old mapping.
-                    assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
-                    Err(Errno::EACCES.into())
-                },
-            )
-            .unwrap_err();
-            assert_eq!(error.raw_os_error(), Some(Errno::EACCES as i32));
-            assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
-
             let displaced =
                 publish_dav_transfer(&from, OsStr::new("data"), &to, OsStr::new("target"), true)
                     .unwrap()
@@ -1131,6 +1235,69 @@ mod tests {
             drop((displaced, from, to));
             assert_eq!(fs::read(target.join("new")).unwrap(), b"replacement");
             assert_eq!(fs::read(source.join("old")).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn dav_move_rolls_back_space_errors_and_retries_the_same_source() {
+        for limit in [Errno::ENOSPC, Errno::EDQUOT] {
+            for failure in [
+                MoveStep::RecoveryEntry,
+                MoveStep::SyncRecovery,
+                MoveStep::StageSource,
+                MoveStep::Publish,
+                MoveStep::RetireDestination,
+                MoveStep::RemoveMarker,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let source_parent = root.path().join("from");
+                let source = source_parent.join("source");
+                let target = root.path().join("target");
+                fs::create_dir_all(&source).unwrap();
+                fs::write(source.join("new"), "replacement").unwrap();
+                fs::write(&target, "original").unwrap();
+                let source_inode = fs::metadata(&source).unwrap().ino();
+                let target_inode = fs::metadata(&target).unwrap().ino();
+                let from = File::open(&source_parent).unwrap();
+                let to = File::open(root.path()).unwrap();
+                let move_with = |check: &dyn Fn(MoveStep) -> io::Result<()>| {
+                    move_dav_transfer(
+                        &from,
+                        OsStr::new("source"),
+                        &to,
+                        OsStr::new("target"),
+                        true,
+                        check,
+                    )
+                };
+                let error = move_with(&|step| {
+                    if step != failure {
+                        return Ok(());
+                    }
+                    if matches!(step, MoveStep::RetireDestination | MoveStep::RemoveMarker) {
+                        // At the publication boundary, even a retry after an
+                        // interruption cannot move the old target into place.
+                        assert_eq!(fs::read(target.join("new")).unwrap(), b"replacement");
+                        let retry = move_with(&|_| Ok(())).unwrap_err();
+                        assert!(matches!(retry.code, ErrorCode::NotFound), "{retry:?}");
+                    }
+                    Err(limit.into())
+                })
+                .unwrap_err();
+                assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+                assert_eq!(fs::metadata(&source).unwrap().ino(), source_inode);
+                assert_eq!(fs::metadata(&target).unwrap().ino(), target_inode);
+                assert_eq!(fs::read(source.join("new")).unwrap(), b"replacement");
+                assert_eq!(fs::read(&target).unwrap(), b"original");
+                assert_eq!(fs::read_dir(&source_parent).unwrap().count(), 1);
+
+                assert!(!move_with(&|_| Ok(())).unwrap());
+                assert_eq!(fs::metadata(&target).unwrap().ino(), source_inode);
+                assert_eq!(fs::read(target.join("new")).unwrap(), b"replacement");
+                assert_eq!(fs::read_dir(&source_parent).unwrap().count(), 0);
+                let retry = move_with(&|_| Ok(())).unwrap_err();
+                assert!(matches!(retry.code, ErrorCode::NotFound), "{retry:?}");
+            }
         }
     }
 

@@ -258,6 +258,8 @@ async fn webdav_worker_confines_each_login_and_preserves_account_ownership() {
     )
     .await;
     assert_eq!(written["ok"], true, "{written}");
+    // A same-directory MOVE may rename a collection without writing inside it.
+    fs::set_permissions(share.join("source"), fs::Permissions::from_mode(0o555)).unwrap();
     for overwrite in [false, true] {
         let moved = operation(
             &socket,

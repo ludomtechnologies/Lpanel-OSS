@@ -37,7 +37,7 @@ from lpanel.routers.dependencies import (
     get_settings,
 )
 from lpanel.routers.files import decode_download, upload_chunks
-from lpanel.services import accounts, auth, client_budgets, files, webdav
+from lpanel.services import accounts, auth, client_budgets, files, webdav, webdav_auth
 
 router = APIRouter(include_in_schema=False)
 DAV = "{DAV:}"
@@ -120,18 +120,18 @@ def denied(name: str) -> HTTPException:
     )
 
 
-def password(request: Request, name: str) -> str:
+def password(request: Request, name: str) -> str | None:
     scheme, _, encoded = single_header(request, "authorization").partition(" ")
     if scheme.lower() != "basic" or len(encoded) > 208:
-        raise denied(name)
+        return None
     try:
         username, _, secret = (
             b64decode(encoded, validate=True).decode("ascii").partition(":")
         )
     except (Base64Error, UnicodeError):
-        raise denied(name) from None
+        return None
     if username != name or fullmatch(webdav.PASSWORD_PATTERN, secret) is None:
-        raise denied(name)
+        return None
     return secret
 
 
@@ -440,7 +440,7 @@ def execute(
     host: str,
     name: str,
     path: str,
-    secret: str,
+    secret: str | None,
     ip: str,
 ) -> Response:
     base = f"{webdav.PREFIX}{name}/"
@@ -658,6 +658,8 @@ async def serve_webdav(
         raw = request.scope.get("raw_path", b"").decode("ascii")
         name, path = parse_path(raw)
         host = single_header(request, "host").lower()
+        ip = client_ip(request)
+        webdav_auth.charge_source(ip)
         secret = password(request, name)
         try:
             result = await run_in_threadpool(
@@ -671,7 +673,7 @@ async def serve_webdav(
                 name,
                 path,
                 secret,
-                client_ip(request),
+                ip,
             )
         except webdav.AccessDenied:
             raise denied(name) from None
