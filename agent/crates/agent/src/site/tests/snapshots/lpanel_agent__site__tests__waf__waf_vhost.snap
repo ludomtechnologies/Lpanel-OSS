@@ -1,16 +1,18 @@
 ---
 source: crates/agent/src/site/tests/waf.rs
-expression: published
+expression: published_snapshot
 ---
 # managed-by: lpanel
 # lpanel-account: alice
 # lpanel-waf: {"mode":"detection_only","paranoia_level":3,"exclusions":[920350,941320],"log_id":"00112233445566778899aabbccddeeff"}
+log_format lpanel_quota_a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947 '$msec $body_bytes_sent';
 server {
     listen 80;
     listen [::]:80;
     server_name example.com www.example.com;
 
     access_log /var/log/nginx/domains/example.com.access.log;
+    access_log /var/log/nginx/domains/.lpanel-quota-<uid>.log lpanel_quota_a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce1947 if=$lpanel_log_bandwidth;
     error_log /var/log/nginx/domains/example.com.error.log crit;
 
     server_tokens off;
@@ -18,7 +20,25 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     disable_symlinks on;
+    open_file_cache off;
+    set $lpanel_log_bandwidth 1;
     include /etc/nginx/lpanel/waf-enabled/d04d1170596642f4faa9e6ac3733134f8cfc4532b10120d55de425d53c1a35a2/server-6fccd8390deac6a7028b7c1317bb10c1c466a24f3068efda215067695b5f58ec.con[f];
+    limit_rate $lpanel_bandwidth_rate;
+    limit_rate_after 1m;
+    fastcgi_ignore_headers X-Accel-Limit-Rate;
+    proxy_ignore_headers X-Accel-Limit-Rate;
+    set $lpanel_bandwidth_rate 0;
+    set $lpanel_bandwidth_file "";
+    if ($uri !~ "^/[.]well-known/acme-challenge/") {
+        set $lpanel_bandwidth_file /etc/nginx/lpanel/sites/.lpanel-bandwidth-<uid>;
+    }
+    if (-f $lpanel_bandwidth_file) {
+        set $lpanel_log_bandwidth 0;
+        return 503 "Monthly bandwidth quota reached.\n";
+    }
+    if (-f /etc/nginx/lpanel/sites/.lpanel-bandwidth-rate-<uid>) {
+        set $lpanel_bandwidth_rate 256k;
+    }
 
     location ^~ /.well-known/acme-challenge/ {
         include /etc/nginx/lpanel/waf-enabled/d04d1170596642f4faa9e6ac3733134f8cfc4532b10120d55de425d53c1a35a2/acme.con[f];
