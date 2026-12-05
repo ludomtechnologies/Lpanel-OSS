@@ -2166,8 +2166,8 @@ impl ConfigTxn {
                 if command.systemctl_args().is_none()
                     || remaining.args[1..].iter().any(|arg| arg != "--")
                 {
-                    if let Some(domain) = crate::dns::reload_domain(&remaining) {
-                        crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
+                    if let Some((domain, dnssec)) = crate::dns::reload_domain(&remaining) {
+                        crate::dns::reload(&fs, &apply_runner, &domain, dnssec, deadline).await?;
                     } else {
                         run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
                     }
@@ -4404,7 +4404,7 @@ fn php_socket_name(user: &str) -> String {
     }
 }
 
-async fn wait_for_service(deadline: Instant) -> bool {
+pub(crate) async fn wait_for_service(deadline: Instant) -> bool {
     sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
     Instant::now() < deadline
 }
@@ -4959,8 +4959,15 @@ async fn run_recovery_reload(
     command: &Command,
     phase: &'static str,
 ) -> Result<(), ConfigError> {
-    if let Some(domain) = crate::dns::reload_domain(command) {
-        crate::dns::reload(fs, runner, &domain, Instant::now() + command.timeout * 3).await
+    if let Some((domain, dnssec)) = crate::dns::reload_domain(command) {
+        crate::dns::recover_reload(
+            fs,
+            runner,
+            &domain,
+            dnssec,
+            Instant::now() + command.timeout * 3,
+        )
+        .await
     } else {
         run(runner, command, phase).await
     }

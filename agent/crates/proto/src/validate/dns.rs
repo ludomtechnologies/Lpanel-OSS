@@ -92,6 +92,27 @@ pub fn take_ownership_generation(params: &mut Map<String, Value>) -> Result<Stri
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Dnssec {
+    Enable {},
+    Disable { after: u64 },
+}
+
+pub fn take_dnssec(params: &mut Map<String, Value>) -> Result<Option<Dnssec>, ResponseError> {
+    params
+        .remove("dnssec")
+        .map(|value| {
+            let request =
+                serde_json::from_value(value).map_err(|_| invalid("invalid DNSSEC action"))?;
+            if matches!(request, Dnssec::Disable { after } if after == 0 || after > (1 << 53) - 1) {
+                return Err(invalid("invalid DNSSEC withdrawal time"));
+            }
+            Ok(request)
+        })
+        .transpose()
+}
+
 pub fn params(
     params: &Map<String, Value>,
 ) -> Result<(String, Option<Zone>, Option<u64>), ResponseError> {
@@ -378,6 +399,34 @@ mod tests {
 
     fn record(name: &str, kind: &str, value: &str) -> Value {
         json!({"name": name, "type": kind, "ttl": 300, "value": value})
+    }
+
+    #[test]
+    fn dnssec_rejects_fields_outside_the_requested_action() {
+        let mut params = Map::from_iter([("dnssec".into(), json!({"action": "enable"}))]);
+        assert!(matches!(
+            take_dnssec(&mut params),
+            Ok(Some(Dnssec::Enable {}))
+        ));
+
+        let mut params =
+            Map::from_iter([("dnssec".into(), json!({"action": "disable", "after": 123}))]);
+        assert!(matches!(
+            take_dnssec(&mut params),
+            Ok(Some(Dnssec::Disable { after: 123 }))
+        ));
+
+        for request in [
+            json!({"action": "enable", "after": 123}),
+            json!({"action": "enable", "extra": true}),
+            json!({"action": "disable", "after": 123, "extra": true}),
+        ] {
+            let mut params = Map::from_iter([("dnssec".into(), request)]);
+            assert!(matches!(
+                take_dnssec(&mut params).unwrap_err().code,
+                ErrorCode::Validation
+            ));
+        }
     }
 
     #[test]

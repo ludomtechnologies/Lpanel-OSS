@@ -87,6 +87,12 @@ class DnsZone(Base):
     retry_at: Mapped[float] = mapped_column(default=0.0)
     boot_id: Mapped[str | None]
     deadline_ns: Mapped[int] = mapped_column(default=0)
+    dnssec_enabled: Mapped[bool] = mapped_column(default=False, server_default="0")
+    dnssec_may_be_signed: Mapped[bool] = mapped_column(
+        default=False, server_default="0"
+    )
+    dnssec_disable_at: Mapped[int | None]
+    dnssec_next_at: Mapped[int | None]
 
 
 class User(Base):

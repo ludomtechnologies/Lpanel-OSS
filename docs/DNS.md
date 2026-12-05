@@ -36,10 +36,32 @@ SQLite stores the desired zone records and verified publication receipts. The ag
 
 A release rollback with `--restore-db` requires an empty managed PowerDNS registry and zone directory. Migrate delegation and verify withdrawal before restoring a database backup. With the activation lock held, Lpanel clears publication receipts and dispatch leases in the staged database before installing it. Restored zones remain pending until the worker verifies a fresh apply or withdrawal. Automatic recovery from a failed activation restores the database snapshot from the same locked switch, during which PowerDNS storage cannot change. A schema-compatible rollback that keeps the current database also keeps the DNS ownership reservations.
 
-## R3.2 design
+## DNSSEC
+
+DNSSEC is optional on the existing PowerDNS BIND backend. Start with a dedicated metadata database containing no keys for zones managed by Lpanel. As root, create the key snapshot directory and metadata database once. Preserve both on upgrades.
+
+```sh
+install -d -o root -g root -m 0700 /etc/powerdns/lpanel/keys
+pdnsutil create-bind-db /etc/powerdns/lpanel/dnssec.sqlite3
+chown root:pdns /etc/powerdns/lpanel/dnssec.sqlite3
+chmod 0640 /etc/powerdns/lpanel/dnssec.sqlite3
+```
+
+Add these settings to the same PowerDNS instance that serves the zone registry. PowerDNS reads the metadata database while the agent updates the keys. Keep PowerDNS API writes, dynamic updates, and BIND automatic reloads disabled as described above. The metadata file and its parent must have no extended ACLs.
+
+```ini
+bind-dnssec-db=/etc/powerdns/lpanel/dnssec.sqlite3
+bind-dnssec-db-journal-mode=DELETE
+```
+
+Restart PowerDNS and set `LPANEL_DNSSEC_ENABLED=true` in `/etc/lpanel/lpanel.conf`, then restart the API. In **Admin → DNS**, select a published zone and enable DNSSEC. The agent generates an ECDSA P-256 key-signing key (KSK) and zone-signing key (ZSK). It checks the authoritative DNSKEY set, validates its signature against the KSK, and validates the SOA and NSEC signatures against each active ZSK. All signatures must be within their validity windows. The panel displays the SHA-256 DS after the previous unsigned DNSKEY cache window expires. Query the public authoritative endpoints before publishing that DS at the registrar. Clients can read the verified DS for their own zones.
+
+Lpanel schedules a new ZSK after 90 days. Both ZSKs sign for at least 48 hours before Lpanel retires the old one. Resolvers continue to validate through the KSK and the DS already at the registrar. The agent journals the root-only key snapshots alongside zone files and applies the per-zone key rows in one SQLite transaction. Recovery restores the previous files and reconciles the key rows before contacting PowerDNS, which lets the agent recover a hot SQLite journal even if the daemon is down. If the control socket is unavailable during replay, the agent attempts to start `pdns.service` and verifies the restored answers before clearing the transaction journal. Back up the key snapshots and metadata database alongside the zone files and the corresponding panel database. Keep those backups private.
+
+To disable DNSSEC, record the current parent DS TTL, remove the DS at the registrar, and verify that all of the parent's authoritative servers have stopped serving it. In the zone details, confirm removal and enter the old TTL in seconds. Enter zero if you never published a DS. Signing continues for at least the old DS TTL or 48 hours, whichever is longer. Lpanel keeps a retiring signed zone reserved and serving during that wait. If you are moving the zone to another provider, verify the new delegation before withdrawing the old zone. Turning off `LPANEL_DNSSEC_ENABLED` closes enrollment. Existing signing, scheduled rollovers and pending withdrawals continue while the DNS worker is enabled. [PowerDNS DNSSEC modes](https://doc.powerdns.com/authoritative/dnssec/modes-of-operation.html) · [DNSSEC rollover timing](https://www.rfc-editor.org/rfc/rfc6781.html)
+
+## R3.3 clustering design
 
 Keep SQLite as the single writer for DNS intent. Extend the publication receipt to include a DNS generation, a serial and the acknowledgement from each configured DNS server. Allocate RFC 1982 serials durably before publication so rollbacks can republish the previous content with a newer serial. Plan a full resync for secondaries that lose their state or fall behind the serial window.
 
-For DNSSEC, PowerDNS can keep BIND keys and metadata in its dedicated SQLite metadata database. Keep that database root-controlled and back it up separately. Implement per-zone signing state and key rollover in the agent. Verify DNSKEY, RRSIG and denial responses on every authoritative server before showing a DS record for the operator to publish. A disabling workflow must withdraw the parent DS and allow its TTL to elapse before removing signatures.
-
-For clustering, use a PowerDNS primary on the panel and PowerDNS secondaries on separate servers. Enable transfers only for provisioned peers with TSIG and source ACLs. Ship only signed zone transfers to public secondaries and keep signing keys on the primary. Provision membership and descriptive status over the existing node mTLS channel. Make withdrawals explicit on every peer, since AXFR and IXFR do not provide zone deletion. Verify matching SOA and DNSSEC answers before counting a peer as current. [PowerDNS BIND backend](https://doc.powerdns.com/authoritative/backends/bind.html) · [DNS operation modes](https://doc.powerdns.com/authoritative/modes-of-operation.html)
+For clustering, use a PowerDNS primary on the panel and PowerDNS secondaries on separate servers. Enable transfers only for provisioned peers with TSIG and source ACLs. Ship only signed zone transfers to public secondaries and keep signing keys on the primary. Provision membership and descriptive status over the existing node mTLS channel. Make withdrawals explicit on every peer, since AXFR and IXFR do not provide zone deletion. Verify matching SOA, DNSKEY, RRSIG and denial answers on each authoritative server before counting a peer as current or showing a DS for the registrar. [PowerDNS BIND backend](https://doc.powerdns.com/authoritative/backends/bind.html) · [DNS operation modes](https://doc.powerdns.com/authoritative/modes-of-operation.html)

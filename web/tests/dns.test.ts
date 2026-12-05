@@ -6,6 +6,7 @@ import { nextTick } from 'vue'
 
 import DnsView from '../src/shared/views/DnsView.vue'
 import { createPanelApi, panelApiKey, type PanelRole } from '../src/shared/api/panel'
+import type { components } from '../src/shared/api/schema'
 import { renderer, TestNode } from './renderer'
 
 const domain = 'shop.customer.test'
@@ -122,4 +123,62 @@ test('an administrator sees verified records and can change the new-zone templat
   fill(input(root, 'Record 1 value'), '192.0.2.9')
   submit(root)
   await vi.waitFor(() => expect(requests.filter(({ method }) => method === 'PUT')).toHaveLength(1))
+})
+
+const ds = `${domain}. IN DS 12345 13 2 ${'A'.repeat(64)}`
+const unsigned: components['schemas']['DnssecView'] = {
+  available: true, enabled: false, disable_at: null, ds: null, ds_available_at: null,
+  next_rollover_at: null, failed: false,
+}
+const signed = { ...unsigned, enabled: true, ds, next_rollover_at: 1_802_000_000 }
+
+test('an administrator queues zone signing and confirms DS removal with the previous TTL', async () => {
+  let state = { ...detail, dnssec: unsigned, published: { serial: 1, nameservers: servers, records: [record] } }
+  const { root, requests } = mount('admin', async (request) => {
+    const path = new URL(request.url).pathname
+    if (path === '/api/admin/dns/zones') return Response.json({ items: [summary], next_after: null })
+    if (request.method === 'GET') return Response.json(state)
+    expect(path).toBe(`/api/admin/dns/zones/${domain}/dnssec`)
+    expect(request.headers.get('X-CSRF-Token')).toBe('dns-csrf')
+    const body = await request.json()
+    if (body.action === 'enable') {
+      expect(body).toEqual({ action: 'enable', revision: 4 })
+      state = { ...state, revision: 5, dnssec: { ...unsigned, enabled: true } }
+    } else {
+      expect(body).toEqual({ action: 'disable', revision: 5, previous_ds_ttl: 172800 })
+      state = { ...state, revision: 6, dnssec: { ...unsigned, disable_at: 1_803_000_000 } }
+    }
+    return Response.json(state)
+  })
+  await vi.waitFor(() => expect(root.content).toContain(domain))
+  root.button(domain).click()
+  await vi.waitFor(() => expect(root.content).toContain('Enable DNSSEC'))
+  root.button('Enable DNSSEC').click()
+  await vi.waitFor(() => expect(root.content).toContain('Waiting for verified DNSSEC publication'))
+  expect(root.content).not.toContain(ds)
+
+  state = { ...state, dnssec: signed }
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(root.content).toContain(ds))
+  expect(root.content).toContain('Next signing-key rollover step')
+
+  root.button('Disable DNSSEC').click()
+  await nextTick()
+  expect(root.content).toContain('verify the parent zone no longer serves it')
+  expect(requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
+  fill(root.findAll('input')[0], '172800')
+  submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('Signing continues until at least'))
+  expect(root.content).not.toContain(ds)
+  expect(requests.filter(({ method }) => method === 'PUT')).toHaveLength(2)
+})
+
+test('clients can read the verified registrar DS for their zone', async () => {
+  const { root } = mount('client', (request) =>
+    Response.json(new URL(request.url).pathname.endsWith('/zones') ? [summary] : { ...detail, dnssec: signed }),
+  )
+  await vi.waitFor(() => expect(root.content).toContain(domain))
+  root.button(domain).click()
+  await vi.waitFor(() => expect(root.content).toContain(ds))
+  expect(root.content).not.toContain('Disable DNSSEC')
 })

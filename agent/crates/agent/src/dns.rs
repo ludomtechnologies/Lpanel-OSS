@@ -27,6 +27,8 @@ use crate::{
     site::{agent_owner, check_dispatch_deadline},
 };
 
+mod signing;
+
 const DIRECTORY: &str = "/etc/powerdns/lpanel";
 const REGISTRY: &str = "/etc/powerdns/lpanel/named.conf";
 const ZONES: &str = "/etc/powerdns/lpanel/zones";
@@ -66,6 +68,7 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
     authorize: impl FnOnce(String) -> F,
 ) -> Result<Value, ResponseError> {
     let generation = dns::take_ownership_generation(&mut params)?;
+    let signing_request = dns::take_dnssec(&mut params)?;
     let (domain, zone, dispatch_deadline) = dns::params(&params)?;
     if dispatch_deadline.is_none() {
         return Err(ResponseError::new(
@@ -110,17 +113,31 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
         ));
     }
     check_dispatch_deadline(dispatch_deadline)?;
+    authorize(generation).await?;
+    check_dispatch_deadline(dispatch_deadline)?;
+
+    let signing = signing::prepare(
+        &ops.fs,
+        ops.runner.as_ref(),
+        &domain,
+        signing_request,
+        zone.is_none(),
+        deadline,
+    )
+    .await
+    .map_err(config_error)?;
     let fs = ops.fs.clone();
     let target = domain.clone();
+    let receipt = signing.receipt(&domain).map_err(config_error)?;
+    let managed = signing.managed();
     let txn = spawn_blocking(move || {
         service_group()
-            .and_then(|gid| prepare(&fs, &target, zone, gid))
+            .and_then(|gid| prepare(&fs, &target, zone, gid, Some(&signing)))
             .map_err(|error| zone_error(&target, error))
     })
     .await
     .map_err(|err| config_error(err.into()))?
     .map_err(config_error)?;
-    authorize(generation).await?;
     check_dispatch_deadline(dispatch_deadline)?;
 
     let ops = ops.clone();
@@ -139,12 +156,15 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
             )
             .await
             .map_err(config_error)?;
-            reload(&ops.fs, ops.runner.as_ref(), &domain, deadline)
+            reload(&ops.fs, ops.runner.as_ref(), &domain, managed, deadline)
                 .await
                 .map_err(config_error)?;
         }
         let serial = expected_serial(&ops.fs, &domain).map_err(config_error)?;
-        Ok(json!({"serial": serial}))
+        Ok(match receipt {
+            Some(receipt) => json!({"serial": serial, "dnssec": receipt}),
+            None => json!({"serial": serial}),
+        })
     })
     .await
     .map_err(|err| config_error(err.into()))?
@@ -195,6 +215,7 @@ fn prepare(
     domain: &str,
     zone: Option<Zone>,
     gid: u32,
+    signing: Option<&signing::Change>,
 ) -> io::Result<Option<ConfigTxn>> {
     // These are created by the operator before enabling authoritative DNS.
     for path in [DIRECTORY, ZONES] {
@@ -219,6 +240,7 @@ fn prepare(
         Err(error) => return Err(error),
     };
     let mut txn = ConfigTxn::new(fs.clone());
+    let key_change = signing.is_some_and(|change| change.changed);
     let owner = Owner {
         gid,
         ..agent_owner()
@@ -226,10 +248,13 @@ fn prepare(
     match zone {
         Some(zone) => {
             let body = render(&zone, old.as_ref().map_or(1, |(serial, _)| *serial));
-            if old.as_ref().is_some_and(|(_, previous)| previous == &body) {
+            let changed = key_change || old.as_ref().is_none_or(|(_, previous)| previous != &body);
+            if !changed && !signing.is_some_and(signing::Change::managed) {
                 return Ok(None);
             }
-            let serial = old.as_ref().map_or(1, |(serial, _)| serial.wrapping_add(1));
+            let serial = old
+                .as_ref()
+                .map_or(1, |(serial, _)| serial.wrapping_add(u32::from(changed)));
             txn.stage(
                 &path,
                 format!("; serial {serial}\n{}", render(&zone, serial)),
@@ -248,11 +273,20 @@ fn prepare(
             txn.stage(REGISTRY, registry(&names), FILE_MODE, owner)?;
             txn.stage_removal(&path)?;
         }
-        None => return Ok(None),
+        None if !key_change => return Ok(None),
+        None => {}
+    }
+    if let Some(signing) = signing {
+        signing.stage(&mut txn, domain)?;
     }
     txn.test(whole_set_check(CLI_TIMEOUT));
     // Replay verifies the affected zone against the restored files.
-    txn.reload(Command::new(CONTROL, CLI_TIMEOUT).args(["rediscover", domain]));
+    let reload = Command::new(CONTROL, CLI_TIMEOUT).args(["rediscover", domain]);
+    txn.reload(if signing.is_some_and(signing::Change::managed) {
+        reload.args(["dnssec"])
+    } else {
+        reload
+    });
     Ok(Some(txn))
 }
 
@@ -315,8 +349,17 @@ pub(crate) fn is_validator(command: &Command) -> bool {
             || command_domain(command, UTIL, "check-zone").is_some())
 }
 
-pub(crate) fn reload_domain(command: &Command) -> Option<String> {
-    command_domain(command, CONTROL, "rediscover")
+pub(crate) fn reload_domain(command: &Command) -> Option<(String, bool)> {
+    if command.program == CONTROL
+        && let [op, domain, marker] = command.args.as_slice()
+        && op == "rediscover"
+        && marker == "dnssec"
+    {
+        return dns::zone_domain(domain.to_str()?)
+            .ok()
+            .map(|name| (name, true));
+    }
+    command_domain(command, CONTROL, "rediscover").map(|name| (name, false))
 }
 
 fn command_domain(command: &Command, program: &str, action: &str) -> Option<String> {
@@ -356,19 +399,58 @@ pub(crate) async fn reload(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     domain: &str,
+    dnssec: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    reload_zone(fs, runner, domain, dnssec, false, deadline).await
+}
+
+pub(crate) async fn recover_reload(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    domain: &str,
+    dnssec: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    reload_zone(fs, runner, domain, dnssec, true, deadline).await
+}
+
+async fn reload_zone(
+    fs: &FsRoot,
+    runner: &dyn CommandRunner,
+    domain: &str,
+    dnssec: bool,
+    recovering: bool,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     let serial = expected_serial(fs, domain)?;
+    // The daemon only has read access. Replay the restored key snapshot as
+    // root first so SQLite can clear an interrupted writer's hot journal.
+    let state = if dnssec && recovering {
+        signing::sync(fs, domain, deadline).await?
+    } else {
+        None
+    };
     let command = |args: &[&str]| Command::new(CONTROL, CLI_TIMEOUT).args(args.iter().copied());
+    let rediscover = command(&["rediscover"]);
+    let run_rediscover =
+        || run_before_deadline(runner, &rediscover, "PowerDNS rediscover", deadline);
+    let output = match run_rediscover().await {
+        Err(_) if dnssec && recovering => {
+            // DNS apply requires a live daemon at preflight. A failed start
+            // during the outage can only be retried once the database is readable.
+            let start = Command::new("/usr/bin/systemctl", CLI_TIMEOUT).args([
+                "start",
+                "--",
+                "pdns.service",
+            ]);
+            run_before_deadline(runner, &start, "PowerDNS recovery start", deadline).await?;
+            run_rediscover().await?
+        }
+        output => output?,
+    };
     // PowerDNS can return a rejection in stdout with a successful exit status.
-    let rediscover = run_before_deadline(
-        runner,
-        &command(&["rediscover"]),
-        "PowerDNS rediscover",
-        deadline,
-    )
-    .await?;
-    if !String::from_utf8_lossy(&rediscover.stdout)
+    if !String::from_utf8_lossy(&output.stdout)
         .trim()
         .starts_with("Ok Done parsing domains, 0 rejected,")
     {
@@ -398,6 +480,13 @@ pub(crate) async fn reload(
             ));
         }
     }
+    // Record the rediscover as attempted before touching the metadata DB so
+    // ConfigTxn replays this reload against the restored key snapshot on failure.
+    let state = if dnssec && !recovering {
+        signing::sync(fs, domain, deadline).await?
+    } else {
+        state
+    };
     let suffix = format!("{fqdn}$");
     let purge = run_before_deadline(
         runner,
@@ -437,14 +526,29 @@ pub(crate) async fn reload(
             io::Error::other("PowerDNS authoritative SOA does not match the zone file"),
         ));
     }
+    if dnssec && let Some(serial) = serial {
+        signing::verify(runner, domain, state.as_ref(), serial, deadline).await?;
+    }
     Ok(())
 }
 
-fn verified(output: &str, fqdn: &str, serial: Option<u32>) -> bool {
-    let status = output.lines().find_map(|line| {
+fn response_status(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
         line.split_once("status: ")
             .and_then(|(_, right)| right.split(',').next())
-    });
+    })
+}
+
+fn authoritative_noerror(output: &str) -> bool {
+    response_status(output) == Some("NOERROR")
+        && output.lines().any(|line| {
+            line.strip_prefix(";; flags: ")
+                .and_then(|flags| flags.split(';').next())
+                .is_some_and(|flags| flags.split_ascii_whitespace().any(|flag| flag == "aa"))
+        })
+}
+
+fn verified(output: &str, fqdn: &str, serial: Option<u32>) -> bool {
     let soa = output.lines().find_map(|line| {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         match fields.as_slice() {
@@ -455,18 +559,13 @@ fn verified(output: &str, fqdn: &str, serial: Option<u32>) -> bool {
         }
     });
     match serial {
-        Some(expected) => {
-            status == Some("NOERROR")
-                && soa == Some(expected)
-                && output.lines().any(|line| {
-                    line.strip_prefix(";; flags: ")
-                        .and_then(|flags| flags.split(';').next())
-                        .is_some_and(|flags| {
-                            flags.split_ascii_whitespace().any(|flag| flag == "aa")
-                        })
-                })
+        Some(expected) => authoritative_noerror(output) && soa == Some(expected),
+        None => {
+            matches!(
+                response_status(output),
+                Some("REFUSED" | "NXDOMAIN" | "NOERROR")
+            ) && soa.is_none()
         }
-        None => matches!(status, Some("REFUSED" | "NXDOMAIN" | "NOERROR")) && soa.is_none(),
     }
 }
 
@@ -485,11 +584,12 @@ mod tests {
 
     use super::*;
 
-    const DOMAIN: &str = "customer.example";
-    const REDISCOVERED: &str = "Ok Done parsing domains, 0 rejected, 0 new, 0 removed\n";
-    const LOADED: &str = "customer.example.: \tparsed into memory at 2026-12-03 15:00:00\n";
+    pub(super) const DOMAIN: &str = "customer.example";
+    pub(super) const REDISCOVERED: &str = "Ok Done parsing domains, 0 rejected, 0 new, 0 removed\n";
+    pub(super) const LOADED: &str =
+        "customer.example.: \tparsed into memory at 2026-12-03 15:00:00\n";
 
-    fn params(value: Value) -> Map<String, Value> {
+    pub(super) fn params(value: Value) -> Map<String, Value> {
         json!({
             "domain": DOMAIN,
             "nameservers": if value.is_null() { vec![] } else { vec!["ns1.dns.example.net"] },
@@ -500,11 +600,11 @@ mod tests {
         .clone()
     }
 
-    fn records(ip: &str) -> Value {
+    pub(super) fn records(ip: &str) -> Value {
         json!([{"name": "@", "type": "A", "ttl": 300, "value": ip}])
     }
 
-    fn result(stdout: &str, code: i32) -> io::Result<Output> {
+    pub(super) fn result(stdout: &str, code: i32) -> io::Result<Output> {
         Ok(Output {
             status: ExitStatus::from_raw(code << 8),
             stdout: stdout.as_bytes().to_vec(),
@@ -512,7 +612,7 @@ mod tests {
         })
     }
 
-    fn soa(serial: u32) -> io::Result<Output> {
+    pub(super) fn soa(serial: u32) -> io::Result<Output> {
         result(
             &format!(
                 ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 347\n\
@@ -523,7 +623,7 @@ mod tests {
         )
     }
 
-    fn fixture(
+    pub(super) fn fixture(
         outputs: impl IntoIterator<Item = io::Result<Output>>,
     ) -> (TempDir, Operations, Arc<FakeRunner>) {
         let root = TempDir::new().unwrap();
@@ -546,12 +646,12 @@ mod tests {
         (root, ops, runner)
     }
 
-    fn service_gid() -> u32 {
+    pub(super) fn service_gid() -> u32 {
         let owner = agent_owner();
         if owner.uid == 0 { 987 } else { owner.gid }
     }
 
-    async fn apply_zone(
+    pub(super) async fn apply_zone(
         ops: &Operations,
         params: &Map<String, Value>,
         deadline: Instant,
@@ -592,7 +692,7 @@ mod tests {
         }
         let (_root, ops, _) = fixture([]);
         let (_, zone, _) = dns::params(&params(records("192.0.2.10"))).unwrap();
-        let error = prepare(&ops.fs, DOMAIN, zone, service_gid() ^ 1)
+        let error = prepare(&ops.fs, DOMAIN, zone, service_gid() ^ 1, None)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -604,7 +704,9 @@ mod tests {
         ops.fs
             .write_atomic(zone_path(DOMAIN), b"; serial 1\n", 0o644, owner)
             .unwrap();
-        let error = prepare(&ops.fs, DOMAIN, None, service_gid()).err().unwrap();
+        let error = prepare(&ops.fs, DOMAIN, None, service_gid(), None)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 

@@ -7,6 +7,7 @@ import { usePanelApi } from '../api/panel'
 import type { components } from '../api/schema'
 import DataTable from '../components/DataTable.vue'
 import DnsRecords from '../components/DnsRecords.vue'
+import DnssecSettings from '../components/DnssecSettings.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ResourceState from '../components/PanelResourceState.vue'
@@ -92,6 +93,19 @@ function save(records: DnsRecord[]) {
     }
   }, 'Could not save DNS records.')
 }
+
+function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable']) {
+  const current = details.data.value
+  const selected = selection.value
+  if (!admin || current?.type !== 'zone' || selected?.type !== 'zone') return
+  void run(async (signal) => {
+    const data = await admin.changeDnssec(selected.domain, request, signal)
+    if (signal.aborted) return
+    details.data.value = { type: 'zone', data, published: data.published }
+    toast.show(request.action === 'enable' ? 'DNSSEC signing queued.' : 'DNSSEC withdrawal scheduled.')
+    await zones.refresh()
+  }, 'Could not change DNSSEC.')
+}
 </script>
 
 <template>
@@ -128,6 +142,15 @@ function save(records: DnsRecord[]) {
           <p v-if="details.data.value.type === 'zone' && details.data.value.published">
             <strong>Last verified SOA serial</strong> {{ details.data.value.published.serial }}
           </p>
+          <DnssecSettings
+            v-if="details.data.value.type === 'zone' && details.data.value.data.dnssec"
+            :key="details.data.value.data.domain"
+            :zone="details.data.value.data"
+            :admin="Boolean(admin)"
+            :published="Boolean(details.data.value.published)"
+            :busy="busy"
+            @change="changeDnssec"
+          />
           <details v-if="details.data.value.type === 'zone' && details.data.value.published && details.data.value.data.status !== 'published'">
             <summary>Last verified records</summary>
             <p><strong>Nameservers (NS)</strong> {{ details.data.value.published.nameservers.join(', ') }}</p>
