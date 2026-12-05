@@ -49,7 +49,7 @@ async fn start(socket: &Path, action: Value) -> (BufReader<UnixStream>, Value) {
 
 async fn start_for(socket: &Path, user: &str, action: Value) -> (BufReader<UnixStream>, Value) {
     let mut connection = BufReader::new(UnixStream::connect(socket).await.unwrap());
-    let op = if action["action"] == "upload" {
+    let op = if matches!(action["action"].as_str(), Some("upload" | "dav_put")) {
         "files.upload"
     } else {
         "files.manage"
@@ -60,6 +60,296 @@ async fn start_for(socket: &Path, user: &str, action: Value) -> (BufReader<UnixS
     connection.write_all(frame.as_bytes()).await.unwrap();
     let reply = response(&mut connection).await;
     (connection, reply)
+}
+
+#[tokio::test]
+async fn webdav_worker_confines_each_login_and_preserves_account_ownership() {
+    if !geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/run").unwrap();
+    let root = dir.path();
+    let socket = root.join("agent.sock");
+    let mut server = spawn_agent(root, &socket, &[("alice", OWNER), ("bob", OTHER)]).await;
+    let home = root.join("home/alice");
+    let share = home.join(".lpanel-webdav-share");
+    let other = home.join(".lpanel-webdav-other");
+    let scoped = |mut action: Value, name: &str, read_only: bool| {
+        action["webdav"] = json!({"name": name, "read_only": read_only});
+        action
+    };
+    for name in ["share", "other"] {
+        let reply = operation(
+            &socket,
+            scoped(json!({"action":"dav_provision"}), name, false),
+            b"\x01\x01",
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let attributes = fs::metadata(&share).unwrap();
+    assert_eq!(
+        (
+            attributes.uid(),
+            attributes.gid(),
+            attributes.mode() & 0o7777
+        ),
+        (OWNER, OWNER, 0o700)
+    );
+
+    let put = |path, create_only| json!({"action":"dav_put", "path":path, "size":3, "create_only":create_only});
+    let written = operation(
+        &socket,
+        scoped(put("file", false), "share", false),
+        b"\x01abc\x01",
+    )
+    .await;
+    assert_eq!(written["result"]["created"], true, "{written}");
+    assert_eq!(fs::metadata(share.join("file")).unwrap().uid(), OWNER);
+    let exists = operation(
+        &socket,
+        scoped(put("file", true), "share", false),
+        b"\x01def\x01",
+    )
+    .await;
+    assert_eq!(exists["error"]["code"], "conflict", "{exists}");
+    assert_eq!(fs::read(share.join("file")).unwrap(), b"abc");
+    let replaced = operation(
+        &socket,
+        scoped(put("file", false), "share", false),
+        b"\x01def\x01",
+    )
+    .await;
+    assert_eq!(replaced["result"]["created"], false, "{replaced}");
+    let forbidden = operation(
+        &socket,
+        scoped(put("file", false), "share", true),
+        b"\x01abc\x01",
+    )
+    .await;
+    assert_eq!(forbidden["error"]["code"], "validation", "{forbidden}");
+
+    let original = other.join("original");
+    fs::write(&original, b"private").unwrap();
+    chown(&original, Some(OWNER), Some(OWNER)).unwrap();
+    symlink(&other, share.join("link")).unwrap();
+    fs::hard_link(&original, share.join("hard")).unwrap();
+    let recovery = share.join("lpanel-file-recovery-example");
+    fs::create_dir(&recovery).unwrap();
+    chown(&recovery, Some(OWNER), Some(OWNER)).unwrap();
+    let listing = operation(
+        &socket,
+        scoped(json!({"action":"dav_browse", "path":""}), "share", true),
+        b"\x01\x01",
+    )
+    .await;
+    let entries = listing["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{listing}");
+    assert_eq!(entries[0]["name"], "file");
+    assert!(entries[0]["modified"].is_i64());
+    for path in [
+        "../.lpanel-webdav-other/original",
+        "link/original",
+        "hard",
+        "lpanel-file-recovery-example/file",
+    ] {
+        let reply = operation(
+            &socket,
+            scoped(json!({"action":"download", "path":path}), "share", true),
+            b"\x01\x01",
+        )
+        .await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        let reply = operation(
+            &socket,
+            scoped(put(path, false), "share", false),
+            b"\x01abc\x01",
+        )
+        .await;
+        assert_eq!(reply["ok"], false, "{reply}");
+    }
+    for destination in ["link/escape", "../.lpanel-webdav-other/escape"] {
+        let reply = operation(
+            &socket,
+            scoped(
+                json!({"action":"dav_transfer", "path":"file", "destination":destination,
+                         "copy":false, "shallow":false, "overwrite":true}),
+                "share",
+                false,
+            ),
+            b"\x01\x01",
+        )
+        .await;
+        assert_eq!(reply["ok"], false, "{reply}");
+    }
+    let read = operation(
+        &socket,
+        scoped(json!({"action":"download", "path":"file"}), "share", true),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(read["result"]["data"], "ZGVm", "{read}");
+    assert_eq!(fs::read(&original).unwrap(), b"private");
+    assert!(!other.join("escape").exists());
+    for (action, read_only) in [
+        (json!({"action":"delete", "path":"file"}), true),
+        (
+            json!({"action":"chmod", "path":"file", "mode":0o600}),
+            false,
+        ),
+        (json!({"action":"delete", "path":""}), false),
+    ] {
+        let reply = operation(&socket, scoped(action, "share", read_only), b"\x01\x01").await;
+        assert_eq!(reply["error"]["code"], "validation", "{reply}");
+    }
+    let copied = operation(
+        &socket,
+        scoped(
+            json!({"action":"dav_transfer", "path":"file", "destination":"copy", "copy":true,
+                   "shallow":false, "overwrite":false}),
+            "share",
+            false,
+        ),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(copied["result"]["created"], true, "{copied}");
+    assert_eq!(fs::read(share.join("copy")).unwrap(), b"def");
+    assert_eq!(fs::metadata(share.join("copy")).unwrap().uid(), OWNER);
+    for folder in ["source", "target"] {
+        let created = operation(
+            &socket,
+            scoped(
+                json!({"action":"create", "path":folder, "directory":true}),
+                "share",
+                false,
+            ),
+            b"\x01\x01",
+        )
+        .await;
+        assert_eq!(created["ok"], true, "{created}");
+    }
+    for (path, body) in [
+        ("source/replacement", b"\x01new\x01"),
+        ("target/original", b"\x01old\x01"),
+    ] {
+        let written = operation(&socket, scoped(put(path, false), "share", false), body).await;
+        assert_eq!(written["ok"], true, "{written}");
+    }
+    let copied = operation(
+        &socket,
+        scoped(
+            json!({"action":"dav_transfer", "path":"source", "destination":"target",
+                   "copy":true, "shallow":false, "overwrite":true}),
+            "share",
+            false,
+        ),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(copied["result"]["created"], false, "{copied}");
+    assert_eq!(fs::read(share.join("source/replacement")).unwrap(), b"new");
+    assert_eq!(fs::read(share.join("target/replacement")).unwrap(), b"new");
+    assert!(!share.join("target/original").exists());
+    let written = operation(
+        &socket,
+        scoped(put("target/original", false), "share", false),
+        b"\x01old\x01",
+    )
+    .await;
+    assert_eq!(written["ok"], true, "{written}");
+    // A same-directory MOVE may rename a collection without writing inside it.
+    fs::set_permissions(share.join("source"), fs::Permissions::from_mode(0o555)).unwrap();
+    for overwrite in [false, true] {
+        let moved = operation(
+            &socket,
+            scoped(
+                json!({"action":"dav_transfer", "path":"source", "destination":"target",
+                       "copy":false, "shallow":false, "overwrite":overwrite}),
+                "share",
+                false,
+            ),
+            b"\x01\x01",
+        )
+        .await;
+        if overwrite {
+            assert_eq!(moved["result"]["created"], false, "{moved}");
+            assert!(!share.join("source").exists());
+            assert!(!share.join("target/original").exists());
+            assert_eq!(fs::read(share.join("target/replacement")).unwrap(), b"new");
+        } else {
+            assert_eq!(moved["error"]["code"], "conflict", "{moved}");
+            assert_eq!(fs::read(share.join("target/original")).unwrap(), b"old");
+            assert_eq!(fs::read(share.join("source/replacement")).unwrap(), b"new");
+        }
+    }
+    let deleted = operation(
+        &socket,
+        scoped(json!({"action":"delete", "path":"copy"}), "share", false),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert!(!share.join("copy").exists());
+    symlink(&other, home.join(".lpanel-webdav-fake")).unwrap();
+    let spoofed = operation(
+        &socket,
+        scoped(json!({"action":"stat", "path":""}), "fake", true),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(spoofed["ok"], false, "{spoofed}");
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_drain_waits_for_an_activated_rpc_to_release_the_account_lock() {
+    if !geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/run").unwrap();
+    let root = dir.path();
+    let socket = root.join("agent.sock");
+    let mut server = spawn_agent(root, &socket, &[("alice", OWNER), ("bob", OTHER)]).await;
+    let share = root.join("home/alice/.lpanel-webdav-share");
+    let provisioned = operation(
+        &socket,
+        json!({"action": "dav_provision", "webdav": {"name": "share", "read_only": false}}),
+        b"\x01\x01",
+    )
+    .await;
+    assert_eq!(provisioned["ok"], true, "{provisioned}");
+    let (mut upload, ready) = start(
+        &socket,
+        json!({
+            "action": "dav_put", "path": "file", "size": 3, "create_only": false,
+            "webdav": {"name": "share", "read_only": false}
+        }),
+    )
+    .await;
+    assert_eq!(ready["result"], json!({"ready": true}));
+    upload.write_all(b"\x01new").await.unwrap();
+
+    let mut drain = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    drain
+        .write_all(b"{\"id\":\"drain\",\"op\":\"files.drain\",\"params\":{\"user\":\"alice\"}}\n")
+        .await
+        .unwrap();
+    let mut frame = String::new();
+    assert!(
+        timeout(Duration::from_millis(100), drain.read_line(&mut frame))
+            .await
+            .is_err()
+    );
+    upload.write_all(b"\x01").await.unwrap();
+    upload.shutdown().await.unwrap();
+    drop(upload);
+    assert_eq!(
+        response(&mut drain).await["result"],
+        json!({"drained": true})
+    );
+    assert_eq!(fs::read(share.join("file")).unwrap(), b"new");
+    server.kill().await.unwrap();
 }
 
 async fn response(connection: &mut BufReader<UnixStream>) -> Value {

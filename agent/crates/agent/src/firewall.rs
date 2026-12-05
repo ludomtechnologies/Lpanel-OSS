@@ -29,6 +29,9 @@ use logs::{Attempts, Event, Source};
 use state::{Journal, Status};
 
 const NGINX_REAL_IP: &str = "/etc/nginx/conf.d/lpanel-00-realip.conf";
+const FTP_PORTS_OPEN: &str = "/run/lpanel-ftps-firewall-open";
+const FTP_FIREWALL_FAILURE: &str = "/run/lpanel-ftps-firewall-failed";
+const FTP_FIREWALL_MESSAGE: &str = "FTPS ports are closed because the port reservation, socket cgroup filter or connection limits could not be applied.";
 const NFT: &str = "/usr/sbin/nft";
 const BOOT_RESTORE_FAILURE: &str = "/run/lpanel-firewall-boot-failed";
 const PREVIEW: Duration = Duration::from_secs(90);
@@ -163,6 +166,9 @@ pub(crate) async fn dispatch(
     let mut firewall = timeout_at(deadline, ops.firewall.lock())
         .await
         .map_err(|_| crate::operations::timed_out())?;
+    let _writer = writer_lock(&ops.fs, deadline)
+        .await
+        .map_err(storage_error)?;
     firewall.settle(ops, unix_time(), Instant::now()).await?;
     if Instant::now() >= deadline {
         return Err(crate::operations::timed_out());
@@ -183,6 +189,9 @@ pub(crate) async fn refresh_proxies(
     let mut firewall = timeout_at(deadline, ops.firewall.lock())
         .await
         .map_err(|_| crate::operations::timed_out())?;
+    let _writer = writer_lock(&ops.fs, deadline)
+        .await
+        .map_err(storage_error)?;
     firewall.settle(ops, unix_time(), Instant::now()).await?;
     check_deadline(Some(deadline))?;
     firewall
@@ -213,7 +222,12 @@ impl Firewall {
         let next = confirmed(state.clone());
         self.preview_deadline = None;
         if self.recovering {
-            let rules = rules::render(&next, now, None);
+            let rules = rules::render(
+                &next,
+                now,
+                None,
+                ftp_ports_open(&ops.fs).map_err(storage_error)?,
+            );
             if !verify(ops.runner.as_ref(), &rules).await {
                 install(ops.runner.as_ref(), &rules).await?;
             }
@@ -338,7 +352,12 @@ impl Firewall {
     ) -> Result<(), ResponseError> {
         let old = self.state.as_ref().ok_or_else(uninitialized)?;
         next.bans.retain(|ban| ban.expires_at > now);
-        let rules = rules::render(&next, now, preview.map(|_| PREVIEW.as_secs()));
+        let rules = rules::render(
+            &next,
+            now,
+            preview.map(|_| PREVIEW.as_secs()),
+            ftp_ports_open(&ops.fs).map_err(storage_error)?,
+        );
         check(ops.runner.as_ref(), &rules).await?;
         check_deadline(deadline)?;
         let status = if preview.is_some() {
@@ -384,7 +403,16 @@ impl Firewall {
         now: u64,
     ) -> Result<(), ResponseError> {
         previous.bans.retain(|ban| ban.expires_at > now);
-        install(ops.runner.as_ref(), &rules::render(&previous, now, None)).await?;
+        install(
+            ops.runner.as_ref(),
+            &rules::render(
+                &previous,
+                now,
+                None,
+                ftp_ports_open(&ops.fs).map_err(storage_error)?,
+            ),
+        )
+        .await?;
         self.state = Some(previous);
         self.recovering = false;
         Ok(())
@@ -507,14 +535,174 @@ pub(crate) async fn restore_at_boot(
     runner: &dyn CommandRunner,
     now: u64,
 ) -> io::Result<()> {
-    if let Some(state) = Journal::load(fs).map_err(response_io)?.1 {
-        let rules = rules::render(&state, now, None);
+    let state = Journal::load(fs).map_err(response_io)?.1;
+    if state.is_some() || crate::ftp::enabled(fs)? {
+        // The FTP slice has not started yet. Keep its ports closed until the
+        // agent installs and verifies the socket filter for the live slice.
+        let rules = rules::render(&state.unwrap_or_default(), now, None, false);
         check(runner, &rules).await.map_err(response_io)?;
         // nft acknowledges the entire transaction. A separate read can fail
         // after that commit, when it is too late to leave the old table intact.
         apply_batch(runner, &rules).await.map_err(response_io)?;
     }
     Ok(())
+}
+
+pub(crate) fn ftp_ports_open(fs: &FsRoot) -> io::Result<bool> {
+    match fs.open_trusted_file(Path::new(FTP_PORTS_OPEN), 0o077) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn writer_lock(
+    fs: &FsRoot,
+    deadline: Instant,
+) -> io::Result<nix::fcntl::Flock<std::fs::File>> {
+    loop {
+        match state::lock(fs) {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn ftps_firewall_issue(fs: &FsRoot) -> Option<ServiceRecoveryError> {
+    fs.open_trusted_file(Path::new(FTP_FIREWALL_FAILURE), 0o077)
+        .ok()?;
+    Some(ServiceRecoveryError {
+        service: crate::ftp::UNIT.into(),
+        message: FTP_FIREWALL_MESSAGE.into(),
+    })
+}
+
+fn remove_ftp_marker(fs: &FsRoot, path: &str) -> io::Result<()> {
+    match fs.remove_file(Path::new(path)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+async fn ftps_chain(runner: &dyn CommandRunner) -> io::Result<Option<String>> {
+    let output = runner
+        .run(&nft().args([
+            "--numeric",
+            "list",
+            "chain",
+            "inet",
+            rules::TABLE,
+            rules::FTPS,
+        ]))
+        .await?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+// Called under the configuration transaction lock. Only replace the listener
+// chain on an initialized firewall, so previews and conntrack counters survive.
+pub(crate) async fn refresh_ftp(fs: &FsRoot, runner: &dyn CommandRunner) -> io::Result<()> {
+    let _writer = writer_lock(fs, Instant::now() + Duration::from_secs(8)).await?;
+    let desired = crate::ftp::enabled(fs)?;
+    if ftps_chain(runner).await?.is_none() {
+        let state = Journal::load(fs).map_err(response_io)?.1;
+        if !desired && state.is_none() {
+            return remove_ftp_marker(fs, FTP_PORTS_OPEN);
+        }
+        // Initialize the chain or migrate a table written by the old agent.
+        // Across agent starts the journal owns only the confirmed policy.
+        install(
+            runner,
+            &rules::render(
+                &state.map(confirmed).unwrap_or_default(),
+                unix_time(),
+                None,
+                false,
+            ),
+        )
+        .await
+        .map_err(response_io)?;
+    }
+    if !desired {
+        remove_ftp_marker(fs, FTP_PORTS_OPEN)?;
+        return replace_ftps_chain(runner, false).await;
+    }
+
+    let result = async {
+        crate::ftp::ports::verify_tenant_policy(fs, runner).await?;
+        config_txn::run(
+            runner,
+            &Command::new("/usr/bin/systemctl", Duration::from_secs(5))
+                .args(["start", crate::ftp::SLICE]),
+            "start the dedicated FTPS slice",
+        )
+        .await
+        .map_err(io::Error::other)?;
+        replace_ftps_chain(runner, true).await?;
+        fs.write_atomic(FTP_PORTS_OPEN, b"1\n", 0o600, crate::site::agent_owner())?;
+        remove_ftp_marker(fs, FTP_FIREWALL_FAILURE)
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "{FTP_FIREWALL_MESSAGE}");
+        remove_ftp_marker(fs, FTP_PORTS_OPEN)?;
+        replace_ftps_chain(runner, false).await?;
+        fs.write_atomic(
+            FTP_FIREWALL_FAILURE,
+            b"1\n",
+            0o600,
+            crate::site::agent_owner(),
+        )?;
+        return Err(io::Error::other(FTP_FIREWALL_MESSAGE));
+    }
+    Ok(())
+}
+
+async fn replace_ftps_chain(runner: &dyn CommandRunner, open: bool) -> io::Result<()> {
+    use std::fmt::Write as _;
+
+    let chain = format!("inet {} {}", rules::TABLE, rules::FTPS);
+    let mut rendered = String::new();
+    rules::ftp_rules(&mut rendered, "", open);
+    let mut batch = format!("flush chain {chain}\n");
+    for rule in rendered.lines() {
+        let _ = writeln!(batch, "add rule {chain} {rule}");
+    }
+    let command = |args: &[&str]| {
+        nft()
+            .args(args.iter().copied())
+            .input(Zeroizing::new(batch.as_bytes().to_vec()))
+    };
+    config_txn::run(
+        runner,
+        &command(&["--check", "--file", "-"]),
+        "validate FTPS socket rules",
+    )
+    .await
+    .map_err(io::Error::other)?;
+    config_txn::run(
+        runner,
+        &command(&["--file", "-"]).wait_for_exit_on_failure(),
+        "apply FTPS socket rules",
+    )
+    .await
+    .map_err(io::Error::other)?;
+    if ftps_chain(runner)
+        .await?
+        .is_some_and(|rules| rules.contains(rules::ftp_verdict_marker(open)))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "could not verify the live FTPS socket rules",
+        ))
+    }
 }
 
 fn response_io(error: ResponseError) -> io::Error {
@@ -596,6 +784,9 @@ pub(crate) async fn watch(ops: &Operations) {
     loop {
         let tick = interval.tick().await;
         let mut firewall = ops.firewall.lock().await;
+        let Ok(_writer) = state::lock(&ops.fs) else {
+            continue;
+        };
         let enabled = match firewall.settle(ops, unix_time(), Instant::now()).await {
             Ok(()) => {
                 if let Err(error) = firewall.sync_proxies(ops, unix_time()).await {
@@ -670,7 +861,11 @@ pub(crate) async fn remove(
     .await;
     if result.is_err()
         && let Some(state) = state
-        && let Err(error) = install(runner, &rules::render(&state, unix_time(), None)).await
+        && let Err(error) = install(
+            runner,
+            &rules::render(&state, unix_time(), None, ftp_ports_open(fs)?),
+        )
+        .await
     {
         tracing::error!(
             message = error.message,

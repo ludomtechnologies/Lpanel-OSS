@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    UniqueConstraint,
     delete,
     event,
     func,
@@ -347,6 +348,21 @@ class Site(Base):
     @property
     def pending_action(self) -> JsonValue:
         return (self.pending_operation or {}).get("action")
+
+
+class WebdavLogin(Base):
+    __tablename__ = "webdav_logins"
+    __table_args__ = (UniqueConstraint("account_id", "name"),)
+
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
+    password_hash: Mapped[str]
+    read_only: Mapped[bool]
 
 
 class MonitoringServer(Base):

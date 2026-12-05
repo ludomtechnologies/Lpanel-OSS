@@ -250,6 +250,7 @@ impl Fixture {
             Action::Inspect | Action::PhpPool => {
                 unreachable!("inspection does not apply a transaction")
             }
+            Action::Webdav => unreachable!("WebDAV does not switch PHP pools"),
             Action::SetPhp => (
                 prepare_php_switch(fs, "alice", "example.com", "8.4", false, deadline)
                     .unwrap()
@@ -2707,6 +2708,70 @@ async fn alias_replacement_restores_the_previous_vhost_on_nginx_validation_failu
     );
     assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn webdav_requires_https_and_restores_a_legacy_vhost_on_validation_failure() {
+    let fixture = Fixture::with_outputs(
+        successful_change()
+            .chain([0, 1, 0].map(output))
+            .chain(shared_pool_change()),
+    );
+    fixture
+        .create("example.com", &["old.example.com"])
+        .await
+        .unwrap();
+    let params = json!({"user":"alice", "domain":"example.com"});
+    let error = fixture
+        .site(Action::Webdav, params.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+    for (file, mode) in [("fullchain.pem", 0o644), ("privkey.pem", 0o600)] {
+        let path = crate::templates::certificate_dir("example.com").join(file);
+        let path = fixture.path(path.to_str().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"certificate fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let original = fs::read(fixture.path(VHOST)).unwrap();
+    let error = fixture
+        .site(Action::Webdav, params.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.code, ErrorCode::ConfigTestFailed),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(fixture.path(VHOST)).unwrap(), original);
+    assert!(fixture.ops.fs.journals().unwrap().is_empty());
+    assert_eq!(
+        fixture.site(Action::Webdav, params.clone()).await.unwrap(),
+        json!({"enabled": true})
+    );
+    let rendered = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    assert!(rendered.contains("server_name example.com old.example.com;"));
+    assert!(rendered.contains("if ($scheme != https)"));
+    assert!(rendered.contains("if ($host != example.com)"));
+    assert!(rendered.contains("proxy_http_version 1.1;"));
+    assert!(rendered.contains("proxy_request_buffering off;"));
+    let zone = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix("limit_conn_zone $server_name zone="))
+        .and_then(|line| line.strip_suffix(":512k;"))
+        .unwrap();
+    assert!(zone.starts_with("lpanel_webdav_"));
+    assert!(rendered.contains(&format!("limit_conn {zone} 8;")));
+    assert!(rendered.contains("limit_conn_dry_run off;"));
+    assert!(rendered.contains("limit_conn_status 429;"));
+    assert!(rendered.contains("client_body_timeout 15s;"));
+    let calls = fixture.runner.calls();
+    assert_eq!(calls[calls.len() - 2].args, ["reload", "nginx.service"]);
+    assert_eq!(
+        fixture.site(Action::Webdav, params).await.unwrap(),
+        json!({"enabled": true})
+    );
+    assert_eq!(fixture.runner.calls().len(), calls.len());
 }
 
 struct InspectDisabledVhostCheck {

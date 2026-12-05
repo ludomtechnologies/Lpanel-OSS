@@ -1151,6 +1151,7 @@ impl ScopedCommand<'_> {
             .map_or(268_435_456, |(_, limit)| *limit);
         let args = [
             "--scope".to_owned(),
+            "--slice=system.slice".to_owned(),
             "--quiet".to_owned(),
             "--collect".to_owned(),
             "--no-ask-password".to_owned(),

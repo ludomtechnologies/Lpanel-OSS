@@ -204,6 +204,19 @@ impl RecoveryHealth {
         health
     }
 
+    pub(crate) async fn finish_startup_recovery(
+        &self,
+        fs: &FsRoot,
+        runner: &dyn CommandRunner,
+    ) -> Result<(), ConfigError> {
+        // The caller holds the configuration mutex. Finish any outstanding
+        // startup work before inspecting the configuration for job submission.
+        if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
+            prepare_configuration(fs, runner, self).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn retry_services(&self, fs: &FsRoot, runner: &dyn CommandRunner) {
         loop {
             self.0.retry.notified().await;
@@ -717,6 +730,7 @@ impl Journal {
                             || appinstall::is_install_manifest(file.path())
                             || file.path() == Path::new(crate::php_versions::DEFAULT_PATH)
                             || crate::cron::is_schedule_state(file.path())
+                            || crate::ftp::is_registry(file.path())
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
@@ -1244,6 +1258,7 @@ pub struct ConfigTxn {
     site_docroot: Option<SiteDocroot>,
     staged_app: Option<StagedApp>,
     phpmyadmin: Option<PhpMyAdminActivation>,
+    ftp_publication: Option<PathBuf>,
     require_active_services: bool,
     require_active_nginx: bool,
     existing_php_pool: Option<String>,
@@ -1296,6 +1311,7 @@ impl ConfigTxn {
             site_docroot: None,
             staged_app: None,
             phpmyadmin: None,
+            ftp_publication: None,
             require_active_services: false,
             require_active_nginx: false,
             existing_php_pool: None,
@@ -1318,6 +1334,10 @@ impl ConfigTxn {
 
     pub(crate) fn require_php_destination(&mut self, version: &str) {
         self.php_destinations.insert(version.to_owned());
+    }
+
+    pub(crate) fn require_ftp_publication(&mut self, root: PathBuf) {
+        self.ftp_publication = Some(root);
     }
 
     pub fn stage(
@@ -1594,6 +1614,7 @@ impl ConfigTxn {
                     if file.content.is_some()
                         && (appinstall::is_install_manifest(&file.path)
                             || crate::cron::is_schedule_state(&file.path)
+                            || crate::ftp::is_registry(&file.path)
                             || file.path == Path::new(crate::php_versions::DEFAULT_PATH))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
@@ -1795,6 +1816,7 @@ impl ConfigTxn {
             site_docroot,
             staged_app,
             phpmyadmin,
+            ftp_publication,
             require_active_services,
             require_active_nginx,
             existing_php_pool,
@@ -2152,6 +2174,9 @@ impl ConfigTxn {
                 {
                     if let Some(domain) = crate::dns::reload_domain(&remaining) {
                         crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
+                    } else if crate::ftp::is_apply(&remaining) {
+                        check_deadline(deadline)?;
+                        run(&apply_runner, &remaining, "apply FTPS").await?;
                     } else {
                         run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
                     }
@@ -2163,6 +2188,18 @@ impl ConfigTxn {
                         verify_restart(runner, service, false, deadline).await?;
                     }
                 }
+            }
+            if let Some(root) = &ftp_publication {
+                // Recovery reapplies the restored registry without checking
+                // for the forward transaction's credential.
+                timeout_at(deadline, crate::ftp::verify_publication(&fs, runner, root))
+                    .await
+                    .map_err(|_| ConfigError::TimedOut)?
+                    .map_err(|source| ConfigError::File {
+                        action: "verify FTPS login publication",
+                        path: root.clone(),
+                        source,
+                    })?;
             }
             queue::apply(&fs, runner, &journal.queue_workers, deadline).await?;
             if let Some(app) = &staged_app {
@@ -3490,6 +3527,19 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(crate::php_versions::ftp_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::ftp_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await
+            {
+                record_service_error(report, "FTPS package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(mail::JOURNAL) {
             if let Err(error) = mail::recover_locked(fs, runner).await {
                 record_service_error(report, "mail publication", error.to_string());

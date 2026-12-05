@@ -13,6 +13,7 @@ from lpanel.routers.admin import (
     backups,
     databases,
     firewall,
+    ftp,
     license,
     monitoring,
     nodes,
@@ -39,6 +40,7 @@ router.include_router(accounts.router)
 router.include_router(dns.admin_router)
 router.include_router(apps.router)
 router.include_router(backups.router)
+router.include_router(ftp.router)
 router.include_router(databases.router)
 router.include_router(firewall.router)
 router.include_router(orders.router)

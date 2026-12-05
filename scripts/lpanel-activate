@@ -32,6 +32,9 @@ PHP_DIR=/etc/php
 PHP_FPM_BIN_DIR=/usr/sbin
 DNS_DIRECTORY=/etc/powerdns/lpanel
 NGINX_PROBE_UNIT="$SYSTEMD_DIR/nginx.service.d/50-lpanel-probe.conf"
+FTP_BIND_DROPIN=50-lpanel-ftp-bind.conf
+FTP_TENANT_SLICES=(system.slice user.slice lpanel.slice)
+FTP_RESERVE_UNIT=lpanel-ftp-reserve-ports.service
 API_SWITCH_GUARD="$SYSTEMD_DIR/lpanel-api.service.d/50-lpanel-db-rollback.conf"
 API_LEGACY_DROPIN="$SYSTEMD_DIR/lpanel-api.service.d/40-lpanel-legacy-api.conf"
 API_MAINTENANCE_ENV="$ETC/activation-maintenance.env"
@@ -368,6 +371,7 @@ install_php_stop_policy() (
   cat >"$work/new" <<'EOF' || return 1
 # Managed by Lpanel
 [Service]
+Slice=system.slice
 TimeoutStopSec=10s
 KillMode=control-group
 SendSIGKILL=yes
@@ -840,10 +844,10 @@ snapshot_unit() {
 }
 
 snapshot_units() {
-  local release suffix file
+  local release suffix file slice path
   # Keep timers first so rollback can stop them before removing their services.
-  for suffix in timer socket service; do
-    if [[ "$ROLE" == panel ]]; then
+  for suffix in timer socket service slice; do
+    if [[ "$ROLE" == panel && "$suffix" != slice ]]; then
       snapshot_unit "lpanel-phpmyadmin-update.$suffix" || return 1
     fi
     for release in "$@"; do
@@ -854,6 +858,15 @@ snapshot_units() {
       done
     done
   done
+  if [[ "$ROLE" == panel ]]; then
+    for slice in "${FTP_TENANT_SLICES[@]}"; do
+      path="$slice.d/$FTP_BIND_DROPIN"
+      if [[ -e "$SYSTEMD_DIR/$path" || -L "$SYSTEMD_DIR/$path" ]]; then
+        mkdir -p -- "$unit_backup/$slice.d" &&
+          cp -a -- "$SYSTEMD_DIR/$path" "$unit_backup/$path" || return 1
+      fi
+    done
+  fi
 }
 
 same_unit_file() {
@@ -915,6 +928,9 @@ restore_unit_files() {
     fi
     restore_unit_enablement "$name" "${previous_enablement[$name]}" || return 1
   done
+  if [[ "$ROLE" == panel ]]; then
+    change_ftp_bind_policy "$unit_backup" restore || return 1
+  fi
   sync -- "$SYSTEMD_DIR" && systemctl daemon-reload
 }
 
@@ -950,6 +966,39 @@ verify_restored_units() {
   done
 }
 
+change_ftp_bind_policy() (
+  local source="$1" action="$2" slice target policy work
+  work="$(mktemp -d "$SYSTEMD_DIR/.lpanel-bind.XXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  for slice in "${FTP_TENANT_SLICES[@]}"; do
+    target="$SYSTEMD_DIR/$slice.d/$FTP_BIND_DROPIN"
+    policy="$source/packaging/ftp-bind-policy.conf"
+    if [[ "$action" == restore ]]; then policy="$source/$slice.d/$FTP_BIND_DROPIN"; fi
+    if same_unit_file "$policy" "$target"; then continue; fi
+    if [[ -e "$policy" || -L "$policy" ]]; then
+      install -d -m 0755 -- "${target%/*}" &&
+        cp -a -- "$policy" "$work/next" &&
+        { [[ -L "$policy" ]] || sync -- "$work/next"; } &&
+        mv -fT -- "$work/next" "$target" || return 1
+    else
+      rm -f -- "$target" || return 1
+    fi
+    sync -- "${target%/*}" || return 1
+  done
+)
+
+realize_ftp_bind_policy() {
+  local slice memory
+  for slice in "${FTP_TENANT_SLICES[@]}"; do
+    # Re-realize active cgroups as well as loading the persistent drop-ins.
+    # Setting the existing accounting value invalidates the cgroup without
+    # restarting services or changing the administrator's accounting policy.
+    memory="$(systemctl show --property=MemoryAccounting --value -- "$slice")" || return 1
+    [[ "$memory" == yes || "$memory" == no ]] || return 1
+    systemctl set-property --runtime -- "$slice" "MemoryAccounting=$memory" || return 1
+  done
+}
+
 install_units() (
   local r="$1" changed="${2:-0}" f name work
   if [[ "$ROLE" == panel ]] && grep -Fxq 'SupplementaryGroups=lpanel-proxy' \
@@ -962,7 +1011,7 @@ install_units() (
   fi
   work="$(mktemp -d "$SYSTEMD_DIR/.lpanel-install-units.XXXXXX")" || return 1
   trap 'rm -rf -- "$work"' EXIT
-  for f in "$r/packaging/systemd/$ROLE"/*.{service,timer,socket}; do
+  for f in "$r/packaging/systemd/$ROLE"/*.{service,timer,socket,slice}; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f")"
     if retired_panel_unit "$name"; then continue; fi
@@ -972,7 +1021,17 @@ install_units() (
       changed=1
     fi
   done
+  if [[ "$ROLE" == panel ]]; then
+    change_ftp_bind_policy "$r" install || return 1
+    if [[ ! -f "$r/packaging/systemd/panel/$FTP_RESERVE_UNIT" && -f "$SYSTEMD_DIR/$FTP_RESERVE_UNIT" ]]; then
+      systemctl disable --now "$FTP_RESERVE_UNIT" && rm -- "$SYSTEMD_DIR/$FTP_RESERVE_UNIT" || return 1
+      changed=1
+    fi
+  fi
   if [[ $changed -eq 1 ]]; then sync -- "$SYSTEMD_DIR" && systemctl daemon-reload || return 1; fi
+  if [[ "$ROLE" == panel && -f "$r/packaging/ftp-bind-policy.conf" ]]; then
+    realize_ftp_bind_policy || log "could not apply the live tenant bind policy; FTPS will verify the restrictions before opening ports"
+  fi
   return 0
 )
 
@@ -1004,6 +1063,11 @@ fi
 
 start_services() {
   local name state directory migrated=0 boot_unit=lpanel-panel-firewall.service
+  if [[ "$ROLE" == panel && -f "$PREFIX/current/packaging/systemd/panel/$FTP_RESERVE_UNIT" ]]; then
+    if ! { systemctl enable "$FTP_RESERVE_UNIT" && systemctl start "$FTP_RESERVE_UNIT"; }; then
+      log "could not reserve FTP ports from automatic allocation; FTPS will verify the reservation before opening ports"
+    fi
+  fi
   if [[ "$ROLE" == panel && -f "$PREFIX/current/packaging/systemd/panel/$boot_unit" ]]; then
     atomic_link "$(current_dir)" "$PREFIX/firewall-boot" && sync -- "$PREFIX" || return 1
     systemctl enable "$boot_unit" || return 1

@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from lpanel.routers.dependencies import has_host
-from lpanel.services import site_settings
+from lpanel.services import site_settings, webdav
 
 API_BODY_LIMIT = 64 * 1024
 # JSON may escape each byte of the configured maximum-length vacation text.
@@ -116,6 +116,9 @@ class PanelIngress:
 
         path = scope["path"]
         headers = Headers(scope=scope)
+        if webdav.PROXY_HEADER in headers and not path.startswith(webdav.PREFIX):
+            await self.reject(scope, receive, send, 404, "WebDAV endpoint required.")
+            return
         exchange_socket = (
             scope.get("server") == (PMA_EXCHANGE_SOCKET, None)
             and scope.get("client") is None

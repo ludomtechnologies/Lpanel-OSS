@@ -1,0 +1,32 @@
+[Unit]
+Description=Lpanel managed Pure-FTPd
+BindsTo=lpanel-agent.service
+After=network.target lpanel-agent.service
+
+[Service]
+Type=exec
+User=root
+Slice=lpanelftp.slice
+EnvironmentFile=/etc/lpanel/lpanel.conf
+ExecStart=/opt/lpanel/current/bin/lpanel-agent ftp-launch
+ExecStartPost=/opt/lpanel/current/bin/lpanel-agent ftp-probe
+ExecReload=/opt/lpanel/current/bin/lpanel-agent ftp-reload $MAINPID
+RuntimeDirectory=lpanel-ftp
+RuntimeDirectoryMode=0700
+PrivateMounts=yes
+UMask=0077
+KillMode=control-group
+Restart=on-failure
+RestartSec=5s
+OOMPolicy=kill
+# Budget 350 MiB for 50 concurrent 7 MiB verifications and 162 MiB for TLS and FTP workers.
+MemoryMax=512M
+TasksMax=192
+TimeoutStartSec=20
+TimeoutStopSec=5
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes

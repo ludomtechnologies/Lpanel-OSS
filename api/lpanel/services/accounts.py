@@ -3,10 +3,11 @@ import fcntl
 import os
 import re
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic, monotonic_ns, sleep
+from typing import Literal
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy import delete as sql_delete
@@ -35,7 +36,7 @@ from lpanel.models import (
     Site,
     User,
 )
-from lpanel.services import hosted_config
+from lpanel.services import hosted_config, webdav_auth
 from lpanel.services.audit import audit
 
 USERNAME_PATTERN = r"^[a-z][a-z0-9]{2,31}$"
@@ -161,24 +162,58 @@ def apply_database_connection_limits(
 
 
 @contextmanager
-def _account_lock(database_path: Path, username: str) -> Iterator[None]:
+def _lock_file(path: Path, *, shared: bool = False, wait: float = 0) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = monotonic() + wait
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise AccountConflict(
+                        "An operation for this account is in progress."
+                    ) from None
+                sleep(min(remaining, 0.01))
+        # The file stays in place so all API processes lock the same inode.
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _account_lock(
+    database_path: Path,
+    username: str,
+    *,
+    shared: bool = False,
+    webdav: Literal["request", "revoke"] | None = None,
+) -> Iterator[None]:
     database_path = database_path.resolve()
     key = sha256(
         os.fsencode(database_path.name) + b"\0" + username.encode()
     ).hexdigest()
     path = database_path.with_name(f".lpanel-account-{key}.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise AccountConflict(
-                "An operation for this account is in progress."
-            ) from None
-        # The file stays in place so all API processes lock the same inode.
+    gate = path.with_suffix(".webdav.lock")
+    active = path.with_suffix(".webdav-active.lock")
+    with ExitStack() as locks:
+        if webdav == "revoke":
+            # Close admission while waiting for requests that already hold
+            # the account lock. Allow the 35-second request budget to expire.
+            locks.enter_context(_lock_file(gate, wait=1))
+            locks.enter_context(_lock_file(active, wait=40))
+        if webdav == "request":
+            with _lock_file(gate, shared=True):
+                # Hold the drain lock until the account lock has been released.
+                locks.enter_context(_lock_file(active, shared=True))
+                locks.enter_context(_lock_file(path, shared=shared))
+        else:
+            # Keep the immediate conflict for unrelated account operations.
+            locks.enter_context(_lock_file(path, shared=shared))
         yield
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -188,6 +223,8 @@ def lock_existing(
     account_id: int,
     *,
     owner_user_id: int | None = None,
+    shared: bool = False,
+    webdav: Literal["request", "revoke"] | None = None,
 ) -> Iterator[None]:
     with db.begin():
         query = select(Account.username).where(Account.id == account_id)
@@ -196,7 +233,7 @@ def lock_existing(
         username = db.scalar(query)
         if username is None:
             raise AccountNotFound("Account not found.")
-    with _account_lock(database_path, username):
+    with _account_lock(database_path, username, shared=shared, webdav=webdav):
         # Callers must reload the account after locking. Its ID is never reused.
         yield
 
@@ -429,7 +466,7 @@ def delete(
     )
     with (
         hosted_config.lock(db, database_path),
-        lock_existing(db, database_path, account_id),
+        lock_existing(db, database_path, account_id, webdav="revoke"),
     ):
         with write_transaction(db):
             account = get(db, account_id)
@@ -574,7 +611,9 @@ def _set_suspended(
 ) -> Account:
     with (
         hosted_config.lock(db, database_path),
-        lock_existing(db, database_path, account_id),
+        lock_existing(
+            db, database_path, account_id, webdav="revoke" if suspended else None
+        ),
     ):
         op = "account.suspend" if suspended else "account.unsuspend"
         with write_transaction(db):
@@ -591,4 +630,6 @@ def _set_suspended(
             account = get(db, account_id)
             account.status = "suspended" if suspended else "active"
             audit(db, op, f"account:{account_id}", user_id=user_id, ip=ip)
-            return account
+        if suspended:
+            webdav_auth.invalidate(account_id)
+        return account

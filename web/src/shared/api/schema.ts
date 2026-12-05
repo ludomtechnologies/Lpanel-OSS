@@ -1350,6 +1350,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/ftp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ftp Settings */
+        get: operations["ftp_settings_api_admin_tools_ftp_get"];
+        /** Set Ftp Settings */
+        put: operations["set_ftp_settings_api_admin_tools_ftp_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/tools/php-versions": {
         parameters: {
             query?: never;
@@ -1726,6 +1744,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/accounts/{id}/ftp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Ftp */
+        get: operations["list_ftp_api_client_accounts__id__ftp_get"];
+        put?: never;
+        /** Create Ftp */
+        post: operations["create_ftp_api_client_accounts__id__ftp_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/ftp/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Ftp */
+        put: operations["update_ftp_api_client_accounts__id__ftp__name__put"];
+        post?: never;
+        /** Delete Ftp */
+        delete: operations["delete_ftp_api_client_accounts__id__ftp__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/accounts/{id}/resource-usage": {
         parameters: {
             query?: never;
@@ -1738,6 +1792,42 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/webdav": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Webdav */
+        get: operations["list_webdav_api_client_accounts__id__webdav_get"];
+        put?: never;
+        /** Create Webdav */
+        post: operations["create_webdav_api_client_accounts__id__webdav_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/webdav/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Webdav */
+        put: operations["update_webdav_api_client_accounts__id__webdav__name__put"];
+        post?: never;
+        /** Delete Webdav */
+        delete: operations["delete_webdav_api_client_accounts__id__webdav__name__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3942,6 +4032,108 @@ export interface components {
             /** Local */
             local: string;
         };
+        /** FtpCreate */
+        FtpCreate: {
+            /** Name */
+            name: string;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /** Quota Files */
+            quota_files: number;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Sessions */
+            sessions: number;
+            /** Site Id */
+            site_id: number;
+        };
+        /** FtpInput */
+        FtpInput: {
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /** Quota Files */
+            quota_files: number;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Sessions */
+            sessions: number;
+            /** Site Id */
+            site_id: number;
+        };
+        /** FtpJob */
+        FtpJob: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** FtpListView */
+        FtpListView: {
+            /** Accounts */
+            accounts: components["schemas"]["FtpLogin"][];
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+            /** Limit */
+            limit: number;
+            /** Max Quota Mb */
+            max_quota_mb: number;
+            /** Port */
+            port: number;
+            /** Sites */
+            sites: components["schemas"]["FtpSite"][];
+        };
+        /** FtpLogin */
+        FtpLogin: {
+            /** Directory */
+            directory: string;
+            /** Name */
+            name: string;
+            /** Quota Files */
+            quota_files: number;
+            /** Quota Mb */
+            quota_mb: number;
+            /** Sessions */
+            sessions: number;
+            /** Site */
+            site: string;
+            /** Username */
+            username: string;
+        };
+        /** FtpSetting */
+        FtpSetting: {
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** FtpSettingsView */
+        FtpSettingsView: {
+            /** Enabled */
+            enabled: boolean;
+            /** Host */
+            host: string;
+            /** Installed */
+            installed: boolean;
+            /** Passive Ports */
+            passive_ports: string;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Port */
+            port: number;
+            /** Running */
+            running: boolean;
+        };
+        /** FtpSite */
+        FtpSite: {
+            /** Domain */
+            domain: string;
+            /** Id */
+            id: number;
+        };
         /** GuardAccount */
         GuardAccount: {
             /** Id */
@@ -5682,6 +5874,60 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** WebdavCreate */
+        WebdavCreate: {
+            /** Name */
+            name: string;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /** Read Only */
+            read_only: boolean;
+            /** Site Id */
+            site_id: number;
+        };
+        /** WebdavEdit */
+        WebdavEdit: {
+            /** Password */
+            password?: string | null;
+            /** Read Only */
+            read_only: boolean;
+        };
+        /** WebdavList */
+        WebdavList: {
+            /** Limit */
+            limit: number;
+            /** Logins */
+            logins: components["schemas"]["WebdavLoginView"][];
+            /** Sites */
+            sites: components["schemas"]["WebdavSite"][];
+        };
+        /** WebdavLoginView */
+        WebdavLoginView: {
+            /** Available */
+            available: boolean;
+            /** Csrf Token */
+            csrf_token: string | null;
+            /** Directory */
+            directory: string;
+            /** Name */
+            name: string;
+            /** Read Only */
+            read_only: boolean;
+            /** Site Id */
+            site_id: number;
+            /** Url */
+            url: string;
+        };
+        /** WebdavSite */
+        WebdavSite: {
+            /** Domain */
+            domain: string;
+            /** Id */
+            id: number;
         };
     };
     responses: never;
@@ -8550,6 +8796,59 @@ export interface operations {
             };
         };
     };
+    ftp_settings_api_admin_tools_ftp_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FtpSettingsView"];
+                };
+            };
+        };
+    };
+    set_ftp_settings_api_admin_tools_ftp_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FtpSetting"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FtpJob"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_php_versions_api_admin_tools_php_versions_get: {
         parameters: {
             query?: never;
@@ -9216,6 +9515,147 @@ export interface operations {
             };
         };
     };
+    list_ftp_api_client_accounts__id__ftp_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FtpListView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_ftp_api_client_accounts__id__ftp_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FtpCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FtpLogin"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_ftp_api_client_accounts__id__ftp__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FtpInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FtpLogin"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_ftp_api_client_accounts__id__ftp__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     account_resource_usage_api_client_accounts__id__resource_usage_get: {
         parameters: {
             query?: never;
@@ -9235,6 +9675,147 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ResourceUsage"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_webdav_api_client_accounts__id__webdav_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_webdav_api_client_accounts__id__webdav_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebdavCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavLoginView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_webdav_api_client_accounts__id__webdav__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebdavEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavLoginView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_webdav_api_client_accounts__id__webdav__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

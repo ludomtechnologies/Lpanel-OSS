@@ -202,6 +202,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(installed.as_bytes(), CONTENTS);
+        assert!(installed.lines().any(|line| line == "Slice=system.slice"));
         let calls = runner.calls();
         assert_eq!(calls[0].args, ["daemon-reload"]);
         assert_eq!(calls[1].args, ["show", PROPERTIES, "--", unit]);

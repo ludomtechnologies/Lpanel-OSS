@@ -9,6 +9,8 @@ const icons = {
   traffic: Globe,
   'resource-usage': Boxes,
   files: Folder,
+  ftp: Folder,
+  webdav: Folder,
   dns: Globe,
   apps: Boxes,
   databases: Database,

@@ -1,4 +1,5 @@
 pub mod dns;
+pub mod ftp;
 pub mod hosted_runtime;
 
 use std::{

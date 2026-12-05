@@ -120,6 +120,12 @@ unit_paths() {
   unit_files=()
   dropin_dirs=()
   for directory in "$SYSTEMD_DIR" "$ROOT/run/systemd/system"; do
+    if [[ "$role" == panel ]]; then
+      for unit in system.slice user.slice lpanel.slice; do
+        path="$directory/$unit.d/50-lpanel-ftp-bind.conf"
+        if exists "$path"; then unit_files+=("$path"); fi
+      done
+    fi
     for unit in "${units[@]}"; do
       path="$directory/$unit"
       if exists "$path"; then unit_files+=("$path"); fi
@@ -846,7 +852,8 @@ main() {
       timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
         lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer)
       services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
-        lpanel-phpmyadmin-exchange.socket lpanel-api.service
+        lpanel-phpmyadmin-exchange.socket lpanel-api.service lpanel-ftp.service lpanelftp.slice
+        lpanel-ftp-reserve-ports.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
         lpanel-phpmyadmin-update.service)
       agent_unit=(lpanel-agent.service)

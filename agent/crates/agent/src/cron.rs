@@ -968,6 +968,7 @@ mod tests {
         let command = &calls[0];
         assert_eq!(command.program, "/usr/bin/systemd-run");
         for arg in [
+            "--slice=system.slice",
             "--reuid=23001",
             "--regid=23002",
             "--clear-groups",

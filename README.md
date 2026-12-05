@@ -67,6 +67,8 @@ Using Cloudflare? See [Cloudflare setup](docs/CLOUDFLARE.md) for proxied DNS, re
 
 For DNS hosting on the panel server, see [Authoritative DNS setup](docs/DNS.md).
 
+Enable optional FTPS under **Admin → Tools**. FTP passwords use Argon2id with `m=7168` KiB (7 MiB), `t=5`, and `p=1`. Pure-FTPd allows up to 50 connections total and four per source IP. Its 512 MiB memory cap covers 350 MiB for up to 50 concurrent password checks and leaves 162 MiB for the daemon, workers, and TLS.
+
 ## Author install
 
 The Lpanel author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:

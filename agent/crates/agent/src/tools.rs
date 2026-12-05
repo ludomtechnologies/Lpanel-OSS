@@ -498,6 +498,7 @@ async fn install_composer(
                 "--wait",
                 "--collect",
                 "--quiet",
+                "--slice=system.slice",
                 "--property=DynamicUser=yes",
                 "--property=ProtectHome=yes",
                 "--property=ReadWritePaths=/mnt",

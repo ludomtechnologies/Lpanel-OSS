@@ -191,6 +191,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("appinstall.set_queue_worker", |ops, params, deadline| {
         Box::pin(appinstall::set_worker(ops, params, deadline))
     }),
+    ("ftp.manage", |ops, params, deadline| {
+        Box::pin(crate::ftp::dispatch(ops, params, deadline, false))
+    }),
+    ("ftp.configure", |ops, params, deadline| {
+        Box::pin(crate::ftp::dispatch(ops, params, deadline, true))
+    }),
     ("firewall.status", |ops, params, deadline| {
         Box::pin(firewall::dispatch(
             ops,
@@ -487,6 +493,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("site.inspect", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
     }),
+    ("files.drain", |ops, params, deadline| {
+        Box::pin(crate::files::drain(ops, params, deadline))
+    }),
+    ("site.webdav", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::Webdav, params, deadline))
+    }),
     ("site.php_pool", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::PhpPool, params, deadline))
     }),
@@ -685,6 +697,7 @@ impl Operations {
         .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
         let mut errors = self.recovery.report().await.service_errors;
         errors.extend(self.firewall_boot_issue.clone());
+        errors.extend(firewall::ftps_firewall_issue(&self.fs));
         let status = if errors.is_empty() { "ok" } else { "degraded" };
         info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)
@@ -866,10 +879,17 @@ impl Operations {
         }
         args.push(&unit);
 
-        // Decline to dispatch against configurations being applied or
-        // recovered. Release the inspection lock before invoking systemctl.
+        // Serialize submission against configuration writes, then let other
+        // transactions proceed while systemd settles the job.
+        let config_lock = timeout_at(prepare_by, self.fs.lock_local_configuration())
+            .await
+            .map_err(|_| timed_out())?;
+        self.recovery
+            .finish_startup_recovery(&self.fs, self.runner.as_ref())
+            .await
+            .map_err(|error| ResponseError::new(ErrorCode::Conflict, error.to_string()))?;
         let fs = self.fs.clone();
-        spawn_blocking(move || fs.lock_configuration_for_read().map(drop))
+        let inspection_lock = spawn_blocking(move || fs.lock_configuration_for_read())
             .await
             .map_err(io::Error::other)
             .and_then(|result| result)
@@ -882,6 +902,8 @@ impl Operations {
             })?;
 
         let submitted = self.run(SYSTEMCTL, args, prepare_by).await?;
+        drop(inspection_lock);
+        drop(config_lock);
         if !submitted.status.success() {
             return Err(command_failed(
                 &format!("systemctl {}", action.verb()),

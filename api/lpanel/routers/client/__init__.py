@@ -14,11 +14,13 @@ from lpanel.routers.client import (
     appinstall,
     apps,
     backups,
+    ftp,
     hosting_tools,
     monitoring,
     orders,
     resources,
     runtime,
+    webdav,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -49,6 +51,8 @@ router.include_router(monitoring.router)
 router.include_router(traffic.client_router)
 router.include_router(mail_router)
 router.include_router(backups.router)
+router.include_router(ftp.router)
+router.include_router(webdav.router)
 
 
 class ClientProfileView(BaseModel):

@@ -1,22 +1,86 @@
 use std::{fmt::Write as _, net::IpAddr};
 
-use lpanel_proto::validate::FirewallPolicy;
+use lpanel_proto::validate::{
+    FirewallPolicy,
+    ftp::{FTP_PASSIVE_FIRST, FTP_PASSIVE_LAST, FTP_PORT},
+};
 use ring::digest::{SHA256, digest};
 
 use super::{Ban, Configuration, State};
+use crate::ftp::{CONNECTIONS_PER_SOURCE, SLICE};
 
 pub(super) const TABLE: &str = "lpanel_firewall";
+pub(super) const FTPS: &str = "ftps_listener";
+const FTP_PORTS: &str = "ftp_ports";
+const FTPS_ADMITTED: &str = "0x40000000";
+
+pub(super) fn ftp_verdict_marker(open: bool) -> &'static str {
+    if open {
+        "Lpanel FTPS socket filter"
+    } else {
+        "Lpanel FTPS closed"
+    }
+}
+
+// The dedicated top-level slice stays active across service restarts. nft
+// resolves the slice to a cgroup ID when it installs the socket expression.
+pub(super) fn ftp_rules(batch: &mut String, prefix: &str, open: bool) {
+    if open {
+        let socket = format!("socket cgroupv2 level 1 \"{SLICE}\"");
+        // The final handshake ACK can look up a TCP request socket, which
+        // has no usable socket cgroup. Carry the SYN admission decision in
+        // conntrack through the handshake and transfer.
+        let syn = "ct state new tcp flags & (fin | syn | rst | ack) == syn";
+        let admit = format!("ct mark set ct mark | {FTPS_ADMITTED} accept");
+        for rule in [
+            format!("ct state established ct mark & {FTPS_ADMITTED} != 0 accept"),
+            format!("tcp dport {FTP_PASSIVE_FIRST}-{FTP_PASSIVE_LAST} {syn} {socket} {admit}"),
+            // The IPv4 loopback probe gets the daemon's own per-IP 421 reply
+            // even when every connection from that address is in use.
+            format!(
+                "iifname \"lo\" ip saddr 127.0.0.1 tcp dport {FTP_PORT} {syn} {socket} {admit}"
+            ),
+            format!(
+                "ip saddr 127.0.0.0/8 tcp dport {FTP_PORT} {syn} {socket} add @ftps4 {{ ip saddr & 255.0.0.0 ct count {CONNECTIONS_PER_SOURCE} }} {admit}"
+            ),
+            format!(
+                "ip saddr != 127.0.0.0/8 tcp dport {FTP_PORT} {syn} {socket} add @ftps4 {{ ip saddr ct count {CONNECTIONS_PER_SOURCE} }} {admit}"
+            ),
+            format!(
+                "tcp dport {FTP_PORT} {syn} {socket} add @ftps6 {{ ip6 saddr & ffff:ffff:ffff:ffff:: ct count {CONNECTIONS_PER_SOURCE} }} {admit}"
+            ),
+        ] {
+            let _ = writeln!(batch, "{prefix}{rule}");
+        }
+    }
+    let _ = writeln!(
+        batch,
+        "{prefix}drop comment \"{}\"",
+        ftp_verdict_marker(open)
+    );
+}
 
 pub(super) struct Rules {
     pub(super) batch: String,
     pub(super) marker: String,
 }
 
-pub(super) fn render(state: &State, now: u64, preview_seconds: Option<u64>) -> Rules {
+pub(super) fn render(state: &State, now: u64, preview_seconds: Option<u64>, ftp: bool) -> Rules {
     // Add then delete also works on the first apply, when the table is absent.
     let mut batch =
         format!("add table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
     let sets_start = batch.len();
+    let _ = writeln!(
+        batch,
+        "  set {FTP_PORTS} {{\n    type inet_service\n    flags interval\n    elements = {{ {FTP_PORT}, {FTP_PASSIVE_FIRST}-{FTP_PASSIVE_LAST} }}\n  }}"
+    );
+    for (name, family) in [("ftps4", "ipv4_addr"), ("ftps6", "ipv6_addr")] {
+        let _ = writeln!(
+            batch,
+            "  set {name} {{\n    type {family}\n    flags dynamic\n    size 16384\n  }}"
+        );
+    }
+    let ftp_start = batch.len();
     if let (Some(pending), Some(seconds)) = (&state.pending, preview_seconds) {
         let _ = writeln!(
             batch,
@@ -41,10 +105,14 @@ pub(super) fn render(state: &State, now: u64, preview_seconds: Option<u64>) -> R
         data_encoding::HEXLOWER.encode(digest(&SHA256, fingerprint.as_bytes()).as_ref())
     );
     batch.insert_str(comment_start, &format!("    comment \"{marker}\";\n"));
+    let mut ftp_chain = format!("  chain {FTPS} {{\n");
+    ftp_rules(&mut ftp_chain, "    ", ftp);
+    ftp_chain.push_str("  }\n");
+    batch.insert_str(ftp_start, &ftp_chain);
+    batch.push_str("  }\n}\n");
     let mut sets = String::new();
     ban_sets(&mut sets, &state.bans, now);
     batch.insert_str(sets_start, &sets);
-    batch.push_str("  }\n}\n");
     Rules { batch, marker }
 }
 
@@ -106,8 +174,18 @@ fn policy(batch: &mut String, name: &str, config: &Configuration) {
             batch,
             "    ip saddr @{name}_deny4 drop\n    ip6 saddr @{name}_deny6 drop"
         );
-        // Only replies to locally initiated connections bypass inbound port rules.
-        batch.push_str("    iifname \"lo\" accept\n    ct direction reply ct state established,related accept\n    meta l4proto { icmp, ipv6-icmp } accept\n    udp sport 67 udp dport 68 accept\n    udp sport 547 udp dport 546 accept\n");
+    }
+    // Only replies to locally initiated connections bypass inbound port rules.
+    batch.push_str("    ct direction reply ct state established,related accept\n");
+    if *enabled && *brute_force {
+        let _ = writeln!(
+            batch,
+            "    tcp dport @{FTP_PORTS} ip saddr @bans4 drop\n    tcp dport @{FTP_PORTS} ip6 saddr @bans6 drop"
+        );
+    }
+    let _ = writeln!(batch, "    tcp dport @{FTP_PORTS} jump {FTPS}");
+    if *enabled {
+        batch.push_str("    iifname \"lo\" accept\n    meta l4proto { icmp, ipv6-icmp } accept\n    udp sport 67 udp dport 68 accept\n    udp sport 547 udp dport 546 accept\n");
         if let Some(access) = config.access {
             let mut peers = vec![access.client_ip];
             if !config.uses_cloudflare() && access.ingress_ip != access.client_ip {

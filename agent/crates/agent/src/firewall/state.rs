@@ -1,15 +1,19 @@
 use std::{
+    fs::File,
     io::{self, Read},
     path::Path,
 };
 
-use nix::unistd::{getegid, geteuid};
+use nix::{
+    fcntl::{Flock, FlockArg},
+    unistd::{getegid, geteuid},
+};
 use serde::{Deserialize, Serialize};
 
 use super::{FsRoot, ResponseError, State, confirmed, storage_error};
 use crate::fs_root::Owner;
 
-const DIRECTORY: &str = "/var/lib/lpanel-agent/firewall";
+pub(super) const DIRECTORY: &str = "/var/lib/lpanel-agent/firewall";
 const SLOTS: [&str; 2] = [
     "/var/lib/lpanel-agent/firewall/generation-0.json",
     "/var/lib/lpanel-agent/firewall/generation-1.json",
@@ -48,6 +52,11 @@ struct LegacyRecord {
 pub(super) struct Journal {
     generation: u64,
     committed: Option<usize>,
+}
+
+pub(super) fn lock(fs: &FsRoot) -> io::Result<Flock<File>> {
+    let directory = fs.private_directory(Path::new(DIRECTORY))?;
+    Flock::lock(directory, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| error.into())
 }
 
 impl Journal {

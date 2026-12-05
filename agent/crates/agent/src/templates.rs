@@ -237,6 +237,18 @@ pub(crate) fn render_vhost_with_root_and_rules(
     root: &str,
     rules: Option<&Rules>,
 ) -> Result<RenderedConfig, ResponseError> {
+    let api_proxy_socket =
+        env::var("LPANEL_API_PROXY_SOCKET").unwrap_or_else(|_| "/run/lpanel-api/proxy.sock".into());
+    if has_tls
+        && !suspended
+        && (!api_proxy_socket.starts_with('/')
+            || api_proxy_socket.len() >= 108
+            || !api_proxy_socket
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)))
+    {
+        return Err(render_error("invalid API proxy socket for hosted HTTPS"));
+    }
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
         user => user,
@@ -244,6 +256,8 @@ pub(crate) fn render_vhost_with_root_and_rules(
         domain => domain,
         aliases => aliases,
         tls_dir => has_tls.then(|| certificate_dir(domain).display().to_string()),
+        api_proxy_socket => api_proxy_socket,
+        webdav_zone => format!("lpanel_webdav_{}", HEXLOWER.encode(digest(&SHA256, domain.as_bytes()).as_ref())),
         docroot => root,
         // The recipe's public entrypoint is preserved across vhost renders.
         front_controller => root.ends_with("/public"),

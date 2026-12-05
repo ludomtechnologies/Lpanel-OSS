@@ -495,6 +495,7 @@ async fn app_uses_an_isolated_socket_and_limits_and_survives_stop_restart_and_re
     let unit = fs::read_to_string(&unit_path).unwrap();
     for text in [
         "User=alice",
+        "Slice=system.slice",
         "MemoryMax=128M",
         "MemorySwapMax=0",
         "CPUQuota=25%",
@@ -1151,6 +1152,14 @@ async fn startup_waits_for_the_config_lock_and_restores_only_enabled_services() 
         .unwrap();
 
     let id = running["id"].as_str().unwrap();
+    let cache_unit =
+        fs::read_to_string(fixture.path(queue::unit_path("lpanel-cache-alice.service"))).unwrap();
+    assert!(cache_unit.lines().any(|line| line == "Slice=system.slice"));
+    assert!(
+        cache_unit
+            .lines()
+            .any(|line| line == "RestrictAddressFamilies=AF_UNIX")
+    );
     assert_eq!(
         *fixture.runner.active.lock().unwrap(),
         HashSet::from([

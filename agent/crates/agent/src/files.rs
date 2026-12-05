@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsStr,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek},
     os::unix::fs::MetadataExt,
@@ -13,7 +14,7 @@ use landlock::{
 };
 use lpanel_proto::{
     ErrorCode, Request, Response, ResponseError,
-    validate::files::{self, Action, TRANSFER_LIMIT, WORKER_HEADER_LIMIT},
+    validate::files::{self, Action, TRANSFER_LIMIT, WORKER_HEADER_LIMIT, WebdavScope},
 };
 use nix::{
     errno::Errno,
@@ -62,9 +63,29 @@ enum Work {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct WorkerRequest {
+    webdav: Option<WebdavScope>,
+    work: Work,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct WorkResult {
     value: Value,
     cleanup: Option<tree::PendingDelete>,
+}
+
+pub(crate) async fn drain(
+    ops: &Operations,
+    params: &serde_json::Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let user = files::drain_params(params)?;
+    // A file RPC cannot activate before it takes this lock and sends ready.
+    // The API closes admission before calling drain. A previously activated
+    // worker must exit, including on timeout, before this lock is released.
+    let _account = ops.lock_account_database(user, deadline).await?;
+    Ok(json!({"drained": true}))
 }
 
 pub(crate) async fn serve(
@@ -77,10 +98,16 @@ pub(crate) async fn serve(
     let mut permit = None;
     let mut cleanup = None;
     let result = async {
-        let (user, action) = files::params(&request.params)?;
+        let (user, webdav, action) = files::params(&request.params)?;
         let upload = match action {
-            Action::Upload { size, .. } if request.op == "files.upload" => Some(size),
-            Action::Upload { .. } => return Err(validation("uploads require a file transfer")),
+            Action::Upload { size, .. } | Action::DavPut { size, .. }
+                if request.op == "files.upload" =>
+            {
+                Some(size)
+            }
+            Action::Upload { .. } | Action::DavPut { .. } => {
+                return Err(validation("uploads require a file transfer"));
+            }
             _ if request.op == "files.manage" => None,
             _ => return Err(validation("expected an upload action")),
         };
@@ -115,7 +142,10 @@ pub(crate) async fn serve(
             .await
             .map_err(|_| timed_out())?
             .map_err(internal)?;
-        let mut input = encode_work(&Work::Request(action))?;
+        let mut input = encode_work(&WorkerRequest {
+            webdav: webdav.clone(),
+            work: Work::Request(action),
+        })?;
         let size = upload.unwrap_or(0);
         input.reserve_exact(size);
         timeout_at(deadline, async {
@@ -139,7 +169,8 @@ pub(crate) async fn serve(
         .map_err(|_| timed_out())??;
         let result = run(ops, &home, owner, input, deadline).await?;
         if let Some(pending) = result.cleanup {
-            cleanup = Some((home, owner, account, user, pending));
+            // The cleanup worker must open the same kind of root as the delete worker.
+            cleanup = Some((home, owner, account, user, webdav, pending));
         }
         Ok(result.value)
     }
@@ -168,9 +199,12 @@ pub(crate) async fn serve(
     });
     // Keep the account lock and worker permit until cleanup exits, even if
     // writing the committed delete response failed. Cleanup has its own deadline.
-    if let Some((home, owner, _account, user, pending)) = cleanup {
+    if let Some((home, owner, _account, user, webdav, pending)) = cleanup {
         let record = pending.record.clone();
-        let result = match encode_work(&Work::Cleanup(pending)) {
+        let result = match encode_work(&WorkerRequest {
+            webdav,
+            work: Work::Cleanup(pending),
+        }) {
             Ok(input) => run(ops, &home, owner, input, Instant::now() + CLEANUP_TIMEOUT).await,
             Err(error) => Err(error),
         };
@@ -205,7 +239,7 @@ fn open_home(ops: &Operations, user: &str, owner: Owner) -> io::Result<Option<Fi
     Ok(Some(home))
 }
 
-fn encode_work(work: &Work) -> Result<Zeroizing<Vec<u8>>, ResponseError> {
+fn encode_work(work: &WorkerRequest) -> Result<Zeroizing<Vec<u8>>, ResponseError> {
     let mut header = Zeroizing::new(serde_json::to_vec(work).map_err(internal)?);
     header.push(b'\n');
     Ok(header)
@@ -286,7 +320,6 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     setresuid(uid, uid, uid)?;
     prctl::set_dumpable(false)?;
     umask(Mode::from_bits_truncate(0o077));
-    confine([(&home, ACCOUNT_FILE_ACCESS)])?;
     let memory_limit = 192 * 1024 * 1024;
     setrlimit(Resource::RLIMIT_AS, memory_limit, memory_limit)?;
 
@@ -298,15 +331,57 @@ pub fn worker(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     if header.last() != Some(&b'\n') {
         return Err(io::Error::other("invalid worker request").into());
     }
-    let work: Work = serde_json::from_slice(&header)?;
+    let WorkerRequest { webdav, work } = serde_json::from_slice(&header)?;
     if matches!(work, Work::Request(Action::WriteText { .. })) {
         let mut signals = SigSet::empty();
         signals.add(Signal::SIGIO);
         signals.thread_block()?;
     }
-    let result = execute_work(&home, work, &mut input);
+    let result = worker_request(&home, webdav, work, &mut input);
     serde_json::to_writer(io::stdout().lock(), &result)?;
     Ok(())
+}
+
+fn worker_request(
+    home: &File,
+    webdav: Option<WebdavScope>,
+    work: Work,
+    input: &mut impl Read,
+) -> Result<WorkResult, ResponseError> {
+    let Some(scope) = webdav else {
+        confine([(home, ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
+        return execute_work(home, work, input);
+    };
+    if let Work::Request(action) = &work {
+        scope.validate(action)?;
+    }
+    let name = format!(".lpanel-webdav-{}", scope.name);
+    if matches!(work, Work::Request(Action::DavProvision)) {
+        confine([(home, ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
+        tree::provision_webdav(home, OsStr::new(&name)).map_err(io_error)?;
+        return Ok(WorkResult {
+            value: json!({}),
+            cleanup: None,
+        });
+    }
+    let root = tree::webdav_directory(home, OsStr::new(&name)).map_err(io_error)?;
+    let access = if scope.read_only {
+        ACCOUNT_FILE_READ
+    } else if matches!(
+        work,
+        Work::Request(Action::DavTransfer {
+            copy: false,
+            overwrite: true,
+            ..
+        })
+    ) {
+        // The overwrite transaction uses a fixed symlink as its source marker.
+        ACCOUNT_FILE_ACCESS | AccessFs::MakeSym
+    } else {
+        ACCOUNT_FILE_ACCESS
+    };
+    confine([(&root, access)]).map_err(internal)?;
+    execute_work(&root, work, input)
 }
 
 fn execute_work(

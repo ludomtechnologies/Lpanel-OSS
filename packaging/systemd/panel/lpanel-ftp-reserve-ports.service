@@ -1,0 +1,14 @@
+[Unit]
+Description=Exclude Lpanel FTPS ports from automatic local port allocation
+DefaultDependencies=no
+RequiresMountsFor=/opt/lpanel
+After=systemd-sysctl.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent ftp-reserve-ports
+
+[Install]
+WantedBy=sysinit.target

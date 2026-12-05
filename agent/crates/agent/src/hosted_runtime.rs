@@ -587,7 +587,7 @@ impl App {
         let path = app_path(user, &self.id);
         format!(
             "[Unit]\nRequires={socket_unit}\nAfter={socket_unit}\n\
-            [Service]\nType=exec\nUser={user}\nSockets={socket_unit}\n\
+            [Service]\nType=exec\nSlice=system.slice\nUser={user}\nSockets={socket_unit}\n\
             LoadCredential=app.json:{}\nExecStartPre={LAUNCHER} check-hosted-app\nExecStart={LAUNCHER} run-hosted-app\n\
             ReadWritePaths=/home/{user}\n{spec}",
             path.display()
@@ -708,7 +708,7 @@ impl Cache {
     fn service_unit(&self) -> String {
         let config = self.config_path();
         format!(
-            "[Service]\nType=notify\nUser={}\nRuntimeDirectory={}\nRuntimeDirectoryMode=0700\n\
+            "[Service]\nType=notify\nSlice=system.slice\nUser={}\nRuntimeDirectory={}\nRuntimeDirectoryMode=0700\n\
             ProtectHome=yes\nRestrictAddressFamilies=AF_UNIX\nLoadCredential=redis.conf:{}\n\
             ExecStart={REDIS} %d/redis.conf\n{}",
             self.user,
