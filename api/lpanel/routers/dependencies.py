@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
@@ -18,6 +18,7 @@ from lpanel.models import Session as LoginSession
 from lpanel.models import User
 from lpanel.services import api_keys
 from lpanel.services.api_key_scopes import READ_METHODS, ROUTES, Access
+from lpanel.services.audit import api_key_actor
 from lpanel.services.auth import Role, find_session
 
 SESSION_COOKIE = "__Host-lpanel-session"
@@ -152,9 +153,10 @@ def panel_route_template(request: Request, role: Role) -> str:
 class PanelAuthentication:
     user: User
     access: Access
+    key_id: str | None = None
 
 
-def authenticate_panel(
+def resolve_panel_auth(
     request: Request, db: Db, current: BrowserAuth
 ) -> PanelAuthentication:
     if current is not None:
@@ -177,7 +179,7 @@ def authenticate_panel(
         scheme, _, token = headers[0].partition(" ")
         if scheme.lower() != "bearer" or not api_keys.TOKEN_PATTERN.fullmatch(token):
             raise api_keys.InvalidKey
-        user, access = api_keys.authenticate(
+        user, access, key_id = api_keys.authenticate(
             db,
             token,
             role,
@@ -186,7 +188,7 @@ def authenticate_panel(
             template,
             request.client.host if request.client else "unknown",
         )
-        return PanelAuthentication(user, access)
+        return PanelAuthentication(user, access, key_id)
     except api_keys.InvalidKey:
         raise HTTPException(
             401, "Invalid API key.", headers={"WWW-Authenticate": "Bearer"}
@@ -205,7 +207,21 @@ def authenticate_panel(
         ) from None
 
 
-PanelAuth = Annotated[PanelAuthentication, Depends(authenticate_panel)]
+async def authenticate_panel(
+    request: Request,
+    current: Annotated[PanelAuthentication, Depends(resolve_panel_auth)],
+) -> AsyncIterator[PanelAuthentication]:
+    if current.key_id is not None and request.method not in READ_METHODS:
+        # Set attribution in the request's async context before invoking the endpoint.
+        with api_key_actor(current.user.id, current.key_id):
+            yield current
+    else:
+        yield current
+
+
+PanelAuth = Annotated[
+    PanelAuthentication, Depends(authenticate_panel, scope="function")
+]
 
 
 def require_user(current: PanelAuth) -> User:

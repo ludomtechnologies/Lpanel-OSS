@@ -707,7 +707,7 @@ test('password changes require matching confirmation, preserve input, and clear 
   confirmation.dispatchEvent(new Event('input'))
   await nextTick()
   submit(form)
-  await vi.waitFor(() => expect(root.content).toContain('Password changed.'))
+  await vi.waitFor(() => expect(root.content).toContain('Password changed. Your API keys were revoked.'))
 
   const mutation = requests.find(({ method }) => method === 'POST')
   expect(mutation?.headers.get('X-CSRF-Token')).toBe('client-token')

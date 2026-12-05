@@ -93,7 +93,7 @@ function savePassword() {
     await api.changePassword(body, loaded.csrf_token, signal)
     if (signal.aborted || profile.value !== loaded) return
     clearPasswords()
-    toast.show('Password changed.')
+    toast.show('Password changed. Your API keys were revoked.')
   }, 'Could not change your password. Check your current password and try again.', false)
 }
 </script>

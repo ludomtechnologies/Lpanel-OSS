@@ -216,6 +216,7 @@ async def change(
                 user_id=actor_id,
                 ip=ip,
                 details=details,
+                dispatch=True,
             )
         return username
 

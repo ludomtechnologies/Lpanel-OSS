@@ -288,6 +288,7 @@ def mutate[Result](
                 user_id=operation.user_id,
                 ip=operation.ip,
                 details=details,
+                dispatch=True,
             )
         cutoff = monotonic_ns() + 120_000_000_000
         result = _call(

@@ -12,7 +12,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from lpanel.db import write_transaction
-from lpanel.models import ApiKey, AuditLog, User
+from lpanel.models import ApiKey, User
 from lpanel.models import Session as LoginSession
 from lpanel.services.api_key_scopes import (
     PERMISSIONS,
@@ -21,7 +21,7 @@ from lpanel.services.api_key_scopes import (
     Area,
     permits,
 )
-from lpanel.services.audit import audit
+from lpanel.services.audit import audit, audit_key_history
 from lpanel.services.auth import Role, ip_bucket, token_hash, utcnow
 
 TOKEN_PATTERN = re.compile(r"lpk_[A-Za-z0-9_-]{43}", re.ASCII)
@@ -31,8 +31,6 @@ SOURCE_REQUEST_LIMIT = 600
 SOURCE_BUCKET_LIMIT = 4096
 WINDOW_SECONDS = 60
 AUTH_BUSY_TIMEOUT_MS = 1000
-READ_AUDIT_LIMIT = 1000
-READ_AUDIT_ACTION = "api_key.read"
 
 
 class InvalidKey(Exception):
@@ -164,7 +162,7 @@ def create_key(
     networks = normalize_networks(allowed_ips)
     with write_transaction(db):
         now = utcnow()
-        # Password recovery deletes sessions and keys under the same write lock.
+        # Password changes revoke keys and other sessions under the same write lock.
         user_id = db.scalar(
             select(LoginSession.user_id)
             .join(User, User.id == LoginSession.user_id)
@@ -226,7 +224,7 @@ def authenticate(
     method: str,
     route: str,
     ip: str,
-) -> tuple[User, Access]:
+) -> tuple[User, Access, str]:
     query = (
         select(ApiKey, User)
         .join(User, User.id == ApiKey.user_id)
@@ -271,33 +269,19 @@ def authenticate(
             key.rate_count = key.rate_count + 1 if key.rate_window == window else 1
             key.rate_window = window
             key.last_used_at = now
-            is_read = method in READ_METHODS
-            if is_read:
-                # Make room in this actor's read history under the SQLite write lock.
-                actor_reads = (AuditLog.user_id == user.id) & (
-                    AuditLog.action == READ_AUDIT_ACTION
-                )
-                cutoff = (
-                    select(AuditLog.id)
-                    .where(actor_reads)
-                    .order_by(AuditLog.id.desc())
-                    .offset(READ_AUDIT_LIMIT - 1)
-                    .limit(1)
-                    .scalar_subquery()
-                )
-                db.execute(delete(AuditLog).where(actor_reads, AuditLog.id <= cutoff))
-            audit(
+            audit_key_history(
                 db,
-                READ_AUDIT_ACTION if is_read else "api_key.use",
-                f"api_key:{key.id}",
-                user_id=user.id,
-                ip=ip,
-                details={"method": method, "route": route},
+                user.id,
+                key.id,
+                ip,
+                {"method": method, "route": route},
+                read=method in READ_METHODS,
             )
+            key_id = key.id
     except OperationalError as error:
         if isinstance(error.orig, sqlite3.Error) and (
             getattr(error.orig, "sqlite_errorcode", 0) & 0xFF
         ) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
             raise AuthenticationBusy from None
         raise
-    return user, access
+    return user, access, key_id

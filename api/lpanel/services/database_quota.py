@@ -13,7 +13,7 @@ from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.models import Account, OutboxEmail, Plan
 from lpanel.services import accounts, client_budgets
-from lpanel.services.audit import audit
+from lpanel.services.audit import actor_key_id, audit
 
 log = logging.getLogger(__name__)
 SCAN_INTERVAL = 120
@@ -64,6 +64,7 @@ def refresh(
                     f"account:{account_id}",
                     user_id=user_id,
                     ip=ip,
+                    dispatch=True,
                 )
         result = asyncio.run(agent.call("db.quota_refresh", {"user": username}))
         try:
@@ -103,7 +104,16 @@ def refresh(
             account.database_quota = view.model_dump(mode="json")
             # Commit the transition and its notification together so retrying a
             # refresh cannot lose or duplicate the queued crossing notice.
-            if (previous_status == "over_quota") != (status == "over_quota"):
+            crossed = (previous_status == "over_quota") != (status == "over_quota")
+            if not crossed and actor_key_id(user_id) is not None:
+                audit(
+                    db,
+                    "db.quota_refresh",
+                    f"account:{account_id}",
+                    user_id=user_id,
+                    ip=ip,
+                )
+            if crossed:
                 audit(
                     db,
                     "db.quota_status",

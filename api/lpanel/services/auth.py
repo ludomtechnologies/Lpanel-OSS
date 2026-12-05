@@ -222,10 +222,15 @@ def cancel_sessions(
 
 
 def replace_password(
-    db: Session, user: User, password_hash: str, now: datetime
+    db: Session,
+    user: User,
+    password_hash: str,
+    now: datetime,
+    *,
+    keep_session_id: int | None = None,
 ) -> None:
     user.password_hash = password_hash
-    cancel_sessions(db, user.id)
+    cancel_sessions(db, user.id, keep_session_id=keep_session_id)
     db.execute(delete(ApiKey).where(ApiKey.user_id == user.id))
     consume_email_tokens(db, user.id, "reset", now)
     clear_login_attempts(db, user)
@@ -306,10 +311,7 @@ def change_client_password(
         )
         if current is None:
             return False
-        current.password_hash = new_hash
-        cancel_sessions(db, user_id, keep_session_id=session.id)
-        consume_email_tokens(db, user_id, "reset", now)
-        clear_login_attempts(db, current)
+        replace_password(db, current, new_hash, now, keep_session_id=session.id)
         record_auth_action(db, "auth.password_change", user_id, ip)
     return True
 

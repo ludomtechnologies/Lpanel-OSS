@@ -330,10 +330,10 @@ def admin_reset_password(
     username: str = typer.Option(..., "--username"),
     password_stdin: bool = typer.Option(False, "--password-stdin"),
 ) -> None:
-    """Replace an administrator password and revoke outstanding sessions and reset links."""
+    """Replace an administrator password and revoke sessions, API keys, and reset links."""
     with _panel_session() as panel:
         reset_password(panel.session, username, _read_admin_password(password_stdin))
-    typer.echo("Administrator password reset.")
+    typer.echo("Administrator password reset. API keys were revoked.")
 
 
 @plan_app.command("list")

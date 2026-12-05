@@ -536,6 +536,7 @@ def create(
                         user_id=user_id,
                         ip=ip,
                         details={"domain": domain},
+                        dispatch=True,
                     )
                     username = account.username
             if retained is not None:
@@ -664,6 +665,7 @@ def create(
                 user_id=user_id,
                 ip=ip,
                 details=details,
+                dispatch=True,
             )
 
         params: dict[str, JsonValue] = {
@@ -740,6 +742,7 @@ def delete(
                 user_id=user_id,
                 ip=ip,
                 details=dict(params),
+                dispatch=True,
             )
 
         result = _call(db, agent, op, params, site_id, previous=previous, cutoff=cutoff)
@@ -869,6 +872,7 @@ def _edit(
                 user_id=user_id,
                 ip=ip,
                 details=dict(params),
+                dispatch=True,
             )
 
         result = _call(db, agent, op, params, site_id, previous=previous, cutoff=cutoff)

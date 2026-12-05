@@ -631,6 +631,12 @@ class AuditLog(Base):
             "id",
             sqlite_where=text("action = 'api_key.read'"),
         ),
+        Index(
+            "ix_audit_log_api_key_attempts",
+            "user_id",
+            "id",
+            sqlite_where=text("action = 'api_key.attempt'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

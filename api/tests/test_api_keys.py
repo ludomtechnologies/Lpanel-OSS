@@ -19,11 +19,11 @@ from starlette.types import Receive, Scope, Send
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
 from lpanel.main import create_app
-from lpanel.models import Account, ApiKey, AuditLog, EmailToken, Plan, Site, User
+from lpanel.models import Account, ApiKey, AuditLog, EmailToken, Job, Plan, Site, User
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 from lpanel.services import admin as admin_service
-from lpanel.services import api_keys, auth
+from lpanel.services import api_keys, audit, auth
 from lpanel.services.api_key_scopes import ROUTES
 
 MANAGEMENT = "/api/auth/api-keys"
@@ -223,6 +223,44 @@ def test_password_recovery_revokes_the_owners_keys(app: FastAPI) -> None:
         assert script.get("/api/client/me", headers=other_key).status_code == 200
 
 
+def test_signed_in_password_change_revokes_only_the_owners_keys(app: FastAPI) -> None:
+    current_password = "original-password"
+    new_password = "replacement-password"
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(User, 2).password_hash = auth.password_hasher.hash(current_password)
+
+    path = "/api/client/profile/password"
+    identity = "/api/client/me"
+    with browser(app, 2) as owner, browser(app, 3) as other, browser(app) as script:
+        owner_keys = [bearer(create(owner, {"identity": "read"})) for _ in range(2)]
+        other_key = bearer(create(other, {"identity": "read"}))
+        rejected = owner.post(
+            path,
+            json={"current_password": "wrong-password", "new_password": new_password},
+            headers=CSRF,
+        )
+        assert rejected.status_code == 400
+        for key in owner_keys:
+            assert script.get(identity, headers=key).status_code == 200
+
+        changed = owner.post(
+            path,
+            json={"current_password": current_password, "new_password": new_password},
+            headers=CSRF,
+        )
+        assert changed.status_code == 204
+        assert owner.get(identity).status_code == 200
+        assert owner.get(MANAGEMENT).json()["keys"] == []
+        for key in owner_keys:
+            assert script.get(identity, headers=key).status_code == 401
+        assert script.get(identity, headers=other_key).status_code == 200
+
+    with Session(app.state.db) as db:
+        assert auth.password_hasher.verify(
+            db.get_one(User, 2).password_hash, new_password
+        )
+
+
 def test_key_creation_rechecks_the_issuing_session_after_recovery(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -308,7 +346,7 @@ def test_redis_password_requires_full_apps_access(
 def test_read_audit_history_is_bounded_per_actor_without_pruning_mutations(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(api_keys, "READ_AUDIT_LIMIT", 3)
+    monkeypatch.setattr(audit, "READ_AUDIT_LIMIT", 3)
     path = "/api/client/me"
     scan = "/api/client/guard/accounts/10/scan"
     with (
@@ -342,14 +380,104 @@ def test_read_audit_history_is_bounded_per_actor_without_pruning_mutations(
         assert [row.user_id for row in reads] == [1, 3, 2, 2, 2]
         assert [row.details["route"] for row in reads[:2]] == ["/api/admin/plans", path]
         assert all(row.ip != "192.0.2.1" for row in reads[2:])
-        writes = [row for row in rows if row.action == "api_key.use"]
+        writes = [row for row in rows if row.action == "api_key.attempt"]
         assert [row.details for row in writes] == [
             {"method": "POST", "route": "/api/client/guard/accounts/{id}/scan"}
         ]
         assert sum(row.action == "api_key.create" for row in rows) == 4
 
 
-def test_audit_upgrade_prunes_legacy_reads_per_actor(tmp_path: Path) -> None:
+def test_rejected_write_attempts_are_bounded_and_mutation_audit_survives(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audit, "ATTEMPT_AUDIT_LIMIT", 3)
+    base = "/api/client/guard/accounts"
+    scan = f"{base}/10/scan"
+    with browser(app, 2) as owner, browser(app, 3) as other, browser(app) as script:
+        primary = create(owner, {"guard": "full"})
+        first = bearer(primary)
+        second = bearer(create(owner, {"guard": "full"}))
+        other_key = bearer(create(other, {"guard": "full"}))
+        assert script.post(scan, headers=other_key).status_code == 404
+        accepted = script.post(scan, headers=first)
+        assert accepted.status_code == 202, accepted.text
+        job_id = int(accepted.json()["id"])
+
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Job, job_id).status = "ok"
+
+    rejected = [(f"{base}/invalid/scan", 422), (f"{base}/20/scan", 404), (scan, 429)]
+
+    def write(index: int) -> int:
+        with browser(app, ip=f"192.0.2.{index + 10}") as script:
+            path, _ = rejected[index % len(rejected)]
+            return script.post(path, headers=(first, second)[index % 2]).status_code
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert list(executor.map(write, range(12))) == [422, 404, 429] * 4
+
+    with Session(app.state.db) as db:
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        attempts = [row for row in rows if row.action == "api_key.attempt"]
+        assert [row.user_id for row in attempts] == [3, 2, 2, 2]
+        assert all(row.ip != "192.0.2.1" for row in attempts[1:])
+        mutations = [
+            row
+            for row in rows
+            if row.action not in {"api_key.create", "api_key.attempt"}
+        ]
+        assert [
+            (row.action, row.target, row.user_id, row.details) for row in mutations
+        ] == [
+            (
+                "job.enqueue",
+                f"job:{job_id}",
+                2,
+                {
+                    "operation": "guard.scan",
+                    "api_key_id": primary.json()["metadata"]["id"],
+                },
+            ),
+        ]
+
+
+def test_guard_audits_confirmed_bearer_changes_after_agent_rejections(
+    app: FastAPI, fake_agent: FakeAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audit, "ATTEMPT_AUDIT_LIMIT", 3)
+    path = "/api/client/guard/accounts/10/actions"
+    data = {"action": "allow_hash", "id": "a" * 32}
+
+    def check() -> str:
+        with browser(app, 2) as owner, browser(app) as script:
+            issued = create(owner, {"guard": "full"})
+            headers = bearer(issued)
+            for _ in range(5):
+                assert script.post(path, headers=headers, json=data).status_code == 422
+            assert script.post(path, headers=headers, json=data).status_code == 204
+            return issued.json()["metadata"]["id"]
+
+    async def exercise() -> str:
+        for _ in range(5):
+            fake_agent.queue_error("validation", "Invalid finding.")
+        fake_agent.queue_result({})
+        async with fake_agent.serve():
+            return await asyncio.to_thread(check)
+
+    key_id = asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
+        assert [row.action for row in rows] == [
+            "api_key.create",
+            "api_key.attempt",
+            "api_key.attempt",
+            "api_key.attempt",
+            "guard.allow_hash",
+        ]
+        assert rows[-1].details == {"account_id": 10, "api_key_id": key_id}
+
+
+def test_audit_upgrade_prunes_legacy_history_per_actor(tmp_path: Path) -> None:
     db_url = f"sqlite:///{tmp_path / 'legacy-audit.db'}"
     engine = create_db_engine(db_url, mode="rwc")
     with engine.begin() as connection:
@@ -402,21 +530,42 @@ def test_audit_upgrade_prunes_legacy_reads_per_actor(tmp_path: Path) -> None:
                 for index in range(1002)
             ],
         )
+        command.upgrade(config, "0043")
+        connection.execute(
+            insert(AuditLog),
+            [
+                {
+                    "user_id": 2,
+                    "action": "api_key.use",
+                    "target": f"api_key:write-{index}",
+                    "details": {"method": "POST"},
+                }
+                for index in range(1002)
+            ],
+        )
+        connection.execute(
+            insert(AuditLog).values(user_id=2, action="job.enqueue", target="job:1")
+        )
 
     migrate(db_url)
     with Session(engine) as db:
         rows = db.scalars(select(AuditLog).order_by(AuditLog.id)).all()
-        assert [(row.user_id, row.action) for row in rows[:4]] == [
+        assert [(row.user_id, row.action) for row in rows[:3]] == [
             (1, "api_key.read"),
             (3, "api_key.read"),
             (None, "api_key.read"),
-            (2, "api_key.use"),
         ]
-        assert rows[3].target == "api_key:write"
-        assert [row.target for row in rows[4:]] == [
+        reads = [row for row in rows[3:] if row.action == "api_key.read"]
+        assert [row.target for row in reads] == [
             f"api_key:read-{index}" for index in range(2, 1002)
         ]
-        assert all((row.user_id, row.action) == (2, "api_key.read") for row in rows[4:])
+        assert all(row.user_id == 2 for row in reads)
+        attempts = [row for row in rows if row.action == "api_key.attempt"]
+        assert [row.target for row in attempts] == [
+            f"api_key:write-{index}" for index in range(2, 1002)
+        ]
+        assert all(row.user_id == 2 for row in attempts)
+        assert rows[-1].action == "job.enqueue"
 
 
 def test_scopes_csrf_and_current_owner_rights(app: FastAPI) -> None:
