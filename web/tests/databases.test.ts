@@ -156,7 +156,7 @@ test.each(['admin', 'client'] as const)('the %s database page supports PostgreSQ
     const request = input as Request
     const path = new URL(request.url).pathname
     const base = `/api/${role}`
-    if (path === `${base}/me`) return Response.json({ role })
+    if (path === `/api/${role === 'admin' ? 'admin' : 'auth'}/me`) return Response.json({ role })
     if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'token' })
     if (path === `${base}/accounts`) return Response.json([account])
     if (path === `${base}/jobs/91`) {
