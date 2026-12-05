@@ -740,7 +740,8 @@ impl Journal {
                             || is_php_repository_configuration(destination.path(), source.path())
                     }
                     _ => false,
-                })
+                }
+                || quota_offline_paths(self.backups.iter().map(Backup::path)))
     }
 
     fn has_nginx_probe(&self) -> bool {
@@ -784,11 +785,10 @@ impl Journal {
     ) -> bool {
         command.affects_service(service)
             && (self.is_site_transaction()
-                || service.is_nginx() && self.has_nginx_probe()
+                || service.is_nginx()
+                    && (self.has_nginx_probe() || self.account_deletion.is_some())
                 || service.unit == "nginx.service"
-                    && (command.is_restart()
-                        || self.login_expiry.is_some()
-                        || self.account_deletion.is_some()))
+                    && (command.is_restart() || self.login_expiry.is_some()))
     }
 
     fn uses_verified_apply(&self, command: &JournalCommand, service: &JournalService) -> bool {
@@ -1252,7 +1252,7 @@ pub struct ConfigTxn {
     fs: FsRoot,
     files: Vec<StagedFile>,
     staged_paths: std::collections::HashSet<PathBuf>,
-    saved_vhost_with_live_dependencies: Option<PathBuf>,
+    saved_vhosts_with_live_dependencies: BTreeSet<PathBuf>,
     tests: Vec<Command>,
     reloads: Vec<Reload>,
     login_expiry: Option<LoginExpiry>,
@@ -1279,6 +1279,30 @@ pub(crate) struct ConfigGuard {
 }
 
 impl ConfigGuard {
+    /// Inspect settled configuration without replaying unrelated service operations.
+    pub(crate) async fn acquire_settled(
+        fs: &FsRoot,
+        deadline: Instant,
+    ) -> Result<Self, ConfigError> {
+        timeout_at(deadline, async {
+            let lock = CONFIG_LOCK.lock().await;
+            let activation_lock = Arc::new(lock_configuration(fs).await?);
+            let journals = fs
+                .journals()
+                .map_err(|source| journal_error(Path::new(JOURNAL_DIR), source))?;
+            if let Some(path) = journals.into_iter().next() {
+                return Err(ConfigError::ServiceRecoveryPending(path));
+            }
+            check_deadline(deadline)?;
+            Ok(Self {
+                _lock: lock,
+                activation_lock,
+            })
+        })
+        .await
+        .map_err(|_| ConfigError::TimedOut)?
+    }
+
     pub(crate) async fn acquire(
         fs: &FsRoot,
         runner: &dyn CommandRunner,
@@ -1304,7 +1328,7 @@ impl ConfigTxn {
             fs,
             files: Vec::new(),
             staged_paths: Default::default(),
-            saved_vhost_with_live_dependencies: None,
+            saved_vhosts_with_live_dependencies: BTreeSet::new(),
             tests: Vec::new(),
             reloads: Vec::new(),
             login_expiry: None,
@@ -1334,6 +1358,23 @@ impl ConfigTxn {
 
     pub(crate) fn require_php_destination(&mut self, version: &str) {
         self.php_destinations.insert(version.to_owned());
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub(crate) fn append_quota_files(&mut self, other: Self) -> io::Result<()> {
+        // Each account is prepared on its own so a discovery error cannot leave
+        // half of that account's files in the shared transaction.
+        if !self.staged_paths.is_disjoint(&other.staged_paths) {
+            return Err(io::Error::other("overlapping account quota files"));
+        }
+        self.staged_paths.extend(other.staged_paths);
+        self.files.extend(other.files);
+        self.saved_vhosts_with_live_dependencies
+            .extend(other.saved_vhosts_with_live_dependencies);
+        Ok(())
     }
 
     pub fn stage(
@@ -1397,14 +1438,14 @@ impl ConfigTxn {
         owner: Owner,
     ) -> io::Result<()> {
         let path = file_path(path)?;
-        if !is_disabled_vhost(&path) || self.saved_vhost_with_live_dependencies.is_some() {
+        if !is_disabled_vhost(&path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "expected a single saved vhost",
+                "expected a saved vhost",
             ));
         }
         self.stage(&path, bytes, mode, owner)?;
-        self.saved_vhost_with_live_dependencies = Some(path);
+        self.saved_vhosts_with_live_dependencies.insert(path);
         Ok(())
     }
 
@@ -1606,6 +1647,17 @@ impl ConfigTxn {
             || self.disabled_php_switch().is_some()
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
+                && quota_offline_paths(self.files.iter().map(|file| file.path.as_path()))
+                && self.files.iter().all(|file| {
+                    crate::account_quota::is_bandwidth_marker(&file.path)
+                        || (file.content.is_some()
+                            && (crate::account_quota::is_policy_path(&file.path)
+                                || self
+                                    .saved_vhosts_with_live_dependencies
+                                    .contains(&file.path)))
+                }))
+            || (self.tests.is_empty()
+                && self.reloads.is_empty()
                 && matches!(self.files.as_slice(), [file]
                     if file.content.is_some()
                         && (appinstall::is_install_manifest(&file.path)
@@ -1780,11 +1832,22 @@ impl ConfigTxn {
             )
             .await?;
         }
+        // Request-time markers must remain unchanged while validators and the
+        // nginx generation probe can still reject the candidate configuration.
+        self.files
+            .sort_by_key(|file| crate::account_quota::is_bandwidth_marker(&file.path));
         let nginx_generation = if self.disabled_vhost().is_some() {
             None
-        } else if self.files.iter().any(|file| {
-            file.path.starts_with("/etc/nginx") && !(self.rebuild && is_disabled_vhost(&file.path))
-        }) {
+        } else if self.require_active_nginx
+            || self.files.iter().any(|file| {
+                file.path.starts_with("/etc/nginx")
+                    && !(self.rebuild && is_disabled_vhost(&file.path))
+                    && !crate::account_quota::is_bandwidth_marker(&file.path)
+                    && !self
+                        .saved_vhosts_with_live_dependencies
+                        .contains(&file.path)
+            })
+        {
             if !self
                 .tests
                 .iter()
@@ -1803,7 +1866,7 @@ impl ConfigTxn {
             fs,
             files,
             staged_paths: _,
-            saved_vhost_with_live_dependencies,
+            saved_vhosts_with_live_dependencies,
             tests,
             reloads,
             login_expiry,
@@ -1956,6 +2019,9 @@ impl ConfigTxn {
                 journal
             };
             let mut files = files;
+            let marker_index = files
+                .partition_point(|file| !crate::account_quota::is_bandwidth_marker(&file.path));
+            let markers = files.split_off(marker_index);
             let deferred_removal = if php_pool_switch { files.pop() } else { None };
             let mut journal = spawn_blocking(move || {
                 install(
@@ -1969,7 +2035,7 @@ impl ConfigTxn {
                 )
             })
             .await??;
-            if let Some(saved) = saved_vhost_with_live_dependencies {
+            for saved in saved_vhosts_with_live_dependencies {
                 check_deadline(deadline)?;
                 let mut contents = Vec::new();
                 fs.open_trusted_file(&saved, 0o022)
@@ -2211,6 +2277,24 @@ impl ConfigTxn {
                 account::drain_workers(runner, uid, deadline).await?;
             }
             check_deadline(deadline)?;
+            if !markers.is_empty() {
+                let fs = fs.clone();
+                let path = path.clone();
+                journal = spawn_blocking(move || {
+                    for (index, marker) in (marker_index..).zip(markers) {
+                        record_write(&fs, &path, &mut journal, index + 1, deadline)?;
+                        marker
+                            .write(&fs, &journal.backups[index])
+                            .map_err(|source| ConfigError::File {
+                                action: "publish bandwidth marker",
+                                path: marker.path,
+                                source,
+                            })?;
+                    }
+                    Ok::<_, ConfigError>(journal)
+                })
+                .await??;
+            }
             if journal.account_deletion.is_some() {
                 journal.phase = Phase::DeletingAccount;
                 journal = persist(&fs, &path, journal).await?;
@@ -3989,10 +4073,11 @@ impl JournalService {
         startup: bool,
         alias_update: bool,
         restart: bool,
+        reload_only: bool,
     ) -> Result<(), ConfigError> {
         let state = self.settled_restart_state(runner).await?;
         let deadline = Instant::now() + self.timeout;
-        if self.was_active == Some(false) && !alias_update && !startup {
+        if !reload_only && self.was_active == Some(false) && !alias_update && !startup {
             if state != ServiceState::Active {
                 return Ok(());
             }
@@ -4017,6 +4102,12 @@ impl JournalService {
                 verify_nginx_generation(fs, socket, generation, deadline).await
             }
         };
+        if reload_only {
+            if state != ServiceState::Active {
+                return Err(ConfigError::NginxInactive);
+            }
+            return apply("reload", deadline).await;
+        }
         if restart || state != ServiceState::Active || startup && !alias_update {
             return apply("restart", deadline).await;
         }
@@ -4100,6 +4191,20 @@ fn php_pool_user<'a>(path: &'a Path, unit: &str) -> Option<&'a str> {
 fn is_disabled_vhost(path: &Path) -> bool {
     path.parent() == Some(Path::new(SITES_DIR))
         && path.extension().is_some_and(|extension| extension == "off")
+}
+
+fn quota_offline_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> bool {
+    let mut quota = false;
+    for path in paths {
+        if crate::account_quota::is_policy_path(path)
+            || crate::account_quota::is_bandwidth_marker(path)
+        {
+            quota = true;
+        } else if !is_disabled_vhost(path) {
+            return false;
+        }
+    }
+    quota
 }
 
 fn disabled_php_pool(path: &Path) -> Option<(&str, &str)> {
@@ -4471,6 +4576,10 @@ async fn reapply_verified_services(
         let deadline = Instant::now() + service.timeout;
         let result = if service.is_nginx() && journal.has_nginx_probe() {
             let restored = if files_restored {
+                let quota_update = journal
+                    .backups
+                    .iter()
+                    .any(|backup| crate::account_quota::is_policy_path(backup.path()));
                 service
                     .restore_nginx(
                         fs,
@@ -4486,6 +4595,7 @@ async fn reapply_verified_services(
                                         .flatten()
                                         .any(|path| is_disabled_vhost(path))
                             }),
+                        quota_update || journal.account_deletion.is_some(),
                     )
                     .await
             } else {
@@ -4504,6 +4614,27 @@ async fn reapply_verified_services(
                 }
                 result => result,
             }
+        } else if service.is_nginx() && journal.account_deletion.is_some() {
+            // Older deletion journals may predate the nginx generation probe.
+            async {
+                if service.settled_restart_state(runner).await? != ServiceState::Active {
+                    return if service.was_active == Some(true) {
+                        Err(ConfigError::NginxInactive)
+                    } else {
+                        Ok(())
+                    };
+                }
+                let deadline = Instant::now() + service.timeout;
+                run_before_deadline(
+                    runner,
+                    &service.command("reload"),
+                    "nginx rollback apply",
+                    deadline,
+                )
+                .await?;
+                verify_restart(runner, service, true, deadline).await
+            }
+            .await
         } else if let Some(pool) =
             commands().find_map(|command| journal.site_php_reload_pool(command, service))
         {
@@ -4646,7 +4777,9 @@ async fn reapply_rebuild_services(
             if nginx.was_active != Some(false) {
                 validate_restored_service(fs, runner, journal, nginx).await?;
             }
-            nginx.restore_nginx(fs, runner, false, false, false).await
+            nginx
+                .restore_nginx(fs, runner, false, false, false, false)
+                .await
         }
         .await;
         if let Err(error) = result {

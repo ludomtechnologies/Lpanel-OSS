@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
-from lpanel.models import Account, Order, Plan
+from lpanel.models import Account, Order, Plan, User
 from lpanel.services import accounts, hosted_config, resellers
 from lpanel.services.audit import audit
 
@@ -96,6 +96,8 @@ class PlanTerms(BaseModel):
     period: PlanPeriod
     disk_mb: int
     bandwidth_gb: int
+    inode_limit: int | None = None
+    dedicated_ips: int = 0
     max_sites: int
     max_databases: int
 
@@ -120,9 +122,11 @@ class PlanCreate(BaseModel):
     price_cents: Amount
     currency: Currency
     period: PlanPeriod
-    disk_mb: Amount
+    disk_mb: resellers.DiskMb
     mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount
+    inode_limit: resellers.InodeLimit | None = None
+    dedicated_ips: resellers.DedicatedIpLimit = 0
     max_sites: Amount
     max_databases: Amount
     max_cron_jobs: CronJobLimit = 5
@@ -143,9 +147,11 @@ class PlanUpdate(BaseModel):
     price_cents: Amount | SkipJsonSchema[None] = None
     currency: Currency | SkipJsonSchema[None] = None
     period: PlanPeriod | SkipJsonSchema[None] = None
-    disk_mb: Amount | SkipJsonSchema[None] = None
+    disk_mb: resellers.DiskMb | SkipJsonSchema[None] = None
     mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
+    inode_limit: resellers.InodeLimit | None = None
+    dedicated_ips: resellers.DedicatedIpLimit | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
     max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
@@ -164,6 +170,7 @@ class PlanUpdate(BaseModel):
             "laravel_limits",
             "runtime_limits",
             "mail_quota_mb",
+            "inode_limit",
         }:
             raise ValueError("Omit the field to keep its current value.")
         return value
@@ -285,6 +292,7 @@ def update_plan(
         hosted_config.lock(db, database_path, rebuild=True)
         if update_limits
         or (isinstance(data, PlanUpdate) and data.max_cron_jobs is not None)
+        or changes.keys() & {"disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips"}
         else nullcontext()
     ):
         with _write_plan(db):
@@ -299,15 +307,56 @@ def update_plan(
                 )
             if not changes:
                 return plan
+            quota_changed = any(
+                field in changes and getattr(plan, field) != changes[field]
+                for field in ("disk_mb", "bandwidth_gb", "inode_limit", "dedicated_ips")
+            )
+            previous_capacity = resellers.AllocatedCapacity.model_validate(plan)
+            previous_sites = plan.max_sites
+            previous_databases = plan.max_databases
             plan.revision += 1
             for field, value in changes.items():
                 setattr(plan, field, value)
+            desired_capacity = resellers.AllocatedCapacity.model_validate(plan)
+            increases = desired_capacity.increases_from(previous_capacity)
             if plan.reseller_id is not None:
                 if plan.is_public:
                     raise PlanConflict("Reseller plans are private.")
+                checks = increases.copy()
+                if plan.max_sites > previous_sites:
+                    checks.add("max_sites")
+                if plan.max_databases > previous_databases:
+                    checks.add("max_databases")
                 resellers.require_plan_capacity(
-                    plan, resellers.allocation(db, plan.reseller_id)
+                    plan, resellers.allocation(db, plan.reseller_id), checks=checks
                 )
+            if quota_changed:
+                for account in db.scalars(
+                    select(Account)
+                    .join(User, User.id == Account.owner_user_id)
+                    .where(Account.plan_id == plan_id, User.reseller_id.is_not(None))
+                ):
+                    resellers.remember_applied_capacity(account, previous_capacity)
+                db.flush()
+                if (
+                    not plan.dedicated_ips
+                    and db.scalar(
+                        select(Account.id)
+                        .where(
+                            Account.plan_id == plan_id,
+                            Account.dedicated_ip.is_not(None),
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    raise PlanConflict(
+                        "Release dedicated IPs before removing them from this plan."
+                    )
+                try:
+                    resellers.require_plan_account_capacity(db, plan_id, increases)
+                except resellers.ResellerConflict as exc:
+                    raise PlanConflict(str(exc)) from exc
             audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
         if update_limits:
             accounts.apply_database_connection_limits(

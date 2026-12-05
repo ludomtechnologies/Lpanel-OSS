@@ -1,4 +1,5 @@
 mod account;
+mod account_quota;
 pub mod acme;
 mod appinstall;
 mod backup;
@@ -224,6 +225,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "account.finalize_bandwidth" => account_quota::FINALIZE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
         "system.rebuild"

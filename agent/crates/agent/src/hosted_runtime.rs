@@ -589,7 +589,7 @@ impl App {
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_ignore_headers X-Accel-Redirect;
+    proxy_ignore_headers X-Accel-Redirect X-Accel-Limit-Rate;
 }}
 "#
             )

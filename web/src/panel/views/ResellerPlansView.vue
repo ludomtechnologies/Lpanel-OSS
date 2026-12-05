@@ -18,11 +18,12 @@ type PlanFields = components['schemas']['ResellerPlanFields']
 const api = usePanelApi().client
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(async (signal) => {
-  const [plans, privileges] = await Promise.all([
+  const [plans, privileges, allocation] = await Promise.all([
     api.GET('/api/reseller/plans', { signal }).then(responseData),
     api.GET('/api/reseller/privileges', { signal }).then(responseData),
+    api.GET('/api/reseller/allocation', { signal }).then(responseData),
   ])
-  return { plans, privileges }
+  return { plans, privileges, allocation }
 }, 'Could not load your plans.')
 const { busy, run } = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
@@ -35,7 +36,7 @@ function edit(plan?: Plan) {
   } else {
     form.value = { fields: {
       name: '', description: '', currency: 'USD', period: 'monthly', price_cents: 0,
-      disk_mb: 1, bandwidth_gb: 0, max_sites: 0, max_databases: 0,
+      disk_mb: 1, bandwidth_gb: 0, max_sites: 0, max_databases: 0, inode_limit: data.value?.privileges.inode_limit ?? null, dedicated_ips: 0,
     } }
   }
 }
@@ -80,6 +81,13 @@ function remove(plan: Plan) {
         <span>{{ data.plans.length }} of {{ data.privileges.max_plans }} plan slots used</span>
         <Button v-if="data.privileges.can_manage_plans" variant="primary" :disabled="Boolean(form) || busy || data.plans.length >= data.privileges.max_plans" @click="edit()">Create plan</Button>
       </div>
+      <dl class="client-grid" aria-label="Account quota allocations">
+        <div><dt>Disk reserved</dt><dd>{{ data.allocation.disk_mb }} / {{ data.privileges.disk_mb }} MiB</dd></div>
+        <div><dt>Hosting accounts</dt><dd>{{ data.allocation.accounts }}</dd></div>
+        <div><dt>Monthly bandwidth reserved</dt><dd>{{ data.allocation.bandwidth_gb }} / {{ data.privileges.bandwidth_gb }} GB</dd></div>
+        <div><dt>Inodes reserved</dt><dd>{{ data.allocation.inode_limit ?? 'Unlimited' }} / {{ data.privileges.inode_limit ?? 'Unlimited' }}</dd></div>
+        <div><dt>Dedicated IPs reserved</dt><dd>{{ data.allocation.dedicated_ips }} / {{ data.privileges.dedicated_ips ?? 0 }}</dd></div>
+      </dl>
       <Card v-if="form && data.privileges.can_manage_plans">
         <h2>{{ form.original ? 'Edit plan' : 'Create plan' }}</h2>
         <form class="reseller-layout" @submit.prevent="save">
@@ -92,7 +100,12 @@ function remove(plan: Plan) {
               <select v-model="form.fields.period"><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select>
             </label>
           </div>
-          <PlanCapacityFields :capacity="form.fields" :ceiling="data.privileges" @change="(key, value) => { if (form) form.fields[key] = value }" />
+          <PlanCapacityFields
+            :capacity="form.fields"
+            :ceiling="data.privileges"
+            @change="(key, value) => { if (form) form.fields[key] = value }"
+            @inodes="(value) => { if (form) form.fields.inode_limit = value }"
+          />
           <div class="actions">
             <Button variant="primary" type="submit" :loading="busy">Save plan</Button>
             <Button :disabled="busy" @click="form = undefined">Cancel</Button>
@@ -100,12 +113,14 @@ function remove(plan: Plan) {
         </form>
       </Card>
       <DataTable v-if="data.plans.length" label="Plans">
-        <thead><tr><th scope="col">Plan</th><th scope="col">Disk</th><th scope="col">Bandwidth</th><th scope="col">Sites</th><th scope="col">Databases</th><th v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
+        <thead><tr><th scope="col">Plan</th><th scope="col">Disk</th><th scope="col">Bandwidth</th><th scope="col">Inodes</th><th scope="col">Dedicated IPs</th><th scope="col">Sites</th><th scope="col">Databases</th><th v-if="data.privileges.can_manage_plans" scope="col">Actions</th></tr></thead>
         <tbody>
           <tr v-for="plan in data.plans" :key="plan.id">
             <th scope="row">{{ plan.name }}</th>
             <td data-label="Disk">{{ plan.disk_mb }} MiB</td>
             <td data-label="Bandwidth">{{ plan.bandwidth_gb }} GB</td>
+            <td data-label="Inodes">{{ plan.inode_limit ?? 'Unlimited' }}</td>
+            <td data-label="Dedicated IPs">{{ plan.dedicated_ips }}</td>
             <td data-label="Sites">{{ plan.max_sites }}</td>
             <td data-label="Databases">{{ plan.max_databases }}</td>
             <td v-if="data.privileges.can_manage_plans" data-label="Actions">

@@ -8,13 +8,28 @@ from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import AccountInvitation, Plan, Reseller, User
+from lpanel.models import (
+    Account,
+    AccountInvitation,
+    DedicatedIpReservation,
+    PendingAccountCreate,
+    Plan,
+    Reseller,
+    ResellerBandwidthUsage,
+    User,
+)
 from lpanel.services import auth, mailer
 from lpanel.services.audit import audit
 
 Status = Literal["active", "disabled"]
-DiskMb = Annotated[int, Field(ge=1, le=2**32 - 1)]
+MAX_DISK_MB = 2**32 - 1
+MEBIBYTE = 2**20
+GIGABYTE = 10**9
+MAX_BANDWIDTH_BYTES = 2**63 - 1
+DiskMb = Annotated[int, Field(ge=1, le=MAX_DISK_MB)]
 Capacity = Annotated[int, Field(ge=0, le=2**31 - 1)]
+InodeLimit = Annotated[int, Field(ge=1, le=2**31 - 1)]
+DedicatedIpLimit = Annotated[int, Field(ge=0, le=1)]
 PENDING_INVITATION_LIMIT = 20
 
 
@@ -23,11 +38,14 @@ class PlanCapacity(BaseModel):
 
     disk_mb: DiskMb
     bandwidth_gb: Capacity
+    inode_limit: InodeLimit | None = None
+    dedicated_ips: DedicatedIpLimit = 0
     max_sites: Capacity
     max_databases: Capacity
 
 
 class ResellerPrivileges(PlanCapacity):
+    dedicated_ips: Capacity = 0
     can_manage_clients: bool
     can_manage_plans: bool
     max_clients: Annotated[int, Field(ge=0, le=1000)]
@@ -125,17 +143,235 @@ def plan_count(db: Session, reseller_id: int) -> int:
     )
 
 
-def require_plan_capacity(plan: Plan, limit: Reseller | ResellerPrivileges) -> None:
-    if (
-        plan.disk_mb > limit.disk_mb
-        or plan.disk_mb < 1
-        or plan.bandwidth_gb > limit.bandwidth_gb
-        or plan.max_sites > limit.max_sites
-        or plan.max_databases > limit.max_databases
-    ):
-        raise ResellerConflict(
-            "Plan resources exceed the reseller's per-plan allocation."
+def require_plan_capacity(
+    plan: Plan, limit: Reseller | ResellerPrivileges, *, checks: set[str] | None = None
+) -> None:
+    for field in PlanCapacity.model_fields:
+        if checks is not None and field not in checks:
+            continue
+        allowed = getattr(limit, field)
+        value = getattr(plan, field)
+        if (allowed is not None and (value is None or value > allowed)) or (
+            field == "disk_mb" and value < 1
+        ):
+            raise ResellerConflict(
+                "Plan resources exceed the reseller's per-plan allocation."
+            )
+
+
+class AllocatedCapacity(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", from_attributes=True)
+
+    disk_mb: int
+    bandwidth_gb: int
+    inode_limit: int | None
+    dedicated_ips: int
+
+    def increases_from(self, previous: "AllocatedCapacity") -> set[str]:
+        higher = self.maximum(previous)
+        return {
+            field
+            for field in AllocatedCapacity.model_fields
+            if getattr(higher, field) != getattr(previous, field)
+        }
+
+    def maximum(self, other: "AllocatedCapacity") -> "AllocatedCapacity":
+        return AllocatedCapacity(
+            disk_mb=max(self.disk_mb, other.disk_mb),
+            bandwidth_gb=max(self.bandwidth_gb, other.bandwidth_gb),
+            inode_limit=(
+                None
+                if self.inode_limit is None or other.inode_limit is None
+                else max(self.inode_limit, other.inode_limit)
+            ),
+            dedicated_ips=max(self.dedicated_ips, other.dedicated_ips),
         )
+
+
+def effective_capacity(
+    account: Account, desired: AllocatedCapacity
+) -> AllocatedCapacity:
+    if account.hosting_quota_reservation is None:
+        return desired
+    return desired.maximum(
+        AllocatedCapacity.model_validate(account.hosting_quota_reservation)
+    )
+
+
+def remember_applied_capacity(account: Account, previous: AllocatedCapacity) -> None:
+    if account.hosting_quota_reservation is None:
+        # Legacy invalid plan values never reached the kernel.
+        if not 1 <= previous.disk_mb <= MAX_DISK_MB:
+            previous = previous.model_copy(
+                update={"disk_mb": account.provisioned_disk_mb or 0}
+            )
+        account.hosting_quota_reservation = previous.model_dump()
+
+
+class AccountAllocation(AllocatedCapacity):
+    accounts: int
+
+
+def allocated_capacity(db: Session, reseller_id: int) -> AccountAllocation:
+    assigned = (
+        select(Account, Plan)
+        .select_from(Account)
+        .join(Plan, Plan.id == Account.plan_id)
+        .join(User, User.id == Account.owner_user_id)
+        .where(User.reseller_id == reseller_id)
+    )
+    pending = (
+        select(PendingAccountCreate, Plan)
+        .select_from(PendingAccountCreate)
+        .join(Plan, Plan.id == PendingAccountCreate.plan_id)
+        .join(User, User.id == PendingAccountCreate.owner_user_id)
+        .where(User.reseller_id == reseller_id)
+    )
+    # Include suspended and deleting accounts until their resources are released.
+    traffic = dict(
+        db.execute(
+            select(
+                ResellerBandwidthUsage.account_id, ResellerBandwidthUsage.bytes_used
+            ).where(
+                ResellerBandwidthUsage.reseller_id == reseller_id,
+                ResellerBandwidthUsage.month == auth.utcnow().strftime("%Y-%m"),
+            )
+        )
+        .tuples()
+        .all()
+    )
+    addresses = dict(
+        db.execute(
+            select(DedicatedIpReservation.account_id, func.count())
+            .join(Account, Account.id == DedicatedIpReservation.account_id)
+            .join(User, User.id == Account.owner_user_id)
+            .where(User.reseller_id == reseller_id)
+            .group_by(DedicatedIpReservation.account_id)
+        )
+        .tuples()
+        .all()
+    )
+    capacities = []
+    disk_bytes = 0
+    bandwidth_bytes = 0
+    for account, plan in db.execute(assigned):
+        capacity = effective_capacity(account, AllocatedCapacity.model_validate(plan))
+        usage = account.hosting_quota or {}
+        file_bytes = usage.get("verified_file_bytes", usage.get("file_bytes"))
+        inodes = usage.get("verified_inodes", usage.get("inodes"))
+        disk_bytes += max(
+            capacity.disk_mb * MEBIBYTE,
+            file_bytes if isinstance(file_bytes, int) else 0,
+        )
+        if isinstance(inodes, int) and capacity.inode_limit is not None:
+            capacity.inode_limit = max(capacity.inode_limit, inodes)
+        capacity.dedicated_ips = max(
+            capacity.dedicated_ips, addresses.get(account.id, 0)
+        )
+        capacities.append(capacity)
+        bandwidth_bytes += max(
+            capacity.bandwidth_gb * GIGABYTE, traffic.pop(account.id, 0)
+        )
+    pending_capacities = [
+        AllocatedCapacity.model_validate(plan).maximum(provisioning_capacity(request))
+        for request, plan in db.execute(pending)
+    ]
+    disk_bytes += sum(capacity.disk_mb * MEBIBYTE for capacity in pending_capacities)
+    # Readings left over after matching assigned accounts survive their deletion.
+    bandwidth_bytes += sum(traffic.values())
+    bandwidth_bytes += sum(
+        capacity.bandwidth_gb * GIGABYTE for capacity in pending_capacities
+    )
+    capacities.extend(pending_capacities)
+    inode_limits = [capacity.inode_limit for capacity in capacities]
+    return AccountAllocation(
+        accounts=len(capacities),
+        disk_mb=(disk_bytes + MEBIBYTE - 1) // MEBIBYTE,
+        bandwidth_gb=(bandwidth_bytes + GIGABYTE - 1) // GIGABYTE,
+        inode_limit=(
+            None
+            if None in inode_limits
+            else sum(limit for limit in inode_limits if limit is not None)
+        ),
+        dedicated_ips=sum(capacity.dedicated_ips for capacity in capacities),
+    )
+
+
+def record_bandwidth(
+    db: Session, account_id: int, reseller_id: int, month: str, bytes_used: int
+) -> None:
+    usage = db.get(ResellerBandwidthUsage, account_id)
+    bytes_used = min(bytes_used, MAX_BANDWIDTH_BYTES)
+    if usage is None:
+        db.add(
+            ResellerBandwidthUsage(
+                account_id=account_id,
+                reseller_id=reseller_id,
+                month=month,
+                bytes_used=bytes_used,
+            )
+        )
+    elif month > usage.month:
+        usage.month = month
+        usage.bytes_used = bytes_used
+    elif month == usage.month:
+        usage.bytes_used = max(usage.bytes_used, bytes_used)
+
+
+def provisioning_capacity(pending: PendingAccountCreate) -> AllocatedCapacity:
+    return AllocatedCapacity(
+        disk_mb=pending.disk_mb,
+        inode_limit=pending.inode_limit,
+        bandwidth_gb=0,
+        dedicated_ips=0,
+    )
+
+
+def require_account_capacity(
+    db: Session,
+    reseller_id: int,
+    limit: Reseller | ResellerPrivileges | None = None,
+    *,
+    increases: set[str] | None = None,
+) -> None:
+    if increases is not None and not increases:
+        return
+    ceiling = limit if limit is not None else allocation(db, reseller_id)
+    used = allocated_capacity(db, reseller_id)
+    for field, resource in (
+        ("disk_mb", "disk"),
+        ("bandwidth_gb", "monthly bandwidth"),
+        ("inode_limit", "inodes"),
+        ("dedicated_ips", "dedicated IPs"),
+    ):
+        if increases is not None and field not in increases:
+            continue
+        allowed = getattr(ceiling, field)
+        reserved = getattr(used, field)
+        if allowed is not None and (reserved is None or reserved > allowed):
+            raise ResellerConflict(
+                f"The reseller's accounts exceed the {resource} allocation."
+            )
+
+
+def require_plan_account_capacity(
+    db: Session, plan_id: int, increases: set[str]
+) -> None:
+    if not increases:
+        return
+    assigned = (
+        select(User.reseller_id)
+        .join(Account, Account.owner_user_id == User.id)
+        .where(Account.plan_id == plan_id, User.reseller_id.is_not(None))
+    )
+    pending = (
+        select(User.reseller_id)
+        .join(PendingAccountCreate, PendingAccountCreate.owner_user_id == User.id)
+        .where(PendingAccountCreate.plan_id == plan_id, User.reseller_id.is_not(None))
+    )
+    for reseller_id in db.scalars(assigned.union(pending)):
+        if reseller_id is not None:
+            require_account_capacity(db, reseller_id, increases=increases)
 
 
 def _queue_invitation(
@@ -233,7 +469,9 @@ def update_reseller(
             raise ResellerNotFound("Reseller not found.")
         if data.revision != reseller.revision:
             raise ResellerConflict("This reseller changed. Reload before editing.")
-        limit = data.privileges
+        limit = ResellerPrivileges.model_validate(
+            reseller, from_attributes=True
+        ).model_copy(update=data.privileges.model_dump(exclude_unset=True))
         if (
             client_count(db, reseller_id) > limit.max_clients
             or plan_count(db, reseller_id) > limit.max_plans
@@ -243,6 +481,19 @@ def update_reseller(
             )
         for plan in db.scalars(select(Plan).where(Plan.reseller_id == reseller_id)):
             require_plan_capacity(plan, limit)
+        if (
+            limit.disk_mb < reseller.disk_mb
+            or limit.bandwidth_gb < reseller.bandwidth_gb
+            or limit.dedicated_ips < reseller.dedicated_ips
+            or (
+                limit.inode_limit is not None
+                and (
+                    reseller.inode_limit is None
+                    or limit.inode_limit < reseller.inode_limit
+                )
+            )
+        ):
+            require_account_capacity(db, reseller_id, limit)
         if data.status == "disabled" or not limit.can_manage_clients:
             auth.revoke_invitations(db, reseller_id)
         for field, value in limit.model_dump().items():

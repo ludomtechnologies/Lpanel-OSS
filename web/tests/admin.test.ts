@@ -337,7 +337,7 @@ test('admin settings guard stale saves and the license view follows the current 
 const starter: AdminSchema['AdminPlanView'] = {
   id: 1, reseller_id: null, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
   period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
-  disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+  disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, inode_limit: null, dedicated_ips: 0, max_sites: 1, max_databases: 1,
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
 

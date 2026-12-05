@@ -37,6 +37,8 @@ class AdminPlanView(PublicPlanView):
     reseller_id: int | None
     max_db_user_connections: int
     max_cron_jobs: int
+    inode_limit: int | None
+    dedicated_ips: int
     mail_quota_mb: int | None
     is_public: bool
     sort_order: int

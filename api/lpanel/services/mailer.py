@@ -53,6 +53,7 @@ SUBJECTS = {
     "order_received": "Your Lpanel order was received",
     "order_approved": "Your Lpanel order was approved",
     "order_rejected": "Your Lpanel order was rejected",
+    "hosting_quota_reached": "Lpanel hosting quota reached",
     "disk_quota_exceeded": "Lpanel account over disk quota",
     "disk_quota_recovered": "Lpanel account back within disk quota",
     "guard_findings": "Lpanel Guard found files that need review",

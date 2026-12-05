@@ -84,6 +84,8 @@ class ResellerPlanView(BaseModel):
     period: plans.PlanPeriod
     disk_mb: int
     bandwidth_gb: int
+    inode_limit: int | None
+    dedicated_ips: int
     max_sites: int
     max_databases: int
 
@@ -157,6 +159,11 @@ def privileges(user: ResellerUser, db: Db) -> resellers.ResellerPrivileges:
         return resellers.ResellerPrivileges.model_validate(
             resellers.allocation(db, user.id), from_attributes=True
         )
+
+
+@router.get("/allocation")
+def account_allocation(user: ResellerUser, db: Db) -> resellers.AccountAllocation:
+    return resellers.allocated_capacity(db, user.id)
 
 
 @router.get("/clients")

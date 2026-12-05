@@ -16,7 +16,7 @@ import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 type Plan = AdminSchema['AdminPlanView']
 type PlanId = Plan['id']
-type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb'>> & { featureLines: string; mail_quota_mb: number | string }
+type PlanForm = Required<Omit<AdminSchema['PlanCreate'], 'features' | 'sort_order' | 'mail_quota_mb' | 'inode_limit'>> & { featureLines: string; mail_quota_mb: number | string; inode_limit: number | string }
 
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useAdminApi()
@@ -42,6 +42,7 @@ function edit(plan?: Plan) {
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
+        inode_limit: plan.inode_limit ?? '', dedicated_ips: plan.dedicated_ips ?? 0,
         max_sites: plan.max_sites, max_databases: plan.max_databases,
         max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
@@ -55,7 +56,7 @@ function edit(plan?: Plan) {
     original: null,
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
-      disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+      disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, inode_limit: '', dedicated_ips: 0, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, max_cron_jobs: 5, featureLines: '', is_public: false,
       laravel_limits: null,
       runtime_limits: null,
@@ -85,7 +86,7 @@ function sameLimits(left: AdminSchema['RuntimeLimits'] | null | undefined, right
 function save() {
   if (!editing.value) return
   const { original, form: { featureLines, laravel_limits, runtime_limits, ...fields } } = editing.value
-  const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
+  const body = { ...fields, mail_quota_mb: fields.mail_quota_mb === '' ? null : Number(fields.mail_quota_mb), inode_limit: fields.inode_limit === '' ? null : Number(fields.inode_limit), name: fields.name.trim(), currency: fields.currency.toUpperCase(), features: splitLines(featureLines) }
   void run(async (signal) => {
     if (!original) {
       await api.createPlan({ ...body, laravel_limits, runtime_limits })
@@ -204,9 +205,11 @@ function saveOrder() {
               <option value="monthly">Monthly</option><option value="yearly">Yearly</option>
             </select>
           </label>
-          <label class="field">Disk (MB)<input v-model.number="editing.form.disk_mb" type="number" min="0" required></label>
+          <label class="field">Disk (MiB)<input v-model.number="editing.form.disk_mb" type="number" min="1" max="4294967295" required></label>
           <label class="field">Mail quota (MiB)<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" placeholder="Use default"></label>
-          <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
+          <label class="field">Monthly bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required aria-describedby="bandwidth-cap-help"><span id="bandwidth-cap-help">The cap blocks new requests after the next scan. Long-running responses already in progress can finish.</span></label>
+          <label class="field">Inode limit<input v-model.number="editing.form.inode_limit" type="number" min="1" max="2147483647" placeholder="Unlimited"></label>
+          <label class="field">Dedicated IPs per account<input v-model.number="editing.form.dedicated_ips" type="number" min="0" max="1" required></label>
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>

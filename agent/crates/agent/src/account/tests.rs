@@ -278,7 +278,7 @@ impl Fixture {
             RecoveryHealth::default(),
         );
         ops.database_session = Some(Arc::default());
-        ops.account_quota = Some(|_, _, _| Ok(false));
+        ops.account_quota = Some(|_, _, _, _| Ok(false));
         // Keep the synthetic Unix identities distinct, while using IDs the
         // runner can assign to real directories in the temporary filesystem.
         if !geteuid().is_root() {
@@ -349,8 +349,9 @@ impl Fixture {
                 Action::Create,
                 json!({"user": "alice"}).as_object().unwrap(),
                 Instant::now() + CONFIG_TIMEOUT,
-                |_, _, blocks| {
+                |_, _, blocks, inodes| {
                     assert_eq!(blocks, 0);
+                    assert_eq!(inodes, None);
                     Ok(true)
                 }
             )
@@ -415,11 +416,12 @@ impl Fixture {
 #[tokio::test]
 async fn creates_nologin_account_with_expected_modes_and_quota_metadata() {
     let fixture = Fixture::new([0]);
-    let user = json!({"user": "alice", "disk_mb": 128});
-    let fake_quota = |file: &File, uid, blocks| {
+    let user = json!({"user": "alice", "disk_mb": 128, "inode_limit": 7200});
+    let fake_quota = |file: &File, uid, blocks, inodes| {
         assert_eq!(uid, account_owner().uid);
         assert_eq!(file.metadata()?.uid(), uid);
         assert_eq!(blocks, 128 * 1024);
+        assert_eq!(inodes, Some(7200));
         Ok(false)
     };
     let result = dispatch_with_quota(
@@ -450,6 +452,29 @@ async fn creates_nologin_account_with_expected_modes_and_quota_metadata() {
             (uid, gid, mode)
         );
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousAccount {
+        disk_mb: Option<u32>,
+        state: State,
+        #[serde(default)]
+        pending_owner: Option<Owner>,
+        #[serde(default)]
+        database_cleanup_lock: Option<String>,
+        #[serde(default)]
+        database_cleanup_progress: mariadb::CleanupProgress,
+    }
+    let previous: PreviousAccount =
+        serde_json::from_slice(&fs::read(fixture.path(RECORD)).unwrap()).unwrap();
+    assert_eq!(previous.disk_mb, Some(128));
+    assert!(matches!(previous.state, State::Ready { .. }));
+    assert!(previous.pending_owner.is_none());
+    assert!(previous.database_cleanup_lock.is_none());
+    assert!(previous.database_cleanup_progress.is_pending());
+    assert_eq!(
+        crate::account_quota::create_inode_limit(&fixture.ops.fs, "alice").unwrap(),
+        Some(7200)
+    );
     let record = read_account(&fixture.ops.fs, Path::new(RECORD))
         .unwrap()
         .unwrap();
@@ -1850,7 +1875,7 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
     assert!(outside.is_file());
     let calls = fixture.calls();
     assert_eq!(calls[4], ["/usr/sbin/php-fpm8.3", "-t"]);
-    assert_eq!(calls[6], ["/usr/bin/systemctl", "restart", "nginx.service"]);
+    assert_eq!(calls[6], ["/usr/bin/systemctl", "reload", "nginx.service"]);
     assert_eq!(calls[7][1], "show");
     assert_eq!(
         calls[9],
@@ -1867,6 +1892,11 @@ async fn forced_delete_removes_owned_configs_and_resumes_after_database_failure(
         ["/usr/bin/systemctl", "reload", "php8.3-fpm.service"]
     );
     assert_eq!(calls.len(), 29);
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call == &["/usr/bin/systemctl", "restart", "nginx.service"])
+    );
 }
 
 #[tokio::test]
@@ -2118,7 +2148,7 @@ async fn startup_rolls_back_interrupted_deletion_after_partial_database_write() 
     assert!(!fixture.path(QUARANTINE).exists());
     assert_eq!(
         fixture.calls()[8],
-        ["/usr/bin/systemctl", "restart", "nginx.service"]
+        ["/usr/bin/systemctl", "reload", "nginx.service"]
     );
 }
 
@@ -2274,7 +2304,7 @@ async fn quota_retry_and_deletion_preserve_quota_when_worker_state_is_unknown() 
         Action::Create,
         user.as_object().unwrap(),
         deadline(),
-        |_, _, _| Err(io::Error::other("quota write failed")),
+        |_, _, _, _| Err(io::Error::other("quota write failed")),
     )
     .await
     .unwrap_err();
@@ -2286,7 +2316,7 @@ async fn quota_retry_and_deletion_preserve_quota_when_worker_state_is_unknown() 
         Action::Create,
         user.as_object().unwrap(),
         deadline(),
-        |_, uid, blocks| {
+        |_, uid, blocks, _| {
             assert_eq!((uid, blocks), (account_owner().uid, 10 * 1024));
             Ok(true)
         },
@@ -2300,7 +2330,7 @@ async fn quota_retry_and_deletion_preserve_quota_when_worker_state_is_unknown() 
         Action::Delete,
         json!({"user": "alice"}).as_object().unwrap(),
         deadline(),
-        |_, _, _| panic!("deletion must preserve the account's quota"),
+        |_, _, _, _| panic!("deletion must preserve the account's quota"),
     )
     .await
     .unwrap_err();
@@ -2314,7 +2344,7 @@ async fn quota_retry_and_deletion_preserve_quota_when_worker_state_is_unknown() 
             Action::Delete,
             json!({"user": "alice"}).as_object().unwrap(),
             deadline(),
-            |_, _, _| panic!("deletion must not change the quota of a released UID"),
+            |_, _, _, _| panic!("deletion must not change the quota of a released UID"),
         )
         .await
         .unwrap()["deleted"],
@@ -2571,7 +2601,7 @@ async fn live_rollback_restores_every_backup_and_blocks_reload_after_home_restor
     assert!(fixture.ops.fs.journals().unwrap().is_empty());
     assert_eq!(
         fixture.calls()[14],
-        ["/usr/bin/systemctl", "restart", "nginx.service"]
+        ["/usr/bin/systemctl", "reload", "nginx.service"]
     );
     assert_eq!(
         fixture.calls()[17],
@@ -2587,7 +2617,7 @@ async fn creating_home_left_by_quota_failure_can_be_deleted() {
         Action::Create,
         json!({"user": "alice", "disk_mb": 10}).as_object().unwrap(),
         Instant::now() + CONFIG_TIMEOUT,
-        |_, _, _| Err(io::Error::other("quota failed")),
+        |_, _, _, _| Err(io::Error::other("quota failed")),
     )
     .await
     .unwrap_err();

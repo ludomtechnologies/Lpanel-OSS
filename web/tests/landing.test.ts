@@ -36,6 +36,7 @@ const starter: PublicPlan = {
 }
 const plus: PublicPlan = {
   ...starter, slug: 'plus', name: 'Plus', price_cents: 12500, period: 'yearly', max_sites: 5,
+  inode_limit: 5000, dedicated_ips: 1,
 }
 const planRevision = 'a'.repeat(64)
 const signup = {
@@ -117,7 +118,7 @@ test('the storefront shows the cheapest plan, preserves plan order, highlights t
   const order = regular.findAll('a').find(({ content }) => content.trim() === 'Choose Starter')
   expect(order?.props.href).toBe('/signup/starter')
   expect(root.findAll('td').map(({ content }) => content)).toEqual([
-    '5', '1', '1', '1', '1024 MB', '1024 MB', '20 GB', '20 GB',
+    '5', '1', '1', '1', '1024 MB', '1024 MB', '20 GB', '20 GB', '5000', 'Unlimited', '1', '0',
   ])
 
   await router.push('/plans/starter')

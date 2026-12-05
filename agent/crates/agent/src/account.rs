@@ -17,7 +17,7 @@ use crate::{
     database as mariadb,
     fs_root::{FsRoot, Owner},
     operations::{Operations, command_error, command_failed, timed_out},
-    site::{ssl, stage_suspension},
+    site::{self, ssl, stage_suspension},
     system_info::PHP_ROOT,
     templates::{POOL_MARKER, SITES_DIR, pool_path, vhost_owned_by},
 };
@@ -26,7 +26,7 @@ mod database;
 mod deletion;
 mod identity;
 mod login;
-mod quota;
+pub(crate) mod quota;
 mod rebuild;
 #[cfg(test)]
 mod tests;
@@ -41,7 +41,7 @@ const ACCOUNT_COMMENT: &str = "Lpanel hosting account";
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_REVOCATION_TIME: Duration = Duration::from_secs(10);
 const HOME_CLEANUP_BATCH: usize = 4096;
-pub(crate) type SetQuota = fn(&File, u32, u64) -> io::Result<bool>;
+pub(crate) type SetQuota = fn(&File, u32, u64, Option<u64>) -> io::Result<bool>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -97,7 +97,7 @@ pub(crate) async fn dispatch(
     params: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
-    let set_quota: SetQuota = quota::set;
+    let set_quota: SetQuota = quota::set_limits;
     #[cfg(test)]
     let set_quota = ops.account_quota.unwrap_or(set_quota);
     dispatch_with_quota(ops, action, params, deadline, set_quota).await
@@ -111,19 +111,20 @@ async fn dispatch_with_quota(
     set_quota: SetQuota,
 ) -> Result<Value, ResponseError> {
     let passwd = ops.fs.system_path("/etc/passwd");
-    let (user, disk_mb, force) = match action {
+    let (user, disk_mb, inode_limit, force) = match action {
         Action::Create => {
-            let (user, disk_mb) = validate::account_create_params(params, &passwd)?;
-            (user, disk_mb, false)
+            let (user, disk_mb, inode_limit) = validate::account_create_params(params, &passwd)?;
+            (user, disk_mb, inode_limit, false)
         }
         Action::Suspend | Action::Unsuspend => (
             validate::account_state_params(params, &passwd)?,
+            None,
             None,
             false,
         ),
         Action::Delete => {
             let (user, force) = validate::account_delete_params(params, &passwd)?;
-            (user, None, force)
+            (user, None, None, force)
         }
     };
     let user = user.to_owned();
@@ -185,7 +186,7 @@ async fn dispatch_with_quota(
             set_quota,
         };
         match action {
-            Action::Create => operation.create(account, disk_mb).await,
+            Action::Create => operation.create(account, disk_mb, inode_limit).await,
             Action::Suspend | Action::Unsuspend => {
                 let suspended = matches!(action, Action::Suspend);
                 let result = operation
@@ -227,6 +228,7 @@ impl AccountOperation<'_> {
         &self,
         account: Option<Account>,
         disk_mb: Option<u32>,
+        inode_limit: Option<u32>,
     ) -> Result<Value, ResponseError> {
         let fs = &self.ops.fs;
         let user = self.user;
@@ -250,7 +252,12 @@ impl AccountOperation<'_> {
                     return Ok(created(user, disk_mb, quota_enforced));
                 }
                 State::Deleting { .. } => return Err(conflict("account deletion is pending")),
-                State::Creating => account,
+                State::Creating => {
+                    if crate::account_quota::create_inode_limit(fs, user)? != inode_limit {
+                        return Err(conflict("account already has a different inode_limit"));
+                    }
+                    account
+                }
             }
         } else {
             if identity::any_records(fs, user)?
@@ -259,6 +266,7 @@ impl AccountOperation<'_> {
                 return Err(conflict("username or account home already exists"));
             }
             crate::guard::forget_account(fs, user).map_err(fs_error)?;
+            crate::account_quota::save_create_inode_limit(fs, user, inode_limit)?;
             Account {
                 disk_mb,
                 state: State::Creating,
@@ -365,9 +373,14 @@ impl AccountOperation<'_> {
                 .create_account_home(&user, home_owner, web_gid)
                 .map_err(fs_error)?;
             check_deadline(deadline)?;
-            set_quota(&home, owner.uid, u64::from(disk_mb.unwrap_or(0)) * 1024)
-                .map(|enforced| enforced && disk_mb.is_some())
-                .map_err(quota_error)
+            set_quota(
+                &home,
+                owner.uid,
+                u64::from(disk_mb.unwrap_or(0)) * 1024,
+                inode_limit.map(u64::from),
+            )
+            .map(|enforced| enforced && disk_mb.is_some())
+            .map_err(quota_error)
         })
         .await
         .map_err(|error| fs_error(io::Error::other(error)))??;
@@ -529,6 +542,10 @@ impl AccountOperation<'_> {
                 &mut dependencies,
                 self.deadline,
             )?;
+        }
+        if let Some(reservation) = crate::account_quota::stage_ip_removal(fs, &mut txn, self.user)?
+        {
+            dependencies.push(reservation);
         }
         if !dependencies.is_empty() {
             prepare_nginx(&mut txn, &dependencies)?;
@@ -693,6 +710,9 @@ async fn finish_deletion(
     sql?;
     home?;
     crate::guard::forget_account(&ops.fs, user).map_err(fs_error)?;
+    if let State::Deleting { owner, .. } = account.state {
+        crate::account_quota::forget(&ops.fs, user, owner.uid).map_err(fs_error)?;
+    }
     ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
 }
@@ -825,6 +845,16 @@ fn ready_account_owner(fs: &FsRoot, user: &str, suspended: bool) -> Result<Owner
         return Err(conflict("hosting account suspension state does not match"));
     }
     Ok(owner)
+}
+
+pub(crate) fn quota_uid(fs: &FsRoot, user: &str) -> Result<Option<u32>, ResponseError> {
+    let path = Path::new(STATE_DIR).join(format!("{user}.json"));
+    Ok(
+        read_account(fs, &path)?.and_then(|account| match account.state {
+            State::Ready { owner, .. } => Some(owner.uid),
+            _ => None,
+        }),
+    )
 }
 
 pub(crate) fn ready_account(fs: &FsRoot, user: &str) -> Result<(Owner, bool), ResponseError> {
@@ -988,7 +1018,7 @@ fn numeric_field(field: &[u8]) -> Option<u32> {
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
-fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> {
+pub(crate) fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> {
     let directory = Path::new(SITES_DIR);
     let names = match fs.protected_names(directory) {
         Ok(names) => names,
@@ -1013,12 +1043,9 @@ fn hosted_sites(fs: &FsRoot, user: &str) -> Result<Vec<PathBuf>, ResponseError> 
 }
 
 fn prepare_nginx(txn: &mut ConfigTxn, paths: &[PathBuf]) -> Result<(), ResponseError> {
-    txn.test(Command::new("/usr/sbin/nginx", CONFIG_TIMEOUT).args(["-t"]));
-    txn.reload_for(
-        Command::new("/usr/bin/systemctl", CONFIG_TIMEOUT).args(["restart", "nginx.service"]),
-        paths,
-    )
-    .map_err(fs_error)
+    site::test_nginx(txn);
+    txn.reload_for(site::nginx_command("reload"), paths)
+        .map_err(fs_error)
 }
 
 fn remove_pools(fs: &FsRoot, user: &str, txn: &mut ConfigTxn) -> Result<(), ResponseError> {

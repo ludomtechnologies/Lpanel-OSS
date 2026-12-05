@@ -462,15 +462,12 @@ fn prepare_transaction(
     let mut txn = ConfigTxn::new(fs.clone());
     let mut paths = vec![site.path.clone()];
     paths.extend(stage_rules(fs, &mut txn, &user, &domain, new, false)?);
-    let root = crate::appinstall::docroot(fs, &user, &domain)?;
-    let tls = templates::has_tls(fs, &templates::certificate_dir(&domain)).map_err(fs_error)?;
-    let mut rendered = templates::render_vhost_with_root_and_rules(
+    let mut rendered = templates::render_vhost_with_saved_rules(
+        fs,
         &user,
         &domain,
         &site.names[1..],
         false,
-        tls,
-        &root,
         Some(new),
     )?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());

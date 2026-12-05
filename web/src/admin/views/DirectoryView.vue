@@ -7,22 +7,25 @@ import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { useAdminApi } from '../api'
-import { formatDate, useResource } from '../resource'
+import { formatDate, useAction, useResource } from '../resource'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 
 const props = defineProps<{ section: 'clients' | 'accounts' | 'audit-log' | 'jobs' }>()
 const api = useAdminApi()
+const { busy: savingIp, run } = useAction()
+const ipEdit = ref<{ id: number; username: string; address: string }>()
 const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
   clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined'] },
-  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified'] },
+  accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified', 'Inodes', 'Monthly bandwidth', 'Dedicated IP'] },
   'audit-log': { title: 'Audit log', description: 'Review changes recorded across the panel.', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
 const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'User ID', 'Job', 'IP address', 'Target'])
+const counts = new Intl.NumberFormat()
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const databaseStatus = {
   unknown: 'Awaiting complete check',
@@ -57,6 +60,8 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
         next: null,
         rows: accounts.map((item) => ({
           id: item.id,
+          dedicatedIp: item.dedicated_ip ?? null,
+          dedicatedIpPending: (item.dedicated_ip ?? null) !== (item.hosting_quota?.dedicated_ip ?? null),
           cells: [
             item.username, item.owner_user_id, item.plan_id, item.status,
             item.database_quota ? `${mib.format(item.database_quota.database_bytes / 2 ** 20)} MiB${item.database_quota.database_complete ? '' : ' (partial)'}` : null,
@@ -64,6 +69,13 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
             item.database_quota ? `${mib.format(item.database_quota.disk_mb)} MiB` : null,
             item.database_quota ? databaseStatus[item.database_quota.status] : 'Awaiting check',
             formatDate(item.database_quota?.last_verified_at ?? null),
+            item.hosting_quota
+              ? `${item.hosting_quota.inodes == null ? 'Unavailable' : counts.format(item.hosting_quota.inodes)} / ${item.hosting_quota.inode_limit == null ? 'Unlimited' : counts.format(item.hosting_quota.inode_limit)}`
+              : 'Awaiting check',
+            item.hosting_quota
+              ? `${mib.format(item.hosting_quota.bandwidth_bytes / 10 ** 9)} / ${item.hosting_quota.bandwidth_gb} GB · ${item.hosting_quota.bandwidth_month}${item.hosting_quota.bandwidth_blocked ? ' · Paused' : ''}`
+              : 'Awaiting check',
+            item.dedicated_ip ?? null,
           ],
         })),
       }
@@ -92,9 +104,21 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
 }, 'Could not load this list.')
 
 watch(() => props.section, () => {
+  ipEdit.value = undefined
   pages.value = [undefined]
   void refresh()
 })
+
+function saveIp() {
+  const edit = ipEdit.value
+  if (!edit) return
+  void run(async (signal) => {
+    await api.setDedicatedIp(edit.id, edit.address.trim() || null, signal)
+    if (signal.aborted) return
+    ipEdit.value = undefined
+    await refresh()
+  }, 'Could not save the dedicated IP.')
+}
 
 function goTo(next: string | null) {
   if (next === null) pages.value.pop()
@@ -108,6 +132,13 @@ function goTo(next: string | null) {
     <PageHeader :title="directory.title" :description="directory.description">
       <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
     </PageHeader>
+    <form v-if="section === 'accounts' && ipEdit" class="panel-actions" @submit.prevent="saveIp">
+      <label class="field">Dedicated IP for {{ ipEdit.username }}
+        <input v-model="ipEdit.address" maxlength="45" placeholder="Leave blank to release">
+      </label>
+      <button class="primary" type="submit" :disabled="savingIp">Save IP</button>
+      <button type="button" :disabled="savingIp" @click="ipEdit = undefined">Cancel</button>
+    </form>
     <ResourceState :pending="pending" :error="error" @retry="refresh">
       <DataTable v-if="data?.rows.length" :label="directory.title">
         <thead role="rowgroup">
@@ -123,6 +154,13 @@ function goTo(next: string | null) {
                 v-else-if="directory.columns[index] === 'Status' || directory.columns[index] === 'Quota status'"
                 :tone="statusTone(cell)"
               >{{ cell ?? '—' }}</Badge>
+              <template v-else-if="section === 'accounts' && 'dedicatedIp' in row && directory.columns[index] === 'Dedicated IP'">
+                <span v-if="cell" class="mono">{{ cell }} </span>
+                <small v-if="'dedicatedIpPending' in row && row.dedicatedIpPending">Pending apply </small>
+                <button type="button" :disabled="savingIp || Boolean(ipEdit) || row.cells[3] === 'deleting'" @click="ipEdit = { id: Number(row.id), username: String(row.cells[0]), address: typeof row.dedicatedIp === 'string' ? row.dedicatedIp : '' }">
+                  {{ row.dedicatedIp ? 'Edit IP' : 'Assign IP' }}
+                </button>
+              </template>
               <template v-else>{{ cell ?? '—' }}</template>
             </td>
           </tr>

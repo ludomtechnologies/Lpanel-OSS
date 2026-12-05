@@ -142,6 +142,8 @@ class Reseller(Base):
     max_plans: Mapped[int]
     disk_mb: Mapped[int]
     bandwidth_gb: Mapped[int]
+    inode_limit: Mapped[int | None]
+    dedicated_ips: Mapped[int] = mapped_column(server_default="0")
     max_sites: Mapped[int]
     max_databases: Mapped[int]
     revision: Mapped[int] = mapped_column(server_default="1")
@@ -273,6 +275,8 @@ class Plan(Base):
     disk_mb: Mapped[int]
     mail_quota_mb: Mapped[int | None]
     bandwidth_gb: Mapped[int]
+    inode_limit: Mapped[int | None]
+    dedicated_ips: Mapped[int] = mapped_column(server_default="0")
     max_sites: Mapped[int]
     max_databases: Mapped[int]
     max_cron_jobs: Mapped[int] = mapped_column(server_default="5")
@@ -331,6 +335,7 @@ class Order(Base):
 
 class Account(Base):
     __tablename__ = "accounts"
+    __table_args__ = (Index("uq_accounts_dedicated_ip", "dedicated_ip", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
@@ -343,6 +348,14 @@ class Account(Base):
     )
     deletion_pending: Mapped[bool] = mapped_column(server_default="0")
     database_quota: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    hosting_quota: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    hosting_quota_reservation: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    hosting_quota_dispatch: Mapped[dict[str, object] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    dedicated_ip: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
@@ -360,6 +373,29 @@ class AccountIdSequence(Base):
     last_id: Mapped[int]
 
 
+class DedicatedIpReservation(Base):
+    __tablename__ = "dedicated_ip_reservations"
+
+    address: Mapped[str] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+
+
+class ResellerBandwidthUsage(Base):
+    __tablename__ = "reseller_bandwidth_usage"
+
+    # Account IDs are never reused. The usage survives deletion of the account.
+    account_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    reseller_id: Mapped[int] = mapped_column(ForeignKey("resellers.user_id"))
+    month: Mapped[str]
+    bytes_used: Mapped[int]
+
+    __table_args__ = (
+        Index("ix_reseller_bandwidth_usage_period", "reseller_id", "month"),
+    )
+
+
 class PendingAccountCreate(Base):
     __tablename__ = "pending_account_creates"
 
@@ -368,6 +404,7 @@ class PendingAccountCreate(Base):
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     plan_id: Mapped[int] = mapped_column(ForeignKey("plans.id"))
     disk_mb: Mapped[int]
+    inode_limit: Mapped[int | None]
 
 
 class AccountCreateFence(Base):

@@ -97,6 +97,8 @@ function submit() {
               <dt>Databases</dt><dd>{{ plan.max_databases }}</dd>
               <template v-if="replacement"><dt>Disk allowance</dt><dd>{{ plan.disk_mb }} MB</dd></template>
               <dt>Bandwidth allowance</dt><dd>{{ plan.bandwidth_gb }} GB</dd>
+              <dt>Inode limit</dt><dd>{{ plan.inode_limit ?? 'Unlimited' }}</dd>
+              <dt>Dedicated IPs</dt><dd>{{ plan.dedicated_ips ?? 0 }}</dd>
             </dl>
             <button class="primary" type="submit" :disabled="!plan || (!!replacement && !domain)">
               {{ replacement ? 'Submit replacement order' : 'Submit upgrade order' }}

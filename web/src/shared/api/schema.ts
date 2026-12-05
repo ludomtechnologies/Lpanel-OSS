@@ -2720,6 +2720,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/reseller/allocation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Account Allocation */
+        get: operations["account_allocation_api_reseller_allocation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/reseller/clients": {
         parameters: {
             query?: never;
@@ -2812,6 +2829,19 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccountAllocation */
+        AccountAllocation: {
+            /** Accounts */
+            accounts: number;
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Dedicated Ips */
+            dedicated_ips: number;
+            /** Disk Mb */
+            disk_mb: number;
+            /** Inode Limit */
+            inode_limit: number | null;
+        };
         /** AccountCreate */
         AccountCreate: {
             /** Owner User Id */
@@ -2823,11 +2853,10 @@ export interface components {
         };
         /** AccountUpdate */
         AccountUpdate: {
-            /**
-             * Plan Id
-             * @description Assigns the panel plan. Disk usage monitoring uses its quota. The filesystem quota is set at provisioning.
-             */
-            plan_id: number;
+            /** Dedicated Ip */
+            dedicated_ip?: string | null;
+            /** Plan Id */
+            plan_id?: number | null;
         };
         /** AccountView */
         AccountView: {
@@ -2837,6 +2866,9 @@ export interface components {
              */
             created_at: string;
             database_quota?: components["schemas"]["DatabaseQuotaView"] | null;
+            /** Dedicated Ip */
+            dedicated_ip?: string | null;
+            hosting_quota?: components["schemas"]["QuotaView"] | null;
             /** Id */
             id: number;
             /** Owner User Id */
@@ -2862,6 +2894,8 @@ export interface components {
             created_at: string;
             /** Currency */
             currency: string;
+            /** Dedicated Ips */
+            dedicated_ips: number;
             /** Description */
             description: string;
             /** Disk Mb */
@@ -2870,6 +2904,8 @@ export interface components {
             features: string[];
             /** Id */
             id: number | string;
+            /** Inode Limit */
+            inode_limit: number | null;
             /** Is Public */
             is_public: boolean;
             laravel_limits: components["schemas"]["LaravelLimits"] | null;
@@ -3271,6 +3307,7 @@ export interface components {
             database_quota?: components["schemas"]["DatabaseQuotaView"] | null;
             /** Disk Used Mb */
             disk_used_mb?: number | null;
+            hosting_quota?: components["schemas"]["QuotaView"] | null;
             /** Id */
             id: number;
             plan: components["schemas"]["ClientPlanLimits"];
@@ -3453,8 +3490,15 @@ export interface components {
             bandwidth_gb: number;
             /** Currency */
             currency: string;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Disk Mb */
             disk_mb: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -4809,6 +4853,11 @@ export interface components {
             /** Currency */
             currency: string;
             /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
+            /**
              * Description
              * @default
              */
@@ -4817,6 +4866,8 @@ export interface components {
             disk_mb: number;
             /** Features */
             features?: string[];
+            /** Inode Limit */
+            inode_limit?: number | null;
             /**
              * Is Public
              * @default false
@@ -4877,10 +4928,17 @@ export interface components {
             bandwidth_gb: number;
             /** Currency */
             currency: string;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Disk Mb */
             disk_mb: number;
             /** Id */
             id: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -4903,12 +4961,16 @@ export interface components {
             bandwidth_gb?: number;
             /** Currency */
             currency?: string;
+            /** Dedicated Ips */
+            dedicated_ips?: number;
             /** Description */
             description?: string;
             /** Disk Mb */
             disk_mb?: number;
             /** Features */
             features?: string[];
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Is Public */
             is_public?: boolean;
             laravel_limits?: components["schemas"]["LaravelLimits"] | null;
@@ -4945,12 +5007,19 @@ export interface components {
             bandwidth_gb: number;
             /** Currency */
             currency: string;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Description */
             description: string;
             /** Disk Mb */
             disk_mb: number;
             /** Features */
             features: string[];
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -4975,12 +5044,19 @@ export interface components {
             bandwidth_gb: number;
             /** Currency */
             currency: string;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Description */
             description: string;
             /** Disk Mb */
             disk_mb: number;
             /** Features */
             features: string[];
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -5032,6 +5108,36 @@ export interface components {
         QueuedBackup: {
             /** Job Id */
             job_id: string;
+        };
+        /** QuotaView */
+        QuotaView: {
+            /** Bandwidth Blocked */
+            bandwidth_blocked: boolean;
+            /** Bandwidth Bytes */
+            bandwidth_bytes: number;
+            /** Bandwidth Gb */
+            bandwidth_gb: number;
+            /** Bandwidth Month */
+            bandwidth_month: string;
+            /** Bandwidth Pending */
+            bandwidth_pending: boolean;
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /** Dedicated Ip */
+            dedicated_ip: string | null;
+            /** Disk Mb */
+            disk_mb: number;
+            /** File Bytes */
+            file_bytes: number | null;
+            /** Filesystem Enforced */
+            filesystem_enforced: boolean;
+            /** Inode Limit */
+            inode_limit: number | null;
+            /** Inodes */
+            inodes: number | null;
         };
         /** RebuildPlan */
         RebuildPlan: {
@@ -5129,12 +5235,19 @@ export interface components {
             /** Currency */
             currency: string;
             /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
+            /**
              * Description
              * @default
              */
             description?: string;
             /** Disk Mb */
             disk_mb: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -5156,12 +5269,19 @@ export interface components {
             /** Currency */
             currency: string;
             /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
+            /**
              * Description
              * @default
              */
             description?: string;
             /** Disk Mb */
             disk_mb: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -5184,12 +5304,16 @@ export interface components {
             bandwidth_gb: number;
             /** Currency */
             currency: string;
+            /** Dedicated Ips */
+            dedicated_ips: number;
             /** Description */
             description: string;
             /** Disk Mb */
             disk_mb: number;
             /** Id */
             id: string;
+            /** Inode Limit */
+            inode_limit: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -5214,8 +5338,15 @@ export interface components {
             can_manage_clients: boolean;
             /** Can Manage Plans */
             can_manage_plans: boolean;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Disk Mb */
             disk_mb: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Clients */
             max_clients: number;
             /** Max Databases */
@@ -5493,8 +5624,15 @@ export interface components {
             confirm_only: boolean;
             /** Currency */
             currency: string;
+            /**
+             * Dedicated Ips
+             * @default 0
+             */
+            dedicated_ips?: number;
             /** Disk Mb */
             disk_mb: number;
+            /** Inode Limit */
+            inode_limit?: number | null;
             /** Max Databases */
             max_databases: number;
             /** Max Sites */
@@ -5975,6 +6113,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -11477,6 +11624,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PublicSiteView"];
+                };
+            };
+        };
+    };
+    account_allocation_api_reseller_allocation_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountAllocation"];
                 };
             };
         };

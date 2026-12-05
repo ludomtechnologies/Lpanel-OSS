@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     admin_email: str = ""
     public_ip: str = ""
     private_ips: str = ""
+    dedicated_ips: str = ""
     role: Literal["panel", "node"] = "panel"
     web_stack: Literal["fpm", "ols"] = "fpm"
     db_url: str = "sqlite:////var/lib/lpanel/panel.db"

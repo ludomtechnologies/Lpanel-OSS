@@ -27,6 +27,7 @@ from lpanel.services import (
     appinstall,
     database_quota,
     databases,
+    hosting_quota,
     php_versions,
     phpmyadmin,
     sites,
@@ -34,6 +35,7 @@ from lpanel.services import (
 )
 from lpanel.services.client_budgets import RateLimited
 from lpanel.services.database_quota import DatabaseQuotaView
+from lpanel.services.hosting_quota import QuotaView as HostingQuotaView
 
 router = APIRouter()
 RATE_LIMITED = {"description": "Operation limit reached. See Retry-After."}
@@ -75,6 +77,7 @@ class ClientAccountView(BaseModel):
     disk_used_mb: float | None = None
     bandwidth_used_gb: float | None = None
     database_quota: DatabaseQuotaView | None = None
+    hosting_quota: HostingQuotaView | None = None
 
 
 class ClientSslJob(BaseModel):
@@ -199,6 +202,11 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
             if quota and quota.database_complete and quota.file_bytes is not None
             else None
         )
+        hosting = (
+            hosting_quota.QuotaView.model_validate(account.hosting_quota)
+            if account.hosting_quota is not None
+            else None
+        )
         views.append(
             ClientAccountView.model_validate(
                 {
@@ -210,6 +218,8 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
                     "database_count": database_count,
                     "database_quota": quota,
                     "disk_used_mb": disk_used_mb,
+                    "bandwidth_used_gb": hosting_quota.current_bandwidth(hosting),
+                    "hosting_quota": hosting,
                 }
             )
         )

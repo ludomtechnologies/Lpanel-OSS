@@ -135,6 +135,43 @@ If uninstall stops after preflight, run `sudo bash /var/lib/lpanel-uninstall/uni
 | `/var/lib/lpanel/backups/` | DB backups taken before each update |
 | `/var/log/lpanel/` | install and app logs |
 
+## Hosting quotas
+
+Plans set disk, inode, monthly bandwidth, and dedicated IP allowances for each account.
+Reseller allocations include suspended accounts and accounts still being provisioned.
+Disk and inode charges include any verified filesystem usage above the account's limit.
+A previous limit remains reserved until the agent confirms the change. Monthly bandwidth already used
+continues to count after an allowance is lowered or an account is deleted.
+
+Disk and inode limits use Linux user quotas on the filesystem that holds the account home.
+The panel reports whether kernel enforcement is available. The disk report also includes
+MariaDB usage, which the panel measures separately and uses for disk overage alerts.
+A blank inode limit leaves inodes unlimited.
+
+Monthly bandwidth counts completed response body bytes from the panel's hosted nginx
+vhosts. Accounting starts when those vhosts first use the quota log, and each month
+starts at midnight UTC. The monthly cap is a soft limit. After the next scan detects
+that an account has reached the cap, nginx blocks new requests and continues serving
+ACME challenges. Long-running responses already in progress can finish and can push
+usage above the cap. When the scan records more than 90% usage, each new hosted HTTP
+response is limited to 256 KiB/s after its first 1 MiB. Quota refusals do not count
+toward usage. A plan with 0 GB has no bandwidth allowance.
+
+The agent reads compact quota logs in the protected nginx domains directory and
+reclaims accounted blocks on filesystems that support sparse-file hole punching.
+External rotation of these quota logs should rename and reopen them and retain the
+uncompressed `.1` file until accounting catches up. Bandwidth changes apply together
+on the next quota scan without reloading nginx. Vhost and dedicated-IP configuration
+updates use a graceful reload.
+
+To offer dedicated IPs, set `LPANEL_DEDICATED_IPS` in `/etc/lpanel/lpanel.conf` to a
+space-separated list of addresses already configured on the server. Keep the panel's
+public and private addresses out of the pool. Restart the API and agent after changing
+the pool. Set the plan's dedicated IP allowance to 1, assign an address from the account
+list, and point the hosted domains' DNS records to that address. The account list shows
+when the nginx change is pending. An address remains reserved until the agent confirms
+its release.
+
 ## Development
 
 The panel is built with a Rust root agent (`agent/`), a Python/FastAPI API (`api/`) and a Vue + TypeScript frontend (`web/`). Coding agents and contributors should read [AGENTS.md](AGENTS.md) and [PLAN.md](PLAN.md).

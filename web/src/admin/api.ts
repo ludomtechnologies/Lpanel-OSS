@@ -212,6 +212,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/accounts', { signal }))
     },
+    async setDedicatedIp(id: AdminSchema['AccountView']['id'], dedicated_ip: string | null, signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/admin/accounts/{id}', { params: { path: { id } }, body: { dedicated_ip }, signal }))
+    },
     async diskQuotaSummary(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/accounts/disk-quota-summary', { signal }))
     },

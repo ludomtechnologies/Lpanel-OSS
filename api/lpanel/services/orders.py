@@ -36,6 +36,7 @@ from lpanel.services import (
     jobs,
     mailer,
     plans,
+    resellers,
     site_settings,
     sites,
     system,
@@ -205,6 +206,14 @@ def _eligible_upgrade(
         and plan.disk_mb == provisioned_disk_mb
         and plan.disk_mb >= current.disk_mb
         and plan.bandwidth_gb >= current.bandwidth_gb
+        and (
+            plan.inode_limit is None
+            or (
+                current.inode_limit is not None
+                and plan.inode_limit >= current.inode_limit
+            )
+        )
+        and plan.dedicated_ips >= current.dedicated_ips
         and plan.max_sites >= max(current.max_sites, site_count)
         and plan.max_databases >= max(current.max_databases, database_count)
     )
@@ -658,14 +667,31 @@ def _approve_upgrade(
         or not _eligible_upgrade(
             plan, current, account.provisioned_disk_mb, site_count, database_count
         )
-        or plans.PlanSnapshot.model_validate(plan).model_dump() != order.plan_snapshot
+        or plans.PlanSnapshot.model_validate(plan)
+        != plans.PlanSnapshot.model_validate(order.plan_snapshot)
     ):
         raise OrderConflict(
             "This upgrade is no longer eligible. Reject this order so the client can review new options."
         )
 
+    if account.dedicated_ip is not None and not plan.dedicated_ips:
+        raise OrderConflict(
+            "The requested plan does not permit the account's dedicated IP."
+        )
     # Commit the account, order, and job receipt together.
     account.plan_id = plan.id
+    owner = db.get(User, account.owner_user_id)
+    if owner is not None and owner.reseller_id is not None:
+        previous = resellers.AllocatedCapacity.model_validate(current)
+        desired = resellers.AllocatedCapacity.model_validate(plan)
+        resellers.remember_applied_capacity(account, previous)
+        db.flush()
+        try:
+            resellers.require_account_capacity(
+                db, owner.reseller_id, increases=desired.increases_from(previous)
+            )
+        except resellers.ResellerConflict as exc:
+            raise OrderConflict(str(exc)) from exc
     order.status = "provisioned"
     _record_decision(db, order, "order.upgrade_approve", note, user_id, ip)
     audit(

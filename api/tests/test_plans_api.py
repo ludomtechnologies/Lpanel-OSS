@@ -33,6 +33,8 @@ PLAN_FIELDS = {
     "period": "monthly",
     "disk_mb": 1024,
     "bandwidth_gb": 50,
+    "inode_limit": None,
+    "dedicated_ips": 0,
     "max_sites": 2,
     "max_databases": 3,
     "features": ["Managed TLS"],
@@ -160,6 +162,28 @@ def test_plan_writes_accept_exact_body_limit(panel: tuple[FastAPI, TestClient]) 
     )
     assert updated.status_code == 200
     assert updated.json()["name"] == "Updated"
+
+
+@pytest.mark.parametrize("disk_mb", [0, 2**32])
+def test_plan_writes_reject_unsupported_disk_quota(
+    panel: tuple[FastAPI, TestClient], disk_mb: int
+) -> None:
+    app, browser = panel
+    create = browser.post(
+        ADMIN_PLANS, headers=ADMIN, json={**PLAN_FIELDS, "disk_mb": disk_mb}
+    )
+    assert create.status_code == 422
+    created = browser.post(ADMIN_PLANS, headers=ADMIN, json=PLAN_FIELDS).json()
+    with Session(app.state.db) as db, db.begin():
+        db.add(Account(username="tenant", plan_id=created["id"], owner_user_id=2))
+    path = f"{ADMIN_PLANS}/{created['id']}"
+    update = browser.patch(
+        path,
+        headers=ADMIN,
+        json={"disk_mb": disk_mb, "revision": created["revision"]},
+    )
+    assert update.status_code == 422
+    assert browser.get(path, headers=ADMIN).json() == created
 
 
 def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:

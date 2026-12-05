@@ -14,7 +14,21 @@ struct QuotaStatus {
     remaining_fields: [u8; 156],
 }
 
-pub(super) fn set(home: &File, uid: u32, blocks: u64) -> io::Result<bool> {
+pub(crate) fn set_limits(
+    home: &File,
+    uid: u32,
+    blocks: u64,
+    inodes: Option<u64>,
+) -> io::Result<bool> {
+    set_selected_limits(home, uid, Some(blocks), inodes)
+}
+
+pub(crate) fn set_selected_limits(
+    home: &File,
+    uid: u32,
+    blocks: Option<u64>,
+    inodes: Option<u64>,
+) -> io::Result<bool> {
     let mut status = QuotaStatus {
         version: 1,
         padding: 0,
@@ -43,19 +57,30 @@ pub(super) fn set(home: &File, uid: u32, blocks: u64) -> io::Result<bool> {
         return Ok(false);
     }
 
+    let requested = |existing: &dqblk| {
+        blocks.is_none_or(|limit| {
+            existing.dqb_bhardlimit == limit && existing.dqb_bsoftlimit == limit
+        }) && inodes.is_none_or(|limit| {
+            existing.dqb_ihardlimit == limit && existing.dqb_isoftlimit == limit
+        })
+    };
+    if read(home, uid).is_ok_and(|existing| requested(&existing)) {
+        return Ok(true);
+    }
+
     let limits = dqblk {
-        dqb_bhardlimit: blocks,
-        dqb_bsoftlimit: blocks,
+        dqb_bhardlimit: blocks.unwrap_or(0),
+        dqb_bsoftlimit: blocks.unwrap_or(0),
         dqb_curspace: 0,
-        dqb_ihardlimit: 0,
-        dqb_isoftlimit: 0,
+        dqb_ihardlimit: inodes.unwrap_or(0),
+        dqb_isoftlimit: inodes.unwrap_or(0),
         dqb_curinodes: 0,
         dqb_btime: 0,
         dqb_itime: 0,
-        dqb_valid: QIF_BLIMITS,
+        dqb_valid: blocks.map_or(0, |_| QIF_BLIMITS) | inodes.map_or(0, |_| libc::QIF_ILIMITS),
     };
     // SAFETY: the fd is borrowed and limits matches the kernel's if_dqblk layout.
-    // The mask updates only the block limits. The low 8 command bits select USRQUOTA.
+    // The validity mask selects the limits to update. The low bits select USRQUOTA.
     let result = unsafe {
         libc::syscall(
             SYS_quotactl_fd,
@@ -68,12 +93,20 @@ pub(super) fn set(home: &File, uid: u32, blocks: u64) -> io::Result<bool> {
     if result == -1 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(true)
+        Ok(requested(&read(home, uid)?))
     }
 }
 
 /// Read allocated space for this account UID on the home filesystem.
 pub(super) fn used_bytes(home: &File, uid: u32) -> io::Result<u64> {
+    let usage = read(home, uid)?;
+    if usage.dqb_valid & libc::QIF_SPACE == 0 {
+        return Err(io::Error::other("filesystem quota space is unavailable"));
+    }
+    Ok(usage.dqb_curspace)
+}
+
+pub(crate) fn read(home: &File, uid: u32) -> io::Result<dqblk> {
     let mut usage = std::mem::MaybeUninit::<dqblk>::zeroed();
     // SAFETY: the fd is borrowed and the destination matches the kernel's if_dqblk ABI.
     let result = unsafe {
@@ -89,9 +122,5 @@ pub(super) fn used_bytes(home: &File, uid: u32) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a successful syscall initialized the ABI struct.
-    let usage = unsafe { usage.assume_init() };
-    if usage.dqb_valid & libc::QIF_SPACE == 0 {
-        return Err(io::Error::other("filesystem quota space is unavailable"));
-    }
-    Ok(usage.dqb_curspace)
+    Ok(unsafe { usage.assume_init() })
 }

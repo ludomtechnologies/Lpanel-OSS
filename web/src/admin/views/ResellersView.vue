@@ -36,7 +36,7 @@ function edit(reseller?: Reseller) {
       status: reseller?.status ?? 'active',
       privileges: reseller ? { ...reseller.privileges } : {
         can_manage_clients: true, can_manage_plans: true, max_clients: 0, max_plans: 0,
-        disk_mb: 1, bandwidth_gb: 0, max_sites: 0, max_databases: 0,
+        disk_mb: 1, bandwidth_gb: 0, max_sites: 0, max_databases: 0, inode_limit: null, dedicated_ips: 0,
       },
     },
   }
@@ -95,8 +95,13 @@ function save() {
           <label class="field">Plan slots <input v-model.number="form.values.privileges.max_plans" type="number" min="0" max="100" required></label>
         </div>
         <div>
-          <h3>Per-plan ceilings</h3>
-          <PlanCapacityFields :capacity="form.values.privileges" @change="(key, value) => { if (form) form.values.privileges[key] = value }" />
+          <h3>Resource allocation</h3>
+          <PlanCapacityFields
+            :capacity="form.values.privileges"
+            totals
+            @change="(key, value) => { if (form) form.values.privileges[key] = value }"
+            @inodes="(value) => { if (form) form.values.privileges.inode_limit = value }"
+          />
         </div>
         <div class="actions">
           <Button variant="primary" type="submit" :loading="busy">Save reseller</Button>

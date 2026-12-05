@@ -298,6 +298,17 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("account.set_cron_jobs", |ops, params, deadline| {
         Box::pin(crate::cron::dispatch(ops, params, true, deadline))
     }),
+    ("account.sync_quota", |ops, params, deadline| {
+        Box::pin(crate::account_quota::dispatch(ops, params, deadline))
+    }),
+    ("account.sync_quota_batch", |ops, params, deadline| {
+        Box::pin(crate::account_quota::dispatch_batch(ops, params, deadline))
+    }),
+    ("account.finalize_bandwidth", |ops, params, deadline| {
+        Box::pin(crate::account_quota::finalize_bandwidth(
+            ops, params, deadline,
+        ))
+    }),
     ("account.suspend", |ops, params, deadline| {
         Box::pin(account::dispatch(ops, Action::Suspend, params, deadline))
     }),

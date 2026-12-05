@@ -748,24 +748,116 @@ pub fn username(value: &str) -> Result<(), ResponseError> {
 pub fn account_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
-) -> Result<(&'a str, Option<u32>), ResponseError> {
+) -> Result<(&'a str, Option<u32>, Option<u32>), ResponseError> {
     let user = account_user_param(params, passwd_path)?;
-    let disk_mb = match params.get("disk_mb") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .and_then(|size| u32::try_from(size).ok())
-                .filter(|&size| size > 0)
-                .ok_or_else(|| invalid("disk_mb: expected a positive integer in MiB"))?,
-        ),
-    };
-    if params.len() != 1 + usize::from(params.contains_key("disk_mb")) {
+    let disk_mb = optional_quota_limit(params, "disk_mb")?;
+    let inode_limit = optional_quota_limit(params, "inode_limit")?;
+    if params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "user" | "disk_mb" | "inode_limit"))
+    {
         return Err(invalid(
-            "expected only user and optional disk_mb parameters",
+            "expected user and optional disk_mb and inode_limit parameters",
         ));
     }
-    Ok((user, disk_mb))
+    Ok((user, disk_mb, inode_limit))
+}
+
+fn optional_quota_limit(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<u32>, ResponseError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|size| u32::try_from(size).ok())
+            .filter(|&size| size > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                ResponseError::new(
+                    ErrorCode::Validation,
+                    format!("{name}: expected a positive integer"),
+                )
+            }),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountQuota {
+    pub user: String,
+    pub disk_mb: Option<u32>,
+    pub inode_limit: Option<u32>,
+    pub bandwidth_bytes: u64,
+    pub dedicated_ip: Option<std::net::IpAddr>,
+}
+
+pub fn dedicated_ip(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_broadcast()
+                && ip.octets()[0] != 0
+        }
+        std::net::IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_loopback()
+                && !ip.is_unicast_link_local()
+                && ip.to_ipv4_mapped().is_none()
+        }
+    }
+}
+
+pub fn account_quota_params(
+    params: &Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<AccountQuota, ResponseError> {
+    let input: AccountQuota = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|_| invalid("invalid account quota parameters"))?;
+    username_at(&input.user, passwd_path)?;
+    if !params.contains_key("disk_mb")
+        || input.disk_mb == Some(0)
+        || input.inode_limit == Some(0)
+        || input.bandwidth_bytes > i64::MAX as u64
+        || input.dedicated_ip.is_some_and(|ip| !dedicated_ip(ip))
+    {
+        return Err(invalid("invalid account quota limit or dedicated IP"));
+    }
+    Ok(input)
+}
+
+pub fn account_quota_batch_params(
+    params: &Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<Vec<AccountQuota>, ResponseError> {
+    const MAX_QUOTA_BATCH: usize = 4;
+    let accounts = params
+        .get("accounts")
+        .and_then(Value::as_array)
+        .filter(|accounts| (1..=MAX_QUOTA_BATCH).contains(&accounts.len()) && params.len() == 1)
+        .ok_or_else(|| invalid("expected one to four account quota policies"))?;
+    let mut inputs = Vec::<AccountQuota>::with_capacity(accounts.len());
+    for account in accounts {
+        let input = account_quota_params(
+            account
+                .as_object()
+                .ok_or_else(|| invalid("expected an account quota policy"))?,
+            passwd_path,
+        )?;
+        if inputs.iter().any(|previous| {
+            previous.user == input.user
+                || (input.dedicated_ip.is_some() && previous.dedicated_ip == input.dedicated_ip)
+        }) {
+            return Err(invalid("duplicate account or dedicated IP in quota batch"));
+        }
+        inputs.push(input);
+    }
+    Ok(inputs)
 }
 
 pub fn account_state_params<'a>(

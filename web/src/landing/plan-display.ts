@@ -13,4 +13,6 @@ export const planLimits = [
   { label: 'Databases', value: (plan: PublicPlan) => plan.max_databases },
   { label: 'Storage', value: (plan: PublicPlan) => `${plan.disk_mb} MB` },
   { label: 'Bandwidth', value: (plan: PublicPlan) => `${plan.bandwidth_gb} GB` },
+  { label: 'Inode limit', value: (plan: PublicPlan) => plan.inode_limit ?? 'Unlimited' },
+  { label: 'Dedicated IPs', value: (plan: PublicPlan) => plan.dedicated_ips ?? 0 },
 ]

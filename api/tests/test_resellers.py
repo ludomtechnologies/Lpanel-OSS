@@ -20,9 +20,11 @@ from lpanel.db import create_db_engine, migrate, migration_config, migration_tra
 from lpanel.main import create_app
 from lpanel.models import (
     Account,
+    AccountIdSequence,
     AccountInvitation,
     AuditLog,
     OutboxEmail,
+    PendingAccountCreate,
     Plan,
     Reseller,
     User,
@@ -43,6 +45,8 @@ LIMITS = {
     "max_plans": 1,
     "disk_mb": 512,
     "bandwidth_gb": 16,
+    "inode_limit": None,
+    "dedicated_ips": 0,
     "max_sites": 4,
     "max_databases": 2,
 }
@@ -53,6 +57,8 @@ PLAN = {
     "period": "monthly",
     "disk_mb": 512,
     "bandwidth_gb": 8,
+    "inode_limit": None,
+    "dedicated_ips": 0,
     "max_sites": 2,
     "max_databases": 1,
 }
@@ -889,3 +895,101 @@ def test_migration_releases_legacy_invitation_placeholders(tmp_path: Path) -> No
             ("verify_email", "failed"),
             ("password_reset", "queued"),
         ]
+
+
+def test_allocation_sums_shared_plans_and_pending_accounts(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(User, 4).reseller_id = 2
+        db.get_one(AccountIdSequence, 1).last_id = 21
+        limit = db.get_one(Reseller, 2)
+        limit.inode_limit = 100
+        limit.dedicated_ips = 1
+        plan = Plan(
+            slug="dedicated",
+            description="",
+            reseller_id=2,
+            **{
+                **PLAN,
+                "disk_mb": 256,
+                "bandwidth_gb": 5,
+                "inode_limit": 40,
+                "dedicated_ips": 1,
+            },
+        )
+        shared = Plan(
+            slug="shared",
+            description="",
+            **{**PLAN, "disk_mb": 128, "bandwidth_gb": 3, "inode_limit": 20},
+        )
+        db.add_all([plan, shared])
+        db.flush()
+        dedicated_id, shared_id = plan.id, shared.id
+        db.add(
+            Account(
+                id=20,
+                username="suspended",
+                owner_user_id=4,
+                plan_id=shared_id,
+                status="suspended",
+            )
+        )
+        db.add(
+            PendingAccountCreate(
+                account_id=21,
+                username="pending",
+                owner_user_id=4,
+                plan_id=dedicated_id,
+                disk_mb=256,
+                inode_limit=40,
+            )
+        )
+
+    with (
+        browser(app, 2) as reseller,
+        browser(app, 3) as other,
+        browser(app, 1, host="admin") as admin,
+    ):
+        allocated = reseller.get("/api/reseller/allocation")
+        assert allocated.json() == {
+            "accounts": 2,
+            "disk_mb": 384,
+            "bandwidth_gb": 8,
+            "inode_limit": 60,
+            "dedicated_ips": 1,
+        }
+        assert other.get("/api/reseller/allocation").json() == {
+            "accounts": 0,
+            "disk_mb": 0,
+            "bandwidth_gb": 0,
+            "inode_limit": 0,
+            "dedicated_ips": 0,
+        }
+        assert admin.get("/api/reseller/allocation").status_code == 403
+        create = admin.post(
+            "/api/admin/accounts",
+            json={"owner_user_id": 4, "plan_id": dedicated_id, "username": "extra"},
+        )
+        assert create.status_code == 409
+        assert "disk allocation" in create.json()["detail"]
+
+        update = admin.patch("/api/admin/accounts/20", json={"plan_id": dedicated_id})
+        assert update.status_code == 409
+        assert "dedicated IPs allocation" in update.json()["detail"]
+
+        plan_change = admin.patch(
+            f"/api/admin/plans/{shared_id}", json={"revision": 0, "bandwidth_gb": 15}
+        )
+        assert plan_change.status_code == 409
+        assert "monthly bandwidth allocation" in plan_change.json()["detail"]
+        decrease = admin.put(
+            f"{ADMIN}/2",
+            json={
+                "name": "Reseller",
+                "status": "active",
+                "revision": 1,
+                "privileges": {**LIMITS, "inode_limit": 50, "dedicated_ips": 1},
+            },
+        )
+        assert decrease.status_code == 409
+        assert "inodes allocation" in decrease.json()["detail"]
+        assert reseller.get("/api/reseller/allocation").json() == allocated.json()

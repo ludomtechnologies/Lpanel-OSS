@@ -11,6 +11,7 @@ use minijinja::{Environment, UndefinedBehavior, context};
 use ring::digest::{SHA256, digest};
 
 use crate::{
+    account_quota::{self, VhostQuota},
     fs_root::FsRoot,
     site::hosting_tools::{self, Rules},
     system_info::PHP_ROOT,
@@ -175,7 +176,18 @@ pub(crate) fn render_vhost_with_saved_rules(
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
     let tls = hosted_tls(fs, domain)?;
-    render_vhost_with_root_and_rules(user, domain, aliases, suspended, tls, &root, rules)
+    render_vhost_config(
+        user,
+        domain,
+        aliases,
+        suspended,
+        VhostOptions {
+            root: &root,
+            has_tls: tls,
+            rules,
+            quota: account_quota::vhost_quota(fs, user)?,
+        },
+    )
 }
 
 fn hosted_docroot(
@@ -203,26 +215,77 @@ pub(crate) fn render_vhost_with_root(
     let rules = (!suspended)
         .then(|| hosting_tools::read(fs, user, domain))
         .transpose()?;
-    render_vhost_with_root_and_rules(
+    render_vhost_config(
         user,
         domain,
         aliases,
         suspended,
-        has_tls,
-        root,
-        rules.as_ref(),
+        VhostOptions {
+            root,
+            has_tls,
+            rules: rules.as_ref(),
+            quota: account_quota::vhost_quota(fs, user)?,
+        },
     )
 }
 
-pub(crate) fn render_vhost_with_root_and_rules(
+pub(crate) fn render_vhost_for_quota(
+    fs: &FsRoot,
     user: &str,
     domain: &str,
     aliases: &[String],
     suspended: bool,
-    has_tls: bool,
-    root: &str,
-    rules: Option<&Rules>,
+    quota: VhostQuota,
 ) -> Result<RenderedConfig, ResponseError> {
+    let root = hosted_docroot(fs, user, domain, suspended)?;
+    let tls = hosted_tls(fs, domain)?;
+    let rules = (!suspended)
+        .then(|| hosting_tools::read(fs, user, domain))
+        .transpose()?;
+    render_vhost_config(
+        user,
+        domain,
+        aliases,
+        suspended,
+        VhostOptions {
+            root: &root,
+            has_tls: tls,
+            rules: rules.as_ref(),
+            quota: Some(quota),
+        },
+    )
+}
+
+struct VhostOptions<'a> {
+    root: &'a str,
+    has_tls: bool,
+    rules: Option<&'a Rules>,
+    quota: Option<VhostQuota>,
+}
+
+fn render_vhost_config(
+    user: &str,
+    domain: &str,
+    aliases: &[String],
+    suspended: bool,
+    options: VhostOptions<'_>,
+) -> Result<RenderedConfig, ResponseError> {
+    let VhostOptions {
+        root,
+        has_tls,
+        rules,
+        quota,
+    } = options;
+    let address = quota
+        .and_then(|value| value.dedicated_ip)
+        .map(account_quota::nginx_address);
+    let dedicated_hosts = address.as_ref().map(|_| {
+        std::iter::once(domain)
+            .chain(aliases.iter().map(String::as_str))
+            .map(|name| name.replace('.', "[.]"))
+            .collect::<Vec<_>>()
+            .join("|")
+    });
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
         user => user,
@@ -237,6 +300,12 @@ pub(crate) fn render_vhost_with_root_and_rules(
         tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
+        quota_log => quota.map(|value| account_quota::log_path(value.uid).display().to_string()),
+        quota_format => format!("lpanel_quota_{}", HEXLOWER.encode(digest(&SHA256, domain.as_bytes()).as_ref())),
+        bandwidth_marker => quota.map(|value| account_quota::block_path(value.uid).display().to_string()),
+        bandwidth_rate_marker => quota.map(|value| account_quota::throttle_path(value.uid).display().to_string()),
+        address => address,
+        dedicated_hosts => dedicated_hosts,
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };
     let name = if suspended { "suspended" } else { "site" };

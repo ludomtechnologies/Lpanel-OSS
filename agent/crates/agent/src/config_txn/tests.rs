@@ -22,6 +22,42 @@ use std::sync::{
 };
 
 #[tokio::test]
+async fn startup_restores_bandwidth_markers_after_interrupted_commit() {
+    let fixture = Fixture::new();
+    let block = crate::account_quota::block_path(23001);
+    let rate = crate::account_quota::throttle_path(23001);
+    let live_block = fixture.path(block.to_str().unwrap());
+    let live_rate = fixture.path(rate.to_str().unwrap());
+    fs::create_dir_all(live_block.parent().unwrap()).unwrap();
+    fs::write(&live_block, []).unwrap();
+    let mut txn = ConfigTxn::new(fixture.fs.clone());
+    txn.stage_removal(&block).unwrap();
+    txn.stage(&rate, b"", 0o644, fixture.owner).unwrap();
+    txn.check_commands().unwrap();
+    let (path, journal) = prepare(&fixture.fs, &txn.files, &txn.reloads, deadline()).unwrap();
+    install(
+        &fixture.fs,
+        &path,
+        journal,
+        txn.files,
+        deadline(),
+        FsRoot::copy_backup,
+        StagedFile::write,
+    )
+    .unwrap();
+    assert!(!live_block.exists());
+    assert!(live_rate.exists());
+
+    let runner = Arc::new(FakeRunner::default());
+    let report = recover(fixture.fs.clone(), runner.clone()).await;
+    assert!(report.service_errors.is_empty(), "{report:?}");
+    assert!(live_block.exists());
+    assert!(!live_rate.exists());
+    assert!(fixture.fs.journals().unwrap().is_empty());
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
 async fn startup_restores_tool_links_after_interruption_between_switches() {
     for initial in [None, Some("2.1.0")] {
         let fixture = Fixture::new();
