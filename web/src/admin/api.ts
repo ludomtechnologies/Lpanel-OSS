@@ -47,6 +47,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async backupSchedules(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/backups/schedules', { signal }))
     },
+    async databaseRestoreStatus(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/backups/database-restore-status', { cache: 'no-store', signal }))
+    },
     async saveBackupSchedule(account_id: string, body: AdminSchema['ScheduleInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/backups/schedules/{account_id}', {
         params: { path: { account_id } }, body, signal,

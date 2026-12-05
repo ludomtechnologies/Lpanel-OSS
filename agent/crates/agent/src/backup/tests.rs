@@ -34,7 +34,6 @@ fn database() -> BackupDatabase {
 }
 
 fn publish_test_archive(
-    fs: &FsRoot,
     store: &Store,
     manifest: Manifest,
     files: File,
@@ -48,7 +47,7 @@ fn publish_test_archive(
         dumps,
         owner().gid,
         deadline,
-        |file| archive_result(file, 16 * 1024 * 1024, fs, deadline),
+        |file| archive_result(file, 16 * 1024 * 1024, deadline),
     )
 }
 
@@ -136,14 +135,14 @@ async fn another_accounts_rpc_completes_during_publish_and_retry_verification() 
         let (started, observed) = oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let gate = Arc::new(std::sync::Mutex::new(Some((started, wait))));
-        let verify = move |file: &File, limit, fs: &FsRoot, deadline| {
+        let verify = move |file: &File, limit, deadline| {
             let (started, wait) = gate.lock().unwrap().take().unwrap();
             let begin = std::time::Instant::now();
             started.send(begin).unwrap();
             // Stop waiting on a regression so the test reports a failure.
             wait.recv_timeout(Duration::from_secs(2))
                 .expect("independent RPC stalled");
-            archive_result(file, limit, fs, deadline)
+            archive_result(file, limit, deadline)
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let probe = async {
@@ -258,7 +257,6 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let result = publish_test_archive(
-        &FsRoot::new(root.path()).unwrap(),
         &store,
         manifest,
         files,
@@ -273,12 +271,6 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
             .as_str()
             .unwrap()
             .contains("triggers, routines, events")
-    );
-    assert!(
-        result["databases"][0]["restore_storage_warning"]
-            .as_str()
-            .unwrap()
-            .contains("XFS project quota")
     );
     let store = self::store(root.path());
     let select = |db| {
@@ -412,9 +404,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
     let store = store(root.path());
     let files = tempfile::tempfile_in(store.path()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let fs = FsRoot::new(root.path()).unwrap();
     publish_test_archive(
-        &fs,
         &store,
         Manifest {
             version: 1,
@@ -444,7 +434,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
     archive
         .set_len(archive.metadata().unwrap().len() - 4)
         .unwrap();
-    assert!(archive_result(&archive, 16 * 1024 * 1024, &fs, deadline).is_err());
+    assert!(archive_result(&archive, 16 * 1024 * 1024, deadline).is_err());
 
     let store = self::store(root.path());
     assert!(
@@ -566,7 +556,6 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
         source.write_all(&incompressible).unwrap();
         source.rewind().unwrap();
         publish_test_archive(
-            &FsRoot::new(root.path()).unwrap(),
             &store,
             Manifest {
                 version: 1,

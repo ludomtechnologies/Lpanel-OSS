@@ -34,7 +34,9 @@ printf '%s\n' "$author_password" | sudo /opt/lpanel-author/src/deploy/cohost/aut
 unset author_password
 ```
 
-Sign in to the author domain and enroll TOTP. For an existing legacy portal author, follow the LPanel-Author migration workflow to import the account and enrolled TOTP state before cutover.
+Sign in to the author domain and enroll TOTP. Run `migrate-from-account --rehearse` and then `--apply` through the same wrapper to register the new author for portal operations. For an existing legacy portal author, use the companion migration workflow on portal revision `0013` to import the existing identity and TOTP state. Verify the live author login, management actions and panel refresh and finish the rollback window before updating the portal to `0014`.
+
+For a legacy portal upgrade, finish any pending author update or rollback with `lpanel-author-update`. From the verified Lpanel-Account checkout, run `deploy/cohost/update.sh --config-dir /etc/lpanel-account --retire-legacy-author` as root. The command requires split mode with writes enabled and a matching, completed author cutover journal.
 
 ## Updates and diagnostics
 

@@ -298,6 +298,10 @@ case "$*" in
     if [[ -f "$loaded_guard" ]]; then printf '%s\n' "$guard"; fi ;;
   'is-active --quiet nginx'|'stop nginx') ;;
   daemon-reload)
+    cleanup="$ACTIVATION_TEST_ROOT/systemd/lpanel-phpmyadmin-cleanup.service"
+    if [[ -f "$cleanup" ]]; then
+      cp "$cleanup" "$ACTIVATION_TEST_ROOT/loaded-phpmyadmin-cleanup.service"
+    fi
     if [[ -f "$guard" ]]; then
       cp "$guard" "$loaded_guard"
     else
@@ -1346,6 +1350,24 @@ rm "$test_root/fail-login-revocation"
 activate --rollback
 [[ "$(readlink "$prefix/current")" == "$old" && ! -e "$test_root/temporary-logins" ]]
 [[ ! -e "$test_root/active/lpanel-phpmyadmin-cleanup.timer" ]]
+
+# An already enabled expiry timer must pick up the replacement service sandbox.
+cleanup=lpanel-phpmyadmin-cleanup.service
+cleanup_timer=lpanel-phpmyadmin-cleanup.timer
+old_units="$old/packaging/systemd/panel"
+sed '/^StateDirectory/d; /^ReadWritePaths=/d' "$new_units/$cleanup" >"$old_units/$cleanup"
+cp "$new_units/$cleanup_timer" "$old_units/"
+cp "$old_units/"lpanel-phpmyadmin-cleanup.{service,timer} "$test_root/systemd/"
+touch "$test_root/"{active,enabled}/"$cleanup_timer"
+rm -f "$test_root/loaded-phpmyadmin-cleanup.service"
+activate "$new"
+cmp "$new_units/$cleanup" "$test_root/systemd/$cleanup"
+cmp "$new_units/$cleanup" "$test_root/loaded-phpmyadmin-cleanup.service"
+[[ -f "$test_root/active/$cleanup_timer" && -f "$test_root/enabled/$cleanup_timer" ]]
+activate --rollback
+cmp "$old_units/$cleanup" "$test_root/loaded-phpmyadmin-cleanup.service"
+rm "$old_units/$cleanup" "$old_units/$cleanup_timer" "$test_root/systemd/$cleanup" "$test_root/systemd/$cleanup_timer"
+rm "$test_root/"{active,enabled}/"$cleanup_timer"
 
 printf '1.2.4\n' >"$test_root/fail-proxy"
 touch "$test_root/temporary-logins"

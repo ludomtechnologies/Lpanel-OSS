@@ -10,6 +10,7 @@ import LoginView from '../src/admin/LoginView.vue'
 import { createAdminApi, type AdminSchema } from '../src/admin/api'
 import { adminRoutes } from '../src/admin/routes'
 import { boundedRequest, waitForUpdate } from '../src/admin/update'
+import BackupsView from '../src/admin/views/BackupsView.vue'
 import DirectoryView from '../src/admin/views/DirectoryView.vue'
 import OrdersView from '../src/admin/views/OrdersView.vue'
 import PlansView from '../src/admin/views/PlansView.vue'
@@ -40,6 +41,27 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+test('Backups shows why database restore is unavailable alongside backup schedules', async () => {
+  const reason = 'an enforced XFS project quota is unavailable on /var/lib/mariadb'
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const path = new URL((input as Request).url).pathname
+    switch (path) {
+      case '/api/admin/backups/schedules': return Response.json([])
+      case '/api/admin/backups/target': return Response.json(null)
+      case '/api/admin/backups/database-restore-status': return Response.json({ datadir: '/var/lib/mariadb', reason })
+      default: throw new Error(`Unexpected request ${path}`)
+    }
+  })
+  const app = renderer.createApp(BackupsView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+
+  await vi.waitFor(() => expect(root.content).toContain(`Database restore is unavailable because ${reason}.`))
+  expect(root.content).toContain('No hosting accounts are available.')
 })
 
 test('Servers lists nodes, shows a new token only until dismissed, and confirms removal', async () => {

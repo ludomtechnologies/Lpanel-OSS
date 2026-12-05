@@ -97,10 +97,14 @@ test('a client can create and download a backup and queue a database restore', a
     ],
   }
   let created = false
+  let quotaReason: string | null = null
   const { root, requests } = await mountPanel('/backups', (request) => {
     const path = new URL(request.url).pathname
     if (path === '/api/client/backups') {
       return Response.json([{ id: '7', username: 'alice', available: true, active: true, backups: created ? [archive] : [] }])
+    }
+    if (path === '/api/client/backups/database-restore-status') {
+      return Response.json({ datadir: '/var/lib/mariadb', reason: quotaReason })
     }
     if (path === endpoint && request.method === 'POST') {
       created = true
@@ -135,6 +139,18 @@ test('a client can create and download a backup and queue a database restore', a
   expect(create.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(restore.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await restore.json()).toEqual({ database_id: '21', password })
+
+  quotaReason = 'an enforced XFS project quota is unavailable on /var/lib/mariadb'
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(root.content).toContain(`Database restore is unavailable because ${quotaReason}.`))
+  root.button('Restore').click()
+  await nextTick()
+  const [filesForm] = root.findAll('form')
+  expect(filesForm.findAll('option').find(({ content }) => content === 'alice_blog')?.props.disabled).toBe(true)
+  submit(filesForm)
+  await vi.waitFor(() => expect(root.findAll('form')).toHaveLength(0))
+  const fileRestore = requests.filter(({ method }) => method === 'POST').at(-1)!
+  expect(await fileRestore.json()).toEqual({})
 })
 
 test.each([

@@ -14,6 +14,7 @@ from lpanel.db import write_transaction
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.admin.accounts import AccountId
 from lpanel.routers.dependencies import (
+    Agent,
     Client,
     Db,
     LicenseRestrictionResponse,
@@ -99,6 +100,14 @@ def backup_errors() -> Iterator[None]:
 @router.get("")
 def inventory(db: Db, user: Client) -> list[backups.BackupAccountView]:
     return backups.inventory(db, user.id)
+
+
+@router.get("/database-restore-status")
+async def database_restore_status(
+    agent: Agent, _user: Client
+) -> backups.DatabaseRestoreStatus:
+    with account_errors():
+        return await backups.database_restore_status(agent)
 
 
 @router.post(

@@ -29,6 +29,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async backups(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/backups', { signal }))
     },
+    async databaseRestoreStatus(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/backups/database-restore-status', { cache: 'no-store', signal }))
+    },
     async createBackup(account_id: string, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/backups/{account_id}', { params: { path: { account_id } }, signal }))
     },

@@ -21,7 +21,7 @@ use journal::{Pending, Phase};
 mod backup_restore;
 mod journal;
 mod temporary;
-pub(crate) use backup_restore::backup_restore_storage_warning;
+pub(crate) use backup_restore::backup_restore_storage_status;
 pub use backup_restore::cleanup_staging as cleanup_backup_database_staging;
 pub(crate) use backup_restore::restore as restore_backup_database;
 pub use temporary::{

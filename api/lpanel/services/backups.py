@@ -29,7 +29,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from lpanel.agent import AgentClient, AgentError
+from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.models import (
@@ -107,6 +107,21 @@ class BackupAccountView(BaseModel):
     available: bool
     active: bool
     backups: list[ArchiveView]
+
+
+class DatabaseRestoreStatus(BaseModel):
+    datadir: str = Field(min_length=1)
+    reason: Annotated[str, Field(min_length=1)] | None
+
+
+async def database_restore_status(agent: AgentClient) -> DatabaseRestoreStatus:
+    reply = await agent.call("backup.database_restore_status", response_timeout=5)
+    try:
+        return DatabaseRestoreStatus.model_validate(reply)
+    except ValidationError:
+        raise AgentProtocolError(
+            "Agent returned an invalid database restore status."
+        ) from None
 
 
 class RestoreInput(BaseModel):

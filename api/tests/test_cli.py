@@ -946,21 +946,26 @@ def test_doctor_reports_broken_and_healthy_services(
     migrated = runner.invoke(cli.app, ["db", "migrate"])
     assert migrated.exit_code == 0, migrated.output
 
-    async def check_running_agent() -> tuple[Result, Result, Result, Result]:
+    async def check_running_agent() -> tuple[Result, Result, Result, Result, Result]:
         nonlocal root_only_socket
-        quota_reason = "an enforced XFS project quota is unavailable on /var/lib/mysql"
+        datadir = "/var/lib/mariadb"
+        quota_reason = f"an enforced XFS project quota is unavailable on {datadir}"
+        quota_ready = {"datadir": datadir, "reason": None}
         for result in (
             {"pong": True},
-            {"reason": None},
-            {"reason": quota_reason},
+            quota_ready,
             {"pong": True},
-            {"reason": None},
+            {"datadir": datadir, "reason": quota_reason},
+            {"datadir": datadir, "reason": ""},
             {"pong": True},
-            {"reason": None},
+            quota_ready,
+            {"pong": True},
+            quota_ready,
         ):
             fake_agent.queue_result(result)
         async with fake_agent.serve():
             healthy = await asyncio.to_thread(run_doctor)
+            without_quota = await asyncio.to_thread(run_doctor)
             root_only_socket = True
             inaccessible = await asyncio.to_thread(run_doctor)
             root_only_socket = False
@@ -975,24 +980,34 @@ def test_doctor_reports_broken_and_healthy_services(
                 config.read_text().replace('"account.example.test"', '""')
             )
             missing_status = await asyncio.to_thread(run_doctor)
-            return healthy, inaccessible, malformed_url, missing_status
+            return healthy, without_quota, inaccessible, malformed_url, missing_status
 
-    healthy, inaccessible, malformed_url, missing_status = asyncio.run(
+    healthy, without_quota, inaccessible, malformed_url, missing_status = asyncio.run(
         check_running_agent()
     )
     assert healthy.exit_code == 0, healthy.output
     assert "Database OK" in healthy.stdout
     assert "Agent socket OK" in healthy.stdout
-    assert "Database restore quota OK" in healthy.stdout
+    assert (
+        "Database restore quota OK. Enforced XFS project quota is configured for /var/lib/mariadb."
+        in healthy.stdout
+    )
     assert "Service postfix OK. postfix.service is running." in healthy.stdout
     assert "Service php8.4-fpm OK" in healthy.stdout
     assert "Account portal web OK" in healthy.stdout
     assert "Account portal API OK" in healthy.stdout
     assert "Update status OK" in healthy.stdout
+    assert without_quota.exit_code == 0, without_quota.output
+    assert (
+        "Database restore quota warning. Database restore is unavailable because "
+        "an enforced XFS project quota is unavailable on /var/lib/mariadb."
+    ) in without_quota.stdout
     assert inaccessible.exit_code == 1, inaccessible.output
     assert "Agent socket check failed. Root-only agent socket" in inaccessible.stdout
-    assert "Database restore quota check failed" in inaccessible.stdout
-    assert "an enforced XFS project quota is unavailable" in inaccessible.stdout
+    assert (
+        "Database restore quota check failed. Agent returned an invalid database restore status."
+        in inaccessible.stdout
+    )
     assert inaccessible.stdout.count("check failed") == 2
     assert malformed_url.exit_code == 1
     for check in ("Disk space for panel database", "Database"):

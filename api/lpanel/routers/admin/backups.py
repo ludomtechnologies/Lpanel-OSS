@@ -6,11 +6,23 @@ from sqlalchemy import select
 from lpanel.models import Account, AccountBackupSchedule, User
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.admin.accounts import AccountId
-from lpanel.routers.dependencies import Db, client_ip, get_settings, require_admin
+from lpanel.routers.dependencies import (
+    Agent,
+    Db,
+    client_ip,
+    get_settings,
+    require_admin,
+)
 from lpanel.services import backup_targets, backups
 
 router = APIRouter(prefix="/backups")
 Admin = Annotated[User, Depends(require_admin)]
+
+
+@router.get("/database-restore-status")
+async def database_restore_status(agent: Agent) -> backups.DatabaseRestoreStatus:
+    with account_errors():
+        return await backups.database_restore_status(agent)
 
 
 @router.get("/schedules")

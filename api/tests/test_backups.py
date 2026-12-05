@@ -36,6 +36,38 @@ ADMIN_ORIGIN = "https://admin.example.test"
 SECRET = "test-secret"
 
 
+def test_restore_status_reports_the_live_reason_to_each_panel(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    admin = TestClient(app, base_url=ADMIN_ORIGIN, headers=headers("admin"))
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    anonymous = TestClient(app, base_url=ORIGIN)
+    admin_path = "/api/admin/backups/database-restore-status"
+    client_path = "/api/client/backups/database-restore-status"
+    assert anonymous.get(client_path).status_code == 401
+    assert client.get(admin_path).status_code == 403
+
+    datadir = "/var/lib/mariadb"
+    statuses = [
+        {
+            "datadir": datadir,
+            "reason": f"an enforced XFS project quota is unavailable on {datadir}",
+        },
+        {"datadir": datadir, "reason": None},
+    ]
+
+    async def run() -> None:
+        async with fake_agent.serve():
+            for status in statuses:
+                for browser, path in ((admin, admin_path), (client, client_path)):
+                    fake_agent.queue_result(status)
+                    response = await asyncio.to_thread(browser.get, path)
+                    assert response.status_code == 200, response.text
+                    assert response.json() == status
+
+    asyncio.run(run())
+
+
 def test_client_backup_and_restore_are_scoped_and_use_agent(
     app: FastAPI,
     fake_agent: FakeAgent,

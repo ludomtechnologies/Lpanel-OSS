@@ -10,4 +10,8 @@ TimeoutStartSec=50s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+# Provision the private journal directory even before the first SSO login.
+StateDirectory=lpanel-agent/databases
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/lpanel-agent/databases
 RestrictAddressFamilies=AF_UNIX

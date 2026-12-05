@@ -719,10 +719,10 @@ def doctor() -> None:
     outcome = "OK" if healthy else "check failed"
     typer.echo(f"{name} {outcome}. {detail}")
 
-    for name, passed, detail in diagnostics.author_checks(settings):
-        outcome = "OK" if passed else "check failed"
+    for name, author_passed, detail in diagnostics.author_checks(settings):
+        outcome = "OK" if author_passed else "check failed"
         typer.echo(f"{name} {outcome}. {detail}")
-        healthy &= passed
+        healthy &= author_passed
 
     # nginx -t can require root to read TLS keys. Check SQLite and the agent
     # socket with the same privileges as the API.
@@ -734,6 +734,9 @@ def doctor() -> None:
         raise _fail(f"Could not switch to the panel service user. {exc}") from None
 
     for name, passed, detail in diagnostics.checks(settings):
+        if passed is None:
+            typer.echo(f"{name} warning. {detail}")
+            continue
         outcome = "OK" if passed else "check failed"
         typer.echo(f"{name} {outcome}. {detail}")
         healthy &= passed

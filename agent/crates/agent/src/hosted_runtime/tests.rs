@@ -500,6 +500,8 @@ async fn app_uses_an_isolated_socket_and_limits_and_survives_stop_restart_and_re
         "CPUQuota=25%",
         "TasksMax=16",
         "NoNewPrivileges=yes",
+        "ProtectSystem=strict\n",
+        "ReadWritePaths=/home/alice\n",
     ] {
         assert!(unit.contains(text), "{unit}");
     }
@@ -952,7 +954,15 @@ async fn redis_uses_one_password_protected_cache_per_account() {
         assert!(config.contains(text), "{config}");
     }
     let unit = fs::read_to_string(fixture.path(queue::unit_path(&record.unit()))).unwrap();
-    assert!(unit.contains("RuntimeDirectoryMode=0700") && unit.contains("User=alice"));
+    for line in [
+        "ProtectSystem=strict",
+        "RuntimeDirectory=lpanel-cache-alice",
+        "RuntimeDirectoryMode=0700",
+        "User=alice",
+    ] {
+        assert!(unit.lines().any(|actual| actual == line), "{unit}");
+    }
+    assert!(!unit.contains("ReadWritePaths="));
     assert!(!config.contains(&record.password) && !unit.contains(&record.password));
     assert!(!format!("{:?}", fixture.runner.calls.lock().unwrap()).contains(&record.password));
     fixture

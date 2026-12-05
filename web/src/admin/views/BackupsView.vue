@@ -14,6 +14,7 @@ const api = useAdminApi()
 const toast = useToasts()
 const schedules = useResource(api.backupSchedules, 'Could not load backup schedules.')
 const target = useResource(api.backupTarget, 'Could not load the remote target.')
+const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check database restore availability.')
 const scheduleAction = useAction()
 const targetAction = useAction()
 const accountId = ref('')
@@ -106,6 +107,10 @@ function removeTarget() {
 <template>
   <section>
     <PageHeader title="Backups" description="Manage automatic account backups, local retention, and off-server copies." />
+    <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
+      Database restore is unavailable because {{ restoreStatus.data.value.reason }}.
+    </p>
+    <ResourceState :pending="false" :error="restoreStatus.error.value" @retry="restoreStatus.refresh" />
     <section class="admin-surface">
       <h2>Account schedules</h2>
       <ResourceState :pending="schedules.pending.value" :error="schedules.error.value" @retry="schedules.refresh">

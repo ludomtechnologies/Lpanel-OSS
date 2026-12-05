@@ -9,7 +9,7 @@ use super::*;
 use crate::backup::blocking;
 
 mod space;
-pub(crate) use space::backup_restore_storage_warning;
+pub(crate) use space::backup_restore_storage_status;
 
 const STATE: &str = "/var/lib/lpanel-agent/backup-database";
 const PREFIX: &str = "lpanelr2stage";

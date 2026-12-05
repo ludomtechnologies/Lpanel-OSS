@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import DataTable from '../../shared/components/DataTable.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
@@ -13,6 +13,8 @@ type Archive = ClientSchema['ArchiveView']
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.backups, 'Could not load backups.', { keepDataOnError: true })
+const restoreStatus = useResource(api.databaseRestoreStatus, 'Could not check database restore availability.')
+const databaseRestoreAvailable = computed(() => !restoreStatus.pending.value && restoreStatus.data.value?.reason === null)
 const { busy, run } = useAction()
 const latestJob = ref<{ id: string; label: string }>()
 const restoring = ref<{ account: Account; archive: Archive }>()
@@ -51,7 +53,7 @@ function closeRestore() {
 
 function restore() {
   const selection = restoring.value
-  if (!selection) return
+  if (!selection || (database.value && !databaseRestoreAvailable.value)) return
   return run(async (signal) => {
     const body = database.value ? { database_id: database.value, password: password.value } : {}
     const job = await api.restoreBackup(selection.account.id, selection.archive.id, body, signal)
@@ -59,6 +61,10 @@ function restore() {
     closeRestore()
     latestJob.value = { id: job.job_id, label: 'Restore queued.' }
   }, 'Could not queue the restore.')
+}
+
+async function refreshBackups() {
+  await Promise.all([refresh(), restoreStatus.refresh()])
 }
 
 function size(bytes: number) {
@@ -73,8 +79,12 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
 <template>
   <section>
     <PageHeader title="Backups" description="Create an archive of your account files and databases, download it, or restore its contents.">
-      <button type="button" :disabled="pending || busy" @click="refresh">Refresh</button>
+      <button type="button" :disabled="pending || busy" @click="refreshBackups">Refresh</button>
     </PageHeader>
+    <p v-if="restoreStatus.data.value?.reason" class="notice" role="status">
+      Database restore is unavailable because {{ restoreStatus.data.value.reason }}.
+    </p>
+    <ResourceState :pending="false" :error="restoreStatus.error.value" @retry="restoreStatus.refresh" />
     <p v-if="latestJob" class="notice" role="status">
       {{ latestJob.label }} <RouterLink :to="{ name: 'job', params: { id: latestJob.id } }">View job</RouterLink>
     </p>
@@ -85,7 +95,7 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
         <select v-model="database" :disabled="busy" @change="password = ''">
           <option value="">Account files</option>
           <option v-for="item in restoring.archive.databases" :key="item.id" :value="item.id"
-            :disabled="!!item.restore_unsupported_reason">{{ item.name }}</option>
+            :disabled="!databaseRestoreAvailable || !!item.restore_unsupported_reason">{{ item.name }}</option>
         </select>
       </label>
       <label v-if="database" class="field">Current database password
@@ -94,7 +104,7 @@ const remoteLabels = { disabled: '—', pending: 'Uploading', uploaded: 'Uploade
       <p v-if="database">The restore replaces tables included in the dump. Changes made since the backup can be lost.</p>
       <p v-else>The restore overwrites matching files. Files added since the backup stay in place.</p>
       <div class="actions">
-        <button class="primary" type="submit" :disabled="busy">Restore {{ database ? 'database' : 'files' }}</button>
+        <button class="primary" type="submit" :disabled="busy || (!!database && !databaseRestoreAvailable)">Restore {{ database ? 'database' : 'files' }}</button>
         <button type="button" :disabled="busy" @click="closeRestore">Cancel</button>
       </div>
     </form>

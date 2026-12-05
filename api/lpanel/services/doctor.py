@@ -26,7 +26,7 @@ from cryptography import x509
 from lpanel import db
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.config import Settings
-from lpanel.services import author_host, system
+from lpanel.services import author_host, backups, system
 from lpanel.services.author_host import origin_tls as _origin_tls
 from lpanel.site_names import domain_key
 
@@ -78,18 +78,17 @@ def _mail_storage(path: Path) -> str:
     return "Mail filesystem enforces project block and inode quotas."
 
 
-def _database_restore_quota(path: Path) -> str:
-    reply = asyncio.run(
-        AgentClient(path, timeout=_TIMEOUT).call("backup.database_restore_status")
-    )
-    if not isinstance(reply, dict) or "reason" not in reply:
-        raise AgentProtocolError("Agent returned an invalid database restore status.")
-    reason = reply["reason"]
-    if reason is None:
-        return "Enforced XFS project quota is configured for /var/lib/mysql."
-    if not isinstance(reason, str) or not reason:
-        raise AgentProtocolError("Agent returned an invalid database restore status.")
-    raise ValueError(f"Database restore is unavailable because {reason}.")
+def _database_restore_quota(path: Path) -> tuple[str, bool | None, str]:
+    name = "Database restore quota"
+    try:
+        status = asyncio.run(
+            backups.database_restore_status(AgentClient(path, timeout=_TIMEOUT))
+        )
+    except (AgentError, OSError, ValueError) as exc:
+        return name, False, " ".join(str(exc).splitlines())
+    if status.reason is not None:
+        return name, None, f"Database restore is unavailable because {status.reason}."
+    return name, True, f"Enforced XFS project quota is configured for {status.datadir}."
 
 
 def _service(name: str) -> str:
@@ -405,14 +404,11 @@ def nginx_check() -> tuple[str, bool, str]:
     return _check("nginx configuration", _nginx)
 
 
-def checks(settings: Settings) -> Iterator[tuple[str, bool, str]]:
+def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
     yield _check("Agent socket", partial(_agent_socket, settings.agent_socket))
     if settings.mail_hosting:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
-    yield _check(
-        "Database restore quota",
-        partial(_database_restore_quota, settings.agent_socket),
-    )
+    yield _database_restore_quota(settings.agent_socket)
     yield from _check_php_fpm()
     for name, probe in _checks(settings):
         yield _check(name, probe)

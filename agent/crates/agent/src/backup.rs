@@ -239,14 +239,28 @@ pub(crate) async fn dispatch(
         }
         Action::Create => {
             let input = validate::backup_create(params, &passwd)?;
-            create(
+            let mut result = create(
                 ops,
                 input,
                 reader().map_err(storage_error)?.gid.as_raw(),
                 deadline,
                 archive_result,
             )
-            .await
+            .await;
+            if let Ok(archive) = &mut result
+                && let Some(databases) = archive["databases"].as_array_mut()
+                && !databases.is_empty()
+            {
+                let warning = match database::backup_restore_storage_status(&ops.fs, deadline).await
+                {
+                    Ok(status) => status.reason,
+                    Err(_) => Some("the database restore storage could not be checked".into()),
+                };
+                for db in databases {
+                    db["restore_storage_warning"] = json!(warning);
+                }
+            }
+            result
         }
         Action::Restore => {
             let input = validate::backup_restore(params, &passwd)?;
@@ -267,12 +281,8 @@ pub(crate) async fn dispatch(
         }
         Action::DatabaseRestoreStatus => {
             validate::backup_database_restore_status(params)?;
-            let fs = ops.fs.clone();
-            blocking(move || {
-                time_left(deadline)?;
-                Ok(json!({"reason": database::backup_restore_storage_warning(&fs)}))
-            })
-            .await
+            let status = database::backup_restore_storage_status(&ops.fs, deadline).await?;
+            Ok(json!(status))
         }
     };
     result.map_err(|error| {
@@ -315,7 +325,7 @@ fn prepare_create(
     input: &BackupCreate,
     group: u32,
     deadline: Instant,
-    verify: impl FnOnce(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>,
+    verify: impl FnOnce(&File, u64, Instant) -> Result<Value, ResponseError>,
 ) -> Result<Preparation, ResponseError> {
     time_left(deadline)?;
     let store = Store::open(fs, group).map_err(storage_error)?;
@@ -328,7 +338,7 @@ fn prepare_create(
             if file.metadata().map_err(storage_error)?.nlink() != 1 {
                 return Err(storage_error(io::ErrorKind::NotFound.into()));
             }
-            return verify(&file, limit, fs, deadline).map(Preparation::Existing);
+            return verify(&file, limit, deadline).map(Preparation::Existing);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(storage_error(error)),
@@ -359,10 +369,7 @@ async fn create(
     input: BackupCreate,
     group: u32,
     deadline: Instant,
-    verify: impl Fn(&File, u64, &FsRoot, Instant) -> Result<Value, ResponseError>
-    + Clone
-    + Send
-    + 'static,
+    verify: impl Fn(&File, u64, Instant) -> Result<Value, ResponseError> + Clone + Send + 'static,
 ) -> Result<Value, ResponseError> {
     let _lock = ops.lock_account_database(&input.user, deadline).await?;
     let (owner, suspended) = account::ready_account(&ops.fs, &input.user)?;
@@ -442,10 +449,9 @@ async fn create(
         suspended,
         account: input,
     };
-    let fs = ops.fs.clone();
     blocking(move || {
         publish(store, manifest, files, dumps, group, deadline, |file| {
-            verify(file, limit, &fs, deadline)
+            verify(file, limit, deadline)
         })
     })
     .await
@@ -861,16 +867,11 @@ fn consume(remaining: &mut u64, file: &mut File) -> io::Result<()> {
     file.rewind()
 }
 
-fn archive_result(
-    file: &File,
-    limit: u64,
-    fs: &FsRoot,
-    deadline: Instant,
-) -> Result<Value, ResponseError> {
-    verify_archive(file, limit, fs, deadline).map_err(storage_error)
+fn archive_result(file: &File, limit: u64, deadline: Instant) -> Result<Value, ResponseError> {
+    verify_archive(file, limit, deadline).map_err(storage_error)
 }
 
-fn verify_archive(file: &File, limit: u64, fs: &FsRoot, deadline: Instant) -> io::Result<Value> {
+fn verify_archive(file: &File, limit: u64, deadline: Instant) -> io::Result<Value> {
     let meta = file.metadata()?;
     let mut reader = file.try_clone()?;
     reader.rewind()?;
@@ -878,11 +879,6 @@ fn verify_archive(file: &File, limit: u64, fs: &FsRoot, deadline: Instant) -> io
     let mut entries = archive.entries()?.raw(true);
     let manifest = read_manifest(&mut entries)?;
     let databases = manifest.account.databases;
-    let storage_warning = if databases.is_empty() {
-        None
-    } else {
-        database::backup_restore_storage_warning(fs)
-    };
     let mut reported = Vec::with_capacity(databases.len());
     let mut remaining = MAX_PAYLOAD;
     for (name, db) in std::iter::once((FILES.to_owned(), None))
@@ -907,7 +903,6 @@ fn verify_archive(file: &File, limit: u64, fs: &FsRoot, deadline: Instant) -> io
                 "name": db.name,
                 "db_user": db.db_user,
                 "restore_unsupported_reason": reason,
-                "restore_storage_warning": storage_warning,
             }));
         }
         io::copy(&mut contents, &mut io::sink())?;
