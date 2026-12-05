@@ -43,8 +43,15 @@ const metrics = { visits: 'Visits', pages: 'Pages', hits: 'Hits', bytes: 'Bandwi
 const metric = ref<Metric>('hits')
 const numbers = new Intl.NumberFormat()
 const decimals = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
-const collectedAt = computed(() => report.value?.collected_at == null
-  ? '' : new Date(report.value.collected_at * 1000).toLocaleString())
+const processedThrough = computed(() => report.value?.processed_through == null
+  ? '' : new Date(report.value.processed_through * 1000).toLocaleString())
+const collectionPending = computed(() => {
+  const through = report.value?.processed_through
+  if (through == null) return true
+  const [year, calendarMonth] = month.value.split('-').map(Number)
+  const monthEnd = Date.UTC(year, calendarMonth, 1) / 1000
+  return through < monthEnd && through < (report.value?.collected_at ?? through)
+})
 
 function format(key: Metric, value: number) {
   if (key !== 'bytes') return numbers.format(value)
@@ -96,9 +103,10 @@ const rankings = computed(() => report.value && [
       </div>
       <ResourceState v-if="site" :pending="pending" :error="error" @retry="refresh">
         <template v-if="report">
-          <p v-if="collectedAt">Last processed {{ collectedAt }}. Report days use UTC.</p>
-          <EmptyState v-if="!report.totals.hits" :title="collectedAt ? 'No traffic recorded for this month.' : 'Traffic collection is pending.'" />
+          <p v-if="processedThrough">Processed through {{ processedThrough }}. Report days use UTC.</p>
+          <EmptyState v-if="!report.totals.hits" :title="collectionPending ? 'Traffic collection is pending.' : 'No traffic recorded for this month.'" />
           <template v-else>
+            <p v-if="collectionPending">Traffic collection is still in progress.</p>
             <dl class="traffic-totals">
               <div v-for="(name, key) in metrics" :key="key">
                 <dt>{{ name }}</dt><dd>{{ format(key, report.totals[key]) }}</dd>

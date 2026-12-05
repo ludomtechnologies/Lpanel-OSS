@@ -1272,3 +1272,4 @@ Do not implement another task's feature to satisfy a dependency: use the interfa
 - (from R6.1 review, resolved) **P3 — Revoked invitations can still be mailed.** The mail worker checks that an invitation is pending in the transaction that claims the outbox row. The claim commits before SMTP. A later revocation can race with delivery, and redemption rejects the revoked token.
 - R1.3 P2 — Reuse the installed certificate when removing aliases or parked domains (resolved in MR2 fix batch).
 - R1.3 P3 — Return temporary redirects for parked domains and include them in account backups (resolved in MR2 fix batch).
+- R8.2 P2/P3 — Count cached HTML page views and show traffic collection progress (resolved in MR2 fix batch).

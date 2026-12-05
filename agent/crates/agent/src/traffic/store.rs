@@ -29,6 +29,8 @@ const CHECKPOINT: u64 = 64;
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
     pub collected_at: i64,
+    #[serde(default)]
+    processed_through: Option<i64>,
     complete_day: Option<i64>,
     cursors: Vec<Cursor>,
     pub months: BTreeMap<String, Month>,
@@ -45,6 +47,12 @@ struct Cursor {
 }
 
 impl State {
+    pub(super) fn processed_through(&self) -> Option<i64> {
+        // Older states already distinguish complete sweeps from partial batches.
+        self.processed_through
+            .or_else(|| self.complete_day.map(|_| self.collected_at))
+    }
+
     pub(super) fn load(fs: &FsRoot, id: &str) -> io::Result<Option<Self>> {
         let dir = match fs.trusted_directory(Path::new(STORE)) {
             Ok(dir) => dir,
@@ -95,6 +103,18 @@ pub(super) fn collect_site(
     clock: impl FnOnce() -> OffsetDateTime,
     geo: &mut Option<Option<Reader<Vec<u8>>>>,
 ) -> io::Result<bool> {
+    collect_site_with_budget(fs, directory, id, domain, clock, geo, READ_BUDGET)
+}
+
+pub(super) fn collect_site_with_budget(
+    fs: &FsRoot,
+    directory: &File,
+    id: &str,
+    domain: &str,
+    clock: impl FnOnce() -> OffsetDateTime,
+    geo: &mut Option<Option<Reader<Vec<u8>>>>,
+    mut budget: u64,
+) -> io::Result<bool> {
     let mut state = State::read(directory, id)?.unwrap_or_default();
     let logs = open_logs(fs, domain, id)?;
     // Each file's length is already fixed. Entries written between the start
@@ -104,11 +124,11 @@ pub(super) fn collect_site(
     if state.complete_day == Some(day) {
         return Ok(true);
     }
+    let processed_through = state.processed_through();
     let geo = geo.get_or_insert_with(|| geoip(fs)).as_ref();
     let key = hmac::Key::new(hmac::HMAC_SHA256, id.as_bytes());
     let earliest_month = months_before(now, 12);
     let prefix = format!("{id} ");
-    let mut budget = READ_BUDGET;
     let mut cursors = Vec::new();
     let mut complete = true;
     for (file, len, mut cursor) in logs {
@@ -187,6 +207,11 @@ pub(super) fn collect_site(
     }
     // Aggregate and checkpoint commit together. A failed write can be retried
     // without double-counting a successfully published batch.
+    state.processed_through = if complete {
+        Some(now.unix_timestamp())
+    } else {
+        processed_through
+    };
     state.collected_at = now.unix_timestamp();
     state.complete_day = complete.then_some(day);
     state.save(fs, id)?;

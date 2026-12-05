@@ -7682,6 +7682,8 @@ export interface components {
             };
             /** Month */
             month: string;
+            /** Processed Through */
+            processed_through?: number | null;
             /** Referrers */
             referrers: components["schemas"]["TrafficRank"][];
             /** Statuses */

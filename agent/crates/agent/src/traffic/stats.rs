@@ -212,7 +212,9 @@ impl Record<'_> {
             && (matches!(
                 self.content_type.split(';').next(),
                 Some("text/html" | "application/xhtml+xml"),
-            ) || (status == 304 && self.content_type == "-" && likely_page(path)));
+            ) || (status == 304
+                && matches!(self.content_type.as_ref(), "" | "-")
+                && likely_page(path)));
         let counts = month_stats.days.entry(at.day()).or_default();
         counts.add(&Counts {
             hits: 1,
@@ -290,6 +292,7 @@ struct Rank<'a> {
 pub(super) struct Report<'a> {
     month: &'a str,
     collected_at: Option<i64>,
+    processed_through: Option<i64>,
     totals: Counts,
     unique_visitors: u64,
     visits_approximate: bool,
@@ -305,6 +308,7 @@ pub(super) fn report<'a>(month: &'a str, state: Option<&'a State>) -> Report<'a>
     let mut report = Report {
         month,
         collected_at: state.map(|state| state.collected_at),
+        processed_through: state.and_then(State::processed_through),
         totals: Counts::default(),
         unique_visitors: 0,
         visits_approximate: false,

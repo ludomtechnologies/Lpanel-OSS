@@ -39,6 +39,7 @@ class TrafficRank(BaseModel):
 class TrafficReport(BaseModel):
     month: str
     collected_at: int | None
+    processed_through: int | None = None
     totals: TrafficCounts
     unique_visitors: int
     visits_approximate: bool

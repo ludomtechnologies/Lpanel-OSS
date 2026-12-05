@@ -793,6 +793,7 @@ def test_traffic_routes_scope_reports_and_recheck_ownership(site_panel, fake_age
         "month": "2026-12",
         "totals": zero,
         "collected_at": 1,
+        "processed_through": None,
         "unique_visitors": 0,
         "visits_approximate": False,
         "days": {},
@@ -835,11 +836,12 @@ def test_traffic_routes_scope_reports_and_recheck_ownership(site_panel, fake_age
             assert (await alice.get(f"{client_url}/1?month=2026-13")).status_code == 422
             assert not fake_agent.calls
 
-            fake_agent.queue_result(report)
+            complete = {**report, "processed_through": 1}
+            fake_agent.queue_result(complete)
             response = await admin.get(f"{admin_url}/{remote_id}?month=2026-12")
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-store"
-            assert response.json() == report
+            assert response.json() == complete
             assert fake_agent.calls[-1]["op"] == "traffic.report"
             assert fake_agent.calls[-1]["params"] == {
                 "user": "bob",

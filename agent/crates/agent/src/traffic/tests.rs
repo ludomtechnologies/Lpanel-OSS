@@ -34,8 +34,14 @@ fn daily_ingest_commits_counts_and_offsets_and_ignores_retired_generations() {
         let state = State::load(&fs, ID).unwrap().unwrap();
         json!(stats::report(month, Some(&state)))
     };
+    assert!(!store::collect_site_with_budget(&fs, &dir, ID, DOMAIN, || day, &mut geo, 0).unwrap());
+    let partial = read_month("2026-12");
+    assert_eq!(partial["collected_at"], day.unix_timestamp());
+    assert!(partial["processed_through"].is_null());
+    assert_eq!(partial["totals"]["hits"], 0);
     store::collect_site(&fs, &dir, ID, DOMAIN, || day, &mut geo).unwrap();
     let dec = read_month("2026-12");
+    assert_eq!(dec["processed_through"], day.unix_timestamp());
     assert_eq!(
         dec["totals"],
         json!({"hits": 4, "pages": 2, "visits": 3, "bytes": 110})
@@ -76,16 +82,20 @@ fn daily_ingest_commits_counts_and_offsets_and_ignores_retired_generations() {
     )
     .unwrap();
     assert_eq!(read_month("2026-12"), dec);
-    store::collect_site(
-        &fs,
-        &dir,
-        ID,
-        DOMAIN,
-        || datetime!(2026-12-02 03:00 UTC),
-        &mut geo,
-    )
-    .unwrap();
+    let next_day = datetime!(2026-12-02 03:00 UTC);
+    assert!(
+        !store::collect_site_with_budget(&fs, &dir, ID, DOMAIN, || next_day, &mut geo, 0).unwrap()
+    );
+    assert_eq!(
+        read_month("2026-12")["processed_through"],
+        day.unix_timestamp()
+    );
+    store::collect_site(&fs, &dir, ID, DOMAIN, || next_day, &mut geo).unwrap();
     assert_eq!(read_month("2026-12")["totals"]["hits"], 4);
+    assert_eq!(
+        read_month("2026-12")["processed_through"],
+        next_day.unix_timestamp()
+    );
     writeln!(OpenOptions::new().append(true).open(&log).unwrap()).unwrap();
     store::collect_site(
         &fs,
