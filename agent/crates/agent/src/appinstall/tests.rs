@@ -2277,6 +2277,34 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
     let manifest = fixture.manifest();
     let root = format!("root /{SITE}/.lpanel-app-{}/public;", manifest.id);
     assert!(vhost.contents.contains(&root));
+    let deadline = Instant::now() + INSTALL_TIMEOUT;
+    assert_eq!(
+        site::git_docroot(&fixture.ops.fs, "alice", "example.com", deadline).unwrap(),
+        format!(".lpanel-app-{}/public", manifest.id)
+    );
+    let vhost_path = templates::vhost_path("example.com");
+    let wrong_root = vhost.contents.replace(&root, &format!("root /{DOCROOT};"));
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            &vhost_path,
+            wrong_root.as_bytes(),
+            0o644,
+            site::agent_owner(),
+        )
+        .unwrap();
+    assert!(site::git_docroot(&fixture.ops.fs, "alice", "example.com", deadline).is_err());
+    fixture
+        .ops
+        .fs
+        .write_atomic(
+            &vhost_path,
+            vhost.contents.as_bytes(),
+            0o644,
+            site::agent_owner(),
+        )
+        .unwrap();
     assert_eq!(manifest.cron[0].argv[2], "schedule:run");
 
     // Alias and certificate changes can re-render the saved normal vhost

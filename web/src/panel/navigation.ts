@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, GitBranch, Globe, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -15,6 +15,7 @@ const icons = {
   'site-tools': Settings2,
   guard: ShieldCheck,
   mail: Mail,
+  git: GitBranch,
   backups: Database,
   profile: UserRound,
   upgrade: ArrowUpCircle,

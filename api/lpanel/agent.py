@@ -19,6 +19,7 @@ _OPERATION_TIMEOUTS = {
     "appinstall.update": 430.0,
     "appinstall.set_queue_worker": 180.0,
     "runtime.manage": 125.0,
+    "git.repository": 65.0,
     "account.suspend": 180.0,
     "account.unsuspend": 180.0,
     "account.delete": 180.0,
@@ -123,10 +124,14 @@ class AgentClient:
         on_progress: Callable[[int, str], Awaitable[None]] | None = None,
         file_chunks: AsyncIterable[bytes] | None = None,
         authorize_dns: Callable[[str], bool] | None = None,
+        git_data: bytes | None = None,
     ) -> JsonValue:
         """Call the agent. After a transport failure, the operation may have run."""
         streaming = op == "appinstall.run"
         file_operation = op in {"files.manage", "files.upload"}
+        git_operation = op == "git.repository"
+        if git_operation != (git_data is not None):
+            raise AgentValidationError("Git operations require Git transfer framing.")
         if (op == "files.upload") != (file_chunks is not None):
             raise AgentValidationError("Only files.upload accepts file data.")
         password = _appinstall_password(stdin) if streaming else b""
@@ -185,19 +190,26 @@ class AgentClient:
                     if streaming:
                         writer.write(password + b"\n")
                     await writer.drain()
-                    if file_operation:
-                        ready = _decode_response(
-                            _decode_frame(await reader.readuntil(b"\n"), request_id)
-                        )
+                    if file_operation or git_operation:
+                        try:
+                            ready = _decode_response(
+                                _decode_frame(await reader.readuntil(b"\n"), request_id)
+                            )
+                        except AgentError as error:
+                            if git_operation:
+                                error.before_dispatch = True
+                            raise
                         if ready != {"ready": True}:
                             raise AgentProtocolError(
-                                "Agent did not accept the file operation."
+                                "Agent did not accept the transfer."
                             )
                         writer.write(b"\x01")
                         if file_chunks is not None:
                             async for chunk in file_chunks:
                                 writer.write(chunk)
                                 await writer.drain()
+                        if git_data:
+                            writer.write(git_data)
                         writer.write(b"\x01")
                         await writer.drain()
                         writer.write_eof()

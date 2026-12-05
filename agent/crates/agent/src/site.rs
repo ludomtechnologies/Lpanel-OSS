@@ -738,7 +738,7 @@ fn unique_names<'a>(
     Ok(requested)
 }
 
-pub(crate) fn require_mail_owner(
+pub(crate) fn require_site_owner(
     fs: &FsRoot,
     user: &str,
     domain: &str,
@@ -747,6 +747,29 @@ pub(crate) fn require_mail_owner(
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     managed_vhost(&vhosts, user, domain)?;
     Ok(())
+}
+
+/// Check that the live managed vhost serves the document root from agent state.
+/// The caller holds the configuration read lock through publication.
+pub(crate) fn git_docroot(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<String, ResponseError> {
+    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
+    let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
+    let docroot = crate::appinstall::docroot(fs, user, domain)?;
+    if suspended.is_some()
+        || vhost.path.extension().and_then(|ext| ext.to_str()) != Some("conf")
+        || vhost.docroot.as_deref() != Some(&docroot)
+    {
+        return Err(conflict("site has no matching active document root"));
+    }
+    let relative = docroot
+        .strip_prefix(&format!("/home/{user}/web/{domain}/"))
+        .ok_or_else(|| conflict("active document root is outside the managed site"))?;
+    Ok(relative.to_owned())
 }
 
 fn managed_vhost<'a>(
@@ -835,6 +858,7 @@ struct Vhost {
     suspended: bool,
     owner: Option<String>,
     names: Vec<String>,
+    docroot: Option<String>,
     create_request: Option<String>,
 }
 
@@ -895,6 +919,7 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             suspended: false,
             owner: None,
             names: Vec::new(),
+            docroot: None,
             create_request: None,
         });
     }
@@ -960,12 +985,20 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
         .next()
         .and_then(|line| line.strip_prefix("# lpanel-account: "))
         .map(str::to_owned);
+    // The hosted-site template emits the server root at four-space indentation.
+    // Location roots (including ACME) have their own indentation.
+    let mut roots = contents.lines().filter_map(|line| {
+        line.strip_prefix("    root ")
+            .and_then(|root| root.strip_suffix(';'))
+    });
+    let docroot = roots.next().filter(|_| roots.next().is_none());
     Vhost {
         path,
         managed,
         suspended: lines.next() == Some(SUSPENDED_MARKER),
         owner,
         names: server_names(contents),
+        docroot: docroot.map(str::to_owned),
         create_request: create_request_marker(contents).map(str::to_owned),
     }
 }

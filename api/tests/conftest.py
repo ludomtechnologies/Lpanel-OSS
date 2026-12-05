@@ -26,6 +26,7 @@ class FakeAgent:
         self.socket_path = socket_path
         self.calls: list[AgentCall] = []
         self.file_transfers: list[bytes] = []
+        self.git_transfers: list[bytes] = []
         self.dns_authorizations: list[str] = []
         self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
@@ -78,7 +79,7 @@ class FakeAgent:
                 return
             call: AgentCall = json.loads(line)
             self.calls.append(call)
-            if call["op"] in {"files.manage", "files.upload"}:
+            if call["op"] in {"files.manage", "files.upload", "git.repository"}:
                 writer.write(
                     json.dumps(
                         {"id": call["id"], "ok": True, "result": {"ready": True}}
@@ -87,7 +88,10 @@ class FakeAgent:
                 )
                 await writer.drain()
                 transfer = await reader.read()
-                self.file_transfers.append(transfer)
+                if call["op"] == "git.repository":
+                    self.git_transfers.append(transfer)
+                else:
+                    self.file_transfers.append(transfer)
                 size = call["params"].get("size", 0)
                 if not isinstance(size, int) or (
                     len(transfer) != size + 2

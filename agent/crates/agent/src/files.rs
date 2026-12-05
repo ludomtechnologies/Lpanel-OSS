@@ -182,7 +182,7 @@ pub(crate) async fn serve(
     sent
 }
 
-fn open_home(ops: &Operations, user: &str, owner: Owner) -> io::Result<Option<File>> {
+pub(crate) fn open_home(ops: &Operations, user: &str, owner: Owner) -> io::Result<Option<File>> {
     match ops.fs.open_account_home(user, owner, false) {
         Err(error) if error.raw_os_error() == Some(Errno::EXDEV as i32) => (),
         result => return result,

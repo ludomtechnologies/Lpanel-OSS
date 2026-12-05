@@ -24,6 +24,7 @@ PLAN_ORDER_BODY_LIMIT = 256 * 1024
 PLAN_REORDER_BODY_LIMIT = 1024 * 1024
 REBUILD_BODY_LIMIT = 1024
 FILE_CHANGES_BODY_LIMIT = 400 * 1024
+GIT_TRANSFER = regex_compile(r"/api/git/[a-f0-9]{32}\.git/git-(?:receive|upload)-pack")
 FILE_ROUTE = regex_compile(r"/api/(?:admin|client)/files/[^/]+/(upload|changes)")
 # Up to 100 records with a 253-character name and a 1020-character
 # value, allowing six-byte JSON escapes and room for fields and revision.
@@ -73,6 +74,7 @@ class PanelApiHeaders:
                 "/api/auth/",
                 "/api/admin/",
                 "/api/client/",
+                "/api/git/",
                 "/api/public/",
                 "/api/internal/phpmyadmin/",
                 "/api/nodes/",
@@ -174,6 +176,10 @@ class PanelIngress:
         if method == "PUT" and file_route and file_route[1] == "upload":
             # The upload route authenticates first and checks the declared
             # size and each streamed chunk before committing the transfer.
+            await self.app(scope, receive, send)
+            return
+        if method == "POST" and GIT_TRANSFER.fullmatch(route_path):
+            # Git authenticates before reading its bounded binary request body.
             await self.app(scope, receive, send)
             return
         if method == "POST" and route_path == SIGNUP_PATH:

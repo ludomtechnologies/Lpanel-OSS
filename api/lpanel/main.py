@@ -16,6 +16,7 @@ from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelApiHeaders, PanelIngress
 from lpanel.routers import admin, auth, client, nodes, public
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
+from lpanel.routers.client.git_repositories import transport_router as git_transport
 from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
@@ -23,6 +24,7 @@ from lpanel.services import (
     backups,
     database_quota,
     dns,
+    git_repositories,
     guard,
     mail,
     mailer,
@@ -146,6 +148,11 @@ def create_app(
         )
         node_worker = asyncio.create_task(node_health.run(engine, settings, stop))
         dns_worker = asyncio.create_task(dns.run(engine, agent, settings, stop))
+        git_recovery = asyncio.create_task(
+            git_repositories.run_deployment_recovery(
+                engine, recovery_agent, database_path, stop
+            )
+        )
         guard_schedule = asyncio.create_task(guard.run_schedule(engine, agent, stop))
         metrics_worker = asyncio.create_task(
             metrics.run(engine, recovery_agent, settings, stop)
@@ -183,6 +190,7 @@ def create_app(
                     phpmyadmin_schedule,
                     quota_worker,
                     node_worker,
+                    git_recovery,
                     metrics_worker,
                     uptime_worker,
                     backup_schedule,
@@ -201,6 +209,7 @@ def create_app(
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(client.router)
+    app.include_router(git_transport)
     app.include_router(public.router)
     app.include_router(nodes.router)
     app.include_router(phpmyadmin_routes.router)

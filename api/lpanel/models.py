@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import JsonValue
 from sqlalchemy import (
@@ -9,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    UniqueConstraint,
     delete,
     event,
     func,
@@ -347,6 +349,37 @@ class Site(Base):
     @property
     def pending_action(self) -> JsonValue:
         return (self.pending_operation or {}).get("action")
+
+
+class GitRepository(Base):
+    __tablename__ = "git_repositories"
+    __table_args__ = (
+        UniqueConstraint("site_id", "name"),
+        CheckConstraint("status IN ('initializing', 'ready', 'retiring')"),
+    )
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    site_id: Mapped[int] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
+    name: Mapped[str]
+    status: Mapped[Literal["initializing", "ready", "retiring"]] = mapped_column(String)
+    https_enabled: Mapped[bool]
+    deploy_on_push: Mapped[bool]
+    deployed_revision: Mapped[str | None]
+    deploy_error: Mapped[str | None]
+    pending_deployment: Mapped[str | None]
+
+
+class GitDeployKey(Base):
+    __tablename__ = "git_deploy_keys"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    repository_id: Mapped[str] = mapped_column(
+        ForeignKey("git_repositories.id", ondelete="CASCADE"), index=True
+    )
+    label: Mapped[str]
+    secret_hash: Mapped[str]
+    can_push: Mapped[bool]
+    can_deploy: Mapped[bool] = mapped_column(server_default="0")
 
 
 class MonitoringServer(Base):

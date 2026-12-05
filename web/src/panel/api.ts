@@ -17,6 +17,27 @@ export function createClientApi({ role, client: api }: PanelApi) {
   if (role !== 'client') throw new Error('Client API requires the client panel.')
 
   return {
+    async gitRepositories(site_id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{site_id}/git', { params: { path: { site_id } }, signal }))
+    },
+    async createGitRepository(site_id: number, body: ClientSchema['GitRepositoryInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/git', { params: { path: { site_id } }, body, signal }))
+    },
+    async configureGitRepository(site_id: number, repo_id: string, body: ClientSchema['GitSettings'], signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/client/sites/{site_id}/git/{repo_id}', { params: { path: { site_id, repo_id } }, body, signal }))
+    },
+    async retireGitRepository(site_id: number, repo_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/sites/{site_id}/git/{repo_id}', { params: { path: { site_id, repo_id } }, signal }))
+    },
+    async deployGitRepository(site_id: number, repo_id: string, signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/git/{repo_id}/deploy', { params: { path: { site_id, repo_id } }, signal }))
+    },
+    async addGitDeployKey(site_id: number, repo_id: string, body: ClientSchema['GitKeyInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/git/{repo_id}/keys', { params: { path: { site_id, repo_id } }, body, cache: 'no-store', signal }))
+    },
+    async revokeGitDeployKey(site_id: number, repo_id: string, key_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/sites/{site_id}/git/{repo_id}/keys/{key_id}', { params: { path: { site_id, repo_id, key_id } }, signal }))
+    },
     async dnsZones(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/dns/zones', { signal }))
     },

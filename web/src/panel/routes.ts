@@ -12,6 +12,7 @@ export const clientRoutes = [
   { path: '/site-tools', name: 'site-tools', meta: { label: 'Site tools' }, component: () => import('./views/SiteToolsView.vue') },
   { path: '/guard', name: 'guard', meta: { label: 'Guard' }, component: () => import('../shared/components/GuardView.vue') },
   { path: '/mail', name: 'mail', meta: { label: 'Mail' }, component: () => import('./views/MailView.vue') },
+  { path: '/git', name: 'git', meta: { label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },

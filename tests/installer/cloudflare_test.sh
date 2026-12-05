@@ -680,6 +680,10 @@ for vhost in admin panel; do
   grep -Fxq '        proxy_request_buffering off;' <<<"$upload_location"
   grep -Fxq '        client_max_body_size 16m;' <<<"$upload_location"
 done
+git_location="$(sed -n '\|^    location \^~ /api/git/ {|,\|^    }|p' "$NGINX_DIR/lpanel-panel.conf")"
+grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$git_location"
+grep -Fxq '        proxy_request_buffering off;' <<<"$git_location"
+grep -Fxq '        client_max_body_size 16m;' <<<"$git_location"
 for path in /api/admin/system/rebuild /api/admin/system/rebuild/; do
   rebuild_location="$(sed -n "\\|^    location = $path {|,\\|^    }|p" "$NGINX_DIR/lpanel-admin.conf")"
   grep -Fxq '        proxy_pass http://unix:/run/lpanel-api/proxy.sock:;' <<<"$rebuild_location"

@@ -193,7 +193,7 @@ async fn publish(
             "mail revision was not committed",
         ));
     }
-    site::require_mail_owner(fs, &input.user, &input.domain, deadline)?;
+    site::require_site_owner(fs, &input.user, &input.domain, deadline)?;
     if let Some(current) = domains.get(&domain) {
         if input.site_id < current.settings.site_id
             || (input.site_id != current.settings.site_id && !current.settings.is_empty())
@@ -831,7 +831,7 @@ pub(crate) async fn usage(
     let _guard = timeout_at(deadline, crate::config_txn::CONFIG_LOCK.lock())
         .await
         .map_err(|_| timed_out())?;
-    site::require_mail_owner(&ops.fs, &input.user, &input.domain, deadline)?;
+    site::require_site_owner(&ops.fs, &input.user, &input.domain, deadline)?;
     let domains = read_state(&ops.fs)?;
     if !domains.get(&input.domain).is_some_and(|entry| {
         entry.settings.site_id == input.site_id

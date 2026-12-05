@@ -430,6 +430,7 @@ $(security_headers '$lpanel_panel_referrer_policy')
 $( [[ -n "$ADMIN" ]] && printf '    # Admin API is only reachable through the admin domain\n    location ^~ /api/admin/ { return 404; }\n' )
 $(auth_proxy)
 $(file_upload_proxy)
+$(proxy_block '^~ /api/git/' "$API" $'        proxy_request_buffering off;\n        client_max_body_size 16m;\n        client_body_timeout 15s;')
 $(proxy_block /api/)
 $(phpmyadmin_locations "$1" "$2")
     location / { try_files \$uri \$uri/ /index.html; }

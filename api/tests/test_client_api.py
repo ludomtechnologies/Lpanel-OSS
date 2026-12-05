@@ -2964,3 +2964,401 @@ def test_redis_settings_admin_host_and_private_account_credentials(
         )
         assert len(entries) == 6
         assert all("redis test secret" not in str(entry.details) for entry in entries)
+
+
+def test_git_repositories_require_ownership_csrf_and_scoped_https_keys(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from base64 import b64encode
+    from gzip import compress
+    from hmac import digest
+
+    from lpanel.models import GitDeployKey
+
+    async def scenario() -> None:
+        path = "/api/client/sites/2/git"
+        settings = {"https_enabled": True, "deploy_on_push": True}
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as browser,
+        ):
+            denied = await browser.post(
+                path, json={"name": "example"}, headers=headers("alice")
+            )
+            assert denied.status_code == 404
+            denied = await browser.post(
+                path,
+                json={"name": "example"},
+                headers={"Cookie": headers("bob")["Cookie"]},
+            )
+            assert denied.status_code == 403
+            invalid = await browser.post(
+                path, json={"name": "../example"}, headers=headers("bob")
+            )
+            assert invalid.status_code == 422
+
+            fake_agent.queue_result({})
+            created = await browser.post(
+                path, json={"name": "example", **settings}, headers=headers("bob")
+            )
+            assert created.status_code == 201, created.text
+            repo = created.json()
+            repo_path = f"{path}/{repo['id']}"
+            assert repo["status"] == "ready"
+            assert repo["deploy_url"] == "http://bob.example.test/git-example/"
+            assert fake_agent.calls[-1]["params"]["user"] == "bob"
+            clone = repo["clone_url"]
+            fetch = f"{clone}/git-upload-pack"
+            push = f"{clone}/git-receive-pack"
+            discovery = f"{clone}/info/refs?service=git-upload-pack"
+            assert (
+                await browser.get(discovery, headers=headers("bob"))
+            ).status_code == 401
+            assert (
+                await browser.post(f"{repo_path}/deploy", headers=headers("alice"))
+            ).status_code == 404
+            denied = await browser.get(path, headers=headers("alice"))
+            assert denied.status_code == 404
+            assert repo["id"] not in denied.text
+            denied = await browser.post(
+                f"{repo_path}/keys",
+                json={"label": "invalid", "can_deploy": True},
+                headers=headers("bob"),
+            )
+            assert denied.status_code == 422
+
+            credentials = []
+            for can_push in (False, True):
+                created = await browser.post(
+                    f"{repo_path}/keys",
+                    json={"label": "CI", "can_push": can_push},
+                    headers=headers("bob"),
+                )
+                assert created.status_code == 201, created.text
+                assert created.headers["cache-control"] == "no-store"
+                key = created.json()
+                assert not key["can_deploy"]
+                credentials.append((key["id"], key["token"], key["csrf_token"]))
+            (read_id, read_token, read_csrf), (write_id, write_token, push_csrf) = (
+                credentials
+            )
+            assert read_csrf is None
+            assert (
+                push_csrf
+                == digest(
+                    write_token.encode(),
+                    f"lpanel-git-push-csrf:{repo['id']}".encode(),
+                    "sha256",
+                ).hex()
+            )
+            assert (
+                await browser.post(push, auth=("lpanel", read_token))
+            ).status_code == 401
+            assert (
+                await browser.get(
+                    discovery.replace("https:", "http:"), auth=("lpanel", read_token)
+                )
+            ).status_code == 404
+            assert (
+                await browser.get(
+                    discovery, auth=("lpanel", read_token), headers={"Origin": ORIGIN}
+                )
+            ).status_code == 403
+
+            fake_agent.queue_result({"data": "MDAwMA=="})
+            response = await browser.get(discovery, auth=("lpanel", read_token))
+            assert response.content == b"001e# service=git-upload-pack\n00000000"
+            content = b"git test request" * 10_000
+            fake_agent.queue_result({"data": b64encode(b"pack").decode()})
+            response = await browser.post(
+                fetch,
+                auth=("lpanel", read_token),
+                content=compress(content),
+                headers={
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Content-Encoding": "gzip",
+                },
+            )
+            assert response.content == b"pack"
+            assert fake_agent.git_transfers[-1] == b"\x01" + content + b"\x01"
+
+            push_type = ("Content-Type", "application/x-git-receive-pack-request")
+            call_count = len(fake_agent.calls)
+            for proof_headers in (
+                [],
+                [(CSRF_HEADER, "bob-csrf")],
+                [(CSRF_HEADER, write_token)],
+                [(CSRF_HEADER, push_csrf), (CSRF_HEADER, push_csrf)],
+            ):
+                denied = await browser.post(
+                    push,
+                    auth=("lpanel", write_token),
+                    content=b"push",
+                    headers=[push_type, *proof_headers],
+                )
+                assert denied.status_code == 403, denied.text
+            assert len(fake_agent.calls) == call_count
+
+            fake_agent.queue_result({"data": "MDAwMA=="})
+            response = await browser.post(
+                push,
+                auth=("lpanel", write_token),
+                content=b"push",
+                headers=[push_type, (CSRF_HEADER, push_csrf)],
+            )
+            assert response.status_code == 200, response.text
+            assert fake_agent.calls[-1]["params"]["operation"] == {
+                "action": "push",
+                "deploy": None,
+            }
+            listed = await browser.get(path, headers=headers("bob"))
+            assert listed.json()[0]["deployed_revision"] is None
+
+            created = await browser.post(
+                f"{repo_path}/keys",
+                json={"label": "release CI", "can_push": True, "can_deploy": True},
+                headers=headers("bob"),
+            )
+            assert created.status_code == 201, created.text
+            deployment_key = created.json()
+            assert deployment_key["can_deploy"]
+            fake_agent.queue_result(
+                {"data": "MDAwMA==", "deployment": {"revision": "a" * 40}}
+            )
+            response = await browser.post(
+                push,
+                auth=("lpanel", deployment_key["token"]),
+                content=b"push",
+                headers=[push_type, (CSRF_HEADER, deployment_key["csrf_token"])],
+            )
+            assert response.status_code == 200, response.text
+            operation = fake_agent.calls[-1]["params"]["operation"]
+            assert isinstance(operation, dict) and operation["action"] == "push"
+            target = operation["deploy"]
+            assert isinstance(target, dict)
+            assert target["domain"] == "bob.example.test"
+            assert target["name"] == "example"
+            assert isinstance(target["attempt"], str) and len(target["attempt"]) == 32
+            listed = await browser.get(path, headers=headers("bob"))
+            assert listed.json()[0]["deployed_revision"] == "a" * 40
+            assert all(
+                secret not in listed.text
+                for secret in (read_token, write_token, push_csrf)
+            )
+
+            with Session(app.state.db) as db:
+                stored_key = db.get(GitDeployKey, write_id)
+                assert (
+                    stored_key is not None and stored_key.secret_hash not in write_token
+                )
+                audits = list(
+                    db.scalars(select(AuditLog).where(AuditLog.action.like("git.%")))
+                )
+                assert {"git.push_requested", "git.deployment_result"} <= {
+                    audit.action for audit in audits
+                }
+                assert write_token not in str([audit.details for audit in audits])
+                assert push_csrf not in str([audit.details for audit in audits])
+
+            revoked = await browser.delete(
+                f"{repo_path}/keys/{read_id}", headers=headers("bob")
+            )
+            assert revoked.status_code == 204
+            assert (
+                await browser.get(discovery, auth=("lpanel", read_token))
+            ).status_code == 401
+            fake_agent.queue_result({})
+            assert (
+                await browser.delete(repo_path, headers=headers("bob"))
+            ).status_code == 204
+            assert (
+                await browser.get(discovery, auth=("lpanel", write_token))
+            ).status_code == 401
+
+    asyncio.run(scenario())
+
+
+def test_git_deployment_reconciles_a_lost_reply_and_retries_after_agent_unavailability(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from lpanel.db import db_path
+    from lpanel.models import GitRepository
+    from lpanel.services.git_repositories import run_deployment_recovery
+
+    async def scenario() -> None:
+        path = "/api/client/sites/2/git"
+        async with (
+            fake_agent.serve(),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url=ORIGIN,
+                headers=headers("bob"),
+            ) as client,
+        ):
+            fake_agent.queue_result({})
+            created = await client.post(path, json={"name": "release"})
+            assert created.status_code == 201, created.text
+            repo_id = created.json()["id"]
+            deploy = f"{path}/{repo_id}/deploy"
+
+            fake_agent.queue_response(b"")
+            fake_agent.queue_result({"revision": "a" * 40})
+            result = await client.post(deploy)
+            assert result.status_code == 200, result.text
+            assert result.json()["deployed_revision"] == "a" * 40
+            written, recovered = [
+                call["params"]["operation"] for call in fake_agent.calls[-2:]
+            ]
+            assert isinstance(written, dict) and written["action"] == "deploy"
+            assert recovered == {
+                "action": "deployment_status",
+                "target": written["target"],
+            }
+
+            fake_agent.queue_error("conflict", "Invalid release.")
+            fake_agent.queue_result({})
+            assert (await client.post(deploy)).status_code == 409
+            [repo] = (await client.get(path)).json()
+            assert repo["deployed_revision"] == "a" * 40
+            assert repo["deploy_error"] == "Invalid release."
+
+            fake_agent.queue_response(b"")
+            fake_agent.queue_response(b"")
+            assert (await client.post(deploy)).status_code == 503
+            [repo] = (await client.get(path)).json()
+            assert repo["deployed_revision"] == "a" * 40
+            assert repo["deploy_error"] == "Deployment confirmation is pending."
+            with Session(app.state.db) as db:
+                stored = db.get(GitRepository, repo_id)
+                assert stored is not None and stored.pending_deployment is not None
+                attempt = stored.pending_deployment
+
+            fake_agent.queue_result({"revision": "b" * 40})
+            stop = asyncio.Event()
+            task = asyncio.create_task(
+                run_deployment_recovery(
+                    app.state.db,
+                    app.state.agent,
+                    db_path(app.state.settings.db_url),
+                    stop,
+                )
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        [repo] = (await client.get(path)).json()
+                        if repo["deployed_revision"] == "b" * 40:
+                            break
+                        await asyncio.sleep(0.01)
+                assert repo["deploy_error"] is None
+                assert fake_agent.calls[-1]["params"]["operation"] == {
+                    "action": "deployment_status",
+                    "target": {
+                        "name": "release",
+                        "domain": "bob.example.test",
+                        "attempt": attempt,
+                    },
+                }
+                with Session(app.state.db) as db:
+                    stored = db.get(GitRepository, repo_id)
+                    assert stored is not None and stored.pending_deployment is None
+            finally:
+                stop.set()
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_git_transfer_admission_limits_a_client_before_reading_the_body(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    from collections.abc import AsyncIterator
+
+    with Session(app.state.db) as db, db.begin():
+        db.add(Account(id=4, owner_user_id=1, plan_id=1, username="secondalice"))
+        db.flush()
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=4, account_id=4, domain="second.example.test", php_version="8.3"
+                ),
+            ]
+        )
+
+    async def scenario() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+
+            async def repository(site_id: int, user: str) -> tuple[str, str]:
+                path = f"/api/client/sites/{site_id}/git"
+                fake_agent.queue_result({})
+                response = await client.post(
+                    path,
+                    json={"name": "project", "https_enabled": True},
+                    headers=headers(user),
+                )
+                assert response.status_code == 201, response.text
+                repo = response.json()
+                response = await client.post(
+                    f"{path}/{repo['id']}/keys",
+                    json={"label": "CI"},
+                    headers=headers(user),
+                )
+                assert response.status_code == 201, response.text
+                return repo["clone_url"], response.json()["token"]
+
+            alice, alice_key = await repository(1, "alice")
+            second, second_key = await repository(4, "alice")
+            bob, bob_key = await repository(2, "bob")
+            reading = asyncio.Event()
+            finish = asyncio.Event()
+            fetch_headers = {"Content-Type": "application/x-git-upload-pack-request"}
+
+            async def slow_body() -> AsyncIterator[bytes]:
+                reading.set()
+                await finish.wait()
+                yield b""
+
+            async def unexpected_body() -> AsyncIterator[bytes]:
+                pytest.fail("A rejected Git transfer tried to read the body.")
+                yield b""
+
+            async def fetch(
+                url: str, key: str, content: AsyncIterator[bytes]
+            ) -> Response:
+                return await client.post(
+                    f"{url}/git-upload-pack",
+                    auth=("lpanel", key),
+                    headers=fetch_headers,
+                    content=content,
+                )
+
+            first = asyncio.create_task(fetch(alice, alice_key, slow_body()))
+            try:
+                async with asyncio.timeout(5):
+                    await reading.wait()
+                    for _ in range(4):
+                        assert (
+                            await fetch(second, second_key, unexpected_body())
+                        ).status_code == 429
+                    assert (
+                        await fetch(alice, "invalid", unexpected_body())
+                    ).status_code == 401
+                    fake_agent.queue_result({"data": "MDAwMA=="})
+                    discovery = "/info/refs?service=git-upload-pack"
+                    result = await client.get(bob + discovery, auth=("lpanel", bob_key))
+                    assert result.status_code == 200, result.text
+            finally:
+                finish.set()
+                assert (await first).status_code == 400
+
+            fake_agent.queue_result({"data": "MDAwMA=="})
+            result = await client.get(second + discovery, auth=("lpanel", second_key))
+            assert result.status_code == 200, result.text
+
+    asyncio.run(scenario())
