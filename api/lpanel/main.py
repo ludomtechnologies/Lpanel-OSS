@@ -154,7 +154,9 @@ def create_app(
         backup_schedule = asyncio.create_task(
             backups.run_schedule(engine, agent, licensing, stop)
         )
-        backup_remote = asyncio.create_task(backups.run_remote(engine, backup_secret))
+        backup_remote = asyncio.create_task(
+            backups.run_remote(engine, database_path, backup_secret)
+        )
         try:
             yield
         finally:

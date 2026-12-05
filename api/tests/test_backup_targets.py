@@ -8,6 +8,7 @@ from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from socket import socket
+from threading import Event
 from typing import BinaryIO
 from unittest.mock import MagicMock, Mock
 from urllib.parse import parse_qs
@@ -20,11 +21,14 @@ from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
 
+from lpanel.db import db_path, write_transaction
 from lpanel.models import (
+    Account,
     AccountBackup,
     AccountBackupSchedule,
     AuditLog,
     Job,
+    Plan,
     RemoteBackupCopy,
     Setting,
 )
@@ -54,6 +58,278 @@ def ftp_payload(kind: str) -> dict[str, str]:
         "username": "backups",
         "password": PASSWORD,
     }
+
+
+def add_offsite_archive(
+    db: Session,
+    account_id: int,
+    archive_id: str,
+    *,
+    size: int = len(SOURCE),
+    status: str = "pending",
+    base: str | None = None,
+) -> AccountBackup:
+    job = Job(
+        kind=backups.KIND,
+        account_id=account_id,
+        params={},
+        status="ok",
+        result={"remote_status": status},
+    )
+    db.add(job)
+    db.flush()
+    archive = AccountBackup(
+        id=archive_id,
+        account_id=account_id,
+        job_id=job.id,
+        databases=[],
+        size_bytes=size,
+        base_archive=base,
+        remote_status=status,
+    )
+    db.add(archive)
+    return archive
+
+
+def configure_s3(engine: Engine) -> None:
+    target = backup_targets.S3Config(
+        kind="s3", bucket="account-copies", access_key="fake", secret_key="fake"
+    )
+    with Session(engine) as db:
+        backups.set_remote(db, target, "test-secret", 3, "127.0.0.1")
+
+
+def test_remote_worker_rotates_accounts_and_bounds_a_stalled_transfer(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    with Session(engine) as db, write_transaction(db):
+        add_offsite_archive(db, 1, ARCHIVE)
+        add_offsite_archive(db, 1, CHILD)
+        add_offsite_archive(db, 2, REPLACEMENT)
+
+    assert backups._next_upload(engine, after_account=1) == (
+        2,
+        REPLACEMENT,
+        len(SOURCE),
+    )
+    assert backups._next_upload(engine, after_account=2) == (1, ARCHIVE, len(SOURCE))
+    monkeypatch.setattr(backups, "REMOTE_TIMEOUT", 1.0)
+
+    async def scenario() -> None:
+        stalled = asyncio.Event()
+        stopped = asyncio.Event()
+        progressed = asyncio.Event()
+        later = asyncio.Event()
+
+        async def upload(
+            engine: Engine,
+            target: backups.RemoteConfiguration,
+            account_id: int,
+            archive_id: str,
+            size: int,
+        ) -> None:
+            if archive_id == ARCHIVE:
+                stalled.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            elif archive_id == REPLACEMENT:
+                await stalled.wait()
+                assert not stopped.is_set()
+                progressed.set()
+            else:
+                assert account_id == 1 and stopped.is_set() and progressed.is_set()
+                later.set()
+
+        monkeypatch.setattr(backups, "_upload", upload)
+        worker = asyncio.create_task(
+            backups.run_remote(
+                engine, db_path(app.state.settings.db_url), "test-secret"
+            )
+        )
+        try:
+            await asyncio.wait_for(later.wait(), timeout=5)
+            with Session(engine) as db:
+                assert db.get_one(AccountBackup, ARCHIVE).remote_status == "failed"
+                assert (
+                    db.get_one(AccountBackup, REPLACEMENT).remote_status == "uploaded"
+                )
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("base", [ARCHIVE, None])
+def test_first_offsite_attempts_outlive_grace_and_do_not_block_local_creation(
+    app: FastAPI, base: str | None
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    current = backups.now()
+    with Session(engine) as db, write_transaction(db):
+        db.add(AccountBackupSchedule(account_id=2, frequency="disabled", keep=1))
+        add_offsite_archive(db, 2, ARCHIVE, status="uploaded")
+        add_offsite_archive(db, 2, CHILD, base=base)
+        add_offsite_archive(db, 2, REPLACEMENT)
+
+    assert backups._maintenance(engine, current + timedelta(days=2), False) == []
+    browser = TestClient(app, base_url=ORIGIN, headers=headers("bob"))
+    response = browser.post("/api/client/backups/2")
+    assert response.status_code == 202, response.text
+
+
+def test_first_offsite_attempts_above_agent_limit_do_not_trigger_retention_conflict(
+    app: FastAPI,
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    mib = 1024**2
+    with Session(engine) as db, write_transaction(db):
+        for archive_id in (ARCHIVE, CHILD, REPLACEMENT):
+            archive = add_offsite_archive(db, 2, archive_id, size=mib)
+            db.get_one(Job, archive.job_id).params = {"storage_limit": 2 * mib}
+
+    assert backups._maintenance(engine, backups.now() + timedelta(days=2), False) == []
+    browser = TestClient(app, base_url=ORIGIN, headers=headers("bob"))
+    response = browser.post("/api/client/backups/2")
+    assert response.status_code == 202, response.text
+
+
+def test_explicit_plan_byte_cap_prunes_local_copies_and_audits_lost_first_attempt(
+    app: FastAPI,
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    mib = 1024**2
+    with Session(engine) as db, write_transaction(db):
+        account = db.get_one(Account, 1)
+        limit = (
+            backups.retention_budget(account, db.get_one(Plan, account.plan_id)) // mib
+        )
+        assert limit == 512
+        add_offsite_archive(db, 1, ARCHIVE, size=2 * mib, status="uploaded")
+        queued = add_offsite_archive(db, 1, CHILD, size=mib)
+        add_offsite_archive(db, 1, REPLACEMENT, size=(limit - 1) * mib)
+        job_id = queued.job_id
+
+    current = backups.now()
+    assert backups._maintenance(engine, current, False) == [(1, ARCHIVE)]
+    backups._finish_prune(engine, ARCHIVE)
+    with Session(engine) as db, write_transaction(db):
+        account = db.get_one(Account, 1)
+        db.get_one(Plan, account.plan_id).disk_mb -= 1
+
+    assert backups._maintenance(engine, current, False) == [(1, CHILD)]
+    backups._finish_prune(engine, CHILD)
+    with Session(engine) as db:
+        assert db.get_one(AccountBackup, REPLACEMENT).remote_status == "pending"
+        assert db.get_one(Job, job_id).result == {
+            "remote_status": "failed",
+            "remote_error": "local_retention",
+        }
+        missed = db.scalars(
+            select(AuditLog).where(AuditLog.action == "backup.remote.missed")
+        ).one()
+        assert missed.target == "account:1"
+        assert missed.details == {
+            "archive": CHILD,
+            "reason": "local_retention",
+            "attempted": False,
+        }
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    response = admin.get("/api/admin/audit-log")
+    assert response.status_code == 200, response.text
+    assert "backup.remote.missed" in response.text
+
+
+def test_cancellation_after_claim_commit_releases_first_attempt(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    with Session(engine) as db, write_transaction(db):
+        add_offsite_archive(db, 1, ARCHIVE)
+    target = backups._read_remote_config(engine, "test-secret")
+    claim = backups._claim_upload
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        committed = asyncio.Event()
+        return_claim = Event()
+
+        def claim_then_wait(*args: object) -> bool:
+            claimed = claim(*args)
+            loop.call_soon_threadsafe(committed.set)
+            assert return_claim.wait(timeout=5)
+            return claimed
+
+        monkeypatch.setattr(backups, "_claim_upload", claim_then_wait)
+        attempt = asyncio.create_task(
+            backups._attempt_upload(engine, target, None, (1, ARCHIVE, len(SOURCE)))
+        )
+        try:
+            await asyncio.wait_for(committed.wait(), timeout=3)
+            assert backups._next_upload(engine) is None
+        finally:
+            attempt.cancel()
+            await asyncio.sleep(0)
+            return_claim.set()
+            with pytest.raises(asyncio.CancelledError):
+                await attempt
+
+    asyncio.run(scenario())
+    assert backups._next_upload(engine) == (1, ARCHIVE, len(SOURCE))
+    with Session(engine) as db:
+        assert not db.get_one(AccountBackup, ARCHIVE).remote_attempted
+
+
+def test_remote_worker_recovers_previous_claim_before_dispatch(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    configure_s3(engine)
+    with Session(engine) as db, write_transaction(db):
+        queued = add_offsite_archive(db, 1, ARCHIVE)
+        queued.remote_upload_until = backups.now() + timedelta(hours=3)
+
+    assert backups._next_upload(engine) is None
+    monkeypatch.setattr(backups, "REMOTE_POLL_INTERVAL", 0.01)
+
+    async def scenario() -> None:
+        uploading = asyncio.Event()
+
+        async def upload(*args: object) -> None:
+            uploading.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(backups, "_upload", upload)
+        path = db_path(app.state.settings.db_url)
+        worker = asyncio.create_task(backups.run_remote(engine, path, "test-secret"))
+        standby = None
+        try:
+            await asyncio.wait_for(uploading.wait(), timeout=3)
+            uploading.clear()
+            standby = asyncio.create_task(
+                backups.run_remote(engine, path, "test-secret")
+            )
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(uploading.wait(), timeout=0.1)
+            assert backups._next_upload(engine) is None
+        finally:
+            worker.cancel()
+            if standby is not None:
+                standby.cancel()
+                await asyncio.gather(standby, return_exceptions=True)
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
@@ -543,7 +819,11 @@ def test_remote_worker_retries_persisted_drive_id_and_prunes_in_chain_order(
     monkeypatch.setattr(backups, "_remote_process", process)
 
     async def wait_for(predicate: Callable[[], bool]) -> None:
-        worker = asyncio.create_task(backups.run_remote(engine, "test-secret"))
+        worker = asyncio.create_task(
+            backups.run_remote(
+                engine, db_path(app.state.settings.db_url), "test-secret"
+            )
+        )
         try:
             async with asyncio.timeout(3):
                 while not predicate():
@@ -780,7 +1060,11 @@ def test_local_retention_protects_claimed_incremental_during_full_upload(
             return b""
 
         monkeypatch.setattr(backups, "_remote_process", process)
-        worker = asyncio.create_task(backups.run_remote(engine, "test-secret"))
+        worker = asyncio.create_task(
+            backups.run_remote(
+                engine, db_path(app.state.settings.db_url), "test-secret"
+            )
+        )
         try:
             async with asyncio.timeout(3):
                 await base_started.wait()
@@ -804,6 +1088,10 @@ def test_local_retention_protects_claimed_incremental_during_full_upload(
             await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(scenario())
+    if cancel:
+        assert backups._next_upload(engine) == (1, CHILD, len(SOURCE))
+        assert backups._maintenance(engine, current, False) == []
+        return
     assert backups._maintenance(engine, current, False) == [(1, CHILD)]
     backups._finish_prune(engine, CHILD)
     assert backups._maintenance(engine, current, False) == [(1, ARCHIVE)]
@@ -921,7 +1209,11 @@ def test_drive_reauthorization_requeues_an_exhausted_backup(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
 
     async def run_until(status: str) -> None:
-        worker = asyncio.create_task(backups.run_remote(engine, "test-secret"))
+        worker = asyncio.create_task(
+            backups.run_remote(
+                engine, db_path(app.state.settings.db_url), "test-secret"
+            )
+        )
         try:
             async with asyncio.timeout(3):
                 while True:

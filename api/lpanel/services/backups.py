@@ -56,12 +56,13 @@ MAX_POINTS_PER_FULL = 7
 MAX_FULL_AGE = timedelta(days=28)
 POLL_INTERVAL = 30.0
 REMOTE_POLL_INTERVAL = 2.0
+REMOTE_UPLOAD_SLOTS = 2
 REMOTE_TIMEOUT = 15 * 60.0
 REMOTE_CONTROL_TIMEOUT = 60.0
 FTP_TRANSFER_BYTES_PER_SECOND = 4 * 1024**2
 MAX_ARCHIVE_BYTES = 10 * 1024**3
 REMOTE_UPLOAD_RETRIES = (15, 60)
-# Give queued uploads a bounded retention grace period before they are claimed.
+# Give an archive that has already been attempted time for retries.
 REMOTE_ATTEMPT_WINDOW = timedelta(
     seconds=2 * (REMOTE_TIMEOUT + REMOTE_CONTROL_TIMEOUT) + REMOTE_POLL_INTERVAL
 )
@@ -294,12 +295,30 @@ def queue_backup(
     if archives:
         newest, job = archives[0]
         protected = {newest.id, newest.base_archive}
-        over_budget = sum(archive_storage(row, job) for row, job in archives) > (
-            archive_budget(job, budget)
-        )
-        if any(row.removing for row, _ in archives) or (
-            (len(archives) > keep or over_budget)
-            and any(row.id not in protected for row, _ in archives)
+        effective_budget = archive_budget(job, budget)
+        offsite = {
+            archive_id
+            for row, job in archives
+            if _pending_offsite(row, job)
+            for archive_id in (row.id, row.base_archive)
+        }
+        sizes = {row.id: archive_storage(row, job) for row, job in archives}
+        local = sizes.keys() - offsite
+        used = sum(sizes.values())
+        over_budget = used > effective_budget
+        # Pending copies can exceed the ordinary retention count. The agent
+        # still enforces its filesystem limit, and maintenance enforces the
+        # account's configured byte cap.
+        if (
+            any(row.removing for row, _ in archives)
+            or (used > budget and bool(sizes.keys() - protected))
+            or (
+                (
+                    len(local) > keep
+                    or sum(sizes[item] for item in local) > effective_budget
+                )
+                and bool(local - protected)
+            )
         ):
             raise BackupConflict(
                 "Backup retention is removing older archives. Try again shortly."
@@ -917,10 +936,19 @@ def _eligible_uploads(current: datetime) -> Select[tuple[AccountBackup]]:
     )
 
 
-def _next_upload(engine: Engine) -> tuple[int, str, int] | None:
+def _next_upload(
+    engine: Engine, after_account: int = 0, active_accounts: tuple[int, ...] = ()
+) -> tuple[int, str, int] | None:
     with Session(engine) as db:
         row = db.scalars(
-            _eligible_uploads(now()).order_by(AccountBackup.job_id).limit(1)
+            _eligible_uploads(now())
+            .where(AccountBackup.account_id.not_in(active_accounts))
+            .order_by(
+                AccountBackup.account_id <= after_account,
+                AccountBackup.account_id,
+                AccountBackup.job_id,
+            )
+            .limit(1)
         ).first()
         if row is not None and row.size_bytes is not None:
             return row.account_id, row.id, row.size_bytes
@@ -928,8 +956,8 @@ def _next_upload(engine: Engine) -> tuple[int, str, int] | None:
 
 
 def _claim_upload(
-    engine: Engine, target: RemoteConfiguration | None, archive_id: str, timeout: float
-) -> datetime | None:
+    engine: Engine, target: RemoteConfiguration | None, archive_id: str, until: datetime
+) -> bool:
     with Session(engine) as db, write_transaction(db):
         _require_remote_target(db, target)
         current = now()
@@ -937,11 +965,9 @@ def _claim_upload(
             _eligible_uploads(current).where(AccountBackup.id == archive_id)
         )
         if archive is None:
-            return None
-        # Both the attempt and subprocesses are bounded. Leave time for disposal
-        # and SQLite writes before retention can reclaim an abandoned claim.
-        archive.remote_upload_until = current + timedelta(seconds=timeout + 60)
-        return archive.remote_upload_until
+            return False
+        archive.remote_upload_until = until
+        return True
 
 
 def _release_upload(engine: Engine, archive_id: str, until: datetime) -> None:
@@ -952,6 +978,16 @@ def _release_upload(engine: Engine, archive_id: str, until: datetime) -> None:
                 AccountBackup.id == archive_id,
                 AccountBackup.remote_upload_until == until,
             )
+            .values(remote_upload_until=None)
+        )
+
+
+def _recover_uploads(engine: Engine) -> None:
+    # The worker holds the process lock, so every existing claim is abandoned.
+    with Session(engine) as db, write_transaction(db):
+        db.execute(
+            update(AccountBackup)
+            .where(AccountBackup.remote_upload_until.is_not(None))
             .values(remote_upload_until=None)
         )
 
@@ -995,6 +1031,8 @@ def _finish_upload(
             _set_drive_authorization_failed(db, authorization_failed)
         row = db.get(AccountBackup, archive_id)
         if row is not None and row.remote_status == "pending":
+            if status != "disabled":
+                row.remote_attempted = True
             if (
                 retry
                 and status == "failed"
@@ -1185,25 +1223,35 @@ async def _attempt_upload(
     managed: backup_targets.ManagedConfig | None,
     item: tuple[int, str, int],
 ) -> None:
-    account_id, archive_id, _ = item
-    # An incremental can require two complete uploads and two Drive allocations.
+    account_id, archive_id, size = item
+    # Reserve enough time for a full base and the archive, including cleanup.
     transfer = (
         _remote_transfer_timeout(target.config, MAX_ARCHIVE_BYTES) if target else 0
     )
-    timeout = 2 * (transfer + REMOTE_CONTROL_TIMEOUT)
-    deadline = asyncio.get_running_loop().time() + timeout
-    until = await run_db_operation(_claim_upload, engine, target, archive_id, timeout)
-    if until is None:
-        return
+    until = now() + timedelta(seconds=2 * (transfer + REMOTE_CONTROL_TIMEOUT) + 120)
+    # A cancelled DB await can still commit. Compute the claim value before
+    # entering the cleanup scope so it can be released even in that case.
     try:
+        if not await run_db_operation(_claim_upload, engine, target, archive_id, until):
+            return
         status: RemoteStatus = "disabled"
         authorization_failed = False
         try:
-            async with asyncio.timeout_at(deadline):
-                if target is not None:
-                    base = await run_db_operation(
-                        _read_upload_base, engine, account_id, archive_id
+            if target is not None:
+                base = await run_db_operation(
+                    _read_upload_base, engine, account_id, archive_id
+                )
+                control = (
+                    REMOTE_CONTROL_TIMEOUT
+                    if isinstance(managed, backup_targets.DriveConfig)
+                    else 0.0
+                )
+                timeout = _remote_transfer_timeout(target.config, size) + control
+                if base is not None:
+                    timeout += (
+                        _remote_transfer_timeout(target.config, base[2]) + control
                     )
+                async with asyncio.timeout(timeout):
                     if managed is not None:
                         if base is not None:
                             await _upload_managed(engine, target, managed, base)
@@ -1233,27 +1281,78 @@ async def _attempt_upload(
         await run_db_operation(_release_upload, engine, archive_id, until)
 
 
-async def run_remote(engine: Engine, secret: str) -> None:
+def _managed_target(
+    target: RemoteConfiguration | None,
+) -> backup_targets.ManagedConfig | None:
+    config = target.config if target is not None else None
+    return (
+        config
+        if isinstance(config, (backup_targets.FtpConfig, backup_targets.DriveConfig))
+        else None
+    )
+
+
+async def _run_upload(engine: Engine, secret: str, item: tuple[int, str, int]) -> None:
+    try:
+        target = await run_db_operation(_read_remote_config, engine, secret)
+        await _attempt_upload(engine, target, _managed_target(target), item)
+    except RemoteTargetChanged:
+        pass
+    except BackupConflict:
+        logger.warning("Remote backup configuration could not be read.")
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+    except SQLAlchemyError as error:
+        logger.warning(
+            "Remote backup queue could not access SQLite (%s)", type(error).__name__
+        )
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def _run_uploads(engine: Engine, secret: str) -> None:
+    active: dict[int, asyncio.Task[None]] = {}
+    after_account = 0
+    async with asyncio.TaskGroup() as transfers:
+        while True:
+            active = {
+                account: task for account, task in active.items() if not task.done()
+            }
+            if len(active) < REMOTE_UPLOAD_SLOTS:
+                try:
+                    item = await run_db_operation(
+                        _next_upload, engine, after_account, tuple(active)
+                    )
+                except SQLAlchemyError as error:
+                    logger.warning(
+                        "Remote backup queue could not access SQLite (%s)",
+                        type(error).__name__,
+                    )
+                else:
+                    if item is not None:
+                        after_account = item[0]
+                        active[after_account] = transfers.create_task(
+                            _run_upload(engine, secret, item)
+                        )
+                        continue
+            if active:
+                await asyncio.wait(
+                    active.values(),
+                    timeout=REMOTE_POLL_INTERVAL,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            else:
+                await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def _run_remote_pruning(engine: Engine, secret: str) -> None:
     while True:
         try:
-            item = await run_db_operation(_next_upload, engine)
             target = await run_db_operation(_read_remote_config, engine, secret)
-            config = target.config if target is not None else None
-            managed = (
-                config
-                if isinstance(
-                    config, (backup_targets.FtpConfig, backup_targets.DriveConfig)
-                )
-                else None
-            )
-            if item is not None:
-                await _attempt_upload(engine, target, managed, item)
-            pruned = (
+            managed = _managed_target(target)
+            if (
                 target is not None
                 and managed is not None
                 and await _prune_remote(engine, target, managed)
-            )
-            if item is not None or pruned:
+            ):
                 continue
         except RemoteTargetChanged:
             continue
@@ -1263,6 +1362,45 @@ async def run_remote(engine: Engine, secret: str) -> None:
             logger.warning(
                 "Remote backup queue could not access SQLite (%s)", type(error).__name__
             )
+        await asyncio.sleep(REMOTE_POLL_INTERVAL)
+
+
+async def run_remote(engine: Engine, path: Path, secret: str) -> None:
+    path = path.resolve()
+    lock_path = path.with_name(f"{path.name}.backup-remote")
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            logger.error(
+                "Remote backup worker could not open its lock (%s)",
+                type(error).__name__,
+            )
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                logger.error(
+                    "Remote backup worker could not acquire its lock (%s)",
+                    type(error).__name__,
+                )
+            else:
+                try:
+                    await run_db_operation(_recover_uploads, engine)
+                except SQLAlchemyError as error:
+                    logger.warning(
+                        "Remote backup claims could not be recovered (%s)",
+                        type(error).__name__,
+                    )
+                else:
+                    async with asyncio.TaskGroup() as workers:
+                        workers.create_task(_run_uploads(engine, secret))
+                        workers.create_task(_run_remote_pruning(engine, secret))
+                    return
+            finally:
+                os.close(fd)
         await asyncio.sleep(REMOTE_POLL_INTERVAL)
 
 
@@ -1288,25 +1426,31 @@ async def recover(
     return await run_job(engine, agent, path, secret, licensing, job)
 
 
+def _pending_offsite(backup: AccountBackup, job: Job) -> bool:
+    return backup.remote_status == "pending" and job.status == "ok"
+
+
 def _prunable(
-    rows: list[tuple[AccountBackup, Job]], keep: int, budget: int, current: datetime
+    rows: list[tuple[AccountBackup, Job]],
+    keep: int,
+    budget: int,
+    current: datetime,
+    remote_enabled: bool,
 ) -> Iterator[AccountBackup]:
     by_id = {backup.id: (backup, job) for backup, job in rows}
-    retained: set[str] = set()
-    used = 0
-    over_limit = False
+    chains: dict[str, set[str]] = {}
+    candidates: set[str] = set()
+    first_attempts: list[str] = []
+    retries: list[str] = []
     for backup, job in rows:
         if backup.removing:
-            yield backup
+            candidates.add(backup.id)
             continue
         if backup.size_bytes is None:
             if job.created_at < current - timedelta(days=1):
-                yield backup
+                candidates.add(backup.id)
             continue
-        if backup.id in retained:
-            continue
-
-        needed = {backup.id}
+        chain = {backup.id}
         if backup.base_archive is not None:
             base = by_id.get(backup.base_archive)
             if (
@@ -1315,19 +1459,70 @@ def _prunable(
                 or base[0].removing
                 or base[0].base_archive is not None
             ):
-                yield backup
-                continue
-            needed.add(backup.base_archive)
-        needed.difference_update(retained)
-        size = sum(archive_storage(*by_id[archive_id]) for archive_id in needed)
-        if not retained:
-            budget = archive_budget(job, budget)
-        elif over_limit or len(retained) + len(needed) > keep or used + size > budget:
-            over_limit = True
-            yield backup
+                candidates.add(backup.id)
+            else:
+                chain.add(backup.base_archive)
+        chains[backup.id] = chain
+        if _pending_offsite(backup, job):
+            if not backup.remote_attempted:
+                first_attempts.append(backup.id)
+            elif remote_enabled and current < (
+                (backup.remote_retry_at or job.finished_at or job.created_at)
+                + REMOTE_ATTEMPT_WINDOW
+            ):
+                retries.append(backup.id)
+
+    retained: set[str] = set()
+    sizes = {
+        backup.id: archive_storage(backup, job)
+        for backup, job in rows
+        if backup.id in chains
+    }
+    used = 0
+    local_budget = budget
+
+    # Preserve the latest usable local recovery point and its full base.
+    for backup, job in rows:
+        if backup.id in chains and backup.id not in candidates:
+            retained.update(chains[backup.id])
+            used = sum(sizes[archive_id] for archive_id in retained)
+            local_budget = archive_budget(job, budget)
+            break
+
+    # Reserve first attempts and their bases under the configured byte cap.
+    # Retries also get a grace period within the ordinary storage budget.
+    offsite: set[str] = set()
+    for pending, limit in ((first_attempts, budget), (retries, local_budget)):
+        for archive_id in pending:
+            needed = chains[archive_id] - retained
+            size = sum(sizes[item] for item in needed)
+            if not needed or used + size <= limit:
+                retained.update(needed)
+                offsite.update(chains[archive_id])
+                used += size
+            else:
+                candidates.add(archive_id)
+
+    # Apply regular local retention to the remaining points, newest first.
+    over_limit = False
+    for archive_id, chain in chains.items():
+        if archive_id in retained or archive_id in candidates:
             continue
-        retained.update(needed)
-        used += size
+        needed = chain - retained
+        size = sum(sizes[item] for item in needed)
+        if (
+            over_limit
+            or len(retained) - len(offsite) + len(needed) > keep
+            or used + size > local_budget
+        ):
+            over_limit = True
+            candidates.add(archive_id)
+        else:
+            retained.update(needed)
+            used += size
+    for backup, _ in rows:
+        if backup.id in candidates and backup.id not in retained:
+            yield backup
 
 
 def _maintenance(
@@ -1386,22 +1581,8 @@ def _maintenance(
                     keep if keep is not None else DEFAULT_KEEP,
                     retention_budget(account, plan),
                     current,
+                    remote_enabled and not account.deletion_pending,
                 )
-                if remote_enabled and not account.deletion_pending:
-                    # Give queued uploads a chance to start before local pruning.
-                    protected = {
-                        backup.id
-                        for backup, job in rows
-                        if not backup.removing
-                        and backup.remote_status == "pending"
-                        and job.status == "ok"
-                        and current
-                        < (backup.remote_retry_at or job.finished_at or job.created_at)
-                        + REMOTE_ATTEMPT_WINDOW
-                    }
-                    candidates = (
-                        backup for backup in candidates if backup.id not in protected
-                    )
             # A failed or interrupted physical deletion leaves its row in
             # place. Retry children before ever marking their full base.
             bases = {backup.base_archive for backup, _ in rows}
@@ -1448,6 +1629,28 @@ def _finish_prune(engine: Engine, archive_id: str) -> None:
     with Session(engine) as db, write_transaction(db):
         backup = db.get(AccountBackup, archive_id)
         if backup is not None and backup.removing:
+            job = db.get(Job, backup.job_id)
+            if job is not None and _pending_offsite(backup, job):
+                reason = (
+                    "account_deleted"
+                    if db.get(Account, backup.account_id) is None
+                    else "local_retention"
+                )
+                job.result = {
+                    **(job.result if isinstance(job.result, dict) else {}),
+                    "remote_status": "failed",
+                    "remote_error": reason,
+                }
+                audit(
+                    db,
+                    "backup.remote.missed",
+                    f"account:{backup.account_id}",
+                    details={
+                        "archive": archive_id,
+                        "reason": reason,
+                        "attempted": backup.remote_attempted,
+                    },
+                )
             db.delete(backup)
             audit(
                 db,

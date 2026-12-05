@@ -154,7 +154,9 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     assert saved_databases[1]["restore_unsupported_reason"] == dump_warning
 
     async def upload_pending(archive_id: str) -> None:
-        worker = asyncio.create_task(backups.run_remote(engine, SECRET))
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
         try:
             async with asyncio.timeout(3):
                 while True:
@@ -518,6 +520,8 @@ def test_slow_remote_upload_does_not_delay_another_accounts_local_backup(
             size: int,
         ) -> None:
             assert worker_engine is engine
+            if account_id == 2:
+                return
             assert (selected.config, account_id, archive, size) == (
                 target,
                 1,
@@ -528,7 +532,9 @@ def test_slow_remote_upload_does_not_delay_another_accounts_local_backup(
             await asyncio.Event().wait()
 
         monkeypatch.setattr(backups, "_upload", slow_upload)
-        worker = asyncio.create_task(backups.run_remote(engine, SECRET))
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
             job = jobs.claim_next_job(engine, include_kind=backups.KIND)
@@ -849,7 +855,9 @@ def test_remote_incremental_requires_an_identical_full_on_the_current_s3_target(
     monkeypatch.setattr(backups, "_upload", upload)
 
     async def scenario() -> None:
-        worker = asyncio.create_task(backups.run_remote(engine, SECRET))
+        worker = asyncio.create_task(
+            backups.run_remote(engine, db_path(app.state.settings.db_url), SECRET)
+        )
         try:
             async with asyncio.timeout(3):
                 while True:
