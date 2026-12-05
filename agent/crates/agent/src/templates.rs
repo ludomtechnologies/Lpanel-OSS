@@ -56,12 +56,14 @@ pub(crate) fn vhost_owned_by(header: &[u8], user: &str) -> bool {
 
 const NGINX_SITE: &str = include_str!("../templates/nginx-site.conf.j2");
 const NGINX_SUSPENDED: &str = include_str!("../templates/nginx-suspended.conf.j2");
+const NGINX_BANDWIDTH: &str = include_str!("../templates/nginx-bandwidth.conf.j2");
 const PHP_POOL: &str = include_str!("../templates/php-pool.conf.j2");
 static TEMPLATES: LazyLock<Result<Environment<'static>, minijinja::Error>> = LazyLock::new(|| {
     let mut env = Environment::empty();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
     env.set_trim_blocks(true);
     env.set_keep_trailing_newline(true);
+    env.add_template("bandwidth", NGINX_BANDWIDTH)?;
     env.add_template("site", NGINX_SITE)?;
     env.add_template("suspended", NGINX_SUSPENDED)?;
     env.add_template("pool", PHP_POOL)?;

@@ -1,25 +1,3 @@
-{% macro dedicated_host_guard(names) %}
-    if ($http_host = "") { return 421; }
-    if ($host !~* "^(?:{{ names }})$") { return 421; }
-{%- endmacro %}
-{% macro bandwidth_limits() %}
-    limit_rate $lpanel_bandwidth_rate;
-    limit_rate_after 1m;
-    fastcgi_ignore_headers X-Accel-Limit-Rate;
-    proxy_ignore_headers X-Accel-Limit-Rate;
-    set $lpanel_bandwidth_rate 0;
-    set $lpanel_bandwidth_file "";
-    if ($uri !~ "^/[.]well-known/acme-challenge/") {
-        set $lpanel_bandwidth_file {{ bandwidth_marker }};
-    }
-    if (-f $lpanel_bandwidth_file) {
-        set $lpanel_log_bandwidth 0;
-        return 503 "Monthly bandwidth quota reached.\n";
-    }
-    if (-f {{ bandwidth_rate_marker }}) {
-        set $lpanel_bandwidth_rate 256k;
-    }
-{%- endmacro -%}
 # managed-by: lpanel
 # lpanel-account: {{ user }}
 {% if waf_policy %}
@@ -115,7 +93,8 @@ server {
     set $lpanel_log_bandwidth 1;
 {% endif %}
 {% if dedicated_hosts %}
-{{ dedicated_host_guard(dedicated_hosts) }}
+    if ($http_host = "") { return 421; }
+    if ($host !~* "^(?:{{ dedicated_hosts }})$") { return 421; }
 {% endif %}
 {% if wordpress_gate %}
     # The inherited file descriptor identifies workers that loaded this gate.
@@ -143,7 +122,7 @@ server {
     include {{ waf_include }};
 {% endif %}
 {% if bandwidth_marker and not suspended %}
-{{ bandwidth_limits() }}
+{% include "bandwidth" %}
 {% endif %}
 {% if tools %}
 {% if tools.protection %}
@@ -303,10 +282,11 @@ server {
     set $lpanel_log_bandwidth 1;
 {% endif %}
 {% if dedicated_pointers %}
-{{ dedicated_host_guard(dedicated_pointers) }}
+    if ($http_host = "") { return 421; }
+    if ($host !~* "^(?:{{ dedicated_pointers }})$") { return 421; }
 {% endif %}
 {% if bandwidth_marker and not suspended %}
-{{ bandwidth_limits() }}
+{% include "bandwidth" %}
 {% endif %}
 
     location ^~ /.well-known/acme-challenge/ {

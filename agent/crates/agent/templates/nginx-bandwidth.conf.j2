@@ -1,0 +1,16 @@
+    limit_rate $lpanel_bandwidth_rate;
+    limit_rate_after 1m;
+    fastcgi_ignore_headers X-Accel-Limit-Rate;
+    proxy_ignore_headers X-Accel-Limit-Rate;
+    set $lpanel_bandwidth_rate 0;
+    set $lpanel_bandwidth_file "";
+    if ($uri !~ "^/[.]well-known/acme-challenge/") {
+        set $lpanel_bandwidth_file {{ bandwidth_marker }};
+    }
+    if (-f $lpanel_bandwidth_file) {
+        set $lpanel_log_bandwidth 0;
+        return 503 "Monthly bandwidth quota reached.\n";
+    }
+    if (-f {{ bandwidth_rate_marker }}) {
+        set $lpanel_bandwidth_rate 256k;
+    }
