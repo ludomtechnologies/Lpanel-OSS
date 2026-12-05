@@ -4,6 +4,7 @@ import { createPinia } from 'pinia'
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 
+import '../src/shared/views/DnsDetails.vue' // Load the lazy view before starting timed renderer assertions.
 import DnsView from '../src/shared/views/DnsView.vue'
 import { createPanelApi, panelApiKey, type PanelRole } from '../src/shared/api/panel'
 import type { components } from '../src/shared/api/schema'
@@ -102,6 +103,7 @@ test('an administrator sees verified records and can change the new-zone templat
     if (path === `/api/admin/dns/zones/${domain}`) {
       return Response.json({
         ...detail, status: 'failed', published: { serial: 42, nameservers: servers, records: [record] },
+        replicas: [{ nameserver: servers[1], serial: 41, status: 'stale', error: 'The joined node reported an authority or generation conflict.' }],
       })
     }
     expect(path).toBe('/api/admin/dns/template')
@@ -116,6 +118,9 @@ test('an administrator sees verified records and can change the new-zone templat
   root.button(domain).click()
   await vi.waitFor(() => expect(root.content).toContain('Last verified records'))
   expect(root.content).toContain('42')
+  expect(root.content).toContain('41')
+  expect(root.content).toContain('Stale')
+  expect(root.content).toContain('The joined node reported an authority or generation conflict.')
   expect(root.findAll('form')).toHaveLength(0)
 
   root.button('Default zone template').click()

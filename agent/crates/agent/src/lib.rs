@@ -12,6 +12,7 @@ pub use database::cleanup_backup_database_staging;
 pub use database::{
     cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
+pub use dns::replica::DnsReplicaService;
 pub mod files;
 mod firewall;
 pub mod fs_root;

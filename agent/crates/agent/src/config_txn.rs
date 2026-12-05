@@ -733,6 +733,7 @@ impl Journal {
                             || appinstall::is_install_manifest(file.path())
                             || file.path() == Path::new(crate::php_versions::DEFAULT_PATH)
                             || crate::cron::is_schedule_state(file.path())
+                            || crate::dns::replica::is_fence(file.path())
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
@@ -1610,6 +1611,7 @@ impl ConfigTxn {
                     if file.content.is_some()
                         && (appinstall::is_install_manifest(&file.path)
                             || crate::cron::is_schedule_state(&file.path)
+                            || crate::dns::replica::is_fence(&file.path)
                             || file.path == Path::new(crate::php_versions::DEFAULT_PATH))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
@@ -2015,7 +2017,21 @@ impl ConfigTxn {
                 })
                 .await??;
             }
+            let replica_reload = reloads.iter().any(|reload| {
+                crate::dns::reload_domain(&reload.command).is_some_and(|(_, mode)| {
+                    matches!(
+                        mode,
+                        crate::dns::ReloadMode::Replica | crate::dns::ReloadMode::ReplicaOffline
+                    )
+                })
+            });
             for command in validators {
+                if replica_reload && crate::dns::is_validator(command) {
+                    // PowerDNS validates RRSIGs only after seeing PRESIGNED.
+                    // The replica reload sets metadata and validates inside the
+                    // journaled apply, before rediscovering the zone registry.
+                    continue;
+                }
                 if nginx_generation.is_some() && command.program == "/usr/sbin/nginx" {
                     prepare_nginx_probe_directory(&fs)?;
                 }
@@ -2166,8 +2182,23 @@ impl ConfigTxn {
                 if command.systemctl_args().is_none()
                     || remaining.args[1..].iter().any(|arg| arg != "--")
                 {
-                    if let Some((domain, dnssec)) = crate::dns::reload_domain(&remaining) {
-                        crate::dns::reload(&fs, &apply_runner, &domain, dnssec, deadline).await?;
+                    if let Some((domain, mode)) = crate::dns::reload_domain(&remaining) {
+                        let dns_runner: &dyn CommandRunner = if matches!(
+                            mode,
+                            crate::dns::ReloadMode::Replica
+                                | crate::dns::ReloadMode::ReplicaOffline
+                        ) {
+                            // Replica metadata can change before the first
+                            // control command, so a failed validator needs replay.
+                            attempted
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(command.clone());
+                            runner
+                        } else {
+                            &apply_runner
+                        };
+                        crate::dns::reload(&fs, dns_runner, &domain, mode, deadline).await?;
                     } else {
                         run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
                     }

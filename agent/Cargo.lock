@@ -1228,6 +1228,8 @@ dependencies = [
  "axum",
  "hyper",
  "hyper-util",
+ "lpanel-agent",
+ "lpanel-proto",
  "rcgen",
  "rustls",
  "serde",

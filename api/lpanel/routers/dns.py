@@ -25,6 +25,7 @@ from lpanel.routers.dependencies import (
 )
 from lpanel.services import dns
 from lpanel.services.client_budgets import RateLimited
+from lpanel.services.dns_cluster import ClusterConfiguration
 from lpanel.site_names import domain_key
 
 admin_router = APIRouter(prefix="/dns")
@@ -41,7 +42,7 @@ class DnsZonePage(BaseModel):
 def dns_errors() -> Iterator[None]:
     try:
         yield
-    except dns.DnsUnavailable as error:
+    except (dns.DnsUnavailable, ClusterConfiguration) as error:
         raise HTTPException(503, str(error)) from None
     except dns.ZoneMissing as error:
         raise HTTPException(404, str(error)) from None

@@ -3479,6 +3479,8 @@ export interface components {
             record_limit?: number;
             /** Records */
             records: components["schemas"]["DnsRecord"][];
+            /** Replicas */
+            replicas?: components["schemas"]["ReplicaView"][];
             /** Revision */
             revision: number;
             /**
@@ -4874,6 +4876,20 @@ export interface components {
             available: boolean;
             /** Enabled */
             enabled: boolean;
+        };
+        /** ReplicaView */
+        ReplicaView: {
+            /** Error */
+            error?: string | null;
+            /** Nameserver */
+            nameserver: string;
+            /** Serial */
+            serial: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "joining" | "serving" | "stale" | "draining" | "withdrawn";
         };
         /** RestoreInput */
         RestoreInput: {

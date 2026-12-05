@@ -4,7 +4,10 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     pin::Pin,
     process::Output,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use nix::unistd::{Gid, chown};
@@ -17,7 +20,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     command::test_support::FakeRunner,
-    config_txn::recover,
+    config_txn::{ConfigGuard, recover},
     dns::{
         expected_serial,
         tests::{
@@ -180,6 +183,10 @@ fn signed_answers(serial: u32, keys: &[Key]) -> [io::Result<Output>; 3] {
         .map(|response| result(&response, 0))
 }
 
+pub(in crate::dns) fn replica_signed_responses(serial: u32, validity: (u32, u32)) -> [String; 3] {
+    signed_responses(serial, &[key(KSK, 1), key(ZSK, 2), key(ZSK, 3)], validity)
+}
+
 fn corrupt_signature(response: &str) -> String {
     // Change only the last nibble of the last RRSIG. Leave its tag and size intact.
     let response = response.trim_end();
@@ -205,16 +212,41 @@ fn verifies_each_rrset_and_rejects_corrupt_stale_or_future_signatures() {
         .into_iter()
         .enumerate()
     {
-        let verify = |response| rrsets::verify(response, DOMAIN, &keys, probe, 42, now).is_some();
+        let verify =
+            |response, time| rrsets::verify(response, DOMAIN, &keys, probe, 42, time).is_some();
         let corrupt = corrupt_signature(&valid[index]);
-        assert!(verify(&valid[index]), "valid {}", probe.query());
-        assert!(!verify(&corrupt), "corrupt {}", probe.query());
-        assert!(!verify(&expired[index]), "expired {}", probe.query());
-        assert!(!verify(&future[index]), "future {}", probe.query());
+        assert!(verify(&valid[index], Some(now)), "valid {}", probe.query());
+        assert!(!verify(&corrupt, Some(now)), "corrupt {}", probe.query());
+        assert!(
+            !verify(&expired[index], Some(now)),
+            "expired {}",
+            probe.query()
+        );
+        assert!(
+            !verify(&future[index], Some(now)),
+            "future {}",
+            probe.query()
+        );
+        assert!(verify(&expired[index], None), "restored {}", probe.query());
+        assert!(
+            !verify(&corrupt, None),
+            "corrupt restoration {}",
+            probe.query()
+        );
     }
     let soa_with_changed_retry = valid[1].replacen("00000258", "00000259", 1);
     assert_ne!(soa_with_changed_retry, valid[1]);
-    assert!(rrsets::verify(&soa_with_changed_retry, DOMAIN, &keys, Probe::Soa, 42, now).is_none());
+    assert!(
+        rrsets::verify(
+            &soa_with_changed_retry,
+            DOMAIN,
+            &keys,
+            Probe::Soa,
+            42,
+            Some(now)
+        )
+        .is_none()
+    );
 
     let next_name_with_changed_case = valid[2].replacen("03575757", "03775757", 1);
     assert_ne!(next_name_with_changed_case, valid[2]);
@@ -225,12 +257,22 @@ fn verifies_each_rrset_and_rejects_corrupt_stale_or_future_signatures() {
             &keys,
             Probe::Denial,
             42,
-            now
+            Some(now)
         )
         .is_none()
     );
     let denial_in_answer = valid[2].replace(AUTHORITY, ANSWER);
-    assert!(rrsets::verify(&denial_in_answer, DOMAIN, &keys, Probe::Denial, 42, now).is_none());
+    assert!(
+        rrsets::verify(
+            &denial_in_answer,
+            DOMAIN,
+            &keys,
+            Probe::Denial,
+            42,
+            Some(now)
+        )
+        .is_none()
+    );
 }
 
 fn apply_answers(serial: u32) -> [io::Result<Output>; 5] {
@@ -252,6 +294,7 @@ fn prepare_storage(fs_root: &FsRoot) {
     db.execute_batch(
         "CREATE TABLE cryptokeys (id INTEGER PRIMARY KEY, domain VARCHAR(255) COLLATE NOCASE,
            flags INTEGER NOT NULL, active BOOL, published BOOL DEFAULT 1, content TEXT);
+         CREATE TABLE domainmetadata (domain TEXT, kind TEXT, content TEXT);
          INSERT INTO cryptokeys (domain, flags, active, content) VALUES ('unrelated.example', 257, 1, 'other');",
     ).unwrap();
     if agent_owner().gid != service_gid() {
@@ -287,25 +330,47 @@ fn deadline() -> Instant {
 #[tokio::test]
 async fn signs_rolls_over_the_zsk_and_waits_for_ds_withdrawal() {
     let (_root, ops, runner) = fixture(
-        [result("PONG", 0), generated(KSK, 1), generated(ZSK, 2)]
-            .into_iter()
-            .chain(apply_answers(1))
-            .chain(signed_answers(1, &[key(KSK, 1), key(ZSK, 2)]))
-            .chain([result("PONG", 0), generated(ZSK, 3)])
-            .chain(apply_answers(2))
-            .chain(signed_answers(2, &[key(KSK, 1), key(ZSK, 2), key(ZSK, 3)]))
-            .chain([result("PONG", 0)])
-            .chain(apply_answers(3))
-            .chain(signed_answers(3, &[key(KSK, 1), key(ZSK, 3)]))
-            .chain([result("PONG", 0), result("PONG", 0)])
-            .chain(apply_answers(3))
-            .chain(signed_answers(3, &[key(KSK, 1), key(ZSK, 3)]))
-            .chain([result("PONG", 0)])
-            .chain(apply_answers(4))
-            .chain([unsigned_dnskey_answer(4)]),
+        [
+            result("PONG", 0),
+            result("PONG", 0),
+            generated(KSK, 1),
+            generated(ZSK, 2),
+        ]
+        .into_iter()
+        .chain(apply_answers(1))
+        .chain(signed_answers(1, &[key(KSK, 1), key(ZSK, 2)]))
+        .chain([result("PONG", 0), generated(ZSK, 3)])
+        .chain(apply_answers(2))
+        .chain(signed_answers(2, &[key(KSK, 1), key(ZSK, 2), key(ZSK, 3)]))
+        .chain((0..3).flat_map(|_| {
+            [result("PONG", 0)]
+                .into_iter()
+                .chain(apply_answers(2))
+                .chain(signed_answers(2, &[key(KSK, 1), key(ZSK, 2), key(ZSK, 3)]))
+        }))
+        .chain([result("PONG", 0)])
+        .chain(apply_answers(3))
+        .chain(signed_answers(3, &[key(KSK, 1), key(ZSK, 3)]))
+        .chain([result("PONG", 0), result("PONG", 0)])
+        .chain(apply_answers(3))
+        .chain(signed_answers(3, &[key(KSK, 1), key(ZSK, 3)]))
+        .chain([result("PONG", 0)])
+        .chain(apply_answers(4))
+        .chain([unsigned_dnskey_answer(4)]),
     );
     prepare_storage(&ops.fs);
     let mut request = params(records("192.0.2.10"));
+    request.insert(
+        "dnssec".into(),
+        json!({"action": "complete_rollover", "rollover_id": "0".repeat(64)}),
+    );
+    assert!(
+        apply_zone(&ops, &request, deadline())
+            .await
+            .unwrap_err()
+            .message
+            .contains("missing DNSSEC signing state")
+    );
     request.insert("dnssec".into(), json!({"action":"enable"}));
 
     let enabled = apply_zone(&ops, &request, deadline()).await.unwrap();
@@ -333,10 +398,35 @@ async fn signs_rolls_over_the_zsk_and_waits_for_ds_withdrawal() {
     assert_eq!(overlap["dnssec"]["ds"], enabled["dnssec"]["ds"]);
     assert_eq!(key_count(&ops.fs, DOMAIN), 3);
 
+    let completion = json!({
+        "action": "complete_rollover",
+        "rollover_id": overlap["dnssec"]["rollover_id"].as_str().unwrap(),
+    });
+    request.insert("dnssec".into(), completion.clone());
+    assert_eq!(
+        apply_zone(&ops, &request, deadline()).await.unwrap(),
+        overlap
+    );
+
     make_rollover_due(&ops.fs);
+    for action in [
+        json!({"action": "enable"}),
+        json!({"action": "complete_rollover", "rollover_id": "0".repeat(64)}),
+    ] {
+        request.insert("dnssec".into(), action);
+        let still_dual = apply_zone(&ops, &request, deadline()).await.unwrap();
+        assert_eq!(still_dual["serial"], 2);
+        assert_eq!(
+            still_dual["dnssec"]["rollover_id"],
+            overlap["dnssec"]["rollover_id"]
+        );
+        assert_eq!(key_count(&ops.fs, DOMAIN), 3);
+    }
+    request.insert("dnssec".into(), completion);
     let rotated = apply_zone(&ops, &request, deadline()).await.unwrap();
     assert_eq!(rotated["serial"], 3);
     assert_eq!(rotated["dnssec"]["ds"], enabled["dnssec"]["ds"]);
+    assert!(rotated["dnssec"].get("rollover_id").is_none());
     assert!(
         rotated["dnssec"]["next_at"].as_u64().unwrap()
             > overlap["dnssec"]["next_at"].as_u64().unwrap()
@@ -417,6 +507,105 @@ async fn failed_live_verification_restores_the_zone_and_metadata() {
     assert!(ops.fs.journals().unwrap().is_empty());
 }
 
+struct ExportPermissionProbe {
+    fs: FsRoot,
+    previous: bool,
+    purges: AtomicUsize,
+    commands: FakeRunner,
+}
+
+impl CommandRunner for ExportPermissionProbe {
+    fn run<'a>(
+        &'a self,
+        command: &'a Command,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+        Box::pin(async move {
+            if command.args.first().is_some_and(|arg| arg == "purge") {
+                let rollback = self.purges.fetch_add(1, Ordering::Relaxed) == 1;
+                assert_eq!(
+                    export_allowed(&database(&self.fs)?, DOMAIN)?,
+                    self.previous == rollback
+                );
+            }
+            self.commands.run(command).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn failed_signed_apply_restores_the_previous_export_permission() {
+    for previous in [false, true] {
+        let (_root, ops, _) = fixture(
+            [result("PONG", 0), generated(KSK, 1), generated(ZSK, 2)]
+                .into_iter()
+                .chain(apply_answers(1))
+                .chain(signed_answers(1, &[key(KSK, 1), key(ZSK, 2)])),
+        );
+        prepare_storage(&ops.fs);
+        let mut request = params(records("192.0.2.10"));
+        request.insert("dnssec".into(), json!({"action":"enable"}));
+        apply_zone(&ops, &request, deadline()).await.unwrap();
+        {
+            let mut db = database(&ops.fs).unwrap();
+            let transaction = db.transaction().unwrap();
+            set_export_allowed(&transaction, DOMAIN, previous).unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO domainmetadata VALUES (?1, 'TSIG-ALLOW-AXFR', 'operator-key')",
+                    [DOMAIN],
+                )
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+
+        let runner = ExportPermissionProbe {
+            fs: ops.fs.clone(),
+            previous,
+            purges: AtomicUsize::new(0),
+            commands: FakeRunner::new(
+                apply_answers(99)
+                    .into_iter()
+                    .chain(apply_answers(1).into_iter().skip(1))
+                    .chain(signed_answers(1, &[key(KSK, 1), key(ZSK, 2)])),
+            ),
+        };
+        let deadline = deadline();
+        let guard = ConfigGuard::acquire(&ops.fs, &runner, deadline, &ops.recovery)
+            .await
+            .unwrap();
+        let signing = Change {
+            state: read_state(&ops.fs, DOMAIN).unwrap(),
+            changed: false,
+            export: !previous,
+        };
+        let (_, zone, _) =
+            lpanel_proto::validate::dns::params(&params(records("192.0.2.11"))).unwrap();
+        let txn = crate::dns::prepare(&ops.fs, DOMAIN, zone, service_gid(), Some(&signing))
+            .unwrap()
+            .unwrap();
+        assert!(
+            txn.apply_locked(&guard, &runner, deadline, &ops.recovery)
+                .await
+                .is_err()
+        );
+        assert_eq!(runner.purges.load(Ordering::Relaxed), 2);
+        assert_eq!(expected_serial(&ops.fs, DOMAIN).unwrap(), Some(1));
+        assert_eq!(key_count(&ops.fs, DOMAIN), 2);
+        let db = database(&ops.fs).unwrap();
+        assert_eq!(export_allowed(&db, DOMAIN).unwrap(), previous);
+        assert!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM domainmetadata
+             WHERE domain = ?1 AND kind = 'TSIG-ALLOW-AXFR' AND content = 'operator-key')",
+                [DOMAIN],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        assert!(ops.fs.journals().unwrap().is_empty());
+    }
+}
+
 fn leave_hot_journal(db_path: &Path) {
     let journal = db_path.with_file_name(format!("{DATABASE}-journal"));
     let mut connection = Connection::open(db_path).unwrap();
@@ -459,6 +648,10 @@ impl CommandRunner for RecoveryRunner {
                 // Observe the database as a daemon that cannot recover a hot
                 // journal. The root writer must already have reconciled it.
                 assert_eq!(read_only_key_count(&self.db_path, DOMAIN).unwrap(), 0);
+                let db =
+                    Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                assert!(!export_allowed(&db, DOMAIN).unwrap());
             }
             self.commands.run(command).await
         })
@@ -500,7 +693,7 @@ async fn startup_reconciles_hot_metadata_before_restarting_powerdns() {
         keys: vec![key(KSK, 1), key(ZSK, 2)],
         next_at: 1,
     };
-    sync_keys(&ops.fs, DOMAIN, Some(&candidate)).unwrap();
+    sync_keys(&ops.fs, DOMAIN, Some(&candidate), true).unwrap();
     let db_path = ops.fs.system_path(DIRECTORY).join(DATABASE);
     leave_hot_journal(&db_path);
     assert_eq!(

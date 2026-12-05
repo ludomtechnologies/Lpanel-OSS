@@ -40,8 +40,8 @@ pub(super) fn verify(
     keys: &[PublicKey],
     probe: Probe,
     serial: u32,
-    now: u32,
-) -> Option<()> {
+    current_time: Option<u32>,
+) -> Option<u32> {
     if !super::super::authoritative_noerror(response)
         || response.lines().any(|line| {
             line.strip_prefix(";; flags: ")
@@ -75,7 +75,7 @@ pub(super) fn verify(
                 .iter()
                 .all(|record| matches!(record.kind, SOA | NS))
             && soa_matches(&authority, serial))
-        .then_some(());
+        .then_some(u32::MAX);
     };
     match probe {
         Probe::Dnskey => {
@@ -90,7 +90,13 @@ pub(super) fn verify(
             {
                 return None;
             }
-            verify_rrset(&answer, &owner, DNSKEY, std::slice::from_ref(ksk), now)
+            verify_rrset(
+                &answer,
+                &owner,
+                DNSKEY,
+                std::slice::from_ref(ksk),
+                current_time,
+            )
         }
         Probe::Soa => {
             if !soa_matches(&answer, serial)
@@ -100,7 +106,7 @@ pub(super) fn verify(
             {
                 return None;
             }
-            verify_rrset(&answer, &owner, SOA, zsks, now)
+            verify_rrset(&answer, &owner, SOA, zsks, current_time)
         }
         Probe::Denial => {
             if !answer.is_empty()
@@ -115,8 +121,9 @@ pub(super) fn verify(
                 return None;
             };
             verify_denial(proof)?;
-            verify_rrset(&authority, &owner, SOA, zsks, now)?;
-            verify_rrset(&authority, &owner, NSEC, zsks, now)
+            let soa = verify_rrset(&authority, &owner, SOA, zsks, current_time)?;
+            let nsec = verify_rrset(&authority, &owner, NSEC, zsks, current_time)?;
+            Some(soa.min(nsec))
         }
     }
 }
@@ -221,8 +228,8 @@ fn verify_rrset(
     owner: &[u8],
     kind: u16,
     keys: &[PublicKey],
-    now: u32,
-) -> Option<()> {
+    current_time: Option<u32>,
+) -> Option<u32> {
     let covered = kind.to_be_bytes();
     let mut rrset: Vec<_> = records
         .iter()
@@ -246,6 +253,7 @@ fn verify_rrset(
         labels = rest.get(usize::from(*length)..)?;
         label_count += 1;
     }
+    let mut earliest = u32::MAX;
     for key in keys {
         let tag = key.tag.to_be_bytes();
         let signature = signatures
@@ -255,14 +263,18 @@ fn verify_rrset(
         let signer = wire_name(&mut rest)?;
         let ttl = u32::from_be_bytes(header[4..8].try_into().ok()?);
         let expires = u32::from_be_bytes(header[8..12].try_into().ok()?);
+        earliest = earliest.min(expires);
         let starts = u32::from_be_bytes(header[12..16].try_into().ok()?);
+        // DNSSEC timestamps use RFC 1982 serial arithmetic, including wraparound.
+        let duration = expires.wrapping_sub(starts);
         if header[2] != ALGORITHM
             || header[3] != label_count
             || !signer.eq_ignore_ascii_case(owner)
             || ttl > MAX_TTL
             || signature.ttl > ttl
             || rrset.iter().any(|record| record.ttl > ttl)
-            || !signature_current(now, starts, expires)
+            || duration >= (1 << 31)
+            || current_time.is_some_and(|now| now.wrapping_sub(starts) > duration)
         {
             return None;
         }
@@ -284,11 +296,5 @@ fn verify_rrset(
             .verify(&signed, rest)
             .ok()?;
     }
-    Some(())
-}
-
-fn signature_current(now: u32, starts: u32, expires: u32) -> bool {
-    // RFC 4034 uses RFC 1982 serial arithmetic for 32-bit DNSSEC timestamps.
-    let duration = expires.wrapping_sub(starts);
-    duration < (1 << 31) && now.wrapping_sub(starts) <= duration
+    Some(earliest)
 }

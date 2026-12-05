@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import PageHeader from '../../shared/components/PageHeader.vue'
-import MonitoringChart from '../../shared/components/MonitoringChart.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import Badge from '../../shared/components/StatusPill.vue'
 import UptimeReport from '../../shared/components/UptimeReport.vue'
@@ -21,8 +20,16 @@ const windows = [
   { value: '30d', label: 'Last 30 days' },
 ] as const
 const servers = useResource(api.monitoringServers, 'Could not load monitoring servers.', { keepDataOnError: true })
+const chart = shallowRef<typeof import('../../shared/components/MonitoringChart.vue')['default']>()
 const history = useResource(
-  (signal) => api.metricHistory(server.value, period.value, metric.value || undefined, signal),
+  async (signal) => {
+    const [view, data] = await Promise.all([
+      import('../../shared/components/MonitoringChart.vue'),
+      api.metricHistory(server.value, period.value, metric.value || undefined, signal),
+    ])
+    chart.value = view.default
+    return data
+  },
   'Could not load metrics.',
   { keepDataOnError: true },
 )
@@ -99,7 +106,7 @@ onScopeDispose(() => { globalThis.clearInterval(timer) })
               <dd>{{ gauge.value }}</dd>
             </div>
           </dl>
-          <MonitoringChart :history="history.data.value" />
+          <component :is="chart" :history="history.data.value" />
         </template>
       </ResourceState>
     </section>

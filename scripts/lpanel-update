@@ -554,6 +554,13 @@ if ! grep -Fxq '# lpanel-maintenance-switch-v1' "$activator" &&
   managed_pending=1
 fi
 
+if ! grep -Fxq '# lpanel-dns-cluster-v1' "$activator" &&
+   grep -Fxq '# lpanel-dns-cluster-v1' "$script_dir/lpanel-activate" 2>/dev/null; then
+  activator="$script_dir/lpanel-activate"
+  candidate_activator=0
+  managed_pending=1
+fi
+
 if [[ "$ROLE" == panel ]]; then
   # Keep the panel-owned nginx worker migration when selecting older media.
   if ! grep -Fxq '# lpanel-dedicated-nginx-worker-v1' "$activator" &&

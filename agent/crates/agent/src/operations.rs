@@ -445,6 +445,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("dns.validate", |_, params, _| {
         Box::pin(async move { dns::validate(params) })
     }),
+    ("dns.export", |ops, params, deadline| {
+        Box::pin(dns::replica::export(ops, params, deadline))
+    }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,

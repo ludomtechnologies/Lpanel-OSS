@@ -8,12 +8,14 @@ use data_encoding::{BASE64, HEXUPPER};
 use lpanel_proto::validate::dns::Dnssec;
 use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use ring::digest::{SHA256, digest};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::{task::spawn_blocking, time::Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{CLI_TIMEOUT, DIRECTORY, DIRECTORY_MODE, FILE_MODE, UTIL, check_access, zone_error};
+use super::{
+    CLI_TIMEOUT, CONTROL, DIRECTORY, DIRECTORY_MODE, FILE_MODE, UTIL, check_access, zone_error,
+};
 use crate::{
     command::{Command, CommandRunner},
     config_txn::{ConfigError, ConfigTxn, check_deadline, run_before_deadline},
@@ -25,6 +27,7 @@ mod rrsets;
 
 const KEYS: &str = "/etc/powerdns/lpanel/keys";
 const DATABASE: &str = "dnssec.sqlite3";
+const TRANSFER_KEY_NAME: &str = "lpanel-dns-export";
 const ZSK: u16 = 256;
 const KSK: u16 = 257;
 const ALGORITHM: u8 = 13;
@@ -57,11 +60,14 @@ pub(super) struct State {
 pub(super) struct Receipt {
     ds: String,
     next_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rollover_id: Option<String>,
 }
 
 pub(super) struct Change {
     pub(super) state: Option<State>,
     pub(super) changed: bool,
+    export: bool,
 }
 
 fn path(domain: &str) -> PathBuf {
@@ -184,13 +190,14 @@ pub(super) async fn prepare(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| zone_error(domain, io::Error::other("invalid DNSSEC system clock")))?
         .as_secs();
+    let enable = matches!(request, Some(Dnssec::Enable {}));
     let mut state = {
         let fs = fs.clone();
         let name = domain.to_owned();
         spawn_blocking(move || {
             check_deadline(deadline)?;
             let state = read_state(&fs, &name).map_err(|error| zone_error(&name, error))?;
-            if state.is_none() && matches!(request, Some(Dnssec::Enable {})) {
+            if state.is_none() && enable {
                 check_unmanaged_keys(&fs, &name).map_err(|error| zone_error(&name, error))?;
             }
             Ok::<_, ConfigError>(state)
@@ -198,7 +205,14 @@ pub(super) async fn prepare(
         .await??
     };
     let disable = matches!(request, Some(Dnssec::Disable { after }) if now >= after);
-    if withdrawing && (state.is_some() && !disable || matches!(request, Some(Dnssec::Enable {}))) {
+    let complete_rollover = matches!(request, Some(Dnssec::CompleteRollover { .. }));
+    if complete_rollover && state.is_none() {
+        return Err(zone_error(
+            domain,
+            io::Error::other("missing DNSSEC signing state for rollover"),
+        ));
+    }
+    if withdrawing && (state.is_some() && !disable || enable || complete_rollover) {
         return Err(zone_error(
             domain,
             io::Error::other("DNSSEC DS withdrawal is required before removing the zone"),
@@ -216,19 +230,27 @@ pub(super) async fn prepare(
             });
             true
         }
-        (Some(Dnssec::Enable {}), Some(state)) if now >= state.next_at => {
-            if state.keys.len() == 2 {
-                state
-                    .keys
-                    .push(generate(runner, domain, ZSK, deadline).await?);
-                state.next_at = now + OVERLAP;
-            } else {
-                // The replacement has signed alongside the previous ZSK for
-                // longer than the maximum served DNSKEY and record TTL.
+        (Some(Dnssec::Enable {}), Some(state)) if state.keys.len() == 2 && now >= state.next_at => {
+            state
+                .keys
+                .push(generate(runner, domain, ZSK, deadline).await?);
+            state.next_at = now + OVERLAP;
+            true
+        }
+        (Some(Dnssec::CompleteRollover { rollover_id }), Some(state))
+            if state.keys.len() == 3 && now >= state.next_at =>
+        {
+            let replacement = state.keys[2]
+                .public_key()
+                .map_err(|error| zone_error(domain, error))?;
+            // A stale dispatch may follow a successful apply whose receipt was lost.
+            if replacement.rollover_id() == rollover_id {
                 state.keys.remove(1);
                 state.next_at = now + ROTATION;
+                true
+            } else {
+                false
             }
-            true
         }
         (_, Some(_)) if disable => {
             state = None;
@@ -241,7 +263,12 @@ pub(super) async fn prepare(
             .public_keys()
             .map_err(|error| zone_error(domain, error))?;
     }
-    Ok(Change { state, changed })
+    let export = state.is_some() && cluster_export_enabled();
+    Ok(Change {
+        state,
+        changed,
+        export,
+    })
 }
 
 fn check_unmanaged_keys(fs: &FsRoot, domain: &str) -> io::Result<()> {
@@ -276,6 +303,15 @@ impl Change {
         }
     }
 
+    pub(super) fn reload(&self, fs: &FsRoot, domain: &str) -> io::Result<Command> {
+        let command = Command::new(CONTROL, CLI_TIMEOUT).args(["rediscover", domain]);
+        if !self.managed() {
+            return Ok(command);
+        }
+        let previous = export_allowed(&database(fs)?, domain)?;
+        Ok(command.args(["dnssec", export_arg(previous), export_arg(self.export)]))
+    }
+
     pub(super) fn managed(&self) -> bool {
         self.changed || self.state.is_some()
     }
@@ -290,6 +326,7 @@ impl Change {
                 Ok(Receipt {
                     ds: keys[0].ds(domain),
                     next_at: state.next_at,
+                    rollover_id: keys.get(2).map(PublicKey::rollover_id),
                 })
             })
             .transpose()
@@ -299,6 +336,7 @@ impl Change {
 pub(super) async fn sync(
     fs: &FsRoot,
     domain: &str,
+    export: bool,
     deadline: Instant,
 ) -> Result<Option<State>, ConfigError> {
     let fs = fs.clone();
@@ -306,14 +344,14 @@ pub(super) async fn sync(
     spawn_blocking(move || {
         check_deadline(deadline)?;
         let state = read_state(&fs, &name).map_err(|error| zone_error(&name, error))?;
-        sync_keys(&fs, &name, state.as_ref()).map_err(|error| zone_error(&name, error))?;
+        sync_keys(&fs, &name, state.as_ref(), export).map_err(|error| zone_error(&name, error))?;
         Ok(state)
     })
     .await
     .map_err(ConfigError::from)?
 }
 
-fn sync_keys(fs: &FsRoot, domain: &str, state: Option<&State>) -> io::Result<()> {
+fn sync_keys(fs: &FsRoot, domain: &str, state: Option<&State>, export: bool) -> io::Result<()> {
     let mut db = database(fs)?;
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -354,10 +392,112 @@ fn sync_keys(fs: &FsRoot, domain: &str, state: Option<&State>) -> io::Result<()>
             }
         }
     }
+    set_export_allowed(&transaction, domain, export)?;
     transaction.commit().map_err(database_error)
 }
 
-struct PublicKey {
+fn export_arg(enabled: bool) -> &'static str {
+    if enabled { "export-on" } else { "export-off" }
+}
+
+fn export_allowed(db: &Connection, domain: &str) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM domainmetadata
+         WHERE domain = ?1 COLLATE NOCASE AND kind = 'TSIG-ALLOW-AXFR' AND content = ?2)",
+        params![domain, TRANSFER_KEY_NAME],
+        |row| row.get(0),
+    )
+    .map_err(database_error)
+}
+
+fn set_export_allowed(
+    transaction: &Transaction<'_>,
+    domain: &str,
+    enabled: bool,
+) -> io::Result<()> {
+    if export_allowed(transaction, domain)? == enabled {
+        return Ok(());
+    }
+    let statement = if enabled {
+        "INSERT INTO domainmetadata (domain, kind, content) VALUES (?1, 'TSIG-ALLOW-AXFR', ?2)"
+    } else {
+        "DELETE FROM domainmetadata
+         WHERE domain = ?1 COLLATE NOCASE AND kind = 'TSIG-ALLOW-AXFR' AND content = ?2"
+    };
+    transaction
+        .execute(statement, params![domain, TRANSFER_KEY_NAME])
+        .map_err(database_error)?;
+    Ok(())
+}
+
+pub(super) fn cluster_export_enabled() -> bool {
+    std::env::var("LPANEL_DNS_CLUSTER_SIGNED").as_deref() == Ok("true")
+}
+
+pub(super) fn check_replica_metadata(fs: &FsRoot, domain: &str, new: bool) -> io::Result<()> {
+    let conflicting: bool = database(fs)?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cryptokeys WHERE domain = ?1 COLLATE NOCASE)
+                OR EXISTS(SELECT 1 FROM domainmetadata WHERE domain = ?1 COLLATE NOCASE
+                    AND (kind != 'PRESIGNED' OR ?2))",
+            params![domain, new],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if conflicting {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "DNS replica conflicts with local zone metadata",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn set_presigned(fs: &FsRoot, domain: &str, enabled: bool) -> io::Result<()> {
+    let mut db = database(fs)?;
+    let txn = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let has_keys: bool = txn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM cryptokeys WHERE domain = ?1 COLLATE NOCASE)",
+            [domain],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if has_keys {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "DNS replica conflicts with local signing keys",
+        ));
+    }
+    let existing: (u32, u32) = txn
+        .query_row(
+            "SELECT count(*), count(CASE WHEN content = '1' THEN 1 END) FROM domainmetadata
+            WHERE domain = ?1 AND kind = 'PRESIGNED'",
+            [domain],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    if existing == if enabled { (1, 1) } else { (0, 0) } {
+        return Ok(());
+    }
+    txn.execute(
+        "DELETE FROM domainmetadata WHERE domain = ?1 AND kind = 'PRESIGNED'",
+        [domain],
+    )
+    .map_err(database_error)?;
+    if enabled {
+        txn.execute(
+            "INSERT INTO domainmetadata (domain, kind, content) VALUES (?1, 'PRESIGNED', '1')",
+            [domain],
+        )
+        .map_err(database_error)?;
+    }
+    txn.commit().map_err(database_error)
+}
+
+pub(super) struct PublicKey {
     tag: u16,
     wire: [u8; 68],
 }
@@ -397,20 +537,24 @@ impl Key {
         wire[..2].copy_from_slice(&self.flags.to_be_bytes());
         wire[2..4].copy_from_slice(&[3, ALGORITHM]);
         wire[4..].copy_from_slice(&point.as_bytes()[1..]);
+        Ok(PublicKey::from_wire(wire))
+    }
+}
+
+impl PublicKey {
+    pub(super) fn from_wire(wire: [u8; 68]) -> Self {
         let (words, _) = wire.as_chunks::<2>();
         let sum: u32 = words
             .iter()
             .map(|word| u32::from(u16::from_be_bytes(*word)))
             .sum();
-        Ok(PublicKey {
+        Self {
             tag: (sum + (sum >> 16)) as u16,
             wire,
-        })
+        }
     }
-}
 
-impl PublicKey {
-    fn ds(&self, domain: &str) -> String {
+    pub(super) fn ds(&self, domain: &str) -> String {
         let mut input = wire_owner(domain);
         input.extend_from_slice(&self.wire);
         format!(
@@ -419,9 +563,13 @@ impl PublicKey {
             HEXUPPER.encode(digest(&SHA256, &input).as_ref())
         )
     }
+
+    pub(super) fn rollover_id(&self) -> String {
+        data_encoding::HEXLOWER.encode(digest(&SHA256, &self.wire).as_ref())
+    }
 }
 
-fn wire_owner(domain: &str) -> Vec<u8> {
+pub(super) fn wire_owner(domain: &str) -> Vec<u8> {
     let mut owner = Vec::new();
     for label in domain.split('.') {
         owner.push(label.len() as u8);
@@ -445,6 +593,29 @@ impl State {
     }
 }
 
+pub(super) fn verify_export_keys(fs: &FsRoot, domain: &str, exported: &[String]) -> io::Result<()> {
+    let Some(state) = read_state(fs, domain)? else {
+        return Err(io::Error::other("no managed signing keys for DNS snapshot"));
+    };
+    let mut expected: Vec<_> = state
+        .public_keys()?
+        .iter()
+        .map(|key| data_encoding::HEXLOWER.encode(&key.wire))
+        .collect();
+    let mut received: Vec<_> = exported
+        .iter()
+        .map(|key| key.to_ascii_lowercase())
+        .collect();
+    expected.sort_unstable();
+    received.sort_unstable();
+    if expected != received {
+        return Err(io::Error::other(
+            "DNS snapshot keys do not match the panel's signing keys",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn verify(
     runner: &dyn CommandRunner,
     domain: &str,
@@ -452,12 +623,24 @@ pub(super) async fn verify(
     serial: u32,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    let fqdn = format!("{domain}.");
     let keys = state
         .map(State::public_keys)
         .transpose()
         .map_err(|error| zone_error(domain, error))?
         .unwrap_or_default();
+    verify_public(runner, domain, keys, serial, false, None, deadline).await
+}
+
+pub(super) async fn verify_public(
+    runner: &dyn CommandRunner,
+    domain: &str,
+    keys: Vec<PublicKey>,
+    serial: u32,
+    recovering: bool,
+    minimum_expiry: Option<u32>,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let fqdn = format!("{domain}.");
     let checks = if keys.is_empty() {
         &[rrsets::Probe::Dnskey][..]
     } else {
@@ -491,11 +674,19 @@ pub(super) async fn verify(
             deadline,
         )
         .await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| zone_error(domain, io::Error::other("invalid DNSSEC system clock")))?;
+        // Rollback reloads the backed-up snapshot. Check its signatures
+        // cryptographically even if their validity windows have elapsed.
+        let current_time = if recovering {
+            None
+        } else {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| zone_error(domain, io::Error::other("invalid DNSSEC system clock")))?;
+            Some(now.as_secs() as u32)
+        };
         if !std::str::from_utf8(&result.stdout).is_ok_and(|response| {
-            rrsets::verify(response, domain, &keys, probe, serial, now.as_secs() as u32).is_some()
+            rrsets::verify(response, domain, &keys, probe, serial, current_time)
+                .is_some_and(|expires| minimum_expiry.is_none_or(|minimum| expires >= minimum))
         }) {
             return Err(zone_error(
                 domain,
@@ -509,4 +700,4 @@ pub(super) async fn verify(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

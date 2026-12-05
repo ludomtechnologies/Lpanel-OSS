@@ -1,26 +1,22 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 
 import { createAdminApi } from '../../admin/api'
 import { createClientApi } from '../../panel/api'
 import { usePanelApi } from '../api/panel'
 import type { components } from '../api/schema'
 import DataTable from '../components/DataTable.vue'
-import DnsRecords from '../components/DnsRecords.vue'
-import DnssecSettings from '../components/DnssecSettings.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ResourceState from '../components/PanelResourceState.vue'
 import StatusPill from '../components/StatusPill.vue'
 import { useAction, useResource } from '../resource'
 import { useToasts } from '../toasts'
+import type { Details, ZoneStatus } from './DnsDetails.vue'
 
 type Schemas = components['schemas']
 type DnsRecord = Schemas['DnsRecord']
 type DnsStatus = Schemas['DnsZoneSummary']['status']
-type Details =
-  | { type: 'zone'; data: Schemas['DnsZoneView']; published: Schemas['DnsPublished'] | null }
-  | { type: 'template'; data: Schemas['DnsTemplateView'] }
 const panel = usePanelApi()
 const admin = panel.role === 'admin' ? createAdminApi(panel) : null
 const client = panel.role === 'client' ? createClientApi(panel) : null
@@ -31,31 +27,39 @@ const clientApi = () => {
 const toast = useToasts()
 const start = ref<string | undefined>()
 const selection = ref<{ type: 'template' } | { type: 'zone'; domain: string } | null>(null)
-const labels: Record<DnsStatus, string> = {
-  published: 'Published', pending: 'Pending publication', failed: 'Publication failed',
-  withdrawing: 'Withdrawing', withdrawn: 'Withdrawn',
-}
-const tones: Record<DnsStatus, 'success' | 'warning' | 'danger' | 'info'> = {
-  published: 'success', pending: 'info', failed: 'danger', withdrawing: 'warning', withdrawn: 'info',
+const zoneStatuses: Record<DnsStatus, ZoneStatus> = {
+  published: { label: 'Published', tone: 'success' },
+  pending: { label: 'Pending publication', tone: 'info' },
+  failed: { label: 'Publication failed', tone: 'danger' },
+  withdrawing: { label: 'Withdrawing', tone: 'warning' },
+  withdrawn: { label: 'Withdrawn', tone: 'info' },
 }
 
 const zones = useResource(async (signal) => {
   if (admin) return admin.dnsZones(start.value, signal)
   return { items: await clientApi().dnsZones(signal), next_after: null }
 }, 'Could not load DNS zones.')
-const details = useResource<Details | null>(async (signal) => {
-  const selected = selection.value
-  if (selected?.type === 'template' && admin) {
+async function loadDetails(selected: NonNullable<typeof selection.value>, signal: globalThis.AbortSignal): Promise<Details | null> {
+  if (selected.type === 'template' && admin) {
     return { type: 'template', data: await admin.dnsTemplate(signal) }
   }
-  if (selected?.type === 'zone') {
+  if (selected.type === 'zone') {
     if (admin) {
       const data = await admin.dnsZone(selected.domain, signal)
-      return { type: 'zone', data, published: data.published }
+      return { type: 'zone', data, published: data.published, replicas: data.replicas }
     }
     return { type: 'zone', data: await clientApi().dnsZone(selected.domain, signal), published: null }
   }
   return null
+}
+
+const detailsView = shallowRef<typeof import('./DnsDetails.vue')['default']>()
+const details = useResource(async (signal) => {
+  const selected = selection.value
+  if (!selected) return null
+  const [view, data] = await Promise.all([import('./DnsDetails.vue'), loadDetails(selected, signal)])
+  detailsView.value = view.default
+  return data
 }, 'Could not load DNS records.')
 const { busy, run } = useAction()
 
@@ -101,7 +105,7 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
   void run(async (signal) => {
     const data = await admin.changeDnssec(selected.domain, request, signal)
     if (signal.aborted) return
-    details.data.value = { type: 'zone', data, published: data.published }
+    details.data.value = { type: 'zone', data, published: data.published, replicas: data.replicas }
     toast.show(request.action === 'enable' ? 'DNSSEC signing queued.' : 'DNSSEC withdrawal scheduled.')
     await zones.refresh()
   }, 'Could not change DNSSEC.')
@@ -121,7 +125,7 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
           <tbody>
             <tr v-for="zone in zones.data.value.items" :key="zone.domain">
               <td><button type="button" :disabled="busy" :aria-pressed="selection?.type === 'zone' && selection.domain === zone.domain" @click="select({ type: 'zone', domain: zone.domain })">{{ zone.domain }}</button></td>
-              <td><StatusPill :tone="tones[zone.status]">{{ labels[zone.status] }}</StatusPill></td>
+              <td><StatusPill :tone="zoneStatuses[zone.status].tone">{{ zoneStatuses[zone.status].label }}</StatusPill></td>
             </tr>
           </tbody>
         </DataTable>
@@ -135,36 +139,17 @@ function changeDnssec(request: Schemas['DnssecEnable'] | Schemas['DnssecDisable'
     <section v-if="selection" :class="admin ? 'admin-surface' : 'client-surface'" class="dns-details" aria-labelledby="dns-records-title">
       <h3 id="dns-records-title">{{ selection.type === 'template' ? 'Default zone template' : selection.domain }}</h3>
       <ResourceState :pending="details.pending.value" :error="details.error.value" @retry="details.refresh">
-        <template v-if="details.data.value">
-          <p v-if="selection.type === 'template'">Changes apply to newly created zones.</p>
-          <p v-if="details.data.value.type === 'zone'"><StatusPill :tone="tones[details.data.value.data.status]">{{ labels[details.data.value.data.status] }}</StatusPill></p>
-          <p><strong>Nameservers (NS)</strong> {{ details.data.value.data.nameservers.join(', ') }}</p>
-          <p v-if="details.data.value.type === 'zone' && details.data.value.published">
-            <strong>Last verified SOA serial</strong> {{ details.data.value.published.serial }}
-          </p>
-          <DnssecSettings
-            v-if="details.data.value.type === 'zone' && details.data.value.data.dnssec"
-            :key="details.data.value.data.domain"
-            :zone="details.data.value.data"
-            :admin="Boolean(admin)"
-            :published="Boolean(details.data.value.published)"
-            :busy="busy"
-            @change="changeDnssec"
-          />
-          <details v-if="details.data.value.type === 'zone' && details.data.value.published && details.data.value.data.status !== 'published'">
-            <summary>Last verified records</summary>
-            <p><strong>Nameservers (NS)</strong> {{ details.data.value.published.nameservers.join(', ') }}</p>
-            <DnsRecords :records="details.data.value.published.records" :limit="0" :editable="false" :busy="false" button-label="" />
-          </details>
-          <DnsRecords
-            :records="details.data.value.data.records"
-            :limit="details.data.value.data.record_limit ?? 100"
-            :editable="Boolean(client) || selection.type === 'template'"
-            :busy="busy"
-            :button-label="selection.type === 'template' ? 'Save template' : 'Save records'"
-            @save="save"
-          />
-        </template>
+        <component
+          :is="detailsView"
+          v-if="details.data.value"
+          :detail="details.data.value"
+          :status="details.data.value.type === 'zone' ? zoneStatuses[details.data.value.data.status] : undefined"
+          :admin="Boolean(admin)"
+          :editable="Boolean(client) || selection.type === 'template'"
+          :busy="busy"
+          @change-dnssec="changeDnssec"
+          @save="save"
+        />
       </ResourceState>
     </section>
   </section>

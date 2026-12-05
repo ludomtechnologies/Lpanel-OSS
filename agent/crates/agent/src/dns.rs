@@ -27,6 +27,7 @@ use crate::{
     site::{agent_owner, check_dispatch_deadline},
 };
 
+pub(crate) mod replica;
 mod signing;
 
 const DIRECTORY: &str = "/etc/powerdns/lpanel";
@@ -129,7 +130,6 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
     let fs = ops.fs.clone();
     let target = domain.clone();
     let receipt = signing.receipt(&domain).map_err(config_error)?;
-    let managed = signing.managed();
     let txn = spawn_blocking(move || {
         service_group()
             .and_then(|gid| prepare(&fs, &target, zone, gid, Some(&signing)))
@@ -156,9 +156,15 @@ async fn apply_with_group<F: Future<Output = Result<(), ResponseError>>>(
             )
             .await
             .map_err(config_error)?;
-            reload(&ops.fs, ops.runner.as_ref(), &domain, managed, deadline)
-                .await
-                .map_err(config_error)?;
+            reload(
+                &ops.fs,
+                ops.runner.as_ref(),
+                &domain,
+                ReloadMode::Plain,
+                deadline,
+            )
+            .await
+            .map_err(config_error)?;
         }
         let serial = expected_serial(&ops.fs, &domain).map_err(config_error)?;
         Ok(match receipt {
@@ -281,11 +287,10 @@ fn prepare(
     }
     txn.test(whole_set_check(CLI_TIMEOUT));
     // Replay verifies the affected zone against the restored files.
-    let reload = Command::new(CONTROL, CLI_TIMEOUT).args(["rediscover", domain]);
-    txn.reload(if signing.is_some_and(signing::Change::managed) {
-        reload.args(["dnssec"])
+    txn.reload(if let Some(signing) = signing {
+        signing.reload(fs, domain)?
     } else {
-        reload
+        Command::new(CONTROL, CLI_TIMEOUT).args(["rediscover", domain])
     });
     Ok(Some(txn))
 }
@@ -349,17 +354,55 @@ pub(crate) fn is_validator(command: &Command) -> bool {
             || command_domain(command, UTIL, "check-zone").is_some())
 }
 
-pub(crate) fn reload_domain(command: &Command) -> Option<(String, bool)> {
-    if command.program == CONTROL
-        && let [op, domain, marker] = command.args.as_slice()
-        && op == "rediscover"
-        && marker == "dnssec"
-    {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadMode {
+    Plain,
+    Signing { previous_export: bool, export: bool },
+    Replica,
+    ReplicaOffline,
+}
+
+pub(crate) fn reload_domain(command: &Command) -> Option<(String, ReloadMode)> {
+    if command.program == CONTROL {
+        let export_enabled = |arg: &std::ffi::OsStr| match arg.to_str()? {
+            "export-on" => Some(true),
+            "export-off" => Some(false),
+            _ => None,
+        };
+        let (domain, mode) = match command.args.as_slice() {
+            [op, domain] if op == "rediscover" => (domain, ReloadMode::Plain),
+            [op, domain, marker] if op == "rediscover" && marker == "replica" => {
+                (domain, ReloadMode::Replica)
+            }
+            [op, domain, marker] if op == "rediscover" && marker == "replica-offline" => {
+                (domain, ReloadMode::ReplicaOffline)
+            }
+            [op, domain, marker] if op == "rediscover" && marker == "dnssec" => {
+                // Older journals did not capture transfer permission. Revoke it.
+                (
+                    domain,
+                    ReloadMode::Signing {
+                        previous_export: false,
+                        export: false,
+                    },
+                )
+            }
+            [op, domain, marker, previous, desired] if op == "rediscover" && marker == "dnssec" => {
+                (
+                    domain,
+                    ReloadMode::Signing {
+                        previous_export: export_enabled(previous)?,
+                        export: export_enabled(desired)?,
+                    },
+                )
+            }
+            _ => return None,
+        };
         return dns::zone_domain(domain.to_str()?)
             .ok()
-            .map(|name| (name, true));
+            .map(|name| (name, mode));
     }
-    command_domain(command, CONTROL, "rediscover").map(|name| (name, false))
+    None
 }
 
 fn command_domain(command: &Command, program: &str, action: &str) -> Option<String> {
@@ -399,35 +442,57 @@ pub(crate) async fn reload(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     domain: &str,
-    dnssec: bool,
+    mode: ReloadMode,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    reload_zone(fs, runner, domain, dnssec, false, deadline).await
+    reload_zone(fs, runner, domain, mode, false, deadline).await
 }
 
 pub(crate) async fn recover_reload(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     domain: &str,
-    dnssec: bool,
+    mode: ReloadMode,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    reload_zone(fs, runner, domain, dnssec, true, deadline).await
+    reload_zone(fs, runner, domain, mode, true, deadline).await
 }
 
 async fn reload_zone(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     domain: &str,
-    dnssec: bool,
+    mode: ReloadMode,
     recovering: bool,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     let serial = expected_serial(fs, domain)?;
     // The daemon only has read access. Replay the restored key snapshot as
     // root first so SQLite can clear an interrupted writer's hot journal.
-    let state = if dnssec && recovering {
-        signing::sync(fs, domain, deadline).await?
+    let mut state = if let ReloadMode::Signing {
+        previous_export, ..
+    } = mode
+        && recovering
+    {
+        signing::sync(fs, domain, previous_export, deadline).await?
+    } else {
+        None
+    };
+    let replica_keys = if matches!(mode, ReloadMode::Replica | ReloadMode::ReplicaOffline) {
+        let keys = replica::sync_presigned(fs, domain, deadline).await?;
+        if !recovering {
+            run_before_deadline(
+                runner,
+                &whole_set_check(CLI_TIMEOUT),
+                "config test",
+                deadline,
+            )
+            .await?;
+        }
+        if mode == ReloadMode::ReplicaOffline {
+            return Ok(());
+        }
+        Some(keys)
     } else {
         None
     };
@@ -436,7 +501,25 @@ async fn reload_zone(
     let run_rediscover =
         || run_before_deadline(runner, &rediscover, "PowerDNS rediscover", deadline);
     let output = match run_rediscover().await {
-        Err(_) if dnssec && recovering => {
+        Err(error) if mode == ReloadMode::Replica && recovering => {
+            // Persistent files and metadata are restored. If the daemon has
+            // stopped, it will load them on its next start. Never start a replica
+            // listener as a side effect of rollback.
+            let activity = Command::new("/usr/bin/systemctl", CLI_TIMEOUT).args([
+                "show",
+                "--property=ActiveState",
+                "--value",
+                "--",
+                "pdns.service",
+            ]);
+            let result =
+                run_before_deadline(runner, &activity, "PowerDNS service state", deadline).await?;
+            return match String::from_utf8_lossy(&result.stdout).trim() {
+                "inactive" | "failed" | "activating" => Ok(()),
+                _ => Err(error),
+            };
+        }
+        Err(_) if matches!(mode, ReloadMode::Signing { .. }) && recovering => {
             // DNS apply requires a live daemon at preflight. A failed start
             // during the outage can only be retried once the database is readable.
             let start = Command::new("/usr/bin/systemctl", CLI_TIMEOUT).args([
@@ -480,13 +563,13 @@ async fn reload_zone(
             ));
         }
     }
-    // Record the rediscover as attempted before touching the metadata DB so
-    // ConfigTxn replays this reload against the restored key snapshot on failure.
-    let state = if dnssec && !recovering {
-        signing::sync(fs, domain, deadline).await?
-    } else {
-        state
-    };
+    // Rediscover is recorded before touching metadata so ConfigTxn can replay
+    // the previous keys and transfer permission on failure.
+    if let ReloadMode::Signing { export, .. } = mode
+        && !recovering
+    {
+        state = signing::sync(fs, domain, export, deadline).await?;
+    }
     let suffix = format!("{fqdn}$");
     let purge = run_before_deadline(
         runner,
@@ -505,6 +588,35 @@ async fn reload_zone(
             io::Error::other("PowerDNS did not acknowledge the cache purge"),
         ));
     }
+    verify_soa(runner, domain, serial, deadline).await?;
+    if matches!(mode, ReloadMode::Signing { .. })
+        && let Some(serial) = serial
+    {
+        signing::verify(runner, domain, state.as_ref(), serial, deadline).await?;
+    }
+    if let (Some(snapshot), Some(serial)) = (replica_keys, serial) {
+        replica::verify_nameservers(fs, runner, domain, deadline).await?;
+        signing::verify_public(
+            runner,
+            domain,
+            snapshot.keys,
+            serial,
+            recovering,
+            snapshot.signature_expires_at,
+            deadline,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn verify_soa(
+    runner: &dyn CommandRunner,
+    domain: &str,
+    serial: Option<u32>,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let fqdn = format!("{domain}.");
     let query = Command::new("/usr/bin/dig", CLI_TIMEOUT).args([
         "-r",
         "@127.0.0.1",
@@ -525,9 +637,6 @@ async fn reload_zone(
             domain,
             io::Error::other("PowerDNS authoritative SOA does not match the zone file"),
         ));
-    }
-    if dnssec && let Some(serial) = serial {
-        signing::verify(runner, domain, state.as_ref(), serial, deadline).await?;
     }
     Ok(())
 }

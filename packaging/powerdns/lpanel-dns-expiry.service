@@ -1,0 +1,8 @@
+[Unit]
+Description=Withdraw expired Lpanel DNS replicas
+OnFailure=lpanel-dns-expiry-failed.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-node dns-expire live
+TimeoutStartSec=45s

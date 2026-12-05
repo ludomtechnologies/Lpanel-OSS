@@ -35,7 +35,8 @@ from lpanel.db import write_transaction
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.license.token import read_bounded
-from lpanel.models import Node, NodeJoinReceipt, NodeJoinToken
+from lpanel.models import DnsReplica, Node, NodeJoinReceipt, NodeJoinToken
+from lpanel.services import dns_cluster
 from lpanel.services.audit import audit
 from lpanel.services.auth import (
     ATTEMPT_LIMIT,
@@ -322,12 +323,28 @@ async def create_token(
     )
 
 
-def remove_node(db: Session, node_id: str, user_id: int, ip: str) -> None:
+def remove_node(
+    db: Session, node_id: str, user_id: int, ip: str, settings: Settings
+) -> None:
     db.rollback()
     with write_transaction(db):
         node = db.get(Node, node_id)
         if node is None:
             raise HTTPException(404, "Server not found.")
+        try:
+            targets = (
+                dns_cluster.members(settings) if settings.dns_cluster_nodes else {}
+            )
+        except ValueError as error:
+            raise HTTPException(
+                503, "Check the DNS cluster configuration first."
+            ) from error
+        if node.id in targets or db.scalar(
+            select(DnsReplica.node_id).where(DnsReplica.node_id == node.id).limit(1)
+        ):
+            raise HTTPException(
+                409, "Withdraw the server's DNS replicas before removing it."
+            )
         db.delete(node)
         audit(
             db,
