@@ -42,6 +42,7 @@ class AdminPlanView(PublicPlanView):
     created_at: datetime
     laravel_limits: plans.LaravelLimits | None
     runtime_limits: plans.RuntimeLimits | None = None
+    ssh_enabled: bool
     revision: int
 
     @field_serializer("id", when_used="json")

@@ -54,7 +54,9 @@ case "$1" in
       printf 'inactive\n' >"$uninstall_root/nginx.state"
     else
       [[ "$2" == -- && ( "$3" == lpanel-*.service || "$3" == lpanel-*.timer ||
-                        "$3" == lpanel-phpmyadmin-exchange.socket ) ]]
+                        "$3" == lpanel-phpmyadmin-exchange.socket || "$3" == lpanel-ssh.socket ||
+                        "$3" == lpanel-ssh.slice || "$3" == lpanel-ssh-verify.socket ||
+                        "$3" == lpanel-sshverify.slice ) ]]
       if [[ "$3" == lpanel-panel-firewall.service ]]; then
         [[ ! -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/$3" ]]
       fi
@@ -258,10 +260,12 @@ set -eu
 echo "$*" >>"$uninstall_root/php.calls"
 STUB
   chmod +x "$uninstall_root/usr/sbin/php-fpm8.3"
-  cp "$repo/packaging/systemd/panel/"*.{service,timer,socket} "$uninstall_root/etc/systemd/system/"
+  cp "$repo/packaging/systemd/panel/"*.{service,timer,socket,slice} "$uninstall_root/etc/systemd/system/"
+  cp "$repo/packaging/systemd/panel/lpanel-ssh.slice" "$uninstall_root/etc/systemd/system/lpanel-sshverify.slice"
+  cp "$repo/packaging/systemd/panel/lpanel-ssh@.service" "$uninstall_root/etc/systemd/system/lpanel-ssh-verify@.service"
   cp "$repo/packaging/systemd/panel/nginx.service.d/50-lpanel-probe.conf" \
     "$uninstall_root/etc/systemd/system/nginx.service.d/"
-  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket}; do
+  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket,slice}; do
     mkdir "$uninstall_root/etc/systemd/system/${unit##*/}.d"
     touch "$uninstall_root/etc/systemd/system/${unit##*/}.d/70-lpanel-test.conf"
   done
@@ -293,7 +297,7 @@ EOF
   printf 'active\n' >"$uninstall_root/nginx.state"
   printf '0123456789abcdef0123456789abcdef\n' >"$uninstall_root/nginx.loaded"
   touch "$uninstall_root/active/"{lpanel-api.service,lpanel-agent.service,lpanel-update.timer,lpanel-cloudflare-ips.timer}
-  touch "$uninstall_root/active/lpanel-phpmyadmin-exchange.socket"
+  touch "$uninstall_root/active/"{lpanel-phpmyadmin-exchange.socket,lpanel-ssh.socket,lpanel-ssh.slice,lpanel-ssh-verify.socket,lpanel-sshverify.slice}
   touch "$uninstall_root/home/alice/index.php" "$uninstall_root/var/lib/lpanel/panel.db" \
     "$uninstall_root/var/lib/lpanel-agent/accounts/alice.json" \
     "$uninstall_root/var/lib/lpanel-agent/update-backups/panel-backup.db" \
@@ -312,7 +316,7 @@ assert_removed() {
   for conf in lpanel-00-realip lpanel-panel lpanel-landing lpanel-mail lpanel-admin lpanel-account; do
     [[ ! -e "$uninstall_root/etc/nginx/conf.d/$conf.conf" ]]
   done
-  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket}; do
+  for unit in "$repo/packaging/systemd/panel/"*.{service,timer,socket,slice}; do
     [[ ! -e "$uninstall_root/etc/systemd/system/${unit##*/}" ]]
   done
   [[ ! -e "$uninstall_root/etc/systemd/system/nginx.service.d/50-lpanel-probe.conf" &&
@@ -390,6 +394,10 @@ cat >"$release/bin/lpanel-agent" <<'STUB'
 set -eu
 [[ "$LPANEL_ROOT" == "$uninstall_root" ]]
 [[ ! -e "$uninstall_root/active/lpanel-phpmyadmin-exchange.socket" &&
+   ! -e "$uninstall_root/active/lpanel-ssh.socket" &&
+   ! -e "$uninstall_root/active/lpanel-ssh.slice" &&
+   ! -e "$uninstall_root/active/lpanel-ssh-verify.socket" &&
+   ! -e "$uninstall_root/active/lpanel-sshverify.slice" &&
    ! -e "$uninstall_root/active/lpanel-api.service" &&
    ! -e "$uninstall_root/active/lpanel-agent.service" ]]
 case "$*" in
@@ -408,6 +416,12 @@ grep -Fq 'Installer credentials retained at /root/lpanel-credentials.txt.' "$tes
    ! -d "$uninstall_root/etc/systemd/system/lpanel-update.timer.d" ]]
 [[ "$(grep -E '^stop -- lpanel-(phpmyadmin-exchange\.socket|api\.service)$' "$uninstall_root/systemctl.calls")" == \
    $'stop -- lpanel-phpmyadmin-exchange.socket\nstop -- lpanel-api.service' ]]
+[[ ! -e "$uninstall_root/etc/systemd/system/lpanel-ssh.socket" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-ssh@.service" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-ssh.slice" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-ssh-verify.socket" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-ssh-verify@.service" &&
+   ! -e "$uninstall_root/etc/systemd/system/lpanel-sshverify.slice" ]]
 [[ ! -e "$rollback_guard" && ! -e "$api_dropins/40-lpanel-legacy-api.conf" ]]
 grep -Fxq 'Environment=ADMIN_OVERRIDE=1' "$api_dropins/99-local.conf"
 cmp "$test_tmp/original-renewal" "$renewal/malformed.conf"

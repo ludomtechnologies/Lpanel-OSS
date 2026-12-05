@@ -67,6 +67,8 @@ Using Cloudflare? See [Cloudflare setup](docs/CLOUDFLARE.md) for proxied DNS, re
 
 For DNS hosting on the panel server, see [Authoritative DNS setup](docs/DNS.md).
 
+For plan-based client shell access, see [Jailed SSH setup](docs/JAILED-SSH.md).
+
 ## Author install
 
 The Lpanel author can install the panel and the private account/licensing portal together on one server. Using the downloaded installer:

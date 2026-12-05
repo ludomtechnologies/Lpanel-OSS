@@ -1,0 +1,28 @@
+# Standalone configuration for the per-connection socket service.
+HostKey /etc/ssh/ssh_host_ed25519_key
+FingerprintHash sha256
+UsePAM yes
+UseDNS no
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-ed25519
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile none
+AuthorizedKeysCommand /var/lib/lpanel-agent/ssh/lpanel-agent ssh-authorize %u %U %f
+AuthorizedKeysCommandUser root
+ChrootDirectory /run/lpanel-ssh/%u
+DisableForwarding yes
+AllowAgentForwarding no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitUserEnvironment no
+PermitUserRC no
+PrintMotd no
+PrintLastLog no
+LoginGraceTime 20
+MaxAuthTries 3
+MaxSessions 1

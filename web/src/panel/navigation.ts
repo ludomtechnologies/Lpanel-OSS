@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, KeyRound, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -7,6 +7,7 @@ const icons = {
   home: LayoutDashboard,
   sites: Globe,
   files: Folder,
+  ssh: KeyRound,
   dns: Globe,
   apps: Boxes,
   databases: Database,

@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 test_root="$(mktemp -d)"
 trap 'rm -rf -- "$test_root"' EXIT
 export ACTIVATION_TEST_ROOT="$test_root"
-ACTIVATION_TEST_PYTHON="$(command -v python3)"
+ACTIVATION_TEST_PYTHON="${ACTIVATION_TEST_PYTHON:-$(command -v python3)}"
 export ACTIVATION_TEST_PYTHON
 export PATH="$test_root/bin:$PATH"
 prefix="$test_root/opt"
@@ -32,7 +32,7 @@ printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.
 for release in "$old" "$new"; do
   mkdir -p "$release"/{bin,api/wheels,web/admin,web/panel,web/landing,scripts,packaging/systemd/panel,venv/bin}
   touch "$release"/{bin/uv,web/admin/index.html,web/panel/index.html,web/landing/index.html,scripts/lpanel-update}
-  printf '#!/usr/bin/env bash\n[[ "$1" == retire-firewall || "$1" == restore-firewall ]]\n' >"$release/bin/lpanel-agent"
+  printf '#!/usr/bin/env bash\n[[ "$1" == retire-firewall || "$1" == restore-firewall || "$1" == ssh-component-release ]]\n' >"$release/bin/lpanel-agent"
   chmod +x "$release/bin/lpanel-agent"
   printf '%s\n' "${release##*/}" >"$release/VERSION"
   printf '1\n' >"$release/SCHEMA"
@@ -124,6 +124,8 @@ install -m 0755 /dev/null "$test_root/bin/nft"
 sed -i '/^# lpanel-panel-firewall-v1$/d; /lpanel-panel-firewall.service$/d' "$old/packaging/systemd/panel/lpanel-agent.service"
 cp "$ROOT/packaging/systemd/panel/lpanel-panel-firewall.service" "$new/packaging/systemd/panel/"
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
+cp "$ROOT/packaging/systemd/panel/"lpanel-ssh{.slice,.socket,@.service,-verify.socket} "$new/packaging/systemd/panel/"
+cp -a "$ROOT/packaging/ssh" "$new/packaging/"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
 cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1} "$new/packaging/"
@@ -645,6 +647,68 @@ update() {
 activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
 
+if [[ "${1:-}" == --ssh-* ]]; then
+  scenario="${1#--ssh-}"
+  socket=lpanel-ssh.socket
+  socket_file="$test_root/systemd/$socket"
+  mkdir -p "$state/ssh"
+  printf 'previous SSH component\n' >"$socket_file"
+  touch "$test_root/enabled/$socket"
+  if [[ "$scenario" != enabled-stopped ]]; then touch "$test_root/active/$socket"; fi
+  printf 'candidate SSH component\n' >>"$new/packaging/systemd/panel/$socket"
+  printf '%s\n' "$scenario" >"$test_root/ssh-scenario"
+  cat >"$new/bin/lpanel-agent" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == retire-firewall || "$1" == restore-firewall ]]; then exit 0; fi
+[[ "$*" == ssh-component-release ]]
+root="$ACTIVATION_TEST_ROOT"
+state="$root/var/lpanel-agent/ssh"
+socket=lpanel-ssh.socket
+scenario="$(cat "$root/ssh-scenario")"
+[[ "$(cat "$root/opt/current/VERSION")" == 1.2.4 ]]
+[[ -f "$root/active/lpanel-api.service" && ! -e "$root/api-loaded-guard" ]]
+[[ -f "$root/enabled/$socket" && "$(cat "$root/systemd/$socket")" == 'previous SSH component' ]]
+printf '%s\n' "$*" >>"$root/ssh.calls"
+case "$scenario" in
+  failed)
+    [[ -f "$root/active/$socket" ]]
+    printf 'Authenticated SSH verification failed. Previous component restored.\n' >"$state/health"
+    exit 1 ;;
+  enabled-stopped)
+    [[ ! -e "$root/active/$socket" ]] ;;
+  healthy)
+    [[ -f "$root/active/$socket" ]] ;;
+  *) exit 1 ;;
+esac
+printf 'candidate SSH component\n' >"$root/systemd/$socket"
+STUB
+  chmod +x "$new/bin/lpanel-agent"
+  touch "$test_root/nginx-lua-enabled" "$test_root/proxy-group"
+  ln -s "$old/scripts/lpanel-system" "$test_root/usr/local/sbin/lpanel-system"
+  "$old/scripts/lpanel-system" render
+  LPANEL_ACTIVATION_RESULT="$activation_result" activate "$new" >"$test_root/ssh-output" 2>&1 ||
+    { cat "$test_root/ssh-output"; exit 1; }
+  [[ "$(readlink "$prefix/current")" == "$new" && "$(db_value "$db")" == 'after update' ]]
+  [[ "$(cat "$test_root/ssh.calls")" == ssh-component-release ]]
+  [[ -f "$test_root/enabled/$socket" ]]
+  case "$scenario" in
+    failed)
+      grep -Fq 'jailed SSH needs attention; the panel release is active' "$test_root/ssh-output"
+      grep -Fq 'Previous component restored.' "$state/ssh/health"
+      [[ ! -e "$activation_result" && "$(cat "$socket_file")" == 'previous SSH component' ]]
+      [[ -f "$test_root/active/$socket" ]] ;;
+    enabled-stopped)
+      [[ ! -e "$test_root/active/$socket" && ! -e "$state/ssh/health" ]]
+      [[ "$(cat "$socket_file")" == 'candidate SSH component' ]] ;;
+    healthy)
+      [[ -f "$test_root/active/$socket" && ! -e "$state/ssh/health" ]]
+      [[ "$(cat "$socket_file")" == 'candidate SSH component' ]] ;;
+  esac
+  printf 'Jailed SSH release scenario passed (%s)\n' "$scenario"
+  exit 0
+fi
+
 if [[ "${1:-}" == --firewall-* ]]; then
   touch "$test_root/test-firewall-commands"
   mkdir "$state/firewall"
@@ -964,6 +1028,7 @@ cmp "$test_root/systemd/lpanel-phpmyadmin-storage.service" "$new/packaging/syste
 cmp "$test_root/systemd/lpanel-phpmyadmin-storage-rollback.service" "$new/packaging/systemd/panel/lpanel-phpmyadmin-storage-rollback.service"
 exchange_unit="$test_root/systemd/lpanel-phpmyadmin-exchange.socket"
 cmp "$exchange_unit" "$new/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket"
+[[ ! -e "$test_root/systemd/lpanel-ssh.slice" ]]
 for setting in 'ListenStream=/run/lpanel-pma/exchange.sock' 'SocketUser=root' 'SocketGroup=lpanel-pma' 'SocketMode=0660'; do
   grep -Fxq "$setting" "$exchange_unit"
 done
@@ -1621,6 +1686,9 @@ grep -Fq 'could not finish the nginx commit' "$test_root/commit-output"
 [[ ! -e "$prefix/releases/.pending-update" ]]
 jq -e '.state == "needs_attention" and .current == "1.2.4"' "$test_root/var/lpanel/update-status.json" >/dev/null
 
+for scenario in enabled-stopped failed healthy; do
+  bash "$0" "--ssh-$scenario"
+done
 for scenario in boot-migration rollback rollback-verified downgrade crash-before crash-after retirement-interrupted; do
   PATH="${PATH#"$test_root/bin:"}" bash "${BASH_SOURCE[0]}" "--firewall-$scenario"
 done

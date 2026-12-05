@@ -39,6 +39,7 @@ from lpanel.services import (
     orders,
     plans,
     sites,
+    ssh,
     ssl,
     system,
 )
@@ -143,6 +144,14 @@ def _read_command_settings() -> Settings:
         return ProvisioningSettings()
     except (OSError, SQLAlchemyError, ValueError):
         raise ValueError("Could not load the panel configuration.") from None
+
+
+@app.command("ssh-authorized-key", hidden=True)
+def ssh_authorized_key(username: str, fingerprint: str) -> None:
+    with _panel_session(read_only=True) as panel:
+        key = ssh.authorized_key(panel.session, username, fingerprint)
+        if key is not None:
+            typer.echo(key)
 
 
 @contextmanager

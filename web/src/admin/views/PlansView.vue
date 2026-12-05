@@ -44,6 +44,7 @@ function edit(plan?: Plan) {
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
         max_sites: plan.max_sites, max_databases: plan.max_databases,
         max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
+        ssh_enabled: plan.ssh_enabled,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         runtime_limits: plan.runtime_limits ? { ...plan.runtime_limits } : null,
         featureLines: plan.features.join('\n'),
@@ -57,6 +58,7 @@ function edit(plan?: Plan) {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
       disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, max_sites: 1, max_databases: 1,
       max_db_user_connections: 20, max_cron_jobs: 5, featureLines: '', is_public: false,
+      ssh_enabled: false,
       laravel_limits: null,
       runtime_limits: null,
     },
@@ -232,6 +234,7 @@ function saveOrder() {
           <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
         <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
+        <label class="actions"><input v-model="editing.form.ssh_enabled" type="checkbox">Allow jailed SSH</label>
         <div class="actions form-actions">
           <button class="primary" type="submit">Save plan</button>
           <button type="button" @click="editing = null">Cancel</button>

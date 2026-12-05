@@ -30,6 +30,7 @@ use crate::{
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
+    ssh,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -196,6 +197,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("tools.phpmyadmin.status", |ops, params, deadline| {
         Box::pin(phpmyadmin::status(ops, params, deadline))
+    }),
+    ("ssh.status", |ops, params, deadline| {
+        Box::pin(ssh::component::status(ops, params, deadline))
+    }),
+    ("ssh.enable", |ops, params, deadline| {
+        Box::pin(ssh::component::enable(ops, params, deadline))
     }),
     ("php.list", |ops, params, deadline| {
         Box::pin(php_versions::list(ops, params, deadline))
@@ -617,6 +624,7 @@ impl Operations {
         .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
         let mut errors = self.recovery.report().await.service_errors;
         errors.extend(self.firewall_boot_issue.clone());
+        errors.extend(ssh::component::health(&self.fs));
         let status = if errors.is_empty() { "ok" } else { "degraded" };
         info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)

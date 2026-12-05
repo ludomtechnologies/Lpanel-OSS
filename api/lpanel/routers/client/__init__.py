@@ -19,6 +19,7 @@ from lpanel.routers.client import (
     orders,
     resources,
     runtime,
+    ssh,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -48,6 +49,7 @@ router.include_router(guard.client_router)
 router.include_router(monitoring.router)
 router.include_router(mail_router)
 router.include_router(backups.router)
+router.include_router(ssh.router)
 
 
 class ClientProfileView(BaseModel):

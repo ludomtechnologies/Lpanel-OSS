@@ -22,6 +22,7 @@ from lpanel.routers.admin import (
     runtime,
     settings,
     sites,
+    ssh,
     system,
     tools,
 )
@@ -51,6 +52,7 @@ router.include_router(settings.router)
 router.include_router(runtime.router)
 router.include_router(tools.router)
 router.include_router(php_versions.router)
+router.include_router(ssh.router)
 router.include_router(nodes.router)
 router.include_router(files.router)
 router.include_router(guard.admin_router)

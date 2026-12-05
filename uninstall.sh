@@ -779,7 +779,7 @@ save_runner() {
 main() {
   local purge=0 purge_config=0 explicit=0 role socket database config domain confirmation mode="" unit self
   local resume=0 managed_pma_mount=0 mount_policy=strict
-  local -a fields unit_files dropin_dirs mount_paths users guarded_units
+  local -a fields unit_files dropin_dirs mount_paths users guarded_units unit_templates=()
   local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
   local services=(lpanel-update.service lpanel-update-manual.service)
@@ -846,9 +846,10 @@ main() {
       timers+=(lpanel-appinstall-cron.timer lpanel-cloudflare-ips.timer lpanel-renew.timer
         lpanel-phpmyadmin-cleanup.timer lpanel-phpmyadmin-recovery.timer lpanel-phpmyadmin-update.timer)
       services+=(lpanel-appinstall-cron.service lpanel-cloudflare-ips.service lpanel-renew.service
-        lpanel-phpmyadmin-exchange.socket lpanel-api.service
+        lpanel-phpmyadmin-exchange.socket lpanel-ssh.socket lpanel-ssh-verify.socket lpanel-ssh.slice lpanel-sshverify.slice lpanel-api.service
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
         lpanel-phpmyadmin-update.service)
+      unit_templates=(lpanel-ssh@.service lpanel-ssh-verify@.service)
       agent_unit=(lpanel-agent.service)
       storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
       firewall_unit=(lpanel-panel-firewall.service)
@@ -868,7 +869,7 @@ main() {
       ;;
     *) die "unknown Lpanel role: $role" ;;
   esac
-  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
+  local units=("${timers[@]}" "${services[@]}" "${unit_templates[@]}" "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
   guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
   if [[ "$purge" == 1 ]]; then
     data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")
@@ -877,7 +878,7 @@ main() {
       "$ROOT/run/"lpanel{,-api,-nginx,-pma,-update.live} "$PMA_SOCKET" "$CREDENTIALS"
       "$ROOT/var/log/nginx/"lpanel-{account,author,panel,admin,landing}.{access,error}.log*)
     if [[ "$role" == panel ]]; then
-      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains")
+      purge_paths+=("$NGINX_DIR/lpanel/sites" "$ROOT/var/log/nginx/domains" "$ROOT/run/"lpanel-ssh{,-sessions,-verify})
     else
       node_app_dirs=("$NGINX_DIR/lpanel/apps" "$ROOT/srv/lpanel-apps")
     fi

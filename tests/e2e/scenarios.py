@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import ssl
@@ -540,6 +541,122 @@ def phpmyadmin() -> None:
         web.request(ADMIN, path, 404)
 
 
+def jailed_ssh() -> None:
+    admin, client = Web("admin"), Web("client")
+    (plan,) = [plan for plan in admin.json(ADMIN, "/api/admin/plans") if plan["slug"] == PLAN_SLUG]
+    plan_path = f"/api/admin/plans/{plan['id']}"
+    (account,) = client.json(PANEL, "/api/client/ssh")["accounts"]
+    keys = f"/api/client/ssh/{account['id']}/keys"
+    identity = WORK / "jailed-ssh-key"
+    host_keys = WORK / "jailed-ssh-known-hosts"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", identity], check=True)
+    host_keys.write_text(
+        "[127.0.0.1]:2222 " + Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text()
+    )
+    ssh = [
+        "ssh", "-F", "/dev/null", "-p", "2222", "-i", str(identity),
+        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={host_keys}",
+        "-l", account["username"], "127.0.0.1",
+    ]
+
+    def allow(enabled: bool) -> None:
+        current = admin.json(ADMIN, plan_path)
+        admin.json(
+            ADMIN, plan_path, method="PATCH", csrf=admin.csrf(ADMIN),
+            data={"revision": current["revision"], "ssh_enabled": enabled},
+        )
+
+    def denied() -> None:
+        result = subprocess.run([*ssh, "true"], capture_output=True, text=True, timeout=25)
+        require(
+            result.returncode == 255 and "Permission denied (publickey)" in result.stderr,
+            f"jailed SSH did not reject authentication: {result.stderr}",
+        )
+
+    try:
+        _, activation = admin.post(ADMIN, "/api/admin/tools/ssh/enable", {}, 202)
+        job_id = json.loads(activation)["job_id"]
+        deadline = time.monotonic() + 225
+        while True:
+            result = admin.json(ADMIN, f"/api/admin/jobs/{job_id}")
+            if result["status"] == "ok":
+                break
+            require(result["status"] != "failed", f"SSH activation failed: {result['error']}")
+            require(time.monotonic() < deadline, "SSH activation timed out")
+            time.sleep(0.5)
+        allow(True)
+        denied()
+        _, response = client.post(PANEL, keys, {
+            "label": "VM test", "public_key": identity.with_suffix(".pub").read_text(),
+        }, 201)
+        key = json.loads(response)
+        result = subprocess.run(
+            [*ssh[:-1], "-tt", ssh[-1], 'test "$(id -u)" -ne 0 && test "$PWD" = "$HOME" '
+             '&& test "$(ls /home)" = "$USER" && test ! -e /etc/shadow '
+             '&& test ! -e /proc/1 && test ! -e /run/lpanel/agent.sock '
+             '&& touch .lpanel-ssh-e2e && rm .lpanel-ssh-e2e && printf jailed'],
+            capture_output=True, text=True, timeout=25,
+        )
+        require(result.returncode == 0 and "jailed" in result.stdout,
+                f"SSH jail could not complete the isolation probe: {result.stderr}")
+
+        account_path = f"/api/admin/accounts/{account['id']}"
+        with subprocess.Popen(
+            [*ssh, "printf 'ready\\n'; cat"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as session:
+            try:
+                require(
+                    session.stdout is not None
+                    and select.select([session.stdout], [], [], 15)[0]
+                    and session.stdout.readline() == b"ready\n",
+                    "Could not open an SSH session before suspension",
+                )
+                slice_path = Path("/sys/fs/cgroup/lpanel.slice/lpanel-ssh.slice")
+                require(
+                    (slice_path / "memory.max").read_text().strip() == str(192 * 1024 * 1024),
+                    "SSH connections do not share the configured memory cap",
+                )
+                require(
+                    (slice_path / "memory.swap.max").read_text().strip() == "0",
+                    "SSH slice allows swap",
+                )
+                quota, period = (slice_path / "cpu.max").read_text().split()
+                require(
+                    quota.isdecimal() and 0 < int(quota) <= int(period) // 2,
+                    "SSH connections do not share the configured CPU cap",
+                )
+                admin.post(ADMIN, f"{account_path}/suspend", {}, 200)
+                try:
+                    require(session.wait(timeout=10) != 0, "SSH session exited without a disconnect")
+                    denied()
+                finally:
+                    admin.post(ADMIN, f"{account_path}/unsuspend", {}, 200)
+            finally:
+                if session.poll() is None:
+                    session.kill()
+
+        deadline = time.monotonic() + 10
+        while subprocess.check_output(
+            ["systemctl", "list-units", "--all", "--plain", "--no-legend", "lpanel-ssh@*.service"],
+        ).strip():
+            require(time.monotonic() < deadline, "Closed SSH connection units were retained")
+            time.sleep(0.2)
+        allow(False)
+        denied()
+        allow(True)
+        client.request(PANEL, f"{keys}/{key['id']}", 204, method="DELETE", csrf=client.csrf(PANEL))
+        denied()
+    finally:
+        subprocess.run(["systemctl", "disable", "--now", "lpanel-ssh.socket"], check=True)
+        allow(False)
+        identity.unlink(missing_ok=True)
+        identity.with_suffix(".pub").unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     steps = {
         "browser-check": browser_check,
@@ -552,6 +669,7 @@ if __name__ == "__main__":
         "isolation": isolation,
         "approval": approval,
         "database": database,
+        "jailed-ssh": jailed_ssh,
         "phpmyadmin": phpmyadmin,
     }
     steps[sys.argv[1]]()

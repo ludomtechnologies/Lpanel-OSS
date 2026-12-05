@@ -30,6 +30,7 @@ from lpanel.services import (
     orders,
     php_versions,
     phpmyadmin,
+    ssh,
     ssl,
     wordpress,
 )
@@ -74,6 +75,7 @@ def create_app(
         ),
         phpmyadmin.INSTALL: partial(phpmyadmin.run_install, agent, engine),
         phpmyadmin.CHECK: phpmyadmin.run_check,
+        ssh.ENABLE: partial(ssh.enable_component, agent),
         php_versions.MANAGE: partial(
             php_versions.run_job, agent, engine, database_path
         ),
@@ -109,6 +111,7 @@ def create_app(
                     wordpress.UPDATE: 4,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    ssh.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     backups.KIND: 1,

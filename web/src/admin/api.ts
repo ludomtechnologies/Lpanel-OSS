@@ -163,6 +163,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async phpMyAdmin(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/tools/phpmyadmin', { signal }))
     },
+    async sshComponent(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/ssh', { signal }))
+    },
+    async enableSshComponent(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/tools/ssh/enable', { signal }))
+    },
     async phpVersions(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/tools/php-versions', { signal }))
     },

@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    UniqueConstraint,
     delete,
     event,
     func,
@@ -209,6 +210,7 @@ class Plan(Base):
     runtime_limits: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
+    ssh_enabled: Mapped[bool] = mapped_column(server_default="0")
     revision: Mapped[int] = mapped_column(server_default="0")
     features: Mapped[list[str]] = mapped_column(JSON, default=list)
     is_public: Mapped[bool] = mapped_column(server_default="0")
@@ -276,6 +278,19 @@ class Account(Base):
     @property
     def lifecycle_status(self) -> str:
         return "deleting" if self.deletion_pending else self.status
+
+
+class AccountSshKey(Base):
+    __tablename__ = "account_ssh_keys"
+    __table_args__ = (UniqueConstraint("account_id", "fingerprint"),)
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+    label: Mapped[str]
+    public_key: Mapped[str]
+    fingerprint: Mapped[str]
 
 
 class AccountIdSequence(Base):

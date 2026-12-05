@@ -105,6 +105,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     match env::args_os().nth(1).as_deref() {
+        Some(action) if action == "ssh-component-release" => {
+            lpanel_agent::ssh::activate_release_component().await?;
+            return Ok(());
+        }
+        Some(action) if action == "ssh-probe" => {
+            lpanel_agent::ssh::verify_release_connection().await?;
+            return Ok(());
+        }
+        Some(action) if action == "ssh-serve" => {
+            lpanel_agent::ssh::serve_connection()?;
+            return Ok(());
+        }
+        Some(action) if action == "ssh-authorize" => {
+            lpanel_agent::ssh::authorize(env::args_os().skip(2)).await?;
+            return Ok(());
+        }
         Some(action) if action == "files-worker" => {
             lpanel_agent::files::worker(env::args().skip(2))?;
             return Ok(());
@@ -212,6 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    lpanel_agent::ssh::recover_component(&fs).await;
     let listener = bind_socket(path, user.gid.as_raw()).await?;
     tracing::info!(socket = %path.display(), allowed_uid = user.uid.as_raw(), "listening on agent socket");
     lpanel_agent::serve_with_recovery(listener, user.uid.as_raw(), health).await?;

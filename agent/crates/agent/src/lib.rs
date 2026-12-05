@@ -27,6 +27,7 @@ mod phpmyadmin;
 mod pki;
 mod rebuild;
 mod site;
+pub mod ssh;
 mod system_info;
 pub mod templates;
 mod tools;
@@ -226,6 +227,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
+        "ssh.enable" => ssh::component::TIMEOUT,
         "system.rebuild"
             if request
                 .params

@@ -426,6 +426,9 @@ impl AccountOperation<'_> {
             }
             txn.set_login_expiry(expiry);
         }
+        if suspended {
+            crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
+        }
         if update_expiry || config_changed {
             self.apply(txn).await?;
         }
@@ -555,6 +558,7 @@ impl AccountOperation<'_> {
             provisioning_home,
             !provisioning_home && home_exists,
         ));
+        crate::ssh::drain(fs, self.ops.runner.as_ref(), self.user, self.deadline).await?;
         self.apply(txn).await?;
         Ok(lock)
     }

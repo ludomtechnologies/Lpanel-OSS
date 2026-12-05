@@ -1,0 +1,12 @@
+[Unit]
+Description=Lpanel jailed SSH listener
+
+[Socket]
+ListenStream=2222
+BindIPv6Only=both
+Accept=yes
+MaxConnections=24
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

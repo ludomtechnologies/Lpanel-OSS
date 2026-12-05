@@ -128,6 +128,7 @@ class PlanCreate(BaseModel):
     max_db_user_connections: DatabaseUserConnections = 20
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    ssh_enabled: bool = False
     features: list[PlanText] = Field(default_factory=list)
     is_public: bool = False
     sort_order: SortOrder = 0
@@ -151,6 +152,7 @@ class PlanUpdate(BaseModel):
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None
     laravel_limits: LaravelLimits | None = None
     runtime_limits: RuntimeLimits | None = None
+    ssh_enabled: bool | SkipJsonSchema[None] = None
     revision: Amount
     features: list[PlanText] | SkipJsonSchema[None] = None
     is_public: bool | SkipJsonSchema[None] = None

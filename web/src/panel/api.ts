@@ -40,6 +40,19 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },
+    async sshAccounts(signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/ssh', { cache: 'no-store', signal }))
+    },
+    async addSshKey(account_id: string, body: ClientSchema['SshKeyInput'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/ssh/{account_id}/keys', {
+        params: { path: { account_id } }, body, signal,
+      }))
+    },
+    async revokeSshKey(account_id: string, key_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/ssh/{account_id}/keys/{key_id}', {
+        params: { path: { account_id, key_id } }, signal,
+      }))
+    },
     async refreshDatabaseQuota(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/accounts/{id}/database-quota/refresh', {
         params: { path: { id } }, signal,
