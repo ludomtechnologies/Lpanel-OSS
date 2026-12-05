@@ -56,7 +56,8 @@ case "$1" in
       [[ "$2" == -- && ( "$3" == lpanel-*.service || "$3" == lpanel-*.timer ||
                         "$3" == lpanel-phpmyadmin-exchange.socket || "$3" == lpanel-ssh.socket ||
                         "$3" == lpanel-ssh.slice || "$3" == lpanel-ssh-verify.socket ||
-                        "$3" == lpanel-sshverify.slice ) ]]
+                        "$3" == lpanel-sshverify.slice || "$3" == lpanelftp.slice ||
+                        "$3" == lpanel-terminal.socket || "$3" == lpanel-terminal.slice ) ]]
       if [[ "$3" == lpanel-panel-firewall.service ]]; then
         [[ ! -L "$uninstall_root/etc/systemd/system/sysinit.target.requires/$3" ]]
       fi
@@ -430,6 +431,7 @@ CONF
 cp "$waf_site" "$test_tmp/waf-site"
 cp "$repo/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,-retention.timer} \
   "$uninstall_root/etc/systemd/system/"
+touch "$uninstall_root/active/"{lpanelftp.slice,lpanel-terminal.socket,lpanel-terminal.slice}
 (cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh") >"$test_tmp/default.log"
 assert_removed
 [[ ! -L "$waf_link" && -f "$waf_runtime/server.conf" ]]
