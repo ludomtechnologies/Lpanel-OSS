@@ -1718,7 +1718,7 @@ def test_provisioning_enforces_plan_limits_after_preflight(
             "account.create" if change == "sites_before_site" else "system.info"
         )
         if op == change_after:
-            with Session(app.state.db) as db, db.begin():
+            with Session(app.state.db) as db, write_transaction(db):
                 plan = db.scalars(select(Plan)).one()
                 if change == "disk":
                     plan.disk_mb = 100
