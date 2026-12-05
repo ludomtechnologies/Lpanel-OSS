@@ -919,24 +919,22 @@ impl Operations {
         service: &str,
         deadline: Instant,
     ) -> Result<String, ResponseError> {
-        let (status, exited) = self
-            .read_unit_status(&service_unit(service, self.mysql_provider), deadline)
-            .await?;
-        if service == "postfix" && status == "active" && exited {
-            // Older Postfix packages use an active/exited wrapper for all instances.
-            self.read_unit_status(POSTFIX_INSTANCE, deadline)
-                .await
-                .map(|(status, _)| status)
-        } else {
-            Ok(status)
+        if service == "postfix" {
+            // Debian's umbrella unit can be active even when the daemon fails.
+            match self.read_unit_status(POSTFIX_INSTANCE, deadline).await {
+                Err(error) if matches!(error.code, ErrorCode::NotFound) => {}
+                result => return result,
+            }
         }
+        self.read_unit_status(&service_unit(service, self.mysql_provider), deadline)
+            .await
     }
 
     async fn read_unit_status(
         &self,
         unit: &str,
         deadline: Instant,
-    ) -> Result<(String, bool), ResponseError> {
+    ) -> Result<String, ResponseError> {
         let output = self
             .run(
                 SYSTEMCTL,
@@ -944,7 +942,6 @@ impl Operations {
                     "show",
                     "--property=LoadState",
                     "--property=ActiveState",
-                    "--property=SubState",
                     "--",
                     unit,
                 ],
@@ -960,7 +957,7 @@ impl Operations {
             && property("LoadState=").is_some_and(|state| !state.is_empty())
             && let Some(status) = property("ActiveState=").filter(|state| !state.is_empty())
         {
-            return Ok((status.to_owned(), property("SubState=") == Some("exited")));
+            return Ok(status.to_owned());
         }
         Err(command_failed("systemctl show", &output))
     }

@@ -1273,3 +1273,4 @@ Do not implement another task's feature to satisfy a dependency: use the interfa
 - R1.3 P2 — Reuse the installed certificate when removing aliases or parked domains (resolved in MR2 fix batch).
 - R1.3 P3 — Return temporary redirects for parked domains and include them in account backups (resolved in MR2 fix batch).
 - R8.2 P2/P3 — Count cached HTML page views and show traffic collection progress (resolved in MR2 fix batch).
+- R8.1 P2 — Probe the actual Postfix instance for uptime where present (resolved in MR2 fix batch).

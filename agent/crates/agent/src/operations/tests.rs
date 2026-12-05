@@ -99,15 +99,13 @@ fn write(root: &tempfile::TempDir, path: &str, contents: &str) {
 async fn postfix_status_detects_an_outage_behind_the_legacy_wrapper() {
     let root = tempfile::tempdir().unwrap();
     let runner = Arc::new(FakeRunner::new([
-        output(0, "LoadState=loaded\nActiveState=active\nSubState=exited\n"),
         output(0, "LoadState=loaded\nActiveState=failed\nSubState=failed\n"),
-        output(
-            0,
-            "LoadState=loaded\nActiveState=active\nSubState=running\n",
-        ),
+        output(0, UNIT_STOPPED),
+        output(1, UNIT_MISSING),
+        output(0, UNIT_RUNNING),
     ]));
     let ops = operations(&root, runner.clone());
-    for expected in ["failed", "active"] {
+    for expected in ["failed", "inactive", "active"] {
         let response = request(&ops, "service.status", json!({"service": "postfix"})).await;
         assert_eq!(
             response["result"],
@@ -115,10 +113,18 @@ async fn postfix_status_detects_an_outage_behind_the_legacy_wrapper() {
         );
     }
     let calls = runner.calls();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0].args.last().unwrap(), "postfix.service");
-    assert_eq!(calls[1].args.last().unwrap(), "postfix@-.service");
-    assert_eq!(calls[2].args.last().unwrap(), "postfix.service");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.args.last().unwrap().as_os_str())
+            .collect::<Vec<_>>(),
+        [
+            "postfix@-.service",
+            "postfix@-.service",
+            "postfix@-.service",
+            "postfix.service"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -434,11 +440,12 @@ async fn service_list_identifies_critical_units_and_omits_missing_optional_units
     let runner = Arc::new(FakeRunner::new([
         output(0, "LoadState=loaded\nActiveState=active\n"),
         output(0, "LoadState=loaded\nActiveState=inactive\n"),
-        output(1, "LoadState=not-found\n"), // Postfix
+        output(1, UNIT_MISSING), // Postfix instance
+        output(1, UNIT_MISSING), // Postfix wrapper
         output(0, "LoadState=loaded\nActiveState=active\n"), // Dovecot
         output(1, "LoadState=not-found\n"), // PowerDNS
         output(1, "LoadState=not-found\n"), // ClamAV
-        output(1, ""),                      // Installed PHP-FPM, status probe failed
+        output(1, ""),           // Installed PHP-FPM, status probe failed
     ]));
     let ops = operations(&root, runner);
     let reply = request(&ops, "service.list", json!({})).await;
@@ -832,6 +839,7 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
         output(0, "LoadState=loaded\nActiveState=active\n"),
         output(0, "LoadState=loaded\nActiveState=inactive\n"),
         output(0, "ActiveState=failed\nLoadState=loaded\n"),
+        output(1, UNIT_MISSING),
         output(0, "LoadState=not-found\nActiveState=inactive\n"),
         output(0, PHP_STOP_POLICY),
         output(0, ""),
@@ -888,11 +896,12 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
         }
     }
     let calls = runner.calls();
-    assert_eq!(calls.len(), 8);
-    for (call, unit) in calls[..4].iter().zip([
+    assert_eq!(calls.len(), 9);
+    for (call, unit) in calls[..5].iter().zip([
         "nginx.service",
         "mariadb.service",
         "php8.4-fpm.service",
+        "postfix@-.service",
         "postfix.service",
     ]) {
         assert_eq!(call.program, "/usr/bin/systemctl");
@@ -902,16 +911,15 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
                 "show",
                 "--property=LoadState",
                 "--property=ActiveState",
-                "--property=SubState",
                 "--",
                 unit
             ]
         );
         assert!(call.timeout <= Duration::from_secs(5));
     }
-    assert_eq!(calls[4].args[0], "show");
-    assert_eq!(calls[4].args.last().unwrap(), "php8.4-fpm.service");
-    for (index, unit) in [(5, "php8.4-fpm.service"), (7, "mariadb.service")] {
+    assert_eq!(calls[5].args[0], "show");
+    assert_eq!(calls[5].args.last().unwrap(), "php8.4-fpm.service");
+    for (index, unit) in [(6, "php8.4-fpm.service"), (8, "mariadb.service")] {
         assert_eq!(calls[index].program, "/usr/bin/systemctl");
         assert_eq!(
             calls[index].args,
