@@ -579,6 +579,7 @@ struct Site {
     owner: Owner,
     names: Vec<String>,
     create_request: Option<String>,
+    traffic_id: Option<String>,
     suspended: bool,
     live: bool,
 }
@@ -637,6 +638,7 @@ impl Site {
             owner,
             names: normal.names.clone(),
             create_request: normal.create_request.clone(),
+            traffic_id: normal.traffic_id.clone(),
             suspended,
             live: page.is_some() || normal.path == vhost_path(&normal.names[0]),
         })
@@ -700,6 +702,11 @@ impl Site {
             has_tls,
         )?;
         if !self.suspended {
+            crate::traffic::preserve_logging(
+                &mut vhost.contents,
+                domain,
+                self.traffic_id.as_deref(),
+            )?;
             append_create_marker(&mut vhost.contents, self.create_request.as_deref());
         }
         if previous == vhost.contents {
@@ -763,12 +770,22 @@ impl Site {
             let mut live =
                 render_vhost_with_tls(fs, &self.user, domain, aliases, self.suspended, true)?;
             if !self.suspended {
+                crate::traffic::preserve_logging(
+                    &mut live.contents,
+                    domain,
+                    self.traffic_id.as_deref(),
+                )?;
                 append_create_marker(&mut live.contents, self.create_request.as_deref());
             }
             paths.push(stage_vhost(&mut txn, live)?);
         }
         if self.suspended || !self.live {
             let mut saved = render_vhost_with_tls(fs, &self.user, domain, aliases, false, true)?;
+            crate::traffic::preserve_logging(
+                &mut saved.contents,
+                domain,
+                self.traffic_id.as_deref(),
+            )?;
             append_create_marker(&mut saved.contents, self.create_request.as_deref());
             saved.path.set_extension("off");
             txn.stage_saved_vhost_with_live_dependencies(

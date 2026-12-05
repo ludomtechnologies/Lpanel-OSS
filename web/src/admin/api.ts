@@ -134,6 +134,26 @@ export function createAdminApi({ role, client: api }: PanelApi) {
         params: { path: { target }, query: { before } }, signal,
       }))
     },
+    async managedServices(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/system/services', { cache: 'no-store', signal }))
+    },
+    async acknowledgeNginxControl(action: 'stop' | 'restart', job_id: string, signal: AbortSignal) {
+      checkResponse(await api.POST('/api/admin/system/services/nginx/{action}/{job_id}', { params: { path: { action, job_id } }, signal }))
+    },
+    async controlService(service: string, action: AdminSchema['ServiceOperationView']['action'], confirmed: boolean, signal: AbortSignal) {
+      const result = await api.POST('/api/admin/system/services/{service}/{action}', {
+        params: { path: { service, action } }, body: { confirmed }, signal,
+      })
+      if (result.response.status === 409 && result.error && 'job_id' in result.error) {
+        return { ...result.error, conflict: true }
+      }
+      return { ...responseData(result), conflict: false }
+    },
+    async serviceOperation(job_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/system/service-operations/{job_id}', {
+        params: { path: { job_id } }, cache: 'no-store', signal,
+      }))
+    },
     async serviceStatus(service: string, signal: AbortSignal) {
       try {
         return responseData(await api.GET('/api/admin/system/services/{service}', { params: { path: { service } }, signal }))

@@ -43,6 +43,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async accounts(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts', { signal }))
     },
+    async resourceUsage(id: number | string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/resource-usage', { params: { path: { id } }, cache: 'no-store', signal }))
+    },
     async refreshDatabaseQuota(id: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/client/accounts/{id}/database-quota/refresh', {
         params: { path: { id } }, signal,

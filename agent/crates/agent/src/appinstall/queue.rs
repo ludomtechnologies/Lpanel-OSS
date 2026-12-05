@@ -1,11 +1,16 @@
-use std::{collections::HashSet, io, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    io::{self, Read},
+    path::Path,
+    time::Duration,
+};
 
 use lpanel_proto::{ErrorCode, ResponseError, validate};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::{
-    Pending, check_deadline, fs_error, invalid_recipe, laravel,
+    Pending, check_deadline, fs_error, invalid_recipe, laravel, laravel_slice,
     schedule::{laravel_units, lock_account_launches},
     state::{self, Installed},
 };
@@ -61,6 +66,17 @@ pub(super) fn stage_worker(
     app: &Installed,
     php: &laravel::Php,
 ) -> Result<(), ResponseError> {
+    let contents = render_worker(fs, site, app, php)?;
+    txn.stage_queue_worker(unit(&site.user, &site.domain), Some(contents))
+        .map_err(fs_error)
+}
+
+fn render_worker(
+    fs: &FsRoot,
+    site: &SiteDocroot,
+    app: &Installed,
+    php: &laravel::Php,
+) -> Result<String, ResponseError> {
     if site.owner.uid < 1000
         || site.owner.gid < 1000
         || app.path != "/"
@@ -81,18 +97,30 @@ pub(super) fn stage_worker(
     let project = state::project_docroot(user, domain, app.project.as_deref(), None);
     let uid = site.owner.uid;
     let gid = site.owner.gid;
+    let slice = laravel_slice(uid);
     let stop_seconds = queue::STOP_SECONDS;
-    let contents = format!(
+    Ok(format!(
         "[Unit]\nDescription=Lpanel Laravel queue worker for {domain}\nAfter=mariadb.service\nStartLimitIntervalSec=0\n\n\
-         [Service]\nType=exec\nUser={uid}\nGroup={gid}\nSlice=lpanel-{user}.slice\n\
+         [Service]\nType=exec\nUser={uid}\nGroup={gid}\nSlice={slice}\n\
          WorkingDirectory={project}\nEnvironment=HOME={home}\nEnvironment=TMPDIR={home}\nEnvironment=PATH=/usr/bin:/bin:/opt/lpanel/tools/bin\n\
          Environment=PHP_INI_SCAN_DIR=/etc/php/{version}/fpm/conf.d\n\
          ExecStart=/usr/bin/php{version} -c /etc/php/{version}/fpm/php.ini artisan queue:work database --max-time=30 --timeout=45 --no-interaction\n\
          Restart=always\nRestartSec=5s\nKillMode=mixed\nTimeoutStopSec={stop_seconds}s\n\
-         NoNewPrivileges=yes\nLimitFSIZE=256M\nMemoryMax={memory_mb}M\nCPUQuota={cpu_percent}%\nTasksMax={tasks_max}\n"
-    );
-    txn.stage_queue_worker(unit(user, domain), Some(contents))
-        .map_err(fs_error)
+         NoNewPrivileges=yes\nLimitFSIZE=256M\nMemoryMax={memory_mb}M\nCPUQuota={cpu_percent}%\nIOAccounting=yes\nTasksMax={tasks_max}\n"
+    ))
+}
+
+fn unit_matches(fs: &FsRoot, unit: &str, contents: &str) -> Result<bool, ResponseError> {
+    let file = match fs.open_trusted_file(&queue::unit_path(unit), 0o022) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let mut current = Vec::new();
+    file.take(contents.len() as u64 + 1)
+        .read_to_end(&mut current)
+        .map_err(fs_error)?;
+    Ok(current == contents.as_bytes())
 }
 
 fn is_laravel(app: &Installed) -> bool {
@@ -300,14 +328,18 @@ pub(crate) async fn restore_workers(ops: &Operations) {
                 return Ok(());
             };
             let unit = unit(user, domain);
-            if unit_exists(fs, &unit)? {
+            let php = laravel::Php::for_site(fs, user)?;
+            let contents = render_worker(fs, &site, &app, &php)?;
+            if unit_matches(fs, &unit, &contents)? {
                 queue::ensure_started(ops.runner.as_ref(), &unit, deadline)
                     .await
                     .map_err(config_error)?;
             } else {
-                let php = laravel::Php::for_site(fs, user)?;
                 let mut txn = ConfigTxn::new(fs.clone());
-                stage_worker(fs, &mut txn, &site, &app, &php)?;
+                txn.stage_queue_worker(unit, Some(contents))
+                    .map_err(fs_error)?;
+                // An already-running legacy worker gets its full stop timeout.
+                let deadline = Instant::now() + queue::LIFECYCLE_TIMEOUT;
                 txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
                     .await
                     .map_err(config_error)?;

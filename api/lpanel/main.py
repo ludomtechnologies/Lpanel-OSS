@@ -31,6 +31,7 @@ from lpanel.services import (
     php_versions,
     phpmyadmin,
     ssl,
+    system,
     wordpress,
 )
 from lpanel.services.auth import run_credential_cleanup
@@ -81,6 +82,9 @@ def create_app(
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         guard.SCAN: guard_scan,
+        system.NGINX_RESTART: partial(system.run_service_control, agent, engine),
+        system.NGINX_STOP: partial(system.run_service_control, agent, engine),
+        system.SERVICE_CONTROL: partial(system.run_service_control, agent, engine),
         appinstall.INSTALL: partial(
             appinstall.run_job,
             engine,
@@ -112,8 +116,20 @@ def create_app(
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     backups.KIND: 1,
+                    system.NGINX_RESTART: 1,
+                    system.NGINX_STOP: 1,
+                    system.SERVICE_CONTROL: 1,
                 },
                 recovery_handlers={
+                    system.NGINX_STOP: partial(
+                        system.reconcile_service_control, recovery_agent
+                    ),
+                    system.NGINX_RESTART: partial(
+                        system.reconcile_service_control, recovery_agent
+                    ),
+                    system.SERVICE_CONTROL: partial(
+                        system.reconcile_service_control, recovery_agent
+                    ),
                     backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),

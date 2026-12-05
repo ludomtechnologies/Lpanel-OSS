@@ -7,18 +7,24 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from lpanel.agent import (
     AgentClient,
+    AgentConnectionError,
+    AgentError,
+    AgentNotFoundError,
     AgentProtocolError,
+    AgentTimeoutError,
     AgentValidationError,
 )
+from lpanel.db import write_transaction
 from lpanel.license import release_version
-from lpanel.models import Account, Site
-from lpanel.services import accounts, hosted_config, hosting_tools
+from lpanel.models import Account, Job, Site, User
+from lpanel.services import accounts, hosted_config, hosting_tools, jobs
 from lpanel.services.audit import audit
+from lpanel.services.auth import utcnow
 
 UPDATE_STATUS_FILE = Path("/var/lib/lpanel/update-status.json")
 MANUAL_UPDATE_STATUS_FILE = Path("/var/lib/lpanel/manual-update-status.json")
@@ -27,6 +33,13 @@ PROC_LOCKS_FILE = Path("/proc/locks")
 _UPDATE_STATUS_MAX_BYTES = 64 * 1024
 _UPDATER_UID = 0
 _ATTEMPT_ID_PATTERN = r"^[0-9a-f]{32}$"
+NGINX_RESTART = "nginx.restart"
+NGINX_STOP = "nginx.stop"
+SERVICE_CONTROL = "service.control"
+_NGINX_ACK_TIMEOUT = 30
+# Tolerate agent reconnects beyond the agent's 600-second execution deadline.
+_SERVICE_RECONNECT_TIMEOUT = 720
+_SERVICE_RPC_TIMEOUT = 5.0
 # Leave space below the agent's 1 MiB line limit for the RPC envelope and fields.
 _REBUILD_CHUNK_BYTES = 1024 * 1024 - 1024
 _REBUILD_SESSION_BYTES = 16 * 1024 * 1024
@@ -69,9 +82,280 @@ class ServiceStatus(BaseModel):
     status: str
 
 
-class ServiceRestart(BaseModel):
+type ServiceAction = Literal["start", "stop", "restart"]
+type NginxDisruptiveAction = Literal["stop", "restart"]
+type ServiceOperationStatus = Literal["running", "succeeded", "failed", "timed_out"]
+
+
+class ServiceOperationAccepted(BaseModel):
+    job_id: str
+
+
+class ServiceOperationView(ServiceOperationAccepted):
     service: str
-    restarted: bool
+    action: ServiceAction
+    status: ServiceOperationStatus
+    error: str | None
+
+
+class AgentServiceError(BaseModel):
+    message: str
+
+
+class AgentServiceOperation(BaseModel):
+    operation_id: int
+    status: ServiceOperationStatus
+    error: AgentServiceError | None = None
+
+
+class ServiceOperationBusy(Exception):
+    def __init__(self, job_id: int) -> None:
+        self.job_id = str(job_id)
+
+
+def prepare_service_control(
+    db: Session,
+    service: str,
+    action: ServiceAction,
+    confirmed: bool,
+    user_id: int,
+    ip: str,
+) -> ServiceOperationAccepted:
+    kind = (
+        f"nginx.{action}"
+        if service == "nginx" and action != "start"
+        else SERVICE_CONTROL
+    )
+    with write_transaction(db):
+        target = (Job.kind == SERVICE_CONTROL) & (
+            Job.params["service"].as_string() == service
+        )
+        if service == "nginx":
+            target = target | Job.kind.in_((NGINX_RESTART, NGINX_STOP))
+        active = db.scalar(
+            select(Job.id).where(Job.status.in_(("queued", "running")), target).limit(1)
+        )
+        if active is not None:
+            raise ServiceOperationBusy(active)
+        job = jobs.enqueue(
+            db,
+            kind,
+            {
+                "service": service,
+                "action": action,
+                "confirmed": confirmed,
+                "user_id": user_id,
+                "ip": ip,
+            },
+            user_id=user_id,
+            ip=ip,
+            audit_details={"service": service, "action": action},
+        )
+        return ServiceOperationAccepted(job_id=str(job.id))
+
+
+def acknowledge_nginx_control(
+    db: Session, action: NginxDisruptiveAction, job_id: int, user_id: int, ip: str
+) -> bool:
+    with write_transaction(db):
+        job = db.get(Job, job_id)
+        if (
+            job is None
+            or job.kind != f"nginx.{action}"
+            or job.params.get("user_id") != user_id
+        ):
+            return False
+        if job.params.get("acknowledged") is True:
+            return True
+        if job.status not in ("queued", "running") or _nginx_ack_expired(job):
+            return False
+        job.params = {**job.params, "acknowledged": True}
+        audit(
+            db,
+            f"service.{action}.acknowledge",
+            "nginx",
+            user_id=user_id,
+            ip=ip,
+            details={"job_id": str(job_id)},
+        )
+        return True
+
+
+def _nginx_ack_expired(job: Job) -> bool:
+    return (utcnow() - job.created_at).total_seconds() >= _NGINX_ACK_TIMEOUT
+
+
+def _nginx_acknowledged(engine: Engine, job_id: int, *, final: bool = False) -> bool:
+    # Serialize the final check with an acknowledgement already committing.
+    with Session(engine) as db, write_transaction(db) if final else db.begin():
+        job = db.get(Job, job_id)
+        return job is not None and job.params.get("acknowledged") is True
+
+
+def _service_target(job: Job) -> tuple[str, ServiceAction] | None:
+    if job.kind == NGINX_RESTART:
+        return "nginx", "restart"
+    if job.kind == NGINX_STOP:
+        return "nginx", "stop"
+    service, action = job.params.get("service"), job.params.get("action")
+    if (
+        job.kind == SERVICE_CONTROL
+        and isinstance(service, str)
+        and (action == "start" or action == "stop" or action == "restart")
+    ):
+        return service, action
+    return None
+
+
+def get_service_operation(db: Session, job_id: int) -> ServiceOperationView | None:
+    with db.begin():
+        job = db.get(Job, job_id)
+        if job is None or (target := _service_target(job)) is None:
+            return None
+        service, action = target
+        status: ServiceOperationStatus = "running"
+        if job.status == "ok":
+            status = "succeeded"
+        elif job.status == "failed":
+            status = (
+                "timed_out"
+                if (job.result or {}).get("status") == "timed_out"
+                else "failed"
+            )
+        return ServiceOperationView(
+            job_id=str(job_id),
+            service=service,
+            action=action,
+            status=status,
+            error=job.error,
+        )
+
+
+def _service_outcome(
+    job: Job,
+    target: tuple[str, ServiceAction],
+    status: Literal["succeeded", "failed", "timed_out"],
+    error: str | None = None,
+) -> jobs.JobOutcome:
+    service, action = target
+
+    def persist(db: Session) -> bool:
+        user_id, ip = job.params.get("user_id"), job.params.get("ip")
+        actor = db.get(User, user_id) if isinstance(user_id, int) else None
+        audit(
+            db,
+            f"service.{action}",
+            service,
+            user_id=actor.id if actor is not None else None,
+            ip=ip if isinstance(ip, str) else None,
+            details={"job_id": str(job.id), "status": status, "error": error},
+        )
+        return True
+
+    return jobs.JobOutcome(result={"status": status}, error=error, persist=persist)
+
+
+async def run_service_control(
+    agent: AgentClient, engine: Engine, job: Job
+) -> jobs.JobOutcome:
+    target = _service_target(job)
+    if target is None:
+        return jobs.JobOutcome(error="Invalid service operation.")
+    service, action = target
+    requires_ack = job.kind in (NGINX_RESTART, NGINX_STOP)
+    if requires_ack:
+        # Wait for proof that the browser received the job ID through nginx.
+        while not await jobs.run_db_operation(_nginx_acknowledged, engine, job.id):
+            if _nginx_ack_expired(job):
+                if not await jobs.run_db_operation(
+                    _nginx_acknowledged, engine, job.id, final=True
+                ):
+                    return _service_outcome(
+                        job,
+                        target,
+                        "timed_out",
+                        f"The browser did not acknowledge the nginx {action} in time.",
+                    )
+                break
+            await asyncio.sleep(0.25)
+
+    try:
+        await agent.call(
+            f"service.{action}",
+            {
+                "service": service,
+                "confirmed": requires_ack or job.params.get("confirmed") is True,
+                "operation_id": job.id,
+            },
+            response_timeout=_SERVICE_RPC_TIMEOUT,
+        )
+    except (AgentConnectionError, AgentTimeoutError, AgentProtocolError):
+        # A lost submission reply may mean the agent is already running it.
+        pass
+    except AgentError as error:
+        return _service_outcome(job, target, "failed", error.message)
+    return jobs.JobOutcome(reconcile=True)
+
+
+async def reconcile_service_control(
+    agent: AgentClient, job: Job
+) -> jobs.JobOutcome | None:
+    target = _service_target(job)
+    if target is None:
+        return jobs.JobOutcome(error="Invalid service operation.")
+    try:
+        result = await call_agent(
+            agent,
+            "service.operation",
+            AgentServiceOperation,
+            {"service": target[0], "operation_id": job.id},
+            response_timeout=_SERVICE_RPC_TIMEOUT,
+        )
+        if result.operation_id != job.id:
+            raise AgentProtocolError(
+                "The agent returned a different service operation."
+            )
+    except AgentNotFoundError:
+        return _service_outcome(
+            job,
+            target,
+            "failed",
+            "The agent has no result for this operation. Check the unit state.",
+        )
+    except (AgentConnectionError, AgentTimeoutError, AgentProtocolError):
+        if (utcnow() - job.created_at).total_seconds() < _SERVICE_RECONNECT_TIMEOUT:
+            return None
+        return _service_outcome(
+            job, target, "timed_out", "Could not retrieve the service operation result."
+        )
+    except AgentError as error:
+        return _service_outcome(job, target, "failed", error.message)
+
+    if result.status == "running":
+        return None
+    if result.status == "timed_out":
+        return _service_outcome(
+            job,
+            target,
+            "timed_out",
+            "The service operation timed out. Check the unit state.",
+        )
+    if result.status == "failed":
+        message = (
+            result.error.message if result.error else "The service operation failed."
+        )
+        return _service_outcome(job, target, "failed", message)
+    return _service_outcome(job, target, "succeeded")
+
+
+class ManagedService(BaseModel):
+    service: str
+    status: str | None
+    critical: bool
+
+
+class ManagedServices(BaseModel):
+    services: list[ManagedService]
 
 
 class RebuildPlan(BaseModel):

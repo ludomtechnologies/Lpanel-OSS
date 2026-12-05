@@ -6,6 +6,8 @@ import { clientRoutes } from './routes'
 const icons = {
   home: LayoutDashboard,
   sites: Globe,
+  traffic: Globe,
+  'resource-usage': Boxes,
   files: Folder,
   dns: Globe,
   apps: Boxes,

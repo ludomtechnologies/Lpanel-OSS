@@ -21,12 +21,12 @@ use tokio::{
 
 use crate::{
     account::{config_error, verify_rebuild_accounts},
-    config_txn::{CONFIG_LOCK, ConfigError, ConfigGuard, ConfigTxn},
+    config_txn::{ConfigError, ConfigGuard, ConfigTxn},
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{
         agent_owner, append_create_marker, hosted_names_overlap, hosting_tools, nginx_command,
-        php_binary_exists, php_command, php_test, read_create_request, test_nginx,
+        php_binary_exists, php_command, php_test, read_create_request, server_names, test_nginx,
     },
     system_info::PHP_ROOT,
     templates::{
@@ -93,7 +93,7 @@ pub(crate) async fn dispatch_with_env(
         .await;
     }
     let fs = ops.fs.clone();
-    let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+    let lock = timeout_at(deadline, fs.lock_local_configuration())
         .await
         .map_err(|_| timed_out())?;
     let result = timeout_at(
@@ -207,6 +207,7 @@ enum DesiredFile {
         site: Arc<HostedSite>,
         suspended: bool,
         create_request: Option<String>,
+        traffic_id: Option<String>,
     },
     Pool {
         user: String,
@@ -229,6 +230,7 @@ impl DesiredFile {
                 site,
                 suspended,
                 create_request,
+                traffic_id,
             } => {
                 let mut config = render_vhost_with_saved_rules(
                     fs,
@@ -237,6 +239,11 @@ impl DesiredFile {
                     &site.aliases,
                     *suspended,
                     site.rules.as_ref(),
+                )?;
+                crate::traffic::preserve_logging(
+                    &mut config.contents,
+                    &site.domain,
+                    traffic_id.as_deref(),
                 )?;
                 append_create_marker(&mut config.contents, create_request.as_deref());
                 config
@@ -329,6 +336,7 @@ fn index_desired<'a>(
             }
         }
         let mut normal = vhost_path(&domain);
+        let traffic_id = existing_traffic_id(fs, &site.user, &domain, &normal)?;
         let (rules, stage_rules) = hosting_tools::rebuild_rules(
             fs,
             &site.user,
@@ -352,6 +360,7 @@ fn index_desired<'a>(
                     site: hosted.clone(),
                     suspended: true,
                     create_request: None,
+                    traffic_id: None,
                 },
             )?;
             normal.set_extension("off");
@@ -362,10 +371,52 @@ fn index_desired<'a>(
                 site: hosted,
                 suspended: false,
                 create_request: None,
+                traffic_id,
             },
         )?;
     }
     Ok(desired)
+}
+
+fn existing_traffic_id(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    live: &Path,
+) -> Result<Option<String>, ResponseError> {
+    let mut existing = None;
+    // Rebuild can move the normal vhost between the live and saved paths.
+    for path in [live, &live.with_extension("off")] {
+        let file = match fs.open_trusted_file(path, 0o022) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound || untrusted_config(&error) => {
+                continue;
+            }
+            Err(error) => return Err(fs_error(error)),
+        };
+        let mut file = BufReader::new(file);
+        let header = file.fill_buf().map_err(fs_error)?;
+        if !header.starts_with(MANAGED_MARKER) || !vhost_owned_by(header, user) {
+            continue;
+        }
+        // The suspension marker occupies the same line as the traffic marker.
+        let Some(id) = crate::traffic::logging_id(header).map(str::to_owned) else {
+            continue;
+        };
+        let mut config = String::new();
+        file.read_to_string(&mut config).map_err(fs_error)?;
+        if server_names(&config).first().map(String::as_str) != Some(domain) {
+            continue;
+        }
+        if existing.as_ref().is_some_and(|previous| previous != &id) {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                format!("conflicting traffic log identifiers for {domain}"),
+            ));
+        }
+        existing = Some(id);
+    }
+    Ok(existing)
 }
 
 #[derive(Default)]
@@ -664,17 +715,7 @@ impl Plan {
             let mut file = match fs.open_trusted_file(&path, 0o022) {
                 Ok(file) => Some(BufReader::new(file)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
-                    ) || matches!(
-                        error.raw_os_error(),
-                        Some(nix::libc::ELOOP | nix::libc::ENXIO)
-                    ) =>
-                {
-                    None
-                }
+                Err(error) if untrusted_config(&error) => None,
                 Err(error) => return Err(fs_error(error)),
             };
             let candidate = desired.files.remove(&path);
@@ -779,6 +820,16 @@ fn config_names(fs: &FsRoot, directory: &Path) -> Result<Vec<std::ffi::OsString>
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(fs_error(error)),
     }
+}
+
+fn untrusted_config(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+    ) || matches!(
+        error.raw_os_error(),
+        Some(nix::libc::ELOOP | nix::libc::ENXIO)
+    )
 }
 
 fn unmanaged_conflict(path: &Path) -> ResponseError {

@@ -23,6 +23,20 @@ pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 pub(crate) const TLS_CERT_FILE: &str = "fullchain.pem";
 pub(crate) const TLS_KEY_FILE: &str = "privkey.pem";
 const ACCESS_LOG_SUFFIX: &str = ".access.log";
+
+pub(crate) fn access_log_path(domain: &str) -> String {
+    let stem = file_stem(domain, ACCESS_LOG_SUFFIX);
+    format!("/var/log/nginx/domains/{stem}{ACCESS_LOG_SUFFIX}")
+}
+
+pub(crate) fn traffic_log_path(domain: &str, id: &str) -> String {
+    // The underscore keeps this name distinct from every legacy domain log.
+    let suffix = format!(".traffic_{id}{ACCESS_LOG_SUFFIX}");
+    // Leave space for numbered and compressed rotations.
+    let stem = file_stem(domain, &format!("{suffix}.99.gz"));
+    format!("/var/log/nginx/domains/{stem}{suffix}")
+}
+
 const NAME_MAX: usize = 255;
 
 pub(crate) fn vhost_owned_by(header: &[u8], user: &str) -> bool {
@@ -236,7 +250,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
         socket => php_socket(user),
         tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
-        access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
+        access_log => access_log_path(domain),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };
     let name = if suspended { "suspended" } else { "site" };

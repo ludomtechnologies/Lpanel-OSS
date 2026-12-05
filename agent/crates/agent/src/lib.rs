@@ -26,10 +26,12 @@ mod php_versions;
 mod phpmyadmin;
 mod pki;
 mod rebuild;
+mod resource_usage;
 mod site;
 mod system_info;
 pub mod templates;
 mod tools;
+mod traffic;
 
 pub use phpmyadmin::{
     prepare_storage as prepare_phpmyadmin_storage, unmount_storage as unmount_phpmyadmin_storage,
@@ -88,6 +90,7 @@ pub async fn serve_with_recovery(
     let firewall = ops.clone();
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
+    let traffic = tokio::spawn(traffic::run(ops.clone()));
     let result = serve_with_context(
         allowed_uid,
         || async { listener.accept().await.map(|(stream, _)| stream) },
@@ -101,6 +104,7 @@ pub async fn serve_with_recovery(
     hosted.abort();
     firewall.abort();
     metrics.abort();
+    traffic.abort();
     result
 }
 

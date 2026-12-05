@@ -692,6 +692,16 @@ fn empty_params(params: &Map<String, Value>, message: &'static str) -> Result<()
     }
 }
 
+/// Managed services and whether their controls require explicit confirmation.
+pub const MANAGED_SERVICES: &[(&str, bool)] = &[
+    ("nginx", true),
+    ("mariadb", true),
+    ("postfix", false),
+    ("dovecot", false),
+    ("pdns", false),
+    ("clamav-daemon", false),
+];
+
 /// Accept only the named panel services and installed PHP-FPM versions.
 pub fn service_params<'a>(
     params: &'a Map<String, Value>,
@@ -703,17 +713,107 @@ pub fn service_params<'a>(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("expected only a string service parameter"))?;
 
-    match service {
-        "nginx" | "mariadb" | "postfix" => Ok(service),
-        _ => {
-            let version = service
-                .strip_prefix("php")
-                .and_then(|service| service.strip_suffix("-fpm"))
-                .ok_or_else(|| invalid("service is not allowed"))?;
-            php_version_at(version, php_root)?;
-            Ok(service)
-        }
+    service_requires_confirmation(service, php_root)?;
+    Ok(service)
+}
+
+fn service_requires_confirmation(service: &str, php_root: &Path) -> Result<bool, ResponseError> {
+    if let Some((_, critical)) = MANAGED_SERVICES.iter().find(|(name, _)| *name == service) {
+        return Ok(*critical);
     }
+    let version = service
+        .strip_prefix("php")
+        .and_then(|service| service.strip_suffix("-fpm"))
+        .ok_or_else(|| invalid("service is not allowed"))?;
+    php_version_at(version, php_root)?;
+    Ok(true)
+}
+
+pub fn service_list_params(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "service.list takes no parameters")
+}
+
+pub fn service_control_params<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+) -> Result<&'a str, ResponseError> {
+    control_service(params, php_root, 0)
+}
+
+fn control_service<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+    extra_fields: usize,
+) -> Result<&'a str, ResponseError> {
+    let expected = || invalid("expected a service name and optional boolean confirmation");
+    let confirmation = params.get("confirmed");
+    let service = params
+        .get("service")
+        .filter(|_| params.len() == 1 + usize::from(confirmation.is_some()) + extra_fields)
+        .and_then(Value::as_str)
+        .ok_or_else(expected)?;
+    let confirmed = match confirmation {
+        Some(value) => value.as_bool().ok_or_else(expected)?,
+        None => false,
+    };
+    if service_requires_confirmation(service, php_root)? && !confirmed {
+        return Err(invalid("confirmation is required for this service"));
+    }
+    Ok(service)
+}
+
+pub fn service_operation_params(params: &Map<String, Value>) -> Result<(&str, i64), ResponseError> {
+    let service = params
+        .get("service")
+        .filter(|_| params.len() == 2)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a service name and operation ID"))?;
+    validate_operation_service(service)?;
+    Ok((service, service_operation_id(params)?))
+}
+
+pub fn service_job_params<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+) -> Result<(&'a str, i64), ResponseError> {
+    let id = service_operation_id(params)?;
+    Ok((control_service(params, php_root, 1)?, id))
+}
+
+fn service_operation_id(params: &Map<String, Value>) -> Result<i64, ResponseError> {
+    params
+        .get("operation_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| invalid("operation_id: expected a positive integer"))
+}
+
+fn validate_operation_service(service: &str) -> Result<(), ResponseError> {
+    if MANAGED_SERVICES.iter().any(|(name, _)| *name == service) {
+        return Ok(());
+    }
+    let version = service
+        .strip_prefix("php")
+        .and_then(|service| service.strip_suffix("-fpm"))
+        .ok_or_else(|| invalid("service is not allowed"))?;
+    php_version_name(version)
+}
+
+pub fn resource_usage_params(params: &Map<String, Value>) -> Result<(&str, i64), ResponseError> {
+    if params.len() != 2 {
+        return Err(invalid("expected only user and client_id parameters"));
+    }
+    let user = params
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string user parameter"))?;
+    account_name(user)?;
+    let client_id = params
+        .get("client_id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| invalid("client_id: expected a positive integer"))?;
+    Ok((user, client_id))
 }
 
 fn invalid(message: &'static str) -> ResponseError {
@@ -1053,6 +1153,49 @@ pub fn site_delete_params<'a>(
         return Err(invalid("expected only user and domain parameters"));
     }
     site_identity(params, passwd_path)
+}
+
+pub fn traffic_report_params(
+    params: &Map<String, Value>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<(&str, String, &str, Option<i64>), ResponseError> {
+    if params.len() != 4 {
+        return Err(invalid(
+            "expected only user, domain, month and client_id parameters",
+        ));
+    }
+    let client_id = match params.get("client_id") {
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| invalid("client_id: expected a positive integer or null"))?,
+        ),
+        None => return Err(invalid("missing client_id parameter")),
+    };
+    let user = params
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string user parameter"))?;
+    let name = params
+        .get("domain")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string domain parameter"))?;
+    let month = params
+        .get("month")
+        .and_then(Value::as_str)
+        .filter(|month| {
+            let Some((year, month)) = month.split_once('-') else {
+                return false;
+            };
+            year.len() == 4
+                && !year.starts_with('0')
+                && year.bytes().all(|byte| byte.is_ascii_digit())
+                && matches!(month.as_bytes(), [b'0', b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+        })
+        .ok_or_else(|| invalid("month: expected YYYY-MM"))?;
+    Ok((user, domain_with_env(name, read_env)?, month, client_id))
 }
 
 pub fn ssl_site_params<'a>(

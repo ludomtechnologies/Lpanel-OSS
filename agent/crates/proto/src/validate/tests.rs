@@ -70,6 +70,35 @@ fn usernames_fail_closed_on_passwd_errors() {
 }
 
 #[test]
+fn traffic_report_requires_an_explicit_client_id_or_admin_scope() {
+    use serde_json::json;
+
+    let mut params = json!({"user": "alice", "domain": "site.example.test", "month": "2026-12"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let parse = |params: &Map<String, Value>| {
+        traffic_report_params(params, system_domain_env).map(|(_, _, _, client_id)| client_id)
+    };
+    assert_invalid(parse(&params), "missing caller identity");
+    for value in [
+        json!(0),
+        json!(-1),
+        json!(true),
+        json!("1"),
+        json!(1.0),
+        json!(u64::MAX),
+    ] {
+        params.insert("client_id".into(), value);
+        assert_invalid(parse(&params), "invalid caller identity");
+    }
+    params.insert("client_id".into(), Value::Null);
+    assert_eq!(parse(&params).unwrap(), None);
+    params.insert("client_id".into(), json!(i64::MAX));
+    assert_eq!(parse(&params).unwrap(), Some(i64::MAX));
+}
+
+#[test]
 fn domains_normalize_case_and_idna() {
     for (input, canonical) in [
         ("ExAmPlE.COM", "example.com"),

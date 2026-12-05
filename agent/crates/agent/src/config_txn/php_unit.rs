@@ -126,6 +126,17 @@ pub(super) async fn reload(
     Ok(())
 }
 
+pub(crate) async fn verify_php_stop_policy(
+    runner: &dyn CommandRunner,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    if php_service_version(unit).is_some() {
+        verify(runner, unit, deadline).await?;
+    }
+    Ok(())
+}
+
 async fn verify(
     runner: &dyn CommandRunner,
     unit: &str,

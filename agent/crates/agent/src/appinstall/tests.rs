@@ -250,6 +250,9 @@ impl CommandRunner for Runner {
                     let owner = fs::metadata(workdir)?;
                     assert!(argv.contains(&format!("--uid={}", owner.uid()).as_str()));
                     assert!(argv.contains(&format!("--gid={}", owner.gid()).as_str()));
+                    assert!(
+                        argv.contains(&format!("--slice=lpanel-{}.slice", owner.uid()).as_str())
+                    );
                     assert!(argv.contains(&"--property=NoNewPrivileges=yes"));
                     assert!(argv.contains(&"--property=MemoryMax=192M"));
                     assert!(argv.contains(&"--property=CPUQuota=40%"));
@@ -3437,9 +3440,10 @@ async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
     let unit = queue::unit("alice", "example.com");
     let contents = fs::read_to_string(fixture.at("etc/systemd/system").join(unit)).unwrap();
     for directive in [
-        "Slice=lpanel-alice.slice",
+        "Slice=lpanel-23001.slice",
         "MemoryMax=192M",
         "CPUQuota=40%",
+        "IOAccounting=yes",
         "TasksMax=19",
         "Restart=always",
         "RestartSec=5s",
@@ -3452,6 +3456,44 @@ async fn persistent_queue_worker_has_graceful_shutdown_and_plan_limits() {
         );
     }
     assert!(contents.contains("queue:work database --max-time=30 --timeout=45"));
+}
+
+#[tokio::test]
+async fn startup_migrates_a_legacy_queue_unit_without_restarting_current_units() {
+    let fixture = Fixture::new(Failure::None);
+    fixture.install_laravel(true).await.unwrap();
+    let unit = queue::unit("alice", "example.com");
+    let path = fixture.at("etc/systemd/system").join(&unit);
+    let current = fs::read_to_string(&path).unwrap();
+    let legacy = current
+        .replace("Slice=lpanel-23001.slice", "Slice=lpanel-alice.slice")
+        .replace("IOAccounting=yes\n", "");
+    fs::write(&path, legacy).unwrap();
+    fixture.runner.calls.lock().unwrap().clear();
+
+    queue::restore_workers(&fixture.ops).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), current);
+    {
+        let calls = fixture.runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|cmd| cmd.program == "/usr/bin/systemd-analyze")
+        );
+        assert!(calls.iter().any(|cmd| cmd.args == ["stop", "--", &unit]));
+        assert!(calls.iter().any(|cmd| cmd.args == ["start", "--", &unit]));
+    }
+    fixture.runner.calls.lock().unwrap().clear();
+    queue::restore_workers(&fixture.ops).await;
+    assert!(
+        fixture
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|cmd| { cmd.program == "/usr/bin/systemctl" && cmd.args[0] == "show" })
+    );
 }
 
 #[tokio::test]

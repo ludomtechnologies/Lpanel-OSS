@@ -130,8 +130,8 @@ pub(super) async fn drain(
     deadline: Instant,
 ) -> Result<(), ConfigError> {
     // No live file has changed. Permit scheduler reads during the drain.
-    // Writers in this process still hold CONFIG_LOCK, and activation refuses
-    // the durable journal even if it races the flock conversion.
+    // The local configuration mutex still excludes writers. If activation
+    // races the flock conversion, it sees the durable journal and refuses.
     lock.relock(FlockArg::LockShared).map_err(lock_error)?;
     let stopped = stop(runner, workers, deadline).await;
     let lock = lock.clone();

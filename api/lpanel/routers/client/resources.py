@@ -29,6 +29,7 @@ from lpanel.services import (
     databases,
     php_versions,
     phpmyadmin,
+    resource_usage,
     sites,
     ssl,
 )
@@ -37,6 +38,16 @@ from lpanel.services.database_quota import DatabaseQuotaView
 
 router = APIRouter()
 RATE_LIMITED = {"description": "Operation limit reached. See Retry-After."}
+
+
+@router.get("/accounts/{id}/resource-usage")
+async def account_resource_usage(
+    id: AccountId, db: Db, agent: Agent, user: Client
+) -> resource_usage.ResourceUsage:
+    try:
+        return await resource_usage.report(db, agent, id, user.id)
+    except accounts.AccountNotFound as error:
+        raise HTTPException(404, str(error)) from None
 
 
 @router.get("/sites/php-versions")
@@ -67,6 +78,11 @@ class ClientPlanLimits(BaseModel):
 
 class ClientAccountView(BaseModel):
     id: int
+    id_exact: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Exact decimal ID when it exceeds JavaScript's safe integer range.",
+    )
     username: str
     status: Literal["active", "suspended", "deleting"]
     plan: ClientPlanLimits
@@ -203,6 +219,7 @@ def list_accounts(user: Client, db: Db) -> list[ClientAccountView]:
             ClientAccountView.model_validate(
                 {
                     "id": account.id,
+                    "id_exact": str(account.id) if account.id >= 2**53 else None,
                     "username": account.username,
                     "status": account.lifecycle_status,
                     "plan": plan,

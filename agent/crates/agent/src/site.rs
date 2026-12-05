@@ -471,6 +471,8 @@ fn prepare_create(
     let (owner, web_gid) = site_owner(fs, user)?;
     let root = crate::appinstall::docroot(fs, user, domain)?;
     let mut vhost = templates.render_active_vhost(&root)?;
+    crate::traffic::enable_logging(&mut vhost.contents, domain, &crate::traffic::new_id()?)
+        .map_err(fs_error)?;
     append_create_marker(&mut vhost.contents, request_id);
     let disabled = vhost.path.with_extension("off");
     for existing in existing_vhosts {
@@ -682,6 +684,7 @@ fn prepare_aliases(
     suspended: Option<&Vhost>,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
     let mut rendered = render_vhost(fs, user, domain, aliases, false)?;
+    crate::traffic::preserve_logging(&mut rendered.contents, domain, site.traffic_id.as_deref())?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     let page_config = suspended
         .map(|_| render_vhost(fs, user, domain, aliases, true))
@@ -747,6 +750,53 @@ pub(crate) fn require_mail_owner(
     let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
     managed_vhost(&vhosts, user, domain)?;
     Ok(())
+}
+
+pub(crate) struct TrafficConfig {
+    pub(crate) path: PathBuf,
+    pub(crate) domain: String,
+    pub(crate) id: Option<String>,
+}
+
+pub(crate) fn traffic_configurations(
+    fs: &FsRoot,
+    deadline: Instant,
+) -> Result<Vec<TrafficConfig>, ResponseError> {
+    Ok(hosted_vhosts(fs, deadline, None)?
+        .into_iter()
+        .filter_map(|vhost| {
+            if !vhost.managed || vhost.suspended || vhost.owner.is_none() {
+                return None;
+            }
+            let domain = vhost.names.into_iter().next()?;
+            let path = vhost_path(&domain);
+            (validate::normalize_domain(&domain).as_deref().ok() == Some(&domain)
+                && vhost.path.with_extension("conf") == path)
+                .then_some(TrafficConfig {
+                    path: vhost.path,
+                    domain,
+                    id: vhost.traffic_id,
+                })
+        })
+        .collect())
+}
+
+pub(crate) fn traffic_identity(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<Option<String>, ResponseError> {
+    let live = vhost_path(domain);
+    let mut vhosts = Vec::new();
+    for path in [live.with_extension("off"), live] {
+        match fs.open_trusted_file(&path, 0o022) {
+            Ok(file) => vhosts.push(read_vhost(file, path, Some(user))?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(fs_error(error)),
+        }
+    }
+    let (normal, _) = managed_vhost(&vhosts, user, domain)?;
+    Ok(normal.traffic_id.clone())
 }
 
 fn managed_vhost<'a>(
@@ -836,6 +886,7 @@ struct Vhost {
     owner: Option<String>,
     names: Vec<String>,
     create_request: Option<String>,
+    traffic_id: Option<String>,
 }
 
 impl Vhost {
@@ -896,6 +947,7 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             owner: None,
             names: Vec::new(),
             create_request: None,
+            traffic_id: None,
         });
     }
     let mut bytes = Vec::new();
@@ -967,6 +1019,7 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
         owner,
         names: server_names(contents),
         create_request: create_request_marker(contents).map(str::to_owned),
+        traffic_id: crate::traffic::logging_id(contents.as_bytes()).map(str::to_owned),
     }
 }
 
