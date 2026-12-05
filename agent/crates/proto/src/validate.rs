@@ -737,11 +737,19 @@ pub fn service_control_params<'a>(
     params: &'a Map<String, Value>,
     php_root: &Path,
 ) -> Result<&'a str, ResponseError> {
+    control_service(params, php_root, 0)
+}
+
+fn control_service<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+    extra_fields: usize,
+) -> Result<&'a str, ResponseError> {
     let expected = || invalid("expected a service name and optional boolean confirmation");
     let confirmation = params.get("confirmed");
     let service = params
         .get("service")
-        .filter(|_| params.len() == 1 + usize::from(confirmation.is_some()))
+        .filter(|_| params.len() == 1 + usize::from(confirmation.is_some()) + extra_fields)
         .and_then(Value::as_str)
         .ok_or_else(expected)?;
     let confirmed = match confirmation {
@@ -752,6 +760,43 @@ pub fn service_control_params<'a>(
         return Err(invalid("confirmation is required for this service"));
     }
     Ok(service)
+}
+
+pub fn service_operation_params(params: &Map<String, Value>) -> Result<(&str, i64), ResponseError> {
+    let service = params
+        .get("service")
+        .filter(|_| params.len() == 2)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a service name and operation ID"))?;
+    validate_operation_service(service)?;
+    Ok((service, service_operation_id(params)?))
+}
+
+pub fn service_job_params<'a>(
+    params: &'a Map<String, Value>,
+    php_root: &Path,
+) -> Result<(&'a str, i64), ResponseError> {
+    let id = service_operation_id(params)?;
+    Ok((control_service(params, php_root, 1)?, id))
+}
+
+fn service_operation_id(params: &Map<String, Value>) -> Result<i64, ResponseError> {
+    params
+        .get("operation_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| invalid("operation_id: expected a positive integer"))
+}
+
+fn validate_operation_service(service: &str) -> Result<(), ResponseError> {
+    if MANAGED_SERVICES.iter().any(|(name, _)| *name == service) {
+        return Ok(());
+    }
+    let version = service
+        .strip_prefix("php")
+        .and_then(|service| service.strip_suffix("-fpm"))
+        .ok_or_else(|| invalid("service is not allowed"))?;
+    php_version_name(version)
 }
 
 pub fn resource_usage_params(params: &Map<String, Value>) -> Result<(&str, i64), ResponseError> {

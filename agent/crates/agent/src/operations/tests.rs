@@ -4,6 +4,7 @@ use std::{
         fs::{PermissionsExt, symlink},
         process::ExitStatusExt,
     },
+    path::Path,
     process::ExitStatus,
     sync::Mutex,
     time::Duration,
@@ -19,7 +20,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    command::test_support::FakeRunner,
+    command::test_support::{FakeRunner, HostedRunner},
     config_txn::{ConfigError, ConfigTxn, recover},
     dispatch_with_context, serve_connection_with_context,
 };
@@ -52,6 +53,40 @@ async fn request(ops: &Operations, op: &str, params: Value) -> Value {
     let request = serde_json::to_vec(&json!({"id": "test", "op": op, "params": params})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     serde_json::to_value(dispatch_with_context(&request, deadline, ops).await).unwrap()
+}
+
+async fn wait_for_service(ops: &Operations, service: &str, id: i64) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = request(
+                ops,
+                "service.operation",
+                json!({"service": service, "operation_id": id}),
+            )
+            .await;
+            assert_eq!(response["ok"], true, "{response}");
+            let result = &response["result"];
+            if result["status"] != "running" {
+                return result.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn control(ops: &Operations, op: &str, mut params: Value) -> Value {
+    params["operation_id"] = json!(1);
+    let response = request(ops, op, params.clone()).await;
+    if response["ok"] == false {
+        return response;
+    }
+    assert_eq!(
+        response["result"],
+        json!({"operation_id": 1, "status": "running"})
+    );
+    wait_for_service(ops, params["service"].as_str().unwrap(), 1).await
 }
 
 fn write(root: &tempfile::TempDir, path: &str, contents: &str) {
@@ -111,19 +146,28 @@ async fn postfix_start_and_restart_require_a_running_default_instance() {
             ),
         ]));
         let ops = operations(&root, runner.clone());
-        let reply = request(
+        let reply = control(
             &ops,
             &format!("service.{verb}"),
             json!({"service":"postfix"}),
         )
         .await;
-        assert_eq!(reply["ok"], success, "{reply}");
+        assert_eq!(reply["status"] == "succeeded", success, "{reply}");
         if !success {
             assert_eq!(reply["error"]["code"], "command_failed");
         }
         let calls = runner.calls();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].args, [verb, "--", "postfix.service"]);
+        assert_eq!(
+            calls[0].args,
+            [
+                "--no-block",
+                "--job-mode=fail",
+                verb,
+                "--",
+                "postfix.service"
+            ]
+        );
         assert_eq!(calls[1].args.last().unwrap(), "postfix.service");
         assert_eq!(calls[2].args.last().unwrap(), "postfix@-.service");
         assert!(ops.fs.journals().unwrap().is_empty());
@@ -149,14 +193,20 @@ async fn postfix_stop_waits_for_the_wrapper_instance_to_stop() {
         ),
     ]));
     let ops = operations(&root, runner.clone());
-    let reply = request(&ops, "service.stop", json!({"service":"postfix"})).await;
-    assert_eq!(
-        reply["result"],
-        json!({"service":"postfix", "action":"stop"})
-    );
+    let reply = control(&ops, "service.stop", json!({"service":"postfix"})).await;
+    assert_eq!(reply["status"], "succeeded");
     let calls = runner.calls();
     assert_eq!(calls.len(), 4);
-    assert_eq!(calls[0].args, ["stop", "--", "postfix.service"]);
+    assert_eq!(
+        calls[0].args,
+        [
+            "--no-block",
+            "--job-mode=fail",
+            "stop",
+            "--",
+            "postfix.service"
+        ]
+    );
     assert_eq!(calls[1].args.last().unwrap(), "postfix.service");
     assert!(
         calls[2..]
@@ -181,9 +231,9 @@ async fn direct_postfix_service_uses_its_own_daemon_state() {
         ),
     ]));
     let ops = operations(&root, runner.clone());
-    let start = request(&ops, "service.start", json!({"service":"postfix"})).await;
-    assert_eq!(start["ok"], true, "{start}");
-    let stop = request(&ops, "service.stop", json!({"service":"postfix"})).await;
+    let start = control(&ops, "service.start", json!({"service":"postfix"})).await;
+    assert_eq!(start["status"], "succeeded", "{start}");
+    let stop = control(&ops, "service.stop", json!({"service":"postfix"})).await;
     assert_eq!(stop["error"]["code"], "command_failed", "{stop}");
     assert!(
         runner
@@ -195,7 +245,7 @@ async fn direct_postfix_service_uses_its_own_daemon_state() {
 }
 
 #[tokio::test]
-async fn unverified_postfix_operation_retains_the_configuration_guard() {
+async fn unverified_postfix_operation_fails_without_creating_a_config_guard() {
     let root = tempfile::tempdir().unwrap();
     let runner = Arc::new(FakeRunner::new([
         output(0, ""),
@@ -206,12 +256,9 @@ async fn unverified_postfix_operation_retains_the_configuration_guard() {
         output(1, ""),
     ]));
     let ops = operations(&root, runner);
-    let reply = request(&ops, "service.start", json!({"service":"postfix"})).await;
+    let reply = control(&ops, "service.start", json!({"service":"postfix"})).await;
     assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
-    assert_eq!(
-        ops.fs.journals().unwrap(),
-        [Path::new(JOURNAL_DIR).join("postfix.service.restart")]
-    );
+    assert!(ops.fs.journals().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -235,29 +282,45 @@ async fn managed_service_controls_require_allowed_units_and_confirm_critical_act
             json!({"service": "postfix@-", "confirmed": true}),
             json!({"service": "lpanel-agent", "confirmed": true}),
         ] {
-            let reply = request(&ops, op, params).await;
+            let reply = if op == "service.status" {
+                request(&ops, op, params).await
+            } else {
+                control(&ops, op, params).await
+            };
             assert_eq!(reply["error"]["code"], "validation", "{reply}");
         }
     }
     assert!(runner.calls().is_empty());
-    let reply = request(&ops, "service.start", json!({"service": "dovecot"})).await;
-    assert_eq!(
-        reply["result"],
-        json!({"service": "dovecot", "action": "start"})
-    );
-    let reply = request(
+    let reply = control(&ops, "service.start", json!({"service": "dovecot"})).await;
+    assert_eq!(reply["status"], "succeeded");
+    let reply = control(
         &ops,
         "service.stop",
         json!({"service": "nginx", "confirmed": true}),
     )
     .await;
-    assert_eq!(
-        reply["result"],
-        json!({"service": "nginx", "action": "stop"})
-    );
+    assert_eq!(reply["status"], "succeeded");
     let calls = runner.calls();
-    assert_eq!(calls[0].args, ["start", "--", "dovecot.service"]);
-    assert_eq!(calls[2].args, ["stop", "--", "nginx.service"]);
+    assert_eq!(
+        calls[0].args,
+        [
+            "--no-block",
+            "--job-mode=fail",
+            "start",
+            "--",
+            "dovecot.service"
+        ]
+    );
+    assert_eq!(
+        calls[2].args,
+        [
+            "--no-block",
+            "--job-mode=fail",
+            "stop",
+            "--",
+            "nginx.service"
+        ]
+    );
     assert!(ops.fs.journals().unwrap().is_empty());
 }
 
@@ -267,7 +330,7 @@ async fn service_start_and_restart_fail_when_systemd_skips_the_start() {
         let root = tempfile::tempdir().unwrap();
         let runner = Arc::new(FakeRunner::new([output(0, ""), output(0, UNIT_STOPPED)]));
         let ops = operations(&root, runner.clone());
-        let reply = request(
+        let reply = control(
             &ops,
             &format!("service.{action}"),
             json!({"service":"clamav-daemon"}),
@@ -282,7 +345,10 @@ async fn service_start_and_restart_fail_when_systemd_skips_the_start() {
         );
         let calls = runner.calls();
         assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].args, [action, "--", CLAMAV_UNIT]);
+        assert_eq!(
+            calls[0].args,
+            ["--no-block", "--job-mode=fail", action, "--", CLAMAV_UNIT]
+        );
         assert_eq!(calls[1].args[0], "show");
         assert_eq!(calls[1].args.last().unwrap(), CLAMAV_UNIT);
         assert!(ops.fs.journals().unwrap().is_empty());
@@ -309,8 +375,8 @@ async fn clamav_stop_controls_and_verifies_the_packaged_socket() {
             output(i32::from(socket_after == UNIT_MISSING), socket_after),
         ]));
         let ops = operations(&root, runner.clone());
-        let reply = request(&ops, "service.stop", json!({"service":"clamav-daemon"})).await;
-        assert_eq!(reply["ok"], success, "{reply}");
+        let reply = control(&ops, "service.stop", json!({"service":"clamav-daemon"})).await;
+        assert_eq!(reply["status"] == "succeeded", success, "{reply}");
         if !success {
             assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
             assert!(
@@ -327,9 +393,16 @@ async fn clamav_stop_controls_and_verifies_the_packaged_socket() {
             ["show", "--property=LoadState", "--", CLAMAV_SOCKET]
         );
         let expected_stop = if socket_installed {
-            vec!["stop", "--", CLAMAV_SOCKET, CLAMAV_UNIT]
+            vec![
+                "--no-block",
+                "--job-mode=fail",
+                "stop",
+                "--",
+                CLAMAV_SOCKET,
+                CLAMAV_UNIT,
+            ]
         } else {
-            vec!["stop", "--", CLAMAV_UNIT]
+            vec!["--no-block", "--job-mode=fail", "stop", "--", CLAMAV_UNIT]
         };
         assert_eq!(calls[1].args, expected_stop);
         assert_eq!(calls[2].args.last().unwrap(), CLAMAV_UNIT);
@@ -343,7 +416,7 @@ async fn clamav_stop_refuses_when_socket_presence_is_unknown() {
     let root = tempfile::tempdir().unwrap();
     let runner = Arc::new(FakeRunner::new([output(1, "")]));
     let ops = operations(&root, runner.clone());
-    let reply = request(&ops, "service.stop", json!({"service":"clamav-daemon"})).await;
+    let reply = control(&ops, "service.stop", json!({"service":"clamav-daemon"})).await;
     assert_eq!(reply["error"]["code"], "command_failed", "{reply}");
     let calls = runner.calls();
     assert_eq!(calls.len(), 1);
@@ -390,7 +463,7 @@ async fn php_stop_and_restart_refuse_an_unmanaged_stop_policy_without_writing_co
         write(&root, DROP_IN, OLD_POLICY);
         let runner = Arc::new(FakeRunner::new([output(0, "TimeoutStopUSec=90s\n")]));
         let ops = operations(&root, runner.clone());
-        let reply = request(
+        let reply = control(
             &ops,
             &format!("service.{action}"),
             json!({"service":"php8.4-fpm", "confirmed":true}),
@@ -420,17 +493,26 @@ async fn php_stop_uses_the_verified_policy_without_writing_a_drop_in() {
         output(0, UNIT_STOPPED),
     ]));
     let ops = operations(&root, runner.clone());
-    let reply = request(
+    let reply = control(
         &ops,
         "service.stop",
         json!({"service":"php8.4-fpm", "confirmed":true}),
     )
     .await;
-    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["status"], "succeeded", "{reply}");
     let calls = runner.calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].args[0], "show");
-    assert_eq!(calls[1].args, ["stop", "--", "php8.4-fpm.service"]);
+    assert_eq!(
+        calls[1].args,
+        [
+            "--no-block",
+            "--job-mode=fail",
+            "stop",
+            "--",
+            "php8.4-fpm.service"
+        ]
+    );
     assert_eq!(calls[2].args[0], "show");
     assert!(
         !root
@@ -771,17 +853,14 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
     }
     let reply = request(&ops, "service.status", json!({"service": "postfix"})).await;
     assert_eq!(reply["error"]["code"], "not_found");
-    let reply = request(
+    let reply = control(
         &ops,
         "service.restart",
         json!({"service": "php8.4-fpm", "confirmed": true}),
     )
     .await;
-    assert_eq!(
-        reply["result"],
-        json!({"service": "php8.4-fpm", "restarted": true})
-    );
-    let reply = request(
+    assert_eq!(reply["status"], "succeeded");
+    let reply = control(
         &ops,
         "service.restart",
         json!({"service": "mariadb", "confirmed": true}),
@@ -800,12 +879,16 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
             json!({"service": "ssh"}),
             json!({"service": "nginx", "flags": ["--all"]}),
         ] {
-            let reply = request(&ops, op, params).await;
+            let reply = if op == "service.status" {
+                request(&ops, op, params).await
+            } else {
+                control(&ops, op, params).await
+            };
             assert_eq!(reply["error"]["code"], "validation", "{reply}");
         }
     }
     let calls = runner.calls();
-    assert_eq!(calls.len(), 9);
+    assert_eq!(calls.len(), 8);
     for (call, unit) in calls[..4].iter().zip([
         "nginx.service",
         "mariadb.service",
@@ -830,10 +913,15 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
     assert_eq!(calls[4].args.last().unwrap(), "php8.4-fpm.service");
     for (index, unit) in [(5, "php8.4-fpm.service"), (7, "mariadb.service")] {
         assert_eq!(calls[index].program, "/usr/bin/systemctl");
-        assert_eq!(calls[index].args, ["restart", "--", unit]);
-        assert_eq!(calls[index].timeout, SERVICE_CONTROL_TIMEOUT);
-        assert_eq!(calls[index + 1].args[0], "show");
-        assert_eq!(calls[index + 1].args.last().unwrap(), unit);
+        assert_eq!(
+            calls[index].args,
+            ["--no-block", "--job-mode=fail", "restart", "--", unit]
+        );
+        assert!(calls[index].timeout <= JOB_PROBE_TIMEOUT);
+        if unit == "php8.4-fpm.service" {
+            assert_eq!(calls[index + 1].args[0], "show");
+            assert_eq!(calls[index + 1].args.last().unwrap(), unit);
+        }
     }
     assert!(ops.fs.journals().unwrap().is_empty());
 }
@@ -848,7 +936,7 @@ async fn restart_refuses_to_load_configs_with_pending_recovery() {
     )
     .unwrap();
     let ops = operations(&root, Arc::new(FakeRunner::default()));
-    let reply = request(
+    let reply = control(
         &ops,
         "service.restart",
         json!({"service": "nginx", "confirmed": true}),
@@ -857,199 +945,187 @@ async fn restart_refuses_to_load_configs_with_pending_recovery() {
     assert_eq!(reply["error"]["code"], "conflict");
 }
 
-struct DelayedRestart {
-    started: Mutex<Option<oneshot::Sender<()>>>,
-    finished: Mutex<Option<oneshot::Receiver<()>>>,
+struct SlowStop {
+    observed: Mutex<Option<oneshot::Sender<()>>>,
+    stopped: std::sync::atomic::AtomicBool,
 }
 
-impl CommandRunner for DelayedRestart {
+impl CommandRunner for SlowStop {
     fn run<'a>(
         &'a self,
         command: &'a Command,
     ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
         Box::pin(async move {
-            if command.args[0] == "show" {
-                assert_eq!(command.args.last().unwrap(), "nginx.service");
-                return output(0, UNIT_RUNNING);
+            let unit = command.args.last().unwrap();
+            if unit == "dovecot.service" {
+                return match command.args[0].to_str() {
+                    Some("--no-block") => output(0, ""),
+                    Some("show") => output(0, UNIT_RUNNING),
+                    _ => panic!("unexpected command: {command:?}"),
+                };
             }
-            assert_eq!(command.args, ["restart", "--", "nginx.service"]);
-            let finished = self.finished.lock().unwrap().take().unwrap();
-            self.started
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .send(())
-                .unwrap();
-            finished.await.unwrap();
+            assert_eq!(unit, "mariadb.service");
+            if command.args[0] == "show" {
+                if let Some(observed) = self.observed.lock().unwrap().take() {
+                    observed.send(()).unwrap();
+                }
+                return if self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    output(0, UNIT_STOPPED)
+                } else {
+                    output(
+                        0,
+                        "LoadState=loaded\nActiveState=deactivating\nSubState=stop\nJob=42\n",
+                    )
+                };
+            }
+            assert_eq!(
+                command.args,
+                [
+                    "--no-block",
+                    "--job-mode=fail",
+                    "stop",
+                    "--",
+                    "mariadb.service"
+                ]
+            );
+            assert!(command.timeout <= JOB_PROBE_TIMEOUT);
             output(0, "")
         })
     }
 }
 
 #[tokio::test]
-async fn restart_keeps_config_transactions_blocked_after_the_rpc_deadline() {
+async fn slow_service_stop_allows_a_tenant_config_write_and_other_service_control() {
     let root = tempfile::tempdir().unwrap();
-    let (started, wait_started) = oneshot::channel();
-    let (finish, finished) = oneshot::channel();
+    let (observed, first_probe) = oneshot::channel();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let runner = Arc::new(SlowStop {
+        observed: Mutex::new(Some(observed)),
+        stopped: false.into(),
+    });
+    let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
+    let stop = json!({"service": "mariadb", "confirmed": true, "operation_id": 5});
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        request(&ops, "service.stop", stop.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({"operation_id":5, "status":"running"})
+    );
+    tokio::time::timeout(Duration::from_secs(2), first_probe)
+        .await
+        .unwrap()
+        .unwrap();
+    for action in ["start", "stop", "restart"] {
+        let mut duplicate = stop.clone();
+        duplicate["operation_id"] = json!(6);
+        let reply = request(&ops, &format!("service.{action}"), duplicate).await;
+        assert_eq!(
+            reply["error"],
+            json!({"code":"conflict","message":"Service operation 5 is running"})
+        );
+    }
+
+    let tenant_config = "/etc/nginx/lpanel/sites/alice.example.test.conf";
+    write(
+        &root,
+        tenant_config.trim_start_matches('/'),
+        "# previous tenant site\n",
+    );
+    let mut txn = ConfigTxn::new(fs.clone());
+    txn.stage(
+        tenant_config,
+        b"# tenant site\n".to_vec(),
+        0o644,
+        Owner {
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+        },
+    )
+    .unwrap();
+    txn.test(Command::new("/usr/sbin/nginx", Duration::from_secs(1)).args(["-t"]));
+    txn.reload_for(
+        Command::new(SYSTEMCTL, Duration::from_secs(1)).args(["reload", "nginx.service"]),
+        [tenant_config],
+    )
+    .unwrap();
+    let nginx = Arc::new(HostedRunner::new(
+        root.path(),
+        [
+            output(0, ""),
+            output(0, ""),
+            output(0, ""),
+            output(0, UNIT_RUNNING),
+            output(0, ""),
+            output(0, UNIT_RUNNING),
+        ]
+        .into_iter()
+        .map(Result::unwrap),
+    ));
+    txn.apply(
+        nginx,
+        Instant::now() + Duration::from_secs(2),
+        RecoveryHealth::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(fs.system_path(tenant_config)).unwrap(),
+        b"# tenant site\n"
+    );
+    assert!(fs.journals().unwrap().is_empty());
+    let other = control(&ops, "service.start", json!({"service": "dovecot"})).await;
+    assert_eq!(other["status"], "succeeded");
+    let status = request(
+        &ops,
+        "service.operation",
+        json!({"service":"mariadb", "operation_id":5}),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "running");
+
+    runner
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        wait_for_service(&ops, "mariadb", 5).await["status"],
+        "succeeded"
+    );
+}
+
+#[tokio::test]
+async fn unsettled_service_stop_reports_timeout_without_a_config_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let (observed, first_probe) = oneshot::channel();
     let fs = FsRoot::new(root.path()).unwrap();
     let ops = Operations::new(
         fs.clone(),
-        Arc::new(DelayedRestart {
-            started: Mutex::new(Some(started)),
-            finished: Mutex::new(Some(finished)),
+        Arc::new(SlowStop {
+            observed: Mutex::new(Some(observed)),
+            stopped: false.into(),
         }),
         RecoveryHealth::default(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let restart = tokio::spawn(async move {
-        let params = json!({"service": "nginx", "confirmed": true});
-        ops.service_control(
-            ServiceAction::Restart,
-            params.as_object().unwrap(),
-            deadline,
-        )
-        .await
-    });
-    wait_started.await.unwrap();
+    let reply = request(
+        &ops,
+        "service.stop",
+        json!({
+            "service": "mariadb", "confirmed": true, "operation_id": 5
+        }),
+    )
+    .await;
+    assert_eq!(reply["result"]["status"], "running");
+    first_probe.await.unwrap();
     tokio::time::pause();
-    let guards = fs.journals().unwrap();
+    advance(SERVICE_CONTROL_TIMEOUT).await;
     assert_eq!(
-        guards,
-        [Path::new(JOURNAL_DIR).join("nginx.service.restart")]
+        wait_for_service(&ops, "mariadb", 5).await["status"],
+        "timed_out"
     );
-    advance(Duration::from_secs(30) + SERVICE_CONTROL_TIMEOUT + JOB_PROBE_TIMEOUT).await;
-    assert_eq!(
-        restart.await.unwrap().unwrap_err().message,
-        "request timed out"
-    );
-
-    let mut txn = ConfigTxn::new(fs.clone());
-    txn.test(Command::new("/usr/sbin/nginx", Duration::from_secs(1)).args(["-t"]));
-    txn.reload(Command::new(SYSTEMCTL, Duration::from_secs(1)).args(["reload", "nginx.service"]));
-    let result = txn
-        .apply(
-            Arc::new(FakeRunner::default()),
-            Instant::now() + Duration::from_secs(1),
-            RecoveryHealth::default(),
-        )
-        .await;
-    assert!(matches!(result, Err(ConfigError::TimedOut)));
-
-    finish.send(()).unwrap();
-    let _lock = fs.lock_local_configuration().await;
     assert!(fs.journals().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn nginx_restart_returns_verified_result_after_the_dispatch_deadline() {
-    let root = tempfile::tempdir().unwrap();
-    let (started, wait_started) = oneshot::channel();
-    let (finish, finished) = oneshot::channel();
-    let ops = Operations::new(
-        FsRoot::new(root.path()).unwrap(),
-        Arc::new(DelayedRestart {
-            started: Mutex::new(Some(started)),
-            finished: Mutex::new(Some(finished)),
-        }),
-        RecoveryHealth::default(),
-    );
-    let restart = tokio::spawn(async move {
-        request(
-            &ops,
-            "service.restart",
-            json!({"service": "nginx", "confirmed": true}),
-        )
-        .await
-    });
-    wait_started.await.unwrap();
-    tokio::time::pause();
-    advance(Duration::from_secs(40)).await;
-    assert!(!restart.is_finished());
-    finish.send(()).unwrap();
-    let reply = restart.await.unwrap();
-    assert_eq!(
-        reply["result"],
-        json!({"service": "nginx", "restarted": true})
-    );
-}
-
-#[tokio::test]
-async fn uncertain_restarts_leave_a_guard_that_blocks_recovery() {
-    for results in [
-        vec![Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "restart timed out",
-        ))],
-        vec![
-            output(1, ""),
-            output(0, "LoadState=loaded\nActiveState=active\nJob=123\n"),
-            output(1, ""),
-        ],
-        vec![
-            output(1, ""),
-            output(0, "LoadState=loaded\nActiveState=activating\nJob=\n"),
-            output(1, ""),
-        ],
-        vec![output(1, ""), output(1, "")],
-        vec![output(0, ""), output(1, "")],
-    ] {
-        let root = tempfile::tempdir().unwrap();
-        let mut ops = operations(&root, Arc::new(FakeRunner::new(results)));
-        let reply = request(
-            &ops,
-            "service.restart",
-            json!({"service": "nginx", "confirmed": true}),
-        )
-        .await;
-        assert_eq!(reply["error"]["code"], "command_failed");
-        let live = request(&ops, "system.info", json!({})).await;
-        assert_eq!(live["result"]["health"]["status"], "degraded");
-        assert!(
-            live["result"]["health"]["recovery_errors"]
-                .to_string()
-                .contains("nginx.service.restart")
-        );
-        let runner = Arc::new(FakeRunner::new([output(
-            0,
-            "LoadState=loaded\nActiveState=active\n",
-        )]));
-        let report = recover(ops.fs.clone(), runner.clone()).await;
-        assert!(runner.calls().is_empty());
-        ops.recovery = RecoveryHealth::new(report);
-        ops.runner = runner.clone();
-        let reply = request(&ops, "system.info", json!({})).await;
-        assert_eq!(reply["result"]["health"]["status"], "degraded");
-        assert!(
-            reply["result"]["health"]["recovery_errors"][0]["message"]
-                .as_str()
-                .unwrap()
-                .contains("nginx.service.restart")
-        );
-        let reply = request(&ops, "service.status", json!({"service": "nginx"})).await;
-        assert_eq!(reply["result"]["status"], "active");
-        let reply = request(
-            &ops,
-            "service.restart",
-            json!({"service": "nginx", "confirmed": true}),
-        )
-        .await;
-        assert_eq!(reply["error"]["code"], "conflict");
-        let mut txn = ConfigTxn::new(ops.fs.clone());
-        txn.test(Command::new("nginx", Duration::from_secs(1)).args(["-t"]));
-        txn.reload(Command::new("systemctl", Duration::from_secs(1)).args(["reload", "nginx"]));
-        let result = txn
-            .apply(
-                runner.clone(),
-                Instant::now() + Duration::from_secs(5),
-                ops.recovery.clone(),
-            )
-            .await;
-        assert!(
-            matches!(result, Err(ConfigError::RestartPending(path)) if path.ends_with("nginx.service.restart"))
-        );
-        assert_eq!(runner.calls().len(), 1);
-    }
 }
 
 #[tokio::test]
@@ -1064,7 +1140,7 @@ async fn activation_lock_excludes_mutations_and_allows_agent_startup() {
             .service_errors
             .is_empty()
     );
-    let reply = request(
+    let reply = control(
         &ops,
         "service.restart",
         json!({"service": "nginx", "confirmed": true}),
@@ -1084,13 +1160,13 @@ async fn activation_lock_excludes_mutations_and_allows_agent_startup() {
     assert!(matches!(result, Err(ConfigError::ActivationInProgress)));
     assert!(runner.calls().is_empty());
     drop(activation);
-    let reply = request(
+    let reply = control(
         &ops,
         "service.restart",
         json!({"service": "nginx", "confirmed": true}),
     )
     .await;
-    assert_eq!(reply["result"]["restarted"], true);
+    assert_eq!(reply["status"], "succeeded");
 }
 
 #[tokio::test]

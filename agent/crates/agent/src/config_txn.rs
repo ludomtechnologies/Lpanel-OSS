@@ -204,19 +204,6 @@ impl RecoveryHealth {
         health
     }
 
-    pub(crate) async fn finish_startup_recovery(
-        &self,
-        fs: &FsRoot,
-        runner: &dyn CommandRunner,
-    ) -> Result<(), ConfigError> {
-        // The caller holds the root's configuration mutex. Finish outstanding
-        // startup work before taking the separate restart guard.
-        if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
-            prepare_configuration(fs, runner, self).await?;
-        }
-        Ok(())
-    }
-
     pub(crate) async fn retry_services(&self, fs: &FsRoot, runner: &dyn CommandRunner) {
         loop {
             self.0.retry.notified().await;

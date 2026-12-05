@@ -1248,6 +1248,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/system/service-operations/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Service Operation */
+        get: operations["get_service_operation_api_admin_system_service_operations__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/system/services": {
         parameters: {
             query?: never;
@@ -1299,7 +1316,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/system/services/{service}/restart": {
+    "/api/admin/system/services/nginx/{action}/{job_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -1308,42 +1325,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Restart Service */
-        post: operations["restart_service_api_admin_system_services__service__restart_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/system/services/nginx/restart": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Prepare Nginx Restart */
-        post: operations["prepare_nginx_restart_api_admin_system_services_nginx_restart_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/admin/system/services/nginx/restart/{job_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Acknowledge Nginx Restart */
-        post: operations["acknowledge_nginx_restart_api_admin_system_services_nginx_restart__job_id__post"];
+        /** Acknowledge Nginx Control */
+        post: operations["acknowledge_nginx_control_api_admin_system_services_nginx__action___job_id__post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4356,11 +4339,6 @@ export interface components {
             /** Value */
             value: number;
         };
-        /** NginxRestartJob */
-        NginxRestartJob: {
-            /** Job Id */
-            job_id: string;
-        };
         /** NodeDirectory */
         NodeDirectory: {
             /** Documentation Url */
@@ -5170,6 +5148,8 @@ export interface components {
             /** Sampled At */
             sampled_at: number | null;
         };
+        /** @enum {string} */
+        ServiceAction: "start" | "stop" | "restart";
         /** ServiceConfirmation */
         ServiceConfirmation: {
             /**
@@ -5178,27 +5158,28 @@ export interface components {
              */
             confirmed?: boolean;
         };
-        /** ServiceControl */
-        ServiceControl: {
-            /**
-             * Action
-             * @enum {string}
-             */
-            action: "start" | "stop";
+        /** ServiceOperationAccepted */
+        ServiceOperationAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** @enum {string} */
+        ServiceOperationStatus: "running" | "succeeded" | "failed" | "timed_out";
+        /** ServiceOperationView */
+        ServiceOperationView: {
+            action: components["schemas"]["ServiceAction"];
+            /** Error */
+            error: string | null;
+            /** Job Id */
+            job_id: string;
             /** Service */
             service: string;
+            status: components["schemas"]["ServiceOperationStatus"];
         };
         /** ServiceRecoveryError */
         ServiceRecoveryError: {
             /** Message */
             message: string;
-            /** Service */
-            service: string;
-        };
-        /** ServiceRestart */
-        ServiceRestart: {
-            /** Restarted */
-            restarted: boolean;
             /** Service */
             service: string;
         };
@@ -8351,6 +8332,37 @@ export interface operations {
             };
         };
     };
+    get_service_operation_api_admin_system_service_operations__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOperationView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     managed_services_api_admin_system_services_get: {
         parameters: {
             query?: never;
@@ -8407,77 +8419,9 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                action: "start" | "stop";
+                action: "start" | "stop" | "restart";
                 service: string;
             };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["ServiceConfirmation"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ServiceControl"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    restart_service_api_admin_system_services__service__restart_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                service: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["ServiceConfirmation"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ServiceRestart"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    prepare_nginx_restart_api_admin_system_services_nginx_restart_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
             cookie?: never;
         };
         requestBody?: {
@@ -8492,7 +8436,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NginxRestartJob"];
+                    "application/json": components["schemas"]["ServiceOperationAccepted"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOperationAccepted"];
                 };
             };
             /** @description Validation Error */
@@ -8506,11 +8459,12 @@ export interface operations {
             };
         };
     };
-    acknowledge_nginx_restart_api_admin_system_services_nginx_restart__job_id__post: {
+    acknowledge_nginx_control_api_admin_system_services_nginx__action___job_id__post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
+                action: "stop" | "restart";
                 job_id: number | string;
             };
             cookie?: never;

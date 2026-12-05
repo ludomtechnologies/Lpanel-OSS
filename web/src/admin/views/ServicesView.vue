@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onScopeDispose, reactive, ref } from 'vue'
 
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -7,7 +7,7 @@ import EmptyState from '../../shared/components/EmptyState.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import StatusPill from '../../shared/components/StatusPill.vue'
-import { ApiError, usePanelApi } from '../../shared/api/panel'
+import { ApiError } from '../../shared/api/panel'
 import { useAction, useResource } from '../../shared/resource'
 import { useAdminApi, type AdminSchema } from '../api'
 
@@ -15,84 +15,89 @@ type Service = AdminSchema['ManagedService']
 const labels = { start: 'Start', stop: 'Stop', restart: 'Restart' }
 type Action = keyof typeof labels
 const api = useAdminApi()
-const { job } = usePanelApi()
-const { data, pending, error, refresh } = useResource(api.managedServices, 'Could not load managed services.')
+const { data, pending, error, refresh } = useResource(api.managedServices, 'Could not load managed services.', { keepDataOnError: true })
 const { busy, run } = useAction()
 const selection = ref<{ service: string; action: Action }>()
-const notice = ref('')
-const restartError = ref('')
-const restartStorageKey = 'lpanel.nginx-restart-job'
-const restartJob = ref<string>()
+const operations = reactive(new Map<string, string>())
+const results = reactive(new Map<string, { text: string; error?: boolean }>())
+const polls = new Set<string>()
+const storageKey = 'lpanel.service-operations'
+const legacyStorageKey = 'lpanel.nginx-restart-job'
+const controller = new globalThis.AbortController()
+onScopeDispose(() => controller.abort())
 
 onMounted(() => {
   try {
-    const saved = globalThis.sessionStorage?.getItem(restartStorageKey)
-    if (saved && /^[1-9]\d{0,18}$/.test(saved)) restartJob.value = saved
+    const saved: unknown = JSON.parse(globalThis.sessionStorage?.getItem(storageKey) ?? '{}')
+    const entries = saved && typeof saved === 'object' ? Object.entries(saved) : []
+    const legacy = globalThis.sessionStorage?.getItem(legacyStorageKey)
+    if (legacy && !entries.some(([service]) => service === 'nginx')) entries.push(['nginx', legacy])
+    for (const [service, id] of entries) {
+      if (/^[a-z0-9.-]{1,32}$/.test(service) && typeof id === 'string' && /^[1-9]\d{0,18}$/.test(id)) {
+        operations.set(service, id)
+        void pollOperation(service, id)
+      }
+    }
   } catch {
-    // A browser that blocks storage can still track the job on this page.
+    // Tracking also works when browser storage is disabled.
   }
-  if (restartJob.value) void checkRestart()
 })
 
-function rememberRestart(id?: string) {
-  restartJob.value = id
+function rememberOperation(service: string, id?: string) {
+  if (id) operations.set(service, id)
+  else operations.delete(service)
   try {
-    if (id) globalThis.sessionStorage?.setItem(restartStorageKey, id)
-    else globalThis.sessionStorage?.removeItem(restartStorageKey)
+    globalThis.sessionStorage?.setItem(storageKey, JSON.stringify(Object.fromEntries(operations)))
+    if (service === 'nginx') globalThis.sessionStorage?.removeItem(legacyStorageKey)
   } catch {
-    // The ID remains available in memory when storage is disabled.
+    // Keep tracking in memory when browser storage is disabled.
   }
 }
 
-function isRequestRejection(error: unknown): error is ApiError {
-  return error instanceof ApiError && error.status < 500
-}
-
-async function waitForRestart(id: string, signal: globalThis.AbortSignal) {
-  const expires = globalThis.performance.now() + 12 * 60_000
-  notice.value = 'Waiting for the nginx restart result…'
-  while (!signal.aborted && globalThis.performance.now() < expires) {
-    try {
-      const result = await job(id, globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(5_000)]))
-      if (signal.aborted) return
-      if (result.kind !== 'nginx.restart') {
-        rememberRestart()
-        throw new ApiError(404, 'The nginx restart job was not found.')
-      }
-      notice.value = 'Waiting for the nginx restart result…'
-      if (result.status === 'ok' || result.status === 'failed') {
-        rememberRestart()
-        notice.value = ''
-        if (result.status === 'ok' && result.result?.service === 'nginx' && result.result.restarted === true) {
-          notice.value = 'Restart completed for nginx.'
+async function pollOperation(service: string, id: string) {
+  if (polls.has(id)) return
+  polls.add(id)
+  const { signal } = controller
+  const deadline = globalThis.performance.now() + 13 * 60_000
+  try {
+    while (!signal.aborted && globalThis.performance.now() < deadline) {
+      try {
+        const result = await api.serviceOperation(id, globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(5_000)]))
+        if (signal.aborted) return
+        if (result.status === 'running') {
+          results.set(service, { text: `${labels[result.action]} running for ${service} (operation ${id}).` })
         } else {
-          restartError.value = result.error || 'The nginx restart could not be verified.'
+          rememberOperation(service)
+          const label = labels[result.action]
+          if (result.status === 'succeeded') {
+            results.set(service, { text: `${label} completed for ${service}.` })
+          } else {
+            const state = result.status === 'timed_out' ? 'timed out' : 'failed'
+            results.set(service, { text: `${label} ${state} for ${service}.${result.error ? ` ${result.error}` : ''}`, error: true })
+          }
+          await refresh()
+          return
         }
-        await refresh()
-        return
+      } catch (error) {
+        if (signal.aborted) return
+        if (error instanceof ApiError && error.status < 500) {
+          if (error.status === 404) rememberOperation(service)
+          results.set(service, { text: error.message || `Could not check operation ${id}.`, error: true })
+          return
+        }
+        results.set(service, { text: `Waiting for the panel to reconnect (operation ${id}).` })
       }
-    } catch (error) {
-      if (signal.aborted) return
-      if (isRequestRejection(error)) {
-        if (error.status === 404) rememberRestart()
-        notice.value = ''
-        throw error
-      }
-      notice.value = 'Waiting for the panel to reconnect…'
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 1_000))
     }
-    await new Promise((resolve) => globalThis.setTimeout(resolve, 1_000))
-  }
-  if (!signal.aborted) {
-    notice.value = ''
-    restartError.value = `The result for nginx restart job ${id} is still unavailable. Check the restart again.`
+    if (!signal.aborted) results.set(service, { text: `The result for operation ${id} is still unavailable.`, error: true })
+  } finally {
+    polls.delete(id)
   }
 }
 
-function checkRestart() {
-  const id = restartJob.value
-  if (!id) return refresh()
-  restartError.value = ''
-  return run((signal) => waitForRestart(id, signal), 'Could not check the nginx restart result.')
+function refreshServices() {
+  for (const [service, id] of operations) void pollOperation(service, id)
+  return refresh()
 }
 
 function request(service: Service, action: Action) {
@@ -110,31 +115,23 @@ function confirm() {
 }
 
 function control(service: string, action: Action, confirmed: boolean) {
-  notice.value = ''
-  restartError.value = ''
+  results.delete(service)
   return run(async (signal) => {
-    if (service === 'nginx' && action === 'restart') {
-      const { job_id } = await api.prepareNginxRestart(confirmed, signal)
-      if (signal.aborted) return
-      rememberRestart(job_id)
+    const { job_id, conflict } = await api.controlService(service, action, confirmed, signal)
+    if (signal.aborted) return
+    rememberOperation(service, job_id)
+    if (!conflict && service === 'nginx' && action !== 'start') {
       try {
-        await api.acknowledgeNginxRestart(job_id, globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(5_000)]))
+        await api.acknowledgeNginxControl(action, job_id, globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(5_000)]))
       } catch (error) {
-        if (isRequestRejection(error)) {
-          rememberRestart()
-          throw error
-        }
+        if (error instanceof ApiError && error.status < 500) throw error
+      } finally {
+        void pollOperation(service, job_id)
       }
-      await waitForRestart(job_id, signal)
-      return
+    } else {
+      void pollOperation(service, job_id)
     }
-    try {
-      await api.controlService(service, action, confirmed, signal)
-      if (!signal.aborted) notice.value = `${labels[action]} completed for ${service}.`
-    } finally {
-      if (!signal.aborted) await refresh()
-    }
-  }, `Could not confirm the ${service} operation. Check its status before retrying.`)
+  }, `Could not submit the ${service} operation.`)
 }
 
 function impact(service: string, action: Action) {
@@ -149,10 +146,9 @@ function impact(service: string, action: Action) {
 <template>
   <section>
     <PageHeader title="Services" description="Check and control managed services on the panel server.">
-      <button type="button" :disabled="pending || busy" @click="checkRestart">{{ restartJob ? 'Check restart' : 'Refresh' }}</button>
+      <button type="button" :disabled="pending || busy" @click="refreshServices">Refresh</button>
     </PageHeader>
-    <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="restartError" role="alert">{{ restartError }}</p>
+    <p v-for="[service, result] in results" :key="service" :role="result.error ? 'alert' : 'status'">{{ result.text }}</p>
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <DataTable v-if="data?.services.length" label="Managed services">
         <thead><tr><th scope="col">Service</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
@@ -164,7 +160,7 @@ function impact(service: string, action: Action) {
             </StatusPill></td>
             <td><div class="actions">
               <button v-for="action in (['start', 'stop', 'restart'] as const)" :key="action" type="button"
-                :aria-label="`${labels[action]} ${service.service}`" :disabled="busy || pending || !!selection || !service.status || !!restartJob"
+                :aria-label="`${labels[action]} ${service.service}`" :disabled="busy || pending || !!selection || !service.status || operations.has(service.service)"
                 @click="request(service, action)">{{ labels[action] }}</button>
             </div></td>
           </tr>

@@ -1726,16 +1726,13 @@ async fn blocked_database_cleanup_and_queued_restart_leave_configuration_availab
     .unwrap();
 
     {
-        let restart = fixture.call(
-            "service.restart",
-            json!({"service": "mariadb", "confirmed": true}),
-        );
-        tokio::pin!(restart);
-        assert!(
-            timeout(Duration::from_millis(20), &mut restart)
-                .await
-                .is_err()
-        );
+        let restart = fixture
+            .call(
+                "service.restart",
+                json!({"service": "mariadb", "confirmed": true, "operation_id": 1}),
+            )
+            .await;
+        assert_eq!(restart["result"]["status"], "running");
         let reserved = timeout(
             Duration::from_secs(3),
             fixture.call("account.create", alice),

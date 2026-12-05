@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     future::Future,
     io,
-    path::Path,
     pin::Pin,
     process::Output,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -12,14 +11,17 @@ use std::{
 
 use data_encoding::HEXLOWER;
 use lpanel_proto::{ErrorCode, ResponseError, validate};
-use nix::unistd::{getegid, geteuid};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, RwLock},
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
+
+#[cfg(test)]
+use crate::fs_root::Owner;
 
 use crate::{
     account::{self, Action},
@@ -28,7 +30,7 @@ use crate::{
     command::{Command, CommandRunner},
     config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError, verify_php_stop_policy},
     database, dns, firewall,
-    fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
+    fs_root::FsRoot,
     guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
@@ -64,6 +66,23 @@ impl ServiceAction {
     }
 }
 
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceOperation {
+    operation_id: i64,
+    #[serde(flatten)]
+    outcome: ServiceOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum ServiceOutcome {
+    Running,
+    Succeeded,
+    Failed { error: ResponseError },
+    TimedOut,
+}
+
 #[derive(Clone)]
 pub(crate) struct Operations {
     pub(crate) fs: FsRoot,
@@ -84,6 +103,7 @@ pub(crate) struct Operations {
     pub(crate) guard: Arc<guard::Scanner>,
     pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) resource_usage_admission: Arc<crate::resource_usage::ReportAdmission>,
+    service_operations: Arc<Mutex<HashMap<String, ServiceOperation>>>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -133,14 +153,23 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("service.list", |ops, params, deadline| {
         Box::pin(ops.service_list(params, deadline))
     }),
-    ("service.start", |ops, params, deadline| {
-        Box::pin(ops.service_control(ServiceAction::Start, params, deadline))
+    ("service.validate", |ops, params, _| {
+        Box::pin(async move {
+            validate::service_control_params(params, &ops.fs.system_path(PHP_ROOT))?;
+            Ok(json!({}))
+        })
     }),
-    ("service.stop", |ops, params, deadline| {
-        Box::pin(ops.service_control(ServiceAction::Stop, params, deadline))
+    ("service.operation", |ops, params, _| {
+        Box::pin(ops.service_operation(params))
     }),
-    ("service.restart", |ops, params, deadline| {
-        Box::pin(ops.service_control(ServiceAction::Restart, params, deadline))
+    ("service.start", |ops, params, _| {
+        Box::pin(ops.service_control(ServiceAction::Start, params))
+    }),
+    ("service.stop", |ops, params, _| {
+        Box::pin(ops.service_control(ServiceAction::Stop, params))
+    }),
+    ("service.restart", |ops, params, _| {
+        Box::pin(ops.service_control(ServiceAction::Restart, params))
     }),
     ("account.resource_usage", |ops, params, deadline| {
         Box::pin(crate::resource_usage::report(ops, params, deadline))
@@ -571,6 +600,7 @@ impl Operations {
             guard: Arc::default(),
             guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             resource_usage_admission: Arc::default(),
+            service_operations: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,
@@ -754,54 +784,132 @@ impl Operations {
         &self,
         action: ServiceAction,
         params: &Map<String, Value>,
-        deadline: Instant,
     ) -> Result<Value, ResponseError> {
-        let service = validate::service_control_params(params, &self.fs.system_path(PHP_ROOT))?;
-        // Wait for MariaDB work before taking the shared configuration lock.
-        let database_lock = if service == "mariadb" {
-            Some(
-                timeout_at(deadline, self.database_service.clone().write_owned())
-                    .await
-                    .map_err(|_| timed_out())?,
+        let (service, operation_id) =
+            validate::service_job_params(params, &self.fs.system_path(PHP_ROOT))?;
+        let mut operations = self.service_operations.lock().await;
+        if let Some(operation) = operations.get(service)
+            && matches!(operation.outcome, ServiceOutcome::Running)
+        {
+            return Err(ResponseError::new(
+                ErrorCode::Conflict,
+                format!("Service operation {} is running", operation.operation_id),
+            ));
+        }
+        // Reserve this service until its worker records an outcome.
+        let operation = ServiceOperation {
+            operation_id,
+            outcome: ServiceOutcome::Running,
+        };
+        let reply = json!(operation);
+        operations.insert(service.to_owned(), operation);
+        let service = service.to_owned();
+        let ops = self.clone();
+        let deadline = Instant::now() + SERVICE_CONTROL_TIMEOUT;
+        tokio::spawn(async move {
+            let outcome = match timeout_at(
+                deadline,
+                ops.control_service_unit(&service, action, deadline),
             )
+            .await
+            {
+                Ok(Ok(())) => ServiceOutcome::Succeeded,
+                Ok(Err(error)) => ServiceOutcome::Failed { error },
+                Err(_) => ServiceOutcome::TimedOut,
+            };
+            if let Some(operation) = ops.service_operations.lock().await.get_mut(&service) {
+                operation.outcome = outcome;
+            }
+        });
+        Ok(reply)
+    }
+
+    async fn service_operation(&self, params: &Map<String, Value>) -> Result<Value, ResponseError> {
+        let (service, operation_id) = validate::service_operation_params(params)?;
+        let operations = self.service_operations.lock().await;
+        operations
+            .get(service)
+            .filter(|operation| operation.operation_id == operation_id)
+            .map(|operation| json!(operation))
+            .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "service operation not found"))
+    }
+
+    async fn control_service_unit(
+        &self,
+        service: &str,
+        action: ServiceAction,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        // MariaDB mutations share this service's lock. Waiting consumes only
+        // the operation's own deadline.
+        let _database_lock = if service == "mariadb" {
+            Some(self.database_service.write().await)
         } else {
             None
         };
-        // Manual service changes cannot overlap a config transaction.
-        let lock = timeout_at(deadline, self.fs.lock_local_configuration())
-            .await
-            .map_err(|_| timed_out())?;
         let unit = format!("{service}.service");
-        let fs = self.fs.clone();
-        let runner = self.runner.clone();
-        let recovery = self.recovery.clone();
-        // Dropping the RPC waiter leaves the worker and its config lock alive.
-        // The durable guard also covers interruption of the agent process.
-        let worker = tokio::spawn(async move {
-            let _lock = lock;
-            let _database_lock = database_lock;
-            recovery
-                .finish_startup_recovery(&fs, runner.as_ref())
+        let prepare_by = deadline.min(Instant::now() + JOB_PROBE_TIMEOUT);
+        if !matches!(action, ServiceAction::Start) {
+            verify_php_stop_policy(self.runner.as_ref(), &unit, prepare_by)
                 .await
-                .map_err(|error| ResponseError::new(ErrorCode::Conflict, error.to_string()))?;
-            control_with_guard(fs, runner.as_ref(), &recovery, &unit, action, deadline).await
-        });
-        // The API's nginx restart job can wait through systemctl and verification.
-        // Keep the original deadline for acquiring locks and dispatching the command.
-        let reply_by = if service == "nginx" && matches!(action, ServiceAction::Restart) {
-            deadline + SERVICE_CONTROL_TIMEOUT + JOB_PROBE_TIMEOUT
-        } else {
-            deadline
-        };
-        timeout_at(reply_by, worker)
+                .map_err(|error| match error {
+                    ConfigError::PhpStopPolicy(_) => {
+                        ResponseError::new(ErrorCode::Conflict, error.to_string())
+                    }
+                    _ => account::config_error(error),
+                })?;
+        }
+        let stop_clamav = unit == CLAMAV_UNIT && matches!(action, ServiceAction::Stop);
+        let mut args = vec!["--no-block", "--job-mode=fail", action.verb(), "--"];
+        if stop_clamav && clamav_socket_installed(self.runner.as_ref(), prepare_by).await? {
+            args.push(CLAMAV_SOCKET);
+        }
+        args.push(&unit);
+
+        // Decline to dispatch against configurations being applied or
+        // recovered. Release the inspection lock before invoking systemctl.
+        let fs = self.fs.clone();
+        spawn_blocking(move || fs.lock_configuration_for_read().map(drop))
             .await
-            .map_err(|_| timed_out())?
             .map_err(io::Error::other)
-            .map_err(service_guard_error)??;
-        Ok(match action {
-            ServiceAction::Restart => json!({"service": service, "restarted": true}),
-            _ => json!({"service": service, "action": action.verb()}),
-        })
+            .and_then(|result| result)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => ResponseError::new(
+                    ErrorCode::Conflict,
+                    "a configuration transaction or recovery is pending",
+                ),
+                _ => command_error("check configuration state", error),
+            })?;
+
+        let submitted = self.run(SYSTEMCTL, args, prepare_by).await?;
+        if !submitted.status.success() {
+            return Err(command_failed(
+                &format!("systemctl {}", action.verb()),
+                &submitted,
+            ));
+        }
+        // The worker bounds verification with its outer deadline, so a
+        // pending systemd job reports a timeout if it never settles.
+        match service_reached_state(self.runner.as_ref(), &unit, action, stop_clamav, deadline)
+            .await
+        {
+            Some(true) => Ok(()),
+            Some(false) => {
+                let message = if stop_clamav {
+                    "ClamAV and its activation socket did not both stop".to_owned()
+                } else {
+                    format!(
+                        "{unit} did not reach the requested state after {}",
+                        action.verb()
+                    )
+                };
+                Err(ResponseError::new(ErrorCode::CommandFailed, message))
+            }
+            None => Err(ResponseError::new(
+                ErrorCode::CommandFailed,
+                format!("could not verify the state of {unit}"),
+            )),
+        }
     }
 
     async fn update_check(
@@ -875,149 +983,6 @@ impl Operations {
     }
 }
 
-async fn control_with_guard(
-    fs: FsRoot,
-    runner: &dyn CommandRunner,
-    recovery: &RecoveryHealth,
-    unit: &str,
-    action: ServiceAction,
-    deadline: Instant,
-) -> Result<(), ResponseError> {
-    let guard = Path::new(JOURNAL_DIR).join(format!("{unit}.{RESTART_GUARD_EXTENSION}"));
-    let prepare_fs = fs.clone();
-    let _activation_lock = spawn_blocking(move || {
-        let lock = prepare_fs
-            .lock_configuration()
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::WouldBlock => ResponseError::new(
-                    ErrorCode::Conflict,
-                    "panel activation holds the configuration lock",
-                ),
-                _ => service_guard_error(error),
-            })?;
-        prepare_fs.sync_journals().map_err(service_guard_error)?;
-        if !prepare_fs
-            .journals()
-            .map_err(service_guard_error)?
-            .is_empty()
-        {
-            return Err(ResponseError::new(
-                ErrorCode::Conflict,
-                "configuration recovery is pending",
-            ));
-        }
-        Ok(lock)
-    })
-    .await
-    .map_err(io::Error::other)
-    .map_err(service_guard_error)??;
-
-    // Activation and the PHP installer provision this policy. Service control
-    // only checks it, so an interruption here cannot leave changed unit files.
-    if !matches!(action, ServiceAction::Start) {
-        verify_php_stop_policy(runner, unit, deadline)
-            .await
-            .map_err(|error| match error {
-                ConfigError::PhpStopPolicy(_) => {
-                    ResponseError::new(ErrorCode::Conflict, error.to_string())
-                }
-                _ => account::config_error(error),
-            })?;
-    }
-
-    let verb = action.verb();
-    let stop_clamav = unit == CLAMAV_UNIT && matches!(action, ServiceAction::Stop);
-    let mut command = Command::new(SYSTEMCTL, SERVICE_CONTROL_TIMEOUT).args([verb, "--"]);
-    if stop_clamav && clamav_socket_installed(runner, deadline).await? {
-        command = command.args([CLAMAV_SOCKET]);
-    }
-    let command = command.args([unit]);
-
-    let guard_fs = fs.clone();
-    let write_guard = guard.clone();
-    spawn_blocking(move || {
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        guard_fs
-            .write_atomic(
-                write_guard,
-                format!("Service {} pending\n", action.verb()).as_bytes(),
-                0o600,
-                Owner {
-                    uid: geteuid().as_raw(),
-                    gid: getegid().as_raw(),
-                },
-            )
-            .map_err(service_guard_error)
-    })
-    .await
-    .map_err(io::Error::other)
-    .map_err(service_guard_error)??;
-
-    let result = if Instant::now() >= deadline {
-        Err(timed_out())
-    } else {
-        let settle_by = Instant::now() + SERVICE_CONTROL_TIMEOUT;
-        let completed = match runner.run(&command).await {
-            Ok(output) if output.status.code().is_some() => {
-                let probe_by = Instant::now() + JOB_PROBE_TIMEOUT;
-                let verify_by = if unit == POSTFIX_UNIT {
-                    settle_by.max(probe_by)
-                } else {
-                    probe_by
-                };
-                service_reached_state(runner, unit, action, stop_clamav, verify_by)
-                    .await
-                    .map(|reached| {
-                        if !output.status.success() {
-                            Err(command_failed(&format!("systemctl {verb}"), &output))
-                        } else if reached {
-                            Ok(())
-                        } else {
-                            let message = if stop_clamav {
-                                "ClamAV and its activation socket did not both stop".to_owned()
-                            } else {
-                                format!("{unit} did not reach the requested state after {verb}")
-                            };
-                            Err(ResponseError::new(ErrorCode::CommandFailed, message))
-                        }
-                    })
-            }
-            _ => None,
-        };
-        let Some(result) = completed else {
-            tracing::error!(%unit, action = verb, guard = %guard.display(), "service operation outcome is uncertain; configuration writes are blocked");
-            recovery
-                .record_issue(
-                    "configuration recovery",
-                    ConfigError::RestartPending(guard).to_string(),
-                )
-                .await;
-            return Err(ResponseError::new(
-                ErrorCode::CommandFailed,
-                "service operation outcome is uncertain; configuration writes are blocked",
-            ));
-        };
-        result
-    };
-    let remove_guard = guard.clone();
-    if let Err(error) = spawn_blocking(move || fs.remove_file(&remove_guard))
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result)
-    {
-        recovery
-            .record_issue(
-                "configuration recovery",
-                ConfigError::RestartPending(guard).to_string(),
-            )
-            .await;
-        return Err(service_guard_error(error));
-    }
-    result
-}
-
 async fn clamav_socket_installed(
     runner: &dyn CommandRunner,
     deadline: Instant,
@@ -1076,68 +1041,64 @@ async fn verify_control_unit(
     action: ServiceAction,
     deadline: Instant,
 ) -> Option<ControlUnitStatus> {
-    timeout_at(deadline, async {
-        loop {
-            let command = Command::new(
-                SYSTEMCTL,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(JOB_PROBE_TIMEOUT),
-            )
-            .args([
-                "show",
-                "--all",
-                "--property=LoadState",
-                "--property=Type",
-                "--property=ActiveState",
-                "--property=SubState",
-                "--property=Job",
-                "--",
-                unit,
-            ]);
-            let output = runner.run(&command).await.ok()?;
-            let properties = std::str::from_utf8(&output.stdout).ok()?;
-            let property = |key| properties.lines().find_map(|line| line.strip_prefix(key));
-            let state = property("ActiveState=")?;
-            let job = property("Job=")?;
-            let load = property("LoadState=").filter(|load| !load.is_empty())?;
-            let stop_socket = unit == CLAMAV_SOCKET && matches!(action, ServiceAction::Stop);
-            if load == "not-found"
-                && state == "inactive"
-                && job.is_empty()
-                && output.status.code().is_some()
-            {
-                return Some(ControlUnitStatus {
-                    reached: stop_socket,
-                    postfix_wrapper: false,
-                });
-            }
-            if !output.status.success() {
-                return None;
-            }
-            if systemd_job_pending(job, state) {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
-            }
-            if !matches!(state, "active" | "inactive" | "failed") {
-                return None;
-            }
-            let substate = property("SubState=").filter(|substate| !substate.is_empty())?;
-            let postfix_wrapper = unit == POSTFIX_UNIT
-                && property("Type=").filter(|kind| !kind.is_empty())? == "oneshot";
-            let reached = match action {
-                ServiceAction::Stop => state == "inactive" && substate == "dead",
-                _ if postfix_wrapper => state == "active" && substate == "exited",
-                _ => state == "active" && substate == "running",
-            };
+    loop {
+        let command = Command::new(
+            SYSTEMCTL,
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(JOB_PROBE_TIMEOUT),
+        )
+        .args([
+            "show",
+            "--all",
+            "--property=LoadState",
+            "--property=Type",
+            "--property=ActiveState",
+            "--property=SubState",
+            "--property=Job",
+            "--",
+            unit,
+        ]);
+        let output = runner.run(&command).await.ok()?;
+        let properties = std::str::from_utf8(&output.stdout).ok()?;
+        let property = |key| properties.lines().find_map(|line| line.strip_prefix(key));
+        let state = property("ActiveState=")?;
+        let job = property("Job=")?;
+        let load = property("LoadState=").filter(|load| !load.is_empty())?;
+        let stop_socket = unit == CLAMAV_SOCKET && matches!(action, ServiceAction::Stop);
+        if load == "not-found"
+            && state == "inactive"
+            && job.is_empty()
+            && output.status.code().is_some()
+        {
             return Some(ControlUnitStatus {
-                reached: reached && (load == "loaded" || stop_socket && load == "masked"),
-                postfix_wrapper,
+                reached: stop_socket,
+                postfix_wrapper: false,
             });
         }
-    })
-    .await
-    .ok()?
+        if !output.status.success() {
+            return None;
+        }
+        if systemd_job_pending(job, state) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        if !matches!(state, "active" | "inactive" | "failed") {
+            return None;
+        }
+        let substate = property("SubState=").filter(|substate| !substate.is_empty())?;
+        let postfix_wrapper =
+            unit == POSTFIX_UNIT && property("Type=").filter(|kind| !kind.is_empty())? == "oneshot";
+        let reached = match action {
+            ServiceAction::Stop => state == "inactive" && substate == "dead",
+            _ if postfix_wrapper => state == "active" && substate == "exited",
+            _ => state == "active" && substate == "running",
+        };
+        return Some(ControlUnitStatus {
+            reached: reached && (load == "loaded" || stop_socket && load == "masked"),
+            postfix_wrapper,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1225,11 +1186,6 @@ async fn service_state(
 
 pub(crate) fn timed_out() -> ResponseError {
     ResponseError::new(ErrorCode::Internal, "request timed out")
-}
-
-fn service_guard_error(error: io::Error) -> ResponseError {
-    tracing::error!(%error, "cannot manage service operation guard");
-    ResponseError::new(ErrorCode::Internal, "cannot manage service operation guard")
 }
 
 pub(crate) fn command_error(program: &str, error: io::Error) -> ResponseError {

@@ -35,14 +35,19 @@ test('critical service controls require confirmation and refresh current status'
     const request = input as Request
     const path = new URL(request.url).pathname
     if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-token' })
-    if (request.method === 'GET') return Response.json({ services })
-    changes.push({ path, csrf: request.headers.get(CSRF_HEADER), body: await request.json() })
-    if (path.endsWith('/nginx/stop')) {
+    if (path === '/api/admin/system/service-operations/1') {
       services[0].status = 'inactive'
-      return Response.json({ service: 'nginx', action: 'stop' })
+      return Response.json({ job_id: '1', service: 'nginx', action: 'stop', status: 'succeeded' })
     }
-    services[1].status = 'active'
-    return Response.json({ service: 'postfix', action: 'start' })
+    if (path === '/api/admin/system/service-operations/2') {
+      services[1].status = 'active'
+      return Response.json({ job_id: '2', service: 'postfix', action: 'start', status: 'succeeded' })
+    }
+    if (request.method === 'GET') return Response.json({ services })
+    const body = request.body ? await request.json() : null
+    changes.push({ path, csrf: request.headers.get(CSRF_HEADER), body })
+    if (path.endsWith('/nginx/stop/1')) return new Response(null, { status: 204 })
+    return Response.json({ job_id: path.endsWith('/nginx/stop') ? '1' : '2' }, { status: 202 })
   })
   const root = mount(ServicesView, 'admin')
   await vi.waitFor(() => expect(root.content).toContain('nginxactive'))
@@ -65,6 +70,7 @@ test('critical service controls require confirmation and refresh current status'
   await vi.waitFor(() => expect(root.content).toContain('postfixactive'))
   expect(changes).toEqual([
     { path: '/api/admin/system/services/nginx/stop', csrf: 'session-token', body: { confirmed: true } },
+    { path: '/api/admin/system/services/nginx/stop/1', csrf: 'session-token', body: null },
     { path: '/api/admin/system/services/postfix/start', csrf: 'session-token', body: { confirmed: false } },
   ])
 })
@@ -95,15 +101,15 @@ test('nginx restart recovers the verified job result after the panel disconnects
         expect(await request.json()).toEqual({ confirmed: true })
         return Response.json({ job_id: '9007199254740993' }, { status: 202 })
       }
-      expect(saved.get('lpanel.nginx-restart-job')).toBe('9007199254740993')
+      expect(JSON.parse(saved.get('lpanel.service-operations') ?? '{}')).toEqual({ nginx: '9007199254740993' })
       throw new TypeError('nginx stopped during acknowledgement')
     }
-    expect(path).toBe('/api/admin/jobs/9007199254740993')
+    expect(path).toBe('/api/admin/system/service-operations/9007199254740993')
     polls++
     if (polls === 1) throw new TypeError('nginx is offline')
     if (polls === 2) return Response.json({ detail: 'Unavailable' }, { status: 503 })
-    if (polls === 3) return Response.json({ kind: 'nginx.restart', status: 'running', result: null })
-    return Response.json({ kind: 'nginx.restart', status: 'ok', result: { service: 'nginx', restarted: true } })
+    if (polls === 3) return Response.json({ job_id: '9007199254740993', service: 'nginx', action: 'restart', status: 'running' })
+    return Response.json({ job_id: '9007199254740993', service: 'nginx', action: 'restart', status: 'succeeded' })
   })
   const root = mount(ServicesView, 'admin')
   await vi.waitFor(() => expect(root.content).toContain('nginxactive'))
@@ -121,18 +127,22 @@ test('nginx restart recovers the verified job result after the panel disconnects
   ])
   expect(polls).toBe(4)
   expect(inventoryReads).toBe(2)
-  expect(saved.size).toBe(0)
+  expect(saved.get('lpanel.service-operations')).toBe('{}')
 })
 
 test('the Services page resumes a saved restart and reports the job failure', async () => {
   const removeItem = vi.fn()
-  vi.stubGlobal('sessionStorage', { getItem: () => '42', removeItem })
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => key === 'lpanel.nginx-restart-job' ? '42' : null,
+    setItem: vi.fn(),
+    removeItem,
+  })
   const mockFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const request = input as Request
     expect(request.method).toBe('GET')
     const path = new URL(request.url).pathname
-    if (path === '/api/admin/jobs/42') {
-      return Response.json({ kind: 'nginx.restart', status: 'failed', error: 'nginx failed to start' })
+    if (path === '/api/admin/system/service-operations/42') {
+      return Response.json({ job_id: '42', service: 'nginx', action: 'restart', status: 'failed', error: 'nginx failed to start' })
     }
     return Response.json({ services: [{ service: 'nginx', status: 'active', critical: true }] })
   })
@@ -140,7 +150,40 @@ test('the Services page resumes a saved restart and reports the job failure', as
   await vi.waitFor(() => expect(root.content).toContain('nginx failed to start'))
   expect(root.content).not.toContain('Restart completed')
   expect(removeItem).toHaveBeenCalledWith('lpanel.nginx-restart-job')
-  expect(mockFetch.mock.calls.some(([input]) => (input as Request).url.endsWith('/jobs/42'))).toBe(true)
+  expect(mockFetch.mock.calls.some(([input]) => (input as Request).url.endsWith('/service-operations/42'))).toBe(true)
+})
+
+test('a service conflict tracks the running operation while other controls remain available', async () => {
+  const services = [
+    { service: 'postfix', status: 'active', critical: false },
+    { service: 'dovecot', status: 'inactive', critical: false },
+  ]
+  let polls = 0
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-token' })
+    if (path === '/api/admin/system/services') return Response.json({ services })
+    if (path.endsWith('/postfix/restart')) return Response.json({ job_id: '5' }, { status: 409 })
+    if (path.endsWith('/dovecot/start')) return Response.json({ job_id: '6' }, { status: 202 })
+    if (path.endsWith('/5')) {
+      polls++
+      return Response.json({
+        job_id: '5', service: 'postfix', action: 'stop', status: polls === 1 ? 'running' : 'timed_out',
+      })
+    }
+    expect(path).toBe('/api/admin/system/service-operations/6')
+    return Response.json({ job_id: '6', service: 'dovecot', action: 'start', status: 'succeeded' })
+  })
+  const root = mount(ServicesView, 'admin')
+  await vi.waitFor(() => expect(root.content).toContain('postfixactive'))
+  root.findAll('button').find((button) => button.props['aria-label'] === 'Restart postfix')?.click()
+  await vi.waitFor(() => expect(root.content).toContain('Stop running for postfix (operation 5).'))
+  const otherService = root.findAll('button').find((button) => button.props['aria-label'] === 'Start dovecot')
+  expect(otherService?.props.disabled).toBe(false)
+  otherService?.click()
+  await vi.waitFor(() => expect(root.content).toContain('Start completed for dovecot.'))
+  await vi.waitFor(() => expect(root.content).toContain('Stop timed out for postfix.'), { timeout: 3_000 })
 })
 
 test('resource usage updates with account selection and distinguishes missing metrics from zero', async () => {

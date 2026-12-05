@@ -85,10 +85,30 @@ async fn startup_serves_health_and_blocks_config_writes_for_an_unrecoverable_jou
     let restart = request(
         &mut client,
         "service.restart",
-        json!({"service": "nginx", "confirmed": true}),
+        json!({"service": "nginx", "confirmed": true, "operation_id": 1}),
     )
     .await;
-    assert_eq!(restart["error"]["code"], "conflict");
+    assert_eq!(restart["result"]["status"], "running");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let operation = request(
+                &mut client,
+                "service.operation",
+                json!({"service": "nginx", "operation_id": 1}),
+            )
+            .await;
+            if operation["result"]["status"] != "running" {
+                assert_eq!(
+                    operation["result"]["error"]["code"], "conflict",
+                    "{operation}"
+                );
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(fs::read(&journal).unwrap(), contents);
     let ping = request(&mut client, "system.ping", json!({})).await;
     assert_eq!(ping["result"]["pong"], true);
