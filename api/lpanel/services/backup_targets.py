@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import base64
+import ftplib
 import hashlib
 import hmac
 import json
 import os
 import posixpath
+import re
 import shutil
+import ssl
 import sys
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from http.client import HTTPException, HTTPSConnection
+from socket import socket
 from stat import S_ISDIR, S_ISREG
 from typing import Annotated, BinaryIO, Literal, Protocol
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import boto3  # type: ignore[import-untyped]
@@ -88,8 +95,52 @@ class SftpConfig(SftpLocation):
     password: SecretStr = Field(min_length=1, max_length=1024)
 
 
-TargetConfig = Annotated[S3Config | SftpConfig, Field(discriminator="kind")]
-TargetLocation = Annotated[S3Location | SftpLocation, Field(discriminator="kind")]
+class FtpLocation(TargetBase):
+    kind: Literal["ftp", "ftps"]
+    host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+    port: int = Field(default=21, ge=1, le=65535)
+    username: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00\r\n]+$")
+
+
+class FtpConfig(FtpLocation):
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+    @field_validator("password")
+    @classmethod
+    def safe_password(cls, value: SecretStr) -> SecretStr:
+        if re.search(r"[\x00\r\n]", value.get_secret_value()):
+            raise ValueError("FTP passwords cannot contain line breaks or NUL bytes.")
+        return value
+
+
+DRIVE_ID = r"[A-Za-z0-9_-]{1,256}"
+
+
+class DriveLocation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["drive"]
+    client_id: str = Field(pattern=r"^[A-Za-z0-9._-]{1,256}$")
+    folder_id: str = Field(pattern=rf"^{DRIVE_ID}$")
+
+
+class DriveConfig(DriveLocation):
+    client_secret: SecretStr | None = Field(default=None, min_length=1, max_length=512)
+    refresh_token: SecretStr = Field(min_length=1, max_length=2048)
+
+
+class DriveTargetView(DriveLocation):
+    authorization_failed: bool = False
+
+
+ManagedConfig = FtpConfig | DriveConfig
+TargetConfig = Annotated[
+    S3Config | SftpConfig | ManagedConfig, Field(discriminator="kind")
+]
+TargetLocation = Annotated[
+    S3Location | SftpLocation | FtpLocation | DriveTargetView,
+    Field(discriminator="kind"),
+]
 target_config = TypeAdapter[TargetConfig](TargetConfig)
 TARGET_SETTING = "backup.remote"
 
@@ -118,12 +169,37 @@ def decrypt(token: str, secret: str) -> TargetConfig:
     return target_config.validate_json(fields)
 
 
-def location(config: TargetConfig) -> TargetLocation:
-    if isinstance(config, S3Config):
-        return S3Location.model_validate(
-            config.model_dump(exclude={"access_key", "secret_key"})
+def location(
+    config: TargetConfig, *, authorization_failed: bool = False
+) -> TargetLocation:
+    if isinstance(config, DriveConfig):
+        return DriveTargetView(
+            kind=config.kind,
+            client_id=config.client_id,
+            folder_id=config.folder_id,
+            authorization_failed=authorization_failed,
         )
-    return SftpLocation.model_validate(config.model_dump(exclude={"password"}))
+    fields = config.model_dump(exclude={"access_key", "secret_key", "password"})
+    if isinstance(config, S3Config):
+        return S3Location.model_validate(fields)
+    if isinstance(config, FtpConfig):
+        return FtpLocation.model_validate(fields)
+    return SftpLocation.model_validate(fields)
+
+
+def destination(config: ManagedConfig) -> str:
+    if isinstance(config, FtpConfig):
+        # Explicit TLS and plain FTP can access the same directory on port 21.
+        identity = [
+            "ftp",
+            config.host.lower(),
+            config.port,
+            config.username,
+            config.prefix,
+        ]
+    else:
+        identity = ["drive", config.client_id, config.folder_id]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class RemoteTarget(Protocol):
@@ -137,16 +213,16 @@ class RemoteTarget(Protocol):
     ) -> None: ...
 
 
+def archive_digest(source: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    while chunk := source.read(256 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 class S3Target:
     def __init__(self, config: S3Config) -> None:
         self.config = config
-
-    @staticmethod
-    def _archive_digest(source: BinaryIO) -> str:
-        digest = hashlib.sha256()
-        while chunk := source.read(256 * 1024):
-            digest.update(chunk)
-        return digest.hexdigest()
 
     def upload(
         self,
@@ -189,7 +265,7 @@ class S3Target:
     def _upload_verified(
         self, client: BaseClient, key: str, source: BinaryIO, size: int
     ) -> None:
-        digest = self._archive_digest(source)
+        digest = archive_digest(source)
         source.seek(0)
         try:
             self._verify_object(client, key, size, digest)
@@ -227,10 +303,7 @@ class S3Target:
     ) -> None:
         response = client.get_object(Bucket=self.config.bucket, Key=key)
         with closing(response["Body"]) as body:
-            if (
-                response["ContentLength"] != size
-                or self._archive_digest(body) != digest
-            ):
+            if response["ContentLength"] != size or archive_digest(body) != digest:
                 raise OSError("S3 archive does not match the local backup.")
 
 
@@ -364,20 +437,378 @@ class SftpTarget:
             raise OSError("SFTP archive permissions or size could not be verified.")
 
 
-def remote_target(config: TargetConfig) -> RemoteTarget:
-    return S3Target(config) if isinstance(config, S3Config) else SftpTarget(config)
+class FtpsClient(ftplib.FTP_TLS):
+    def ntransfercmd(
+        self, cmd: str, rest: int | str | None = None
+    ) -> tuple[socket, int | None]:
+        control = self.sock
+        if not isinstance(control, ssl.SSLSocket):
+            raise OSError("The FTPS control connection is unprotected.")
+        connection, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        try:
+            # Some FTP servers require data connections to resume the control session.
+            return self.context.wrap_socket(
+                connection, server_hostname=self.host, session=control.session
+            ), size
+        except BaseException:
+            connection.close()
+            raise
 
 
-def _upload_from_parent() -> None:
-    fd, name, size, mode = sys.argv[1:]
+class FtpTarget:
+    def __init__(self, config: FtpConfig) -> None:
+        self.config = config
+
+    @contextmanager
+    def _connect(self) -> Iterator[ftplib.FTP]:
+        config = self.config
+        ftp = (
+            FtpsClient(context=ssl.create_default_context(), timeout=30)
+            if config.kind == "ftps"
+            else ftplib.FTP(timeout=30)
+        )
+        try:
+            ftp.connect(config.host, config.port)
+            if isinstance(ftp, FtpsClient):
+                ftp.auth()
+            ftp.login(config.username, config.password.get_secret_value())
+            if isinstance(ftp, FtpsClient):
+                ftp.prot_p()
+            if config.prefix:
+                ftp.cwd(config.prefix)
+            yield ftp
+        except ftplib.all_errors:
+            raise OSError("FTP backup operation failed.") from None
+        finally:
+            ftp.close()
+
+    @staticmethod
+    def _entries(ftp: ftplib.FTP, *names: str) -> set[str]:
+        found: set[str] = set()
+
+        def entry(line: str) -> None:
+            facts, _, name = line.partition(" ")
+            if name in names:
+                if "type=file" not in facts.lower().split(";"):
+                    raise OSError("FTP backup path is not a regular file.")
+                found.add(name)
+
+        ftp.retrlines("MLSD", entry)
+        return found
+
+    @staticmethod
+    def _verify(ftp: ftplib.FTP, name: str, size: int, digest: str) -> None:
+        received = 0
+        observed = hashlib.sha256()
+
+        def consume(chunk: bytes) -> None:
+            nonlocal received
+            received += len(chunk)
+            if received > size:
+                raise OSError("FTP backup contents differ from the local archive.")
+            observed.update(chunk)
+
+        ftp.retrbinary(f"RETR {name}", consume, blocksize=256 * 1024)
+        if received != size or observed.hexdigest() != digest:
+            raise OSError("FTP backup contents differ from the local archive.")
+
+    def upload(
+        self,
+        source: BinaryIO,
+        filename: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
+    ) -> None:
+        # Also verify full backups. Use a deterministic staging name so a retry
+        # can replace a partial STOR left behind by a disconnected worker.
+        digest = archive_digest(source)
+        source.seek(0)
+        temporary = f".{filename}.part"
+        with self._connect() as ftp:
+            entries = self._entries(ftp, filename, temporary)
+            if filename in entries:
+                self._verify(ftp, filename, size, digest)
+                return
+            ftp.storbinary(f"STOR {temporary}", source, blocksize=256 * 1024)
+            self._verify(ftp, temporary, size, digest)
+            ftp.rename(temporary, filename)
+
+    def delete(self, filename: str) -> None:
+        temporary = f".{filename}.part"
+        with self._connect() as ftp:
+            for name in sorted(self._entries(ftp, filename, temporary)):
+                ftp.delete(name)
+
+
+DRIVE_HOST = "www.googleapis.com"
+DRIVE_FILES = "/drive/v3/files"
+DRIVE_FIELDS = "name,parents,trashed,size,sha256Checksum,appProperties"
+DRIVE_AUTHORIZATION_EXIT = 3
+
+
+class DriveAuthorizationError(OSError):
+    pass
+
+
+class DriveTarget:
+    def __init__(self, config: DriveConfig, file_id: str | None = None) -> None:
+        self.config = config
+        self.file_id = file_id
+        self.token: str | None = None
+
+    @staticmethod
+    def _request(
+        host: str,
+        method: str,
+        path: str,
+        body: bytes | BinaryIO | None = None,
+        *,
+        headers: dict[str, str],
+    ) -> tuple[int, str | None, bytes]:
+        # HTTPSConnection does not follow redirects. Never forward an OAuth
+        # credential to a host supplied in a redirect or upload response.
+        with closing(HTTPSConnection(host, timeout=30)) as connection:
+            try:
+                connection.request(method, path, body, headers)
+                with connection.getresponse() as response:
+                    payload = response.read(64 * 1024 + 1)
+                    if len(payload) > 64 * 1024:
+                        raise OSError("Google Drive response exceeded the limit.")
+                    status, location = response.status, response.getheader("Location")
+            except (HTTPException, OSError):
+                raise OSError("Google Drive request failed.") from None
+        if status == 401:
+            raise DriveAuthorizationError("Google Drive authorization failed.")
+        if status in {400, 403}:
+            DriveTarget._check_authorization_error(host, payload)
+        return status, location, payload
+
+    @staticmethod
+    def _check_authorization_error(host: str, payload: bytes) -> None:
+        try:
+            error = DriveTarget._json(payload).get("error")
+        except OSError:
+            return
+        if host == "oauth2.googleapis.com" and isinstance(error, str):
+            denied = error in {
+                "access_denied",
+                "admin_policy_enforced",
+                "invalid_client",
+                "invalid_grant",
+                "invalid_scope",
+                "unauthorized_client",
+            }
+        elif host == DRIVE_HOST and isinstance(error, dict):
+            errors = error.get("errors")
+            denied = isinstance(errors, list) and any(
+                isinstance(item, dict)
+                and item.get("reason")
+                in (
+                    "appNotAuthorizedToFile",
+                    "insufficientFilePermissions",
+                    "insufficientPermissions",
+                )
+                for item in errors
+            )
+        else:
+            denied = False
+        if denied:
+            raise DriveAuthorizationError("Google Drive authorization failed.")
+
+    @staticmethod
+    def _json(payload: bytes) -> dict[str, object]:
+        try:
+            result = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise OSError("Google Drive returned an invalid response.") from None
+        if not isinstance(result, dict):
+            raise OSError("Google Drive returned an invalid response.")
+        return result
+
+    def _authorization(self) -> dict[str, str]:
+        if self.token is None:
+            form = {
+                "grant_type": "refresh_token",
+                "client_id": self.config.client_id,
+                "refresh_token": self.config.refresh_token.get_secret_value(),
+            }
+            if self.config.client_secret is not None:
+                form["client_secret"] = self.config.client_secret.get_secret_value()
+            status, _, payload = self._request(
+                "oauth2.googleapis.com",
+                "POST",
+                "/token",
+                urlencode(form).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            token = self._json(payload).get("access_token") if status == 200 else None
+            if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,8192}", token):
+                raise OSError("Could not refresh the Google Drive access token.")
+            self.token = token
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def allocate(self) -> str:
+        status, _, payload = self._request(
+            DRIVE_HOST,
+            "GET",
+            f"{DRIVE_FILES}/generateIds?count=1&space=drive",
+            headers=self._authorization(),
+        )
+        ids = self._json(payload).get("ids") if status == 200 else None
+        if (
+            not isinstance(ids, list)
+            or len(ids) != 1
+            or not isinstance(ids[0], str)
+            or not re.fullmatch(DRIVE_ID, ids[0])
+        ):
+            raise OSError("Could not allocate a Google Drive file ID.")
+        return ids[0]
+
+    def _file_path(self) -> str:
+        if self.file_id is None or not re.fullmatch(DRIVE_ID, self.file_id):
+            raise OSError("Invalid Google Drive file ID.")
+        return f"{DRIVE_FILES}/{self.file_id}"
+
+    def _metadata(self, filename: str) -> dict[str, object] | None:
+        status, _, payload = self._request(
+            DRIVE_HOST,
+            "GET",
+            f"{self._file_path()}?fields={DRIVE_FIELDS}",
+            headers=self._authorization(),
+        )
+        if status == 404:
+            return None
+        if status != 200:
+            raise OSError("Could not read Google Drive backup metadata.")
+        metadata = self._json(payload)
+        if (
+            metadata.get("name") != filename
+            or metadata.get("parents") != [self.config.folder_id]
+            or metadata.get("appProperties") != {"lpanelArchive": filename}
+        ):
+            raise OSError("Google Drive backup identity could not be verified.")
+        return metadata
+
+    def upload(
+        self,
+        source: BinaryIO,
+        filename: str,
+        size: int,
+        *,
+        verify_existing: bool = False,
+    ) -> None:
+        metadata = self._metadata(filename)
+        if metadata is None:
+            self._create(source, filename, size)
+            metadata = self._metadata(filename)
+        source.seek(0)
+        if (
+            metadata is None
+            or metadata.get("trashed") is not False
+            or metadata.get("size") != str(size)
+            or metadata.get("sha256Checksum") != archive_digest(source)
+        ):
+            raise OSError("Google Drive backup contents differ from the local archive.")
+
+    def _create(self, source: BinaryIO, filename: str, size: int) -> None:
+        headers = self._authorization()
+        status, location, _ = self._request(
+            DRIVE_HOST,
+            "POST",
+            f"/upload{DRIVE_FILES}?uploadType=resumable",
+            json.dumps(
+                {
+                    "id": self.file_id,
+                    "name": filename,
+                    "parents": [self.config.folder_id],
+                    "appProperties": {"lpanelArchive": filename},
+                }
+            ).encode(),
+            headers={
+                **headers,
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": "application/gzip",
+                "X-Upload-Content-Length": str(size),
+            },
+        )
+        if status == 409:
+            return  # An earlier attempt may have published the same ID.
+        try:
+            url = urlsplit(location or "")
+        except ValueError:
+            raise OSError("Invalid Google Drive upload location.") from None
+        if (
+            status != 200
+            or url.scheme != "https"
+            or url.netloc != DRIVE_HOST
+            or url.path != f"/upload{DRIVE_FILES}"
+            or not url.query
+            or url.fragment
+        ):
+            raise OSError("Could not start the Google Drive upload.")
+        status, _, _ = self._request(
+            DRIVE_HOST,
+            "PUT",
+            f"{url.path}?{url.query}",
+            source,
+            headers={
+                **headers,
+                "Content-Type": "application/gzip",
+                "Content-Length": str(size),
+            },
+        )
+        if status not in {200, 201, 409}:
+            raise OSError("Could not upload the Google Drive backup.")
+
+    def delete(self, filename: str) -> None:
+        if self._metadata(filename) is None:
+            return
+        status, _, _ = self._request(
+            DRIVE_HOST,
+            "DELETE",
+            self._file_path(),
+            headers=self._authorization(),
+        )
+        if status not in {204, 404}:
+            raise OSError("Could not delete the Google Drive backup.")
+
+
+def remote_target(config: TargetConfig, file_id: str | None = None) -> RemoteTarget:
+    if isinstance(config, S3Config):
+        return S3Target(config)
+    if isinstance(config, SftpConfig):
+        return SftpTarget(config)
+    if isinstance(config, FtpConfig):
+        return FtpTarget(config)
+    return DriveTarget(config, file_id)
+
+
+def _run_from_parent() -> None:
+    fd, name, size, mode = sys.argv[1:5]
+    file_id = sys.argv[5] if len(sys.argv) == 6 else None
+    config = target_config.validate_json(sys.stdin.buffer.read(32 * 1024))
+    if mode == "allocate" and isinstance(config, DriveConfig):
+        print(DriveTarget(config).allocate())
+        return
+    if not re.fullmatch(r"[1-9][0-9]{0,18}-[a-f0-9]{32}\.tar\.gz", name):
+        raise ValueError("Invalid remote backup filename.")
+    if mode == "delete" and isinstance(config, (FtpConfig, DriveConfig)):
+        if isinstance(config, FtpConfig):
+            FtpTarget(config).delete(name)
+        elif file_id is not None:
+            DriveTarget(config, file_id).delete(name)
+        return
     if mode not in {"upload", "verify-existing"}:
-        raise ValueError("Invalid remote upload mode.")
+        raise ValueError("Invalid remote backup operation.")
     with os.fdopen(int(fd), "rb") as source:
-        config = target_config.validate_json(sys.stdin.buffer.read(16 * 1024))
-        remote_target(config).upload(
+        remote_target(config, file_id).upload(
             source, name, int(size), verify_existing=mode == "verify-existing"
         )
 
 
 if __name__ == "__main__":
-    _upload_from_parent()
+    try:
+        _run_from_parent()
+    except DriveAuthorizationError:
+        sys.exit(DRIVE_AUTHORIZATION_EXIT)

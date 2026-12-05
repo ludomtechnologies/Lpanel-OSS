@@ -15,7 +15,7 @@ from botocore.stub import ANY, Stubber
 from conftest import FakeAgent
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as app  # noqa: PLC0414 - pytest fixture re-export
@@ -58,14 +58,15 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     uploads: list[tuple[bytes, str, int]] = []
 
     async def upload(
-        config: backup_targets.TargetConfig,
+        worker_engine: Engine,
+        selected: backups.RemoteConfiguration,
         account_id: int,
         archive_id: str,
         size: int,
         *,
         verify_existing: bool = False,
     ) -> None:
-        assert config == target
+        assert worker_engine is engine and selected.config == target
         with backups.open_archive(account_id, archive_id, size) as source:
             uploads.append(
                 (source.read(), backups.filename(account_id, archive_id), size)
@@ -152,17 +153,21 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     assert saved_databases[0]["restore_storage_warning"] == quota_warning
     assert saved_databases[1]["restore_unsupported_reason"] == dump_warning
 
-    async def upload_pending() -> None:
+    async def upload_pending(archive_id: str) -> None:
         worker = asyncio.create_task(backups.run_remote(engine, SECRET))
         try:
             async with asyncio.timeout(3):
-                while backups._next_upload(engine) is not None:
+                while True:
+                    with Session(engine) as db:
+                        saved = db.get_one(AccountBackup, archive_id)
+                        if saved.remote_status != "pending":
+                            break
                     await asyncio.sleep(0.01)
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
 
-    asyncio.run(upload_pending())
+    asyncio.run(upload_pending(archive))
     assert uploads == [(payload, filename.name, len(payload))]
     assert (
         browser.get("/api/client/backups").json()[0]["backups"][0]["remote_status"]
@@ -248,7 +253,7 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
         "base_archive"
     ] == (archive)
     uploads.clear()
-    asyncio.run(upload_pending())
+    asyncio.run(upload_pending(delta))
     assert uploads == [
         (payload, filename.name, len(payload)),
         (b"delta", delta_path.name, 5),
@@ -506,12 +511,19 @@ def test_slow_remote_upload_does_not_delay_another_accounts_local_backup(
         entered = asyncio.Event()
 
         async def slow_upload(
-            config: backup_targets.TargetConfig,
+            worker_engine: Engine,
+            selected: backups.RemoteConfiguration,
             account_id: int,
             archive: str,
             size: int,
         ) -> None:
-            assert (config, account_id, archive, size) == (target, 1, ARCHIVE, 10)
+            assert worker_engine is engine
+            assert (selected.config, account_id, archive, size) == (
+                target,
+                1,
+                ARCHIVE,
+                10,
+            )
             entered.set()
             await asyncio.Event().wait()
 
@@ -602,7 +614,7 @@ def test_retention_reaches_other_accounts_when_an_archive_is_in_use(
 
 
 def test_remote_timeout_kills_the_transfer_process(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(backups, "STORAGE_DIR", tmp_path)
     monkeypatch.setattr(backups, "REMOTE_TIMEOUT", 0.2)
@@ -612,6 +624,11 @@ def test_remote_timeout_kills_the_transfer_process(
     target = backup_targets.S3Config(
         kind="s3", bucket="account-copies", access_key="fake", secret_key="fake"
     )
+    engine = app.state.db
+    with Session(engine) as db:
+        backups.set_remote(db, target, SECRET, user_id=1, ip="127.0.0.1")
+        selected = backups.remote_config(db, SECRET)
+        assert selected is not None
     create_subprocess = asyncio.create_subprocess_exec
     children = []
 
@@ -625,7 +642,7 @@ def test_remote_timeout_kills_the_transfer_process(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     with pytest.raises(TimeoutError):
-        asyncio.run(backups._upload(target, 1, ARCHIVE, 4))
+        asyncio.run(backups._upload(engine, selected, 1, ARCHIVE, 4))
     assert len(children) == 1 and children[0].returncode == -9
 
 
@@ -651,8 +668,10 @@ def test_target_credentials_are_encrypted_and_never_returned(app: FastAPI) -> No
             and "fake-access-key" not in stored.value
         )
         recovered = backups.remote_config(db, SECRET)
-        assert isinstance(recovered, backup_targets.S3Config)
-        assert recovered.secret_key.get_secret_value() == "fake-secret-key"
+        assert recovered is not None and isinstance(
+            recovered.config, backup_targets.S3Config
+        )
+        assert recovered.config.secret_key.get_secret_value() == "fake-secret-key"
 
 
 def test_s3_upload_uses_a_verified_https_endpoint(
@@ -810,7 +829,8 @@ def test_remote_incremental_requires_an_identical_full_on_the_current_s3_target(
             read_object(child_key, remote_child or b"incremental")
 
     async def upload(
-        config: backup_targets.TargetConfig,
+        worker_engine: Engine,
+        selected: backups.RemoteConfiguration,
         account_id: int,
         archive_id: str,
         size: int,
@@ -818,7 +838,8 @@ def test_remote_incremental_requires_an_identical_full_on_the_current_s3_target(
         verify_existing: bool,
     ) -> None:
         with backups.open_archive(account_id, archive_id, size) as source:
-            backup_targets.remote_target(config).upload(
+            assert worker_engine is engine
+            backup_targets.remote_target(selected.config).upload(
                 source,
                 backups.filename(account_id, archive_id),
                 size,
@@ -831,7 +852,10 @@ def test_remote_incremental_requires_an_identical_full_on_the_current_s3_target(
         worker = asyncio.create_task(backups.run_remote(engine, SECRET))
         try:
             async with asyncio.timeout(3):
-                while backups._next_upload(engine) is not None:
+                while True:
+                    with Session(engine) as db:
+                        if db.get_one(AccountBackup, child).remote_status != "pending":
+                            break
                     await asyncio.sleep(0.01)
         finally:
             worker.cancel()

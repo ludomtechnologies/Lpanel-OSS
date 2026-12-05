@@ -629,7 +629,27 @@ class AccountBackup(Base):
     base_archive: Mapped[str | None]
     databases: Mapped[list[dict[str, JsonValue]]] = mapped_column(JSON)
     remote_status: Mapped[str]
+    remote_attempts: Mapped[int] = mapped_column(server_default="0")
+    remote_retry_at: Mapped[datetime | None]
+    remote_upload_until: Mapped[datetime | None]
     removing: Mapped[bool] = mapped_column(server_default="0")
+
+
+class RemoteBackupCopy(Base):
+    __tablename__ = "remote_backup_copies"
+    __table_args__ = (
+        Index("ix_remote_backup_copies_account", "destination", "account_id", "job_id"),
+        Index("ix_remote_backup_copies_base", "destination", "base_archive"),
+    )
+
+    destination: Mapped[str] = mapped_column(primary_key=True)
+    archive_id: Mapped[str] = mapped_column(primary_key=True)
+    account_id: Mapped[int]
+    job_id: Mapped[int]
+    base_archive: Mapped[str | None]
+    file_id: Mapped[str | None]
+    verified: Mapped[bool] = mapped_column(server_default="0")
+    retry_at: Mapped[datetime | None]
 
 
 class AccountBackupSchedule(Base):

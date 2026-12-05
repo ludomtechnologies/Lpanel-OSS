@@ -1,7 +1,8 @@
 import { ApiError, checkResponse, responseData, usePanelApi, type PanelApi } from '../shared/api/panel'
-import type { components } from '../shared/api/schema'
+import type { components, paths } from '../shared/api/schema'
 
 export type AdminSchema = components['schemas']
+export type BackupTargetInput = paths['/api/admin/backups/target']['put']['requestBody']['content']['application/json']
 
 function planCatalog(result: { response: Response; data?: AdminSchema['AdminPlanView'][]; error?: unknown }) {
   return { plans: responseData(result), revision: result.response.headers.get('X-Plan-Order-Revision') }
@@ -53,9 +54,9 @@ export function createAdminApi({ role, client: api }: PanelApi) {
       }))
     },
     async backupTarget(signal: AbortSignal) {
-      return responseData(await api.GET('/api/admin/backups/target', { signal }))
+      return responseData(await api.GET('/api/admin/backups/target', { cache: 'no-store', signal }))
     },
-    async saveBackupTarget(body: AdminSchema['S3Config'] | AdminSchema['SftpConfig'], signal: AbortSignal) {
+    async saveBackupTarget(body: BackupTargetInput, signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/backups/target', { body, signal }))
     },
     async removeBackupTarget(signal: AbortSignal) {

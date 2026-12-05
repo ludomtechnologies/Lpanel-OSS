@@ -32,7 +32,7 @@ from lpanel.models import AuditLog, User
 from lpanel.models import Session as LoginSession
 from lpanel.services import auth, doctor, system
 
-HEAD_REVISION = "0042"
+HEAD_REVISION = "0043"
 runner = CliRunner()
 
 
@@ -134,6 +134,7 @@ def test_db_commands_create_the_database_and_preserve_data(db_path: Path) -> Non
             "accounts",
             "account_backups",
             "account_backup_schedules",
+            "remote_backup_copies",
             "account_id_sequence",
             "pending_account_creates",
             "account_create_fences",
@@ -194,8 +195,9 @@ def test_migrate_preserves_existing_full_backup_metadata(db_path: Path) -> None:
     db.migrate(db_url)
     with engine.connect() as connection:
         assert connection.exec_driver_sql(
-            "SELECT id, size_bytes, base_archive FROM account_backups"
-        ).one() == ("a" * 32, 512, None)
+            "SELECT id, size_bytes, base_archive, remote_attempts, remote_retry_at "
+            "FROM account_backups"
+        ).one() == ("a" * 32, 512, None, 0, None)
     engine.dispose()
 
 
