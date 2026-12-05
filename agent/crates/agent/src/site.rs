@@ -1224,6 +1224,10 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
     let aliases_end = contents
         .split_once(POINTERS_MARKER)
         .map_or(names.len(), |(primary, _)| server_names(primary).len());
+    let traffic_id = crate::traffic::logging_id(contents.as_bytes()).map(str::to_owned);
+    if traffic_id.is_some() {
+        lines.nth(1);
+    }
     Vhost {
         path,
         managed,
@@ -1233,7 +1237,7 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
         names,
         aliases_end,
         create_request: create_request_marker(contents).map(str::to_owned),
-        traffic_id: crate::traffic::logging_id(contents.as_bytes()).map(str::to_owned),
+        traffic_id,
     }
 }
 

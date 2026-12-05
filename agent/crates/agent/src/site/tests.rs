@@ -3841,7 +3841,13 @@ async fn first_quota_sync_with_no_live_changes_needs_no_nginx_command() {
     for existing_vhost in [false, true] {
         let fixture = Fixture::new([]);
         if existing_vhost {
-            let mut rendered = render_vhost(
+            crate::modsecurity::enable_fixture(&fixture.ops.fs);
+            let policy = serde_json::from_value(json!({
+                "mode": "on", "paranoia_level": 2, "exclusions": [],
+                "log_id": "00112233445566778899aabbccddeeff",
+            }))
+            .unwrap();
+            let mut rendered = crate::templates::render_vhost_with_saved_rules(
                 &fixture.ops.fs,
                 "alice",
                 "example.com",
@@ -3850,6 +3856,10 @@ async fn first_quota_sync_with_no_live_changes_needs_no_nginx_command() {
                     pointers: &["parked.example.com".to_owned()],
                 },
                 false,
+                crate::templates::VhostRules {
+                    waf: Some(&policy),
+                    ..Default::default()
+                },
             )
             .unwrap();
             crate::traffic::enable_logging(
@@ -3859,6 +3869,12 @@ async fn first_quota_sync_with_no_live_changes_needs_no_nginx_command() {
             )
             .unwrap();
             fs::write(fixture.path(VHOST), rendered.contents).unwrap();
+            assert!(
+                crate::site::waf::audit_sites(&fixture.ops.fs)
+                    .unwrap()
+                    .values()
+                    .any(Option::is_some)
+            );
         }
         for _ in 0..2 {
             let reading = crate::account_quota::dispatch_with_usage(

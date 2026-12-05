@@ -32,7 +32,7 @@ mod stats;
 mod store;
 use store::State;
 
-const MARKER: &str = "# lpanel-traffic-id: ";
+pub(crate) const MARKER: &str = "# lpanel-traffic-id: ";
 const STORE: &str = "/var/lib/lpanel-agent/traffic";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GEOIP_BYTES: u64 = 128 * 1024 * 1024;
