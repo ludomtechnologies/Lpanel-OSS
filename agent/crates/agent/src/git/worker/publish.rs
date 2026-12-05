@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::{
     RESOLVE, conflict, directory, git_command, internal, path_error, publication, small_output,
 };
+use crate::git::StagedRelease;
 
 const MARKER: &str = ".lpanel-git-release";
 const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -55,14 +56,14 @@ impl Marker {
     }
 }
 
-pub(super) struct Destination {
+pub(in crate::git) struct Destination {
     site: File,
     docroot: File,
     name: String,
 }
 
 impl Destination {
-    pub(super) fn open(
+    pub(in crate::git) fn open(
         home: &File,
         target: &Deployment,
         docroot: &str,
@@ -90,9 +91,17 @@ impl Destination {
         &self.docroot
     }
 
+    pub(in crate::git) fn paths(&self) -> Result<[publication::Identity; 2], ResponseError> {
+        Ok([
+            publication::identity(&self.site).map_err(internal)?,
+            publication::identity(&self.docroot).map_err(internal)?,
+        ])
+    }
+
     pub(super) fn status(&self, id: &str, target: &Deployment) -> Result<Value, ResponseError> {
         let live = match directory(&self.docroot, &self.name) {
             Err(Errno::ENOENT) => return Ok(json!({})),
+            Err(Errno::ENOTDIR | Errno::ELOOP) => return Ok(json!({"error": occupied().message})),
             result => result.map_err(path_error)?,
         };
         if let Some(Marker::Release(release)) = read_marker(&live)?
@@ -110,13 +119,13 @@ impl Destination {
         Ok(json!({}))
     }
 
-    pub(super) fn deploy(
+    pub(super) fn prepare(
         &self,
         repo: &File,
         id: &str,
         target: &Deployment,
         revision: &str,
-    ) -> Result<Value, ResponseError> {
+    ) -> Result<StagedRelease, ResponseError> {
         let script_ref = format!("{revision}:.lpanel-deploy.json");
         let script = small_output(repo, &["cat-file", "blob", &script_ref], 4096)?
             .ok_or_else(|| conflict("main must contain a .lpanel-deploy.json deployment script"))?;
@@ -137,7 +146,9 @@ impl Destination {
             ));
         }
 
-        let (stage_name, stage) = publication::stage(&self.site, ".lpanel-git-stage-")?;
+        let stage_name = stage_name(target);
+        mkdirat(&self.site, stage_name.as_os_str(), Mode::S_IRWXU).map_err(path_error)?;
+        let stage = directory(&self.site, &stage_name).map_err(path_error)?;
         let source = (&self.site, stage_name.as_os_str());
         let result = (|| {
             extract(&stage, archive)?;
@@ -147,37 +158,72 @@ impl Destination {
                 .map_err(internal)?;
             stage.sync_all().map_err(internal)?;
             self.site.sync_all().map_err(internal)?;
-            let previous = match directory(&self.docroot, &self.name) {
-                Err(Errno::ENOENT) => None,
-                Ok(previous) => {
-                    if !read_marker(&previous)?.is_some_and(|marker| marker.repository() == id) {
-                        return Err(occupied());
-                    }
-                    Some(previous)
-                }
-                Err(_) => return Err(occupied()),
-            };
-            publication::publish(
-                source,
-                (&self.docroot, OsStr::new(&self.name)),
-                &stage,
-                previous.as_ref(),
-            )?;
-            Ok(previous)
+            Ok(StagedRelease {
+                revision: revision.to_owned(),
+                directory: publication::identity(&stage).map_err(internal)?,
+                paths: self.paths()?,
+            })
         })();
-        match result {
+        if result.is_err() {
+            publication::remove_stage(source, &stage, ENTRY_LIMIT * 2);
+        }
+        result
+    }
+
+    pub(super) fn publish(
+        &self,
+        id: &str,
+        target: &Deployment,
+        release: &StagedRelease,
+    ) -> Result<Option<publication::Identity>, ResponseError> {
+        if self.paths()? != release.paths {
+            return Err(conflict("site directories changed during Git deployment"));
+        }
+        let stage_name = stage_name(target);
+        let stage = directory(&self.site, &stage_name).map_err(path_error)?;
+        if publication::identity(&stage).map_err(internal)? != release.directory
+            || !matches!(read_marker(&stage)?, Some(Marker::Release(marker))
+                if marker.repository == id && marker.attempt == target.attempt
+                    && marker.revision == release.revision && marker.inode == release.directory.1)
+        {
+            return Err(conflict("staged Git release changed before publication"));
+        }
+        let previous = match directory(&self.docroot, &self.name) {
+            Err(Errno::ENOENT) => None,
             Ok(previous) => {
-                if let Some(previous) = previous {
-                    publication::remove_stage(source, &previous, ENTRY_LIMIT * 2);
+                if !read_marker(&previous)?.is_some_and(|marker| marker.repository() == id) {
+                    return Err(occupied());
                 }
-                Ok(json!({"revision": revision}))
+                Some(previous)
             }
-            Err(error) => {
-                publication::remove_stage(source, &stage, ENTRY_LIMIT * 2);
-                Err(error)
-            }
+            Err(_) => return Err(occupied()),
+        };
+        let previous_identity = previous
+            .as_ref()
+            .map(publication::identity)
+            .transpose()
+            .map_err(internal)?;
+        publication::publish(
+            (&self.site, stage_name.as_os_str()),
+            (&self.docroot, OsStr::new(&self.name)),
+            &stage,
+            previous.as_ref(),
+        )?;
+        Ok(previous_identity)
+    }
+
+    pub(super) fn cleanup(&self, target: &Deployment, identity: publication::Identity) {
+        let name = stage_name(target);
+        if let Ok(stage) = directory(&self.site, &name)
+            && publication::identity(&stage).is_ok_and(|current| current == identity)
+        {
+            publication::remove_stage((&self.site, name.as_os_str()), &stage, ENTRY_LIMIT * 2);
         }
     }
+}
+
+fn stage_name(target: &Deployment) -> std::ffi::OsString {
+    format!(".lpanel-git-stage-{}", target.attempt).into()
 }
 
 fn write_marker(
@@ -321,7 +367,7 @@ fn new_file(parent: &File, path: &Path, mode: u32) -> Result<File, ResponseError
 }
 
 fn occupied() -> ResponseError {
-    conflict("deployment path is already in use by another directory")
+    conflict("deployment path is already in use")
 }
 
 #[cfg(test)]

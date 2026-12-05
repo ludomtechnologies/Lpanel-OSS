@@ -749,19 +749,31 @@ pub(crate) fn require_site_owner(
     Ok(())
 }
 
-/// Check that the live managed vhost serves the document root from agent state.
-/// The caller holds the configuration read lock through publication.
+/// Return the active document root and pin the managed vhost generation.
 pub(crate) fn git_docroot(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    deadline: Instant,
-) -> Result<String, ResponseError> {
-    let vhosts = hosted_vhosts(fs, deadline, Some(user))?;
-    let (vhost, suspended) = managed_vhost(&vhosts, user, domain)?;
+) -> Result<(String, File), ResponseError> {
+    let path = vhost_path(domain);
+    match fs.open_trusted_file(&path.with_extension("off"), 0o022) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(fs_error(error)),
+        Ok(_) => return Err(conflict("site has no matching active document root")),
+    }
+    let file = fs.open_trusted_file(&path, 0o022).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            ResponseError::new(ErrorCode::NotFound, "hosted site not found")
+        } else {
+            fs_error(error)
+        }
+    })?;
+    let vhost = read_vhost(file.try_clone().map_err(fs_error)?, path, Some(user))?;
     let docroot = crate::appinstall::docroot(fs, user, domain)?;
-    if suspended.is_some()
-        || vhost.path.extension().and_then(|ext| ext.to_str()) != Some("conf")
+    if !vhost.managed
+        || vhost.suspended
+        || vhost.owner.as_deref() != Some(user)
+        || vhost.names.first().map(String::as_str) != Some(domain)
         || vhost.docroot.as_deref() != Some(&docroot)
     {
         return Err(conflict("site has no matching active document root"));
@@ -769,7 +781,7 @@ pub(crate) fn git_docroot(
     let relative = docroot
         .strip_prefix(&format!("/home/{user}/web/{domain}/"))
         .ok_or_else(|| conflict("active document root is outside the managed site"))?;
-    Ok(relative.to_owned())
+    Ok((relative.to_owned(), file))
 }
 
 fn managed_vhost<'a>(

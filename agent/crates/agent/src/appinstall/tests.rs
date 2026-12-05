@@ -2277,9 +2277,10 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
     let manifest = fixture.manifest();
     let root = format!("root /{SITE}/.lpanel-app-{}/public;", manifest.id);
     assert!(vhost.contents.contains(&root));
-    let deadline = Instant::now() + INSTALL_TIMEOUT;
     assert_eq!(
-        site::git_docroot(&fixture.ops.fs, "alice", "example.com", deadline).unwrap(),
+        site::git_docroot(&fixture.ops.fs, "alice", "example.com")
+            .unwrap()
+            .0,
         format!(".lpanel-app-{}/public", manifest.id)
     );
     let vhost_path = templates::vhost_path("example.com");
@@ -2294,7 +2295,7 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
             site::agent_owner(),
         )
         .unwrap();
-    assert!(site::git_docroot(&fixture.ops.fs, "alice", "example.com", deadline).is_err());
+    assert!(site::git_docroot(&fixture.ops.fs, "alice", "example.com").is_err());
     fixture
         .ops
         .fs

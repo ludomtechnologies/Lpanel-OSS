@@ -432,9 +432,10 @@ class RepositoryService:
             )
         except AgentError:
             return None
-        if outcome.error is not None:
+        if outcome.revision is not None and outcome.error is not None:
             return None
-        if outcome.revision is None:
+        # A status error payload describes a definitive obstruction at the live path.
+        if outcome.revision is None and outcome.error is None:
             outcome = DeploymentOutcome(error=message)
         with write_transaction(self.db):
             self._record_deployment(repo, outcome, user_id)

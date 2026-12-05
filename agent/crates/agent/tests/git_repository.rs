@@ -36,13 +36,44 @@ fn worker(
     operation: &Value,
     data: &[u8],
 ) -> Result<Value, lpanel_proto::ResponseError> {
-    let mut input = serde_json::to_vec(&json!({
+    let mut request = json!({
         "work": {"user": "alice", "id": ID, "operation": operation, "size": data.len()},
         "docroot": (!operation["deploy"].is_null() || !operation["target"].is_null()).then_some(DOCROOT)
-    }))
-    .unwrap();
+    });
+    let reply = invoke_worker(home, &request, data)?;
+    let mut result = reply["result"].clone();
+    let prepared = &reply["prepared"];
+    if prepared.is_null() {
+        return Ok(result);
+    }
+    request["work"]["size"] = json!(0);
+    request["publication"] = json!({"switch": prepared});
+    let published = invoke_worker(home, &request, b"");
+    let cleanup = match &published {
+        Ok(reply) => &reply["cleanup"],
+        Err(_) => &prepared["directory"],
+    };
+    if !cleanup.is_null() {
+        request["publication"] = json!({"cleanup": cleanup});
+        invoke_worker(home, &request, b"").unwrap();
+    }
+    let outcome = published.map(|_| json!({"revision": prepared["revision"]}));
+    if operation["action"] == "push" {
+        result["deployment"] = outcome.unwrap_or_else(|error| json!({"error": error.message}));
+        Ok(result)
+    } else {
+        outcome
+    }
+}
+
+fn invoke_worker(
+    home: &Path,
+    request: &Value,
+    body: &[u8],
+) -> Result<Value, lpanel_proto::ResponseError> {
+    let mut input = serde_json::to_vec(request).unwrap();
     input.push(b'\n');
-    input.extend_from_slice(data);
+    input.extend_from_slice(body);
     let output = run(
         Command::new(env!("CARGO_BIN_EXE_lpanel-agent"))
             .args([
@@ -146,9 +177,24 @@ fn git_worker_pushes_clones_and_publishes_only_valid_trees() {
     fs::create_dir(work.join("public")).unwrap();
     fs::write(work.join("public/index.html"), "first").unwrap();
     let first = commit(work);
-    let result = push(home, work, &"0".repeat(40), &first, &target);
-    assert_eq!(result["deployment"]["revision"], first);
     let published = docroot.join("git-project");
+    fs::write(&published, "obstruction").unwrap();
+    let result = push(home, work, &"0".repeat(40), &first, &target);
+    let message = "deployment path is already in use";
+    assert_eq!(result["deployment"]["error"], message);
+    let status = worker(
+        home,
+        &json!({"action": "deployment_status", "target": target}),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(status, json!({"error": message}));
+    assert_eq!(fs::read_to_string(&published).unwrap(), "obstruction");
+
+    fs::remove_file(&published).unwrap();
+    target["attempt"] = json!("f".repeat(32));
+    let redeploy = worker(home, &json!({"action": "deploy", "target": target}), b"").unwrap();
+    assert_eq!(redeploy["revision"], first);
     assert!(!default.join("git-project").exists());
     assert_eq!(
         fs::read_to_string(published.join("index.html")).unwrap(),

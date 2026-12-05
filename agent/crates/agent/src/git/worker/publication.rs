@@ -19,7 +19,7 @@ use super::{RESOLVE, conflict, directory, internal, path_error};
 use crate::fs_root::{directory_path, remove_account_tree_batch};
 
 type Location<'a> = (&'a File, &'a OsStr);
-type Identity = (u64, u64);
+pub(in crate::git) type Identity = (u64, u64);
 
 pub(super) fn stage(parent: &File, prefix: &str) -> Result<(OsString, File), ResponseError> {
     let path = tempfile::Builder::new()
@@ -131,7 +131,7 @@ pub(super) fn verify_live(
     Ok(())
 }
 
-fn identity(file: &File) -> io::Result<Identity> {
+pub(in crate::git) fn identity(file: &File) -> io::Result<Identity> {
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }

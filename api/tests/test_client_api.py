@@ -3266,6 +3266,38 @@ def test_git_deployment_reconciles_a_lost_reply_and_retries_after_agent_unavaila
                 stop.set()
                 await task
 
+            obstruction = "deployment path is already in use"
+            fake_agent.queue_error("conflict", obstruction)
+            fake_agent.queue_result({"error": obstruction})
+            assert (await client.post(deploy)).status_code == 409
+            [repo] = (await client.get(path)).json()
+            assert repo["deployed_revision"] == "b" * 40
+            assert repo["deploy_error"] == obstruction
+            with Session(app.state.db) as db:
+                stored = db.get(GitRepository, repo_id)
+                assert stored is not None and stored.pending_deployment is None
+
+            fake_agent.queue_result({"revision": "c" * 40})
+            result = await client.post(deploy)
+            assert result.status_code == 200, result.text
+            assert result.json()["deployed_revision"] == "c" * 40
+            assert result.json()["deploy_error"] is None
+
+            # If the original response was lost, status still identifies the
+            # obstruction and allows retirement with the obstructing file in place.
+            fake_agent.queue_response(b"")
+            fake_agent.queue_response(b"")
+            assert (await client.post(deploy)).status_code == 503
+            fake_agent.queue_result({"error": obstruction})
+            fake_agent.queue_result({})
+            assert (await client.delete(f"{path}/{repo_id}")).status_code == 204
+            assert [
+                call["params"]["operation"]["action"] for call in fake_agent.calls[-2:]
+            ] == [
+                "deployment_status",
+                "retire",
+            ]
+
     asyncio.run(scenario())
 
 

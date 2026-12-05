@@ -23,7 +23,7 @@ use nix::{
 use rustix::fs::{MemfdFlags, RenameFlags, memfd_create, renameat_with};
 use serde_json::{Value, json};
 
-use super::{WorkerRequest, internal};
+use super::{Publication, WorkerReply, WorkerRequest, internal};
 use crate::{
     files::{self, ACCOUNT_FILE_ACCESS, ACCOUNT_FILE_READ},
     fs_root::directory_path,
@@ -31,6 +31,8 @@ use crate::{
 
 mod publication;
 mod publish;
+pub(super) use publication::{Identity, identity};
+pub(super) use publish::Destination;
 
 const REPOSITORIES: &str = ".lpanel-git";
 const BRANCH: &str = "refs/heads/main^{commit}";
@@ -39,7 +41,7 @@ const GIT_INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
 #[cfg(target_arch = "aarch64")]
 const GIT_INTERPRETER: &str = "/lib/ld-linux-aarch64.so.1";
 
-pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, ResponseError> {
+pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<WorkerReply, ResponseError> {
     let mut header = String::new();
     (&mut input)
         .take(2048)
@@ -48,6 +50,7 @@ pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, Resp
     let WorkerRequest {
         work: request,
         docroot,
+        publication,
     } = serde_json::from_str(&header).map_err(internal)?;
     let destination = match (request.operation.deployment(), docroot) {
         (Some(target), Some(docroot)) => {
@@ -56,15 +59,36 @@ pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, Resp
         (None, None) => Ok(None),
         _ => return Err(internal("missing or unexpected managed document root")),
     };
+    if let Some(publication) = publication {
+        let target = request
+            .operation
+            .deployment()
+            .ok_or_else(|| internal("missing deployment target"))?;
+        let destination = destination?.ok_or_else(|| internal("missing deployment destination"))?;
+        files::confine([(destination.site(), ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
+        let cleanup = match publication {
+            Publication::Switch(release) => destination.publish(&request.id, target, &release)?,
+            Publication::Cleanup(identity) => {
+                destination.cleanup(target, identity);
+                None
+            }
+        };
+        return Ok(WorkerReply {
+            cleanup,
+            ..WorkerReply::default()
+        });
+    }
     if let Operation::DeploymentStatus { target } = &request.operation {
         let destination = match destination {
             Ok(Some(destination)) => destination,
             Ok(None) => return Err(internal("missing deployment destination")),
-            Err(error) if matches!(error.code, ErrorCode::NotFound) => return Ok(json!({})),
+            Err(error) if matches!(error.code, ErrorCode::NotFound) => return Ok(json!({}).into()),
             Err(error) => return Err(error),
         };
         files::confine([(destination.docroot(), ACCOUNT_FILE_READ)]).map_err(internal)?;
-        return destination.status(&request.id, target);
+        return destination
+            .status(&request.id, target)
+            .map(WorkerReply::from);
     }
     let mut body =
         File::from(memfd_create("lpanel-git-input", MemfdFlags::CLOEXEC).map_err(internal)?);
@@ -82,7 +106,7 @@ pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, Resp
     }
     let parent = match directory(home, REPOSITORIES) {
         Err(Errno::ENOENT) if matches!(request.operation, Operation::Retire) => {
-            return Ok(json!({}));
+            return Ok(json!({}).into());
         }
         result => result.map_err(path_error)?,
     };
@@ -94,7 +118,7 @@ pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, Resp
     }
     let name = format!("{}.git", request.id);
     match request.operation {
-        Operation::Initialize => initialize(&parent, &name),
+        Operation::Initialize => initialize(&parent, &name).map(WorkerReply::from),
         Operation::Retire => {
             files::confine([(&parent, ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
             let retired = format!("retired-{name}");
@@ -109,7 +133,7 @@ pub(super) fn handle(home: &File, mut input: impl BufRead) -> Result<Value, Resp
                 Err(rustix::io::Errno::NOENT) => (),
                 Err(error) => return Err(path_error(Errno::from_raw(error.raw_os_error()))),
             }
-            Ok(json!({}))
+            Ok(json!({}).into())
         }
         operation => {
             let repo = directory(&parent, &name).map_err(path_error)?;
@@ -176,14 +200,18 @@ fn operate(
     id: &str,
     operation: Operation,
     body: File,
-) -> Result<Value, ResponseError> {
+) -> Result<WorkerReply, ResponseError> {
     let (args, writable, deploy) = match operation {
         Operation::Deploy { target } => {
             let destination =
                 destination?.ok_or_else(|| internal("missing deployment destination"))?;
             let revision = revision(repo)?
                 .ok_or_else(|| conflict("push a commit to main before deploying"))?;
-            return destination.deploy(repo, id, &target, &revision);
+            let prepared = destination.prepare(repo, id, &target, &revision)?;
+            return Ok(WorkerReply {
+                prepared: Some(prepared),
+                ..WorkerReply::default()
+            });
         }
         Operation::Advertise { receive: true } => (
             vec!["receive-pack", "--stateless-rpc", "--advertise-refs", "."],
@@ -230,22 +258,27 @@ fn operate(
     if bytes.len() > git::TRANSFER_LIMIT {
         return Err(conflict("Git response exceeds the transfer limit"));
     }
-    let deployment = deploy.and_then(|target| match revision(repo) {
-        Ok(Some(after)) if Some(&after) != before.as_ref() => {
-            let published = destination
+    let prepared = deploy.and_then(|target| match revision(repo) {
+        Ok(Some(after)) if Some(&after) != before.as_ref() => Some(
+            destination
                 .and_then(|destination| {
                     destination.ok_or_else(|| internal("missing deployment destination"))
                 })
-                .and_then(|destination| destination.deploy(repo, id, &target, &after));
-            Some(match published {
-                Ok(result) => result,
-                Err(error) => json!({"error": error.message}),
-            })
-        }
-        Err(error) => Some(json!({"error": error.message})),
+                .and_then(|destination| destination.prepare(repo, id, &target, &after)),
+        ),
+        Err(error) => Some(Err(error)),
         _ => None,
     });
-    Ok(json!({"data": BASE64.encode(&bytes), "deployment": deployment}))
+    let (prepared, deployment) = match prepared {
+        Some(Ok(release)) => (Some(release), None),
+        Some(Err(error)) => (None, Some(json!({"error": error.message}))),
+        None => (None, None),
+    };
+    Ok(WorkerReply {
+        result: json!({"data": BASE64.encode(&bytes), "deployment": deployment}),
+        prepared,
+        cleanup: None,
+    })
 }
 
 fn revision(repo: &File) -> Result<Option<String>, ResponseError> {

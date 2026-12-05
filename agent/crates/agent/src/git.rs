@@ -31,11 +31,16 @@ use crate::{
     fs_root::{Owner, directory_path},
     operations::{Operations, timed_out},
 };
+use worker::{Destination, Identity, identity};
 
 mod worker;
 pub use worker::exec_git;
 
+#[cfg(test)]
+mod tests;
+
 const TIMEOUT: Duration = Duration::from_secs(60);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
 static WORKERS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +48,45 @@ static WORKERS: Semaphore = Semaphore::const_new(4);
 struct WorkerRequest {
     work: protocol::Request,
     docroot: Option<String>,
+    #[serde(default)]
+    publication: Option<Publication>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Publication {
+    Switch(StagedRelease),
+    Cleanup(Identity),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedRelease {
+    revision: String,
+    directory: Identity,
+    paths: [Identity; 2],
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerReply {
+    result: Value,
+    prepared: Option<StagedRelease>,
+    cleanup: Option<Identity>,
+}
+
+impl From<Value> for WorkerReply {
+    fn from(result: Value) -> Self {
+        Self {
+            result,
+            ..Self::default()
+        }
+    }
+}
+
+struct ManagedTarget {
+    vhost: File,
+    directories: Option<Destination>,
 }
 
 pub(crate) async fn serve(
@@ -52,10 +96,22 @@ pub(crate) async fn serve(
     ops: &Operations,
     deadline: Instant,
 ) -> io::Result<()> {
+    let work = protocol::params(&request.params, &ops.fs.system_path("/etc/passwd"));
+    serve_validated(request.id, work, reader, writer, ops, deadline).await
+}
+
+async fn serve_validated(
+    id: String,
+    work: Result<protocol::Request, ResponseError>,
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    ops: &Operations,
+    deadline: Instant,
+) -> io::Result<()> {
     let request_start = deadline - crate::REQUEST_TIMEOUT;
     let permit = WORKERS.try_acquire();
     let result = async {
-        let work = protocol::params(&request.params, &ops.fs.system_path("/etc/passwd"))?;
+        let work = work?;
         let duration = if matches!(work.operation, protocol::Operation::DeploymentStatus { .. }) {
             Duration::from_secs(5)
         } else {
@@ -79,23 +135,24 @@ pub(crate) async fn serve(
         let home = crate::files::open_home(ops, &work.user, owner)
             .map_err(internal)?
             .ok_or_else(|| ResponseError::new(ErrorCode::NotFound, "account home is missing"))?;
-        let target = work.operation.deployment();
-        let _config = target
-            .map(|_| {
-                ops.fs.lock_configuration_for_read().map_err(|_| {
-                    ResponseError::new(ErrorCode::Conflict, "site configuration is unavailable")
-                })
-            })
-            .transpose()?;
-        let docroot = target
-            .map(|target| crate::site::git_docroot(&ops.fs, &work.user, &target.domain, deadline))
-            .transpose()?;
+        let (docroot, target) = match work.operation.deployment() {
+            Some(target) => {
+                let (docroot, vhost) =
+                    crate::site::git_docroot(&ops.fs, &work.user, &target.domain)?;
+                let directories = Destination::open(&home, target, &docroot).ok();
+                (Some(docroot), Some(ManagedTarget { vhost, directories }))
+            }
+            None => (None, None),
+        };
         let size = work.size;
-        let mut input =
-            Zeroizing::new(serde_json::to_vec(&WorkerRequest { work, docroot }).map_err(internal)?);
-        input.push(b'\n');
+        let mut worker = WorkerRequest {
+            work,
+            docroot,
+            publication: None,
+        };
+        let mut input = encode(&worker)?;
 
-        let ready = Response::success(request.id.clone(), json!({"ready": true}));
+        let ready = Response::success(id.clone(), json!({"ready": true}));
         timeout_at(deadline, crate::write_frame(writer, &ready))
             .await
             .map_err(|_| timed_out())?
@@ -119,12 +176,30 @@ pub(crate) async fn serve(
         })
         .await
         .map_err(|_| timed_out())??;
-        run(ops, &home, owner, input, deadline).await
+        let WorkerReply {
+            mut result,
+            prepared,
+            ..
+        } = run(ops, &home, owner, input, deadline).await?;
+        let Some(prepared) = prepared else {
+            return Ok(result);
+        };
+        let target = target.ok_or_else(|| internal("unexpected staged Git release"))?;
+        let published = publish(ops, &home, owner, &mut worker, &target, prepared, deadline).await;
+        if matches!(worker.work.operation, protocol::Operation::Push { .. }) {
+            result["deployment"] = match published {
+                Ok(outcome) => outcome,
+                Err(error) => json!({"error": error.message}),
+            };
+            Ok(result)
+        } else {
+            published
+        }
     }
     .await;
     let response = match result {
-        Ok(value) => Response::success(request.id, value),
-        Err(error) => crate::operation_failed(&request.op, request.id, error),
+        Ok(value) => Response::success(id, value),
+        Err(error) => crate::operation_failed("git.repository", id, error),
     };
     timeout_at(Instant::now() + Duration::from_secs(5), async {
         use tokio::io::AsyncWriteExt;
@@ -141,18 +216,126 @@ pub(crate) async fn serve(
     .map_err(io::Error::other)?
 }
 
+fn encode(request: &WorkerRequest) -> Result<Zeroizing<Vec<u8>>, ResponseError> {
+    let mut input = Zeroizing::new(serde_json::to_vec(request).map_err(internal)?);
+    input.push(b'\n');
+    Ok(input)
+}
+
+async fn publish(
+    ops: &Operations,
+    home: &File,
+    owner: Owner,
+    request: &mut WorkerRequest,
+    target: &ManagedTarget,
+    release: StagedRelease,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let revision = release.revision.clone();
+    let staged = release.directory;
+    let paths = release.paths;
+    request.work.size = 0;
+    request.publication = Some(Publication::Switch(release));
+    let input = encode(request)?;
+    let output = async {
+        let deadline = deadline.min(Instant::now() + PUBLISH_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let _config = ops.fs.lock_configuration_for_read().map_err(|_| {
+            ResponseError::new(ErrorCode::Conflict, "site configuration is unavailable")
+        })?;
+        revalidate(ops, home, owner, request, target, paths)?;
+        // The worker only checks the prepared directories and switches the release.
+        // Keep the guard until the switch worker has exited, including on timeout.
+        run_worker_process(ops, home, owner, input, deadline).await
+    }
+    .await;
+    let result = match output {
+        Ok(output) => decode(output).await,
+        Err(error) => Err(error),
+    };
+    let cleanup = match &result {
+        Ok(reply) => reply.cleanup,
+        Err(_) => Some(staged),
+    };
+    if let Some(cleanup) = cleanup {
+        request.publication = Some(Publication::Cleanup(cleanup));
+        if let Ok(input) = encode(request) {
+            let _ = run(
+                ops,
+                home,
+                owner,
+                input,
+                deadline.min(Instant::now() + PUBLISH_TIMEOUT),
+            )
+            .await;
+        }
+    }
+    result.map(|_| json!({"revision": revision}))
+}
+
+fn revalidate(
+    ops: &Operations,
+    home: &File,
+    owner: Owner,
+    request: &WorkerRequest,
+    initial: &ManagedTarget,
+    paths: [Identity; 2],
+) -> Result<(), ResponseError> {
+    let changed = || {
+        ResponseError::new(
+            ErrorCode::Conflict,
+            "site or account changed during Git deployment",
+        )
+    };
+    let target = request.work.operation.deployment().ok_or_else(changed)?;
+    let user = &request.work.user;
+    if account::ready_account(&ops.fs, user)? != (owner, false) {
+        return Err(changed());
+    }
+    let current_home = crate::files::open_home(ops, user, owner)
+        .map_err(internal)?
+        .ok_or_else(changed)?;
+    let (docroot, vhost) = crate::site::git_docroot(&ops.fs, user, &target.domain)?;
+    if identity(&current_home).map_err(internal)? != identity(home).map_err(internal)?
+        || request.docroot.as_deref() != Some(&docroot)
+        || identity(&vhost).map_err(internal)? != identity(&initial.vhost).map_err(internal)?
+        || initial
+            .directories
+            .as_ref()
+            .map(Destination::paths)
+            .transpose()?
+            != Some(paths)
+        || Destination::open(&current_home, target, &docroot)?.paths()? != paths
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 async fn run(
     ops: &Operations,
     home: &File,
     owner: Owner,
     input: Zeroizing<Vec<u8>>,
     deadline: Instant,
-) -> Result<Value, ResponseError> {
+) -> Result<WorkerReply, ResponseError> {
+    decode(run_worker_process(ops, home, owner, input, deadline).await?).await
+}
+
+async fn run_worker_process(
+    ops: &Operations,
+    home: &File,
+    owner: Owner,
+    input: Zeroizing<Vec<u8>>,
+    deadline: Instant,
+) -> Result<File, ResponseError> {
     let duration = deadline.saturating_duration_since(Instant::now());
     if duration.is_zero() {
         return Err(timed_out());
     }
-    let mut output = File::from(memfd_create("lpanel-git", MemfdFlags::CLOEXEC).map_err(internal)?);
+    let output = File::from(memfd_create("lpanel-git", MemfdFlags::CLOEXEC).map_err(internal)?);
     let command = Command::new(env::current_exe().map_err(internal)?, duration)
         .args([
             "git-worker".to_owned(),
@@ -174,6 +357,10 @@ async fn run(
     if !status.status.success() {
         return Err(internal("Git worker exited unsuccessfully"));
     }
+    Ok(output)
+}
+
+async fn decode(mut output: File) -> Result<WorkerReply, ResponseError> {
     tokio::task::spawn_blocking(move || {
         output.rewind().map_err(internal)?;
         let limit = (protocol::TRANSFER_LIMIT * 4 / 3 + 4096) as u64;
@@ -185,7 +372,7 @@ async fn run(
         if bytes.len() as u64 > limit {
             return Err(internal("Git worker response exceeds its limit"));
         }
-        serde_json::from_slice::<Result<Value, ResponseError>>(&bytes).map_err(internal)?
+        serde_json::from_slice::<Result<WorkerReply, ResponseError>>(&bytes).map_err(internal)?
     })
     .await
     .map_err(internal)?
