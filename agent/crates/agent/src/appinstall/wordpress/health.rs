@@ -94,11 +94,21 @@ pub(super) async fn verify_copy(
 pub(super) async fn verify_cutover_gate(
     ops: &Operations,
     domain: &str,
+    generation: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
-    let (headers, code) = request(ops, domain, "/", None, deadline).await?;
-    if code == 503 && header(&headers, "X-Lpanel-WordPress-Maintenance", "nginx") {
-        return Ok(());
+    // Only this vhost generation can return the marker on a new connection.
+    // Existing connections may still belong to workers from an older reload.
+    let expected = format!("nginx-{generation}");
+    loop {
+        if let Ok((headers, 503)) = request(ops, domain, "/", None, deadline).await
+            && header(&headers, "X-Lpanel-WordPress-Maintenance", &expected)
+        {
+            return Ok(());
+        }
+        if !crate::config_txn::wait_for_service(deadline).await {
+            break;
+        }
     }
     Err(update_conflict(
         "nginx did not enter WordPress maintenance mode.",
@@ -140,6 +150,8 @@ async fn request(
             "-",
             "--header",
             "Cache-Control: no-cache",
+            "--header",
+            "Connection: close",
             "--write-out",
             "\n%{http_code}",
             "--config",

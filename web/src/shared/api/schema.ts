@@ -1624,6 +1624,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/accounts/{id}/retained-app-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Retained App Files */
+        get: operations["retained_app_files_api_client_accounts__id__retained_app_files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/retained-app-files/{tree_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Retained App Files */
+        delete: operations["delete_retained_app_files_api_client_accounts__id__retained_app_files__tree_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/apps": {
         parameters: {
             query?: never;
@@ -4855,6 +4889,13 @@ export interface components {
             database_id?: string | null;
             /** Password */
             password?: string | null;
+        };
+        /** RetainedTree */
+        RetainedTree: {
+            /** Id */
+            id: string;
+            /** Size Bytes */
+            size_bytes: number | null;
         };
         /** RuntimeInventory */
         RuntimeInventory: {
@@ -8883,6 +8924,67 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    retained_app_files_api_client_accounts__id__retained_app_files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetainedTree"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_retained_app_files_api_client_accounts__id__retained_app_files__tree_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                tree_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
             };
         };
     };

@@ -2205,7 +2205,6 @@ impl ConfigTxn {
                 let app = staged_app
                     .as_ref()
                     .ok_or(ConfigError::MissingCommand("WordPress copy publication"))?;
-                nginx_workers::wait(&fs, runner, &app.record.id, deadline).await?;
                 cutover.verify_gate.await?;
                 journal = publish_staged_app(&fs, &path, journal, app, deadline).await?;
                 cutover.verify_site.await?;

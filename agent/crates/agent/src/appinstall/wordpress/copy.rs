@@ -211,6 +211,16 @@ pub(in crate::appinstall) fn prepare<'a>(
     let (app, discovered) =
         inventory::wordpress_by_id(fs, &source, &input.installation_id, deadline)?;
     let source = Root::open(fs, source, app, deadline)?;
+    let staging = |app: &Installed| {
+        app.wordpress
+            .as_ref()
+            .is_some_and(|wp| wp.staging_for.is_some())
+    };
+    if input.mode == WordPressCopyMode::Staging && staging(&source.app) {
+        return Err(update_conflict(
+            "A staging site cannot be the source of another staging copy.",
+        ));
+    }
     if let Some(discovered) = discovered
         && discovered.identity != source.identity()?
     {
@@ -231,6 +241,11 @@ pub(in crate::appinstall) fn prepare<'a>(
             return Err(update_conflict("This copy is not linked to the live site."));
         }
         let (app, id) = inventory::root_wordpress(fs, destination, deadline)?;
+        if staging(&app) {
+            return Err(update_conflict(
+                "Push to live cannot replace another staging site.",
+            ));
+        }
         (
             Some(Root::open(fs, destination.clone(), app, deadline)?),
             Some(id),
@@ -267,6 +282,61 @@ if ($wpdb->delete($wpdb->options, ['option_name' => 'lpanel_admin_login']) === f
     WP_CLI::error('Could not clear copied login sessions.');
 }
 "#;
+
+const CHECK_PRODUCTION_REFERENCES: &str = r#"
+global $wpdb;
+$counts = [];
+foreach ([
+    'options' => ['option_name', 'option_value'],
+    'posts' => ['post_title', 'post_content', 'post_excerpt', 'post_content_filtered', 'to_ping', 'pinged', 'guid'],
+    'postmeta' => ['meta_key', 'meta_value'],
+] as $table => $columns) {
+    $where = implode(' OR ', array_map(static fn($column) => "$column REGEXP %s", $columns));
+    $query = $wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->$table} WHERE $where",
+        array_fill(0, count($columns), $pattern));
+    $count = $wpdb->get_var($query);
+    if ($wpdb->last_error || $count === null) {
+        WP_CLI::error('Could not check for production host references.');
+    }
+    $counts[] = (int) $count;
+}
+echo wp_json_encode($counts);
+"#;
+
+fn url_rewrites(host: &str, destination: &str) -> [(String, String); 2] {
+    let host = encoded_host_pattern(host);
+    let boundary = r#"(?=$|[/?#\s"'<>()\[\]{},;&]|\\/|%2f|%3f|%23|%22|%27|%26|%20)"#;
+    // Accept mixed raw/escaped and percent-encoded separators, matching only
+    // the authority. Captures preserve JSON slash escaping in raw URLs.
+    [
+        (
+            format!(
+                r"(?:(?<![\w+.-])https?:|(?<![\w+.:/-]))(\\?/)(\\?/){host}(?::[0-9]+)?{boundary}"
+            ),
+            format!("https:${{1}}${{2}}{destination}"),
+        ),
+        (
+            format!(
+                r"(?:(?:(?<![\w+.-])https?:|(?<![\w+.:/-]))(?:%2f(?:%2f|/)|/%2f)|(?<![\w+.-])https?%3a(?:/|%2f){{2}}){host}(?:(?::|%3a)[0-9]+)?{boundary}"
+            ),
+            format!("https%3A%2F%2F{destination}"),
+        ),
+    ]
+}
+
+fn encoded_host_pattern(host: &str) -> String {
+    host.bytes()
+        .map(|byte| match byte {
+            b'.' => r"(?:\.|%2e)".to_owned(),
+            b'a'..=b'z' => format!(
+                "(?:{}|%{byte:02x}|%{:02x})",
+                char::from(byte),
+                byte.to_ascii_uppercase()
+            ),
+            _ => format!("(?:{}|%{byte:02x})", char::from(byte)),
+        })
+        .collect()
+}
 
 async fn arm_gate(
     install: &mut Install<'_>,
@@ -539,28 +609,24 @@ impl Prepared<'_> {
             self.configure_staging(install, workspace).await?;
         }
         let destination_url = format!("https://{}", install.site.domain);
-        let origin = format!(
-            r#"https?:(\\?/)(\\?/){}(?=$|[/?#\s"'<>()\[\]{{}},;]|\\/)"#,
-            self.source.site.domain.replace('.', r"\.")
-        );
-        let replacement = format!("https:${{1}}${{2}}{}", install.site.domain);
-        self.staged_wp(
-            install,
-            wp([
+        for (origin, replacement) in url_rewrites(&self.source.site.domain, &install.site.domain) {
+            let mut command = wp([
                 "search-replace",
                 &origin,
                 &replacement,
                 "--regex",
+                "--regex-flags=i",
                 "--all-tables-with-prefix",
                 "--precise",
-                "--skip-columns=guid",
                 "--quiet",
                 "--skip-plugins",
                 "--skip-themes",
-            ]),
-            None,
-        )
-        .await?;
+            ]);
+            if self.input.mode == WordPressCopyMode::Clone {
+                command.push("--skip-columns=guid".into());
+            }
+            self.staged_wp(install, command, None).await?;
+        }
         for (option, old) in [("home", home_url), ("siteurl", site_url)] {
             let new = if old.ends_with('/') {
                 format!("{destination_url}/")
@@ -601,8 +667,40 @@ impl Prepared<'_> {
             None,
         )
         .await?;
+        if self.input.mode == WordPressCopyMode::Staging {
+            self.verify_production_references(install).await?;
+        }
         self.staged_wp(install, wp(["core", "is-installed"]), None)
             .await?;
+        Ok(())
+    }
+
+    async fn verify_production_references(
+        &self,
+        install: &mut Install<'_>,
+    ) -> Result<(), ResponseError> {
+        let host = encoded_host_pattern(&self.source.site.domain);
+        let pattern =
+            format!(r"(?i)(?:(?<=%2f)|(?<![\w.@-])(?<!%2e)){host}(?![\w-]|\.[a-z0-9]|%2e)");
+        let script = format!(
+            "$pattern = '{}';\n{CHECK_PRODUCTION_REFERENCES}",
+            pattern.replace('\\', r"\\").replace('\'', r"\'")
+        );
+        let result = self
+            .staged_wp(
+                install,
+                wp(["eval", &script, "--skip-plugins", "--skip-themes"]),
+                None,
+            )
+            .await?;
+        let [options, posts, postmeta] = serde_json::from_slice::<[u64; 3]>(&result.stdout)
+            .map_err(|_| update_conflict("Could not check for production host references."))?;
+        if options != 0 || posts != 0 || postmeta != 0 {
+            return Err(update_conflict(&format!(
+                "Staging still references {} in {options} options, {posts} posts and {postmeta} post metadata rows.",
+                self.source.site.domain
+            )));
+        }
         Ok(())
     }
 
@@ -640,7 +738,7 @@ impl Prepared<'_> {
             &names[1..],
             docroot,
             &marker,
-            &worker_log,
+            (&worker_log, &install.pending.id),
         )?;
         txn.stage(&worker_log, Vec::new(), 0o600, site::agent_owner())
             .map_err(fs_error)?;
@@ -661,10 +759,12 @@ impl Prepared<'_> {
         let gate_ops = ops.clone();
         let domain = site.domain.clone();
         let gate_domain = domain.clone();
+        let generation = install.pending.id.clone();
         let verify_gate = async move {
             health::verify_cutover_gate(
                 &gate_ops,
                 &gate_domain,
+                &generation,
                 deadline.min(Instant::now() + CUTOVER_CHECK_TIMEOUT),
             )
             .await
@@ -746,9 +846,17 @@ impl Prepared<'_> {
             let value = String::from_utf8(bytes).map_err(|_| unsupported_url())?;
             let url = value.trim();
             let host = &self.source.site.domain;
-            if ["http://", "https://"].iter().any(|scheme| {
-                url.strip_prefix(scheme)
-                    .is_some_and(|rest| rest == host || rest.strip_suffix('/') == Some(host))
+            let authority = url.strip_prefix("//").or_else(|| {
+                let (scheme, rest) = url.split_once("://")?;
+                ["http", "https"]
+                    .iter()
+                    .any(|expected| scheme.eq_ignore_ascii_case(expected))
+                    .then_some(rest)
+            });
+            if authority.is_some_and(|rest| {
+                rest.strip_suffix('/')
+                    .unwrap_or(rest)
+                    .eq_ignore_ascii_case(host)
             }) {
                 return Ok(url.to_owned());
             }

@@ -45,6 +45,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, signal,
       }))
     },
+    async retainedAppFiles(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/retained-app-files', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
+    async deleteRetainedAppFiles(id: number, tree_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/accounts/{id}/retained-app-files/{tree_id}', {
+        params: { path: { id, tree_id } }, signal,
+      }))
+    },
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },

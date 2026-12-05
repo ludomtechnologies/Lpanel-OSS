@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
@@ -851,6 +852,10 @@ impl Workspace {
 }
 
 impl Publication {
+    pub(crate) fn replaces_installed(&self) -> bool {
+        self.replace_installed
+    }
+
     fn matches_previous(
         &self,
         directory: &File,
@@ -867,6 +872,122 @@ impl Publication {
             is_placeholder(directory, owner)
         }
     }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RetainedTree {
+    id: String,
+    size_bytes: Option<u64>,
+}
+
+pub(crate) struct RetainedTrees(File);
+
+impl RetainedTrees {
+    pub(crate) fn open(fs: &FsRoot, user: &str) -> io::Result<Option<Self>> {
+        let open = || -> io::Result<Self> {
+            let staging = fs.trusted_directory(Path::new(STAGING))?;
+            let retained = open_directory(&staging, Path::new(RETAINED))?;
+            check_directory(&retained, 0o077)?;
+            let account = open_directory(&retained, Path::new(user))?;
+            check_directory(&account, 0o077)?;
+            Ok(Self(account))
+        };
+        match open() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn tree(&self, id: &str, owner: Owner) -> io::Result<Option<File>> {
+        let directory = match open_directory(&self.0, Path::new(id)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok((owner_of(&directory.metadata()?) == owner).then_some(directory))
+    }
+
+    pub(crate) fn list(
+        &self,
+        owner: Owner,
+        pending: Option<&str>,
+        deadline: Instant,
+    ) -> io::Result<Vec<RetainedTree>> {
+        let mut trees = Vec::new();
+        // Return a bounded page. Deleting entries makes room for older trees.
+        for entry in fs::read_dir(directory_path(&self.0))? {
+            let name = entry?.file_name();
+            let Some(id) = name
+                .to_str()
+                .filter(|id| crate::database::valid_operation_lock(id) && Some(*id) != pending)
+            else {
+                continue;
+            };
+            if let Some(directory) = self.tree(id, owner)? {
+                trees.push(RetainedTree {
+                    id: id.to_owned(),
+                    size_bytes: allocated_tree(
+                        &directory,
+                        owner.uid,
+                        deadline,
+                        0,
+                        &mut HashSet::new(),
+                    )
+                    .ok(),
+                });
+            }
+            if trees.len() == 256 {
+                break;
+            }
+        }
+        trees.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        Ok(trees)
+    }
+
+    pub(crate) fn delete(&self, id: &str, owner: Owner, deadline: Instant) -> io::Result<()> {
+        if let Some(directory) = self.tree(id, owner)? {
+            let device = directory.metadata()?.dev();
+            while !remove_account_tree_batch(&directory, device, deadline, 200_000)? {}
+            unlinkat(&self.0, id, UnlinkatFlags::RemoveDir)?;
+        }
+        self.0.sync_all()
+    }
+}
+
+fn allocated_tree(
+    file: &File,
+    uid: u32,
+    deadline: Instant,
+    depth: usize,
+    counted: &mut HashSet<u64>,
+) -> io::Result<u64> {
+    super::check_home_deadline(deadline)?;
+    let meta = file.metadata()?;
+    let mut bytes = if meta.uid() == uid
+        && (meta.is_dir() || meta.nlink() <= 1 || counted.insert(meta.ino()))
+    {
+        meta.blocks().saturating_mul(512)
+    } else {
+        0
+    };
+    if meta.is_dir() {
+        if depth == 128 {
+            return Err(io::Error::other("retained directory is too deeply nested"));
+        }
+        for entry in fs::read_dir(directory_path(file))? {
+            super::check_home_deadline(deadline)?;
+            let child = File::from(openat2(
+                file,
+                entry?.file_name().as_os_str(),
+                OpenHow::new()
+                    .flags(OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+                    .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_XDEV),
+            )?);
+            bytes =
+                bytes.saturating_add(allocated_tree(&child, uid, deadline, depth + 1, counted)?);
+        }
+    }
+    Ok(bytes)
 }
 
 fn current_entry(parent: &File, name: impl AsRef<OsStr>) -> io::Result<Option<Identity>> {

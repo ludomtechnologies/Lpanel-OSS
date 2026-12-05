@@ -240,7 +240,7 @@ pub(crate) fn render_wordpress_cutover_vhost(
     aliases: &[String],
     root: &str,
     marker: &Path,
-    worker_log: &Path,
+    (worker_log, generation): (&Path, &str),
 ) -> Result<RenderedConfig, ResponseError> {
     let rules = hosting_tools::read(fs, &site.user, &site.domain)?;
     render_hosted_vhost(
@@ -250,7 +250,7 @@ pub(crate) fn render_wordpress_cutover_vhost(
         false,
         true,
         root,
-        (Some(&rules), Some((marker, worker_log))),
+        (Some(&rules), Some((marker, worker_log, generation))),
     )
 }
 
@@ -261,7 +261,7 @@ fn render_hosted_vhost(
     suspended: bool,
     has_tls: bool,
     root: &str,
-    (rules, wordpress_gate): (Option<&Rules>, Option<(&Path, &Path)>),
+    (rules, wordpress_gate): (Option<&Rules>, Option<(&Path, &Path, &str)>),
 ) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
     let context = context! {
@@ -276,8 +276,9 @@ fn render_hosted_vhost(
         socket => php_socket(user),
         tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
-        wordpress_gate => wordpress_gate.map(|(path, _)| path.display().to_string()),
-        wordpress_worker_log => wordpress_gate.map(|(_, path)| path.display().to_string()),
+        wordpress_gate => wordpress_gate.map(|(path, _, _)| path.display().to_string()),
+        wordpress_worker_log => wordpress_gate.map(|(_, path, _)| path.display().to_string()),
+        wordpress_generation => wordpress_gate.map(|(_, _, generation)| generation),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),
     };

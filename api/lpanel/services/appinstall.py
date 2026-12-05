@@ -6,8 +6,9 @@ import re
 import secrets
 from collections.abc import Callable
 from datetime import timedelta
+from pathlib import Path
 from time import monotonic_ns
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 from cryptography.fernet import Fernet, InvalidToken
 from idna import IDNAError, encode
@@ -16,6 +17,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    TypeAdapter,
     ValidationError,
     model_validator,
 )
@@ -23,7 +25,7 @@ from sqlalchemy import Engine, ScalarSelect, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError
+from lpanel.agent import BOOT_ID_PATH, AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.models import Account, AccountBackup, Database, Job, Plan, Site, User
@@ -127,6 +129,58 @@ class WordPressCopyRequest(quick_apps.WordPressTarget):
     destination_site_id: int = Field(ge=1, le=2**63 - 1)
 
 
+RetainedTreeId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class RetainedTree(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: RetainedTreeId
+    size_bytes: Annotated[int, Field(ge=0, le=2**64 - 1)] | None
+
+
+def list_retained(
+    db: Session, agent: AgentClient, database_path: Path, account_id: int, user_id: int
+) -> list[RetainedTree]:
+    with accounts.lock_existing(db, database_path, account_id, owner_user_id=user_id):
+        with db.begin():
+            account = accounts.get(db, account_id, owner_user_id=user_id)
+            accounts.require_available(account)
+            username = account.username
+        result = asyncio.run(agent.call("appinstall.retained_list", {"user": username}))
+    try:
+        return TypeAdapter(list[RetainedTree]).validate_python(result)
+    except ValidationError:
+        raise AgentProtocolError("Invalid retained application tree list.") from None
+
+
+def delete_retained(
+    db: Session,
+    agent: AgentClient,
+    database_path: Path,
+    account_id: int,
+    user_id: int,
+    ip: str,
+    tree_id: str,
+) -> None:
+    with accounts.lock_existing(db, database_path, account_id, owner_user_id=user_id):
+        with write_transaction(db):
+            account = accounts.get(db, account_id, owner_user_id=user_id)
+            accounts.require_available(account)
+            username = account.username
+            audit(
+                db,
+                "appinstall.retained_delete",
+                f"account:{account_id}",
+                user_id=user_id,
+                ip=ip,
+                details={"id": tree_id},
+            )
+        asyncio.run(
+            agent.call("appinstall.retained_delete", {"user": username, "id": tree_id})
+        )
+
+
 def latest_job_id() -> ScalarSelect[int]:
     return (
         select(Job.id)
@@ -201,12 +255,30 @@ def _ensure_install_capacity(db: Session, account: Account, owner_id: int) -> No
 
 def queue_wordpress_copy(
     db: Session,
+    agent: AgentClient,
     site_id: int,
     owner_id: int,
     ip: str,
     body: WordPressCopyRequest,
     authorize: Callable[[], None],
 ) -> Job:
+    if body.mode == "staging":
+        with db.begin():
+            target = quick_apps.owned_site(db, site_id, owner_id)
+            if target is None:
+                raise SiteNotFound
+            source, account = target
+            destination = db.get(Site, body.destination_site_id)
+            if destination is None or destination.account_id != account.id:
+                raise SiteNotFound
+            if destination.domain.endswith(f".{source.domain}"):
+                installed = asyncio.run(
+                    quick_apps.list_installed(agent, source, account)
+                )
+                if any(app.staging_for is not None for app in installed):
+                    raise accounts.AccountConflict(
+                        "A staging site cannot be the source of another staging copy."
+                    )
     with write_transaction(db):
         target = quick_apps.owned_site(db, site_id, owner_id)
         if target is None:

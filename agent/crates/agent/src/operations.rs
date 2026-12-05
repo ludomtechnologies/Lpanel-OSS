@@ -181,6 +181,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             std::env::var(name)
         }))
     }),
+    ("appinstall.retained_list", |ops, params, deadline| {
+        Box::pin(appinstall::retained(ops, params, deadline, false))
+    }),
+    ("appinstall.retained_delete", |ops, params, deadline| {
+        Box::pin(appinstall::retained(ops, params, deadline, true))
+    }),
     ("appinstall.login", |ops, params, deadline| {
         Box::pin(appinstall::login(ops, params, deadline, |name| {
             std::env::var(name)

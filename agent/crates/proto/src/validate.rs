@@ -550,6 +550,25 @@ fn appinstall_request_id(id: &str) -> Result<(), ResponseError> {
     }
 }
 
+pub fn appinstall_retained<'a>(
+    params: &'a Map<String, Value>,
+    passwd: &Path,
+    delete: bool,
+) -> Result<(&'a str, Option<&'a str>), ResponseError> {
+    let user = account_user_param(params, passwd)?;
+    if !delete && params.len() == 1 {
+        return Ok((user, None));
+    }
+    if delete
+        && params.len() == 2
+        && let Some(id) = params.get("id").and_then(Value::as_str)
+    {
+        appinstall_request_id(id)?;
+        return Ok((user, Some(id)));
+    }
+    Err(invalid("invalid retained application tree parameters"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppQueueWorkerParams {

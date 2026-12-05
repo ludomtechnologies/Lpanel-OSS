@@ -21,7 +21,7 @@ use crate::{
     database,
     fs_root::{
         FsRoot, SiteDocroot,
-        appinstall::{Destination, Publication, Workspace, app_root},
+        appinstall::{Destination, Publication, RetainedTrees, Workspace, app_root},
     },
     operations::{Operations, timed_out},
     site::agent_owner,
@@ -327,7 +327,10 @@ impl Pending {
                 return Ok(Some(fs_error(error)));
             }
         }
-        self.publication = None;
+        // A committed replacement still owes cleanup of its rollback tree.
+        if !self.committed || !publication.replaces_installed() {
+            self.publication = None;
+        }
         self.store(fs)?;
         Ok(None)
     }
@@ -446,18 +449,32 @@ impl Pending {
             return Err(error);
         }
         database?;
-        if let Some(workspace) = Workspace::open(fs, &self.id).map_err(fs_error)? {
-            let committed_user = (self.committed && !laravel).then(|| self.site.user.clone());
-            spawn_blocking(move || {
-                workspace.discard(Instant::now() + CLEANUP_TIMEOUT, committed_user.as_deref())
-            })
-            .await
-            .map_err(|error| fs_error(error.into()))?
-            .map_err(fs_error)?;
-        }
-        fs.remove_file(&Self::record_path(&self.site.user))
-            .map_err(fs_error)?;
-        Ok(self.committed)
+        let replaced = self.committed
+            && self
+                .publication
+                .as_ref()
+                .is_some_and(Publication::replaces_installed);
+        let cleanup_fs = fs.clone();
+        let record_path = Self::record_path(&self.site.user);
+        let id = self.id;
+        let site = self.site;
+        let committed = self.committed;
+        spawn_blocking(move || {
+            let deadline = Instant::now() + CLEANUP_TIMEOUT;
+            if replaced && let Some(retained) = RetainedTrees::open(&cleanup_fs, &site.user)? {
+                retained.delete(&id, site.owner, deadline)?;
+            }
+            if let Some(workspace) = Workspace::open(&cleanup_fs, &id)? {
+                let preserve = (committed && !laravel && !replaced).then_some(site.user.as_str());
+                workspace.discard(deadline, preserve)?;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(|error| fs_error(error.into()))?
+        .map_err(fs_error)?;
+        fs.remove_file(&record_path).map_err(fs_error)?;
+        Ok(committed)
     }
 
     pub async fn recover_laravel(self, ops: &Operations) -> Result<(), ResponseError> {

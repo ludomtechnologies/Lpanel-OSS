@@ -1,6 +1,5 @@
 use std::{
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -12,40 +11,6 @@ use crate::{command::CommandRunner, site};
 
 pub(crate) fn marker(generation: &str) -> PathBuf {
     Path::new("/run/lpanel-nginx").join(format!("wordpress-{generation}.log"))
-}
-
-pub(super) async fn wait(
-    fs: &FsRoot,
-    runner: &dyn CommandRunner,
-    generation: &str,
-    deadline: Instant,
-) -> Result<(), ConfigError> {
-    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-    let processes = control_group(fs, runner, deadline).await?;
-    let path = marker_path(fs, generation)?;
-    let marker = fs
-        .open_trusted_file(&marker(generation), 0o022)
-        .and_then(|file| file.metadata())
-        .map_err(|_| unconfirmed())?;
-    let proc = fs.system_path("/proc");
-    loop {
-        // Require the master and at least one worker, with no old process
-        // left serving connections from before the reload.
-        let (current, total) = count(&proc, &processes, deadline, |fd| {
-            if fs::read_link(fd)? != path {
-                return Ok(false);
-            }
-            let file = fs::metadata(fd)?;
-            Ok(file.dev() == marker.dev() && file.ino() == marker.ino())
-        })
-        .map_err(|_| unconfirmed())?;
-        if current >= 2 && current == total {
-            return Ok(());
-        }
-        if !wait_for_service(deadline).await {
-            return Err(unconfirmed());
-        }
-    }
 }
 
 pub(crate) async fn wait_retired(
@@ -61,12 +26,12 @@ pub(crate) async fn wait_retired(
     deleted.push(" (deleted)");
     let proc = fs.system_path("/proc");
     loop {
-        let (remaining, _) = count(&proc, &processes, deadline, |fd| {
+        let remaining = has_marker(&proc, &processes, deadline, |fd| {
             let target = fs::read_link(fd)?;
             Ok(target == marker || target.as_os_str() == deleted)
         })
         .map_err(|_| unconfirmed())?;
-        if remaining == 0 {
+        if !remaining {
             return Ok(());
         }
         if !wait_for_service(deadline).await {
@@ -105,14 +70,12 @@ async fn control_group(
         .join("cgroup.procs"))
 }
 
-fn count(
+fn has_marker(
     proc: &Path,
     processes: &Path,
     deadline: Instant,
     matches: impl Fn(&Path) -> io::Result<bool>,
-) -> io::Result<(usize, usize)> {
-    let mut matching = 0;
-    let mut total = 0;
+) -> io::Result<bool> {
     for process in fs::read_to_string(processes)?.split_ascii_whitespace() {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -128,27 +91,23 @@ fn count(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        total += 1;
         for entry in entries {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match matches(&entry?.path()) {
-                Ok(true) => {
-                    matching += 1;
-                    break;
-                }
+                Ok(true) => return Ok(true),
                 Ok(false) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error),
             }
         }
     }
-    Ok((matching, total))
+    Ok(false)
 }
 
 fn unconfirmed() -> ConfigError {
     ConfigError::WordPressCopyVerification(
-        "nginx workers from before the WordPress maintenance reload did not drain.".into(),
+        "Could not confirm that nginx WordPress maintenance workers retired.".into(),
     )
 }

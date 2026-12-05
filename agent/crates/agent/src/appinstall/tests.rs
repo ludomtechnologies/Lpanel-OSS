@@ -141,6 +141,7 @@ enum Failure {
     WordPressCopyLateDrain,
     WordPressCopySourceChanged,
     WordPressCopyUnsafeDump,
+    WordPressCopyProductionReferences,
     WordPressExtensionActivation,
     WordPressSqlError,
     WordPressCoreChecksum,
@@ -312,7 +313,7 @@ impl CommandRunner for Runner {
                         {
                             "alice_live"
                         } else {
-                            "alice_store"
+                            pending.database.as_ref().unwrap().name.as_str()
                         };
                         let proof = hash(&format!("{token}:{database}:7.0"));
                         output.stdout = format!(
@@ -336,11 +337,15 @@ impl CommandRunner for Runner {
                         assert!(pending.publication.is_some());
                         let missed = domain == "example.com"
                             && matches!(self.failure, Failure::WordPressCopyMissedCutoverGate);
-                        output.stdout = if missed {
-                            b"HTTP/1.1 200 OK\r\n\r\n\n200".to_vec()
-                        } else {
-                            b"HTTP/1.1 503 Service Unavailable\r\nX-Lpanel-WordPress-Maintenance: nginx\r\n\r\n\n503".to_vec()
-                        };
+                        let generation = if missed { "previous" } else { &pending.id };
+                        assert!(
+                            argv.windows(2)
+                                .any(|pair| pair == ["--header", "Connection: close"])
+                        );
+                        output.stdout = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nX-Lpanel-WordPress-Maintenance: nginx-{generation}\r\n\r\n\n503"
+                        )
+                        .into_bytes();
                     } else if token.is_empty()
                         && gate.is_file()
                         && !matches!(self.failure, Failure::WordPressCopyMissedGate)
@@ -901,7 +906,10 @@ impl CommandRunner for Runner {
                     {
                         assert!(argv.contains(&"/usr/bin/mariadb"));
                         assert!(argv.contains(&"--local-infile=0"));
-                        assert_eq!(argv.last(), Some(&"alice_store"));
+                        assert!(matches!(
+                            argv.last(),
+                            Some(&("alice_store" | "alice_store2"))
+                        ));
                         let dump = command.input_file().unwrap();
                         let flags = nix::fcntl::fcntl(dump, nix::fcntl::FcntlArg::F_GETFL)?;
                         assert_eq!(flags & nix::libc::O_ACCMODE, nix::libc::O_RDONLY);
@@ -1136,6 +1144,24 @@ impl CommandRunner for Runner {
                             ["eval", script] if script.contains("LPANEL_COPY_LAYOUT_OK") => {
                                 output.stdout = b"LPANEL_COPY_LAYOUT_OK\n".to_vec();
                             }
+                            ["eval", script]
+                                if script
+                                    .contains("Could not check for production host references") =>
+                            {
+                                assert!(script.contains("'options' =>"));
+                                assert!(script.contains("'posts' =>"));
+                                assert!(script.contains("'postmeta' =>"));
+                                assert!(script.contains(r"(?:\\.|%2e)"));
+                                assert!(script.contains(r"(?<=%2f)"));
+                                output.stdout = if matches!(
+                                    self.failure,
+                                    Failure::WordPressCopyProductionReferences
+                                ) {
+                                    b"[1,2,3]".to_vec()
+                                } else {
+                                    b"[0,0,0]".to_vec()
+                                };
+                            }
                             ["eval", script] if script.contains("WP_PLUGIN_DIR") => {}
                             ["eval", "echo get_locale();"] => {
                                 output.stdout = b"fr_FR".to_vec();
@@ -1153,9 +1179,15 @@ impl CommandRunner for Runner {
                             }
                             ["search-replace", _] => {
                                 assert!(argv.contains(&"--regex"));
+                                assert!(argv.contains(&"--regex-flags=i"));
                                 assert!(argv.contains(&"--precise"));
                                 assert!(argv.contains(&"--all-tables-with-prefix"));
-                                assert!(argv[wp + 3].starts_with("https:${1}${2}"));
+                                if argv[wp + 3].starts_with("https%3A%2F%2F") {
+                                    assert!(argv[wp + 2].contains(r"(?:/|%2f){2}"));
+                                } else {
+                                    assert!(argv[wp + 3].starts_with("https:${1}${2}"));
+                                    assert!(argv[wp + 2].contains(r"(\\?/)(\\?/)"));
+                                }
                             }
                             ["theme", "activate"]
                                 if matches!(
@@ -4957,11 +4989,9 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
     workspace
         .publish(&target, &publication, site.owner)
         .unwrap();
-    std::fs::write(
-        format!("/proc/self/fd/{}/late.txt", old.as_raw_fd()),
-        b"tenant data",
-    )
-    .unwrap();
+    let late = PathBuf::from(format!("/proc/self/fd/{}/late.txt", old.as_raw_fd()));
+    std::fs::write(&late, b"tenant data").unwrap();
+    own_like(&late, &fixture.at(DOCROOT)).unwrap();
 
     let pending = Pending {
         id: id.clone(),
@@ -4988,13 +5018,37 @@ async fn committed_cleanup_preserves_writes_through_a_displaced_directory_descri
         b"tenant data"
     );
     assert_eq!(
-        std::fs::metadata(retained).unwrap().ino(),
+        std::fs::metadata(&retained).unwrap().ino(),
         old.metadata().unwrap().ino()
     );
     assert!(!staging.join(&id).exists());
     assert_eq!(
         std::fs::read(fixture.at(DOCROOT).join("app.php")).unwrap(),
         b"installed"
+    );
+
+    let file = File::open(retained.join("late.txt")).unwrap();
+    let expected = (file.metadata().unwrap().blocks() + old.metadata().unwrap().blocks()) * 512;
+    symlink(fixture.at(DOCROOT), retained.join("live-link")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let params = json!({"user": "alice"});
+    let listed = super::retained(&fixture.ops, params.as_object().unwrap(), deadline, false)
+        .await
+        .unwrap();
+    assert_eq!(listed, json!([{"id": id, "size_bytes": expected}]));
+    let delete = json!({"user": "alice", "id": id});
+    super::retained(&fixture.ops, delete.as_object().unwrap(), deadline, true)
+        .await
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().nlink(), 0);
+    drop(file);
+    assert!(!retained.exists());
+    assert!(fixture.at(DOCROOT).join("app.php").exists());
+    assert_eq!(
+        super::retained(&fixture.ops, params.as_object().unwrap(), deadline, false)
+            .await
+            .unwrap(),
+        json!([])
     );
 }
 
@@ -6851,7 +6905,7 @@ async fn wordpress_clones_to_another_domain_and_rolls_back_after_failed_import()
                 .iter()
                 .find(|argv| argv[0] == "search-replace")
                 .unwrap();
-            assert!(replace[1].contains(r"example\.com"));
+            assert!(replace[1].contains(r"(?:\.|%2e)"));
             assert_eq!(replace[2], "https:${1}${2}clone.example.net");
             assert_eq!(fixture.database_present().await, (true, true));
         } else {
@@ -7149,7 +7203,7 @@ async fn wordpress_copies_refuse_to_publish_files_from_protected_sources() {
 }
 
 #[tokio::test]
-async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() {
+async fn wordpress_staging_push_verifies_new_connections_and_retires_the_rollback_tree() {
     use lpanel_proto::validate::{WordPressCopy, WordPressCopyMode};
 
     for failure in [
@@ -7232,14 +7286,15 @@ async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() 
 
         *fixture.ops.database_session.as_ref().unwrap().lock().await =
             FakeSession::quick_app(false);
-        let mut input = params();
-        input.app = "wordpress".into();
-        input.wordpress_copy = Some(WordPressCopy {
+        let push_copy = |database: &str| WordPressCopy {
             mode: WordPressCopyMode::Push,
             source_domain: stage.into(),
-            installation_id: manifest.id,
-            backup_databases: vec!["alice_live".into()],
-        });
+            installation_id: manifest.id.clone(),
+            backup_databases: vec![database.into()],
+        };
+        let mut input = params();
+        input.app = "wordpress".into();
+        input.wordpress_copy = Some(push_copy("alice_live"));
         let result = run(
             fixture.ops.clone(),
             input,
@@ -7247,7 +7302,11 @@ async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() 
             |_, _| {},
         )
         .await;
-        if !matches!(failure, Failure::None) {
+        let successful = matches!(
+            failure,
+            Failure::None | Failure::WordPressCopyOldNginxWorker
+        );
+        if !successful {
             let error = result.unwrap_err();
             assert_eq!(
                 fs::read(root.join("index.php")).unwrap(),
@@ -7262,9 +7321,6 @@ async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() 
             let expected = match failure {
                 Failure::WordPressCopyMissedCutoverGate => {
                     "nginx did not enter WordPress maintenance"
-                }
-                Failure::WordPressCopyOldNginxWorker => {
-                    "nginx workers from before the WordPress maintenance reload did not drain"
                 }
                 Failure::WordPressCopyHealth => "local health check",
                 _ => "nginx",
@@ -7290,16 +7346,44 @@ async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() 
                 b"Edited on staging"
             );
             assert_eq!(fixture.database_present().await, (true, true));
+            let quarantine = fixture.at("home/.lpanel-appinstall/.retained/alice");
+            assert!(!quarantine.join(fixture.manifest().id).exists());
+            assert_eq!(fs::read_dir(&quarantine).unwrap().count(), 1); // staging's placeholder
+
+            if matches!(failure, Failure::WordPressCopyOldNginxWorker) {
+                tokio::time::sleep(Duration::from_millis(3100)).await;
+                assert!(
+                    fs::read_to_string(fixture.at(NGINX_CGROUP))
+                        .unwrap()
+                        .contains("103")
+                );
+                assert!(fixture.at("proc/103/fd").exists());
+            } else {
+                *fixture.ops.database_session.as_ref().unwrap().lock().await =
+                    FakeSession::quick_app(false);
+                let mut next = params();
+                next.app = "wordpress".into();
+                next.db_name = "alice_store2".into();
+                next.wordpress_copy = Some(push_copy("alice_store"));
+                let result = run(
+                    fixture.ops.clone(),
+                    next,
+                    Zeroizing::new(PASSWORD.into()),
+                    |_, _| {},
+                )
+                .await
+                .unwrap();
+                assert_eq!(result["database"], "alice_store2");
+                assert!(!quarantine.join(fixture.manifest().id).exists());
+                assert_eq!(fs::read_dir(&quarantine).unwrap().count(), 1);
+            }
         }
         let live_manifest = fixture.manifest();
         assert_eq!(
             live_manifest.wordpress_id(),
             Some(original_manifest.id.as_str())
         );
-        assert_eq!(
-            live_manifest.id == original_manifest.id,
-            !matches!(failure, Failure::None)
-        );
+        assert_eq!(live_manifest.id == original_manifest.id, !successful);
         assert_eq!(live_manifest.scheduled_from, Some(123));
         assert!(matches!(
             live_manifest.wordpress.unwrap().schedule,
@@ -7317,4 +7401,157 @@ async fn wordpress_staging_push_preserves_the_live_tree_on_failed_publication() 
         );
         assert!(Pending::load(fs, "alice").unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn wordpress_rejects_nested_staging_and_legacy_nested_push() {
+    use lpanel_proto::validate::{WordPressCopy, WordPressCopyMode};
+
+    let fixture = Fixture::new(Failure::None);
+    let fs = &fixture.ops.fs;
+    let staging_domain = "stage.example.com";
+    let nested_domain = "nested.stage.example.com";
+    let source = wordpress_copy_fixture(&fixture, staging_domain).await;
+    let mut input = params();
+    input.app = "wordpress".into();
+    input.site_id.domain = staging_domain.into();
+    input.wordpress_copy = Some(WordPressCopy {
+        mode: WordPressCopyMode::Staging,
+        source_domain: "example.com".into(),
+        installation_id: source,
+        backup_databases: vec![],
+    });
+    run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.into()),
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    let (stage, _) = site::active_app_site(fs, "alice", staging_domain).unwrap();
+    let nested = SiteDocroot {
+        domain: nested_domain.into(),
+        ..stage.clone()
+    };
+    add_site_docroot(fs, &nested);
+    let cert = templates::certificate_dir(nested_domain);
+    fs::create_dir_all(fixture.at(cert.strip_prefix("/").unwrap().to_str().unwrap())).unwrap();
+    for (file, mode) in [("fullchain.pem", 0o644), ("privkey.pem", 0o600)] {
+        fs.write_atomic(
+            cert.join(file),
+            b"certificate fixture",
+            mode,
+            site::agent_owner(),
+        )
+        .unwrap();
+    }
+    let stage_manifest = state::install_file("alice", staging_domain, "/");
+    let manifest_path = fixture
+        .root
+        .path()
+        .join(stage_manifest.strip_prefix("/").unwrap());
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let stage_app = state::read(fs, &stage_manifest).unwrap().unwrap();
+    let root = fixture.at("home/alice/web/stage.example.com/public_html");
+    let config = fs::read(root.join("wp-config.php")).unwrap();
+    let plugin = root.join("wp-content/mu-plugins/lpanel-staging.php");
+    let before = fs::read(&plugin).unwrap();
+    assert!(fixture.wp_calls().iter().any(|args| args.starts_with(&[
+        "config".into(),
+        "set".into(),
+        "DISABLE_WP_CRON".into(),
+        "true".into()
+    ])));
+    assert!(String::from_utf8_lossy(&before).contains("pre_wp_mail"));
+
+    let mut input = params();
+    input.app = "wordpress".into();
+    input.site_id.domain = nested_domain.into();
+    input.wordpress_copy = Some(WordPressCopy {
+        mode: WordPressCopyMode::Staging,
+        source_domain: staging_domain.into(),
+        installation_id: stage_app.id,
+        backup_databases: vec![],
+    });
+    let error = run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.into()),
+        |_, _| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("source of another staging copy"));
+
+    // Stand in for a nested staging manifest written by the previous agent.
+    let nested_app =
+        inventory::external_wordpress(&nested, nested.app_site_identity(fs).unwrap(), "/");
+    let mut legacy = serde_json::to_value(&nested_app).unwrap();
+    legacy["wordpress"]["staging_for"] = json!({
+        "domain": staging_domain,
+        "identity": stage.app_site_identity(fs).unwrap(),
+    });
+    write_manifest(fs, &serde_json::from_value(legacy).unwrap());
+    let mut input = params();
+    input.app = "wordpress".into();
+    input.site_id.domain = staging_domain.into();
+    input.wordpress_copy = Some(WordPressCopy {
+        mode: WordPressCopyMode::Push,
+        source_domain: nested_domain.into(),
+        installation_id: nested_app.id,
+        backup_databases: vec!["alice_stage".into()],
+    });
+    let error = run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.into()),
+        |_, _| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("cannot replace another staging site")
+    );
+    assert_eq!(fs::read(manifest_path).unwrap(), original_manifest);
+    assert_eq!(fs::read(root.join("wp-config.php")).unwrap(), config);
+    assert_eq!(fs::read(plugin).unwrap(), before);
+}
+
+#[tokio::test]
+async fn wordpress_staging_reports_residual_production_hosts_before_publication() {
+    use lpanel_proto::validate::{WordPressCopy, WordPressCopyMode};
+
+    let fixture = Fixture::new(Failure::WordPressCopyProductionReferences);
+    let stage = "stage.example.com";
+    let source = wordpress_copy_fixture(&fixture, stage).await;
+    let mut input = params();
+    input.app = "wordpress".into();
+    input.site_id.domain = stage.into();
+    input.wordpress_copy = Some(WordPressCopy {
+        mode: WordPressCopyMode::Staging,
+        source_domain: "example.com".into(),
+        installation_id: source,
+        backup_databases: vec![],
+    });
+    let error = run(
+        fixture.ops.clone(),
+        input,
+        Zeroizing::new(PASSWORD.into()),
+        |_, _| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Staging still references example.com in 1 options, 2 posts and 3 post metadata rows."
+    );
+    assert!(
+        !fixture
+            .at("home/alice/web/stage.example.com/public_html/wp-config.php")
+            .exists()
+    );
+    assert_eq!(fixture.database_present().await, (false, false));
 }

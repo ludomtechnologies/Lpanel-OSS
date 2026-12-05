@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from lpanel.routers.account_errors import account_errors
 from lpanel.routers.client.resources import RATE_LIMITED, client_budget_errors
 from lpanel.routers.dependencies import (
     Agent,
@@ -13,7 +14,7 @@ from lpanel.routers.dependencies import (
     get_license,
     require_license_active,
 )
-from lpanel.services import accounts, appinstall, wordpress
+from lpanel.services import appinstall, wordpress
 from lpanel.services.quick_apps import (
     AppUpdateJob,
     WordPressInstallationId,
@@ -79,11 +80,13 @@ def copy(
     request: Request,
     user: Client,
     db: Db,
+    agent: Agent,
 ) -> AppUpdateJob:
     try:
-        with client_budget_errors():
+        with account_errors(), client_budget_errors():
             job = appinstall.queue_wordpress_copy(
                 db,
+                agent,
                 site_id,
                 user.id,
                 client_ip(request),
@@ -92,8 +95,6 @@ def copy(
             )
     except appinstall.SiteNotFound:
         raise HTTPException(404, "Site not found.") from None
-    except accounts.AccountConflict as error:
-        raise HTTPException(409, str(error)) from None
     return AppUpdateJob(id=str(job.id))
 
 

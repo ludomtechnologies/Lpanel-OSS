@@ -82,7 +82,7 @@ server {
         set $lpanel_wordpress_maintenance 0;
     }
     if ($lpanel_wordpress_maintenance = 1) {
-        set $lpanel_wordpress_cutover nginx;
+        set $lpanel_wordpress_cutover nginx-{{ wordpress_generation }};
         # A fixed response body avoids serving a site-managed error page.
         return 503 "WordPress maintenance";
     }

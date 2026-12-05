@@ -3530,7 +3530,7 @@ def test_wordpress_push_waits_for_a_verified_backup(
     ],
 )
 def test_wordpress_copy_queues_only_eligible_destinations(
-    app: FastAPI, mode: str, domain: str, status: int
+    app: FastAPI, fake_agent: FakeAgent, mode: str, domain: str, status: int
 ) -> None:
     with Session(app.state.db) as db, db.begin():
         db.add_all(
@@ -3547,20 +3547,159 @@ def test_wordpress_copy_queues_only_eligible_destinations(
                 ),
             ]
         )
-    response = TestClient(app, base_url=ORIGIN, headers=headers()).post(
-        f"{BASE}/sites/1/wordpress/copy",
-        json={"mode": mode, "destination_site_id": 3, "installation_id": "a" * 32},
-    )
-    assert response.status_code == status
+
+    async def exercise() -> str | None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            if mode == "staging" and status == 202:
+                fake_agent.queue_result([])
+            response = await client.post(
+                f"{BASE}/sites/1/wordpress/copy",
+                headers=headers(),
+                json={
+                    "mode": mode,
+                    "destination_site_id": 3,
+                    "installation_id": "a" * 32,
+                },
+            )
+            assert response.status_code == status
+            return str(response.json()["id"]) if status == 202 else None
+
+    job_id = asyncio.run(exercise())
     with Session(app.state.db) as db:
         job = db.scalar(select(Job).where(Job.kind == appinstall.INSTALL))
         if status == 202:
-            assert job is not None and str(job.id) == response.json()["id"]
+            assert job is not None and str(job.id) == job_id
             assert job.params["source_site_id"] == 1
             assert job.params["site_id"] == 3
             assert job.params["wordpress_backup_job_id"] is None
         else:
             assert job is None
+
+
+def test_wordpress_api_rejects_a_staging_source(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    stage = "stage.alice.example.test"
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain=stage,
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=3,
+                    account_id=1,
+                    domain=f"nested.{stage}",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            body = {
+                "mode": "staging",
+                "destination_site_id": 3,
+                "installation_id": "a" * 32,
+            }
+            path = f"{BASE}/sites/1/wordpress/copy"
+            assert (
+                await client.post(path, headers=headers("bob"), json=body)
+            ).status_code == 404
+            assert fake_agent.calls == []
+            fake_agent.queue_result(
+                [
+                    {
+                        "app": "wordpress",
+                        "path": "/",
+                        "version": "7.0",
+                        "installation_id": body["installation_id"],
+                        "staging_for": "alice.example.test",
+                    }
+                ]
+            )
+            result = await client.post(path, headers=headers(), json=body)
+            assert result.status_code == 409
+            assert "source of another staging copy" in result.json()["detail"]
+            assert fake_agent.calls[0]["params"] == {
+                "site_id": {"user": "alice", "domain": stage}
+            }
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Job).where(Job.kind == appinstall.INSTALL)) is None
+
+
+def test_retained_app_file_removal_is_scoped_and_usage_can_be_refreshed(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    account = f"{BASE}/accounts/1"
+    path = f"{account}/retained-app-files"
+    tree = "a" * 32
+    before = 10 * 2**20
+    retained_size = 4 * 2**20
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (await client.get(path, headers=headers("bob"))).status_code == 404
+            assert (
+                await client.delete(f"{path}/{tree}", headers=headers("bob"))
+            ).status_code == 404
+            assert (
+                await client.delete(
+                    f"{path}/{tree}", headers={"Cookie": headers()["Cookie"]}
+                )
+            ).status_code == 403
+            assert fake_agent.calls == []
+            fake_agent.queue_result([{"id": tree, "size_bytes": retained_size}])
+            listed = await client.get(path, headers=headers())
+            assert listed.json() == [{"id": tree, "size_bytes": retained_size}]
+            fake_agent.queue_result({})
+            assert (
+                await client.delete(f"{path}/{tree}", headers=headers())
+            ).status_code == 204
+            fake_agent.queue_result([])
+            assert (await client.get(path, headers=headers())).json() == []
+            fake_agent.queue_result(
+                {
+                    "database_bytes": 0,
+                    "database_complete": True,
+                    "file_bytes": before - retained_size,
+                }
+            )
+            refreshed = await client.post(
+                f"{account}/database-quota/refresh", headers=headers()
+            )
+            assert refreshed.json()["file_bytes"] == before - retained_size
+            accounts = (await client.get(f"{BASE}/accounts", headers=headers())).json()
+            assert accounts[0]["disk_used_mb"] == 6
+            assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+                ("appinstall.retained_list", {"user": "alice"}),
+                ("appinstall.retained_delete", {"user": "alice", "id": tree}),
+                ("appinstall.retained_list", {"user": "alice"}),
+                ("db.quota_refresh", {"user": "alice"}),
+            ]
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        record = db.scalar(
+            select(AuditLog).where(AuditLog.action == "appinstall.retained_delete")
+        )
+        assert record is not None and record.user_id == 1
 
 
 def test_wordpress_install_snapshots_an_admin_extension_set(app: FastAPI) -> None:

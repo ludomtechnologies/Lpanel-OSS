@@ -44,7 +44,7 @@ use crate::{
     database,
     fs_root::{
         FsRoot, Owner, SiteDocroot,
-        appinstall::{AppPublication, Destination, StagedApp, Workspace, app_root},
+        appinstall::{AppPublication, Destination, RetainedTrees, StagedApp, Workspace, app_root},
     },
     operations::{Operations, command_failed, timed_out},
     site,
@@ -117,6 +117,47 @@ pub(crate) async fn update(
         std::env::var(name)
     })?;
     update_target(ops, target, deadline).await
+}
+
+pub(crate) async fn retained(
+    ops: &Operations,
+    params: &Map<String, Value>,
+    deadline: Instant,
+    delete: bool,
+) -> Result<Value, ResponseError> {
+    let (user, id) =
+        validate::appinstall_retained(params, &ops.fs.system_path("/etc/passwd"), delete)?;
+    let _account = ops.lock_account_database(user, deadline).await?;
+    let owner = crate::account::guard_owner(&ops.fs, user)?;
+    let pending = Pending::load(&ops.fs, user)?
+        .filter(|record| !record.committed)
+        .map(|record| record.id);
+    if id.is_some() && id == pending.as_deref() {
+        return Err(ResponseError::new(
+            ErrorCode::Conflict,
+            "This tree is still needed for rollback.",
+        ));
+    }
+    let fs = ops.fs.clone();
+    let user = user.to_owned();
+    let id = id.map(str::to_owned);
+    spawn_blocking(move || {
+        let trees = RetainedTrees::open(&fs, &user).map_err(fs_error)?;
+        if let Some(id) = id {
+            if let Some(trees) = trees {
+                trees.delete(&id, owner, deadline).map_err(fs_error)?;
+            }
+            return Ok(json!({}));
+        }
+        let items = trees
+            .map(|trees| trees.list(owner, pending.as_deref(), deadline))
+            .transpose()
+            .map_err(fs_error)?
+            .unwrap_or_default();
+        Ok(json!(items))
+    })
+    .await
+    .map_err(|error| fs_error(error.into()))?
 }
 
 pub(crate) async fn status(
