@@ -1,10 +1,11 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from re import sub
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from alembic import command
@@ -13,10 +14,19 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from pydantic import SecretStr
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from typer.testing import CliRunner
 
+from lpanel import cli
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate, migration_config, migration_transaction
+from lpanel.db import (
+    create_db_engine,
+    migrate,
+    migration_config,
+    migration_transaction,
+    write_transaction,
+)
 from lpanel.main import create_app
 from lpanel.models import (
     Account,
@@ -338,12 +348,9 @@ def test_restricted_invitation_skips_argon2_and_limits_attempts_by_email(
 ) -> None:
     email = "invited@example.test"
     payload = {"name": "New", "email": email}
-    with browser(app, 2) as first, browser(app, 3) as second:
+    with browser(app, 2) as first:
         assert first.post(CLIENTS, json=payload).status_code == 202
         token = invitation_token(app, email)
-        assert second.post(CLIENTS, json=payload).status_code == 202
-        other_token = invitation_token(app, email)
-    assert token != other_token
 
     def unexpected_slot() -> None:
         pytest.fail("Restricted invitations must not acquire an Argon2 slot.")
@@ -356,11 +363,16 @@ def test_restricted_invitation_skips_argon2_and_limits_attempts_by_email(
             assert response.status_code == 402
             assert response.json()["code"] == "license_restricted"
 
+    monkeypatch.setattr(app.state.license, "dev", True)
+    with browser(app, 3) as second:
+        assert second.post(CLIENTS, json=payload).status_code == 202
+        other_token = invitation_token(app, email)
+    monkeypatch.setattr(app.state.license, "dev", False)
     with browser(app, ip="192.0.2.100") as visitor:
         assert accept(visitor, other_token).status_code == 429
     with Session(app.state.db) as db:
         assert db.scalar(select(User.id).where(User.email == email)) is None
-        assert db.scalar(select(func.count()).select_from(AccountInvitation)) == 2
+        assert db.scalar(select(func.count()).select_from(AccountInvitation)) == 1
 
 
 def test_invitation_rechecks_license_after_hashing(
@@ -551,8 +563,11 @@ def test_mailbox_owner_can_accept_a_competing_invitation(
         assert first_token != second_token
         with Session(app.state.db) as db:
             assert db.scalar(select(User).where(User.email == address["email"])) is None
+        invalid = accept(visitor, "a" * 64)
+        revoked = accept(visitor, first_token)
+        assert revoked.status_code == invalid.status_code == 400
+        assert revoked.json() == invalid.json()
         assert accept(visitor, second_token).status_code == 204
-        assert accept(visitor, first_token).status_code == 400
         assert accept(visitor, second_token).status_code == 400
         assert first.get(CLIENTS).json() == []
         if second_is_admin:
@@ -564,6 +579,102 @@ def test_mailbox_owner_can_accept_a_competing_invitation(
             assert [row["email"] for row in second.get(CLIENTS).json()] == [
                 address["email"]
             ]
+
+
+def test_reinvite_uses_only_the_latest_privileges(app: FastAPI) -> None:
+    email = "corrected@example.test"
+    updated = {**LIMITS, "max_clients": 0, "can_manage_clients": False, "disk_mb": 128}
+    with browser(app, 1, host="admin") as admin, browser(app) as visitor:
+        assert (
+            admin.post(
+                ADMIN, json={"name": "Original", "email": email, "privileges": LIMITS}
+            ).status_code
+            == 202
+        )
+        old = invitation_token(app, email)
+        assert (
+            admin.post(
+                ADMIN,
+                json={
+                    "name": "Corrected",
+                    "email": email.upper(),
+                    "privileges": updated,
+                },
+            ).status_code
+            == 202
+        )
+
+        invalid = accept(visitor, "a" * 64)
+        revoked = accept(visitor, old)
+        assert revoked.status_code == invalid.status_code == 400
+        assert revoked.json() == invalid.json()
+        verify(app, visitor, email)
+        created = next(
+            row for row in admin.get(ADMIN).json()["items"] if row["email"] == email
+        )
+        assert created["name"] == "Corrected"
+        assert created["privileges"] == updated
+
+
+def test_concurrent_reinvites_leave_one_redeemable_token(app: FastAPI) -> None:
+    email = "concurrent@example.test"
+    barrier = Barrier(2)
+
+    def invite(address: str) -> int:
+        with browser(app, 1, host="admin") as admin:
+            barrier.wait(timeout=5)
+            return admin.post(
+                ADMIN, json={"name": "New", "email": address, "privileges": LIMITS}
+            ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(invite, (email, email.upper()))) == [202, 202]
+    with Session(app.state.db) as db:
+        messages = db.scalars(select(OutboxEmail).order_by(OutboxEmail.id)).all()
+        tokens = [
+            auth.email_token_for_delivery(
+                "fixture-secret", message.context["token_nonce"]
+            )
+            for message in messages
+        ]
+        (old, latest) = tokens
+        assert db.scalars(select(AccountInvitation.token_hash)).all() == [
+            auth.token_hash(latest)
+        ]
+    with browser(app) as visitor:
+        assert accept(visitor, old).status_code == 400
+        assert accept(visitor, latest).status_code == 204
+
+
+def test_rejected_reinvite_preserves_original_invitation(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = "original@example.test"
+    monkeypatch.setattr(mailer, "ADMIN_INVITATION_QUEUE_LIMIT", 1)
+    with (
+        browser(app, 2) as reseller,
+        browser(app, 1, host="admin") as admin,
+        browser(app) as visitor,
+    ):
+        payload = {"name": "New", "email": email}
+        assert reseller.post(CLIENTS, json=payload).status_code == 202
+        token = invitation_token(app, email)
+        assert (
+            admin.post(
+                ADMIN,
+                json={**payload, "email": "other@example.test", "privileges": LIMITS},
+            ).status_code
+            == 202
+        )
+        assert (
+            admin.post(ADMIN, json={**payload, "privileges": LIMITS}).status_code == 503
+        )
+        with Session(app.state.db) as db:
+            assert (
+                db.scalar(select(OutboxEmail.status).where(OutboxEmail.to == email))
+                == "queued"
+            )
+        assert accept(visitor, token).status_code == 204
 
 
 def test_client_allocation_is_checked_atomically_when_accepting(app: FastAPI) -> None:
@@ -608,10 +719,10 @@ def test_expired_invitation_does_not_block_reinvite(
         later = auth.utcnow() + auth.EMAIL_TOKEN_LIFETIME + timedelta(seconds=1)
         monkeypatch.setattr(auth, "utcnow", lambda: later)
         assert accept(visitor, expired).status_code == 400
+        assert second.post(CLIENTS, json=payload).status_code == 202
         auth.purge_expired_credentials(app.state.db)
         with Session(app.state.db) as db:
-            assert db.scalar(select(AccountInvitation.id)) is None
-        assert second.post(CLIENTS, json=payload).status_code == 202
+            assert db.scalars(select(AccountInvitation.invited_by)).all() == [3]
         verify(app, visitor, email)
         assert second.get(CLIENTS).json()[0]["email"] == email
         assert first.get(CLIENTS).json() == []
@@ -676,7 +787,9 @@ def test_invitation_queue_has_atomic_role_and_per_inviter_limits(
             == 409
         )
         with Session(app.state.db) as db:
-            assert db.scalar(select(func.count()).select_from(OutboxEmail)) == 1
+            assert db.scalars(
+                select(OutboxEmail.status).order_by(OutboxEmail.id)
+            ).all() == ["failed", "queued"]
 
     def submit(number: int) -> int:
         with browser(app, 3) as web:
@@ -686,7 +799,7 @@ def test_invitation_queue_has_atomic_role_and_per_inviter_limits(
     # Allow two submissions by the second reseller to compete for the last slot.
     monkeypatch.setattr(resellers, "PENDING_INVITATION_LIMIT", 2)
     with Session(app.state.db) as db, db.begin():
-        email = db.scalar(select(OutboxEmail))
+        email = db.scalar(select(OutboxEmail).where(OutboxEmail.status == "queued"))
         assert email is not None
         email.status = "sending"
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -707,7 +820,7 @@ def test_invitation_queue_has_atomic_role_and_per_inviter_limits(
             == 503
         )
     with Session(app.state.db) as db:
-        assert db.scalar(select(func.count()).select_from(OutboxEmail)) == 3
+        assert db.scalar(select(func.count()).select_from(OutboxEmail)) == 4
         assert db.scalar(select(func.count()).select_from(AccountInvitation)) == 3
 
 
@@ -777,6 +890,200 @@ def test_stale_reseller_edit_cannot_restore_access(
         assert latest["privileges"] == expected_privileges
         assert latest["revision"] == current["revision"] + 1
         assert reseller.get(PRIVILEGES).status_code == 401
+
+
+@pytest.mark.parametrize("role", ["admin", "reseller"])
+def test_cli_disable_rejects_preexisting_credentials_after_reactivation(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    user_id, host = (1, "admin") if role == "admin" else (2, "panel")
+    address = "invited@example.test"
+    invitation = {"name": "New", "email": address}
+    monkeypatch.setattr(cli, "_prepare_db_access", lambda: None)
+    monkeypatch.setattr(cli, "_read_command_settings", lambda: app.state.settings)
+
+    with (
+        browser(app, user_id, host=host) as owner,
+        browser(app, host=host) as anonymous,
+        browser(app) as invitee,
+    ):
+        assert owner.get("/api/auth/me").status_code == 200
+        if role == "admin":
+            assert (
+                owner.post(ADMIN, json={**invitation, "privileges": LIMITS}).status_code
+                == 202
+            )
+            key = owner.post(
+                "/api/auth/api-keys",
+                json={
+                    "name": "Before disable",
+                    "scopes": {"identity": "read"},
+                    "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+                },
+            )
+            assert key.status_code == 201, key.text
+            bearer = {"Authorization": f"Bearer {key.json()['token']}"}
+            assert anonymous.get("/api/admin/me", headers=bearer).status_code == 200
+        else:
+            assert owner.post(CLIENTS, json=invitation).status_code == 202
+        invited = invitation_token(app, address)
+
+        with Session(app.state.db) as db, db.begin():
+            user = db.get_one(User, user_id)
+            assert user.email is not None
+            email = user.email
+            auth.queue_email_token(db, app.state.settings, user, "reset")
+        reset = invitation_token(app, email)
+        with Session(app.state.db) as db, db.begin():
+            assert (
+                auth.find_email_token(
+                    db,
+                    host if host == "admin" else "client",
+                    reset,
+                    "reset",
+                    auth.utcnow(),
+                )
+                is not None
+            )
+            if role == "admin":
+                user = db.get_one(User, user_id)
+                user.email_verified_at = None
+                auth.queue_email_token(db, app.state.settings, user, "verify")
+        if role == "admin":
+            verification = invitation_token(app, email)
+
+        disabled = CliRunner().invoke(cli.app, ["user", "disable", str(user_id)])
+        assert disabled.exit_code == 0, disabled.output
+        with Session(app.state.db) as db:
+            assert db.get_one(User, user_id).status == "disabled"
+        if role == "reseller":
+            with browser(app, 1, host="admin") as admin:
+                current = next(
+                    row
+                    for row in admin.get(ADMIN).json()["items"]
+                    if row["id"] == user_id
+                )
+                assert (
+                    admin.put(
+                        f"{ADMIN}/{user_id}",
+                        json={
+                            **{
+                                field: current[field]
+                                for field in ("name", "revision", "privileges")
+                            },
+                            "status": "active",
+                        },
+                    ).status_code
+                    == 200
+                )
+        else:
+            with Session(app.state.db) as db, db.begin():
+                db.get_one(User, user_id).status = "active"
+
+        assert owner.get("/api/auth/me").status_code == 401
+        assert accept(invitee, invited).status_code == 400
+        csrf = {CSRF_HEADER: anonymous.get("/api/auth/csrf").json()["csrf_token"]}
+        assert (
+            anonymous.post(
+                "/api/auth/reset-password",
+                json={"token": reset, "password": PASSWORD},
+                headers=csrf,
+            ).status_code
+            == 400
+        )
+        if role == "admin":
+            assert anonymous.get("/api/admin/me", headers=bearer).status_code == 401
+            assert (
+                anonymous.post(
+                    "/api/auth/verify-email", json={"token": verification}, headers=csrf
+                ).status_code
+                == 400
+            )
+
+
+@pytest.mark.parametrize("state", ["revoked", "redeemed", "pending"])
+def test_worker_claims_only_pending_invitations(
+    app: FastAPI, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    email = "mail@example.test"
+    with browser(app, 2) as reseller:
+        assert (
+            reseller.post(CLIENTS, json={"email": email, "name": "New"}).status_code
+            == 202
+        )
+    if state == "revoked":
+        with Session(app.state.db) as writer:
+            administration.disable_user(writer, 2)
+    elif state == "redeemed":
+        with browser(app) as visitor:
+            verify(app, visitor, email)
+
+    delivered: list[str] = []
+
+    def send(_host: str, _port: int, message: EmailMessage) -> None:
+        delivered.append(str(message["To"]))
+
+    monkeypatch.setattr(mailer, "_send", send)
+    lock_path = tmp_path / "mail.lock"
+    assert mailer.process_next(app.state.db, app.state.settings, lock_path)
+    assert not mailer.process_next(app.state.db, app.state.settings, lock_path)
+    with Session(app.state.db) as db:
+        message = db.scalars(select(OutboxEmail)).one()
+        if state == "pending":
+            assert delivered == [email]
+            assert message.status == "sent"
+        else:
+            assert not delivered
+            assert message.status == "failed"
+            assert message.attempts == 0
+            assert message.last_error == mailer.INVITATION_UNAVAILABLE
+
+
+def test_slow_invitation_delivery_allows_concurrent_revocation(
+    app: FastAPI, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = "mail@example.test"
+    with browser(app, 2) as reseller:
+        assert (
+            reseller.post(CLIENTS, json={"email": email, "name": "New"}).status_code
+            == 202
+        )
+    token = invitation_token(app, email)
+    sending = Event()
+    finish = Event()
+    delivered: list[str] = []
+
+    def slow_send(_host: str, _port: int, message: EmailMessage) -> None:
+        sending.set()
+        assert finish.wait(timeout=5)
+        delivered.append(str(message["To"]))
+
+    monkeypatch.setattr(mailer, "_send", slow_send)
+    lock_path = tmp_path / "mail.lock"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delivery = pool.submit(
+            mailer.process_next, app.state.db, app.state.settings, lock_path
+        )
+        try:
+            assert sending.wait(timeout=5)
+            with (
+                Session(app.state.db) as writer,
+                write_transaction(writer, busy_timeout_ms=250),
+            ):
+                message = writer.scalars(select(OutboxEmail)).one()
+                assert (message.status, message.attempts) == ("sending", 1)
+                auth.revoke_invitations(writer, 2)
+            assert not delivery.done()
+        finally:
+            finish.set()
+        assert delivery.result(timeout=5)
+
+    assert not mailer.process_next(app.state.db, app.state.settings, lock_path)
+    assert delivered == [email]
+    with Session(app.state.db) as db:
+        assert db.scalars(select(OutboxEmail)).one().status == "sent"
+    with browser(app) as visitor:
+        assert accept(visitor, token).status_code == 400
 
 
 def test_revoking_client_management_invalidates_pending_links(app: FastAPI) -> None:
@@ -895,6 +1202,40 @@ def test_migration_releases_legacy_invitation_placeholders(tmp_path: Path) -> No
             ("verify_email", "failed"),
             ("password_reset", "queued"),
         ]
+
+
+def test_migration_keeps_latest_invitation_and_enforces_uniqueness(
+    tmp_path: Path,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'duplicate-invites.db'}"
+    engine = create_db_engine(url, mode="rwc")
+    with migration_transaction(engine) as connection:
+        cfg = migration_config()
+        cfg.attributes["connection"] = connection
+        command.upgrade(cfg, "0047")
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, username, role, name, password_hash) VALUES "
+            "(1, 'admin', 'admin', 'Admin', 'hash')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO account_invitations (invited_by, email, name, token_hash, expires_at) VALUES "
+            "(1, 'new@example.test', 'Old', 'old-token', '2099-01-01'), "
+            "(1, ' NEW@EXAMPLE.TEST ', 'Latest', 'latest-token', '2099-01-01'), "
+            "(1, 'other@example.test', 'Other', 'other-token', '2099-01-01')"
+        )
+    migrate(url)
+    with engine.begin() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT email, token_hash FROM account_invitations ORDER BY id"
+        ).all() == [
+            ("new@example.test", "latest-token"),
+            ("other@example.test", "other-token"),
+        ]
+        with pytest.raises(IntegrityError, match="UNIQUE constraint failed"):
+            connection.exec_driver_sql(
+                "INSERT INTO account_invitations (invited_by, email, name, token_hash, expires_at) VALUES "
+                "(1, 'new@example.test', 'Duplicate', 'duplicate-token', '2099-01-01')"
+            )
 
 
 def test_allocation_sums_shared_plans_and_pending_accounts(app: FastAPI) -> None:

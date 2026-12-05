@@ -630,6 +630,7 @@ def invalidate_user_credentials(db: Session, user_id: int, now: datetime) -> Non
         .where(EmailToken.user_id == user_id, EmailToken.used_at.is_(None))
         .values(used_at=now)
     )
+    revoke_invitations(db, user_id)
 
 
 def revoke_invitations(db: Session, user_id: int) -> None:

@@ -157,7 +157,7 @@ class AccountInvitation(Base):
     invited_by: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
-    email: Mapped[str]
+    email: Mapped[str] = mapped_column(unique=True, index=True)
     name: Mapped[str]
     reseller_privileges: Mapped[dict[str, int | bool] | None] = mapped_column(
         JSON(none_as_null=True)

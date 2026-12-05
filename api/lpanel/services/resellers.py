@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
@@ -389,12 +389,19 @@ def _queue_invitation(
         mailer.validate_relay(settings)
     except mailer.RelayConfigError:
         raise InvitationsUnavailable("Invitation email is unavailable.") from None
+    # The unique index covers the canonical (ASCII, lowercase) email address.
+    email = email.strip().lower()
+    revoked = db.scalar(
+        delete(AccountInvitation)
+        .where(AccountInvitation.email == email)
+        .returning(AccountInvitation.id)
+    )
+    if revoked is not None:
+        mailer.cancel_invitation_mail(db, email)
     pending = select(AccountInvitation.id).where(
         AccountInvitation.invited_by == inviter.id,
         AccountInvitation.expires_at > auth.utcnow(),
     )
-    if db.scalar(pending.where(AccountInvitation.email == email).limit(1)) is not None:
-        return
     if db.scalar(pending.offset(PENDING_INVITATION_LIMIT - 1).limit(1)) is not None:
         raise ResellerConflict("Too many pending invitations. Try again later.")
     if mailer.invitation_queue_full(db, admin_invite=privileges is not None):
@@ -494,7 +501,7 @@ def update_reseller(
             )
         ):
             require_account_capacity(db, reseller_id, limit)
-        if data.status == "disabled" or not limit.can_manage_clients:
+        if data.status == "active" and not limit.can_manage_clients:
             auth.revoke_invitations(db, reseller_id)
         for field, value in limit.model_dump().items():
             setattr(reseller, field, value)

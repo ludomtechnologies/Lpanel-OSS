@@ -21,14 +21,14 @@ from jinja2 import (
     TemplateError,
     select_autoescape,
 )
-from sqlalchemy import ColumnElement, Engine, and_, case, select
+from sqlalchemy import ColumnElement, Engine, and_, case, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import OutboxEmail
-from lpanel.services.auth import email_token_for_delivery, utcnow
+from lpanel.models import AccountInvitation, OutboxEmail
+from lpanel.services.auth import email_token_for_delivery, token_hash, utcnow
 
 MAX_ATTEMPTS = 5
 INITIAL_RETRY_SECONDS = 60
@@ -63,6 +63,7 @@ AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"
 SIGNUP_QUEUE_LIMIT = 100
 INVITATION_QUEUE_LIMIT = 100
 ADMIN_INVITATION_QUEUE_LIMIT = 100
+INVITATION_UNAVAILABLE = "Invitation is no longer pending."
 
 
 def signup_mail() -> ColumnElement[bool]:
@@ -76,6 +77,20 @@ def invitation_mail() -> ColumnElement[bool]:
     return and_(
         OutboxEmail.template == "verify_email",
         OutboxEmail.context["invitation"].as_boolean().is_(True),
+    )
+
+
+def cancel_invitation_mail(db: Session, address: str) -> None:
+    db.execute(
+        update(OutboxEmail)
+        .where(
+            OutboxEmail.to == address,
+            OutboxEmail.status.in_(("queued", "sending")),
+            invitation_mail(),
+        )
+        .values(
+            status="failed", next_attempt_at=None, last_error=INVITATION_UNAVAILABLE
+        )
     )
 
 
@@ -293,9 +308,21 @@ def _record_failure(email: OutboxEmail, error: str, *, retry: bool) -> None:
         email.status = "failed"
 
 
+def _record_outcome(
+    email: OutboxEmail, delivered_at: datetime, error: str | None, *, retry: bool
+) -> None:
+    if error is None:
+        email.status = "sent"
+        email.sent_at = delivered_at
+        email.last_error = None
+    else:
+        _record_failure(email, error, retry=retry)
+
+
 def _save_outcome(
     db: Session,
     email_id: int,
+    delivery_attempt: int,
     error: str | None,
     *,
     retry: bool = False,
@@ -310,14 +337,13 @@ def _save_outcome(
                 db, busy_timeout_ms=max(0, int(busy_timeout * 1000))
             ):
                 email = db.get(OutboxEmail, email_id, populate_existing=True)
-                if email is None or email.status != "sending":
+                if (
+                    email is None
+                    or email.status != "sending"
+                    or email.attempts != delivery_attempt
+                ):
                     return
-                if error is None:
-                    email.status = "sent"
-                    email.sent_at = delivered_at
-                    email.last_error = None
-                else:
-                    _record_failure(email, error, retry=retry)
+                _record_outcome(email, delivered_at, error, retry=retry)
         except SQLAlchemyError:
             if (
                 attempt == OUTCOME_WRITE_ATTEMPTS - 1
@@ -331,6 +357,40 @@ def _save_outcome(
             return
 
 
+def _deliver(
+    settings: Settings, host: str, sender: Address, email: OutboxEmail
+) -> tuple[str | None, bool]:
+    try:
+        _send(host, settings.smtp_port, _render(settings, email, sender))
+    except MailError as exc:
+        return str(exc), isinstance(exc, SMTPDeliveryError)
+    except Exception as exc:  # noqa: BLE001 - Unexpected row errors are retryable.
+        logger.warning(
+            "Unexpected delivery error for outbox row %s (%s)",
+            email.id,
+            type(exc).__name__,
+        )
+        return "Unexpected email delivery error.", True
+    return None, False
+
+
+def _invitation_pending(db: Session, settings: Settings, email: OutboxEmail) -> bool:
+    nonce = email.context.get("token_nonce")
+    if not isinstance(nonce, str):
+        return False
+    token = email_token_for_delivery(settings.secret_key.get_secret_value(), nonce)
+    return (
+        db.scalar(
+            select(AccountInvitation.id).where(
+                AccountInvitation.token_hash == token_hash(token),
+                AccountInvitation.email == email.to,
+                AccountInvitation.expires_at > utcnow(),
+            )
+        )
+        is not None
+    )
+
+
 def _process_due(
     engine: Engine, settings: Settings, host: str, sender: Address
 ) -> bool:
@@ -340,8 +400,8 @@ def _process_due(
                 OutboxEmail.next_attempt_at.is_(None)
                 | (OutboxEmail.next_attempt_at <= utcnow())
             )
-            email = db.scalar(
-                select(OutboxEmail)
+            email_id = db.scalar(
+                select(OutboxEmail.id)
                 .where((OutboxEmail.status == "sending") | due)
                 .order_by(
                     OutboxEmail.status.desc(),
@@ -355,11 +415,25 @@ def _process_due(
                 )
                 .limit(1)
             )
-        if email is None:
+        if email_id is None:
             return False
-        with db.begin():
+        with write_transaction(db):
+            email = db.get(OutboxEmail, email_id)
+            if email is None or email.status not in ("queued", "sending"):
+                return True
+            is_invitation = (
+                email.template == "verify_email"
+                and isinstance(email.context, dict)
+                and email.context.get("invitation") is True
+            )
+            if is_invitation and not _invitation_pending(db, settings, email):
+                _record_failure(email, INVITATION_UNAVAILABLE, retry=False)
+                return True
             if email.status == "sending":
-                _record_failure(email, "Email delivery was interrupted.", retry=True)
+                # SMTP may already have accepted an interrupted invitation.
+                _record_failure(
+                    email, "Email delivery was interrupted.", retry=not is_invitation
+                )
                 return True
             if email.attempts >= MAX_ATTEMPTS:
                 _record_failure(email, "Email attempt limit reached.", retry=False)
@@ -368,23 +442,11 @@ def _process_due(
             email.attempts += 1
             email.next_attempt_at = None
 
-        # Commit the claim before SMTP and release SQLite locks during delivery.
-        email_id = email.id
-        try:
-            _send(host, settings.smtp_port, _render(settings, email, sender))
-        except MailError as exc:
-            _save_outcome(
-                db, email_id, str(exc), retry=isinstance(exc, SMTPDeliveryError)
-            )
-        except Exception as exc:  # noqa: BLE001 - Unexpected row errors are retryable.
-            logger.warning(
-                "Unexpected delivery error for outbox row %s (%s)",
-                email_id,
-                type(exc).__name__,
-            )
-            _save_outcome(db, email_id, "Unexpected email delivery error.", retry=True)
-        else:
-            _save_outcome(db, email_id, None)
+        # The claim is committed. Revocation can proceed during SMTP, and a
+        # revoked token will fail at redemption even if the relay accepts it.
+        db.expunge(email)
+        error, retry = _deliver(settings, host, sender, email)
+        _save_outcome(db, email_id, email.attempts, error, retry=retry)
         return True
 
 
