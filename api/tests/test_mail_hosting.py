@@ -969,7 +969,7 @@ def test_tracking_migration_backfills_and_rotates_generations(
     engine = client_app.state.db
     with Session(engine) as db, db.begin():
         db.add(Site(account_id=1, domain="tracking.example.test", php_version="8.3"))
-    with engine.begin() as connection:
+    with panel_db.migration_transaction(engine) as connection:
         config = panel_db.migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0055")
