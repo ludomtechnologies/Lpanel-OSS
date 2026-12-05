@@ -75,7 +75,7 @@ fn invoke_worker(
     input.push(b'\n');
     input.extend_from_slice(body);
     let output = run(
-        Command::new(env!("CARGO_BIN_EXE_lpanel-agent"))
+        Command::new(home.with_file_name("lpanel-agent"))
             .args([
                 "git-worker",
                 &ACCOUNT_ID.to_string(),
@@ -144,8 +144,14 @@ fn git_worker_pushes_clones_and_publishes_only_valid_trees() {
     if !geteuid().is_root() || !Path::new("/usr/bin/git").is_file() {
         return;
     }
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let fixture = tempfile::tempdir().unwrap();
+    // The worker re-executes the agent after dropping privileges. The checkout
+    // and Cargo target may be below a directory that only root can traverse.
+    let binary = fixture.path().join("lpanel-agent");
+    fs::copy(env!("CARGO_BIN_EXE_lpanel-agent"), &binary).unwrap();
+    fs::set_permissions(fixture.path(), Permissions::from_mode(0o755)).unwrap();
+    let home = fixture.path().join("home");
+    let home = home.as_path();
     let domain = "example.test";
     let web = home.join("web");
     let site = web.join(domain);
