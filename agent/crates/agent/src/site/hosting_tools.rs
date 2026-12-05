@@ -467,7 +467,7 @@ fn prepare_transaction(
     let mut rendered = templates::render_vhost_with_root_and_rules(
         &user,
         &domain,
-        &site.names[1..],
+        site.attachments(),
         false,
         tls,
         &root,

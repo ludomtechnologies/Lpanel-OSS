@@ -31,7 +31,7 @@ use crate::{
     fs_root::{FsRoot, Owner},
     operations::{Operations, timed_out},
     templates::{
-        RenderedConfig, TLS_CERT_FILE, TLS_KEY_FILE, certificate_dir, has_tls,
+        RenderedConfig, SiteAttachments, TLS_CERT_FILE, TLS_KEY_FILE, certificate_dir, has_tls,
         render_vhost_with_tls, vhost_path,
     },
 };
@@ -372,7 +372,10 @@ pub(crate) async fn set_aliases(
 
 enum AliasUpdate {
     Reissue(Site),
-    Config(Option<Box<ConfigTxn>>),
+    Config {
+        txn: Option<Box<ConfigTxn>>,
+        expires_at: Option<String>,
+    },
 }
 
 pub(super) async fn set_aliases_with_env(
@@ -389,53 +392,97 @@ pub(super) async fn set_aliases_with_env(
         check_dispatch_deadline(dispatch_deadline)?;
         let fs = ops.fs.clone();
         let reservations = ops.issuance_reservations.clone();
-        let (aliases, reissue) = tokio::task::spawn_blocking(move || {
-            let (user, domain, aliases) = validate::site_set_aliases_params(
-                &params,
-                &fs.system_path("/etc/passwd"),
-                read_env,
-            )?;
-            let vhosts = hosted_vhosts(&fs, deadline, None)?;
-            let (owner, suspended, normal, page) =
-                alias_target(&fs, &vhosts, user, &domain, &aliases)?;
-            let old_aliases = normal.names[1..].iter().collect::<HashSet<_>>();
-            let names_changed = old_aliases != aliases.iter().collect();
-            let reissue =
-                if names_changed && has_tls(&fs, &certificate_dir(&domain)).map_err(fs_error)? {
+        let (aliases, pointers, replace_pointers, reissue) =
+            tokio::task::spawn_blocking(move || {
+                let validate::SiteSetAliasesParams {
+                    user,
+                    domain,
+                    aliases,
+                    pointers,
+                    allow_reissue,
+                } = validate::site_set_aliases_params(
+                    &params,
+                    &fs.system_path("/etc/passwd"),
+                    read_env,
+                )?;
+                let vhosts = hosted_vhosts(&fs, deadline, None)?;
+                let (owner, suspended, normal, page) =
+                    alias_target(&fs, &vhosts, user, &domain, &aliases, pointers.as_deref())?;
+                let replace_pointers = pointers.is_some();
+                let pointers = pointers.unwrap_or_else(|| normal.attachments().pointers.to_vec());
+                let attachments = SiteAttachments {
+                    aliases: &aliases,
+                    pointers: &pointers,
+                };
+                let old = normal.attachments();
+                let old_names = old.names().collect::<HashSet<_>>();
+                let names_changed = old_names != attachments.names().collect();
+                let needs_certificate =
+                    names_changed && has_tls(&fs, &certificate_dir(&domain)).map_err(fs_error)?;
+                // The installed certificate already covers the remaining names
+                // when only parked names are removed.
+                let detach_only = replace_pointers
+                    && old.aliases == aliases
+                    && pointers.iter().all(|name| old.pointers.contains(name));
+                let reissue = if needs_certificate && (allow_reissue || !detach_only) {
+                    if !allow_reissue {
+                        return Err(conflict("domain edit requires a certificate order"));
+                    }
                     AliasUpdate::Reissue(Site::from_vhost(user, owner, suspended, normal, page)?)
                 } else {
                     reservations.check_available(
-                        aliases
-                            .iter()
-                            .filter(|alias| !old_aliases.contains(*alias))
+                        attachments
+                            .names()
+                            .filter(|name| !old_names.contains(*name))
                             .map(String::as_str),
                     )?;
-                    AliasUpdate::Config(
-                        prepare_aliases(&fs, user, &domain, &aliases, normal, page)?.map(Box::new),
-                    )
+                    AliasUpdate::Config {
+                        txn: prepare_aliases(&fs, user, &domain, attachments, normal, page)?
+                            .map(Box::new),
+                        expires_at: if replace_pointers {
+                            reported_expiry(&fs, &domain)?
+                        } else {
+                            None
+                        },
+                    }
                 };
-            Ok::<_, ResponseError>((aliases, reissue))
-        })
-        .await
-        .map_err(|error| fs_error(error.into()))??;
+                Ok::<_, ResponseError>((aliases, pointers, replace_pointers, reissue))
+            })
+            .await
+            .map_err(|error| fs_error(error.into()))??;
+        let mut result = json!({"aliases": aliases});
+        if replace_pointers {
+            result["pointers"] = json!(pointers);
+        }
         match reissue {
-            AliasUpdate::Config(None) => (),
             AliasUpdate::Reissue(site) => {
                 let slot = ops.issuance_reservations.acquire_slot()?;
+                let attachments = SiteAttachments {
+                    aliases: &aliases,
+                    pointers: &pointers,
+                };
                 let order =
-                    Order::prepare(&ops, &guard, site, Some(&aliases), slot, deadline).await?;
+                    Order::prepare(&ops, &guard, site, Some(attachments), slot, deadline).await?;
                 // nginx's default HTTP vhost serves the shared challenge
                 // directory for the new names until the change is committed.
                 drop(guard);
-                order.install(&ops, None).await?;
+                let expires_at = order.install(&ops, None).await?;
+                if replace_pointers {
+                    result["expires_at"] = json!(expires_at);
+                }
             }
-            AliasUpdate::Config(Some(txn)) => {
-                txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
-                    .await
-                    .map_err(config_error)?;
+            AliasUpdate::Config { txn, expires_at } => {
+                if let Some(txn) = txn {
+                    txn.apply_locked(&guard, ops.runner.as_ref(), deadline, &ops.recovery)
+                        .await
+                        .map_err(config_error)?;
+                }
+                if let Some(expires_at) = expires_at {
+                    result["expires_at"] = json!(expires_at);
+                }
             }
         }
-        Ok(json!({"aliases": aliases}))
+        Ok(result)
     })
     .await
     .map_err(|error| fs_error(error.into()))?
@@ -450,6 +497,7 @@ async fn lock_config(ops: &Operations, deadline: Instant) -> Result<ConfigGuard,
 struct Order<'a> {
     site: Site,
     names: Vec<String>,
+    aliases_end: usize,
     vhosts: Vec<File>,
     issuer: Arc<dyn AcmeIssuer>,
     _reservation: Arc<()>,
@@ -461,13 +509,15 @@ impl<'a> Order<'a> {
         ops: &Operations,
         guard: &ConfigGuard,
         site: Site,
-        aliases: Option<&[String]>,
+        attachments: Option<SiteAttachments<'_>>,
         slot: SemaphorePermit<'a>,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
         site.require_unsuspended()?;
+        let attachments = attachments.unwrap_or_else(|| site.attachments());
+        let aliases_end = 1 + attachments.aliases.len();
         let names = std::iter::once(&site.names[0])
-            .chain(aliases.unwrap_or(&site.names[1..]))
+            .chain(attachments.names())
             .cloned()
             .collect::<Vec<_>>();
         let issuer = ops
@@ -504,6 +554,7 @@ impl<'a> Order<'a> {
         Ok(Self {
             site,
             names,
+            aliases_end,
             vhosts,
             issuer,
             _reservation: reservation,
@@ -536,6 +587,7 @@ impl<'a> Order<'a> {
         let Self {
             site,
             names,
+            aliases_end,
             vhosts,
             _reservation,
             _slot,
@@ -544,11 +596,20 @@ impl<'a> Order<'a> {
         let txn = tokio::task::spawn_blocking(move || {
             let user = &site.user;
             let domain = &site.names[0];
-            let aliases = (names != site.names).then_some(&names[1..]);
-            let current = if let Some(aliases) = aliases {
+            let attachments = SiteAttachments {
+                aliases: &names[1..aliases_end],
+                pointers: &names[aliases_end..],
+            };
+            let current = if names != site.names || aliases_end != site.aliases_end {
                 let existing = hosted_vhosts(&install_fs, deadline, None)?;
-                let (owner, suspended, normal, page) =
-                    alias_target(&install_fs, &existing, user, domain, aliases)?;
+                let (owner, suspended, normal, page) = alias_target(
+                    &install_fs,
+                    &existing,
+                    user,
+                    domain,
+                    attachments.aliases,
+                    Some(attachments.pointers),
+                )?;
                 Site::from_vhost(user, owner, suspended, normal, page)?
             } else {
                 Site::load(&install_fs, user, domain)?
@@ -562,7 +623,7 @@ impl<'a> Order<'a> {
                     "site configuration changed during certificate issuance",
                 ));
             }
-            current.prepare_install(&install_fs, aliases, staged, attempt, deadline)
+            current.prepare_install(&install_fs, attachments, staged, attempt, deadline)
         })
         .await
         .map_err(|error| fs_error(error.into()))??;
@@ -578,12 +639,20 @@ struct Site {
     user: String,
     owner: Owner,
     names: Vec<String>,
+    aliases_end: usize,
     create_request: Option<String>,
     suspended: bool,
     live: bool,
 }
 
 impl Site {
+    fn attachments(&self) -> SiteAttachments<'_> {
+        SiteAttachments {
+            aliases: &self.names[1..self.aliases_end],
+            pointers: &self.names[self.aliases_end..],
+        }
+    }
+
     fn require_unsuspended(&self) -> Result<(), ResponseError> {
         if self.suspended {
             return Err(conflict("certificate issuance requires an active account"));
@@ -636,6 +705,7 @@ impl Site {
             user: user.to_owned(),
             owner,
             names: normal.names.clone(),
+            aliases_end: normal.aliases_end,
             create_request: normal.create_request.clone(),
             suspended,
             live: page.is_some() || normal.path == vhost_path(&normal.names[0]),
@@ -695,7 +765,7 @@ impl Site {
             fs,
             &self.user,
             domain,
-            &self.names[1..],
+            self.attachments(),
             self.suspended,
             has_tls,
         )?;
@@ -715,7 +785,7 @@ impl Site {
     fn prepare_install(
         &self,
         fs: &FsRoot,
-        aliases: Option<&[String]>,
+        attachments: SiteAttachments<'_>,
         staged: StagedCertificate,
         attempt: Option<String>,
         deadline: Instant,
@@ -724,7 +794,6 @@ impl Site {
             return Err(timed_out());
         }
         let domain = &self.names[0];
-        let aliases = aliases.unwrap_or(&self.names[1..]);
         let directory = certificate_dir(domain);
         fs.durable_protected_directory(&directory)
             .map_err(fs_error)?;
@@ -761,14 +830,15 @@ impl Site {
         let mut paths = vec![cert_path, key_path];
         if self.live {
             let mut live =
-                render_vhost_with_tls(fs, &self.user, domain, aliases, self.suspended, true)?;
+                render_vhost_with_tls(fs, &self.user, domain, attachments, self.suspended, true)?;
             if !self.suspended {
                 append_create_marker(&mut live.contents, self.create_request.as_deref());
             }
             paths.push(stage_vhost(&mut txn, live)?);
         }
         if self.suspended || !self.live {
-            let mut saved = render_vhost_with_tls(fs, &self.user, domain, aliases, false, true)?;
+            let mut saved =
+                render_vhost_with_tls(fs, &self.user, domain, attachments, false, true)?;
             append_create_marker(&mut saved.contents, self.create_request.as_deref());
             saved.path.set_extension("off");
             txn.stage_saved_vhost_with_live_dependencies(
@@ -808,6 +878,18 @@ fn format_expiry(expiry: OffsetDateTime) -> Result<String, ResponseError> {
             format!("invalid certificate expiry: {error}"),
         )
     })
+}
+
+pub(super) fn reported_expiry(fs: &FsRoot, domain: &str) -> Result<Option<String>, ResponseError> {
+    // Expiry is supplemental to the vhost receipt. Renewal reports invalid certificates.
+    if !matches!(has_tls(fs, &certificate_dir(domain)), Ok(true)) {
+        return Ok(None);
+    }
+    installed_expiry(fs, domain)
+        .ok()
+        .flatten()
+        .map(format_expiry)
+        .transpose()
 }
 
 fn installed_expiry(fs: &FsRoot, domain: &str) -> Result<Option<OffsetDateTime>, ResponseError> {

@@ -10,6 +10,7 @@ from sqlalchemy import (
     Engine,
     Integer,
     ScalarSelect,
+    and_,
     case,
     cast,
     func,
@@ -17,7 +18,7 @@ from sqlalchemy import (
     select,
     tuple_,
 )
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from lpanel.agent import AgentClient, AgentError, AgentProtocolError
 from lpanel.db import write_transaction
@@ -34,6 +35,8 @@ ISSUE_RESPONSE_TIMEOUT = 270.0
 CLIENT_ISSUE_LIMIT = 3
 CLIENT_ISSUE_WINDOW = timedelta(days=1)
 CLIENT_ISSUE_COOLDOWN = timedelta(minutes=15)
+DOMAIN_ORDER_RESERVED = "ssl.domain_order_reserved"
+DOMAIN_ORDER_FINISHED = "ssl.domain_order_finished"
 PENDING_STATUSES = ("queued", "running")
 ISSUE_ERRORS = {
     "conflict": "The site changed or a certificate order is already in progress.",
@@ -143,6 +146,26 @@ def _check_client_issuance(
         next_attempt = max(
             next_attempt, (finished_at or created_at) + CLIENT_ISSUE_COOLDOWN
         )
+    finished = aliased(AuditLog)
+    for created_at, finished_at in db.execute(
+        select(AuditLog.created_at, finished.created_at)
+        .outerjoin(
+            finished,
+            (finished.user_id == user_id)
+            & (finished.action == DOMAIN_ORDER_FINISHED)
+            & (finished.target == AuditLog.target),
+        )
+        .where(
+            AuditLog.user_id == user_id,
+            AuditLog.action == DOMAIN_ORDER_RESERVED,
+            AuditLog.created_at > window_start,
+        )
+    ):
+        recent.append(created_at)
+        # An interrupted request can still finish on the agent. Allow for
+        # connection and issuance before starting its cooldown.
+        completion = finished_at or created_at + timedelta(minutes=5)
+        next_attempt = max(next_attempt, completion + CLIENT_ISSUE_COOLDOWN)
     if len(recent) >= CLIENT_ISSUE_LIMIT:
         expires_at = sorted(recent)[-CLIENT_ISSUE_LIMIT] + CLIENT_ISSUE_WINDOW
         next_attempt = max(next_attempt, expires_at)
@@ -160,6 +183,40 @@ def _check_client_issuance(
         )
 
 
+def _site_jobs(site_id: int) -> ColumnElement[bool]:
+    return and_(Job.kind == ISSUE, Job.params["site_id"].as_integer() == site_id)
+
+
+def reserve_client_domain_order(
+    db: Session, user_id: int, site_id: int, ip: str
+) -> str:
+    """Reserve an inline order in the transaction that records its domain edit."""
+    site_jobs = _site_jobs(site_id)
+    if (
+        db.scalar(
+            select(Job.id).where(site_jobs, Job.status.in_(PENDING_STATUSES)).limit(1)
+        )
+        is not None
+    ):
+        raise RateLimited("A certificate request is already pending.", 60)
+    _check_client_issuance(db, user_id, site_jobs)
+    target = f"certificate-order:{uuid4().hex}"
+    audit(
+        db,
+        DOMAIN_ORDER_RESERVED,
+        target,
+        user_id=user_id,
+        ip=ip,
+        details={"site_id": site_id},
+    )
+    return target
+
+
+def finish_client_domain_order(db: Session, target: str, user_id: int, ip: str) -> None:
+    with write_transaction(db):
+        audit(db, DOMAIN_ORDER_FINISHED, target, user_id=user_id, ip=ip)
+
+
 def enqueue_issue(
     db: Session, site_id: int, user: User | None, ip: str | None
 ) -> Job | None:
@@ -169,9 +226,7 @@ def enqueue_issue(
         if target is None:
             return None
         params = target.model_dump(mode="json")
-        site_jobs = (Job.kind == ISSUE) & (
-            Job.params["site_id"].as_integer() == site_id
-        )
+        site_jobs = _site_jobs(site_id)
         candidates = db.scalars(
             select(Job)
             .where(

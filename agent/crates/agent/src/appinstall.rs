@@ -48,7 +48,7 @@ use crate::{
     },
     operations::{Operations, command_failed, timed_out},
     site,
-    templates::{self, certificate_dir, render_vhost_with_root},
+    templates::{self, SiteAttachments, certificate_dir, render_vhost_with_root},
 };
 pub(crate) use inventory::list;
 pub(crate) use joomla::ReleaseChecksums as JoomlaReleaseChecksums;
@@ -818,7 +818,7 @@ impl Install<'_> {
         if self.app == "joomla" {
             self.state.stage_joomla_receipt(&mut txn)?;
         }
-        stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
+        stage_app_vhost(fs, &mut txn, &site, names.attachments(), &docroot)?;
 
         let publication = self.workspace.publication(&self.target).map_err(fs_error)?;
         self.pending.publication = Some(publication.clone());
@@ -854,7 +854,7 @@ fn stage_app_vhost(
     fs: &FsRoot,
     txn: &mut ConfigTxn,
     site: &SiteDocroot,
-    names: &[String],
+    attachments: SiteAttachments<'_>,
     docroot: &str,
 ) -> Result<(), ResponseError> {
     let has_tls = templates::has_tls(fs, &certificate_dir(&site.domain)).map_err(fs_error)?;
@@ -862,7 +862,7 @@ fn stage_app_vhost(
         fs,
         &site.user,
         &site.domain,
-        &names[1..],
+        attachments,
         false,
         has_tls,
         docroot,

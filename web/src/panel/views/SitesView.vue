@@ -18,7 +18,7 @@ const pendingLabels: Record<NonNullable<ClientSchema['SiteView']['pending_action
   create: 'Creation pending',
   delete: 'Deletion pending',
   set_php: 'PHP change pending',
-  set_aliases: 'Alias change pending',
+  set_aliases: 'Domain change pending',
 }
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
 const api = useClientApi()
@@ -34,7 +34,20 @@ const available = computed(() => data.value?.accounts.filter(
 const { busy, run } = useAction()
 const accountId = ref<number | ''>('')
 const domain = ref('')
+const parentId = ref<number | ''>('')
+const parents = computed(() => data.value?.sites.filter(
+  (site) => site.account_id === accountId.value && !site.pending_action,
+) ?? [])
+const parent = computed(() => parents.value.find(({ id }) => id === parentId.value))
 const editing = ref<ClientSchema['SiteView'] | null>(null)
+const domainEditor = ref<{ site: ClientSchema['SiteView']; aliases: string; pointers: string } | null>(null)
+const domainUsage = computed(() => {
+  const account = data.value?.accounts.find(({ id }) => id === domainEditor.value?.site.account_id)
+  if (!account || !data.value) return null
+  const used = data.value.sites.filter(({ account_id }) => account_id === account.id)
+    .reduce((total, site) => total + site.aliases.length + site.pointers.length, 0)
+  return { used, limit: account.plan.max_domain_attachments }
+})
 const installing = ref<ClientSchema['SiteView'] | null>(null)
 const phpVersion = ref('')
 const phpOptions = computed(() => {
@@ -53,8 +66,27 @@ function closeInstaller() {
 }
 
 function editPhp(site: ClientSchema['SiteView']) {
+  domainEditor.value = null
   editing.value = site
   phpVersion.value = site.php_version
+}
+
+function editDomains(site: ClientSchema['SiteView']) {
+  editing.value = null
+  domainEditor.value = { site, aliases: site.aliases.join('\n'), pointers: site.pointers.join('\n') }
+}
+
+function saveDomains() {
+  const draft = domainEditor.value
+  if (pending.value || !draft) return
+  const names = (value: string) => value.split('\n').map((line) => line.trim()).filter(Boolean)
+  void run(async (signal) => {
+    await api.setSiteDomains(draft.site.id, { aliases: names(draft.aliases), pointers: names(draft.pointers) }, signal)
+    if (signal.aborted) return
+    domainEditor.value = null
+    toast.show('Domain names updated.')
+    await refresh()
+  }, 'Could not change the domain names.')
 }
 
 function savePhp() {
@@ -73,7 +105,9 @@ function savePhp() {
 function create() {
   const account = available.value.find(({ id }) => id === accountId.value)
   if (pending.value || !account || !domain.value) return
-  const body = { account_id: account.id, domain: domain.value }
+  const body = parent.value
+    ? { account_id: account.id, parent_site_id: parent.value.id, domain: `${domain.value}.${parent.value.domain}` }
+    : { account_id: account.id, domain: domain.value }
   void run(async (signal) => {
     await api.createSite(body, signal)
     if (signal.aborted) return
@@ -117,12 +151,22 @@ function remove(site: ClientSchema['SiteView']) {
         <h3>Add a site</h3>
         <fieldset :disabled="busy">
           <label class="field">Account
-            <select v-model="accountId" required>
+            <select v-model="accountId" required @change="parentId = ''">
               <option value="" disabled>Select an account</option>
               <option v-for="account in available" :key="account.id" :value="account.id">{{ account.username }}</option>
             </select>
           </label>
-          <label class="field">Domain<input v-model.trim="domain" required maxlength="253" placeholder="example.com"></label>
+          <label v-if="parents.length" class="field">Parent site for a subdomain
+            <select v-model="parentId">
+              <option value="">No parent site</option>
+              <option v-for="site in parents" :key="site.id" :value="site.id">{{ site.domain }}</option>
+            </select>
+          </label>
+          <label v-if="parent" class="field">Subdomain prefix
+            <input v-model.trim="domain" required maxlength="253" placeholder="blog">
+            <small>{{ domain || 'blog' }}.{{ parent.domain }} will have its own document root.</small>
+          </label>
+          <label v-else class="field">Domain<input v-model.trim="domain" required maxlength="253" placeholder="example.com"></label>
           <p>An administrator must approve the domain for this account before you can add it.</p>
           <button class="primary" type="submit">Create site</button>
         </fieldset>
@@ -149,8 +193,27 @@ function remove(site: ClientSchema['SiteView']) {
           </div>
         </fieldset>
       </form>
+      <form v-if="domainEditor" class="client-surface client-form" @submit.prevent="saveDomains">
+        <h3>Domain names for {{ domainEditor.site.domain }}</h3>
+        <p v-if="domainUsage">{{ domainUsage.used }} of {{ domainUsage.limit }} aliases and parked domains used on this account.</p>
+        <p>An administrator must approve each new domain for this account.</p>
+        <fieldset :disabled="busy">
+          <label class="field">Aliases (one per line)
+            <textarea v-model="domainEditor.aliases" rows="3" />
+            <small>Aliases serve the same site.</small>
+          </label>
+          <label class="field">Parked domains (one per line)
+            <textarea v-model="domainEditor.pointers" rows="3" />
+            <small>Parked domains redirect to {{ domainEditor.site.domain }}.</small>
+          </label>
+          <div class="actions">
+            <button class="primary" type="submit">Save domain names</button>
+            <button type="button" @click="domainEditor = null">Cancel</button>
+          </div>
+        </fieldset>
+      </form>
       <DataTable v-if="data?.sites.length" label="Sites">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th></tr></thead>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account</th><th role="columnheader" scope="col">PHP</th><th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th></tr></thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in data.sites" :key="site.id">
             <th role="rowheader" scope="row">
@@ -159,8 +222,12 @@ function remove(site: ClientSchema['SiteView']) {
             </th>
             <td role="cell" data-label="Account">{{ data.accounts.find(({ id }) => id === site.account_id)?.username || '—' }}</td>
             <td role="cell" data-label="PHP">{{ site.php_version }}</td><td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <td class="mono" role="cell" data-label="Parked domains">{{ site.pointers.join(', ') || '—' }}</td>
             <td role="cell" data-label="SSL"><Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge></td>
             <td role="cell" data-label="Actions"><RowActions :label="`Actions for ${site.domain}`">
+              <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
+                type="button" :disabled="busy || (!!site.pending_action && site.pending_action !== 'set_aliases')"
+                :aria-label="`Manage domain names for ${site.domain}`" @click="editDomains(site)">Manage domain names</button>
               <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
                 type="button" :disabled="busy" :aria-label="`Change PHP for ${site.domain}`" @click="editPhp(site)">Change PHP</button>
               <button v-if="data.accounts.some(({ id, status }) => id === site.account_id && status === 'active')"
@@ -168,7 +235,7 @@ function remove(site: ClientSchema['SiteView']) {
               <RouterLink v-if="site.app_install_job_id"
                 :to="{ name: 'job', params: { id: site.app_install_job_id } }"
                 :aria-label="`Installation job for ${site.domain}`">Installation job</RouterLink>
-              <button type="button" :disabled="busy || !!editing" :aria-label="`Delete ${site.domain}`" @click="requestRemove(site)">Delete</button>
+              <button type="button" :disabled="busy || !!editing || !!domainEditor" :aria-label="`Delete ${site.domain}`" @click="requestRemove(site)">Delete</button>
             </RowActions></td>
           </tr>
         </tbody>

@@ -362,6 +362,79 @@ def test_domain_reuse_starts_with_a_new_tenants_template(
     assert all("old verification" not in str(value) for value in job.params.values())
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_parked_zone_withdrawal_waits_for_confirmed_removal(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent, confirmed: bool
+) -> None:
+    seed(settings, engine)
+    with Session(engine) as db, db.begin():
+        site = db.get_one(Site, 1)
+        site.aliases = []
+        site.pointers = [ALIAS]
+        site.ssl_enabled = True
+        for zone in db.scalars(select(DnsZone)):
+            zone.published_revision = zone.revision
+        parked = db.get_one(DnsZone, ALIAS)
+        parked.records = [RECORD]
+        parked.published = {
+            "serial": 1,
+            "records": [RECORD],
+            "nameservers": parked.nameservers,
+        }
+        dns.enqueue(parked)
+
+    async def exercise() -> None:
+        started, complete = asyncio.Event(), asyncio.Event()
+
+        async def agent_reply() -> dict[str, JsonValue]:
+            started.set()
+            await complete.wait()
+            if confirmed:
+                return {"ok": True, "result": {"aliases": [], "pointers": []}}
+            return {
+                "ok": False,
+                "error": {"code": "command_failed", "message": "ACME failed"},
+            }
+
+        async with fake_agent.serve(), browser(settings) as client:
+            fake_agent.queue_response(agent_reply())
+            edit = asyncio.create_task(
+                client.patch(
+                    f"https://{settings.panel_domain}/api/client/sites/1/domains",
+                    json={"aliases": [], "pointers": []},
+                    headers=CLIENT_HEADERS,
+                )
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                dns.reconcile_inventory(engine, settings)
+                assert dns.claim(engine, settings) is None
+                with Session(engine) as db:
+                    parked = db.get_one(DnsZone, ALIAS)
+                    assert not parked.retiring and parked.records == [RECORD]
+                    assert parked.published is not None
+            finally:
+                complete.set()
+                response = await edit
+            assert response.status_code == (200 if confirmed else 502), response.text
+
+    asyncio.run(exercise())
+
+    dns.reconcile_inventory(engine, settings)
+    job = dns.claim(engine, settings)
+    assert job is not None and job.domain == ALIAS
+    assert job.params["records"] == (None if confirmed else [RECORD])
+    dns.finish(engine, job, dns.DnsReceipt(serial=None if confirmed else 2))
+    dns.reconcile_inventory(engine, settings)
+    with Session(engine) as db:
+        parked = db.get(DnsZone, ALIAS)
+        if confirmed:
+            assert parked is None
+        else:
+            assert parked is not None and parked.records == [RECORD]
+            assert db.get_one(Site, 1).pointers == [ALIAS]
+
+
 @pytest.mark.parametrize("change", ["account", "wildcard", "canonical", "revision"])
 def test_agent_dispatch_rechecks_ownership_after_claim(
     settings: Settings, engine: Engine, fake_agent: FakeAgent, change: str

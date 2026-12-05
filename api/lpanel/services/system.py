@@ -302,21 +302,24 @@ def _rebuild_chunks(db: Session) -> list[dict[str, list[JsonValue]]]:
                 Site.domain,
                 Site.php_version,
                 Site.aliases,
+                Site.pointers,
                 Site.protected_paths,
                 Site.site_tools,
             )
             .join(Account, Site.account_id == Account.id)
             .order_by(Site.id)
         )
-        for user, domain, php, aliases, protected, rules in db.execute(sites).yield_per(
-            1000
-        ):
+        for user, domain, php, aliases, pointers, protected, rules in db.execute(
+            sites
+        ).yield_per(1000):
             entry: dict[str, JsonValue] = {
                 "user": user,
                 "domain": domain,
                 "php": php,
                 "aliases": [*aliases],
             }
+            if pointers:
+                entry["pointers"] = [*pointers]
             if protected:
                 entry["protected_paths"] = [*protected]
             if rules is not None:

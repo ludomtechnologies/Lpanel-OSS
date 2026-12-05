@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, computed_field
@@ -62,6 +62,7 @@ class ClientPlanLimits(BaseModel):
     disk_mb: int
     bandwidth_gb: int
     max_sites: int
+    max_domain_attachments: int
     max_databases: int
 
 
@@ -90,6 +91,7 @@ class SiteView(BaseModel):
     account_id: int
     domain: str
     aliases: list[str]
+    pointers: list[str]
     php_version: str
     ssl_enabled: bool
     pending_action: SiteAction | None
@@ -119,6 +121,7 @@ class SiteView(BaseModel):
             account_id=site.account_id,
             domain=site.domain,
             aliases=site.aliases,
+            pointers=site.pointers,
             php_version=site.php_version,
             ssl_enabled=site.ssl_enabled,
             pending_action=cast(SiteAction | None, site.pending_action),
@@ -156,6 +159,17 @@ class ClientSiteCreate(BaseModel):
 
     account_id: ReferenceId
     domain: str
+    parent_site_id: ReferenceId | None = None
+
+
+AttachmentDomain = Annotated[str, Field(min_length=1, max_length=253)]
+
+
+class ClientSiteDomains(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    aliases: list[AttachmentDomain] = Field(max_length=50)
+    pointers: list[AttachmentDomain] = Field(max_length=50)
 
 
 class ClientDatabaseCreate(BaseModel):
@@ -331,8 +345,46 @@ def create_site(
             ip=client_ip(request),
             owner_user_id=user.id,
             authorize_creation=lambda: require_license_active(request),
+            parent_site_id=data.parent_site_id,
         )
         return SiteView.from_site(site)
+
+
+@router.patch(
+    "/sites/{id}/domains",
+    responses={
+        402: {"model": LicenseRestrictionResponse},
+        403: {"description": "An administrator must approve each new domain."},
+        429: RATE_LIMITED,
+    },
+)
+def set_site_domains(
+    id: SiteId,
+    data: ClientSiteDomains,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> SiteView:
+    with site_errors(), client_budget_errors():
+        site = sites.set_aliases(
+            db,
+            agent,
+            id,
+            database_path=database_path,
+            settings=get_settings(request),
+            aliases=data.aliases,
+            pointers=data.pointers,
+            user_id=user.id,
+            ip=client_ip(request),
+            owner_user_id=user.id,
+            authorize_creation=lambda: require_license_active(request),
+        )
+        expires_at = db.scalar(
+            select(Certificate.expires_at).where(Certificate.site_id == id)
+        )
+        return SiteView.from_site(site, expires_at)
 
 
 @router.delete("/sites/{id}", status_code=204, responses={429: RATE_LIMITED})

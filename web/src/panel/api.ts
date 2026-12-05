@@ -128,6 +128,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async setSitePhp(id: number, body: ClientSchema['SitePhp'], signal: AbortSignal) {
       return responseData(await api.PATCH('/api/client/sites/{id}/php', { params: { path: { id } }, body, signal }))
     },
+    async setSiteDomains(id: number, body: ClientSchema['ClientSiteDomains'], signal: AbortSignal) {
+      return responseData(await api.PATCH('/api/client/sites/{id}/domains', { params: { path: { id } }, body, signal }))
+    },
     async installApp(id: number, body: ClientSchema['AppInstallRequest'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/appinstall', {
         params: { path: { id } }, body, cache: 'no-store', signal,

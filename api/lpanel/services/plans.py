@@ -108,6 +108,7 @@ class PlanSnapshot(PlanTerms):
 
 
 MailQuotaMb = Annotated[int, Field(ge=0, le=1_048_576)]
+DomainAttachmentLimit = Annotated[int, Field(ge=0, le=50)]
 
 
 class PlanCreate(BaseModel):
@@ -123,6 +124,7 @@ class PlanCreate(BaseModel):
     mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount
     max_sites: Amount
+    max_domain_attachments: DomainAttachmentLimit = 10
     max_databases: Amount
     max_cron_jobs: CronJobLimit = 5
     max_db_user_connections: DatabaseUserConnections = 20
@@ -146,6 +148,7 @@ class PlanUpdate(BaseModel):
     mail_quota_mb: MailQuotaMb | None = None
     bandwidth_gb: Amount | SkipJsonSchema[None] = None
     max_sites: Amount | SkipJsonSchema[None] = None
+    max_domain_attachments: DomainAttachmentLimit | SkipJsonSchema[None] = None
     max_databases: Amount | SkipJsonSchema[None] = None
     max_cron_jobs: CronJobLimit | SkipJsonSchema[None] = None
     max_db_user_connections: DatabaseUserConnections | SkipJsonSchema[None] = None

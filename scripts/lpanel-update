@@ -569,6 +569,7 @@ if [[ "$ROLE" == panel ]]; then
     managed_pending=1
   fi
   check_suspension_compatibility "$unpacked" || die "target release is incompatible with suspended sites"
+  check_domain_pointers_compatibility "$unpacked" || die "target release is incompatible with parked domains"
   check_site_protection_compatibility "$unpacked" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
   check_hosted_runtime_compatibility "$unpacked" || die "target release is incompatible with hosted runtimes"
   supports_update_license "$unpacked" || die "target release cannot verify the license at the release switch"

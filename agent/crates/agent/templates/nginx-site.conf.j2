@@ -156,3 +156,38 @@ server {
     }
 {% endblock %}
 }
+{% if pointers %}
+# lpanel-domain-pointers
+server {
+    listen 80;
+    listen [::]:80;
+{% if tls_dir %}
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    ssl_certificate {{ tls_dir }}/fullchain.pem;
+    ssl_certificate_key {{ tls_dir }}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+{% endif %}
+    server_name{% for pointer in pointers %} {{ pointer }}{% endfor %};
+    access_log {{ access_log }};
+    error_log {{ error_log }};
+    server_tokens off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/lpanel-acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+{% if suspended %}
+        default_type text/plain;
+        return 503 "This site is suspended.\n";
+{% elif tls_dir %}
+        return 301 https://{{ domain }}$request_uri;
+{% else %}
+        return 301 http://{{ domain }}$request_uri;
+{% endif %}
+    }
+}
+{% endif %}

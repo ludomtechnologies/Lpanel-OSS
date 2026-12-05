@@ -175,6 +175,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "is_public": False,
             "sort_order": 0,
             "max_cron_jobs": 5,
+            "max_domain_attachments": 10,
             "max_db_user_connections": 20,
             "mail_quota_mb": None,
             "laravel_limits": None,
@@ -191,6 +192,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
             "is_public": True,
             "sort_order": -1,
             "max_cron_jobs": 0,
+            "max_domain_attachments": 2,
             "mail_quota_mb": 2048,
         }
         response = browser.patch(path, headers=ADMIN, json={**changes, "revision": 0})
@@ -882,6 +884,9 @@ def test_plan_writes_reject_invalid_values_and_internal_fields(
         {"max_cron_jobs": -1},
         {"max_cron_jobs": 21},
         {"max_cron_jobs": True},
+        {"max_domain_attachments": -1},
+        {"max_domain_attachments": 51},
+        {"max_domain_attachments": True},
         {"features": [1]},
         {"is_public": None},
         {"laravel_limits": {"memory_mb": 512, "cpu_percent": 75}},

@@ -14,7 +14,7 @@ import { useSessionStore } from '../src/shared/session'
 import { renderer, TestNode } from './renderer'
 
 const origin = 'https://panel.example.test'
-const plan = { slug: 'starter', name: 'Starter', disk_mb: 512, bandwidth_gb: 10, max_sites: 2, max_databases: 1 }
+const plan = { slug: 'starter', name: 'Starter', disk_mb: 512, bandwidth_gb: 10, max_sites: 2, max_databases: 1, max_domain_attachments: 3 }
 const signupReview = {
   ...plan, currency: 'EUR', price_cents: 1200, period: 'yearly', primary_domain: 'my-site.example.test', confirm_only: false,
 }
@@ -84,6 +84,42 @@ function fillInput(input: TestNode, value: string) {
   input.value = value
   input.dispatchEvent(new Event('input'))
 }
+
+test('Sites creates a subdomain under the selected site and saves separate alias and parked domain lists', async () => {
+  const site = { id: 9, account_id: 7, domain: 'parent.test', aliases: ['alias.test'], pointers: ['parked.test'], php_version: '8.3', ssl_enabled: true, pending_action: null }
+  const { root, requests } = await mountPanel('/sites', (request) => {
+    switch (new URL(request.url).pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites/php-versions': return Response.json({ versions: ['8.3'], default_version: '8.3' })
+      case '/api/client/sites': return Response.json(request.method === 'POST' ? site : [site])
+      case '/api/client/sites/9/domains': return Response.json(site)
+      default: return new Response(null, { status: 404 })
+    }
+  })
+  await vi.waitFor(() => expect(root.content).toContain('parked.test'))
+  const form = root.findAll('form').find((node) => node.props.id === 'add-site')!
+  selectOption(form.findAll('select')[0]!, 'alice')
+  await nextTick()
+  selectOption(form.findAll('select')[1]!, 'parent.test')
+  await nextTick()
+  fillInput(form.findAll('input')[0]!, 'shop')
+  submit(form)
+  await vi.waitFor(() => expect(root.content).toContain('Site created.'))
+  const create = requests.find((request) => request.method === 'POST' && request.url.endsWith('/api/client/sites'))!
+  expect(await create.json()).toEqual({ account_id: 7, parent_site_id: 9, domain: 'shop.parent.test' })
+
+  root.button('Manage domain names').click()
+  await nextTick()
+  const editor = root.findAll('form').find((node) => node.content.includes('Save domain names'))!
+  expect(editor.content).toContain('2 of 3 aliases and parked domains')
+  const [aliases, pointers] = editor.findAll('textarea')
+  fillInput(aliases!, ' alias.test\nnew-alias.test\n')
+  fillInput(pointers!, ' new-parked.test ')
+  submit(editor)
+  await vi.waitFor(() => expect(root.content).toContain('Domain names updated.'))
+  const patch = requests.find((request) => request.method === 'PATCH' && request.url.endsWith('/api/client/sites/9/domains'))!
+  expect(await patch.json()).toEqual({ aliases: ['alias.test', 'new-alias.test'], pointers: ['new-parked.test'] })
+})
 
 test('a client can create and download a backup and queue a database restore', async () => {
   const archiveId = 'a'.repeat(32)
@@ -414,7 +450,7 @@ test('an SSL job remains linked and prevents another request after returning fro
     const path = new URL(request.url).pathname
     if (path === '/api/client/sites') {
       return Response.json([{
-        id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], php_version: '8.3',
+        id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], pointers: [], php_version: '8.3',
         ssl_enabled: status === 'ok', certificate_expires_at: null, ssl_pending: status === 'queued',
         ssl_job: status === 'idle' ? null : { id: jobId, pending: status === 'queued' },
       }])
@@ -449,11 +485,11 @@ test('admin SSL issuance disables the client action and preserves only the clien
   const { root, requests } = await mountPanel('/ssl', (request) => {
     expect(request.url).toBe(`${origin}/api/client/sites`)
     return Response.json([{
-      id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], php_version: '8.3',
+      id: 3, account_id: account.id, domain: 'hosted.example.test', aliases: [], pointers: [], php_version: '8.3',
       ssl_enabled: true, certificate_expires_at: null,
       ssl_issue_pending: adminPending, ssl_job: { id: '42', pending: false },
     }, {
-      id: 4, account_id: account.id, domain: 'second.example.test', aliases: [], php_version: '8.3',
+      id: 4, account_id: account.id, domain: 'second.example.test', aliases: [], pointers: [], php_version: '8.3',
       ssl_enabled: false, certificate_expires_at: null, ssl_issue_pending: adminPending, ssl_job: null,
     }])
   })
@@ -511,7 +547,7 @@ test('database creation only offers accounts with quota and protects the returne
 })
 
 test('a site PHP change is sent to the live account-wide operation', async () => {
-  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], ssl_enabled: false }
+  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], pointers: [], ssl_enabled: false }
   let phpVersion = '8.3'
   const { root, requests } = await mountPanel('/sites', (request) => {
     switch (new URL(request.url).pathname) {
@@ -543,7 +579,7 @@ test('a site PHP change is sent to the live account-wide operation', async () =>
 })
 
 test('sites display pending operations from the API', async () => {
-  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], php_version: '8.3' }
+  const site = { id: 3, account_id: account.id, domain: 'example.test', aliases: [], pointers: [], php_version: '8.3' }
   const { root } = await mountPanel('/sites', (request) => {
     switch (new URL(request.url).pathname) {
       case '/api/client/accounts': return Response.json([account])

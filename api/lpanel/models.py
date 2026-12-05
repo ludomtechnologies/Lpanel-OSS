@@ -18,7 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Mapper, mapped_column
 
-from lpanel.site_names import namespace_entries, pending_aliases
+from lpanel.site_names import namespace_entries, pending_names
 
 
 class Base(DeclarativeBase):
@@ -200,6 +200,7 @@ class Plan(Base):
     mail_quota_mb: Mapped[int | None]
     bandwidth_gb: Mapped[int]
     max_sites: Mapped[int]
+    max_domain_attachments: Mapped[int] = mapped_column(server_default="10")
     max_databases: Mapped[int]
     max_cron_jobs: Mapped[int] = mapped_column(server_default="5")
     max_db_user_connections: Mapped[int] = mapped_column(server_default="20")
@@ -328,6 +329,7 @@ class Site(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
     domain: Mapped[str] = mapped_column(unique=True)
     aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
+    pointers: Mapped[list[str]] = mapped_column(JSON, server_default="[]")
     php_version: Mapped[str]
     ssl_enabled: Mapped[bool] = mapped_column(server_default="0")
     protected_paths: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
@@ -456,7 +458,7 @@ def _insert_site_names(
         [
             {"site_id": site.id, "owner_user_id": owner_id, "kind": kind, "name": name}
             for kind, name in namespace_entries(
-                site.domain, site.aliases, site.pending_operation
+                site.domain, [*site.aliases, *site.pointers], site.pending_operation
             )
         ],
     )
@@ -471,11 +473,12 @@ def _update_site_names(
     if (
         attrs.domain.history.has_changes()
         or attrs.aliases.history.has_changes()
+        or attrs.pointers.history.has_changes()
         or attrs.account_id.history.has_changes()
         or (
             history.has_changes()
-            and pending_aliases(next(iter(history.deleted), None))
-            != pending_aliases(site.pending_operation)
+            and pending_names(next(iter(history.deleted), None))
+            != pending_names(site.pending_operation)
         )
     ):
         connection.execute(delete(SiteName).where(SiteName.site_id == site.id))

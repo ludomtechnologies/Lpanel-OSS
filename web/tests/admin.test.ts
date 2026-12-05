@@ -337,6 +337,7 @@ const starter: AdminSchema['AdminPlanView'] = {
   id: 1, name: 'Starter', slug: 'starter', sort_order: 0, price_cents: 500, currency: 'USD',
   period: 'monthly', created_at: '2026-12-01T10:00:00Z', description: '', features: [],
   disk_mb: 1024, mail_quota_mb: null, bandwidth_gb: 10, max_sites: 1, max_databases: 1,
+  max_domain_attachments: 10,
   max_db_user_connections: 20, max_cron_jobs: 5, is_public: true, laravel_limits: null, revision: 0,
 }
 
@@ -973,7 +974,7 @@ test('the admin site editor offers installed versions and marks the server defau
     switch (new URL(request.url).pathname) {
       case '/api/admin/system/info': return Response.json({ php_versions: ['8.3', '8.4', '8.5'], php_default: '8.4' })
       case '/api/admin/sites': return Response.json([
-        { id: 1, account_id: 2, domain: 'example.test', php_version: '8.3', aliases: [], ssl_enabled: false },
+        { id: 1, account_id: 2, domain: 'example.test', php_version: '8.3', aliases: [], pointers: [], ssl_enabled: false },
       ])
       default: throw new Error('Unexpected request')
     }
@@ -987,4 +988,42 @@ test('the admin site editor offers installed versions and marks the server defau
   root.button('Edit').click()
   await nextTick()
   expect(root.findAll('select')[0].options.map(({ content }) => content.trim())).toEqual(['8.3', '8.4 (default)', '8.5'])
+})
+
+test('the admin site editor can clear parked domains and retain aliases', async () => {
+  let site = { id: 1, account_id: 2, domain: 'example.test', php_version: '8.3', aliases: ['alias.test'], pointers: ['parked.test'], ssl_enabled: true }
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    switch (new URL(request.url).pathname) {
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'admin-token' })
+      case '/api/admin/system/info': return Response.json({ php_versions: ['8.3'], php_default: '8.3' })
+      case '/api/admin/sites': return Response.json([site])
+      case '/api/admin/sites/1/aliases':
+        expect(request.method).toBe('PATCH')
+        expect(request.headers.get('X-CSRF-Token')).toBe('admin-token')
+        expect(await request.json()).toEqual({ aliases: ['alias.test'], pointers: [] })
+        site = { ...site, pointers: [] }
+        return Response.json(site)
+      default: throw new Error('Unexpected request')
+    }
+  })
+  const app = renderer.createApp(SitesView)
+  app.provide(panelApiKey, createPanelApi('admin', origin)).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('parked.test'))
+  root.button('Edit').click()
+  await nextTick()
+  const form = root.findAll('form')[0]
+  const [aliases, pointers] = form.findAll('textarea')
+  expect(aliases.value).toBe('alias.test')
+  expect(pointers.value).toBe('parked.test')
+  pointers.value = ''
+  pointers.dispatchEvent(new Event('input'))
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit'))
+  await vi.waitFor(() => expect(root.content).not.toContain('parked.test'))
+  expect(root.content).toContain('alias.test')
+  expect(fetchMock.mock.calls.filter(([request]) => (request as Request).method === 'PATCH')).toHaveLength(1)
 })

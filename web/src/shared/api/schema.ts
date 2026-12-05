@@ -2274,6 +2274,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/sites/{id}/domains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Site Domains */
+        patch: operations["set_site_domains_api_client_sites__id__domains_patch"];
+        trace?: never;
+    };
     "/api/client/sites/{id}/php": {
         parameters: {
             query?: never;
@@ -2706,6 +2723,8 @@ export interface components {
             max_databases: number;
             /** Max Db User Connections */
             max_db_user_connections: number;
+            /** Max Domain Attachments */
+            max_domain_attachments: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -2783,6 +2802,8 @@ export interface components {
             pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
+            /** Pointers */
+            pointers: string[];
             /** Ssl Enabled */
             ssl_enabled: boolean;
         };
@@ -3129,6 +3150,8 @@ export interface components {
             disk_mb: number;
             /** Max Databases */
             max_databases: number;
+            /** Max Domain Attachments */
+            max_domain_attachments: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -3183,6 +3206,15 @@ export interface components {
             account_id: number;
             /** Domain */
             domain: string;
+            /** Parent Site Id */
+            parent_site_id?: number | null;
+        };
+        /** ClientSiteDomains */
+        ClientSiteDomains: {
+            /** Aliases */
+            aliases: string[];
+            /** Pointers */
+            pointers: string[];
         };
         /** ClientSslJob */
         ClientSslJob: {
@@ -4562,6 +4594,11 @@ export interface components {
              * @default 20
              */
             max_db_user_connections?: number;
+            /**
+             * Max Domain Attachments
+             * @default 10
+             */
+            max_domain_attachments?: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -4645,6 +4682,8 @@ export interface components {
             max_databases?: number;
             /** Max Db User Connections */
             max_db_user_connections?: number;
+            /** Max Domain Attachments */
+            max_domain_attachments?: number;
             /** Max Sites */
             max_sites?: number;
             /** Name */
@@ -5090,6 +5129,11 @@ export interface components {
         SiteAliases: {
             /** Aliases */
             aliases: string[];
+            /**
+             * Pointers
+             * @description Parked domains to retain. Defaults to retaining all.
+             */
+            pointers?: string[] | null;
         };
         /** SiteCreate */
         SiteCreate: {
@@ -5197,6 +5241,8 @@ export interface components {
             pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
+            /** Pointers */
+            pointers: string[];
             /** Ssl Enabled */
             ssl_enabled: boolean;
             /**
@@ -10104,6 +10150,64 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    set_site_domains_api_client_sites__id__domains_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientSiteDomains"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description An administrator must approve each new domain. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

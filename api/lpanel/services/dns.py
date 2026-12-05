@@ -23,7 +23,7 @@ from lpanel.db import write_transaction
 from lpanel.models import Account, DnsZone, Setting, Site
 from lpanel.services import client_budgets
 from lpanel.services.audit import audit
-from lpanel.site_names import domain_key, pending_aliases, proper_suffixes, stored_name
+from lpanel.site_names import domain_key, pending_names, proper_suffixes, stored_name
 
 logger = logging.getLogger(__name__)
 MAX_RECORDS = 100
@@ -214,7 +214,8 @@ def client_zones(db: Session, owner_id: int) -> list[DnsZoneSummary]:
 
 def is_hosted(site: Site, name: str) -> bool:
     return site.pending_action != "create" and any(
-        stored_name(value) == name for value in (site.domain, *site.aliases)
+        stored_name(value) == name
+        for value in (site.domain, *site.aliases, *site.pointers)
     )
 
 
@@ -407,6 +408,7 @@ class Host:
 class Authority:
     def __init__(self, db: Session, settings: Settings, servers: list[str]) -> None:
         self.hosts: dict[str, Host] = {}
+        self.pending_removals: set[str] = set()
         self.subtrees: dict[str, set[int]] = {}
         self.wildcards: dict[str, set[int]] = {}
         self.trailing_wildcards: set[int] = set()
@@ -427,9 +429,9 @@ class Authority:
         }
         rows = db.execute(select(Site, Account).join(Account).order_by(Site.id))
         for site, account in rows:
-            aliases = {stored_name(alias) for alias in site.aliases}
+            aliases = {stored_name(name) for name in (*site.aliases, *site.pointers)}
             pending = {
-                stored_name(alias) for alias in pending_aliases(site.pending_operation)
+                stored_name(name) for name in pending_names(site.pending_operation)
             }
             apex = stored_name(site.domain)
             for name in {apex, *aliases, *pending}:
@@ -437,7 +439,11 @@ class Authority:
             if site.pending_action in ("create", "delete") or account.deletion_pending:
                 continue
             if site.pending_action == "set_aliases":
-                aliases.intersection_update(pending)
+                if "pointers" not in (site.pending_operation or {}):
+                    pending.update(stored_name(name) for name in site.pointers)
+                # Keep the committed zones and their records until the edit is
+                # confirmed. Pause new publications for names being removed.
+                self.pending_removals.update(aliases - pending)
             for name in {apex, *aliases}:
                 try:
                     canonical = domain_key(name)
@@ -483,6 +489,9 @@ class Authority:
             zone.site_id, zone.account_id, zone.owner_user_id
         ) and self.may_authorize(zone.account_id, zone.domain)
 
+    def can_publish(self, zone: DnsZone) -> bool:
+        return zone.domain not in self.pending_removals and self.owns_zone(zone)
+
 
 class ZoneSet:
     """Independent zones cannot be nested in the absence of delegation."""
@@ -518,7 +527,7 @@ def reserved_zones(db: Session) -> ZoneSet:
 
 def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
     authority = Authority(db, settings, nameservers(settings))
-    if not authority.owns_zone(zone) or reserved_zones(db).overlaps(zone.domain):
+    if not authority.can_publish(zone) or reserved_zones(db).overlaps(zone.domain):
         raise ZoneConflict("This account cannot currently publish the DNS zone.")
 
 
@@ -638,7 +647,7 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             zone = db.get(DnsZone, domain)
             assert zone is not None
             if not retiring and (
-                not authority.owns_zone(zone) or reservations.overlaps(domain)
+                not authority.can_publish(zone) or reservations.overlaps(domain)
             ):
                 continue
             zone.boot_id = boot_id
@@ -677,7 +686,7 @@ def publish(
             if zone.retiring:
                 return True
             authority = Authority(db, settings, nameservers(settings))
-            return authority.owns_zone(zone) and not reserved_zones(db).overlaps(
+            return authority.can_publish(zone) and not reserved_zones(db).overlaps(
                 zone.domain
             )
 

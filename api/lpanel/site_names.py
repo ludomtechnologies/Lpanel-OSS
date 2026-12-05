@@ -76,13 +76,14 @@ def stored_name(value: str) -> str:
         return wildcard + ".".join(labels) + trailing
 
 
-def pending_aliases(pending: object) -> list[str]:
-    aliases = pending.get("aliases") if isinstance(pending, dict) else None
-    return (
-        [alias for alias in aliases if isinstance(alias, str)]
-        if isinstance(aliases, list)
-        else []
-    )
+def pending_names(pending: object) -> list[str]:
+    names: list[str] = []
+    if isinstance(pending, dict):
+        for key in ("aliases", "pointers"):
+            values = pending.get(key)
+            if isinstance(values, list):
+                names.extend(name for name in values if isinstance(name, str))
+    return names
 
 
 def proper_suffixes(name: str) -> Iterator[str]:
@@ -105,7 +106,7 @@ def namespace_entries(
 ) -> set[tuple[str, str]]:
     entries: set[tuple[str, str]] = set()
     names = {
-        stored_name(value) for value in (domain, *aliases, *pending_aliases(pending))
+        stored_name(value) for value in (domain, *aliases, *pending_names(pending))
     }
     for name in names:
         if name.startswith(("*.", ".")) or name.endswith(".*"):

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from idna import IDNAError
 from idna import encode as idna_encode
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
@@ -47,7 +47,14 @@ from lpanel.services import (
     mail,
 )
 from lpanel.services.audit import audit
-from lpanel.services.ssl import ISSUE_RESPONSE_TIMEOUT
+from lpanel.services.ssl import (
+    ISSUE_RESPONSE_TIMEOUT,
+    find_target,
+    finish_client_domain_order,
+    parse_timestamp,
+    record_outcome,
+    reserve_client_domain_order,
+)
 from lpanel.site_names import domain_key, proper_suffixes, stored_name, wildcard_keys
 
 _PHP_VERSION = re.compile(r"[0-9]+\.[0-9]+")
@@ -78,8 +85,10 @@ class _AgentSite(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     aliases: list[str]
+    pointers: list[str] = Field(default_factory=list)
     php: str
     request_id: str | None
+    expires_at: str | None = None
 
 
 class _SiteInspection(BaseModel):
@@ -262,6 +271,25 @@ def _check_names(
             raise SiteConflict(
                 "Domain or alias overlaps a different client's hosted name."
             )
+    if account_id is not None:
+        introduced = names.difference(map(stored_name, retained_names))
+        introduced_suffixes = {
+            suffix for name in introduced for suffix in proper_suffixes(name)
+        }
+        if (
+            db.scalar(
+                query.join(Site).where(
+                    SiteName.owner_user_id == owner_id,
+                    Site.account_id != account_id,
+                    _indexed_names("name", introduced_suffixes)
+                    | _indexed_names("descendant", introduced),
+                )
+            )
+            is not None
+        ):
+            raise SiteConflict(
+                "Domain or alias overlaps another account's hosted name."
+            )
     if dns.reserves_names(
         db,
         names,
@@ -416,6 +444,19 @@ def _record_operation(
     return previous, cutoff
 
 
+def _confirmed_rejection(error: AgentError) -> bool:
+    return error.before_dispatch or isinstance(
+        error,
+        (
+            AgentNotFoundError,
+            AgentConflictError,
+            AgentValidationError,
+            AgentConfigTestFailedError,
+            AgentCommandFailedError,
+        ),
+    )
+
+
 def _call(
     db: Session,
     agent: AgentClient,
@@ -439,16 +480,7 @@ def _call(
     except AgentError as error:
         if op == "site.delete" and isinstance(error, AgentNotFoundError):
             return {"deleted": True}
-        if error.before_dispatch or isinstance(
-            error,
-            (
-                AgentNotFoundError,
-                AgentConflictError,
-                AgentValidationError,
-                AgentConfigTestFailedError,
-                AgentCommandFailedError,
-            ),
-        ):
+        if _confirmed_rejection(error):
             # Restore any earlier unresolved intent when this attempt is
             # known to have made no changes. Failed rollback is an internal error.
             with write_transaction(db):
@@ -480,6 +512,7 @@ def create(
     owner_user_id: int | None = None,
     provision_plan_id: int | None = None,
     authorize_creation: Callable[[], None] | None = None,
+    parent_site_id: int | None = None,
 ) -> Site:
     domain = _domain(domain)
     aliases = [_domain(alias) for alias in aliases]
@@ -496,6 +529,18 @@ def create(
             with write_transaction(db):
                 account = accounts.get(db, account_id, owner_user_id=owner_user_id)
                 accounts.require_available(account)
+                if parent_site_id is not None:
+                    parent = db.scalar(
+                        select(Site).where(
+                            Site.id == parent_site_id, Site.account_id == account_id
+                        )
+                    )
+                    if parent is None or parent.pending_operation is not None:
+                        raise SiteNotFound("Parent site not found.")
+                    if not domain.endswith("." + stored_name(parent.domain)):
+                        raise SiteValidationError(
+                            "Use a subdomain of the selected site."
+                        )
                 retained = None
                 try:
                     if authorize_creation is not None:
@@ -723,7 +768,7 @@ def delete(
                 raise SiteConflict(
                     "Wait for the app installation to finish before deleting this site."
                 )
-            _require_dns_settled(db, (site.domain, *site.aliases))
+            _require_dns_settled(db, (site.domain, *site.aliases, *site.pointers))
             pending: dict[str, JsonValue] = {"action": "delete"}
             previous, cutoff = _record_operation(site, pending, agent)
             params: dict[str, JsonValue] = {
@@ -797,6 +842,9 @@ def set_aliases(
     aliases: list[str],
     user_id: int,
     ip: str,
+    pointers: list[str] | None = None,
+    owner_user_id: int | None = None,
+    authorize_creation: Callable[[], None] | None = None,
 ) -> Site:
     return _edit(
         db,
@@ -804,10 +852,39 @@ def set_aliases(
         site_id,
         database_path=database_path,
         value=[_domain(alias) for alias in aliases],
+        pointers=[_domain(pointer) for pointer in pointers]
+        if pointers is not None
+        else None,
         settings=settings,
         user_id=user_id,
         ip=ip,
+        owner_user_id=owner_user_id,
+        authorize_creation=authorize_creation,
     )
+
+
+def _check_attachment_limit(
+    db: Session, account: Account, site_id: int, new_site_count: int
+) -> None:
+    limit = db.scalar(
+        select(Plan.max_domain_attachments).where(Plan.id == account.plan_id)
+    )
+    other_count = db.scalar(
+        select(
+            func.coalesce(
+                func.sum(
+                    func.json_array_length(Site.aliases)
+                    + func.json_array_length(Site.pointers)
+                ),
+                0,
+            )
+        ).where(Site.account_id == account.id, Site.id != site_id)
+    )
+    assert limit is not None and other_count is not None
+    if other_count + new_site_count > limit:
+        raise SiteConflict(
+            "The plan's combined alias and parked domain limit has been reached."
+        )
 
 
 def _edit(
@@ -821,12 +898,18 @@ def _edit(
     ip: str,
     settings: Settings | None = None,
     owner_user_id: int | None = None,
+    pointers: list[str] | None = None,
+    authorize_creation: Callable[[], None] | None = None,
 ) -> Site:
     key = "php" if isinstance(value, str) else "aliases"
     action = f"set_{key}"
     op = f"site.{action}"
     agent_value: JsonValue = value if isinstance(value, str) else list(value)
+    changes: dict[str, JsonValue] = {key: agent_value}
+    if pointers is not None:
+        changes["pointers"] = list(pointers)
     target = f"site:{site_id}"
+    domain_order = None
     with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
@@ -834,29 +917,80 @@ def _edit(
             accounts.require_available(account)
             account_id = account.id
             _require_no_pending(db, account_id, site_id)
+            params: dict[str, JsonValue] = {
+                "user": account.username,
+                "domain": site.domain,
+                **changes,
+            }
             if isinstance(value, list):
                 assert settings is not None
+                desired_names = [
+                    *value,
+                    *(site.pointers if pointers is None else pointers),
+                ]
+                current_names = [*site.aliases, *site.pointers]
+                current_name_set = set(map(stored_name, current_names))
+                desired_name_set = set(desired_names)
+                current_pointers = set(map(stored_name, site.pointers))
+                desired_pointers = (
+                    current_pointers if pointers is None else set(pointers)
+                )
+                detach_only = (
+                    value == site.aliases and desired_pointers < current_pointers
+                )
                 _check_names(
                     db,
                     account.owner_user_id,
                     _domain(site.domain),
-                    value,
+                    desired_names,
                     settings,
                     account_id=account.id,
                     site_id=site_id,
-                    retained_names=(site.domain, *site.aliases),
+                    retained_names=(site.domain, *current_names),
                 )
                 _require_dns_settled(
-                    db, [name for name in site.aliases if name not in value]
+                    db,
+                    [
+                        name
+                        for name in current_names
+                        if stored_name(name) not in desired_names
+                    ],
                 )
+                if owner_user_id is not None:
+                    if account.status == "suspended":
+                        raise SiteConflict(
+                            "Reactivate the account before changing domain names."
+                        )
+                    added = desired_name_set - current_name_set
+                    if added:
+                        if authorize_creation is not None:
+                            authorize_creation()
+                        for name in sorted(added):
+                            _require_domain_assignment(db, account.id, name)
+                        _check_attachment_limit(
+                            db, account, site.id, len(desired_names)
+                        )
+                    client_budgets.reserve(db, account_id, "sites")
+                    if (
+                        site.ssl_enabled
+                        and desired_name_set != current_name_set
+                        and not detach_only
+                    ):
+                        domain_order = reserve_client_domain_order(
+                            db, user_id, site_id, ip
+                        )
+                    # The agent checks live TLS state and rejects edits that
+                    # require an order when reissuance is disabled.
+                    params["allow_reissue"] = domain_order is not None
+                elif desired_pointers - current_pointers:
+                    raise SiteValidationError(
+                        "The admin editor can only remove parked domains."
+                    )
+                elif detach_only:
+                    params["allow_reissue"] = False
             previous, cutoff = _record_operation(
-                site, {"action": action, key: agent_value}, agent
+                site, {"action": action, **changes}, agent
             )
-            params: dict[str, JsonValue] = {
-                "user": account.username,
-                "domain": site.domain,
-                key: agent_value,
-            }
             if owner_user_id is not None and isinstance(value, str):
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before changing PHP.")
@@ -871,12 +1005,35 @@ def _edit(
                 details=dict(params),
             )
 
-        result = _call(db, agent, op, params, site_id, previous=previous, cutoff=cutoff)
-        if not isinstance(result, dict) or result.get(key) != value:
+        settled = False
+        try:
+            result = _call(
+                db, agent, op, params, site_id, previous=previous, cutoff=cutoff
+            )
+            settled = True
+        except AgentError as error:
+            settled = _confirmed_rejection(error)
+            raise
+        finally:
+            if domain_order is not None and settled:
+                finish_client_domain_order(db, domain_order, user_id, ip)
+        if not isinstance(result, dict) or any(
+            result.get(k) != v for k, v in changes.items()
+        ):
             raise AgentProtocolError("Agent did not confirm the site change.")
+        expiry = (
+            parse_timestamp(result, "expires_at") if "expires_at" in result else None
+        )
         with write_transaction(db):
             site = get(db, site_id)
             _apply_edit(db, site, value)
+            if pointers is not None:
+                site.pointers = pointers
+            if (
+                expiry is not None
+                and (tls_target := find_target(db, site_id)) is not None
+            ):
+                record_outcome(db, tls_target, expiry, None)
             site.pending_operation = None
             audit(db, op, target, user_id=user_id, ip=ip, details=dict(params))
             return site
@@ -938,6 +1095,15 @@ def reconcile(
                     _apply_edit(db, site, observed.php)
                 elif action == "set_aliases":
                     _apply_edit(db, site, observed.aliases)
+                    site.pointers = observed.pointers
+                    if (
+                        observed.expires_at is not None
+                        and (tls_target := find_target(db, site_id)) is not None
+                    ):
+                        expiry = parse_timestamp(
+                            {"expires_at": observed.expires_at}, "expires_at"
+                        )
+                        record_outcome(db, tls_target, expiry, None)
             site.pending_operation = None
             return site
 
@@ -961,18 +1127,24 @@ def _observed_outcome(
             return action == "delete"
     else:
         before_matches = _matches_configuration(
-            observed, aliases=site.aliases, php=site.php_version
+            observed, aliases=site.aliases, pointers=site.pointers, php=site.php_version
         )
         if action == "create":
             if before_matches and observed.request_id == pending["request_id"]:
                 return True
         else:
             if action == "set_php" and _matches_configuration(
-                observed, aliases=site.aliases, php=pending["php"]
+                observed,
+                aliases=site.aliases,
+                pointers=site.pointers,
+                php=pending["php"],
             ):
                 return True
             if action == "set_aliases" and _matches_configuration(
-                observed, aliases=pending["aliases"], php=site.php_version
+                observed,
+                aliases=pending["aliases"],
+                pointers=pending.get("pointers", site.pointers),
+                php=site.php_version,
             ):
                 return True
             if before_matches and action in ("delete", "set_php", "set_aliases"):
@@ -983,20 +1155,24 @@ def _observed_outcome(
 
 
 def _matches_configuration(
-    observed: _AgentSite, *, aliases: object, php: object
+    observed: _AgentSite, *, aliases: object, pointers: object, php: object
 ) -> bool:
-    if (
-        observed.php != php
-        or not isinstance(aliases, list)
-        or len(aliases) != len(observed.aliases)
-    ):
+    return (
+        observed.php == php
+        and _names_match(aliases, observed.aliases)
+        and _names_match(pointers, observed.pointers)
+    )
+
+
+def _names_match(expected_names: object, observed: list[str]) -> bool:
+    if not isinstance(expected_names, list) or len(expected_names) != len(observed):
         return False
     try:
         # Legacy nginx names such as wildcards can also match literally.
         return all(
             isinstance(expected, str)
             and (expected == reported or domain_key(expected) == domain_key(reported))
-            for expected, reported in zip(aliases, observed.aliases, strict=True)
+            for expected, reported in zip(expected_names, observed, strict=True)
         )
     except (IDNAError, ValueError):
         return False
