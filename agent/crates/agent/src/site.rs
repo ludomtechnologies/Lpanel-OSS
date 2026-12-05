@@ -550,6 +550,7 @@ fn prepare_delete(
     hosting_tools::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     crate::appinstall::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
     crate::hosted_runtime::stage_site_removal(fs, &mut txn, user, domain, &mut paths)?;
+    crate::ftp::stage_removal(fs, &mut txn, user, Some(domain))?;
     txn.reload_for(nginx_command("reload"), paths)
         .map_err(fs_error)?;
     if let Some(pool) = pool.filter(|_| !shared_pool) {
@@ -845,6 +846,34 @@ impl Vhost {
                 .clone()
                 .any(|requested| hosted_names_overlap(name, requested))
         })
+    }
+}
+
+pub(crate) fn require_active_ftp_site(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let path = vhost_path(domain);
+    let unavailable = || ResponseError::new(ErrorCode::NotFound, "Hosted site is unavailable.");
+    let file = match fs.open_trusted_file(&path, 0o022) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(unavailable()),
+        Err(error) => return Err(fs_error(error)),
+    };
+    let vhost = read_vhost(file, path, Some(user))?;
+    if vhost.managed
+        && !vhost.suspended
+        && vhost.owner.as_deref() == Some(user)
+        && vhost.names.first().map(String::as_str) == Some(domain)
+    {
+        Ok(())
+    } else {
+        Err(unavailable())
     }
 }
 

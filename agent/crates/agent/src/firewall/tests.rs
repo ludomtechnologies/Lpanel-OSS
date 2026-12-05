@@ -83,7 +83,7 @@ fn rules_render_independent_ipv4_and_ipv6_lists_and_timed_preview() {
             expires_at: NOW,
         },
     ];
-    let rendered = rules::render(&state, NOW, Some(90));
+    let rendered = rules::render(&state, NOW, Some(90), false);
     let batch = rendered.batch;
     assert!(
         batch.starts_with("add table inet lpanel_firewall\ndelete table inet lpanel_firewall\n")
@@ -112,7 +112,7 @@ fn rules_render_independent_ipv4_and_ipv6_lists_and_timed_preview() {
             "tcp dport { 22, 25, 80, 110, 143, 443, 465, 587, 993, 995 } accept\n    drop"
         )
     );
-    assert!(batch.contains("chain confirmed {\n    accept\n  }"));
+    assert!(batch.contains("tcp dport @ftp_ports jump ftps_listener\n    accept\n  }"));
     assert!(!batch.contains("flush ruleset"));
 }
 
@@ -132,7 +132,7 @@ fn admin_exception_follows_denies_and_covers_only_panel_ports() {
             },
             ..State::default()
         };
-        let batch = rules::render(&state, NOW, None).batch;
+        let batch = rules::render(&state, NOW, None, false).batch;
         let chain = batch.split_once("chain confirmed {").unwrap().1;
         let family = if ip.is_ipv4() { "ip" } else { "ip6" };
         let suffix = if ip.is_ipv4() { 4 } else { 6 };
@@ -168,7 +168,7 @@ fn proxied_policy_protects_http_on_all_trusted_edges() {
         config,
         ..State::default()
     };
-    let batch = rules::render(&state, NOW, None).batch;
+    let batch = rules::render(&state, NOW, None, false).batch;
     let chain = batch.split("chain confirmed").nth(1).unwrap();
     assert!(batch.contains("elements = { 198.51.100.0/24 }"));
     let proxy = "ip saddr @confirmed_proxies4 tcp dport { 443 } accept";
@@ -211,10 +211,10 @@ async fn proxy_refresh_waits_for_nginx_and_replaces_both_address_families() {
     let mut refreshed = confirmed(old.clone());
     refreshed.config.cloudflare = true;
     refreshed.config.proxy_networks = vec!["203.0.113.0/24".into(), "2001:db8:2::/48".into()];
-    let applied = rules::render(&refreshed, NOW, None);
+    let applied = rules::render(&refreshed, NOW, None, false);
     let mut no_ranges = refreshed.clone();
     no_ranges.config.proxy_networks.clear();
-    let empty = rules::render(&no_ranges, NOW, None);
+    let empty = rules::render(&no_ranges, NOW, None, false);
     let runner = std::sync::Arc::new(FakeRunner::new(
         verified(&applied)
             .into_iter()
@@ -314,7 +314,7 @@ async fn removal_checks_that_the_managed_table_is_absent() {
     };
     persist(&fs, &state);
     for table in ["lpanel_firewall", "unrelated"] {
-        let restored = rules::render(&state, NOW, None);
+        let restored = rules::render(&state, NOW, None, false);
         let runner = FakeRunner::new(
             [
                 Ok(output(0, "", "")),
@@ -349,9 +349,9 @@ async fn watchdog_rolls_back_and_rejects_a_stale_confirmation() {
         ..State::default()
     };
     let runner = FakeRunner::new(
-        verified(&rules::render(&pending, NOW, Some(90)))
+        verified(&rules::render(&pending, NOW, Some(90), false))
             .into_iter()
-            .chain(verified(&rules::render(&restored, NOW + 90, None))),
+            .chain(verified(&rules::render(&restored, NOW + 90, None, false))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -403,7 +403,7 @@ async fn preview_only_port_is_filtered_on_cancel_and_lease_expiry() {
             ..Configuration::default()
         };
         pending.pending.as_mut().unwrap().config.policy.tcp_ports = [443, 8443].into();
-        let preview_rules = rules::render(&pending, NOW, Some(90));
+        let preview_rules = rules::render(&pending, NOW, Some(90), false);
         let preview_chain = preview_rules.batch.split("chain preview {").nth(1).unwrap();
         assert!(preview_chain.contains("tcp dport { 443, 8443 } accept"));
         let after_lease = preview_rules
@@ -420,7 +420,7 @@ async fn preview_only_port_is_filtered_on_cancel_and_lease_expiry() {
         assert!(input.contains("meta nfproto @preview_lease jump preview\n    jump confirmed"));
 
         let restored = confirmed(pending.clone());
-        let applied = rules::render(&restored, NOW, None);
+        let applied = rules::render(&restored, NOW, None, false);
         let runner = std::sync::Arc::new(FakeRunner::new(verified(&applied)));
         let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
         let tick = Instant::now();
@@ -479,7 +479,7 @@ async fn boot_installs_only_the_confirmed_policy_and_keeps_unexpired_bans() {
     journal.begin(&fs, &old, Status::Previewing).unwrap();
     let mut restored = confirmed(old);
     restored.bans.pop();
-    let rendered = rules::render(&restored, NOW + 4, None);
+    let rendered = rules::render(&restored, NOW + 4, None, false);
     let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
     restore_at_boot(&fs, &runner, NOW + 4).await.unwrap();
     let calls = runner.calls();
@@ -535,7 +535,7 @@ async fn startup_reports_failed_boot_restore_and_retries_the_highest_committed_g
     };
     let mut journal = persist(&fs, &state);
     journal.begin(&fs, &preview(), Status::Previewing).unwrap();
-    let rendered = rules::render(&state, NOW, None);
+    let rendered = rules::render(&state, NOW, None, false);
     let runner = std::sync::Arc::new(FakeRunner::new(
         [
             Ok(output(1, "", "table missing")),
@@ -586,7 +586,12 @@ async fn an_unverified_apply_restores_the_previous_rules() {
             Ok(output(0, "wrong generation", "")),
         ]
         .into_iter()
-        .chain(verified(&rules::render(&State::default(), NOW, None))),
+        .chain(verified(&rules::render(
+            &State::default(),
+            NOW,
+            None,
+            false,
+        ))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -638,7 +643,7 @@ async fn every_commit_write_failure_preserves_the_previous_generation_after_rest
             ..previous.clone()
         };
         let runner = FakeRunner::new(
-            verified(&rules::render(&candidate, NOW, None))
+            verified(&rules::render(&candidate, NOW, None, false))
                 .into_iter()
                 .chain([Ok(output(1, "", "could not validate during live rollback"))]),
         );
@@ -670,7 +675,7 @@ async fn every_commit_write_failure_preserves_the_previous_generation_after_rest
             [22, 443].into(),
             "{step:?}"
         );
-        let restored = rules::render(&previous, NOW, None);
+        let restored = rules::render(&previous, NOW, None, false);
         let runner = FakeRunner::new(verified(&restored));
         restore_at_boot(&restarted, &runner, NOW).await.unwrap();
         assert_eq!(
@@ -697,7 +702,7 @@ async fn boot_keeps_the_highest_committed_generation_over_stale_records() {
         b"stale",
     )
     .unwrap();
-    let rendered = rules::render(&state, NOW, None);
+    let rendered = rules::render(&state, NOW, None, false);
     let runner = FakeRunner::new(verified(&rendered).into_iter().take(2));
     restore_at_boot(&fs, &runner, NOW).await.unwrap();
     assert_eq!(
@@ -726,11 +731,11 @@ async fn confirmed_policy_bans_at_threshold_and_unban_resets_the_counter() {
         expires_at: NOW + BAN_SECONDS,
     });
     let runner = FakeRunner::new(
-        verified(&rules::render(&preview(), NOW, Some(90)))
+        verified(&rules::render(&preview(), NOW, Some(90), false))
             .into_iter()
-            .chain(verified(&rules::render(&confirmed, NOW, None)))
-            .chain(verified(&rules::render(&banned, NOW, None)))
-            .chain(verified(&rules::render(&confirmed, NOW, None))),
+            .chain(verified(&rules::render(&confirmed, NOW, None, false)))
+            .chain(verified(&rules::render(&banned, NOW, None, false)))
+            .chain(verified(&rules::render(&confirmed, NOW, None, false))),
     );
     let ops = ops(fs.clone(), runner);
     let mut fw = Firewall::default();
@@ -942,4 +947,175 @@ fn full_tracker_evicts_the_least_recently_seen_and_counts_dovecot_attempts() {
     assert!(tracker.record(failure, tick));
     assert!(tracker.record(event(refreshed, 2), tick));
     assert!(!tracker.record(event(oldest, 1), tick));
+}
+
+#[test]
+fn ftps_listener_rules_require_the_service_slice_and_limit_new_control_connections() {
+    let state = State {
+        config: Configuration {
+            policy: policy(),
+            ..Configuration::default()
+        },
+        ..preview()
+    };
+    let enabled = rules::render(&state, NOW, Some(90), true);
+    let closed = rules::render(&state, NOW, Some(90), false);
+    let jump = "tcp dport @ftp_ports jump ftps_listener";
+    for chain in ["preview", "confirmed"] {
+        let policy = enabled
+            .batch
+            .split_once(&format!("chain {chain} {{"))
+            .unwrap()
+            .1;
+        let policy = policy.split_once("  }\n").unwrap().0;
+        assert!(policy.find(&format!("@{chain}_deny4 drop")).unwrap() < policy.find(jump).unwrap());
+        assert!(policy.find("@bans4 drop").unwrap() < policy.find(jump).unwrap());
+        assert!(
+            policy.find(jump).unwrap() < policy.find(&format!("@{chain}_allow4 accept")).unwrap()
+        );
+    }
+    assert!(enabled.batch.contains("elements = { 21, 50000-50127 }"));
+    let listener = enabled
+        .batch
+        .split_once("chain ftps_listener {\n")
+        .unwrap()
+        .1;
+    let listener = listener.split_once("  }\n").unwrap().0;
+    let continuing = "ct state established ct mark & 0x40000000 != 0 accept";
+    assert!(listener.contains(continuing));
+    for line in listener
+        .lines()
+        .filter(|line| line.ends_with("accept") && line.trim() != continuing)
+    {
+        assert!(line.contains("ct state new tcp flags & (fin | syn | rst | ack) == syn"));
+        assert!(line.contains("socket cgroupv2 level 1 \"lpanelftp.slice\""));
+        assert!(line.ends_with("ct mark set ct mark | 0x40000000 accept"));
+    }
+    assert!(listener.contains("tcp dport 50000-50127 ct state new"));
+    assert!(listener.contains("add @ftps4 { ip saddr ct count 4 } ct mark set"));
+    assert!(
+        listener
+            .contains("add @ftps6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count 4 } ct mark set")
+    );
+    assert!(listener.contains("ip saddr & 255.0.0.0 ct count 4"));
+    assert!(
+        closed
+            .batch
+            .contains("chain ftps_listener {\n    drop comment \"Lpanel FTPS closed\"")
+    );
+    assert!(!closed.batch.contains("socket cgroupv2"));
+    assert_eq!(enabled.marker, closed.marker);
+}
+
+fn ftp_enabled_fixture(fs: &FsRoot) {
+    let enabled = Path::new("/var/lib/lpanel-agent/ftp/enabled");
+    fs.durable_private_directory(enabled.parent().unwrap())
+        .unwrap();
+    fs.write_atomic(enabled, b"1\n", 0o600, crate::site::agent_owner())
+        .unwrap();
+    std::fs::create_dir_all(fs.system_path("/run")).unwrap();
+    let reserved = fs.system_path("/proc/sys/net/ipv4/ip_local_reserved_ports");
+    std::fs::create_dir_all(reserved.parent().unwrap()).unwrap();
+    std::fs::write(reserved, "21,50000-50127\n").unwrap();
+}
+
+#[tokio::test]
+async fn boot_with_ftps_enabled_and_no_policy_restores_a_closed_listener_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    ftp_enabled_fixture(&fs);
+    assert!(load(&fs).is_none());
+    let runner = FakeRunner::new([Ok(output(0, "", "")), Ok(output(0, "", ""))]);
+    restore_at_boot(&fs, &runner, NOW).await.unwrap();
+    for call in runner.calls() {
+        let batch = std::str::from_utf8(call.stdin_bytes().unwrap()).unwrap();
+        assert!(batch.contains("tcp dport @ftp_ports jump ftps_listener"));
+        assert!(batch.contains("drop comment \"Lpanel FTPS closed\""));
+        assert!(!batch.contains("socket cgroupv2"));
+    }
+}
+
+#[tokio::test]
+async fn changing_ftps_rules_preserves_the_live_preview_and_connection_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    ftp_enabled_fixture(&fs);
+    let existing = output(0, rules::ftp_verdict_marker(false), "");
+    let runner = FakeRunner::new([
+        Ok(existing),
+        Ok(output(0, "", "")), // system.slice bind test
+        Ok(output(0, "", "")), // user.slice bind test
+        Ok(output(0, "", "")), // lpanel.slice bind test
+        Ok(output(0, "", "")), // dedicated FTP slice starts
+        Ok(output(0, "", "")), // validate
+        Ok(output(0, "", "")), // apply
+        Ok(output(0, rules::ftp_verdict_marker(true), "")),
+    ]);
+    refresh_ftp(&fs, &runner).await.unwrap();
+    assert!(ftp_ports_open(&fs).unwrap());
+    let calls = runner.calls();
+    for (call, slice) in calls[1..4]
+        .iter()
+        .zip(["system.slice", "user.slice", "lpanel.slice"])
+    {
+        assert_eq!(call.program, "/usr/bin/systemd-run");
+        assert!(call.args.iter().any(|value| value == slice));
+        assert_eq!(call.args.last().unwrap(), "ftp-check-tenant-bind");
+    }
+    assert_eq!(calls[4].args, ["start", "lpanelftp.slice"]);
+    let batch = std::str::from_utf8(calls[5].stdin_bytes().unwrap()).unwrap();
+    assert!(batch.starts_with("flush chain inet lpanel_firewall ftps_listener\n"));
+    assert!(!batch.contains("preview_lease"));
+    assert!(!batch.contains("flush set"));
+    assert_eq!(calls[6].stdin_bytes(), Some(batch.as_bytes()));
+
+    fs.remove_file(Path::new("/var/lib/lpanel-agent/ftp/enabled"))
+        .unwrap();
+    let runner = FakeRunner::new([
+        Ok(output(0, rules::ftp_verdict_marker(true), "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, rules::ftp_verdict_marker(false), "")),
+    ]);
+    refresh_ftp(&fs, &runner).await.unwrap();
+    assert!(!ftp_ports_open(&fs).unwrap());
+    let calls = runner.calls();
+    let batch = std::str::from_utf8(calls[1].stdin_bytes().unwrap()).unwrap();
+    assert_eq!(
+        batch,
+        "flush chain inet lpanel_firewall ftps_listener\nadd rule inet lpanel_firewall ftps_listener drop comment \"Lpanel FTPS closed\"\n"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_socket_matching_keeps_ports_closed_and_reports_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(dir.path()).unwrap();
+    ftp_enabled_fixture(&fs);
+    let runner = FakeRunner::new([
+        Ok(output(0, rules::ftp_verdict_marker(false), "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(1, "", "socket cgroupv2: Operation not supported")),
+        Ok(output(0, "", "")),
+        Ok(output(0, "", "")),
+        Ok(output(0, rules::ftp_verdict_marker(false), "")),
+    ]);
+    assert_eq!(
+        refresh_ftp(&fs, &runner).await.unwrap_err().to_string(),
+        FTP_FIREWALL_MESSAGE
+    );
+    assert!(!ftp_ports_open(&fs).unwrap());
+    assert_eq!(
+        ftps_firewall_issue(&fs).unwrap().message,
+        FTP_FIREWALL_MESSAGE
+    );
+    let calls = runner.calls();
+    for command in &calls[6..8] {
+        let batch = std::str::from_utf8(command.stdin_bytes().unwrap()).unwrap();
+        assert!(batch.contains("drop comment"));
+        assert!(!batch.contains("accept"));
+    }
 }

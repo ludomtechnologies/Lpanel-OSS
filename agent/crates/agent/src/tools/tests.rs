@@ -496,7 +496,8 @@ async fn wire_install_updates_only_verified_tools_and_reuses_existing_versions()
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|call| call.program == "/usr/bin/systemd-run"),
+                .any(|call| call.program == "/usr/bin/systemd-run"
+                    && call.args.iter().any(|arg| arg == "--slice=system.slice")),
             launches_installer,
         );
         assert_current(tools, "2.1.0");

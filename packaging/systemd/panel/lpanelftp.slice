@@ -1,0 +1,5 @@
+[Unit]
+Description=Lpanel FTPS listener sockets
+StopWhenUnneeded=no
+
+[Slice]

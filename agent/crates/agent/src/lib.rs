@@ -14,6 +14,11 @@ pub use database::{
 };
 pub mod files;
 mod firewall;
+mod ftp;
+pub use ftp::{
+    apply as apply_ftp, check as check_ftp, launch as launch_ftp, probe as probe_ftp,
+    reload as reload_ftp,
+};
 pub mod fs_root;
 mod guard;
 mod hosted_runtime;
@@ -87,6 +92,8 @@ pub async fn serve_with_recovery(
     let hosted = tokio::spawn(async move { hosted_runtime::restore(&hosted, None).await });
     let firewall = ops.clone();
     let firewall = tokio::spawn(async move { firewall::watch(&firewall).await });
+    let ftp = ops.clone();
+    let ftp = tokio::spawn(async move { ftp::restore(&ftp).await });
     let metrics = tokio::spawn(monitoring::sample(ops.fs.clone(), ops.metrics.clone()));
     let result = serve_with_context(
         allowed_uid,
@@ -100,6 +107,7 @@ pub async fn serve_with_recovery(
     schedules.abort();
     hosted.abort();
     firewall.abort();
+    ftp.abort();
     metrics.abort();
     result
 }
@@ -225,7 +233,10 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
-        "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
+        "php.install" | "php.remove" | "php.enable_source" | "ftp.configure" => {
+            php_versions::PACKAGE_TIMEOUT
+        }
+        "ftp.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request
                 .params
@@ -535,6 +546,8 @@ pub async fn restore_firewall(fs: &FsRoot) -> io::Result<()> {
     let _state_lock = fs.lock_agent_state()?;
     firewall::restore_at_boot(fs, &RealRunner, firewall::unix_time()).await
 }
+
+pub use ftp::ports::{check_tenant_bind, reserve_ftp_ports};
 
 pub async fn run_appinstall_cron(fs: FsRoot) -> io::Result<()> {
     appinstall::tick(fs)

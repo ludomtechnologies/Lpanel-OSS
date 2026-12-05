@@ -19,6 +19,8 @@ _OPERATION_TIMEOUTS = {
     "appinstall.update": 430.0,
     "appinstall.set_queue_worker": 180.0,
     "runtime.manage": 125.0,
+    "ftp.manage": 185.0,
+    "ftp.configure": 700.0,
     "account.suspend": 180.0,
     "account.unsuspend": 180.0,
     "account.delete": 180.0,

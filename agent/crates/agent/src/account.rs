@@ -426,7 +426,8 @@ impl AccountOperation<'_> {
             }
             txn.set_login_expiry(expiry);
         }
-        if update_expiry || config_changed {
+        let ftp_changed = state_changed && crate::ftp::stage_suspension(fs, &mut txn, self.user)?;
+        if update_expiry || config_changed || ftp_changed {
             self.apply(txn).await?;
         }
         self.ops.recovery.clear_suspension_error(self.user).await;
@@ -510,6 +511,7 @@ impl AccountOperation<'_> {
         let mut txn = ConfigTxn::new(fs.clone());
         crate::appinstall::stage_account_removal(fs, &mut txn, self.user)?;
         crate::cron::stage_removal(fs, &mut txn, self.user)?;
+        crate::ftp::stage_removal(fs, &mut txn, self.user, None)?;
         let mut dependencies = site_paths.clone();
         crate::site::hosting_tools::stage_account_removal(
             fs,

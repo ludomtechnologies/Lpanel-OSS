@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     process::Output,
     sync::{
-        Arc, Mutex as SyncMutex,
+        Arc, LazyLock, Mutex as SyncMutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, OwnedMutexGuard},
     task::{JoinError, spawn_blocking},
     time::{Instant, sleep, sleep_until, timeout_at},
 };
@@ -180,7 +180,7 @@ impl RecoveryHealth {
             .0
             .startup_suspensions_pending
             .store(true, Ordering::Relaxed);
-        let _lock = CONFIG_LOCK.lock().await;
+        let _lock = serialize_configuration(fs).await;
         loop {
             match prepare_configuration(fs, runner, &health).await {
                 Ok(_) => break,
@@ -208,7 +208,7 @@ impl RecoveryHealth {
         fs: &FsRoot,
         runner: &dyn CommandRunner,
     ) -> Result<(), ConfigError> {
-        // The caller holds CONFIG_LOCK. Most restarts use their own guard;
+        // The caller holds the configuration mutex. Most restarts use their own guard;
         // finish any outstanding startup work before taking that guard.
         if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
             prepare_configuration(fs, runner, self).await?;
@@ -223,7 +223,7 @@ impl RecoveryHealth {
             loop {
                 sleep(delay).await;
                 {
-                    let _lock = CONFIG_LOCK.lock().await;
+                    let _lock = serialize_configuration(fs).await;
                     let result = if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
                         prepare_configuration(fs, runner, self).await.map(drop)
                     } else {
@@ -253,9 +253,28 @@ pub struct ServiceRecoveryError {
     pub message: String,
 }
 
-// The agent can receive several requests concurrently. Keep each snapshot,
-// config test, reload and rollback isolated from other config transactions.
-pub(crate) static CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
+type ConfigurationLocks = HashMap<(u64, u64), Weak<Mutex<()>>>;
+
+pub(crate) async fn serialize_configuration(fs: &FsRoot) -> OwnedMutexGuard<()> {
+    // Reopened handles to the same root share a mutex. The journal-directory
+    // flock separately coordinates with activation and other processes.
+    static LOCKS: LazyLock<SyncMutex<ConfigurationLocks>> = LazyLock::new(SyncMutex::default);
+    let lock = {
+        let mut locks = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identity = fs.root_identity();
+        if let Some(lock) = locks.get(&identity).and_then(Weak::upgrade) {
+            lock
+        } else {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(identity, Arc::downgrade(&lock));
+            lock
+        }
+    };
+    lock.lock_owned().await
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -733,6 +752,7 @@ impl Journal {
                             || appinstall::is_install_manifest(file.path())
                             || file.path() == Path::new(crate::php_versions::DEFAULT_PATH)
                             || crate::cron::is_schedule_state(file.path())
+                            || crate::ftp::is_registry(file.path())
                     }
                     [destination, source] => {
                         is_disabled_php_switch(destination.path(), source.path())
@@ -1260,6 +1280,7 @@ pub struct ConfigTxn {
     site_docroot: Option<SiteDocroot>,
     staged_app: Option<StagedApp>,
     phpmyadmin: Option<PhpMyAdminActivation>,
+    ftp_publication: Option<PathBuf>,
     require_active_services: bool,
     require_active_nginx: bool,
     existing_php_pool: Option<String>,
@@ -1274,7 +1295,7 @@ pub struct ConfigTxn {
 }
 
 pub(crate) struct ConfigGuard {
-    _lock: tokio::sync::MutexGuard<'static, ()>,
+    _lock: OwnedMutexGuard<()>,
     activation_lock: Arc<nix::fcntl::Flock<std::fs::File>>,
 }
 
@@ -1285,7 +1306,7 @@ impl ConfigGuard {
         deadline: Instant,
         health: &RecoveryHealth,
     ) -> Result<Self, ConfigError> {
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, serialize_configuration(fs))
             .await
             .map_err(|_| ConfigError::TimedOut)?;
         check_deadline(deadline)?;
@@ -1312,6 +1333,7 @@ impl ConfigTxn {
             site_docroot: None,
             staged_app: None,
             phpmyadmin: None,
+            ftp_publication: None,
             require_active_services: false,
             require_active_nginx: false,
             existing_php_pool: None,
@@ -1334,6 +1356,10 @@ impl ConfigTxn {
 
     pub(crate) fn require_php_destination(&mut self, version: &str) {
         self.php_destinations.insert(version.to_owned());
+    }
+
+    pub(crate) fn require_ftp_publication(&mut self, root: PathBuf) {
+        self.ftp_publication = Some(root);
     }
 
     pub fn stage(
@@ -1584,7 +1610,7 @@ impl ConfigTxn {
         self.check_commands()?;
 
         // Expired or cancelled waiters must never acquire the lock and write later.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, serialize_configuration(&self.fs))
             .await
             .map_err(|_| ConfigError::TimedOut)?;
         check_deadline(deadline)?;
@@ -1610,6 +1636,7 @@ impl ConfigTxn {
                     if file.content.is_some()
                         && (appinstall::is_install_manifest(&file.path)
                             || crate::cron::is_schedule_state(&file.path)
+                            || crate::ftp::is_registry(&file.path)
                             || file.path == Path::new(crate::php_versions::DEFAULT_PATH))))
             || (self.tests.is_empty()
                 && self.reloads.is_empty()
@@ -1811,6 +1838,7 @@ impl ConfigTxn {
             site_docroot,
             staged_app,
             phpmyadmin,
+            ftp_publication,
             require_active_services,
             require_active_nginx,
             existing_php_pool,
@@ -2168,6 +2196,9 @@ impl ConfigTxn {
                 {
                     if let Some(domain) = crate::dns::reload_domain(&remaining) {
                         crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
+                    } else if crate::ftp::is_apply(&remaining) {
+                        check_deadline(deadline)?;
+                        run(&apply_runner, &remaining, "apply FTPS").await?;
                     } else {
                         run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
                     }
@@ -2179,6 +2210,18 @@ impl ConfigTxn {
                         verify_restart(runner, service, false, deadline).await?;
                     }
                 }
+            }
+            if let Some(root) = &ftp_publication {
+                // Recovery reapplies the restored registry without checking
+                // for the forward transaction's credential.
+                timeout_at(deadline, crate::ftp::verify_publication(&fs, runner, root))
+                    .await
+                    .map_err(|_| ConfigError::TimedOut)?
+                    .map_err(|source| ConfigError::File {
+                        action: "verify FTPS login publication",
+                        path: root.clone(),
+                        source,
+                    })?;
             }
             queue::apply(&fs, runner, &journal.queue_workers, deadline).await?;
             if let Some(app) = &staged_app {
@@ -3317,7 +3360,7 @@ fn finish_rollback(fs: &FsRoot, path: &Path, mut journal: Arc<Journal>) -> Resul
 /// Attempt recovery before binding the socket. Pending journals block writes
 /// through the configuration guard while health RPCs report recovery errors.
 pub async fn recover(fs: FsRoot, runner: Arc<dyn CommandRunner>) -> RecoveryReport {
-    let _lock = CONFIG_LOCK.lock().await;
+    let _lock = serialize_configuration(&fs).await;
     replay_configuration(&fs, runner.as_ref()).await.0
 }
 
@@ -3506,6 +3549,19 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(crate::php_versions::ftp_package::JOURNAL) {
+            if let Err(error) = crate::php_versions::ftp_package::recover(
+                fs,
+                runner,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await
+            {
+                record_service_error(report, "FTPS package transaction", error.message);
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
         if path == Path::new(mail::JOURNAL) {
             if let Err(error) = mail::recover_locked(fs, runner).await {
                 record_service_error(report, "mail publication", error.to_string());

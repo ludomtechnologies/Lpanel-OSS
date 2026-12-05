@@ -7,6 +7,7 @@ const icons = {
   home: LayoutDashboard,
   sites: Globe,
   files: Folder,
+  ftp: Folder,
   dns: Globe,
   apps: Boxes,
   databases: Database,

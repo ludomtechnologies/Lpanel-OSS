@@ -21,7 +21,7 @@ use tokio::{
 
 use crate::{
     account::{config_error, verify_rebuild_accounts},
-    config_txn::{CONFIG_LOCK, ConfigError, ConfigGuard, ConfigTxn},
+    config_txn::{ConfigError, ConfigGuard, ConfigTxn, serialize_configuration},
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{
@@ -93,7 +93,7 @@ pub(crate) async fn dispatch_with_env(
         .await;
     }
     let fs = ops.fs.clone();
-    let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+    let lock = timeout_at(deadline, serialize_configuration(&fs))
         .await
         .map_err(|_| timed_out())?;
     let result = timeout_at(

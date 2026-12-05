@@ -26,7 +26,7 @@ use crate::{
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     appinstall, backup,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError, serialize_configuration},
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
@@ -124,6 +124,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("appinstall.set_queue_worker", |ops, params, deadline| {
         Box::pin(appinstall::set_worker(ops, params, deadline))
+    }),
+    ("ftp.manage", |ops, params, deadline| {
+        Box::pin(crate::ftp::dispatch(ops, params, deadline, false))
+    }),
+    ("ftp.configure", |ops, params, deadline| {
+        Box::pin(crate::ftp::dispatch(ops, params, deadline, true))
     }),
     ("firewall.status", |ops, params, deadline| {
         Box::pin(firewall::dispatch(
@@ -617,6 +623,7 @@ impl Operations {
         .map_err(|error| ResponseError::new(ErrorCode::Internal, error.to_string()))?;
         let mut errors = self.recovery.report().await.service_errors;
         errors.extend(self.firewall_boot_issue.clone());
+        errors.extend(firewall::ftps_firewall_issue(&self.fs));
         let status = if errors.is_empty() { "ok" } else { "degraded" };
         info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)
@@ -691,7 +698,7 @@ impl Operations {
             None
         };
         // A manual restart must never load a config being staged or rolled back.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, serialize_configuration(&self.fs))
             .await
             .map_err(|_| timed_out())?;
         let unit = format!("{service}.service");

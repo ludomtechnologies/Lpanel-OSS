@@ -41,6 +41,7 @@ const BASE_PACKAGES: &[&str] = &[
     "fpm", "cli", "mysql", "curl", "gd", "mbstring", "xml", "zip", "intl", "bcmath",
 ];
 
+pub(crate) mod ftp_package;
 mod packages;
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 

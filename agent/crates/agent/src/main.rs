@@ -138,6 +138,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| io::Error::other(error.message))?;
             return Ok(());
         }
+        Some(action)
+            if matches!(
+                action.to_str(),
+                Some(
+                    "ftp-check" | "ftp-launch" | "ftp-probe" | "ftp-apply-logins" | "ftp-configure"
+                )
+            ) =>
+        {
+            let fs = lpanel_agent::fs_root::FsRoot::from_env()?;
+            match action.to_str() {
+                Some("ftp-check") => lpanel_agent::check_ftp(&fs).await?,
+                Some("ftp-launch") => lpanel_agent::launch_ftp(&fs).await?,
+                Some("ftp-probe") => lpanel_agent::probe_ftp(&fs).await?,
+                _ => {
+                    lpanel_agent::apply_ftp(
+                        &fs,
+                        &lpanel_agent::command::RealRunner,
+                        action == "ftp-configure",
+                    )
+                    .await?
+                }
+            }
+            return Ok(());
+        }
+        Some(action) if action == "ftp-reload" => {
+            let pid = env::args()
+                .nth(2)
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| io::Error::other("missing FTPS main process"))?;
+            lpanel_agent::reload_ftp(pid).await?;
+            return Ok(());
+        }
+        Some(action) if action == "ftp-reserve-ports" => {
+            return Ok(lpanel_agent::reserve_ftp_ports(
+                &lpanel_agent::fs_root::FsRoot::from_env()?,
+            )?);
+        }
+        Some(action) if action == "ftp-check-tenant-bind" => {
+            return Ok(lpanel_agent::check_tenant_bind()?);
+        }
         Some(action) if action == "cron-exec" => return Ok(lpanel_agent::launch_cron_job()?),
         Some(action) if matches!(action.to_str(), Some("run-hosted-app" | "check-hosted-app")) => {
             lpanel_agent::launch_hosted_app(action == "check-hosted-app")?;

@@ -790,3 +790,99 @@ fn install_key(name: &str, details: &str) -> Option<String> {
     let package = package_name(name);
     (valid_package_name(package) && valid_arch(arch)).then(|| format!("{package}:{arch}"))
 }
+
+/// Plan an optional distribution component without replacing any existing package.
+pub(super) async fn plan_additions(
+    host: &PhpHost<'_>,
+    before: &PackageState,
+    package: &str,
+    deadline: Instant,
+) -> Result<InstallPlan, ResponseError> {
+    let unavailable = || conflict("The optional component would modify existing packages.");
+    let mut requests = vec![package.to_owned()];
+    let plan = simulate(host, &install_args(&requests), deadline).await?;
+    let mut changes = BTreeMap::new();
+    for (action, name, details) in plan_actions(&plan) {
+        let key = install_key(name, details).ok_or_else(unavailable)?;
+        let version = install_version(details).ok_or_else(unavailable)?;
+        match action {
+            "Inst" if details.starts_with('(') && !before.packages.contains_key(&key) => {
+                if changes.insert(key, version.to_owned()).is_some() {
+                    return Err(unavailable());
+                }
+            }
+            "Conf"
+                if changes
+                    .get(&key)
+                    .is_some_and(|expected| expected == version) => {}
+            _ => return Err(unavailable()),
+        }
+    }
+    let version = changes
+        .iter()
+        .find_map(|(key, version)| (package_name(key) == package).then_some(version))
+        .ok_or_else(|| {
+            conflict("The optional component is unavailable or is already managed outside Lpanel.")
+        })?;
+    requests[0] = format!("{package}={version}");
+    Ok(InstallPlan {
+        requests,
+        changes,
+        archives: BTreeMap::new(),
+    })
+}
+
+#[cfg(test)]
+mod optional_component_tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+    use crate::command::test_support::FakeRunner;
+
+    #[tokio::test]
+    async fn optional_component_plan_pins_the_candidate_and_rejects_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsRoot::new(dir.path()).unwrap();
+        let result = |plan: &str| {
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: plan.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        let runner = FakeRunner::new([
+            result(
+                "Inst pure-ftpd-common (1.0.50 Debian [all])\nInst pure-ftpd (1.0.50 Debian [amd64])\nConf pure-ftpd-common (1.0.50 Debian [all])\nConf pure-ftpd (1.0.50 Debian [amd64])\n",
+            ),
+            result(
+                "Inst libexisting [1] (2 Debian [amd64])\nInst pure-ftpd (1.0.50 Debian [amd64])\n",
+            ),
+        ]);
+        let host = PhpHost {
+            fs: &fs,
+            runner: &runner,
+        };
+        let mut before = PackageState {
+            packages: BTreeMap::new(),
+            automatic: BTreeSet::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let plan = plan_additions(&host, &before, "pure-ftpd", deadline)
+            .await
+            .unwrap();
+        assert_eq!(plan.requests, ["pure-ftpd=1.0.50"]);
+        assert_eq!(plan.changes.len(), 2);
+        before.packages.insert(
+            "libexisting:amd64".to_owned(),
+            Package {
+                version: "1".into(),
+                status: "ii ".into(),
+            },
+        );
+        assert!(
+            plan_additions(&host, &before, "pure-ftpd", deadline)
+                .await
+                .is_err()
+        );
+    }
+}

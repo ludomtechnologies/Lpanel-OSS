@@ -76,6 +76,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async saveSettings(body: AdminSchema['SiteSettingsInput'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/settings', { body, signal }))
     },
+    async ftpSettings(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/ftp', { signal }))
+    },
+    async setFtpEnabled(enabled: boolean, signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/tools/ftp', { body: { enabled }, signal }))
+    },
     async redisSettings(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/runtime/redis', { signal }))
     },

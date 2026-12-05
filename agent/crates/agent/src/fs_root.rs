@@ -212,6 +212,10 @@ impl FsRoot {
         })
     }
 
+    pub(crate) fn root_identity(&self) -> (u64, u64) {
+        self.root_identity
+    }
+
     #[cfg(test)]
     pub(crate) fn on_transaction_write(
         &self,

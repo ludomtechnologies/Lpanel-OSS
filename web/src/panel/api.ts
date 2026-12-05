@@ -51,6 +51,18 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async sitePhpVersions(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites/php-versions', { signal }))
     },
+    async ftpLogins(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/ftp', { params: { path: { id } }, signal }))
+    },
+    async createFtpLogin(id: number, body: ClientSchema['FtpCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/accounts/{id}/ftp', { params: { path: { id } }, body, signal }))
+    },
+    async updateFtpLogin(id: number, name: string, body: ClientSchema['FtpInput'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/accounts/{id}/ftp/{name}', { params: { path: { id, name } }, body, signal }))
+    },
+    async deleteFtpLogin(id: number, name: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/accounts/{id}/ftp/{name}', { params: { path: { id, name } }, signal }))
+    },
     async cronJobs(id: number, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, signal }))
     },

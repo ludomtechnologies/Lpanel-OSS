@@ -276,6 +276,11 @@ printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/systemctl.calls"
 guard="$ACTIVATION_TEST_ROOT/systemd/lpanel-api.service.d/50-lpanel-db-rollback.conf"
 loaded_guard="$ACTIVATION_TEST_ROOT/api-loaded-guard"
 case "$*" in
+  'show --property=MemoryAccounting --value -- '*'.slice') printf 'yes\n' ;;
+  'set-property --runtime -- '*'.slice MemoryAccounting=yes')
+    slice="$4"
+    grep -Fxq 'SocketBindDeny=tcp:21' "$ACTIVATION_TEST_ROOT/systemd/$slice.d/50-lpanel-ftp-bind.conf"
+    grep -Fxq 'SocketBindDeny=tcp:50000-50127' "$ACTIVATION_TEST_ROOT/systemd/$slice.d/50-lpanel-ftp-bind.conf" ;;
   'show --property=TimeoutStopUSec,KillMode,SendSIGKILL,FinalKillSignal -- php'*-fpm.service)
     unit="${!#}"
     if [[ -f "$ACTIVATION_TEST_ROOT/refuse-php-stop-policy" ]]; then
@@ -1220,6 +1225,8 @@ rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
 # A late backup failure must restore the installed unit files, enablement and
 # activity even if an introduced timer was activated before the check failed.
 new_units="$new/packaging/systemd/panel"
+cp "$ROOT/packaging/ftp-bind-policy.conf" "$new/packaging/"
+cp "$ROOT/packaging/systemd/panel/"{lpanel-ftp-reserve-ports.service,lpanelftp.slice} "$new_units/"
 cp "$ROOT/packaging/systemd/panel/lpanel-renew.timer" "$new_units/lpanel-added.timer"
 cp "$ROOT/packaging/systemd/panel/lpanel-renew.service" "$new_units/lpanel-added.service"
 printf '# previously installed unit\n' >>"$test_root/systemd/lpanel-api.service"
@@ -1241,6 +1248,12 @@ for scenario in restored stuck; do
   cmp "$test_root/prior-api-unit" "$test_root/systemd/lpanel-api.service"
   [[ -f "$test_root/enabled-runtime/lpanel-api.service" && ! -e "$test_root/enabled/lpanel-api.service" ]]
   [[ -f "$test_root/active/lpanel-api.service" ]]
+  for slice in system.slice user.slice lpanel.slice; do
+    grep -Fxq "set-property --runtime -- $slice MemoryAccounting=yes" "$test_root/systemctl.calls"
+    [[ ! -e "$test_root/systemd/$slice.d/50-lpanel-ftp-bind.conf" ]]
+  done
+  grep -Fxq 'start lpanel-ftp-reserve-ports.service' "$test_root/systemctl.calls"
+  [[ ! -e "$test_root/systemd/lpanelftp.slice" && ! -e "$test_root/systemd/lpanel-ftp-reserve-ports.service" ]]
   grep -Fxq 'stop -- lpanel-added.timer' "$test_root/systemctl.calls"
   grep -Fxq 'disable --runtime --no-reload -- lpanel-added.timer' "$test_root/systemctl.calls"
   if grep -Fxq 'enable --now lpanel-added.timer' "$test_root/systemctl.calls"; then
@@ -1258,6 +1271,7 @@ for scenario in restored stuck; do
     [[ -f "$test_root/active/lpanel-added.timer" && ! -e "$activation_result" ]]
   fi
 done
+rm "$new/packaging/ftp-bind-policy.conf" "$new_units/"{lpanel-ftp-reserve-ports.service,lpanelftp.slice}
 rm "$test_root/stuck-timer" "$test_root/active/lpanel-added.timer" "$new_units/"lpanel-added.{timer,service}
 
 touch "$test_root/fail-final-link-sync"
