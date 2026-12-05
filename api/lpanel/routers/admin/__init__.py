@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from lpanel.models import AuditLog, Job, User
-from lpanel.routers import dns, files, guard
+from lpanel.routers import dns, files, guard, resellers
 from lpanel.routers.admin import (
     accounts,
     apps,
@@ -43,6 +43,7 @@ router.include_router(databases.router)
 router.include_router(firewall.router)
 router.include_router(orders.router)
 router.include_router(plans.router)
+router.include_router(resellers.admin_router)
 router.include_router(sites.router)
 router.include_router(system.router)
 router.include_router(license.router)
@@ -60,6 +61,7 @@ router.include_router(mail_router)
 class ClientView(UserView):
     status: Literal["active", "disabled"]
     created_at: datetime
+    reseller_id: int | None
 
 
 class AuditEntry(BaseModel):

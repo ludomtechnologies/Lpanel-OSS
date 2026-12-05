@@ -2,7 +2,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from alembic import command
 from alembic.config import Config
@@ -165,9 +165,34 @@ def _normalize_legacy_migration_revision(connection: Connection) -> None:
         )
 
 
+@contextmanager
+def migration_transaction(engine: Engine) -> Iterator[Connection]:
+    with engine.connect() as connection:
+        # Alembic batch migrations replace tables. SQLite would cascade deletes
+        # from a dropped table into live child rows, even with deferred checks.
+        # Set the pragma before BEGIN on this short-lived migration connection.
+        raw_connection = cast(
+            sqlite3.Connection, connection.connection.driver_connection
+        )
+        raw_connection.execute("PRAGMA foreign_keys = OFF").close()
+        try:
+            connection.execution_options(sqlite_begin_immediate=True)
+            with connection.begin():
+                yield connection
+                if (
+                    connection.exec_driver_sql("PRAGMA foreign_key_check").first()
+                    is not None
+                ):
+                    raise CommandError(
+                        "Database migration failed foreign key validation."
+                    )
+        finally:
+            raw_connection.execute("PRAGMA foreign_keys = ON").close()
+
+
 def migrate(db_url: str) -> None:
     engine = create_db_engine(db_url, mode="rwc")
-    with engine.begin() as connection:
+    with migration_transaction(engine) as connection:
         _normalize_legacy_migration_revision(connection)
         config = migration_config()
         config.attributes["connection"] = connection

@@ -29,7 +29,7 @@ async function mountSites(password: string | null) {
     const request = input as Request
     requests.push(request)
     switch (new URL(request.url).pathname) {
-      case '/api/client/me':
+      case '/api/auth/me':
         return Response.json({ role: 'client', email: 'alice@example.test' })
       case '/api/client/accounts':
         return Response.json([{ id: 1, username: 'alice', status: 'active', plan: { max_sites: 1 }, site_count: 1 }])
@@ -94,7 +94,7 @@ test('the client can recover the password from the installation job details', as
     const request = input as Request
     requests.push(request)
     switch (new URL(request.url).pathname) {
-      case '/api/client/me': return Response.json({ role: 'client' })
+      case '/api/auth/me': return Response.json({ role: 'client' })
       case '/api/client/jobs/42': return Response.json({ ...job('ok'), app_install_password_available: true })
       case '/api/auth/csrf': return Response.json({ csrf_token: 'client-token' })
       case '/api/client/jobs/42/appinstall/password': return Response.json({ password })

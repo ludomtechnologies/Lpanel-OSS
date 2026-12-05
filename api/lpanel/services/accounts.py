@@ -272,16 +272,14 @@ def create(
                 raise AccountConflict(
                     "Retry account creation with the original owner and plan."
                 )
-            if (
-                db.scalar(
-                    select(User.id).where(
-                        User.id == owner_user_id, User.role == "client"
-                    )
-                )
-                is None
-            ):
+            owner = db.get(User, owner_user_id)
+            if owner is None or owner.role != "client":
                 raise AccountValidationError(
                     "Account owner must be an existing client."
+                )
+            if owner.reseller_id is not None and owner.email_verified_at is None:
+                raise AccountValidationError(
+                    "The client must accept their invitation before provisioning."
                 )
             if (
                 db.scalar(select(Account.id).where(Account.username == username))
@@ -291,6 +289,13 @@ def create(
 
             if pending is None or job is not None:
                 plan = _get_plan(db, plan_id)
+                if (
+                    plan.reseller_id is not None
+                    and plan.reseller_id != owner.reseller_id
+                ):
+                    raise AccountValidationError(
+                        "This plan belongs to a different reseller."
+                    )
                 disk_mb = plan.disk_mb
                 if job is not None and plan.max_sites < 1:
                     raise AccountConflict("The plan must allow at least one site.")
@@ -390,6 +395,13 @@ def update(
             account = get(db, account_id)
             require_available(account)
             plan = _get_plan(db, plan_id)
+            owner = db.get(User, account.owner_user_id)
+            if plan.reseller_id is not None and (
+                owner is None or plan.reseller_id != owner.reseller_id
+            ):
+                raise AccountValidationError(
+                    "This plan belongs to a different reseller."
+                )
             previous_plan_id = account.plan_id
             previous_plan = _get_plan(db, previous_plan_id)
             account.plan_id = plan.id

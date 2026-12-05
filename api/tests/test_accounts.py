@@ -14,7 +14,7 @@ from starlette.types import Message, Scope
 
 from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
-from lpanel.db import create_db_engine, migrate, migration_config
+from lpanel.db import create_db_engine, migrate, migration_config, migration_transaction
 from lpanel.main import create_app
 from lpanel.middleware import ACCOUNT_BODY_LIMIT
 from lpanel.models import (
@@ -425,7 +425,7 @@ def test_migration_reserves_existing_account_ids_for_stale_delete_requests(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:
     old_id = 17
-    with engine.begin() as connection:
+    with migration_transaction(engine) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0004")
@@ -771,7 +771,7 @@ def test_account_create_retry_preserves_owner_and_quota(
         )
 
     if legacy_intent:
-        with engine.begin() as connection:
+        with migration_transaction(engine) as connection:
             config = migration_config()
             config.attributes["connection"] = connection
             command.downgrade(config, "0008")

@@ -5,7 +5,7 @@ import type { components, paths } from './schema'
 
 type Schemas = components['schemas']
 export type PanelUser = Schemas['UserView']
-export type PanelRole = PanelUser['role']
+export type PanelRole = Exclude<PanelUser['role'], 'reseller'>
 export type LoginData = Schemas['LoginRequest']
 export type Job = Schemas['JobView'] | Schemas['ClientJobView']
 type JobId = paths['/api/admin/jobs/{id}']['get']['parameters']['path']['id']
@@ -66,7 +66,7 @@ export function createPanelApi(role: PanelRole, origin = window.location.origin)
     role,
     client: api,
     async currentUser(signal?: AbortSignal) {
-      return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/client/me', { signal }))
+      return responseData(await api.GET(role === 'admin' ? '/api/admin/me' : '/api/auth/me', { signal }))
     },
     async login(body: LoginData) {
       return responseData(await api.POST('/api/auth/login', { body })).user

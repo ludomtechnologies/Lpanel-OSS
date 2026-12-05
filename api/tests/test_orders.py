@@ -22,7 +22,12 @@ from typer.testing import CliRunner
 from lpanel import cli
 from lpanel.agent import AgentClient, AgentConnectionError
 from lpanel.config import Settings
-from lpanel.db import migrate, migration_config, write_transaction
+from lpanel.db import (
+    migrate,
+    migration_config,
+    migration_transaction,
+    write_transaction,
+)
 from lpanel.license import service as license_service
 from lpanel.main import create_app
 from lpanel.models import (
@@ -1200,7 +1205,7 @@ def test_migration_discards_unverified_reservations_and_preserves_verified_histo
                 signup_details={"order_id": order_id},
             )
         )
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0015")
@@ -1301,7 +1306,7 @@ def test_migration_preserves_legacy_order_when_plan_is_deleted(
 ) -> None:
     app, _, admin = panel
     order_id = seed_legacy_order(app, verified=True)
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0016")
@@ -1321,7 +1326,7 @@ def test_migration_preserves_legacy_order_when_plan_is_deleted(
     stale = admin.post(f"{ORDERS}/{order_id}/reject", json={"revision": 7})
     assert stale.status_code == 409 and "review it again" in stale.text
 
-    with app.state.db.begin() as connection:
+    with migration_transaction(app.state.db) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         with pytest.raises(RuntimeError, match="orders reference deleted plans"):

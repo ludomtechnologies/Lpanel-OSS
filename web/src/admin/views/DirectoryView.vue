@@ -16,13 +16,13 @@ const pages = ref<(string | undefined)[]>([undefined])
 const beforeId = computed(() => pages.value.at(-1))
 
 const directories = {
-  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Email', 'Verified', 'Status', 'Joined'] },
+  clients: { title: 'Clients', description: 'Review client registrations and verification status.', columns: ['Name', 'Client ID', 'Reseller ID', 'Email', 'Verified', 'Status', 'Joined'] },
   accounts: { title: 'Accounts', description: 'Review hosting accounts, their plans, and disk quotas.', columns: ['Username', 'Client ID', 'Plan ID', 'Status', 'Database usage', 'File usage', 'Disk quota', 'Quota status', 'Last verified'] },
   'audit-log': { title: 'Audit log', description: 'Review changes recorded across the panel.', columns: ['Action', 'Target', 'User ID', 'IP address', 'Time'] },
   jobs: { title: 'Jobs', description: 'Track the progress and outcome of background work.', columns: ['Job', 'Kind', 'Status', 'Created', 'Finished'] },
 }
 const directory = computed(() => directories[props.section])
-const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'User ID', 'Job', 'IP address', 'Target'])
+const monoColumns = new Set(['Username', 'Client ID', 'Plan ID', 'Reseller ID', 'User ID', 'Job', 'IP address', 'Target'])
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const databaseStatus = {
   unknown: 'Awaiting complete check',
@@ -47,7 +47,7 @@ const { data, pending, error, refresh } = useResource(async (signal) => {
         next: page.next_before_id,
         rows: page.items.map((item) => ({
           id: item.id,
-          cells: [item.name, item.email, formatDate(item.email_verified_at), item.status, formatDate(item.created_at)],
+          cells: [item.name, item.id, item.reseller_id, item.email, formatDate(item.email_verified_at), item.status, formatDate(item.created_at)],
         })),
       }
     }

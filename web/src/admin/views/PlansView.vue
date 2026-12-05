@@ -231,7 +231,7 @@ function saveOrder() {
           <label class="field">Service CPU (%)<input v-model.number="editing.form.runtime_limits.cpu_percent" type="number" min="1" max="6400" required></label>
           <label class="field">Maximum service tasks<input v-model.number="editing.form.runtime_limits.tasks_max" type="number" min="1" max="4096" required></label>
         </div>
-        <label class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
+        <label v-if="editing.original?.reseller_id == null" class="actions"><input v-model="editing.form.is_public" type="checkbox">Publish on the landing page</label>
         <div class="actions form-actions">
           <button class="primary" type="submit">Save plan</button>
           <button type="button" @click="editing = null">Cancel</button>
@@ -273,7 +273,11 @@ function saveOrder() {
                 <button type="button" :disabled="locked || index === plans.length - 1" :aria-label="`Move ${plan.name} down`" @click="move(index, index + 1)">↓</button>
               </div>
             </td>
-            <th role="rowheader" scope="row">{{ plan.name }} <small>{{ plan.slug }}</small></th>
+            <th role="rowheader" scope="row">
+              {{ plan.name }}
+              <small v-if="plan.reseller_id != null">Plan #{{ plan.id }} · Reseller #{{ plan.reseller_id }}</small>
+              <small v-else>{{ plan.slug }}</small>
+            </th>
             <td role="cell" data-label="Price">{{ plan.currency }} {{ (plan.price_cents / 100).toFixed(2) }} / {{ plan.period === 'monthly' ? 'month' : 'year' }}</td>
             <td role="cell" data-label="Visibility"><Badge :tone="plan.is_public ? 'success' : undefined">{{ plan.is_public ? 'Published' : 'Private' }}</Badge></td>
             <td role="cell" data-label="Actions">

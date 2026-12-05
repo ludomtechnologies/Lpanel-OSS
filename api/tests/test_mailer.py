@@ -153,6 +153,19 @@ def test_authentication_mail_has_priority_over_signup_and_order_mail(
 ) -> None:
     queue_order(settings)
     with Session(db.create_db_engine(settings.db_url)) as session, session.begin():
+        for number in range(mailer.INVITATION_QUEUE_LIMIT):
+            auth.queue_token_message(
+                session,
+                settings,
+                f"invite-{number}@example.test",
+                settings.panel_domain,
+                "verify",
+                {
+                    "invitation": True,
+                    "reseller_invitation": False,
+                    "reseller_name": "Hosting Co",
+                },
+            )
         for address, purpose, context in [
             ("signup@example.test", "verify", {"signup": True}),
             ("reset@example.test", "reset", {}),
@@ -167,10 +180,12 @@ def test_authentication_mail_has_priority_over_signup_and_order_mail(
         "verify@example.test",
         "client@example.test",
         "signup@example.test",
+        "invite-0@example.test",
     ):
         assert process(settings, tmp_path / "mail.lock")
         _, _, message = smtp.attempts.get(timeout=1)
         assert message["To"] == expected
+    assert "client managed by Hosting Co" in message.get_body(("plain",)).get_content()
 
 
 @pytest.mark.parametrize(
@@ -684,7 +699,7 @@ def test_interrupted_delivery_is_recovered_only_after_releasing_lock(
 def test_migrated_outbox_rows_are_immediately_eligible(
     settings: Settings, smtp: FakeSMTP, tmp_path: Path
 ) -> None:
-    with db.create_db_engine(settings.db_url, mode="rwc").begin() as connection:
+    with db.migration_transaction(db.create_db_engine(settings.db_url)) as connection:
         config = db.migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0003")

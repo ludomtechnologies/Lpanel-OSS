@@ -1,5 +1,8 @@
 Hello{% if name %} {{ name }}{% endif %},
 
+{% if invitation|default(false) %}You have been invited to join Lpanel as a {% if reseller_invitation %}reseller{% else %}client managed by {{ reseller_name }}{% endif %}.
+
+{% endif %}
 {% if primary_domain|default(false) %}Domain: {{ primary_domain }}
 {% if plan_name|default(false) %}Plan: {{ plan_name }}
 {% endif %}

@@ -1,4 +1,4 @@
-import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, KeyRound, LayoutDashboard, Mail, Settings2, ShieldCheck, UserRound } from '@lucide/vue'
+import { ArrowUpCircle, Boxes, Clock, Database, Folder, Globe, KeyRound, LayoutDashboard, Mail, Package, Settings2, ShieldCheck, UserRound, Users } from '@lucide/vue'
 
 import type { Command, NavigationGroup } from '../shared/navigation'
 import { clientRoutes } from './routes'
@@ -40,3 +40,11 @@ export const actions: Command[] = [
   { label: 'Manage site certificates', to: { name: 'ssl' }, icon: ShieldCheck, action: true },
   { label: 'Change password', to: { name: 'profile', hash: '#change-password' }, icon: UserRound, action: true },
 ]
+
+export const resellerGroups: NavigationGroup[] = [{
+  label: 'Workspace',
+  items: [
+    { label: 'Clients', to: { name: 'reseller-clients' }, icon: Users },
+    { label: 'Plans', to: { name: 'reseller-plans' }, icon: Package },
+  ],
+}]

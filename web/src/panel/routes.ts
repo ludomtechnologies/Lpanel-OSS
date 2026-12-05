@@ -52,5 +52,7 @@ const clientAuthRoutes = [
 
 export const clientPanelRoutes: RouteRecordRaw[] = [
   ...clientRoutes, ...clientAuthRoutes,
+  { path: '/reseller/clients', name: 'reseller-clients', meta: { reseller: true, label: 'Clients' }, component: () => import('./views/ResellerClientsView.vue') },
+  { path: '/reseller/plans', name: 'reseller-plans', meta: { reseller: true, label: 'Plans' }, component: () => import('./views/ResellerPlansView.vue') },
   { path: '/sites/uptime', name: 'site-uptime', component: () => import('./views/UptimeView.vue'), meta: { label: 'Site uptime' } },
 ]

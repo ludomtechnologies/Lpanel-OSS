@@ -97,6 +97,16 @@ class User(Base):
             "role != 'admin' OR username IS NOT NULL", name="admin_username"
         ),
         CheckConstraint("role != 'client' OR email IS NOT NULL", name="client_email"),
+        CheckConstraint(
+            "role != 'reseller' OR email IS NOT NULL", name="reseller_email"
+        ),
+        CheckConstraint(
+            "reseller_id IS NULL OR role = 'client'", name="reseller_client"
+        ),
+        CheckConstraint(
+            "reseller_disabled = 0 OR (reseller_id IS NOT NULL AND status = 'disabled')",
+            name="reseller_client_disable",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -104,11 +114,15 @@ class User(Base):
     email: Mapped[str | None] = mapped_column(unique=True)
     password_hash: Mapped[str]
     role: Mapped[str] = mapped_column(
-        Enum("admin", "client", name="user_role", create_constraint=True)
+        Enum("admin", "client", "reseller", name="user_role", create_constraint=True)
     )
     name: Mapped[str]
     email_verified_at: Mapped[datetime | None]
     totp_secret: Mapped[str | None]
+    reseller_id: Mapped[int | None] = mapped_column(
+        ForeignKey("resellers.user_id", name="fk_users_reseller"), index=True
+    )
+    reseller_disabled: Mapped[bool] = mapped_column(server_default="0")
     status: Mapped[str] = mapped_column(
         Enum("active", "disabled", name="user_status", create_constraint=True),
         server_default="active",
@@ -116,6 +130,38 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.current_timestamp()
     )
+
+
+class Reseller(Base):
+    __tablename__ = "resellers"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    can_manage_clients: Mapped[bool]
+    can_manage_plans: Mapped[bool]
+    max_clients: Mapped[int]
+    max_plans: Mapped[int]
+    disk_mb: Mapped[int]
+    bandwidth_gb: Mapped[int]
+    max_sites: Mapped[int]
+    max_databases: Mapped[int]
+    revision: Mapped[int] = mapped_column(server_default="1")
+
+
+class AccountInvitation(Base):
+    __tablename__ = "account_invitations"
+    __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invited_by: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    email: Mapped[str]
+    name: Mapped[str]
+    reseller_privileges: Mapped[dict[str, int | bool] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
+    token_hash: Mapped[str] = mapped_column(unique=True)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
 
 
 class Session(Base):
@@ -205,9 +251,17 @@ class PhpMyAdminUpdate(Base):
 
 class Plan(Base):
     __tablename__ = "plans"
-    __table_args__ = ({"sqlite_autoincrement": True},)
+    __table_args__ = (
+        CheckConstraint(
+            "reseller_id IS NULL OR is_public = 0", name="private_reseller_plan"
+        ),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    reseller_id: Mapped[int | None] = mapped_column(
+        ForeignKey("resellers.user_id"), index=True
+    )
     slug: Mapped[str] = mapped_column(unique=True)
     name: Mapped[str]
     description: Mapped[str]

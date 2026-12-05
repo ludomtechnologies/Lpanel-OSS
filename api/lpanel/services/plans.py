@@ -4,6 +4,7 @@ from hashlib import sha256
 from hmac import digest
 from pathlib import Path
 from re import fullmatch
+from secrets import token_hex
 from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated, Literal
 
@@ -24,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from lpanel.agent import AgentClient
 from lpanel.models import Account, Order, Plan
-from lpanel.services import accounts, hosted_config
+from lpanel.services import accounts, hosted_config, resellers
 from lpanel.services.audit import audit
 
 PlanPeriod = Literal["monthly", "yearly"]
@@ -168,6 +169,18 @@ class PlanUpdate(BaseModel):
         return value
 
 
+class ResellerPlanFields(resellers.PlanCapacity):
+    name: resellers.Name
+    description: Annotated[PlanText, Field(max_length=4096)] = ""
+    price_cents: Amount
+    currency: Currency
+    period: PlanPeriod
+
+
+class ResellerPlanUpdate(ResellerPlanFields):
+    revision: Amount
+
+
 class PlanConflict(Exception):
     pass
 
@@ -186,10 +199,14 @@ class PlanReorder(BaseModel):
     ids: list[PlanOrderId]
 
 
-def list_plans(db: Session, *, public_only: bool = False) -> Sequence[Plan]:
+def list_plans(
+    db: Session, *, public_only: bool = False, reseller_id: int | None = None
+) -> Sequence[Plan]:
     query = select(Plan).order_by(Plan.sort_order, Plan.id)
     if public_only:
-        query = query.where(Plan.is_public.is_(True))
+        query = query.where(Plan.is_public.is_(True), Plan.reseller_id.is_(None))
+    if reseller_id is not None:
+        query = query.where(Plan.reseller_id == reseller_id)
     return db.scalars(query).all()
 
 
@@ -200,7 +217,11 @@ def order_revision(plans: Sequence[Plan]) -> str:
 
 
 def find_public_plan(db: Session, slug: str) -> Plan | None:
-    return db.scalar(select(Plan).where(Plan.slug == slug, Plan.is_public.is_(True)))
+    return db.scalar(
+        select(Plan).where(
+            Plan.slug == slug, Plan.is_public.is_(True), Plan.reseller_id.is_(None)
+        )
+    )
 
 
 @contextmanager
@@ -221,10 +242,24 @@ def _write_plan(db: Session) -> Iterator[None]:
 
 
 def create_plan(
-    db: Session, data: PlanCreate, user_id: int | None, ip: str | None
+    db: Session,
+    data: PlanCreate | ResellerPlanFields,
+    user_id: int | None,
+    ip: str | None,
 ) -> Plan:
-    plan = Plan(**data.model_dump())
     with _write_plan(db):
+        if isinstance(data, PlanCreate):
+            plan = Plan(**data.model_dump())
+        else:
+            assert user_id is not None
+            allocation = resellers.require_management(db, user_id, "plans")
+            if resellers.plan_count(db, user_id) >= allocation.max_plans:
+                raise resellers.ResellerConflict(
+                    "The reseller's plan allocation is full."
+                )
+            fields = PlanCreate(slug=f"reseller-{token_hex(16)}", **data.model_dump())
+            plan = Plan(reseller_id=user_id, **fields.model_dump())
+            resellers.require_plan_capacity(plan, allocation)
         db.add(plan)
         db.flush()
         audit(db, "plan.create", f"plan:{plan.id}", user_id=user_id, ip=ip)
@@ -234,7 +269,7 @@ def create_plan(
 def update_plan(
     db: Session,
     plan_id: int,
-    data: PlanUpdate,
+    data: PlanUpdate | ResellerPlanUpdate,
     user_id: int,
     ip: str,
     *,
@@ -242,16 +277,22 @@ def update_plan(
     database_path: Path,
 ) -> Plan | None:
     changes = data.model_dump(exclude_unset=True, exclude={"revision"})
-    update_limits = data.max_db_user_connections is not None
+    delegated = isinstance(data, ResellerPlanUpdate)
+    update_limits = (
+        isinstance(data, PlanUpdate) and data.max_db_user_connections is not None
+    )
     with (
         hosted_config.lock(db, database_path, rebuild=True)
-        if update_limits or data.max_cron_jobs is not None
+        if update_limits
+        or (isinstance(data, PlanUpdate) and data.max_cron_jobs is not None)
         else nullcontext()
     ):
         with _write_plan(db):
             plan = db.get(Plan, plan_id, populate_existing=True)
-            if plan is None:
+            if plan is None or (delegated and plan.reseller_id != user_id):
                 return None
+            if delegated:
+                resellers.require_management(db, user_id, "plans")
             if data.revision != plan.revision:
                 raise PlanConflict(
                     "This plan changed. Cancel this edit and refresh the plan."
@@ -261,6 +302,12 @@ def update_plan(
             plan.revision += 1
             for field, value in changes.items():
                 setattr(plan, field, value)
+            if plan.reseller_id is not None:
+                if plan.is_public:
+                    raise PlanConflict("Reseller plans are private.")
+                resellers.require_plan_capacity(
+                    plan, resellers.allocation(db, plan.reseller_id)
+                )
             audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
         if update_limits:
             accounts.apply_database_connection_limits(
@@ -295,11 +342,15 @@ def reorder_plans(
     return ordered
 
 
-def delete_plan(db: Session, plan_id: int, user_id: int, ip: str) -> bool:
+def delete_plan(
+    db: Session, plan_id: int, user_id: int, ip: str, *, delegated: bool = False
+) -> bool:
     with _write_plan(db):
         plan = db.get(Plan, plan_id)
-        if plan is None:
+        if plan is None or (delegated and plan.reseller_id != user_id):
             return False
+        if delegated:
+            resellers.require_management(db, user_id, "plans")
         # Legacy pending rows may predate explicit confirmation. Preserve their
         # history without granting an unfinished signup a hold on the plan.
         live_order = db.scalar(

@@ -18,7 +18,7 @@ afterEach(() => vi.restoreAllMocks())
 
 const panels = [
   { role: 'admin', root: Admin, login: AdminLogin, title: 'Administrator sign-in', routes: adminRoutes, sections: adminSections },
-  { role: 'client', root: Panel, login: ClientLogin, title: 'Client sign-in', routes: clientPanelRoutes, sections: clientRoutes },
+  { role: 'client', root: Panel, login: ClientLogin, title: 'Panel sign-in', routes: clientPanelRoutes, sections: clientRoutes },
 ] as const
 
 test.each(panels)('$role protects deep links and renders its own login', async ({ role, root, login, title, routes }) => {
@@ -34,7 +34,7 @@ test.each(panels)('$role protects deep links and renders its own login', async (
 
   await router.push('/jobs/42')
   const request = fetchMock.mock.calls[0][0] as Request
-  expect(request.url).toBe(`${origin}/api/${role}/me`)
+  expect(request.url).toBe(`${origin}/api/${role === 'admin' ? 'admin' : 'auth'}/me`)
   expect(fetchMock).toHaveBeenCalledTimes(1)
   expect(router.currentRoute.value.name).toBe('login')
   expect(router.currentRoute.value.query.next).toBe('/jobs/42')
@@ -65,6 +65,32 @@ test('the route guard requires the expected role from the server', async () => {
   await router.push('/')
   expect(router.currentRoute.value.name).toBe('home')
   expect(session.user?.role).toBe('admin')
+})
+
+test('the client panel routes reseller sessions to their workspace and hides it from client sessions', async () => {
+  let role = 'reseller'
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ id: 7, role, name: 'Partner' }))
+  const app = createSSRApp(Panel)
+  const pinia = createPinia()
+  const api = createPanelApi('client', 'https://panel.example.test')
+  const session = useSessionStore(pinia)
+  const router = createPanelRouter(createMemoryHistory(), ClientLogin, api, session, clientPanelRoutes)
+  app.provide(panelApiKey, api).use(pinia).use(router)
+
+  await router.push('/sites')
+  expect(router.currentRoute.value.name).toBe('reseller-clients')
+  await router.push('/reseller/plans')
+  expect(router.currentRoute.value.name).toBe('reseller-plans')
+  const resellerHtml = await renderToString(app)
+  expect(resellerHtml).toContain('Reseller panel')
+  expect(resellerHtml).toContain('href="/reseller/clients"')
+  expect(resellerHtml).not.toContain('href="/sites"')
+
+  role = 'client'
+  await router.push('/reseller/clients')
+  expect(router.currentRoute.value.name).toBe('home')
+  expect(session.user?.role).toBe('client')
+  expect(await renderToString(app)).not.toContain('href="/reseller/plans"')
 })
 
 test.each(panels)('every $role section resolves through the guarded history router', async ({ role, root, login, routes, sections }) => {

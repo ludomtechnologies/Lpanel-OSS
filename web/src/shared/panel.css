@@ -11,6 +11,8 @@ h2 { font-size: var(--text-xl); letter-spacing: -.02em; }
 h3 { font-size: var(--text-lg); letter-spacing: -.012em; }
 h3 + p { margin-top: var(--space-2); }
 small { font-size: var(--text-sm); }
+.reseller-layout { display: grid; gap: var(--space-4); }
+.reseller-layout form { margin-top: var(--space-4); }
 code, kbd, .mono { font-family: var(--mono); }
 code { color: var(--accent-text); overflow-wrap: anywhere; }
 kbd {

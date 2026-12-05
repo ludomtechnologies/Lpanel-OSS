@@ -10,6 +10,7 @@ const icons = {
   home: LayoutDashboard,
   monitoring: Activity,
   clients: Users,
+  resellers: Users,
   orders: ClipboardList,
   plans: Package,
   accounts: Server,
@@ -43,7 +44,7 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
+  group('Workspace', ['home', 'clients', 'resellers', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Commerce', ['orders', 'plans', 'license']),
   group('Operations', ['servers', 'guard', 'monitoring', 'tools', 'firewall', 'updates', 'settings', 'api-keys', 'audit-log', 'jobs']),
 ]

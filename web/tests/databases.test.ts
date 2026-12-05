@@ -23,7 +23,7 @@ test.each(['admin', 'client'] as const)('the %s database list disables controls 
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const request = input as Request
     const path = new URL(request.url).pathname
-    if (path === `/api/${role}/me`) return Response.json({ role })
+    if (path === `/api/${role === 'admin' ? 'admin' : 'auth'}/me`) return Response.json({ role })
     if (path === `/api/${role}/accounts`) return Response.json([])
     if (path === `/api/${role}/databases`) {
       return Response.json([{ id: 42, account_id: 1, account_username: 'alice',

@@ -34,7 +34,9 @@ from lpanel.services import appinstall as appinstall_service
 from lpanel.services import auth
 from lpanel.services.jobs import find_job
 
-router = APIRouter(prefix="/api/client", tags=["client"])
+router = APIRouter(
+    prefix="/api/client", tags=["client"], dependencies=[Depends(require_client)]
+)
 router.include_router(resources.router)
 router.include_router(dns.client_router)
 router.include_router(orders.router)

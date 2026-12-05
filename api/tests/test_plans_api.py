@@ -171,6 +171,7 @@ def test_admin_plan_crud_and_audit(panel: tuple[FastAPI, TestClient]) -> None:
         assert plan == {
             **PLAN_FIELDS,
             "id": plan["id"],
+            "reseller_id": None,
             "created_at": plan["created_at"],
             "is_public": False,
             "sort_order": 0,
@@ -1099,19 +1100,13 @@ def test_plan_migration_preserves_references_and_reserves_audited_ids(
 
     old_features = ["Managed TLS", "Café ☕\ud800", r"Literal \ud800"]
     with Session(engine) as db, db.begin():
-        db.add_all(
-            [
-                User(
-                    id=1,
-                    role="client",
-                    email="client@example.test",
-                    password_hash="unused",
-                    name="Client",
-                ),
-                AuditLog(action="plan.delete", target="plan:5", details={}),
-            ]
+        db.execute(
+            text(
+                "INSERT INTO users (id, role, email, password_hash, name) "
+                "VALUES (1, 'client', 'client@example.test', 'unused', 'Client')"
+            )
         )
-        db.flush()
+        db.add(AuditLog(action="plan.delete", target="plan:5", details={}))
         db.execute(
             text("""
                 INSERT INTO plans (

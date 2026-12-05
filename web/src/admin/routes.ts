@@ -4,6 +4,7 @@ export const adminSections = [
   { path: '/', name: 'home', meta: { label: 'Dashboard' }, component: () => import('./views/DashboardView.vue') },
   { path: '/monitoring', name: 'monitoring', meta: { label: 'Monitoring' }, component: () => import('./views/MonitoringView.vue') },
   { path: '/clients', name: 'clients', meta: { label: 'Clients' }, props: { section: 'clients' }, component: () => import('./views/DirectoryView.vue') },
+  { path: '/resellers', name: 'resellers', meta: { label: 'Resellers' }, component: () => import('./views/ResellersView.vue') },
   { path: '/orders', name: 'orders', meta: { label: 'Orders' }, component: () => import('./views/OrdersView.vue') },
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },
   { path: '/accounts', name: 'accounts', meta: { label: 'Accounts' }, props: { section: 'accounts' }, component: () => import('./views/DirectoryView.vue') },

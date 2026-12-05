@@ -16,7 +16,17 @@ from lpanel.services import api_keys
 from lpanel.services.api_key_scopes import PERMISSIONS, Access, Area
 from lpanel.services.auth import Role
 
-router = APIRouter(prefix="/api/auth/api-keys", tags=["api-keys"])
+
+def require_key_owner(current: Authenticated) -> None:
+    if current[1].role == "reseller":
+        raise HTTPException(403, "API keys are unavailable for resellers.")
+
+
+router = APIRouter(
+    prefix="/api/auth/api-keys",
+    tags=["api-keys"],
+    dependencies=[Depends(require_key_owner)],
+)
 AuthHost = Annotated[Role, Depends(require_auth_host)]
 KeyId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
 

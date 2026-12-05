@@ -199,6 +199,8 @@ def _eligible_upgrade(
 ) -> bool:
     return (
         plan.is_public
+        and plan.reseller_id is None
+        and current.reseller_id is None
         and plan.id != current.id
         and plan.disk_mb == provisioned_disk_mb
         and plan.disk_mb >= current.disk_mb
@@ -419,7 +421,7 @@ def request_replacement(
 def _signup_eligible(db: Session, user: User | None, order: Order | None) -> bool:
     if user is None:
         return True
-    if user.role != "client" or user.status != "active":
+    if user.role != "client" or user.reseller_id is not None or user.status != "active":
         return False
     if order is not None:
         return order.status == "rejected" or (
@@ -525,7 +527,7 @@ def confirm_signup(
             user.name = pending.name
             user.email_verified_at = now
             db.flush()
-            auth.invalidate_client_credentials(db, user.id, now)
+            auth.invalidate_user_credentials(db, user.id, now)
             auth.clear_login_attempts(db, user)
             auth.record_auth_action(db, "auth.verify", user.id, ip)
         assert user is not None

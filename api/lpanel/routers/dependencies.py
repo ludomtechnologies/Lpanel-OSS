@@ -116,7 +116,9 @@ def resolve_session(request: Request, db: Db) -> tuple[LoginSession, User] | Non
     if "authorization" in request.headers:
         return None
     role = require_auth_host(request)
-    current = find_session(db, role, request.cookies.get(SESSION_COOKIE))
+    current = find_session(
+        db, role, request.cookies.get(SESSION_COOKIE), include_reseller=True
+    )
     if current is None:
         raise HTTPException(401, "Authentication required.")
     if request.method not in READ_METHODS:
@@ -134,6 +136,12 @@ def require_session(current: BrowserAuth) -> tuple[LoginSession, User]:
 
 
 Authenticated = Annotated[tuple[LoginSession, User], Depends(require_session)]
+
+
+def require_reseller(current: Authenticated) -> User:
+    if current[1].role != "reseller":
+        raise HTTPException(403, "Reseller access required.")
+    return current[1]
 
 
 def panel_route_template(request: Request, role: Role) -> str:

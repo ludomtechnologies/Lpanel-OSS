@@ -12,7 +12,7 @@ from test_sites import ADMIN_HEADERS, CLIENT_HEADERS, SITES, browser
 
 from lpanel.agent import AgentClient, AgentConflictError
 from lpanel.config import Settings
-from lpanel.db import migrate, migration_config
+from lpanel.db import migrate, migration_config, migration_transaction
 from lpanel.middleware import API_BODY_LIMIT, DNS_BODY_LIMIT
 from lpanel.models import Account, AuditLog, DnsZone, Site
 from lpanel.services import dns, sites
@@ -466,7 +466,7 @@ def test_dns_migration_refreshes_existing_web_namespace(
     settings: Settings, engine: Engine
 ) -> None:
     legacy = "*.CUSTOMER。TEST。"
-    with engine.begin() as connection:
+    with migration_transaction(engine) as connection:
         config = migration_config()
         config.attributes["connection"] = connection
         command.downgrade(config, "0032")

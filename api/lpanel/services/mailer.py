@@ -60,12 +60,45 @@ SUBJECTS = {
 }
 AUTH_PATHS = {"verify_email": "verify-email", "password_reset": "reset-password"}
 SIGNUP_QUEUE_LIMIT = 100
+INVITATION_QUEUE_LIMIT = 100
+ADMIN_INVITATION_QUEUE_LIMIT = 100
 
 
 def signup_mail() -> ColumnElement[bool]:
     return and_(
         OutboxEmail.template == "verify_email",
         OutboxEmail.context["signup"].as_boolean().is_(True),
+    )
+
+
+def invitation_mail() -> ColumnElement[bool]:
+    return and_(
+        OutboxEmail.template == "verify_email",
+        OutboxEmail.context["invitation"].as_boolean().is_(True),
+    )
+
+
+def invitation_queue_full(db: Session, *, admin_invite: bool) -> bool:
+    admin_mail = OutboxEmail.context["reseller_invitation"].as_boolean()
+    # Treat rows without the admin marker as client invitations.
+    if admin_invite:
+        category = admin_mail.is_(True)
+        limit = ADMIN_INVITATION_QUEUE_LIMIT
+    else:
+        category = admin_mail.is_not(True)
+        limit = INVITATION_QUEUE_LIMIT
+    return (
+        db.scalar(
+            select(OutboxEmail.id)
+            .where(
+                OutboxEmail.status.in_(("queued", "sending")),
+                invitation_mail(),
+                category,
+            )
+            .offset(limit - 1)
+            .limit(1)
+        )
+        is not None
     )
 
 
@@ -312,6 +345,7 @@ def _process_due(
                 .order_by(
                     OutboxEmail.status.desc(),
                     case(
+                        (invitation_mail(), 2),
                         (signup_mail(), 1),
                         (OutboxEmail.template.in_(AUTH_PATHS), 0),
                         else_=1,
