@@ -20,6 +20,7 @@ from lpanel.routers.client import (
     orders,
     resources,
     runtime,
+    webdav,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -50,6 +51,7 @@ router.include_router(monitoring.router)
 router.include_router(mail_router)
 router.include_router(backups.router)
 router.include_router(ftp.router)
+router.include_router(webdav.router)
 
 
 class ClientProfileView(BaseModel):

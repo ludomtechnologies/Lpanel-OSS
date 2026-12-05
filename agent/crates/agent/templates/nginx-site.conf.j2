@@ -3,10 +3,14 @@
 {% if suspended %}
 {{ suspended }}
 {% endif %}
+{% if tls_dir and not suspended %}
+limit_conn_zone $server_name zone={{ webdav_zone }}:512k;
+{% endif %}
 {% if tools %}
 {% if tools.redirects %}
 map $uri $lpanel_redirect_{{ tools.key }} {
     "~^/[.]well-known/acme-challenge/" 0;
+    "~^/[.]well-known/lpanel-webdav(?:/|$)" 0;
 {% for rule in tools.redirects %}
     "{{ rule.pattern }}" {{ loop.index }};
 {% endfor %}
@@ -17,6 +21,7 @@ map $uri $lpanel_redirect_{{ tools.key }} {
 map $uri $lpanel_auth_{{ tools.key }} {
     volatile;
     "~^/[.]well-known/acme-challenge/" "";
+    "~^/[.]well-known/lpanel-webdav(?:/|$)" "";
 {% for rule in tools.protection %}
     "{{ rule.pattern }}" {{ rule.file }};
 {% endfor %}
@@ -109,6 +114,37 @@ server {
 {% set php_guard = '\\.(?:phar|phps|pht|phtm|phtml|php[0-9]+)$' %}
 {% set backup_guard = '\\.(?:php|phar|phps|pht|phtm|phtml|php[0-9]+)[.~][^/]*$' %}
 {% block site %}
+    location = /.well-known/lpanel-webdav {
+        return 404 "Not found\n";
+    }
+
+    location ^~ /.well-known/lpanel-webdav/ {
+{% if tls_dir %}
+        if ($scheme != https) { return 404 "Not found\n"; }
+        if ($host != {{ domain }}) { return 404 "Not found\n"; }
+        auth_basic off;
+        proxy_cache off;
+        proxy_intercept_errors off;
+        limit_conn {{ webdav_zone }} 8;
+        limit_conn_dry_run off;
+        limit_conn_status 429;
+        client_max_body_size 16m;
+        client_body_timeout 15s;
+        proxy_http_version 1.1;
+        proxy_read_timeout 45s;
+        # Let the API authenticate and reserve a slot before reading the body.
+        proxy_request_buffering off;
+        proxy_set_header Host {{ domain }};
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Lpanel-WebDAV 1;
+        proxy_set_header Cookie "";
+        proxy_set_header Connection "";
+        proxy_pass http://unix:{{ api_proxy_socket }};
+{% else %}
+        return 404 "Not found\n";
+{% endif %}
+    }
+
     root {{ docroot }};
     index index.php index.html;
 {% if tools %}

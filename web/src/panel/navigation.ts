@@ -8,6 +8,7 @@ const icons = {
   sites: Globe,
   files: Folder,
   ftp: Folder,
+  webdav: Folder,
   dns: Globe,
   apps: Boxes,
   databases: Database,

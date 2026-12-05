@@ -193,6 +193,7 @@ pub(crate) enum Action {
     Inspect,
     PhpPool,
     SetPhp,
+    Webdav,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -320,6 +321,12 @@ pub(crate) async fn dispatch_with_env(
                     let txn = prepare_php_switch(&fs, user, &domain, php, graceful_php, deadline)?;
                     Ok((txn, json!({"php": php})))
                 }
+                Action::Webdav => {
+                    let (user, domain) = validate::site_delete_params(&params, &passwd)?;
+                    let domain = validate::normalize_domain(domain)?;
+                    let txn = prepare_webdav(&fs, user, &domain)?;
+                    Ok((txn, json!({"enabled": true})))
+                }
             }
         })
         .await
@@ -342,6 +349,28 @@ pub(crate) async fn dispatch_with_env(
     })
     .await
     .map_err(|error| fs_error(error.into()))?
+}
+
+fn prepare_webdav(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+) -> Result<Option<ConfigTxn>, ResponseError> {
+    let (_, aliases) = active_app_site(fs, user, domain)?;
+    if !crate::templates::has_tls(fs, &crate::templates::certificate_dir(domain))
+        .map_err(fs_error)?
+    {
+        return Err(conflict(
+            "enable HTTPS for this site before adding a WebDAV account",
+        ));
+    }
+    let path = vhost_path(domain);
+    let vhost = read_vhost(
+        fs.open_trusted_file(&path, 0o022).map_err(fs_error)?,
+        path,
+        Some(user),
+    )?;
+    prepare_aliases(fs, user, domain, &aliases[1..], &vhost, None)
 }
 
 async fn active_php_version(

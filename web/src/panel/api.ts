@@ -63,6 +63,18 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async deleteFtpLogin(id: number, name: string, signal: AbortSignal) {
       checkResponse(await api.DELETE('/api/client/accounts/{id}/ftp/{name}', { params: { path: { id, name } }, signal }))
     },
+    async webdavLogins(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/webdav', { params: { path: { id } }, signal }))
+    },
+    async createWebdavLogin(id: number, body: ClientSchema['WebdavCreate'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/accounts/{id}/webdav', { params: { path: { id } }, body, signal }))
+    },
+    async updateWebdavLogin(id: number, name: string, body: ClientSchema['WebdavEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/client/accounts/{id}/webdav/{name}', { params: { path: { id, name } }, body, signal }))
+    },
+    async deleteWebdavLogin(id: number, name: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/accounts/{id}/webdav/{name}', { params: { path: { id, name } }, signal }))
+    },
     async cronJobs(id: number, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/accounts/{id}/cron-jobs', { params: { path: { id } }, signal }))
     },

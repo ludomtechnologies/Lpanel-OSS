@@ -13,14 +13,14 @@ use std::{
 use data_encoding::{BASE64, HEXLOWER};
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::files::{self, Action, PATH_DEPTH, TEXT_LIMIT, TRANSFER_LIMIT},
+    validate::files::{self, Action, DELETE_PREFIX, PATH_DEPTH, TEXT_LIMIT, TRANSFER_LIMIT},
 };
 use nix::{
     errno::Errno,
     fcntl::{OFlag, OpenHow, ResolveFlag, openat2},
     libc,
     sys::stat::{Mode, mkdirat},
-    unistd::{UnlinkatFlags, geteuid, unlinkat},
+    unistd::{UnlinkatFlags, getegid, geteuid, unlinkat},
 };
 use ring::{
     digest::{Context, SHA256},
@@ -44,7 +44,6 @@ pub(super) const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const STAGED: &str = "data";
 const ORIGINAL: &str = "original";
 const ACCESS_ACL: &str = "system.posix_acl_access";
-const DELETE_PREFIX: &str = "lpanel-file-recovery-";
 const EDIT_PREFIX: &str = ".lpanel-files-edit-";
 
 pub(super) fn execute(
@@ -53,7 +52,83 @@ pub(super) fn execute(
     input: &mut impl Read,
 ) -> Result<Value, ResponseError> {
     match action {
-        Action::Browse { path, after } => browse(home, &path, after.as_deref()).map_err(io_error),
+        Action::Stat { path } => {
+            let metadata = if path.is_empty() {
+                home.metadata()
+            } else {
+                inspect(home, OsStr::new(&path))
+            }
+            .map_err(io_error)?;
+            dav_kind(&metadata).map_err(io_error)?;
+            Ok(entry(
+                path.rsplit('/').next().unwrap_or_default(),
+                &metadata,
+                true,
+            ))
+        }
+        Action::DavPut {
+            path,
+            size,
+            create_only,
+        } => {
+            let (parent, name) = parent(home, &path).map_err(io_error)?;
+            let stage = Stage::new(&parent).map_err(io_error)?;
+            if stage.write(input, size as u64).map_err(io_error)? != size as u64 {
+                return Err(validation("upload does not match its declared size"));
+            }
+            let created = dav_rename(&stage.dir, OsStr::new(STAGED), &parent, name, !create_only)
+                .map_err(io_error)?;
+            Ok(json!({"created": created}))
+        }
+        Action::DavTransfer {
+            path,
+            destination,
+            copy: duplicate,
+            shallow,
+            overwrite,
+        } => {
+            let (from, name) = parent(home, &path).map_err(io_error)?;
+            let (to, target) = parent(home, &destination).map_err(io_error)?;
+            let metadata = inspect(&from, name).map_err(io_error)?;
+            dav_kind(&metadata).map_err(io_error)?;
+            let created = if duplicate {
+                let mut stage = Stage::new(&to).map_err(io_error)?;
+                let staged = OsStr::new(STAGED);
+                if shallow && metadata.is_dir() {
+                    mkdirat(&stage.dir, staged, Mode::S_IRWXU)
+                        .map_err(io::Error::from)
+                        .map_err(io_error)?;
+                } else {
+                    copy(&from, name, &stage.dir, staged, &mut Budget::default(), 1)
+                        .map_err(io_error)?;
+                }
+                if let Some(previous) =
+                    publish_dav_transfer(&stage.dir, staged, &to, target, overwrite)?
+                {
+                    // Drop must not remove an entry that retirement could not verify.
+                    stage.retained = true;
+                    retire_dav_destination(&stage.dir, staged, &to, &previous)?;
+                    stage.retained = false;
+                    false
+                } else {
+                    true
+                }
+            } else if let Some(previous) =
+                publish_dav_transfer(&from, name, &to, target, overwrite)?
+            {
+                retire_dav_destination(&from, name, &to, &previous)?;
+                false
+            } else {
+                true
+            };
+            Ok(json!({"created": created}))
+        }
+        Action::Browse { path, after } => {
+            browse(home, &path, after.as_deref(), false).map_err(io_error)
+        }
+        Action::DavBrowse { path, after } => {
+            browse(home, &path, after.as_deref(), true).map_err(io_error)
+        }
         Action::Download { path } => {
             let data = read(home, &path, TRANSFER_LIMIT).map_err(io_error)?;
             Ok(json!({"data": BASE64.encode(&data)}))
@@ -76,6 +151,140 @@ pub(super) fn execute(
             Ok(json!({}))
         }
     }
+}
+
+fn dav_kind(metadata: &Metadata) -> io::Result<()> {
+    if metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1) {
+        Ok(())
+    } else {
+        Err(Errno::ENOENT.into())
+    }
+}
+
+fn dav_rename(
+    from: &File,
+    source: &OsStr,
+    to: &File,
+    target: &OsStr,
+    overwrite: bool,
+) -> io::Result<bool> {
+    match renameat_with(from, source, to, target, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(FsErrno::EXIST) if overwrite => {
+            dav_kind(&inspect(to, target)?)?;
+            // rename replaces a file or empty directory atomically. It cannot
+            // follow a symlink or partially remove a populated collection.
+            match renameat_with(from, source, to, target, RenameFlags::empty()) {
+                Err(FsErrno::ISDIR | FsErrno::NOTDIR) => return Err(Errno::ENOTEMPTY.into()),
+                result => result?,
+            }
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn publish_dav_transfer(
+    from: &File,
+    source: &OsStr,
+    to: &File,
+    target: &OsStr,
+    overwrite: bool,
+) -> Result<Option<File>, ResponseError> {
+    let source_handle = open_file(from, source, OFlag::O_PATH, 0).map_err(io_error)?;
+    let original = source_handle.metadata().map_err(io_error)?;
+    dav_kind(&original).map_err(io_error)?;
+    match renameat_with(from, source, to, target, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(None),
+        Err(FsErrno::EXIST) if overwrite => {
+            exchange_dav_destination(from, source, to, target, &original, || {
+                Ok(renameat_with(
+                    from,
+                    source,
+                    to,
+                    target,
+                    RenameFlags::EXCHANGE,
+                )?)
+            })
+            .map(Some)
+            .map_err(io_error)
+        }
+        Err(error) => Err(io_error(error.into())),
+    }
+}
+
+fn exchange_dav_destination(
+    from: &File,
+    source: &OsStr,
+    to: &File,
+    target: &OsStr,
+    original: &Metadata,
+    exchange: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
+    let previous = open_file(to, target, OFlag::O_PATH, 0)?;
+    let destination = previous.metadata()?;
+    dav_kind(&destination)?;
+    walk(to, target, 0, &mut Budget::default(), false)?;
+    let current = inspect(from, source)?;
+    dav_kind(&current)?;
+    if !same_file(original, &current) || !same_file(&destination, &inspect(to, target)?) {
+        return Err(Errno::EEXIST.into());
+    }
+    // The swap keeps the destination mapped at the commit point. Until
+    // retirement, the old destination occupies the source name or COPY stage.
+    exchange()?;
+    Ok(previous)
+}
+
+fn retire_dav_destination(
+    from: &File,
+    source: &OsStr,
+    to: &File,
+    previous: &File,
+) -> Result<(), ResponseError> {
+    to.sync_all().map_err(io_error)?;
+    from.sync_all().map_err(io_error)?;
+    let expected = previous.metadata().map_err(io_error)?;
+    let path = source
+        .to_str()
+        .ok_or_else(|| validation("invalid WebDAV path"))?;
+    let pending = detach_with(from, path.to_owned(), |parent, name, recovery| {
+        if !same_file(&expected, &inspect(parent, name)?) {
+            return Err(Errno::EEXIST.into());
+        }
+        Ok(renameat_with(
+            parent,
+            name,
+            recovery,
+            name,
+            RenameFlags::NOREPLACE,
+        )?)
+    })?;
+    let _ = pending.remove(from);
+    Ok(())
+}
+
+pub(super) fn webdav_directory(home: &File, name: &OsStr) -> io::Result<File> {
+    let root = directory(home, name)?;
+    let metadata = root.metadata()?;
+    if metadata.uid() != geteuid().as_raw()
+        || metadata.gid() != getegid().as_raw()
+        || metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(invalid(
+            "WebDAV directory must be owned by the account with mode 0700",
+        ));
+    }
+    Ok(root)
+}
+
+pub(super) fn provision_webdav(home: &File, name: &OsStr) -> io::Result<()> {
+    match mkdirat(home, name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => (),
+        Err(error) => return Err(error.into()),
+    }
+    webdav_directory(home, name)?.sync_all()?;
+    File::open(crate::fs_root::directory_path(home))?.sync_all()
 }
 
 fn mutate(home: &File, action: Action, input: &mut impl Read) -> io::Result<()> {
@@ -173,8 +382,13 @@ fn chmod(home: &File, path: &str, mode: u32) -> io::Result<()> {
     )
 }
 
-fn browse(home: &File, path: &str, after: Option<&str>) -> io::Result<Value> {
+fn browse(home: &File, path: &str, after: Option<&str>, webdav: bool) -> io::Result<Value> {
     let directory = directory(home, OsStr::new(if path.is_empty() { "." } else { path }))?;
+    let validate = if webdav {
+        files::webdav_component
+    } else {
+        files::component
+    };
     let mut names = BTreeSet::new();
     let mut more = false;
     for entry in Dir::read_from(&directory)? {
@@ -182,7 +396,7 @@ fn browse(home: &File, path: &str, after: Option<&str>) -> io::Result<Value> {
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
-        if files::component(name).is_err() || after.is_some_and(|after| name <= after) {
+        if validate(name).is_err() || after.is_some_and(|after| name <= after) {
             continue;
         }
         names.insert(name.to_owned());
@@ -204,21 +418,31 @@ fn browse(home: &File, path: &str, after: Option<&str>) -> io::Result<Value> {
             }
             Err(error) => return Err(error),
         };
-        let kind = if metadata.is_dir() {
-            "directory"
-        } else if metadata.is_file() && metadata.nlink() == 1 {
-            "file"
-        } else if metadata.is_symlink() {
-            "symlink"
-        } else {
-            "other"
-        };
-        entries.push(json!({
-            "name": name, "kind": kind, "size": metadata.len(),
-            "mode": metadata.mode() & 0o777, "can_chmod": can_chmod(&metadata),
-        }));
+        if !webdav || dav_kind(&metadata).is_ok() {
+            entries.push(entry(&name, &metadata, webdav));
+        }
     }
     Ok(json!({"entries": entries, "next": next}))
+}
+
+fn entry(name: &str, metadata: &Metadata, webdav: bool) -> Value {
+    let kind = if metadata.is_dir() {
+        "directory"
+    } else if metadata.is_file() && metadata.nlink() == 1 {
+        "file"
+    } else if metadata.is_symlink() {
+        "symlink"
+    } else {
+        "other"
+    };
+    if webdav {
+        json!({"name": name, "kind": kind, "size": metadata.len(), "modified": metadata.mtime()})
+    } else {
+        json!({
+            "name": name, "kind": kind, "size": metadata.len(),
+            "mode": metadata.mode() & 0o777, "can_chmod": can_chmod(metadata),
+        })
+    }
 }
 
 fn read(home: &File, path: &str, maximum: usize) -> io::Result<Vec<u8>> {
@@ -719,11 +943,9 @@ impl PendingDelete {
         self.remove(home).map_err(io_error)
     }
 
-    fn remove(&self, home: &File) -> io::Result<()> {
-        let name = OsStr::new(self.path.rsplit('/').next().unwrap_or(&self.path));
-        let parent = directory(home, OsStr::new("."))?;
+    fn open_record(&self, parent: &File, name: &OsStr) -> io::Result<(File, Metadata)> {
         let record = OsStr::new(&self.record);
-        let dir = directory(&parent, record)?;
+        let dir = directory(parent, record)?;
         let metadata = dir.metadata()?;
         if (metadata.dev(), metadata.ino()) != (self.device, self.inode) {
             return Err(invalid("file deletion record changed"));
@@ -734,12 +956,24 @@ impl PendingDelete {
         {
             return Err(invalid("detached entry changed"));
         }
-        walk(&dir, name, 0, &mut Budget::default(), true)?;
-        if !same_file(&metadata, &inspect(&parent, record)?) {
+        Ok((dir, metadata))
+    }
+
+    fn clear_record(&self, parent: &File, metadata: &Metadata) -> io::Result<()> {
+        let record = OsStr::new(&self.record);
+        if !same_file(metadata, &inspect(parent, record)?) {
             return Err(invalid("file deletion record changed"));
         }
-        unlinkat(&parent, record, UnlinkatFlags::RemoveDir)?;
+        unlinkat(parent, record, UnlinkatFlags::RemoveDir)?;
         Ok(())
+    }
+
+    fn remove(&self, home: &File) -> io::Result<()> {
+        let name = OsStr::new(self.path.rsplit('/').next().unwrap_or(&self.path));
+        let parent = directory(home, OsStr::new("."))?;
+        let (dir, metadata) = self.open_record(&parent, name)?;
+        walk(&dir, name, 0, &mut Budget::default(), true)?;
+        self.clear_record(&parent, &metadata)
     }
 }
 
@@ -849,6 +1083,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dav_overwrite_keeps_destination_mapped_if_worker_stops_before_retirement() {
+        for duplicate in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source_parent = root.path().join(if duplicate {
+                ".lpanel-files-test"
+            } else {
+                "from"
+            });
+            let source = source_parent.join("data");
+            let target = root.path().join("target");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("new"), "replacement").unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("old"), "original").unwrap();
+            let from = File::open(&source_parent).unwrap();
+            let to = File::open(root.path()).unwrap();
+            let error =
+                publish_dav_transfer(&from, OsStr::new("data"), &to, OsStr::new("target"), false)
+                    .unwrap_err();
+            assert!(matches!(error.code, ErrorCode::Conflict), "{error:?}");
+            assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
+            assert_eq!(fs::read(source.join("new")).unwrap(), b"replacement");
+
+            let original = fs::metadata(&source).unwrap();
+            let error = exchange_dav_destination(
+                &from,
+                OsStr::new("data"),
+                &to,
+                OsStr::new("target"),
+                &original,
+                || {
+                    // A worker interrupted just before publication leaves the old mapping.
+                    assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
+                    Err(Errno::EACCES.into())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(Errno::EACCES as i32));
+            assert_eq!(fs::read(target.join("old")).unwrap(), b"original");
+
+            let displaced =
+                publish_dav_transfer(&from, OsStr::new("data"), &to, OsStr::new("target"), true)
+                    .unwrap()
+                    .unwrap();
+            // Observe the filesystem at the publication boundary, without retirement.
+            drop((displaced, from, to));
+            assert_eq!(fs::read(target.join("new")).unwrap(), b"replacement");
+            assert_eq!(fs::read(source.join("old")).unwrap(), b"original");
+        }
+    }
+
+    #[test]
     fn delete_swap_returns_conflict_and_restores_or_exposes_the_displaced_entry() {
         for reoccupy in [false, true] {
             let home = tempfile::tempdir().unwrap();
@@ -877,7 +1163,7 @@ mod tests {
                 fs::read_to_string(root.join("original")).unwrap(),
                 "original"
             );
-            let page = browse(&handle, "", None).unwrap();
+            let page = browse(&handle, "", None, false).unwrap();
             let recovery = page["entries"]
                 .as_array()
                 .unwrap()

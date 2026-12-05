@@ -427,6 +427,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("site.inspect", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
     }),
+    ("files.drain", |ops, params, deadline| {
+        Box::pin(crate::files::drain(ops, params, deadline))
+    }),
+    ("site.webdav", |ops, params, deadline| {
+        Box::pin(site::dispatch(ops, site::Action::Webdav, params, deadline))
+    }),
     ("site.php_pool", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::PhpPool, params, deadline))
     }),

@@ -1678,6 +1678,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/accounts/{id}/webdav": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Webdav */
+        get: operations["list_webdav_api_client_accounts__id__webdav_get"];
+        put?: never;
+        /** Create Webdav */
+        post: operations["create_webdav_api_client_accounts__id__webdav_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/accounts/{id}/webdav/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Webdav */
+        put: operations["update_webdav_api_client_accounts__id__webdav__name__put"];
+        post?: never;
+        /** Delete Webdav */
+        delete: operations["delete_webdav_api_client_accounts__id__webdav__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/apps": {
         parameters: {
             query?: never;
@@ -5540,6 +5576,60 @@ export interface components {
              */
             token: string;
         };
+        /** WebdavCreate */
+        WebdavCreate: {
+            /** Name */
+            name: string;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
+            /** Read Only */
+            read_only: boolean;
+            /** Site Id */
+            site_id: number;
+        };
+        /** WebdavEdit */
+        WebdavEdit: {
+            /** Password */
+            password?: string | null;
+            /** Read Only */
+            read_only: boolean;
+        };
+        /** WebdavList */
+        WebdavList: {
+            /** Limit */
+            limit: number;
+            /** Logins */
+            logins: components["schemas"]["WebdavLoginView"][];
+            /** Sites */
+            sites: components["schemas"]["WebdavSite"][];
+        };
+        /** WebdavLoginView */
+        WebdavLoginView: {
+            /** Available */
+            available: boolean;
+            /** Csrf Token */
+            csrf_token: string | null;
+            /** Directory */
+            directory: string;
+            /** Name */
+            name: string;
+            /** Read Only */
+            read_only: boolean;
+            /** Site Id */
+            site_id: number;
+            /** Url */
+            url: string;
+        };
+        /** WebdavSite */
+        WebdavSite: {
+            /** Domain */
+            domain: string;
+            /** Id */
+            id: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -9059,6 +9149,147 @@ export interface operations {
         };
     };
     delete_ftp_api_client_accounts__id__ftp__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_webdav_api_client_accounts__id__webdav_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_webdav_api_client_accounts__id__webdav_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebdavCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavLoginView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_webdav_api_client_accounts__id__webdav__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebdavEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebdavLoginView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_webdav_api_client_accounts__id__webdav__name__delete: {
         parameters: {
             query?: never;
             header?: never;

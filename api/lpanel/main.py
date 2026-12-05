@@ -14,7 +14,7 @@ from lpanel.db import create_db_engine, db_path
 from lpanel.license import release_version
 from lpanel.license.service import LicenseRestricted, LicenseService
 from lpanel.middleware import PanelApiHeaders, PanelIngress
-from lpanel.routers import admin, auth, client, nodes, public
+from lpanel.routers import admin, auth, client, nodes, public, webdav
 from lpanel.routers import phpmyadmin as phpmyadmin_routes
 from lpanel.routers.dependencies import LicenseRestrictionResponse
 from lpanel.routers.guard import GuardRequestLimits
@@ -208,6 +208,7 @@ def create_app(
     app.include_router(public.router)
     app.include_router(nodes.router)
     app.include_router(phpmyadmin_routes.router)
+    app.include_router(webdav.router)
 
     app.add_middleware(PanelApiHeaders, admin_domain=settings.admin_domain)
     app.add_middleware(
