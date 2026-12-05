@@ -571,7 +571,9 @@ def test_dav_mount_lists_reads_and_mutates_through_the_scoped_worker(
     assert b"\x01data\x01" in fake_agent.file_transfers
     with Session(app.state.db) as db:
         actions = db.scalars(
-            select(AuditLog.action).where(AuditLog.action.like("webdav.%"))
+            select(AuditLog.action)
+            .where(AuditLog.action.like("webdav.%"))
+            .order_by(AuditLog.id)
         ).all()
         assert actions == [
             "webdav.put",
