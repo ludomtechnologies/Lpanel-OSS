@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -742,3 +743,120 @@ def test_monitoring_api_enforces_admin_host_and_client_ownership(panel):
     with Session(panel.state.db) as db:
         assert db.get(MonitorTarget, "site:2") is None
         assert db.get(MonitorIncident, ("site:2", now)) is None
+
+
+def test_traffic_routes_scope_reports_and_recheck_ownership(site_panel, fake_agent):
+    app = site_panel
+    app.state.agent = AgentClient(fake_agent.socket_path)
+    remote_id = 9007199254740993
+    with Session(app.state.db) as db, write_transaction(db):
+        db.add_all(
+            [
+                User(
+                    id=2,
+                    name="Bob",
+                    email="bob@example.test",
+                    role="client",
+                    password_hash="unused",
+                ),
+                User(
+                    id=3,
+                    name="Admin",
+                    username="admin",
+                    role="admin",
+                    password_hash="unused",
+                ),
+            ]
+        )
+        db.flush()
+        db.add(Account(id=2, owner_user_id=2, username="bob", plan_id=1))
+        for user_id, token in ((1, "alice"), (3, "admin")):
+            db.add(
+                LoginSession(
+                    user_id=user_id,
+                    token_hash=auth.token_hash(token),
+                    csrf_token="csrf",
+                    ip="192.0.2.1",
+                    user_agent="",
+                    expires_at=auth.utcnow() + auth.SESSION_LIFETIME,
+                )
+            )
+        db.flush()
+        db.add(
+            Site(
+                id=remote_id, account_id=2, domain="bob.example.test", php_version="8.3"
+            )
+        )
+
+    zero = {"hits": 0, "pages": 0, "visits": 0, "bytes": 0}
+    report = {
+        "month": "2026-12",
+        "totals": zero,
+        "collected_at": 1,
+        "unique_visitors": 0,
+        "visits_approximate": False,
+        "days": {},
+        "top_pages": [],
+        "referrers": [],
+        "user_agents": [],
+        "countries": None,
+        "statuses": {},
+    }
+
+    def browser(host, token):
+        return AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url=f"https://{host}.example.test",
+            headers={"Cookie": f"{SESSION_COOKIE}={token}"},
+        )
+
+    async def change_owner():
+        with Session(app.state.db) as db, write_transaction(db):
+            db.get_one(Account, 1).owner_user_id = 2
+        return {"ok": True, "result": report}
+
+    async def check():
+        admin_url = "/api/admin/traffic/sites"
+        client_url = "/api/client/traffic/sites"
+        async with (
+            fake_agent.serve(),
+            browser("admin", "admin") as admin,
+            browser("panel", "admin") as wrong_host,
+            browser("panel", "alice") as alice,
+        ):
+            assert (await wrong_host.get(f"{admin_url}/1")).status_code == 403
+            assert (await alice.get(f"{admin_url}/1")).status_code == 403
+            listed = (await admin.get(admin_url)).json()["items"]
+            assert [site["id"] for site in listed] == [str(remote_id), "3", "2", "1"]
+            assert [
+                site["id"] for site in (await alice.get(client_url)).json()["items"]
+            ] == ["3", "2", "1"]
+            assert (await alice.get(f"{client_url}/{remote_id}")).status_code == 404
+            assert (await alice.get(f"{client_url}/1?month=2026-13")).status_code == 422
+            assert not fake_agent.calls
+
+            fake_agent.queue_result(report)
+            response = await admin.get(f"{admin_url}/{remote_id}?month=2026-12")
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == report
+            assert fake_agent.calls[-1]["op"] == "traffic.report"
+            assert fake_agent.calls[-1]["params"] == {
+                "user": "bob",
+                "domain": "bob.example.test",
+                "month": "2026-12",
+                "client_id": None,
+            }
+
+            fake_agent.queue_result(report)
+            response = await alice.get(f"{client_url}/1?month=2026-12&client_id=2")
+            assert response.json() == report
+            assert fake_agent.calls[-1]["params"]["client_id"] == 1
+            fake_agent.queue_error("internal", "private log path")
+            failure = await alice.get(f"{client_url}/1?month=2026-12")
+            assert failure.status_code == 503
+            assert "private log path" not in failure.text
+            fake_agent.queue_response(change_owner())
+            assert (await alice.get(f"{client_url}/1?month=2026-12")).status_code == 404
+
+    asyncio.run(check())

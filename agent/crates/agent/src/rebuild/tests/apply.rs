@@ -265,6 +265,104 @@ async fn run(ops: &Operations, input: &Value) -> Result<Value, ResponseError> {
     dispatch_with_env(ops, input.as_object().unwrap(), deadline(), system_domains).await
 }
 
+const TRAFFIC_ID: &str = "1234567890abcdef1234567890abcdef";
+
+fn enable_traffic(fixture: &Fixture, path: &str, id: &str) -> String {
+    let mut config = fs::read_to_string(fixture.path(path)).unwrap();
+    crate::traffic::enable_logging(&mut config, "example.com", id).unwrap();
+    config
+}
+
+#[tokio::test]
+async fn rebuild_keeps_traffic_history_when_reconciling_suspension() {
+    for suspended in [true, false] {
+        let fixture = Fixture::new(suspended);
+        fixture.seed_current_configs(!suspended);
+        fixture.write(BOOT_ID_PATH, b"b66b4bd0-60ce-4faf-ad43-d364c421a621\n");
+        fixture.write("/usr/sbin/php-fpm8.3", []);
+        let (source, destination) = if suspended {
+            (VHOST, SAVED_VHOST)
+        } else {
+            (SAVED_VHOST, VHOST)
+        };
+        let config = enable_traffic(&fixture, source, TRAFFIC_ID);
+        fixture.write(source, &config);
+
+        let runner = Arc::new(Runner::new(&fixture, Fault::None));
+        let ops = Operations::new(fixture.fs.clone(), runner, RecoveryHealth::default());
+        let mut input = desired(suspended);
+        input["dry_run"] = json!(false);
+        run(&ops, &input).await.unwrap();
+
+        assert_eq!(
+            fs::read_to_string(fixture.path(destination)).unwrap(),
+            config
+        );
+        assert_eq!(
+            crate::site::traffic_identity(&fixture.fs, "alice", "example.com")
+                .unwrap()
+                .as_deref(),
+            Some(TRAFFIC_ID)
+        );
+        assert_eq!(
+            run(&ops, &input).await.unwrap(),
+            json!({"create": [], "change": [], "delete": [], "unmanaged": []})
+        );
+    }
+}
+
+#[test]
+fn rebuild_ignores_traffic_ids_from_other_owners_or_primary_domains() {
+    let fixture = Fixture::new(true);
+    fixture.seed_current_configs(false);
+    let config = enable_traffic(&fixture, VHOST, TRAFFIC_ID);
+    for (original, replacement) in [
+        ("# lpanel-account: alice\n", "# lpanel-account: bob\n"),
+        (
+            "server_name example.com ",
+            "server_name other.example.com example.com ",
+        ),
+    ] {
+        let mismatched = config.replace(original, replacement);
+        assert_ne!(mismatched, config);
+        fixture.write(VHOST, mismatched);
+        let input = desired(true);
+        let (_, RebuildInput::Inline(input)) =
+            validate::rebuild_input_params(input.as_object().unwrap()).unwrap()
+        else {
+            unreachable!()
+        };
+        let plan = plan(&fixture.fs, &input, deadline(), system_domains).unwrap();
+        let saved = plan.create[Path::new(SAVED_VHOST)]
+            .render(&fixture.fs)
+            .unwrap();
+        assert_eq!(crate::traffic::logging_id(saved.as_bytes()), None);
+    }
+}
+
+#[test]
+fn rebuild_refuses_conflicting_traffic_ids_for_the_same_site() {
+    let fixture = Fixture::new(false);
+    fixture.seed_current_configs(false);
+    let live = enable_traffic(&fixture, VHOST, TRAFFIC_ID);
+    let saved = enable_traffic(&fixture, VHOST, "fedcba0987654321fedcba0987654321");
+    fixture.write(VHOST, &live);
+    fixture.write(SAVED_VHOST, &saved);
+
+    let error = fixture.plan(desired(false)).unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert!(
+        error
+            .message
+            .contains("conflicting traffic log identifiers")
+    );
+    assert_eq!(fs::read_to_string(fixture.path(VHOST)).unwrap(), live);
+    assert_eq!(
+        fs::read_to_string(fixture.path(SAVED_VHOST)).unwrap(),
+        saved
+    );
+}
+
 #[tokio::test]
 async fn applies_inline_and_complete_sessions_with_the_preview_paths() {
     for session in [false, true] {

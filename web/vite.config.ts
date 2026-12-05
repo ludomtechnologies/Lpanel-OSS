@@ -6,6 +6,14 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
 export default defineConfig(({ mode }) => ({
+  server: {
+    warmup: {
+      // Compile lazy admin routes and their shared components before SSR navigation.
+      ssrFiles: mode === 'test'
+        ? ['./src/admin/views/*.vue', './src/shared/{components,views}/*.vue']
+        : [],
+    },
+  },
   plugins: [
     vue({
       template: {

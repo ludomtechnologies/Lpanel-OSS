@@ -11,6 +11,7 @@ flate2 = "1"
 instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "ring"] }
 landlock = "0.4.8"
 lpanel-proto = { path = "../proto" }
+maxminddb = { version = "0.33", default-features = false }
 minijinja = { version = "2", default-features = false, features = ["multi_template", "serde"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust"] }
 nix = { version = "0.31", features = ["dir", "fs", "ioctl", "process", "resource", "signal", "time", "user"] }
@@ -26,10 +27,11 @@ serde = { version = "1", features = ["derive"] }
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", features = ["formatting", "macros"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+url = "2"
 x509-parser = "0.18"
 zeroize = "1"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }

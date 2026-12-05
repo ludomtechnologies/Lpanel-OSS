@@ -26,7 +26,7 @@ use crate::{
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     appinstall, backup,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError},
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
     guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
@@ -92,6 +92,9 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             validate::monitoring_sample_params(params)?;
             Ok(json!(&*ops.metrics.read().await))
         })
+    }),
+    ("traffic.report", |ops, params, deadline| {
+        Box::pin(crate::traffic::report(ops, params, deadline))
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
@@ -691,7 +694,7 @@ impl Operations {
             None
         };
         // A manual restart must never load a config being staged or rolled back.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, self.fs.lock_local_configuration())
             .await
             .map_err(|_| timed_out())?;
         let unit = format!("{service}.service");

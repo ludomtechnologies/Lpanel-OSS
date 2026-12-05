@@ -558,7 +558,7 @@ async fn restart_keeps_config_transactions_blocked_after_the_rpc_deadline() {
     assert!(matches!(result, Err(ConfigError::TimedOut)));
 
     finish.send(()).unwrap();
-    let _lock = CONFIG_LOCK.lock().await;
+    let _lock = fs.lock_local_configuration().await;
     assert!(fs.journals().unwrap().is_empty());
 }
 

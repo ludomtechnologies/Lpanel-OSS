@@ -1055,6 +1055,49 @@ pub fn site_delete_params<'a>(
     site_identity(params, passwd_path)
 }
 
+pub fn traffic_report_params(
+    params: &Map<String, Value>,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<(&str, String, &str, Option<i64>), ResponseError> {
+    if params.len() != 4 {
+        return Err(invalid(
+            "expected only user, domain, month and client_id parameters",
+        ));
+    }
+    let client_id = match params.get("client_id") {
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| invalid("client_id: expected a positive integer or null"))?,
+        ),
+        None => return Err(invalid("missing client_id parameter")),
+    };
+    let user = params
+        .get("user")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string user parameter"))?;
+    let name = params
+        .get("domain")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("expected a string domain parameter"))?;
+    let month = params
+        .get("month")
+        .and_then(Value::as_str)
+        .filter(|month| {
+            let Some((year, month)) = month.split_once('-') else {
+                return false;
+            };
+            year.len() == 4
+                && !year.starts_with('0')
+                && year.bytes().all(|byte| byte.is_ascii_digit())
+                && matches!(month.as_bytes(), [b'0', b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+        })
+        .ok_or_else(|| invalid("month: expected YYYY-MM"))?;
+    Ok((user, domain_with_env(name, read_env)?, month, client_id))
+}
+
 pub fn ssl_site_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

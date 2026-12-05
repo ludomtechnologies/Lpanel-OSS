@@ -1368,6 +1368,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/traffic/sites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Traffic Sites */
+        get: operations["admin_traffic_sites_api_admin_traffic_sites_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/traffic/sites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Traffic Report */
+        get: operations["admin_traffic_report_api_admin_traffic_sites__id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/updates": {
         parameters: {
             query?: never;
@@ -2489,6 +2523,40 @@ export interface paths {
         };
         /** Site Uptime */
         get: operations["site_uptime_api_client_sites_uptime_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/traffic/sites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Traffic Sites */
+        get: operations["client_traffic_sites_api_client_traffic_sites_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/traffic/sites/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Traffic Report */
+        get: operations["client_traffic_report_api_client_traffic_sites__id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4411,6 +4479,15 @@ export interface components {
             /** Next Cursor */
             readonly next_cursor: string | null;
         };
+        /** Page[TrafficSite] */
+        Page_TrafficSite_: {
+            /** Items */
+            items: components["schemas"]["TrafficSite"][];
+            /** Next Before Id */
+            next_before_id: string | null;
+            /** Next Cursor */
+            readonly next_cursor: string | null;
+        };
         /** PasswordResetRequest */
         PasswordResetRequest: {
             /**
@@ -5246,6 +5323,59 @@ export interface components {
              * Format: password
              */
             token: string;
+        };
+        /** TrafficCounts */
+        TrafficCounts: {
+            /** Bytes */
+            bytes: number;
+            /** Hits */
+            hits: number;
+            /** Pages */
+            pages: number;
+            /** Visits */
+            visits: number;
+        };
+        /** TrafficRank */
+        TrafficRank: {
+            /** Count */
+            count: number;
+            /** Label */
+            label: string;
+        };
+        /** TrafficReport */
+        TrafficReport: {
+            /** Collected At */
+            collected_at: number | null;
+            /** Countries */
+            countries: components["schemas"]["TrafficRank"][] | null;
+            /** Days */
+            days: {
+                [key: string]: components["schemas"]["TrafficCounts"];
+            };
+            /** Month */
+            month: string;
+            /** Referrers */
+            referrers: components["schemas"]["TrafficRank"][];
+            /** Statuses */
+            statuses: {
+                [key: string]: number;
+            };
+            /** Top Pages */
+            top_pages: components["schemas"]["TrafficRank"][];
+            totals: components["schemas"]["TrafficCounts"];
+            /** Unique Visitors */
+            unique_visitors: number;
+            /** User Agents */
+            user_agents: components["schemas"]["TrafficRank"][];
+            /** Visits Approximate */
+            visits_approximate: boolean;
+        };
+        /** TrafficSite */
+        TrafficSite: {
+            /** Domain */
+            domain: string;
+            /** Id */
+            id: string;
         };
         /** UpdateApply */
         UpdateApply: {
@@ -8291,6 +8421,70 @@ export interface operations {
             };
         };
     };
+    admin_traffic_sites_api_admin_traffic_sites_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_TrafficSite_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    admin_traffic_report_api_admin_traffic_sites__id__get: {
+        parameters: {
+            query?: {
+                month?: string | null;
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrafficReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_updates_api_admin_updates_get: {
         parameters: {
             query?: never;
@@ -10623,6 +10817,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UptimeReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_traffic_sites_api_client_traffic_sites_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_TrafficSite_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_traffic_report_api_client_traffic_sites__id__get: {
+        parameters: {
+            query?: {
+                month?: string | null;
+            };
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrafficReport"];
                 };
             };
             /** @description Validation Error */

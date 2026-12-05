@@ -1,0 +1,9 @@
+192.0.2.90 - - [01/Dec/2026:01:50:00 +0100] "GET /old-tenant HTTP/1.1" 200 999 "-" "Prior tenant"
+bbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.90","at":"2026-12-01T01:55:00+01:00","method":"GET","uri":"/retired","status":"200","bytes":"999","referer":"-","agent":"Retired tenant","content_type":"text/html"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","at":"2026-12-01T01:59:00+02:00","method":"GET","uri":"/welcome?secret=hidden","status":"200","bytes":"10","referer":"https://user:secret@search.example.test/path?q=private","agent":"Test \"Browser\"","content_type":"text/html; charset=UTF-8"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","at":"2026-12-01T00:00:00+00:00","method":"GET","uri":"/style.css","status":"200","bytes":"20","referer":"-","agent":"Test \"Browser\"","content_type":"text/css"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","at":"2026-12-01T00:05:00+00:00","method":"GET","uri":"/welcome","status":"304","bytes":"0","referer":"-","agent":"Test \"Browser\"","content_type":"-"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","at":"2026-12-01T00:40:00+00:00","method":"GET","uri":"/missing","status":"404","bytes":"40","referer":"-","agent":"Test \"Browser\"","content_type":"text/html"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"2001:db8::2","at":"2026-12-01T00:50:00+00:00","method":"POST","uri":"/welcome","status":"201","bytes":"50","referer":"javascript:alert(1)","agent":"Second Browser","content_type":"application/xhtml+xml"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","at":"2026-12-01T00:51:00+00:00","method":"GET","uri":"/bad","status":"999","bytes":"1000","referer":"-","agent":"Test \"Browser\"","content_type":"text/html"}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {"ip":"192.0.2.10","invalid json"

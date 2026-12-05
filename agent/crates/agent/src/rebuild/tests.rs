@@ -156,7 +156,7 @@ async fn expired_rebuild_cannot_apply_after_waiting_for_config_lock() {
         Arc::new(FakeRunner::default()),
         RecoveryHealth::default(),
     );
-    let lock = CONFIG_LOCK.lock().await;
+    let lock = fixture.fs.lock_local_configuration().await;
     let monotonic_ns = || {
         let now = clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap();
         now.tv_sec() as u64 * 1_000_000_000 + now.tv_nsec() as u64

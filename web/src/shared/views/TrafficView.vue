@@ -1,0 +1,173 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+
+import { responseData, usePanelApi } from '../api/panel'
+import type { components } from '../api/schema'
+import DataTable from '../components/DataTable.vue'
+import EmptyState from '../components/EmptyState.vue'
+import ResourceState from '../components/PanelResourceState.vue'
+import { useResource } from '../resource'
+
+const { role, client } = usePanelApi()
+const sitesPath = role === 'admin' ? '/api/admin/traffic/sites' : '/api/client/traffic/sites'
+const reportPath = role === 'admin' ? '/api/admin/traffic/sites/{id}' : '/api/client/traffic/sites/{id}'
+const cursor = ref<string>()
+const site = ref('')
+const now = new Date()
+const monthFormat = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })
+const months = Array.from({ length: 13 }, (_, index) => {
+  const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1))
+  return { value: date.toISOString().slice(0, 7), label: monthFormat.format(date) }
+})
+const month = ref(months[0].value)
+const sites = useResource(async (signal) => responseData(await client.GET(sitesPath, {
+  params: { query: { before_id: cursor.value } }, signal,
+})), 'Could not load site choices.')
+const { data: report, pending, error, refresh } = useResource(async (signal) => site.value
+  ? responseData(await client.GET(reportPath, {
+    params: { path: { id: site.value }, query: { month: month.value } }, signal,
+  }))
+  : null, 'Could not load the traffic report.')
+
+watch(cursor, () => {
+  site.value = ''
+  void sites.refresh()
+})
+watch(sites.data, (data) => {
+  if (!data?.items.some(({ id }) => id === site.value)) site.value = data?.items[0]?.id ?? ''
+})
+watch([site, month], refresh)
+
+type Metric = keyof components['schemas']['TrafficCounts']
+const metrics = { visits: 'Visits', pages: 'Pages', hits: 'Hits', bytes: 'Bandwidth' } satisfies Record<Metric, string>
+const metric = ref<Metric>('hits')
+const numbers = new Intl.NumberFormat()
+const decimals = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
+const collectedAt = computed(() => report.value?.collected_at == null
+  ? '' : new Date(report.value.collected_at * 1000).toLocaleString())
+
+function format(key: Metric, value: number) {
+  if (key !== 'bytes') return numbers.format(value)
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
+  const index = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(value, 1)) / 10))
+  return `${decimals.format(value / 1024 ** index)} ${units[index]}`
+}
+
+const days = computed(() => {
+  const [year, calendarMonth] = month.value.split('-').map(Number)
+  const count = new Date(Date.UTC(year, calendarMonth, 0)).getUTCDate()
+  return Array.from({ length: count }, (_, index) => ({
+    day: index + 1,
+    counts: report.value?.days[String(index + 1)],
+  }))
+})
+const peak = computed(() => Math.max(0, ...days.value.map(({ counts }) => counts?.[metric.value] ?? 0)))
+const rankings = computed(() => report.value && [
+  { title: 'Top pages', items: report.value.top_pages, heading: 'Path', count: 'Page views' },
+  { title: 'Referrers', items: report.value.referrers, heading: 'Origin', count: 'Hits' },
+  { title: 'User agents', items: report.value.user_agents, heading: 'User agent', count: 'Hits' },
+  ...(report.value.countries === null ? [] : [{
+    title: 'Countries', items: report.value.countries, heading: 'Country code', count: 'Hits',
+  }]),
+  { title: 'HTTP status codes', items: Object.entries(report.value.statuses).map(([label, count]) => ({ label, count })), heading: 'Status code', count: 'Hits' },
+])
+</script>
+
+<template>
+  <section class="card" aria-labelledby="traffic-heading">
+    <h2 id="traffic-heading">Traffic reports</h2>
+    <ResourceState :pending="sites.pending.value" :error="sites.error.value" @retry="sites.refresh">
+      <div v-if="sites.data.value?.items.length" class="actions">
+        <label class="field">Site
+          <select v-model="site">
+            <option v-for="entry in sites.data.value.items" :key="entry.id" :value="entry.id">{{ entry.domain }}</option>
+          </select>
+        </label>
+        <label class="field">Report month
+          <select v-model="month">
+            <option v-for="entry in months" :key="entry.value" :value="entry.value">{{ entry.label }}</option>
+          </select>
+        </label>
+      </div>
+      <EmptyState v-else title="No sites to report." />
+      <div v-if="cursor || sites.data.value?.next_before_id" class="actions">
+        <button v-if="cursor" type="button" @click="cursor = undefined">First page</button>
+        <button v-if="sites.data.value?.next_before_id" type="button" @click="cursor = sites.data.value?.next_before_id ?? undefined">More sites</button>
+      </div>
+      <ResourceState v-if="site" :pending="pending" :error="error" @retry="refresh">
+        <template v-if="report">
+          <p v-if="collectedAt">Last processed {{ collectedAt }}. Report days use UTC.</p>
+          <EmptyState v-if="!report.totals.hits" :title="collectedAt ? 'No traffic recorded for this month.' : 'Traffic collection is pending.'" />
+          <template v-else>
+            <dl class="traffic-totals">
+              <div v-for="(name, key) in metrics" :key="key">
+                <dt>{{ name }}</dt><dd>{{ format(key, report.totals[key]) }}</dd>
+              </div>
+              <div><dt>Estimated unique visitors</dt><dd>{{ numbers.format(report.unique_visitors) }}</dd></div>
+            </dl>
+            <p v-if="report.visits_approximate">Visits are estimated for periods with high traffic.</p>
+            <label class="field">Daily chart
+              <select v-model="metric">
+                <option v-for="(name, key) in metrics" :key="key" :value="key">{{ name }}</option>
+              </select>
+            </label>
+            <figure class="traffic-figure" role="img" :aria-label="`Daily ${metrics[metric].toLowerCase()} in UTC. Exact values are in the daily totals table.`">
+              <div class="traffic-plot">
+                <div class="traffic-scale" aria-hidden="true"><span>{{ format(metric, peak) }}</span><span>{{ format(metric, 0) }}</span></div>
+                <div class="traffic-bars">
+                  <div v-for="{ day, counts } in days" :key="day" class="traffic-bar"
+                    :title="`Day ${day} · ${format(metric, counts?.[metric] ?? 0)}`"
+                    :style="{ '--bar-height': `${100 * (counts?.[metric] ?? 0) / Math.max(peak, 1)}%` }" />
+                </div>
+              </div>
+              <figcaption><span>Day 1</span><span>Day {{ days.length }}</span></figcaption>
+            </figure>
+            <details>
+              <summary>Daily totals</summary>
+              <DataTable label="Daily traffic">
+                <thead><tr><th scope="col">Day (UTC)</th><th v-for="name in metrics" :key="name" scope="col">{{ name }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="{ day, counts } in days" :key="day">
+                    <th scope="row">{{ day }}</th>
+                    <td v-for="(name, key) in metrics" :key="key" :data-label="name">{{ format(key, counts?.[key] ?? 0) }}</td>
+                  </tr>
+                </tbody>
+              </DataTable>
+            </details>
+            <div class="traffic-rankings">
+              <section v-for="ranking in rankings" :key="ranking.title">
+                <h3>{{ ranking.title }}</h3>
+                <DataTable v-if="ranking.items.length" :label="ranking.title">
+                  <thead><tr><th scope="col">{{ ranking.heading }}</th><th scope="col">{{ ranking.count }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="{ label, count } in ranking.items" :key="label">
+                      <th scope="row" class="traffic-label">{{ label }}</th>
+                      <td :data-label="ranking.count">{{ numbers.format(count) }}</td>
+                    </tr>
+                  </tbody>
+                </DataTable>
+                <p v-else>No data recorded.</p>
+              </section>
+            </div>
+          </template>
+        </template>
+      </ResourceState>
+    </ResourceState>
+  </section>
+</template>
+
+<style scoped>
+.traffic-totals, .traffic-rankings { display: grid; gap: var(--space-4); }
+.traffic-totals { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); margin: var(--space-4) 0; }
+.traffic-totals > div, .traffic-rankings > section { min-width: 0; }
+.traffic-totals dt { color: var(--muted); }
+.traffic-totals dd { margin: 0; font-size: 1.35rem; font-weight: 650; }
+.traffic-rankings { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); margin-top: var(--space-5); }
+.traffic-label { overflow-wrap: anywhere; }
+.traffic-figure { margin: var(--space-4) 0; }
+.traffic-plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-2); }
+.traffic-scale { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); }
+.traffic-bars { display: flex; gap: 2px; height: 9rem; border-bottom: 1px solid var(--border); }
+.traffic-bar { flex: 1; height: 100%; background: linear-gradient(to top, var(--accent-text) var(--bar-height), transparent var(--bar-height)); }
+.traffic-figure figcaption { display: flex; justify-content: space-between; color: var(--muted); }
+</style>

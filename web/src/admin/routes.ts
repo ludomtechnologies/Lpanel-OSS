@@ -3,6 +3,7 @@ import type { RouteRecordRaw } from 'vue-router'
 export const adminSections = [
   { path: '/', name: 'home', meta: { label: 'Dashboard' }, component: () => import('./views/DashboardView.vue') },
   { path: '/monitoring', name: 'monitoring', meta: { label: 'Monitoring' }, component: () => import('./views/MonitoringView.vue') },
+  { path: '/traffic', name: 'traffic', meta: { label: 'Traffic reports' }, component: () => import('../shared/views/TrafficView.vue') },
   { path: '/clients', name: 'clients', meta: { label: 'Clients' }, props: { section: 'clients' }, component: () => import('./views/DirectoryView.vue') },
   { path: '/orders', name: 'orders', meta: { label: 'Orders' }, component: () => import('./views/OrdersView.vue') },
   { path: '/plans', name: 'plans', meta: { label: 'Plans' }, component: () => import('./views/PlansView.vue') },

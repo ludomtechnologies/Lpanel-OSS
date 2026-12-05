@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, Permissions},
@@ -11,7 +12,7 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +30,10 @@ use nix::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard},
+    time::Instant,
+};
 
 use crate::templates::TLS_KEY_FILE;
 
@@ -75,6 +79,7 @@ pub struct FsRoot {
     root: Arc<File>,
     root_identity: (u64, u64),
     root_filesystem: Option<FilesystemId>,
+    config_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     test_backup_filesystem: Option<FilesystemId>,
     #[cfg(test)]
@@ -111,6 +116,20 @@ fn stable_filesystem_id(directory: &File) -> io::Result<Option<FilesystemId>> {
         kind: kind.0 as u64,
         id,
     }))
+}
+
+fn local_config_lock(root_identity: (u64, u64)) -> Arc<Mutex<()>> {
+    // Independently opened handles to the same filesystem root share a queue.
+    type Locks = BTreeMap<(u64, u64), Weak<Mutex<()>>>;
+    static LOCKS: SyncMutex<Locks> = SyncMutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(lock) = locks.get(&root_identity).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(root_identity, Arc::downgrade(&lock));
+    lock
 }
 
 #[cfg(test)]
@@ -192,11 +211,13 @@ impl FsRoot {
         }
         let root = File::from(open(root, DIRECTORY, Mode::empty())?);
         let metadata = root.metadata()?;
+        let root_identity = (metadata.dev(), metadata.ino());
         let root_filesystem = stable_filesystem_id(&root)?;
         Ok(Self {
             root: Arc::new(root),
-            root_identity: (metadata.dev(), metadata.ino()),
+            root_identity,
             root_filesystem,
+            config_lock: local_config_lock(root_identity),
             #[cfg(test)]
             test_backup_filesystem: None,
             #[cfg(test)]
@@ -334,6 +355,24 @@ impl FsRoot {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "untrusted file ownership or permissions",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn open_private_log_at(directory: &File, name: &OsStr) -> io::Result<File> {
+        // nginx can chown reopened logs to its worker user. Only trust logs in
+        // a directory the worker and hosting accounts cannot traverse.
+        check_directory(directory, 0o077)?;
+        if Path::new(name).file_name() != Some(name) {
+            return Err(not_regular());
+        }
+        let (file, metadata) = open_existing_at(directory, name)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing hosted log"))?;
+        if metadata.nlink() != 1 || metadata.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted hosted log",
             ));
         }
         Ok(file)
@@ -1408,6 +1447,11 @@ impl FsRoot {
         #[cfg(test)]
         self.inject_transaction_write(path, TransactionWrite::Remove)?;
         Ok(())
+    }
+
+    /// Queue agent operations on this root before taking the activation lock.
+    pub(crate) async fn lock_local_configuration(&self) -> OwnedMutexGuard<()> {
+        self.config_lock.clone().lock_owned().await
     }
 
     /// Lock the same directory inode as panel activation. Make its path durable

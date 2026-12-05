@@ -473,6 +473,7 @@ fn prepare_transaction(
         &root,
         Some(new),
     )?;
+    crate::traffic::preserve_logging(&mut rendered.contents, &domain, site.traffic_id.as_deref())?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     txn.stage(&site.path, rendered.contents, 0o644, agent_owner())
         .map_err(fs_error)?;
