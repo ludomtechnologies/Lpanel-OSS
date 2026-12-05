@@ -119,7 +119,7 @@ def create_app(
                 recovery_handlers={
                     backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
-                    orders.PROVISION: partial(orders.recover, engine),
+                    orders.PROVISION: partial(orders.recover, engine, settings),
                     phpmyadmin.INSTALL: partial(
                         phpmyadmin.recover_install, recovery_agent
                     ),

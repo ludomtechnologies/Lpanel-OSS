@@ -473,6 +473,31 @@ async fn service_operations_validate_targets_and_preserve_inactive_status() {
 }
 
 #[tokio::test]
+async fn percona_uses_the_mysql_unit_through_the_existing_service_id() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = Arc::new(FakeRunner::new([
+        output(0, "LoadState=loaded\nActiveState=active\n"),
+        output(0, ""),
+    ]));
+    let mut ops = operations(&root, runner.clone());
+    ops.mysql_provider = database::Provider::Percona;
+    let status = request(&ops, "service.status", json!({"service": "mariadb"})).await;
+    assert_eq!(
+        status["result"],
+        json!({"service": "mariadb", "status": "active"})
+    );
+    let restart = request(&ops, "service.restart", json!({"service": "mariadb"})).await;
+    assert_eq!(
+        restart["result"],
+        json!({"service": "mariadb", "restarted": true})
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].args.last().unwrap(), "mysql.service");
+    assert_eq!(calls[1].args, ["restart", "--", "mysql.service"]);
+}
+
+#[tokio::test]
 async fn restart_refuses_to_load_configs_with_pending_recovery() {
     let root = tempfile::tempdir().unwrap();
     write(&root, "var/lib/lpanel-agent/transactions/orphan.commit", "");

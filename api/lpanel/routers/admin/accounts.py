@@ -125,6 +125,13 @@ def create_account(
     database_path: DatabasePath,
 ) -> AccountView:
     with account_errors():
+        if (
+            get_settings(request).mysql_provider == "percona"
+            and len(data.username) > 15
+        ):
+            raise accounts.AccountValidationError(
+                "Percona hosting account usernames are limited to 15 characters."
+            )
         account = accounts.create(
             db,
             agent,

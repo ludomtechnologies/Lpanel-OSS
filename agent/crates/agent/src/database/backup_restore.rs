@@ -155,6 +155,7 @@ async fn publish(
     live: &str,
     deadline: Instant,
 ) -> Result<(), ResponseError> {
+    let provider = admin.provider();
     let (tables, existing) = timeout_at(deadline, async {
         let tables = table_inventory(admin, schema).await?;
         if tables.is_empty() {
@@ -185,10 +186,10 @@ async fn publish(
         return Ok(());
     }
     if existing == 0 {
-        if admin.server_version() < (10, 6, 1) {
+        if provider == Provider::MariaDb && admin.server_version() < (10, 6, 1) {
             return Err(unsupported());
         }
-        // MariaDB checks that every destination is absent and moves all
+        // The database checks that every destination is absent and moves all
         // InnoDB tables in one crash-safe statement.
         let renames = tables
             .iter()
@@ -236,12 +237,16 @@ async fn publish(
             .await
             .map_err(restore_error)?;
     }
+    let settings = match provider {
+        Provider::MariaDb => "SET SESSION lock_wait_timeout = 5, max_statement_time = 30, sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO'",
+        Provider::Percona => "SET SESSION lock_wait_timeout = 5, innodb_lock_wait_timeout = 5, max_execution_time = 30000, sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO'",
+    };
     let mut writer = Conn::new(
         OptsBuilder::default()
             .socket(admin.opts().socket())
             .user(Some(schema))
             .pass(Some(write_password.as_str()))
-            .init(vec!["SET SESSION lock_wait_timeout = 5, max_statement_time = 30, sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO'"]),
+            .init(vec![settings]),
     ).await.map_err(restore_error)?;
     writer
         .execute("START TRANSACTION")
@@ -277,8 +282,12 @@ async fn publish(
             if current != saved {
                 return Err(unsupported());
             }
+            let generated_column = match provider {
+                Provider::MariaDb => "IS_GENERATED = 'NEVER'",
+                Provider::Percona => "GENERATION_EXPRESSION = ''",
+            };
             let columns: Vec<String> = writer.exec(
-                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND IS_GENERATED = 'NEVER' ORDER BY ORDINAL_POSITION",
+                format!("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND {generated_column} ORDER BY ORDINAL_POSITION"),
                 (schema, table),
             ).await.map_err(restore_error)?;
             if columns.is_empty() {
@@ -332,9 +341,13 @@ async fn replace_rows(
 
 async fn create_login(admin: &mut Conn, schema: &str) -> Result<Zeroizing<String>, ResponseError> {
     let password = Zeroizing::new(new_operation_lock()?);
+    let statement_limit = match admin.provider() {
+        Provider::MariaDb => " MAX_STATEMENT_TIME 30",
+        Provider::Percona => "",
+    };
     admin
         .execute(&format!(
-            "CREATE USER {} IDENTIFIED BY '{}' WITH MAX_USER_CONNECTIONS 1 MAX_STATEMENT_TIME 30",
+            "CREATE USER {} IDENTIFIED BY '{}' WITH MAX_USER_CONNECTIONS 1{statement_limit}",
             local_user(schema),
             password.as_str(),
         ))
@@ -374,10 +387,21 @@ async fn ensure_no_foreign_keys(admin: &mut Conn, schema: &str) -> Result<(), Re
 async fn ensure_local_tablespaces(admin: &mut Conn, schema: &str) -> Result<(), ResponseError> {
     // The volume check measures schema files. A legacy table in the
     // system tablespace or created with DATA DIRECTORY can evade it.
-    let external: Option<u8> = admin.exec_first(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.INNODB_SYS_TABLES WHERE SUBSTRING_INDEX(NAME, '/', 1) = ? AND (SPACE = 0 OR (FLAG & 64) <> 0))",
-        (schema,),
-    ).await.map_err(restore_error)?;
+    let query = match admin.provider() {
+        Provider::MariaDb => "SELECT EXISTS(SELECT 1 FROM information_schema.INNODB_SYS_TABLES WHERE SUBSTRING_INDEX(NAME, '/', 1) = ? AND (SPACE = 0 OR (FLAG & 64) <> 0))",
+        Provider::Percona => "SELECT EXISTS(
+            SELECT 1 FROM information_schema.INNODB_TABLES AS t
+            LEFT JOIN information_schema.INNODB_TABLESPACES AS s ON s.SPACE = t.SPACE
+            LEFT JOIN information_schema.INNODB_DATAFILES AS d ON d.SPACE = t.SPACE
+            WHERE SUBSTRING_INDEX(t.NAME, '/', 1) = ?
+              AND (s.SPACE_TYPE IS NULL OR s.SPACE_TYPE <> 'Single' OR d.PATH IS NULL
+                   OR BINARY d.PATH NOT IN (CONCAT('./', t.NAME, '.ibd'), CONCAT('/var/lib/mysql/', t.NAME, '.ibd')))
+        )",
+    };
+    let external: Option<u8> = admin
+        .exec_first(query, (schema,))
+        .await
+        .map_err(restore_error)?;
     if external != Some(0) {
         return Err(ResponseError::new(
             ErrorCode::Conflict,

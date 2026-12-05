@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     private_ips: str = ""
     role: Literal["panel", "node"] = "panel"
     web_stack: Literal["fpm", "ols"] = "fpm"
+    mysql_provider: Literal["mariadb", "percona"] = "mariadb"
     db_url: str = "sqlite:////var/lib/lpanel/panel.db"
     agent_socket: Path = Path("/run/lpanel/agent.sock")
     api_listen: str = "127.0.0.1:8090"

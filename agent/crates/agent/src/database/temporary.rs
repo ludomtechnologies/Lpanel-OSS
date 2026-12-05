@@ -7,6 +7,9 @@ use super::*;
 const LIFETIME: u64 = 60 * 60;
 const MAX_USER_CONNECTIONS: u16 = 2;
 const NAME_PATTERN: &str = "^pma_[0-9]{10}_[0-9a-f]{32}_[0-9a-fxy][0-9a-f]{31}$";
+const PERCONA_PREFIX: &str = "pma$";
+const PERCONA_NAME_PATTERN: &str = "^pma[$][0-9a-f]{28}$";
+const PERCONA_REGISTRY: &str = "lpanel_internal.phpmyadmin_logins";
 const CLIENTS_PER_SCHEMA: usize = 32;
 const ADMINS_PER_SCHEMA: usize = 8;
 const RELEASE_LOCK_SCOPE: &str = "*";
@@ -57,18 +60,62 @@ pub(super) fn local_login_filter(alias: &str) -> String {
     format!("{alias}Host = 'localhost' AND BINARY {alias}User REGEXP '{NAME_PATTERN}'")
 }
 
-pub(super) fn schema_login_filter(alias: &str, tag_expr: &str) -> String {
+fn login_name_column(provider: Provider, owner: &str) -> String {
+    match provider {
+        Provider::MariaDb => "BINARY User".into(),
+        Provider::Percona => format!(
+            "(SELECT pma.logical_name FROM {PERCONA_REGISTRY} AS pma WHERE pma.username = BINARY {owner}.User)"
+        ),
+    }
+}
+
+fn login_filter(provider: Provider, owner: &str) -> String {
+    match provider {
+        Provider::MariaDb => local_login_filter(""),
+        Provider::Percona => format!(
+            "Host = 'localhost' AND {} AND {}",
+            provider.regexp("User", PERCONA_NAME_PATTERN, false),
+            provider.regexp(&login_name_column(provider, owner), NAME_PATTERN, false),
+        ),
+    }
+}
+
+fn login_schema_filter(provider: Provider, owner: &str, tag_expr: &str) -> String {
+    format!(
+        "{} AND SUBSTRING({}, 16, 32) = {tag_expr}",
+        login_filter(provider, owner),
+        login_name_column(provider, owner)
+    )
+}
+
+pub(super) fn schema_login_filter(provider: Provider, alias: &str, tag_expr: &str) -> String {
+    if provider == Provider::Percona {
+        let filter = login_schema_filter(provider, "pma_login", tag_expr);
+        // Resolve the logical PMA name from the SQL admin's registry.
+        // No privileges flow from a prefix match on the physical login.
+        return format!(
+            "{alias}Host = 'localhost' AND EXISTS (
+                SELECT 1 FROM mysql.user AS pma_login
+                WHERE BINARY pma_login.User = BINARY {alias}User AND {filter}
+            )"
+        );
+    }
     format!(
         "{} AND SUBSTRING(BINARY {alias}User, 16, 32) = {tag_expr}",
         local_login_filter(alias),
     )
 }
 
-pub(super) fn schema_grant_filter(db: &DbIdentity<'_>) -> String {
+pub(super) fn schema_grant_filter(provider: Provider, db: &DbIdentity<'_>) -> String {
+    let alias = if provider == Provider::Percona {
+        "db."
+    } else {
+        ""
+    };
     format!(
         "{} AND {}",
         grant_for_schema(db),
-        schema_login_filter("", &format!("'{}'", schema_tag(db.name))),
+        schema_login_filter(provider, alias, &format!("'{}'", schema_tag(db.name))),
     )
 }
 
@@ -80,6 +127,8 @@ pub(super) async fn create(
     admin: bool,
     deadline: Instant,
 ) -> Result<Value, ResponseError> {
+    let provider = session.provider();
+    let stored_name = login_name_column(provider, "mysql.user");
     let tag = schema_tag(db.name);
     let (account, _) = db.name.split_once('_').ok_or_else(invalid_inventory)?;
     lock_named_operation(session, "pma", &journal::phpmyadmin_lock(fs, account)?).await?;
@@ -109,11 +158,11 @@ pub(super) async fn create(
     let browser_tag = &browser_tag[..24];
     // The schema quota counts other browsers. Legacy temporary logins
     // use a hexadecimal suffix and count against the client quota.
-    let schema_filter = schema_login_filter("", &format!("'{tag}'"));
+    let schema_filter = login_schema_filter(provider, "mysql.user", &format!("'{tag}'"));
     let comparison = if admin { "=" } else { "<>" };
     let quota_filter = format!(
-        "{schema_filter} AND SUBSTRING(BINARY User, 49, 1) {comparison} 'y'
-         AND SUBSTRING(BINARY User, 50, 24) <> '{browser_tag}'",
+        "{schema_filter} AND SUBSTRING({stored_name}, 49, 1) {comparison} 'y'
+         AND SUBSTRING({stored_name}, 50, 24) <> '{browser_tag}'",
     );
     let limit = if admin {
         ADMINS_PER_SCHEMA
@@ -164,9 +213,9 @@ pub(super) async fn create(
 
     check_deadline(deadline)?;
     let previous = format!(
-        "{} AND SUBSTRING(BINARY User, 49, 1) IN ('x', 'y')
-         AND SUBSTRING(BINARY User, 50, 24) = '{browser_tag}'",
-        local_login_filter("")
+        "{} AND SUBSTRING({stored_name}, 49, 1) IN ('x', 'y')
+         AND SUBSTRING({stored_name}, 50, 24) = '{browser_tag}'",
+        login_filter(provider, "mysql.user")
     );
     retire_matching_logins(session, &previous).await?;
     // Activation stops the API and agent before taking the same fence. Hold
@@ -179,10 +228,26 @@ pub(super) async fn create(
     .await?;
     let expires_at = unix_time()? + LIFETIME;
     let nonce = new_operation_lock()?;
-    let username = format!(
+    let login_name = format!(
         "pma_{expires_at:010}_{tag}_{role}{browser_tag}{}",
         &nonce[..7]
     );
+    let username = match provider {
+        Provider::MariaDb => login_name,
+        Provider::Percona => {
+            // Persist the scope before CREATE USER. A lost reply can leave a
+            // locked login, which the expiry sweep must still recognize.
+            let username = format!("{PERCONA_PREFIX}{}", &nonce[..28]);
+            session
+                .execute(&format!(
+                    "INSERT INTO {PERCONA_REGISTRY} (username, logical_name, expires_at)
+                     VALUES ('{username}', '{login_name}', {expires_at})"
+                ))
+                .await
+                .map_err(|error| sql_error("register temporary database user", &error))?;
+            username
+        }
+    };
     let password = Zeroizing::new(new_operation_lock()?);
     let user = local_user(&username);
     check_deadline(deadline)?;
@@ -190,8 +255,7 @@ pub(super) async fn create(
         "CREATE USER {user} IDENTIFIED BY '{}' WITH MAX_USER_CONNECTIONS {MAX_USER_CONNECTIONS} ACCOUNT LOCK",
         password.as_str(),
     ));
-    // An ambiguous CREATE can leave a locked login. Its name already
-    // records the expiry, so the timer also recovers interrupted creation.
+    // The timer can retire a locked login left by an ambiguous CREATE.
     session
         .execute(&sql)
         .await
@@ -216,8 +280,7 @@ pub(super) async fn create(
     }
     .await;
     if let Err(error) = result {
-        // If the connection failed, the account's encoded expiry still lets
-        // the cleanup service identify it without storing credentials.
+        // The expiry sweep can retry after a lost connection.
         let _ = retire(session, &username).await;
         return Err(error);
     }
@@ -229,7 +292,12 @@ pub(super) async fn create(
     }))
 }
 
-fn valid_login_name(name: &str) -> bool {
+fn valid_login_name(provider: Provider, name: &str) -> bool {
+    if provider == Provider::Percona {
+        return name.strip_prefix(PERCONA_PREFIX).is_some_and(|tail| {
+            tail.len() == 28 && data_encoding::HEXLOWER.decode(tail.as_bytes()).is_ok()
+        });
+    }
     name.strip_prefix("pma_")
         .and_then(|tail| {
             let (expiry, tail) = tail.split_once('_')?;
@@ -255,22 +323,32 @@ async fn login_rows(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<(bool, String)>, ResponseError> {
-    if after.is_some_and(|name| !valid_login_name(name)) {
+    let provider = session.provider();
+    if after.is_some_and(|name| !valid_login_name(provider, name)) {
         return Err(invalid_inventory());
     }
-    let after = after.unwrap_or("pma_");
+    let (start, end, locked) = match provider {
+        Provider::MariaDb => (
+            "pma_",
+            "pma`",
+            "JSON_EXTRACT(Priv, '$.account_locked') = 'true'",
+        ),
+        Provider::Percona => (PERCONA_PREFIX, "pma%", "account_locked = 'Y'"),
+    };
+    let after = after.unwrap_or(start);
+    let logins = provider.logins();
     session
         .names(&format!(
-            "SELECT IF(JSON_EXTRACT(Priv, '$.account_locked') = 'true', 'locked', 'pma'), User
-         FROM mysql.global_priv
-         WHERE Host = 'localhost' AND User > '{after}' AND User < 'pma`' AND {filter}
+            "SELECT IF({locked}, 'locked', 'pma'), User
+         FROM {logins}
+         WHERE Host = 'localhost' AND User > '{after}' AND User < '{end}' AND {filter}
          ORDER BY User LIMIT {limit}",
         ))
         .await
         .map_err(|error| sql_error("inspect temporary database users", &error))?
         .into_iter()
         .map(|(state, name)| {
-            if !valid_login_name(&name) {
+            if !valid_login_name(provider, &name) {
                 return Err(invalid_inventory());
             }
             Ok((state == "locked", name))
@@ -303,7 +381,11 @@ pub(super) async fn revoke_for_schema(
 ) -> Result<(), ResponseError> {
     let tag = schema_tag(schema);
     lock_named_operation(session, "pma", &journal::phpmyadmin_lock(fs, schema)?).await?;
-    retire_matching_logins(session, &schema_login_filter("", &format!("'{tag}'"))).await
+    retire_matching_logins(
+        session,
+        &login_schema_filter(session.provider(), "mysql.user", &format!("'{tag}'")),
+    )
+    .await
 }
 
 pub(super) async fn revoke_for_account(
@@ -315,16 +397,25 @@ pub(super) async fn revoke_for_account(
     // mysql.db retains the exact grant even if the schema has been dropped.
     // Match both the account namespace and the schema tag in the login name.
     let schema = "REPLACE(BINARY g.Db, X'5c5f', '_')";
-    let managed = managed_name(schema, account);
+    let provider = session.provider();
+    let managed = managed_name(provider, schema, account);
+    let table = match provider {
+        Provider::MariaDb => "global_priv",
+        Provider::Percona => "user",
+    };
+    let stored_name = match provider {
+        Provider::MariaDb => "BINARY global_priv.User".into(),
+        Provider::Percona => login_name_column(provider, "mysql.user"),
+    };
     let filter = format!(
         "{} AND EXISTS (
             SELECT 1 FROM mysql.db AS g
-            WHERE g.Host = 'localhost' AND BINARY g.User = BINARY global_priv.User
+            WHERE g.Host = 'localhost' AND BINARY g.User = BINARY {table}.User
               AND {managed}
               AND BINARY g.Db = REPLACE({schema}, '_', X'5c5f')
-              AND SUBSTRING(BINARY global_priv.User, 16, 32) = LEFT(SHA2({schema}, 256), 32)
+              AND SUBSTRING({stored_name}, 16, 32) = LEFT(SHA2({schema}, 256), 32)
         )",
-        local_login_filter(""),
+        login_filter(provider, "mysql.user"),
     );
     retire_matching_logins(session, &filter).await
 }
@@ -394,9 +485,11 @@ pub(super) async fn cleanup_expired_at<S: SqlSession>(
     cutoff: u64,
     mut retire: impl AsyncFnMut(&mut S, &str, bool) -> Result<(), ResponseError>,
 ) -> Result<(), ResponseError> {
+    let provider = session.provider();
     let filter = format!(
-        "{} AND SUBSTRING(BINARY User, 5, 10) <= '{cutoff:010}'",
-        local_login_filter(""),
+        "{} AND SUBSTRING({}, 5, 10) <= '{cutoff:010}'",
+        login_filter(provider, "mysql.user"),
+        login_name_column(provider, "mysql.user"),
     );
     let mut failure = None;
     let mut after = journal::phpmyadmin_sweep_cursor(fs)?;
@@ -404,6 +497,20 @@ pub(super) async fn cleanup_expired_at<S: SqlSession>(
         let batch = login_rows(session, &filter, after.as_deref(), EXPIRY_BATCH).await?;
         if batch.is_empty() {
             journal::save_phpmyadmin_sweep_cursor(fs, None)?;
+            if provider == Provider::Percona {
+                // Keep metadata for any login whose retirement still needs retry.
+                session
+                    .execute(&format!(
+                        "DELETE FROM {PERCONA_REGISTRY} WHERE expires_at <= {cutoff}
+                     AND NOT EXISTS (SELECT 1 FROM mysql.user AS u
+                         WHERE u.Host = 'localhost' AND BINARY u.User = username)
+                     ORDER BY expires_at LIMIT 1024"
+                    ))
+                    .await
+                    .map_err(|error| {
+                        sql_error("prune temporary database login registry", &error)
+                    })?;
+            }
             return failure.map_or(Ok(()), Err);
         }
         for (locked, name) in batch {
@@ -474,7 +581,7 @@ pub(super) async fn revoke_all_with_session(
         &journal::phpmyadmin_lock(fs, RELEASE_LOCK_SCOPE)?,
     )
     .await?;
-    let filter = local_login_filter("");
+    let filter = login_filter(session.provider(), "mysql.user");
     let mut failure = None;
     let mut after = None;
     loop {

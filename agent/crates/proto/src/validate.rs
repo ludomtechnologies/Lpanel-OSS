@@ -745,6 +745,17 @@ pub fn username(value: &str) -> Result<(), ResponseError> {
     username_at(value, Path::new("/etc/passwd"))
 }
 
+/// Preserve room for the full database login suffix under MySQL's 32-byte limit.
+pub fn percona_account_name(user: &str) -> Result<(), ResponseError> {
+    account_name(user)?;
+    if user.len() > 15 {
+        return Err(invalid(
+            "username: Percona hosting accounts are limited to 15 characters",
+        ));
+    }
+    Ok(())
+}
+
 pub fn account_create_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,

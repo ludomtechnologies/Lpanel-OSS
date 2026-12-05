@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 use crate::{
     account,
     command::Command,
-    database,
+    database::{self, SOCKET},
     fs_root::{FsRoot, Owner, directory_path},
     operations::{Operations, timed_out},
     postgresql,
@@ -39,7 +39,6 @@ pub(crate) mod tests;
 mod worker;
 
 const STORE: &str = "/var/lib/lpanel-backups";
-const SOCKET: &str = "/run/mysqld/mysqld.sock";
 const FILES: &str = "files.tar";
 const MANIFEST: &str = "manifest.json";
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024 * 1024;
@@ -466,21 +465,9 @@ async fn dump_database(
             )
             .await
             .map_err(|_| timed_out())??;
-            let command = Command::new("/usr/bin/mariadb-dump", time_left(deadline)?)
-                .args([
-                    "--no-defaults",
-                    "--protocol=SOCKET",
-                    "--user=root",
-                    "--single-transaction",
-                    "--quick",
-                    "--hex-blob",
-                    "--default-character-set=utf8mb4",
-                    "--routines",
-                    "--events",
-                    "--skip-add-locks",
-                ])
-                .args([socket_arg(&ops.fs)?, "--".into(), db.name.clone().into()])
-                .with_output_file(output);
+            let command =
+                mysql_dump_command(ops.mysql_provider, &ops.fs, &db.name, time_left(deadline)?)?
+                    .with_output_file(output);
             let command = size_limit(command, remaining, deadline)?;
             run(
                 ops,
@@ -499,6 +486,32 @@ async fn dump_database(
         ));
     }
     Ok(dump)
+}
+
+fn mysql_dump_command(
+    provider: database::Provider,
+    fs: &FsRoot,
+    name: &str,
+    timeout: Duration,
+) -> Result<Command, ResponseError> {
+    let (tool, options) = provider.dump_client();
+    Ok(Command::new(tool, timeout)
+        .clear_environment()
+        .args(["--no-defaults"])
+        .args(options.iter().copied())
+        .args((provider == database::Provider::Percona).then_some("--no-tablespaces"))
+        .args([
+            "--protocol=SOCKET",
+            "--user=root",
+            "--single-transaction",
+            "--quick",
+            "--hex-blob",
+            "--default-character-set=utf8mb4",
+            "--routines",
+            "--events",
+            "--skip-add-locks",
+        ])
+        .args([socket_arg(fs)?, "--".into(), name.into()]))
 }
 
 fn publish(
@@ -677,6 +690,7 @@ async fn restore(
         )?
         .args([std::env::current_exe().map_err(storage_error)?])
         .args(["backup-worker", "stage-database"])
+        .args([ops.mysql_provider.name()])
         .args([client_socket(&ops.fs)?])
         // FD 1 carries a read-only copy of the selected SQL to the worker.
         .with_output_file(source);

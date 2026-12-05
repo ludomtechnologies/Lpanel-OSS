@@ -614,6 +614,24 @@ fn socket_argument_is_usable_after_exec() {
         socket_arg(&fs).unwrap(),
         format!("--socket={}", socket.display()).as_str()
     );
+    for (provider, executable) in [
+        (database::Provider::MariaDb, "/usr/bin/mariadb-dump"),
+        (database::Provider::Percona, "/usr/bin/mysqldump"),
+    ] {
+        let command =
+            mysql_dump_command(provider, &fs, "alice_store", Duration::from_secs(5)).unwrap();
+        assert_eq!(command.program, executable);
+        assert_eq!(command.args.first().unwrap(), "--no-defaults");
+        assert!(command.args.iter().any(|arg| arg == "--single-transaction"));
+        assert_eq!(
+            command
+                .args
+                .iter()
+                .any(|arg| arg == "--set-gtid-purged=OFF"),
+            provider == database::Provider::Percona
+        );
+        assert_eq!(command.args.last().unwrap(), "alice_store");
+    }
 }
 
 #[test]

@@ -136,6 +136,23 @@ def test_restricted_license_blocks_accounts_creation(
     assert fake_agent.calls == []
 
 
+def test_percona_account_username_leaves_room_for_database_suffixes(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    settings.mysql_provider = "percona"
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(
+                ACCOUNTS, json={**ACCOUNT, "username": "longhostinglogin"}
+            )
+            assert response.status_code == 422
+            assert "15 characters" in response.json()["detail"]
+
+    asyncio.run(exercise())
+    assert fake_agent.calls == []
+
+
 def test_account_id_exhaustion_never_provisions_unix_account(
     settings: Settings, engine: Engine, fake_agent: FakeAgent
 ) -> None:

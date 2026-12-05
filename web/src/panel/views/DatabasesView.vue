@@ -141,7 +141,7 @@ function refreshDatabases() {
           </label>
           <label v-if="postgresql.data.value?.enabled" class="field">Engine
             <select v-model="engine">
-              <option value="mariadb">MariaDB</option>
+              <option value="mariadb">MySQL / MariaDB</option>
               <option value="postgresql">PostgreSQL</option>
             </select>
           </label>

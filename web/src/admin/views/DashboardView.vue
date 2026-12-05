@@ -198,7 +198,7 @@ const loadPercent = computed(() => system.data.value?.load ? system.data.value.l
             <ul v-if="services.data.value?.length" class="service-grid" aria-label="System services">
               <li v-for="service in services.data.value" :key="service.service" class="service-chip">
                 <span class="service-dot" :class="service.status === 'active' ? 'success' : service.status === 'failed' ? 'danger' : 'warning'" aria-hidden="true" />
-                <div><strong>{{ service.service }}</strong><small>{{ service.status }}</small></div>
+                <div><strong>{{ service.service === 'mariadb' ? 'MySQL / MariaDB' : service.service }}</strong><small>{{ service.status }}</small></div>
               </li>
             </ul>
             <p v-else>No services reported.</p>

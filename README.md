@@ -45,7 +45,7 @@ For a panel server it asks for:
 
 It checks DNS and activates the license, shows a summary and asks you to confirm. It then:
 
-- installs nginx, PHP-FPM, MariaDB, Postfix and certbot
+- installs nginx, PHP-FPM, the selected MySQL-compatible server, Postfix and certbot
 - downloads and verifies the latest Lpanel release
 - starts the services and creates an admin account
 - requests Let's Encrypt certificates for every domain whose DNS already points at the server
@@ -62,6 +62,28 @@ sudo bash install.sh --license-key LPK-XXXXX-XXXXX-XXXXX-XXXXX \
 ```
 
 Other options: `--channel beta`, `--version X.Y.Z`, `--no-auto-update`, `--skip-ssl`. Run `bash install.sh --help` for the full list.
+
+### MySQL-compatible server
+
+MariaDB is the default. Add `--mysql-provider percona` to a fresh panel install
+to use Percona Server for MySQL 8.4 LTS. The installer uses Percona's signed APT
+repositories, disables Percona telemetry and configures Unix socket connections. Both
+providers support database management, phpMyAdmin, quick apps and account backups.
+Percona hosting account usernames can have up to 15 characters so the full
+database login suffix fits within MySQL's 32-character limit.
+The API and backup manifests use the existing `mariadb` engine ID for
+MySQL-compatible databases on either provider.
+Restoring MySQL-compatible databases through account backups requires the same
+enforced XFS project quota on `/var/lib/mysql` for either provider.
+
+Existing panels keep their installed provider on updates, and Lpanel does not
+migrate databases between providers. Choose the provider on a fresh server
+before creating accounts. On a Percona panel, updates and rollbacks require a
+release that supports Percona. Use `--mysql-provider percona` again to retry
+a fresh Percona install. If database provisioning fails, the installer
+restores the prior configuration and service state. It removes newly
+installed provider packages and bootstrap data. APT keeps downloaded
+archives and shared distribution dependencies for the retry.
 
 Using Cloudflare? See [Cloudflare setup](docs/CLOUDFLARE.md) for proxied DNS, real client IPs, `--cloudflare-token` / `LPANEL_CLOUDFLARE_TOKEN`, Full (strict) certificates, account-portal WAF rules and upload limits. Mail must stay DNS-only.
 
@@ -103,7 +125,7 @@ packages and creates a dedicated cluster on the panel server.
 
 Choose **PostgreSQL** when creating a database, then configure the local application
 with the generated login and password. Use Unix socket directory `/run/postgresql`
-and port `55432` in the connection settings. MariaDB and PostgreSQL share the
+and port `55432` in the connection settings. MySQL-compatible and PostgreSQL databases share the
 account's database count limit and naming rules. Each PostgreSQL login has the
 plan's database connection limit. Account backups include PostgreSQL dumps and
 support restoring them when the cluster has sufficient storage headroom.
@@ -129,7 +151,7 @@ Maintainers: see [docs/RELEASING.md](docs/RELEASING.md) for how to publish a rel
 
 ## Uninstall
 
-Run `sudo bash /opt/lpanel/current/uninstall.sh` to remove the panel services, installed release, panel nginx vhosts, and phpMyAdmin pool and temporary mount. Hosted PHP sites, MariaDB databases, and `/var/lib/lpanel` are kept by default. The installer credentials remain at `/root/lpanel-credentials.txt`. The remaining nginx default rejects requests for unmatched domains.
+Run `sudo bash /opt/lpanel/current/uninstall.sh` to remove the panel services, installed release, panel nginx vhosts, and phpMyAdmin pool and temporary mount. Hosted PHP sites, databases, and `/var/lib/lpanel` are kept by default. The installer credentials remain at `/root/lpanel-credentials.txt`. The remaining nginx default rejects requests for unmatched domains.
 
 Add `--purge` to also delete managed hosting accounts, their sites and databases, and the panel's data, database backups, logs, caches, service users and groups, and installer credentials. Purge requires the configured SQLite database to be within the paths uninstall manages. Distribution packages remain installed.
 

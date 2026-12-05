@@ -10,7 +10,7 @@ mod database;
 mod dns;
 pub use database::cleanup_backup_database_staging;
 pub use database::{
-    cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
+    check_mysql, cleanup_phpmyadmin_logins, recover_phpmyadmin_logins, revoke_phpmyadmin_logins,
 };
 pub mod files;
 mod firewall;

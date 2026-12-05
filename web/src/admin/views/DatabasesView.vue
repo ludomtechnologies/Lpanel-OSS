@@ -169,7 +169,7 @@ function remove(database: AdminSchema['DatabaseView']) {
           </label>
           <label v-if="component.data.value?.enabled" class="field">Engine
             <select v-model="engine">
-              <option value="mariadb">MariaDB</option>
+              <option value="mariadb">MySQL / MariaDB</option>
               <option value="postgresql">PostgreSQL</option>
             </select>
           </label>

@@ -154,12 +154,15 @@ def browser_proof(token: str, role: str) -> bool:
     )
 
 
+@pytest.mark.parametrize("username", [PMA_LOGIN["username"], f"pma${'a' * 28}"])
 def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
     settings: Settings,
     engine: Engine,
     fake_agent: FakeAgent,
     installed_phpmyadmin: Path,
+    username: str,
 ) -> None:
+    pma_login = {**PMA_LOGIN, "username": username}
     with Session(engine) as db, db.begin():
         db.add(Database(id=13, account_id=1, **PAIR))
         db.add(
@@ -177,7 +180,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
         app = create_app(settings)
         panel_url = f"https://{settings.panel_domain}"
         client_db = "/api/client/databases"
-        fake_agent.queue_result(PMA_LOGIN)
+        fake_agent.queue_result(pma_login)
         external = ASGITransport(app=app, client=("192.0.2.42", 50000))
         local = exchange_transport(app)
         async with (
@@ -263,7 +266,7 @@ def test_phpmyadmin_launch_and_exchange_are_scoped_and_single_use(
             assert sorted(result.status_code for result in results) == [200, 404]
             assert (
                 next(result for result in results if result.status_code == 200).json()
-                == PMA_LOGIN
+                == pma_login
             )
             assert len(fake_agent.calls) == 1
             assert fake_agent.calls[0]["op"] == "db.temp_user_create"

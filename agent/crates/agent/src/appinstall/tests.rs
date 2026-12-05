@@ -678,9 +678,15 @@ impl CommandRunner for Runner {
                             std::fs::remove_file(down.with_file_name("maintenance.php"))?;
                             std::fs::remove_file(down)?;
                         }
-                    } else if argv.contains(&"/usr/bin/mariadb-dump") {
+                    } else if argv.contains(&"/usr/bin/mariadb-dump")
+                        || argv.contains(&"/usr/bin/mysqldump")
+                    {
                         assert!(argv.contains(&"--single-transaction"));
                         assert!(argv.contains(&"--add-drop-database"));
+                        assert_eq!(
+                            argv.contains(&"--set-gtid-purged=OFF"),
+                            argv.contains(&"/usr/bin/mysqldump")
+                        );
                         assert_eq!(argv.last(), Some(&"alice_store"));
                         let options = argv
                             .iter()
@@ -692,8 +698,13 @@ impl CommandRunner for Runner {
                             .output_file()
                             .unwrap()
                             .write_all(&self.joomla_database.lock().unwrap())?;
-                    } else if argv.contains(&"/usr/bin/mariadb") {
+                    } else if argv.contains(&"/usr/bin/mariadb") || argv.contains(&"/usr/bin/mysql")
+                    {
                         assert!(argv.contains(&"--binary-mode"));
+                        assert_eq!(
+                            argv.contains(&"--no-login-paths"),
+                            argv.contains(&"/usr/bin/mysql")
+                        );
                         assert!(argv.iter().all(|arg| !arg.contains("fixture-db-password")));
                         let dump = command.input_file().unwrap();
                         assert_eq!(dump.metadata()?.mode() & 0o777, 0o600);
@@ -2021,13 +2032,18 @@ async fn joomla_update_publishes_verified_files_and_database_for_existing_instal
 
 #[tokio::test]
 async fn joomla_update_restores_files_and_database_after_failures() {
-    for failure in [
-        Failure::JoomlaUpdate,
-        Failure::JoomlaUpdateNoCompletion,
-        Failure::JoomlaUpdateChecksum,
-        Failure::JoomlaPublish,
+    for (provider, failure) in [
+        (database::Provider::MariaDb, Failure::JoomlaUpdate),
+        (
+            database::Provider::MariaDb,
+            Failure::JoomlaUpdateNoCompletion,
+        ),
+        (database::Provider::MariaDb, Failure::JoomlaUpdateChecksum),
+        (database::Provider::MariaDb, Failure::JoomlaPublish),
+        (database::Provider::Percona, Failure::JoomlaPublish),
     ] {
-        let fixture = Fixture::new(failure);
+        let mut fixture = Fixture::new(failure);
+        fixture.ops.mysql_provider = provider;
         install_joomla(&fixture, "/cms").await.unwrap();
         let config = fixture.at(DOCROOT).join("cms/configuration.php");
         let manifest = state::install_file("alice", "example.com", "/cms");
@@ -2045,6 +2061,16 @@ async fn joomla_update_restores_files_and_database_after_failures() {
         );
         if matches!(failure, Failure::JoomlaUpdateChecksum) {
             assert!(error.message.contains("SHA-256 mismatch"));
+        }
+        if provider == database::Provider::Percona {
+            let calls = fixture.runner.calls.lock().unwrap();
+            for program in ["/usr/bin/mysqldump", "/usr/bin/mysql"] {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|call| call.args.iter().any(|arg| arg == program))
+                );
+            }
         }
         for (bytes, file) in snapshots {
             assert_eq!(fs::read(file).unwrap(), bytes);

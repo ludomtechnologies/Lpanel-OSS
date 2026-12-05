@@ -46,6 +46,7 @@ const JOB_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(crate) struct Operations {
+    pub(crate) mysql_provider: database::Provider,
     pub(crate) fs: FsRoot,
     pub(crate) runner: Arc<dyn CommandRunner>,
     pub(crate) recovery: RecoveryHealth,
@@ -564,6 +565,7 @@ impl Operations {
             .map_err(Arc::new);
         Self {
             firewall_boot_issue: firewall::boot_restore_issue(&fs),
+            mysql_provider: database::Provider::configured(),
             fs,
             runner,
             recovery,
@@ -675,7 +677,7 @@ impl Operations {
         deadline: Instant,
     ) -> Result<Value, ResponseError> {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
-        let unit = format!("{service}.service");
+        let unit = service_unit(service, self.mysql_provider);
         let (status, exited) = self.read_unit_status(&unit, deadline).await?;
         let status = if service == "postfix" && status == "active" && exited {
             // Older Postfix packages use an active/exited wrapper for all instances.
@@ -727,7 +729,7 @@ impl Operations {
         deadline: Instant,
     ) -> Result<Value, ResponseError> {
         let service = validate::service_params(params, &self.fs.system_path(PHP_ROOT))?;
-        // Wait for MariaDB work before taking the shared configuration lock.
+        // Wait for MySQL work before taking the shared configuration lock.
         let database_lock = if service == "mariadb" {
             Some(
                 timeout_at(deadline, self.database_service.clone().write_owned())
@@ -741,7 +743,7 @@ impl Operations {
         let lock = timeout_at(deadline, self.fs.queue_configuration())
             .await
             .map_err(|_| timed_out())?;
-        let unit = format!("{service}.service");
+        let unit = service_unit(service, self.mysql_provider);
         let fs = self.fs.clone();
         let runner = self.runner.clone();
         let recovery = self.recovery.clone();
@@ -1031,6 +1033,15 @@ async fn service_state(
 
 pub(crate) fn timed_out() -> ResponseError {
     ResponseError::new(ErrorCode::Internal, "request timed out")
+}
+
+fn service_unit(service: &str, mysql_provider: database::Provider) -> String {
+    if service == "mariadb" {
+        // Keep the existing service ID for callers and monitoring history.
+        mysql_provider.service_unit().into()
+    } else {
+        format!("{service}.service")
+    }
 }
 
 fn restart_guard_error(error: io::Error) -> ResponseError {

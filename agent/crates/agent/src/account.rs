@@ -114,6 +114,9 @@ async fn dispatch_with_quota(
     let (user, disk_mb, force) = match action {
         Action::Create => {
             let (user, disk_mb) = validate::account_create_params(params, &passwd)?;
+            if ops.mysql_provider == mariadb::Provider::Percona {
+                validate::percona_account_name(user)?;
+            }
             (user, disk_mb, false)
         }
         Action::Suspend | Action::Unsuspend => (

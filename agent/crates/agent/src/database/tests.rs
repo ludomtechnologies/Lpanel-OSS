@@ -32,6 +32,8 @@ const ACCOUNT_CLEANUP: &[&str] = &[LOCK_USER, KILL_USER, DROP_USER, DROP_DB];
 const EXACT_SCHEMA_GRANT: &str = "BINARY Db = X'616c6963655c5f73746f7265'";
 const CHANGE_PASSWORD: &str =
     "SET PASSWORD FOR `alice_app`@'localhost' = PASSWORD('a test value ; # !')";
+const PERCONA_CHANGE_PASSWORD: &str =
+    "ALTER USER `alice_app`@'localhost' IDENTIFIED BY 'a test value ; # !'";
 
 async fn create_database(
     fs: &FsRoot,
@@ -64,6 +66,7 @@ async fn set_password(
 
 #[derive(Default)]
 pub(crate) struct FakeSession {
+    provider: Provider,
     pub(crate) statements: Vec<String>,
     pub(crate) backup_restore: bool,
     pub(crate) name_queries: Vec<String>,
@@ -72,6 +75,7 @@ pub(crate) struct FakeSession {
     list_rows: Vec<(&'static str, &'static str)>,
     pub(crate) inventory_rows: Vec<(&'static str, &'static str)>,
     pma_logins: Vec<String>,
+    pma_registry: HashMap<String, String>,
     pma_locked: HashSet<String>,
     pma_sessions: HashSet<String>,
     pma_grants: HashMap<String, String>,
@@ -97,6 +101,7 @@ pub(crate) struct FakeSession {
     pub(crate) before_schema_drop: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     quota_tables: Vec<(&'static str, String, Option<u64>)>,
     quota_size_queries: Vec<String>,
+    quota_size_warning: Option<&'static str>,
     bravo: bool,
     quick_app: bool,
     pub(crate) quick_app_password: Option<String>,
@@ -141,6 +146,10 @@ impl FakeSession {
 }
 
 impl SqlSession for FakeSession {
+    fn provider(&self) -> Provider {
+        self.provider
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<(), Error> {
         if self.unavailable {
             return Err(Error::Driver(DriverError::ConnectionClosed));
@@ -204,7 +213,7 @@ impl SqlSession for FakeSession {
                 self.login = false;
                 self.grants.retain(|(user, _)| *user != "alice_app");
             }
-            KILL_USER => {
+            KILL_USER | "KILL CONNECTION 27" => {
                 assert!(self.locked || !self.login);
                 self.kill_requested = true;
                 self.schema |= std::mem::take(&mut self.recreate_on_kill);
@@ -223,7 +232,7 @@ impl SqlSession for FakeSession {
                 self.tables = 0;
             }
             UNLOCK => self.locked = false,
-            CHANGE_PASSWORD => assert!(self.login),
+            CHANGE_PASSWORD | PERCONA_CHANGE_PASSWORD => assert!(self.login),
             s if s.starts_with("ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS ") => {
                 assert!(self.login)
             }
@@ -240,13 +249,43 @@ impl SqlSession for FakeSession {
                 self.inventory_rows
                     .retain(|&row| row != ("login", "alice_extra"));
             }
-            s if s.starts_with("CREATE USER `pma_") => {
-                assert!(s.ends_with("WITH MAX_USER_CONNECTIONS 2 ACCOUNT LOCK"));
+            s if s.starts_with("INSERT INTO lpanel_internal.phpmyadmin_logins") => {
+                let mut fields = s.split('\'');
+                let name = fields.nth(1).unwrap();
+                let metadata = fields.nth(1).unwrap();
+                assert!(
+                    self.pma_registry
+                        .insert(name.into(), metadata.into())
+                        .is_none()
+                );
+            }
+            s if s.starts_with("DELETE FROM lpanel_internal.phpmyadmin_logins") => {
+                let cutoff: u64 = s
+                    .split_once("expires_at <= ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                self.pma_registry.retain(|name, metadata| {
+                    self.pma_logins.contains(name)
+                        || metadata[4..14].parse::<u64>().unwrap() > cutoff
+                });
+            }
+            s if s.starts_with("CREATE USER `pma_") || s.starts_with("CREATE USER `pma$") => {
                 let name = s.split('`').nth(1).unwrap().to_owned();
+                assert!(s.ends_with("WITH MAX_USER_CONNECTIONS 2 ACCOUNT LOCK"));
+                if self.provider == Provider::Percona {
+                    assert!(self.pma_registry.contains_key(&name));
+                }
                 self.pma_locked.insert(name.clone());
                 self.pma_logins.push(name);
             }
-            s if s.starts_with("GRANT ") && s.contains(" TO `pma_") => {
+            s if s.starts_with("GRANT ")
+                && (s.contains(" TO `pma_") || s.contains(" TO `pma$")) =>
+            {
                 if self.fail_pma_grant {
                     return Err(Error::Driver(DriverError::ConnectionClosed));
                 }
@@ -255,17 +294,21 @@ impl SqlSession for FakeSession {
                 let login = identifiers.nth(1).unwrap();
                 self.pma_grants.insert(login.to_owned(), grant.to_owned());
             }
-            s if s.starts_with("ALTER USER `pma_") => {
+            s if s.starts_with("ALTER USER `pma_") || s.starts_with("ALTER USER `pma$") => {
                 assert!(self.pma_locked.remove(s.split('`').nth(1).unwrap()));
             }
-            s if s.starts_with("ALTER USER IF EXISTS `pma_") => {
+            s if s.starts_with("ALTER USER IF EXISTS `pma_")
+                || s.starts_with("ALTER USER IF EXISTS `pma$") =>
+            {
                 self.pma_locked
                     .insert(s.split('`').nth(1).unwrap().to_owned());
             }
             s if s.starts_with("KILL USER `pma_") => {
                 assert!(self.pma_locked.contains(s.split('`').nth(1).unwrap()));
             }
-            s if s.starts_with("DROP USER IF EXISTS `pma_") => {
+            s if s.starts_with("DROP USER IF EXISTS `pma_")
+                || s.starts_with("DROP USER IF EXISTS `pma$") =>
+            {
                 let name = s.split('`').nth(1).unwrap();
                 assert!(self.pma_locked.remove(name));
                 assert!(!self.pma_sessions.contains(name));
@@ -307,7 +350,7 @@ impl SqlSession for FakeSession {
             sql
         };
         Ok(match sql {
-            s if s.contains("OR EXISTS(SELECT 1 FROM mysql.global_priv") => {
+            s if s.contains(&format!("OR EXISTS(SELECT 1 FROM {}", self.provider.logins())) => {
                 let prefix = s
                     .split_once("= BINARY '")
                     .unwrap()
@@ -332,7 +375,7 @@ impl SqlSession for FakeSession {
             "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = 'alice_store')" => {
                 self.schema
             }
-            "SELECT EXISTS(SELECT 1 FROM mysql.global_priv WHERE BINARY User = 'alice_app' AND Host = 'localhost')" => {
+            s if s == format!("SELECT EXISTS(SELECT 1 FROM {} WHERE BINARY User = 'alice_app' AND Host = 'localhost')", self.provider.logins()) => {
                 self.login
             }
             s if s.starts_with("SELECT EXISTS(SELECT 1 FROM mysql.db WHERE BINARY '") => {
@@ -389,7 +432,7 @@ impl SqlSession for FakeSession {
                 self.pma_locks.push(sql.to_owned());
                 !self.lock_busy
             }
-            "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = 'alice_app' AND (HOST = 'localhost' OR HOST LIKE 'localhost:%') AND COMMAND <> 'Connect')" =>
+            s if s.starts_with("SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE BINARY USER = 'alice_app'") =>
             {
                 let active = self.active_sessions > 0;
                 if active && self.kill_requested {
@@ -398,7 +441,8 @@ impl SqlSession for FakeSession {
                 active
             }
             s if s.contains("PROCESSLIST WHERE BINARY USER = 'alice_extra'") => false,
-            s if s.contains("PROCESSLIST WHERE BINARY USER = 'pma_") => {
+            s if s.contains("PROCESSLIST WHERE BINARY USER = 'pma_")
+                || s.contains("PROCESSLIST WHERE BINARY USER = 'pma$") => {
                 self.pma_sessions.contains(s.split('\'').nth(1).unwrap())
             }
             _ => panic!("unexpected query {sql}"),
@@ -410,7 +454,7 @@ impl SqlSession for FakeSession {
             return Err(Error::Driver(DriverError::ConnectionClosed));
         }
         self.name_queries.push(sql.to_owned());
-        if sql.contains("SELECT SCHEMA_NAME, '' FROM information_schema.SCHEMATA") {
+        if sql.contains("SCHEMA_NAME, '' FROM information_schema.SCHEMATA") {
             let after = quoted_after(sql, "SCHEMA_NAME > BINARY '");
             let prefix = quoted_after(sql, "= BINARY '");
             return Ok(self
@@ -422,7 +466,7 @@ impl SqlSession for FakeSession {
                 .map(|schema| vec![(schema.to_owned(), String::new())])
                 .unwrap_or_default());
         }
-        if sql.contains("SELECT HEX(TABLE_NAME)") {
+        if sql.contains("HEX(TABLE_NAME), '' FROM information_schema.TABLES") {
             let schema = quoted_after(sql, "TABLE_SCHEMA = '");
             let after = quoted_after(sql, "HEX(TABLE_NAME) > BINARY '");
             let limit = sql.rsplit_once(" LIMIT ").unwrap().1.parse().unwrap();
@@ -437,6 +481,20 @@ impl SqlSession for FakeSession {
             return Ok(rows);
         }
         let mut rows = Vec::new();
+        let compatibility_query;
+        let sql = if sql.starts_with("SELECT IF(account_locked = 'Y'") {
+            assert!(sql.contains("FROM mysql.user"));
+            assert!(sql.contains("REGEXP_LIKE(CONVERT(User USING utf8mb4) COLLATE utf8mb4_bin, '^pma[$][0-9a-f]{28}$', 'c')"));
+            compatibility_query = sql
+                .replace("account_locked = 'Y'", "JSON_EXTRACT(Priv, '$.account_locked') = 'true'")
+                .replace(
+                    "(SELECT pma.logical_name FROM lpanel_internal.phpmyadmin_logins AS pma WHERE pma.username = BINARY mysql.user.User)",
+                    "BINARY User",
+                );
+            compatibility_query.as_str()
+        } else {
+            sql
+        };
         match sql {
             s if s.starts_with("SELECT IF(JSON_EXTRACT(Priv, '$.account_locked')") => {
                 let after = s
@@ -450,10 +508,14 @@ impl SqlSession for FakeSession {
                     self.pma_logins
                         .iter()
                         .map(String::as_str)
-                        .filter(|name| {
-                            if *name <= after {
+                        .filter(|physical_name| {
+                            if *physical_name <= after {
                                 return false;
                             }
+                            let name = self
+                                .pma_registry
+                                .get(*physical_name)
+                                .map_or(*physical_name, String::as_str);
                             if let Some((_, tag)) =
                                 s.split_once("SUBSTRING(BINARY User, 16, 32) = '")
                                 && name.get(15..47) != tag.split("'").next()
@@ -489,7 +551,7 @@ impl SqlSession for FakeSession {
                             }
                             if let Some((_, account_prefix)) = s.split_once("= BINARY '") {
                                 let account = account_prefix.split_once("_'").unwrap().0;
-                                return self.pma_grants.get(*name).is_some_and(|grant| {
+                                return self.pma_grants.get(*physical_name).is_some_and(|grant| {
                                     grant.starts_with(&format!("{account}\\_"))
                                         && validate::db_identifier(
                                             account,
@@ -527,9 +589,14 @@ impl SqlSession for FakeSession {
                 rows.extend_from_slice(&self.pma_privileges);
             }
             s if s.starts_with("SELECT s.SCHEMA_NAME, g.User") => {
+                assert!(s.contains(&format!("JOIN {}", self.provider.logins())));
                 rows.extend_from_slice(&self.list_rows);
             }
-            s if s.starts_with("SELECT 'login', User FROM mysql.global_priv") => {
+            s if s.starts_with(&format!(
+                "SELECT 'login', User FROM {}",
+                self.provider.logins()
+            )) =>
+            {
                 if self.login {
                     rows.push(("login", DB.db_user));
                 }
@@ -555,7 +622,9 @@ impl SqlSession for FakeSession {
                     rows.truncate(CLEANUP_BATCH);
                 }
             }
-            s if s.starts_with("SELECT CAST(COALESCE(JSON_VALUE(Priv") => {
+            s if s.starts_with("SELECT CAST(COALESCE(JSON_VALUE(Priv")
+                || s.starts_with("SELECT CAST(max_user_connections AS CHAR)") =>
+            {
                 if self.login {
                     rows.push(("login", DB.db_user));
                 }
@@ -601,6 +670,17 @@ impl SqlSession for FakeSession {
                 rows.sort_unstable();
                 rows.truncate(CLEANUP_BATCH);
             }
+            s if s
+                .starts_with("SELECT CAST(ID AS CHAR), '' FROM information_schema.PROCESSLIST") =>
+            {
+                assert_eq!(
+                    s.contains("HOST LIKE '127.0.0.1:%'"),
+                    self.provider == Provider::Percona
+                );
+                if s.contains("BINARY USER = 'alice_app'") && self.active_sessions > 0 {
+                    rows.push(("27", ""));
+                }
+            }
             _ => panic!("unexpected query {sql}"),
         }
         Ok(rows
@@ -611,14 +691,28 @@ impl SqlSession for FakeSession {
 
     async fn bytes(&mut self, sql: &str) -> Result<Option<u64>, Error> {
         assert!(sql.contains("DATA_LENGTH") && sql.contains("INDEX_LENGTH"));
+        // The real SQL session discards sizes with warnings. Percona warns on
+        // unary BINARY and explicit references to the utf8mb3 character set.
+        let deprecated = self.provider == Provider::Percona
+            && (sql.contains("BINARY ") || sql.contains("USING utf8mb3"));
         let schema = quoted_after(sql, "TABLE_SCHEMA = '");
-        let table = quoted_after(sql, "UNHEX('");
+        let table = quoted_after(sql, "TABLE_NAME = _utf8mb4 X'");
         self.quota_size_queries.push(format!("{schema}/{table}"));
-        Ok(self
+        if self.provider == Provider::Percona {
+            assert!(sql.contains(&format!(
+                "CAST(TABLE_SCHEMA AS BINARY) = CAST('{schema}' AS BINARY)"
+            )));
+            assert!(sql.contains(&format!(
+                "CAST(HEX(TABLE_NAME) AS BINARY) = CAST('{table}' AS BINARY)"
+            )));
+        }
+        let size = self
             .quota_tables
             .iter()
             .find(|(name, hex, _)| *name == schema && hex == table)
-            .map_or(Some(0), |(_, _, size)| *size))
+            .map_or(Some(0), |(_, _, size)| *size);
+        let warnings = u16::from(deprecated || self.quota_size_warning == Some(table));
+        Ok(verified_table_size(size.as_slice(), warnings))
     }
 
     async fn authenticates(
@@ -650,6 +744,123 @@ async fn sweep(fs: &FsRoot, session: &mut FakeSession, cutoff: u64) -> Result<()
     fs.durable_private_directory(std::path::Path::new("/var/lib/lpanel-agent/databases"))
         .unwrap();
     temporary::cleanup_expired_at(fs, session, cutoff, temporary::retire_expired).await
+}
+
+#[tokio::test]
+async fn mysql_providers_share_the_managed_database_lifecycle() {
+    for provider in [Provider::MariaDb, Provider::Percona] {
+        let (_root, fs) = state_dir();
+        let mut session = FakeSession {
+            provider,
+            list_rows: vec![(DB.name, DB.db_user)],
+            ..FakeSession::default()
+        };
+        check_namespace_with_session(&mut session, "alice")
+            .await
+            .unwrap();
+        create_database(
+            &fs,
+            &mut session,
+            &DB,
+            PASSWORD,
+            Some(REQUEST_ID),
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.statements, [CREATE_DB, CREATE_USER, GRANT, UNLOCK]);
+        let listed = list_databases(&mut session, "alice").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].db_user, DB.db_user);
+        assert_eq!(
+            connection_limits(&mut session, "alice", deadline())
+                .await
+                .unwrap()[DB.db_user],
+            7
+        );
+        session
+            .quota_tables
+            .push((DB.name, "616263".into(), Some(2048)));
+        let usage = quota::sample(&fs, &mut session, "alice", 1001, Some(512), deadline())
+            .await
+            .unwrap();
+        assert_eq!(
+            usage,
+            json!({"database_bytes": 2048, "database_complete": true, "file_bytes": 512})
+        );
+        assert!(session.name_queries.iter().any(|sql| {
+            sql.starts_with(provider.bounded_select()) && sql.contains("information_schema.TABLES")
+        }));
+
+        set_password_with_limit(&mut session, &DB, PASSWORD, deadline(), Some(9))
+            .await
+            .unwrap();
+        let password_statement = match provider {
+            Provider::MariaDb => CHANGE_PASSWORD,
+            Provider::Percona => PERCONA_CHANGE_PASSWORD,
+        };
+        assert_eq!(session.statements.last().unwrap(), password_statement);
+        session.active_sessions = 1;
+        delete_database(&fs, &mut session, &DB, None, deadline())
+            .await
+            .unwrap();
+        let kill = match provider {
+            Provider::MariaDb => KILL_USER,
+            Provider::Percona => "KILL CONNECTION 27",
+        };
+        assert!(
+            session
+                .statements
+                .windows(4)
+                .any(|sql| sql == [LOCK_USER, kill, DROP_DB, DROP_USER])
+        );
+        assert!(!session.schema && !session.login);
+        check_namespace_with_session(&mut session, "alice")
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn percona_phpmyadmin_uses_short_logins_with_scope_and_expiry_metadata() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        provider: Provider::Percona,
+        pma_privileges: vec![("SELECT", "NO"), ("CREATE VIEW", "NO")],
+        ..FakeSession::provisioned()
+    };
+    let first = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    let first_name = first["username"].as_str().unwrap();
+    assert!(first_name.starts_with("pma$") && first_name.len() == 32);
+    assert_eq!(session.pma_grants[first_name], "alice\\_store");
+    assert_eq!(
+        session.statements[2],
+        format!(
+            "GRANT SELECT ON `alice\\_store`.* TO {}",
+            local_user(first_name)
+        ),
+    );
+    let second = temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    assert_ne!(first["username"], second["username"]);
+    assert!(!session.pma_logins.iter().any(|login| login == first_name));
+
+    let expiry = second["expires_at"].as_u64().unwrap();
+    sweep(&fs, &mut session, expiry - 1).await.unwrap();
+    assert_eq!(session.pma_logins.len(), 1);
+    sweep(&fs, &mut session, expiry).await.unwrap();
+    assert!(session.pma_logins.is_empty());
+    assert!(session.pma_registry.is_empty());
+    assert!(session.schema && session.login && !session.locked);
+
+    temporary::create(&fs, &mut session, &DB, BROWSER, false, deadline())
+        .await
+        .unwrap();
+    finish_delete(&fs, &mut session, &DB).await.unwrap();
+    assert!(session.pma_logins.is_empty());
 }
 
 #[tokio::test]
@@ -2550,6 +2761,36 @@ async fn quota_resumes_at_the_next_table_and_keeps_the_partial_total() {
         .unwrap();
     assert_eq!(replacement["database_bytes"], 1600);
     assert_eq!(replacement["database_complete"], false);
+}
+
+#[tokio::test]
+async fn percona_quota_counts_exact_table_sizes_and_retries_incomplete_metadata() {
+    let (_root, fs) = state_dir();
+    let mut session = FakeSession {
+        provider: Provider::Percona,
+        quota_tables: vec![
+            ("alice_store", "41".to_owned(), Some(100)),
+            ("alice_store", "61".to_owned(), Some(200)),
+            ("alice_store", "C3A9".to_owned(), Some(75)),
+            ("bravo_store", "41".to_owned(), Some(500)),
+        ],
+        quota_size_warning: Some("61"),
+        ..FakeSession::provisioned()
+    };
+    let partial = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(partial["database_bytes"], 175);
+    assert_eq!(partial["database_complete"], false);
+
+    session.quota_size_warning = None;
+    session.quota_size_queries.clear();
+    let complete = quota::sample(&fs, &mut session, "alice", 1001, None, deadline())
+        .await
+        .unwrap();
+    assert_eq!(complete["database_bytes"], 375);
+    assert_eq!(complete["database_complete"], true);
+    assert_eq!(session.quota_size_queries, ["alice_store/61"]);
 }
 
 #[tokio::test]
