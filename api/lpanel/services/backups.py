@@ -37,6 +37,7 @@ from lpanel.models import (
     AccountBackup,
     AccountBackupSchedule,
     Database,
+    DatabaseEngine,
     Job,
     Plan,
     Setting,
@@ -85,6 +86,7 @@ class ScheduleView(ScheduleInput):
 
 
 class SavedDatabase(BaseModel):
+    engine: DatabaseEngine = "mariadb"
     id: str = Field(coerce_numbers_to_str=True, pattern=r"^[1-9][0-9]{0,18}$")
     name: str
     restore_unsupported_reason: str | None = None
@@ -313,7 +315,11 @@ def restore_database(db: Session, archive: AccountBackup, database_id: str) -> D
     ):
         raise ArchiveNotFound("The database in this backup is no longer available.")
     for item in archive.databases:
-        if str(item["id"]) == database_id and item["name"] == db_row.name:
+        if (
+            str(item["id"]) == database_id
+            and item["name"] == db_row.name
+            and item.get("engine", "mariadb") == db_row.engine
+        ):
             reason = item.get("restore_unsupported_reason")
             if isinstance(reason, str) and reason:
                 raise BackupConflict(
@@ -496,6 +502,17 @@ def archive_storage(archive: AccountBackup, job: Job) -> int:
     return size
 
 
+def _database_params(database: Database) -> dict[str, JsonValue]:
+    params: dict[str, JsonValue] = {
+        "id": database.id,
+        "name": database.name,
+        "db_user": database.db_user,
+    }
+    if database.engine == "postgresql":
+        params["engine"] = database.engine
+    return params
+
+
 def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
     plan = db.get(Plan, account.plan_id)
     if plan is None or not accounts.valid_disk_quota(plan.disk_mb):
@@ -525,10 +542,7 @@ def _create_params(db: Session, account: Account) -> dict[str, JsonValue]:
             }
             for item in sites
         ],
-        "databases": [
-            {"id": item.id, "name": item.name, "db_user": item.db_user}
-            for item in databases
-        ],
+        "databases": [_database_params(item) for item in databases],
     }
 
 
@@ -629,11 +643,7 @@ async def run_job(
                             .decrypt(token.encode(), ttl=24 * 60 * 60)
                             .decode()
                         )
-                        params["database"] = {
-                            "id": item.id,
-                            "name": item.name,
-                            "db_user": item.db_user,
-                        }
+                        params["database"] = _database_params(item)
                 elif archive.size_bytes is None:
                     licensing.require_active()
                     params.update(_create_params(db, account))

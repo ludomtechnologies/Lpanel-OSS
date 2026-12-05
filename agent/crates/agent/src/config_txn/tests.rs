@@ -1881,7 +1881,7 @@ async fn expired_queued_transaction_never_takes_effect() {
     txn.reload(command("systemctl", &["reload", "nginx"]));
     let runner = Arc::new(FakeRunner::new([Ok(output(0)), Ok(output(0))]));
 
-    let lock = CONFIG_LOCK.lock().await;
+    let lock = fixture.fs.queue_configuration().await;
     tokio::time::pause();
     let request_deadline = deadline();
     assert!(matches!(
@@ -1895,7 +1895,7 @@ async fn expired_queued_transaction_never_takes_effect() {
     ));
     drop(lock);
     // A detached waiter would acquire the lock ahead of this one.
-    let _lock = CONFIG_LOCK.lock().await;
+    let _lock = fixture.fs.queue_configuration().await;
     assert!(runner.calls().is_empty());
     assert!(
         !fixture
@@ -1939,7 +1939,6 @@ async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
     txn.test(command("nginx", &["-t"]));
     txn.reload(command("systemctl", &["reload", "nginx"]));
     let runner = Arc::new(PausedTest::default());
-    // Other fixture transactions share CONFIG_LOCK during a parallel test run.
     let wait = Duration::from_secs(60);
     let caller = tokio::spawn(txn.apply(
         runner.clone(),
@@ -1955,7 +1954,7 @@ async fn cancelling_the_caller_leaves_the_worker_running_until_rollback() {
     runner.resume.notify_one();
 
     // The next waiter can acquire the lock only after rollback releases it.
-    let _lock = tokio::time::timeout(wait, CONFIG_LOCK.lock())
+    let _lock = tokio::time::timeout(wait, fixture.fs.queue_configuration())
         .await
         .unwrap();
     fixture.assert_restored();

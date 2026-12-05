@@ -28,6 +28,8 @@ const api = useClientApi()
 const session = useSessionStore()
 const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.databases, 'Could not load your databases.')
+const postgresql = useResource(api.postgresql, 'Could not load PostgreSQL status.')
+const engine = ref<Database['engine']>('mariadb')
 const accounts = useResource(api.accounts, 'Could not load your accounts.')
 const available = computed(() => accounts.data.value?.filter(
   (item) => item.status === 'active' && item.database_count < item.plan.max_databases,
@@ -47,6 +49,7 @@ function create() {
   if (pending.value || locked.value || !owner) return
   const body = {
     account_id: owner.id,
+    ...(engine.value === 'postgresql' ? { engine: engine.value } : {}),
     name: `${owner.username}_${suffix.value}`,
     db_user: `${owner.username}_${userSuffix.value}`,
   }
@@ -110,6 +113,7 @@ function remove(database: Database) {
 
 function refreshDatabases() {
   void accounts.refresh()
+  void postgresql.refresh()
   void refresh()
 }
 </script>
@@ -119,6 +123,10 @@ function refreshDatabases() {
     <PageHeader title="Databases" description="Create and manage databases for your hosting accounts." heading-id="databases-title">
       <button class="primary" type="button" :disabled="pending || locked" @click="refreshDatabases">Refresh</button>
     </PageHeader>
+    <p v-if="postgresql.data.value?.enabled">
+      PostgreSQL uses Unix socket directory <code>{{ postgresql.data.value.socket }}</code>, port
+      <code>{{ postgresql.data.value.port }}</code>.
+    </p>
     <DatabaseCredential v-if="credential" v-bind="credential" class="client-surface client-form"
       @copy="copyPassword" @done="credential = null" />
     <ResourceState v-if="!credential" :pending="accounts.pending.value" :error="accounts.error.value" @retry="accounts.refresh">
@@ -129,6 +137,12 @@ function refreshDatabases() {
             <select v-model="accountId" required>
               <option value="" disabled>Select an account</option>
               <option v-for="item in available" :key="item.id" :value="item.id">{{ item.username }}</option>
+            </select>
+          </label>
+          <label v-if="postgresql.data.value?.enabled" class="field">Engine
+            <select v-model="engine">
+              <option value="mariadb">MariaDB</option>
+              <option value="postgresql">PostgreSQL</option>
             </select>
           </label>
           <p v-if="account">Names start with <code>{{ account.username }}_</code>.</p>
@@ -148,14 +162,14 @@ function refreshDatabases() {
         <tbody role="rowgroup">
           <tr role="row" v-for="database in data" :key="database.id">
             <th role="rowheader" scope="row">
-              {{ database.name }}
+              {{ database.name }} <span v-if="database.engine === 'postgresql'">(PostgreSQL)</span>
               <Badge v-if="database.pending_action" tone="warning">{{ pendingLabels[database.pending_action] }}</Badge>
               <Badge v-if="database.password_reset_required && !database.pending_action" tone="warning">Password reset required</Badge>
             </th><td class="mono" role="cell" data-label="User">{{ database.db_user }}</td>
             <td class="mono" role="cell" data-label="Account">{{ database.account_username }}</td>
             <td role="cell" data-label="Actions">
               <RowActions :label="`Actions for ${database.name}`">
-                <button type="button" :disabled="locked || !database.phpmyadmin_available"
+                <button v-if="database.engine !== 'postgresql'" type="button" :disabled="locked || !database.phpmyadmin_available"
                   :aria-label="`Open phpMyAdmin for ${database.name}`" @click="openPhpMyAdmin(database.id)">Open phpMyAdmin</button>
                 <button type="button" :disabled="locked || !canResetPassword(database)"
                   :aria-label="`Reset password for ${database.name}`" @click="requestResetPassword(database)">Reset password</button>

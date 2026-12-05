@@ -248,25 +248,33 @@ def update_plan(
         if update_limits or data.max_cron_jobs is not None
         else nullcontext()
     ):
-        with _write_plan(db):
+        with db.begin():
             plan = db.get(Plan, plan_id, populate_existing=True)
             if plan is None:
                 return None
-            if data.revision != plan.revision:
-                raise PlanConflict(
-                    "This plan changed. Cancel this edit and refresh the plan."
-                )
+            _require_revision(plan, data.revision)
             if not changes:
                 return plan
+        with (
+            accounts.change_database_connection_limits(
+                db, agent, data.max_db_user_connections, Account.plan_id == plan_id
+            ),
+            _write_plan(db),
+        ):
+            plan = db.get(Plan, plan_id, populate_existing=True)
+            if plan is None:
+                raise PlanConflict("This plan was deleted. Refresh the plan list.")
+            _require_revision(plan, data.revision)
             plan.revision += 1
             for field, value in changes.items():
                 setattr(plan, field, value)
             audit(db, "plan.update", f"plan:{plan.id}", user_id=user_id, ip=ip)
-        if update_limits:
-            accounts.apply_database_connection_limits(
-                db, agent, Account.plan_id == plan_id
-            )
     return plan
+
+
+def _require_revision(plan: Plan, revision: int) -> None:
+    if plan.revision != revision:
+        raise PlanConflict("This plan changed. Cancel this edit and refresh the plan.")
 
 
 def reorder_plans(

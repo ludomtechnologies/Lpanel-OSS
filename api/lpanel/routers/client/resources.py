@@ -7,7 +7,15 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 from sqlalchemy import select
 
-from lpanel.models import Account, Certificate, Database, Job, Plan, Site
+from lpanel.models import (
+    Account,
+    Certificate,
+    Database,
+    DatabaseEngine,
+    Job,
+    Plan,
+    Site,
+)
 from lpanel.routers.account_errors import account_errors
 from lpanel.routers.admin.accounts import AccountId, ReferenceId
 from lpanel.routers.admin.databases import DatabaseId, database_errors
@@ -29,6 +37,7 @@ from lpanel.services import (
     databases,
     php_versions,
     phpmyadmin,
+    postgresql,
     sites,
     ssl,
 )
@@ -136,6 +145,7 @@ class SiteView(BaseModel):
 
 
 class ClientDatabaseView(BaseModel):
+    engine: DatabaseEngine
     id: int
     id_exact: str | None = Field(
         default=None,
@@ -159,6 +169,8 @@ class ClientSiteCreate(BaseModel):
 
 
 class ClientDatabaseCreate(BaseModel):
+    engine: DatabaseEngine = "mariadb"
+
     model_config = ConfigDict(extra="forbid")
 
     account_id: ReferenceId
@@ -261,6 +273,12 @@ def list_sites(user: Client, db: Db) -> list[SiteView]:
     ]
 
 
+@router.get("/databases/postgresql")
+async def postgresql_status(user: Client, agent: Agent) -> postgresql.PostgresqlStatus:
+    with database_errors():
+        return await postgresql.status(agent)
+
+
 @router.get("/databases")
 def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
     available = phpmyadmin.installed()
@@ -277,6 +295,7 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
             account_id=account.id,
             name=database.name,
             db_user=database.db_user,
+            engine=database.engine,
             account_username=account.username,
             pending_action=cast(
                 databases.PendingAction | None, database.pending_action
@@ -284,6 +303,7 @@ def list_databases(user: Client, db: Db) -> list[ClientDatabaseView]:
             password_reset_required=database.password_reset_required,
             phpmyadmin_available=(
                 available
+                and database.engine == "mariadb"
                 and account.status == "active"
                 and not account.deletion_pending
                 and database.pending_operation is None
@@ -411,6 +431,7 @@ def create_database(
             account_id=data.account_id,
             name=data.name,
             db_user=data.db_user,
+            engine=data.engine,
             password=None,
             secret_key=get_settings(request).secret_key.get_secret_value(),
             user_id=user.id,

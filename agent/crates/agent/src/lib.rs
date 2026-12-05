@@ -25,6 +25,7 @@ mod operations;
 mod php_versions;
 mod phpmyadmin;
 mod pki;
+mod postgresql;
 mod rebuild;
 mod site;
 mod system_info;
@@ -224,6 +225,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "mail.reconcile"
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
+        "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
         "system.rebuild"

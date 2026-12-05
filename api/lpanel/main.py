@@ -30,6 +30,7 @@ from lpanel.services import (
     orders,
     php_versions,
     phpmyadmin,
+    postgresql,
     ssl,
     wordpress,
 )
@@ -77,6 +78,7 @@ def create_app(
         php_versions.MANAGE: partial(
             php_versions.run_job, agent, engine, database_path
         ),
+        postgresql.ENABLE: partial(postgresql.run_job, agent, licensing),
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
@@ -109,6 +111,7 @@ def create_app(
                     wordpress.UPDATE: 4,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    postgresql.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     backups.KIND: 1,

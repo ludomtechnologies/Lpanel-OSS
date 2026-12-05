@@ -69,6 +69,15 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
         db.add(
             Database(id=4, account_id=1, name="alice_events", db_user="alice_events")
         )
+        db.add(
+            Database(
+                id=5,
+                account_id=1,
+                name="alice_pg",
+                db_user="alice_pg",
+                engine="postgresql",
+            )
+        )
 
     assert browser.post("/api/client/backups/2").status_code == 404
     assert (
@@ -111,6 +120,12 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
                     "db_user": "alice_events",
                     "restore_unsupported_reason": dump_warning,
                 },
+                {
+                    "id": 5,
+                    "name": "alice_pg",
+                    "db_user": "alice_pg",
+                    "engine": "postgresql",
+                },
             ],
         }
     )
@@ -136,6 +151,7 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     assert create["params"]["databases"] == [
         {"id": 3, "name": "alice_blog", "db_user": "alice_writer"},
         {"id": 4, "name": "alice_events", "db_user": "alice_events"},
+        {"id": 5, "name": "alice_pg", "db_user": "alice_pg", "engine": "postgresql"},
     ]
     assert not uploads
     inventory = browser.get("/api/client/backups").json()
@@ -143,6 +159,7 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     saved_databases = inventory[0]["backups"][0]["databases"]
     assert saved_databases[0]["restore_storage_warning"] == quota_warning
     assert saved_databases[1]["restore_unsupported_reason"] == dump_warning
+    assert saved_databases[2]["restore_unsupported_reason"] is None
 
     async def upload_pending() -> None:
         worker = asyncio.create_task(backups.run_remote(engine, SECRET))
@@ -208,6 +225,20 @@ def test_client_backup_and_restore_are_scoped_and_use_agent(
     with Session(engine) as db:
         stored = db.get(Job, restore_job.id)
         assert stored is not None and "credential" not in stored.params
+
+    restore = browser.post(restore_url, json={"database_id": "5", "password": PASSWORD})
+    assert restore.status_code == 202, restore.text
+    restore_job = jobs.claim_next_job(engine, include_kind=backups.KIND)
+    assert restore_job is not None
+    fake_agent.queue_result({"uid": 1200})
+    fake_agent.queue_result({})
+    asyncio.run(run_job(restore_job))
+    assert fake_agent.calls[-1]["params"]["database"] == {
+        "id": 5,
+        "name": "alice_pg",
+        "db_user": "alice_pg",
+        "engine": "postgresql",
+    }
 
     restore = browser.post(restore_url, json={})
     assert restore.status_code == 202, restore.text

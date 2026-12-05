@@ -7,7 +7,10 @@ use mysql_async::{DriverError, ServerError};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::{command::RealRunner, config_txn::RecoveryHealth};
+use crate::{
+    command::{RealRunner, test_support::FakeRunner},
+    config_txn::RecoveryHealth,
+};
 
 const DB: DbIdentity<'_> = DbIdentity {
     name: "alice_store",
@@ -551,6 +554,32 @@ impl SqlSession for FakeSession {
                 if !after.is_empty() {
                     rows.truncate(CLEANUP_BATCH);
                 }
+            }
+            s if s.starts_with("SELECT CAST(COALESCE(JSON_VALUE(Priv") => {
+                if self.login {
+                    rows.push(("login", DB.db_user));
+                }
+                rows.extend_from_slice(&self.inventory_rows);
+                let prefix = s
+                    .split_once("= BINARY '")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0;
+                let account = prefix.strip_suffix('_').unwrap();
+                let after = s
+                    .split_once("AND User > '")
+                    .map_or("", |(_, suffix)| suffix.split_once('\'').unwrap().0);
+                rows.retain(|(kind, name)| {
+                    *kind == "login"
+                        && validate::db_identifier(account, name).is_ok()
+                        && *name > after
+                });
+                for (value, _) in &mut rows {
+                    *value = "7";
+                }
+                rows.sort_unstable();
             }
             s if s.starts_with("SELECT 'login' AS kind, User AS name") => {
                 if self.schema {
@@ -1359,14 +1388,87 @@ async fn plan_connection_limit_is_in_create_and_reconciles_existing_local_logins
         ("login", "pma_session"),
         ("login", "root"),
     ]);
-    reconcile_connection_limit(&mut session, "alice", 12, deadline())
-        .await
-        .unwrap();
+    let ops = Operations::new(
+        fs,
+        std::sync::Arc::new(FakeRunner::new([])),
+        RecoveryHealth::default(),
+    );
+    run_account_request(
+        &ops,
+        &mut session,
+        "alice",
+        Request::SetConnectionLimit(DbConnectionLimitChange::Set {
+            limit: 12,
+            capture_previous: false,
+        }),
+        deadline(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         session.statements,
         [
             "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 12",
             "ALTER USER `alice_extra`@'localhost' WITH MAX_USER_CONNECTIONS 12",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn postgresql_limit_refusal_compensates_mariadb_changes_in_reverse() {
+    use std::{os::unix::process::ExitStatusExt, sync::Arc};
+
+    let (root, fs) = state_dir();
+    std::fs::create_dir(root.path().join("etc")).unwrap();
+    let directory = std::path::Path::new("/var/lib/lpanel-agent/postgresql/accounts/alice");
+    fs.durable_private_directory(directory).unwrap();
+    let owner = crate::site::agent_owner();
+    fs.write_atomic(directory.join("alice_pg"),
+        br#"{"db_user":"alice_pg","request_id":"0123456789abcdef0123456789abcdef","phase":"ready"}"#,
+        0o600, owner).unwrap();
+    fs.write_atomic(
+        "/var/lib/lpanel-agent/postgresql/enabled",
+        b"15",
+        0o600,
+        owner,
+    )
+    .unwrap();
+    fs.write_atomic(
+        "/etc/passwd",
+        b"postgres:x:105:105::/var/lib/postgresql:/bin/bash\n",
+        0o644,
+        owner,
+    )
+    .unwrap();
+    fs.write_atomic("/etc/group", b"postgres:x:105:\n", 0o644, owner)
+        .unwrap();
+    let output = |value: &str| {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: value.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    };
+    let runner = Arc::new(FakeRunner::new([output("alice_pg|9"), output("f")]));
+    let ops = Operations::new(fs, runner.clone(), RecoveryHealth::default());
+    let mut session = FakeSession::provisioned();
+    session.inventory_rows.push(("login", "alice_extra"));
+    let change = Request::SetConnectionLimit(DbConnectionLimitChange::Set {
+        limit: 22,
+        capture_previous: true,
+    });
+    let error = run_account_request(&ops, &mut session, "alice", change, deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Conflict));
+    assert_eq!(runner.calls().len(), 2);
+    assert_eq!(
+        session.statements,
+        [
+            "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 22",
+            "ALTER USER `alice_extra`@'localhost' WITH MAX_USER_CONNECTIONS 22",
+            "ALTER USER `alice_extra`@'localhost' WITH MAX_USER_CONNECTIONS 7",
+            "ALTER USER `alice_app`@'localhost' WITH MAX_USER_CONNECTIONS 7",
         ]
     );
 }

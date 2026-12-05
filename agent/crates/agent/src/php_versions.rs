@@ -42,6 +42,7 @@ const BASE_PACKAGES: &[&str] = &[
 ];
 
 mod packages;
+pub(crate) use packages::DistributionInstall;
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 
 pub(crate) struct PhpHost<'a> {
@@ -901,6 +902,38 @@ async fn unit_command(
         }
         _ => Err(interrupted()),
     }
+}
+
+pub(crate) async fn postgresql_distribution_version(
+    host: &PhpHost<'_>,
+    deadline: Instant,
+) -> Result<String, ResponseError> {
+    distribution(host.fs).ok_or_else(|| conflict("Unsupported distribution"))?;
+    apt_output(
+        host,
+        APT_GET,
+        &["--error-on=any", "update"],
+        deadline,
+        "Refresh APT package indexes",
+    )
+    .await?;
+    let output = apt_output(
+        host,
+        APT_CACHE,
+        &["depends", "postgresql"],
+        deadline,
+        "Read the distribution PostgreSQL version",
+    )
+    .await?;
+    let mut versions = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Depends: postgresql-"));
+    let major = versions
+        .next()
+        .filter(|major| validate::postgresql_major(major))
+        .filter(|_| versions.next().is_none())
+        .ok_or_else(|| conflict("The default PostgreSQL package is unavailable"))?;
+    Ok(major.to_owned())
 }
 
 fn apt_command(

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import JsonValue
 from sqlalchemy import (
@@ -490,6 +491,9 @@ class SiteIdSequence(Base):
     last_id: Mapped[int]
 
 
+DatabaseEngine = Literal["mariadb", "postgresql"]
+
+
 class Database(Base):
     __tablename__ = "databases"
     __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
@@ -498,6 +502,16 @@ class Database(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
     name: Mapped[str] = mapped_column(unique=True)
     db_user: Mapped[str] = mapped_column(unique=True)
+    engine: Mapped[DatabaseEngine] = mapped_column(
+        Enum(
+            "mariadb",
+            "postgresql",
+            native_enum=False,
+            create_constraint=True,
+            name="database_engine",
+        ),
+        server_default="mariadb",
+    )
     password_reset_required: Mapped[bool] = mapped_column(server_default="0")
     pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)

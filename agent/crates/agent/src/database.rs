@@ -1,8 +1,8 @@
-use std::{future::Future, time::Duration};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use lpanel_proto::{
     ErrorCode, ResponseError,
-    validate::{self, DbIdentity},
+    validate::{self, DbConnectionLimitChange, DbConnectionLimits, DbIdentity},
 };
 use mysql_async::{Conn, Error, OptsBuilder, Value as SqlValue, prelude::Queryable};
 use nix::time::{ClockId, clock_gettime};
@@ -138,7 +138,7 @@ enum Request {
     List,
     Reconcile(Names, Option<String>),
     TempUserCreate(Names, String, bool),
-    SetConnectionLimit(u16),
+    SetConnectionLimit(DbConnectionLimitChange),
 }
 
 #[derive(serde::Serialize)]
@@ -165,6 +165,23 @@ impl Names {
     }
 }
 
+pub(crate) fn dispatch_deadline(
+    params: &mut Map<String, Value>,
+    deadline: Instant,
+) -> Result<Instant, ResponseError> {
+    let Some(cutoff) = validate::take_dispatch_deadline(params)? else {
+        return Ok(deadline);
+    };
+    let start = Instant::now();
+    let now = clock_gettime(ClockId::CLOCK_MONOTONIC)
+        .map_err(|_| ResponseError::new(ErrorCode::Internal, "cannot read monotonic clock"))?;
+    let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
+    let remaining = Duration::from_nanos(cutoff)
+        .checked_sub(now)
+        .ok_or_else(timed_out)?;
+    Ok(deadline.min(start + remaining))
+}
+
 pub(crate) async fn dispatch(
     ops: &Operations,
     action: Action,
@@ -175,20 +192,7 @@ pub(crate) async fn dispatch(
     let deadline = if matches!(action, Action::List) {
         deadline
     } else {
-        match validate::take_dispatch_deadline(&mut params)? {
-            Some(cutoff) => {
-                let start = Instant::now();
-                let now = clock_gettime(ClockId::CLOCK_MONOTONIC).map_err(|_| {
-                    ResponseError::new(ErrorCode::Internal, "cannot read monotonic clock")
-                })?;
-                let now = Duration::new(now.tv_sec() as u64, now.tv_nsec() as u32);
-                let remaining = Duration::from_nanos(cutoff)
-                    .checked_sub(now)
-                    .ok_or_else(timed_out)?;
-                deadline.min(start + remaining)
-            }
-            None => deadline,
-        }
+        dispatch_deadline(&mut params, deadline)?
     };
     let passwd = ops.fs.system_path("/etc/passwd");
     let connection_limit = if matches!(action, Action::Create | Action::SetPassword) {
@@ -231,8 +235,7 @@ pub(crate) async fn dispatch(
             Request::TempUserCreate(db.into(), browser.to_owned(), admin)
         }
         Action::SetConnectionLimit => {
-            let (_, limit) = validate::db_connection_limit_params(params, &passwd)?;
-            Request::SetConnectionLimit(limit)
+            Request::SetConnectionLimit(validate::db_connection_limit_params(params, &passwd)?)
         }
     };
     let user = if matches!(request, Request::List) {
@@ -262,22 +265,105 @@ pub(crate) async fn dispatch(
         }
         #[cfg(test)]
         if let Some(session) = &ops.database_session {
-            return run_request(
-                &ops.fs,
-                &mut *session.lock().await,
-                &user,
-                request,
-                deadline,
-            )
-            .await;
+            return run_account_request(&ops, &mut *session.lock().await, &user, request, deadline)
+                .await;
         }
         let mut session = connect_before_deadline(&ops.fs, deadline).await?;
-        run_request(&ops.fs, &mut session, &user, request, deadline).await
+        run_account_request(&ops, &mut session, &user, request, deadline).await
     });
     timeout_at(deadline, worker)
         .await
         .map_err(|_| timed_out())?
         .map_err(|_| ResponseError::new(ErrorCode::Internal, "database operation interrupted"))?
+}
+
+async fn run_account_request(
+    ops: &Operations,
+    session: &mut impl SqlSession,
+    user: &str,
+    request: Request,
+    deadline: Instant,
+) -> Result<Value, ResponseError> {
+    let Request::SetConnectionLimit(change) = request else {
+        return run_request(&ops.fs, session, user, request, deadline).await;
+    };
+    recover_pending(&ops.fs, session, user).await?;
+    let mariadb = connection_limits(session, user, deadline).await?;
+    let mut response;
+    let desired: BTreeMap<String, u32> = match &change {
+        DbConnectionLimitChange::Set {
+            limit,
+            capture_previous,
+        } => {
+            response = json!({"user": user, "max_user_connections": limit});
+            if *capture_previous {
+                let postgresql = crate::postgresql::connection_limits(ops, user, deadline).await?;
+                response["previous"] = json!(DbConnectionLimits {
+                    mariadb: mariadb.clone(),
+                    postgresql
+                });
+            }
+            mariadb
+                .keys()
+                .map(|login| (login.clone(), u32::from(*limit)))
+                .collect()
+        }
+        DbConnectionLimitChange::Restore(previous) => {
+            if previous.mariadb.keys().ne(mariadb.keys()) {
+                return Err(ResponseError::new(
+                    ErrorCode::Conflict,
+                    "MariaDB logins changed during the plan update",
+                ));
+            }
+            response = json!({"restored": true});
+            previous.mariadb.clone()
+        }
+    };
+    let mut attempted = Vec::new();
+    let result = async {
+        for (login, previous) in &mariadb {
+            check_deadline(deadline)?;
+            let limit = desired.get(login).copied().ok_or_else(invalid_inventory)?;
+            if *previous != limit {
+                attempted.push((login, *previous));
+                set_connection_limit(session, login, limit).await?;
+            }
+        }
+        match change {
+            DbConnectionLimitChange::Set { limit, .. } => {
+                crate::postgresql::apply_connection_limit(ops, user, limit, deadline).await
+            }
+            DbConnectionLimitChange::Restore(previous) => {
+                crate::postgresql::restore_connection_limits(
+                    ops,
+                    user,
+                    &previous.postgresql,
+                    deadline,
+                )
+                .await
+            }
+        }
+    }
+    .await;
+    if let Err(error) = result {
+        // An ALTER USER can commit before its reply is lost. Reapply the
+        // exact previous values, including the last attempted login.
+        let mut failed = false;
+        for (login, previous) in attempted.into_iter().rev() {
+            if let Err(error) = set_connection_limit(session, login, previous).await {
+                tracing::error!(user, reason = %error.message, "MariaDB connection limit rollback failed");
+                failed = true;
+            }
+        }
+        if failed {
+            return Err(ResponseError::new(
+                ErrorCode::Internal,
+                "Could not restore the previous MariaDB connection limits",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(response)
 }
 
 async fn run_request(
@@ -349,10 +435,10 @@ async fn run_request(
         Request::TempUserCreate(db, browser, admin) => {
             temporary::create(fs, session, &db.identity(), &browser, admin, deadline).await
         }
-        Request::SetConnectionLimit(limit) => {
-            reconcile_connection_limit(session, user, limit, deadline).await?;
-            Ok(json!({"user": user, "max_user_connections": limit}))
-        }
+        Request::SetConnectionLimit(_) => Err(ResponseError::new(
+            ErrorCode::Internal,
+            "database connection limit requires an account operation",
+        )),
     }
 }
 
@@ -629,7 +715,7 @@ async fn create_database_with_owner(
             && is_paired(session, db).await?
             && session.authenticates(db, password, deadline).await?
         {
-            set_connection_limit(session, db.db_user, limit).await?;
+            set_connection_limit(session, db.db_user, limit.into()).await?;
             return Ok(());
         }
         return Err(ResponseError::new(
@@ -861,7 +947,7 @@ async fn set_password_with_limit(
     }
     check_deadline(deadline)?;
     if let Some(limit) = limit {
-        set_connection_limit(session, db.db_user, limit).await?;
+        set_connection_limit(session, db.db_user, limit.into()).await?;
         check_deadline(deadline)?;
     }
     let password = Zeroizing::new(SqlValue::from(password).as_sql(true));
@@ -879,7 +965,7 @@ async fn set_password_with_limit(
 async fn set_connection_limit(
     session: &mut impl SqlSession,
     login: &str,
-    limit: u16,
+    limit: u32,
 ) -> Result<(), ResponseError> {
     session
         .execute(&format!(
@@ -890,26 +976,27 @@ async fn set_connection_limit(
         .map_err(|error| sql_error("set database user connection limit", &error))
 }
 
-async fn reconcile_connection_limit(
+async fn connection_limits(
     session: &mut impl SqlSession,
     user: &str,
-    limit: u16,
     deadline: Instant,
-) -> Result<(), ResponseError> {
+) -> Result<BTreeMap<String, u32>, ResponseError> {
     check_deadline(deadline)?;
     let managed = managed_name("User", user);
     let rows = session
         .names(&format!(
-            "SELECT 'login', User FROM mysql.global_priv WHERE Host = 'localhost' AND {managed}"
+            "SELECT CAST(COALESCE(JSON_VALUE(Priv, '$.max_user_connections'), 0) AS CHAR), User
+             FROM mysql.global_priv WHERE Host = 'localhost' AND {managed} ORDER BY User"
         ))
         .await
         .map_err(|error| sql_error("inspect account database logins", &error))?;
-    for (_, login) in rows {
-        check_deadline(deadline)?;
-        validate::db_identifier(user, &login).map_err(|_| invalid_inventory())?;
-        set_connection_limit(session, &login, limit).await?;
-    }
-    Ok(())
+    rows.into_iter()
+        .map(|(limit, login)| {
+            validate::db_identifier(user, &login).map_err(|_| invalid_inventory())?;
+            let limit = limit.parse().map_err(|_| invalid_inventory())?;
+            Ok((login, limit))
+        })
+        .collect()
 }
 
 fn namespace(column: &str, user: &str) -> String {

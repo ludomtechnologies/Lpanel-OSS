@@ -11,12 +11,28 @@ pub struct BackupKey {
     pub archive: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseEngine {
+    #[default]
+    Mariadb,
+    Postgresql,
+}
+
+impl DatabaseEngine {
+    fn is_mariadb(&self) -> bool {
+        *self == Self::Mariadb
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupDatabase {
     pub id: i64,
     pub name: String,
     pub db_user: String,
+    #[serde(default, skip_serializing_if = "DatabaseEngine::is_mariadb")]
+    pub engine: DatabaseEngine,
 }
 
 #[derive(Deserialize, Serialize)]

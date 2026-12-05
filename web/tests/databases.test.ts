@@ -147,3 +147,76 @@ test.each([
   await router.push('/')
   expect(router.currentRoute.value.name).toBe('home')
 })
+
+test.each(['admin', 'client'] as const)('the %s database page supports PostgreSQL', async (role) => {
+  const account = { id: 1, username: 'alice', status: 'active', database_count: 0, plan: { max_databases: 1 } }
+  let enabled = role === 'client'
+  let created: unknown
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    const base = `/api/${role}`
+    if (path === `${base}/me`) return Response.json({ role })
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'token' })
+    if (path === `${base}/accounts`) return Response.json([account])
+    if (path === `${base}/jobs/91`) {
+      enabled = true
+      return Response.json({ id: '91', kind: 'postgresql.enable', status: 'ok' })
+    }
+    if (path === `${base}/databases/postgresql`) {
+      if (request.method === 'POST') return Response.json({ job_id: '91' }, { status: 202 })
+      return Response.json({ enabled, socket: '/run/postgresql', port: 55432, pending_job_id: null })
+    }
+    if (path === `${base}/databases`) {
+      if (request.method === 'POST') {
+        created = await request.json()
+        return Response.json({ password: 'generated-postgresql-password' }, { status: 201 })
+      }
+      return Response.json([{ id: 42, account_id: 1, account_username: 'alice',
+        name: 'alice_existing', db_user: 'alice_existing', engine: 'postgresql', phpmyadmin_available: false }])
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+
+  const app = renderer.createApp({ render: () => h(AppShell, { title: 'Lpanel' }) })
+  const pinia = createPinia()
+  const api = createPanelApi(role, `https://${role}.example.test`)
+  const router = createPanelRouter(createMemoryHistory(), LoginView, api, useSessionStore(pinia), [
+    { path: '/', name: 'home', component: { render: () => h('h2', 'Overview') } },
+    { path: '/databases', name: 'databases', component: role === 'admin' ? DatabasesView : ClientDatabasesView },
+  ])
+  app.provide(panelApiKey, api).use(pinia).use(router)
+  await router.push('/databases')
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('alice_existing'))
+  expect(root.content).not.toContain('Open phpMyAdmin')
+
+  if (role === 'admin') {
+    root.button('Enable PostgreSQL').click()
+    await nextTick()
+    root.findAll('dialog')[0].button('Enable PostgreSQL').click()
+    await vi.waitFor(() => expect(root.content).toContain('Completed'))
+    root.button('New database').click()
+  }
+  await vi.waitFor(() => expect(root.content).toContain('/run/postgresql'))
+  await nextTick()
+  const [form] = root.findAll('form')
+  const [accountSelect, engineSelect] = form.findAll('select')
+  accountSelect.options[1].selected = true
+  accountSelect.dispatchEvent(new Event('change'))
+  engineSelect.options[1].selected = true
+  engineSelect.dispatchEvent(new Event('change'))
+  for (const input of form.findAll('input')) {
+    input.value = 'app'
+    input.dispatchEvent(new Event('input'))
+  }
+  await nextTick()
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(created).toEqual({
+    account_id: 1, engine: 'postgresql', name: 'alice_app', db_user: 'alice_app',
+  }))
+  await vi.waitFor(() => expect(root.findAll('input')[0]?.value).toBe('generated-postgresql-password'))
+})

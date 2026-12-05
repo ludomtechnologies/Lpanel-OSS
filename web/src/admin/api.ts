@@ -227,6 +227,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async issueSsl(id: number) {
       return responseData(await api.POST('/api/admin/sites/{id}/ssl', { params: { path: { id } } }))
     },
+    async postgresql(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/databases/postgresql', { signal }))
+    },
+    async enablePostgresql(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/databases/postgresql', { signal }))
+    },
     async databases(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/databases', { signal }))
     },

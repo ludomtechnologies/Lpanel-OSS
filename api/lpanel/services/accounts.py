@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import logging
 import os
 import re
 from collections.abc import Iterator, Sequence
@@ -8,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
 
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
@@ -19,6 +21,7 @@ from lpanel.agent import (
     BOOT_ID_PATH,
     AgentAccountDeleteRefusedError,
     AgentClient,
+    AgentConflictError,
     AgentError,
     AgentNotFoundError,
     AgentProtocolError,
@@ -37,6 +40,8 @@ from lpanel.models import (
 )
 from lpanel.services import hosted_config
 from lpanel.services.audit import audit
+
+log = logging.getLogger(__name__)
 
 USERNAME_PATTERN = r"^[a-z][a-z0-9]{2,31}$"
 
@@ -144,20 +149,130 @@ def apply_database_connection_limits(
     if not limits:
         return
 
-    async def apply() -> None:
-        for user, limit in limits:
-            params = {"user": user, "max_user_connections": limit}
-            with hosted_config.dispatch(db, agent.timeout) as deadline:
-                result = await agent.call(
-                    "db.set_connection_limit",
-                    {**params, "dispatch_deadline_ns": deadline},
-                )
-                if result != params:
-                    raise AgentProtocolError(
-                        "Agent did not confirm the database connection limit."
-                    )
+    for user, limit in limits:
+        _set_database_connection_limit(db, agent, user, limit)
 
-    asyncio.run(apply())
+
+class _ConnectionLimits(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    mariadb: dict[str, int]
+    postgresql: dict[str, int]
+
+
+@contextmanager
+def _database_limit_reply(
+    db: Session, agent: AgentClient, params: dict[str, JsonValue]
+) -> Iterator[JsonValue]:
+    with hosted_config.dispatch(db, agent.timeout) as deadline:
+        yield asyncio.run(
+            agent.call(
+                "db.set_connection_limit", {**params, "dispatch_deadline_ns": deadline}
+            )
+        )
+
+
+def _set_database_connection_limit(
+    db: Session,
+    agent: AgentClient,
+    user: str,
+    limit: int,
+    *,
+    capture_previous: bool = False,
+) -> _ConnectionLimits | None:
+    expected: dict[str, JsonValue] = {"user": user, "max_user_connections": limit}
+    params = {**expected, "capture_previous": True} if capture_previous else expected
+    with _database_limit_reply(db, agent, params) as result:
+        if capture_previous and isinstance(result, dict):
+            try:
+                previous = _ConnectionLimits.model_validate(result.get("previous"))
+            except ValidationError:
+                raise AgentProtocolError(
+                    "Agent did not return previous database connection limits."
+                ) from None
+            if {
+                key: value for key, value in result.items() if key != "previous"
+            } == expected:
+                return previous
+        elif result == expected:
+            return None
+        raise AgentProtocolError("Agent did not confirm the database connection limit.")
+
+
+def _restore_database_connection_limits(
+    db: Session, agent: AgentClient, user: str, previous: _ConnectionLimits
+) -> None:
+    with _database_limit_reply(
+        db, agent, {"user": user, "previous": previous.model_dump(mode="json")}
+    ) as result:
+        if result != {"restored": True}:
+            raise AgentProtocolError(
+                "Agent did not restore previous database connection limits."
+            )
+
+
+@contextmanager
+def change_database_connection_limits(
+    db: Session, agent: AgentClient, limit: int | None, *filters: ColumnElement[bool]
+) -> Iterator[None]:
+    if limit is None:
+        yield
+        return
+    with db.begin():
+        eligible = (Account.deletion_pending.is_(False), *filters)
+        users = list(
+            db.scalars(select(Account.username).where(*eligible).order_by(Account.id))
+        )
+        postgres: list[JsonValue] = list(
+            db.scalars(
+                select(Account.username)
+                .join(Database, Database.account_id == Account.id)
+                .where(*eligible, Database.engine == "postgresql")
+                .distinct()
+                .order_by(Account.username)
+            )
+        )
+    if postgres:
+        try:
+            result = asyncio.run(
+                agent.call(
+                    "postgresql.validate_connection_limits",
+                    {"users": postgres, "max_user_connections": limit},
+                )
+            )
+        except AgentConflictError as exc:
+            raise AccountConflict(str(exc)) from exc
+        if result != {"available": True}:
+            raise AgentProtocolError(
+                "Agent did not confirm PostgreSQL connection capacity."
+            )
+
+    applied: list[tuple[str, _ConnectionLimits]] = []
+    try:
+        for user in users:
+            previous = _set_database_connection_limit(
+                db, agent, user, limit, capture_previous=True
+            )
+            assert previous is not None
+            applied.append((user, previous))
+        yield
+    except Exception as original:
+        failed = False
+        for user, previous in reversed(applied):
+            try:
+                _restore_database_connection_limits(db, agent, user, previous)
+            except AgentError:
+                log.exception(
+                    "Could not restore database connection limit for %s", user
+                )
+                failed = True
+        if failed:
+            raise AgentProtocolError(
+                "Could not restore all previous database connection limits."
+            ) from original
+        if isinstance(original, AgentConflictError):
+            raise AccountConflict(str(original)) from original
+        raise
 
 
 @contextmanager
@@ -221,7 +336,7 @@ def create(
     provision_job_id: int | None = None,
     reserved_account_id: int | None = None,
 ) -> Account:
-    if re.fullmatch(USERNAME_PATTERN, username) is None:
+    if username == "postgres" or re.fullmatch(USERNAME_PATTERN, username) is None:
         raise AccountValidationError("Invalid account username.")
     with hosted_config.lock(db, database_path), _account_lock(database_path, username):
         with write_transaction(db):
@@ -386,27 +501,34 @@ def update(
         hosted_config.lock(db, database_path),
         lock_existing(db, database_path, account_id),
     ):
-        with write_transaction(db):
+        with db.begin():
             account = get(db, account_id)
             require_available(account)
             plan = _get_plan(db, plan_id)
             previous_plan_id = account.plan_id
             previous_plan = _get_plan(db, previous_plan_id)
-            account.plan_id = plan.id
+            # Reapplying the same plan reconciles an earlier uncertain response.
+            limit = (
+                plan.max_db_user_connections
+                if previous_plan_id == plan_id
+                or previous_plan.max_db_user_connections != plan.max_db_user_connections
+                else None
+            )
+        with (
+            change_database_connection_limits(
+                db, agent, limit, Account.id == account_id
+            ),
+            write_transaction(db),
+        ):
+            account.plan_id = plan_id
             audit(
                 db,
                 "account.update",
                 f"account:{account.id}",
                 user_id=user_id,
                 ip=ip,
-                details={"previous_plan_id": previous_plan_id, "plan_id": plan.id},
+                details={"previous_plan_id": previous_plan_id, "plan_id": plan_id},
             )
-        # An explicit reapplication also lets callers retry a lost agent reply.
-        if (
-            previous_plan_id == plan.id
-            or previous_plan.max_db_user_connections != plan.max_db_user_connections
-        ):
-            apply_database_connection_limits(db, agent, Account.id == account_id)
     return account
 
 

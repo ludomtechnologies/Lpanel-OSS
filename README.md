@@ -96,6 +96,20 @@ Run clients' Node.js apps on separate VMs. They can sit on a private network beh
 
 Nodes always run the same Lpanel version as their panel and update with it. Full details: [docs/NODES.md](docs/NODES.md). *(Node app hosting is on the roadmap: the installer side is ready, and the panel features arrive in v1.1 and v1.2.)*
 
+## PostgreSQL
+
+Enable PostgreSQL in **Admin → Databases**. The agent installs the distribution
+packages and creates a dedicated cluster on the panel server.
+
+Choose **PostgreSQL** when creating a database, then configure the local application
+with the generated login and password. Use Unix socket directory `/run/postgresql`
+and port `55432` in the connection settings. MariaDB and PostgreSQL share the
+account's database count limit and naming rules. Each PostgreSQL login has the
+plan's database connection limit. Account backups include PostgreSQL dumps and
+support restoring them when the cluster has sufficient storage headroom.
+
+See [PostgreSQL operation and limits](docs/POSTGRESQL.md).
+
 ## Updates
 
 New versions are published as [GitHub releases](https://github.com/ludomtechnologies/Lpanel-OSS/releases). Every server checks daily and installs updates on its channel automatically. Each update is checksum-verified (and signature-verified, if signing is set up), the database is backed up first, and the server rolls back automatically if the new version fails its health check.

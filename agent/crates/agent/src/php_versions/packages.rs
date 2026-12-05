@@ -370,6 +370,16 @@ pub(super) async fn plan_install(
             _ => requests.push(format!("{name}={candidate}")),
         }
     }
+    plan_install_requests(ops, before, requests, Some((branch, candidate)), deadline).await
+}
+
+async fn plan_install_requests(
+    ops: &PhpHost<'_>,
+    before: &PackageState,
+    requests: Vec<String>,
+    php_branch: Option<(&str, &str)>,
+    deadline: Instant,
+) -> Result<InstallPlan, ResponseError> {
     let plan = simulate(ops, &install_args(&requests), deadline).await?;
     let mut changes = BTreeMap::new();
     for (action, name, details) in plan_actions(&plan) {
@@ -380,7 +390,11 @@ pub(super) async fn plan_install(
                 let previous = before.packages.get(&key);
                 let allowed = match previous {
                     None => details.starts_with('('),
-                    Some(pkg) if package_name(&key).starts_with(branch) && version == candidate => {
+                    Some(pkg)
+                        if php_branch.is_some_and(|(branch, candidate)| {
+                            package_name(&key).starts_with(branch) && version == candidate
+                        }) =>
+                    {
                         match pkg.status.as_str() {
                             "rc " => details.starts_with('('),
                             "ii " => {
@@ -408,7 +422,8 @@ pub(super) async fn plan_install(
     }
     if requests.iter().any(|request| {
         !changes.iter().any(|(key, version)| {
-            request.split_once('=') == Some((package_name(key), version.as_str()))
+            request == package_name(key)
+                || request.split_once('=') == Some((package_name(key), version.as_str()))
         })
     }) {
         return Err(conflict(UNSAFE_PLAN));
@@ -418,6 +433,81 @@ pub(super) async fn plan_install(
         changes,
         archives: BTreeMap::new(),
     })
+}
+
+/// An install from distribution repositories that changes only absent packages.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DistributionInstall {
+    before: PackageState,
+    plan: InstallPlan,
+}
+
+impl DistributionInstall {
+    pub(crate) async fn prepare(
+        host: &PhpHost<'_>,
+        package: &str,
+        deadline: Instant,
+    ) -> Result<Option<Self>, ResponseError> {
+        let platform = distribution(host.fs).ok_or_else(|| conflict("Unsupported distribution"))?;
+        check_package_database(host, deadline).await?;
+        let before = PackageState::read(host, deadline).await?;
+        if before
+            .packages
+            .iter()
+            .any(|(key, entry)| package_name(key) == package && entry.status == "ii ")
+        {
+            return Ok(None);
+        }
+        let policy = source_policy(host, deadline).await?;
+        let official = official_indexes(&policy, &platform);
+        let mut plan =
+            plan_install_requests(host, &before, vec![package.to_owned()], None, deadline).await?;
+        plan.verify_sources(host, deadline, |_, index| official.contains(index))
+            .await?;
+        for request in &mut plan.requests {
+            if let Some((_, version)) = plan
+                .changes
+                .iter()
+                .find(|(key, _)| package_name(key) == request)
+            {
+                request.push('=');
+                request.push_str(version);
+            }
+        }
+        Ok(Some(Self { before, plan }))
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        host: &PhpHost<'_>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        let args = install_args(&self.plan.requests);
+        // Verify that pinning the explicit package has not changed the APT solve.
+        let current = plan_install_requests(
+            host,
+            &self.before,
+            self.plan.requests.clone(),
+            None,
+            deadline,
+        )
+        .await?;
+        if current.changes != self.plan.changes {
+            return Err(conflict("The distribution package plan changed"));
+        }
+        package_run(host, &args, deadline, "Install distribution packages").await?;
+        self.plan.verify(host, &self.before, deadline).await
+    }
+
+    pub(crate) async fn rollback(
+        &self,
+        host: &PhpHost<'_>,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        rollback_install(host, &self.before, &self.plan, deadline).await?;
+        self.before.verify_restored(host, deadline).await
+    }
 }
 
 pub(super) async fn rollback_install(

@@ -317,6 +317,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/databases/postgresql": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Postgresql Status */
+        get: operations["postgresql_status_api_admin_databases_postgresql_get"];
+        put?: never;
+        /** Enable Postgresql */
+        post: operations["enable_postgresql_api_admin_databases_postgresql_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/dns/template": {
         parameters: {
             query?: never;
@@ -1778,6 +1796,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/databases/postgresql": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Postgresql Status */
+        get: operations["postgresql_status_api_client_databases_postgresql_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/dns/zones": {
         parameters: {
             query?: never;
@@ -3049,6 +3084,12 @@ export interface components {
             account_id: number;
             /** Db User */
             db_user: string;
+            /**
+             * Engine
+             * @default mariadb
+             * @enum {string}
+             */
+            engine?: "mariadb" | "postgresql";
             /** Name */
             name: string;
         };
@@ -3060,6 +3101,11 @@ export interface components {
             account_username: string;
             /** Db User */
             db_user: string;
+            /**
+             * Engine
+             * @enum {string}
+             */
+            engine: "mariadb" | "postgresql";
             /** Id */
             id: number;
             /**
@@ -3319,6 +3365,12 @@ export interface components {
              */
             db_user: string;
             /**
+             * Engine
+             * @default mariadb
+             * @enum {string}
+             */
+            engine?: "mariadb" | "postgresql";
+            /**
              * Name
              * @description Full database name with the account prefix.
              */
@@ -3342,6 +3394,11 @@ export interface components {
             created_at: string;
             /** Db User */
             db_user: string;
+            /**
+             * Engine
+             * @enum {string}
+             */
+            engine: "mariadb" | "postgresql";
             /** Id */
             id: number;
             /** Name */
@@ -3367,6 +3424,11 @@ export interface components {
             created_at: string;
             /** Db User */
             db_user: string;
+            /**
+             * Engine
+             * @enum {string}
+             */
+            engine: "mariadb" | "postgresql";
             /** Id */
             id: number;
             /** Name */
@@ -3417,6 +3479,11 @@ export interface components {
             created_at: string;
             /** Db User */
             db_user: string;
+            /**
+             * Engine
+             * @enum {string}
+             */
+            engine: "mariadb" | "postgresql";
             /** Id */
             id: number;
             /** Name */
@@ -4664,6 +4731,31 @@ export interface components {
             /** Sort Order */
             sort_order?: number;
         };
+        /** PostgresqlAdminStatus */
+        PostgresqlAdminStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Port */
+            port: number;
+            /** Socket */
+            socket: string;
+        };
+        /** PostgresqlEnableAccepted */
+        PostgresqlEnableAccepted: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** PostgresqlStatus */
+        PostgresqlStatus: {
+            /** Enabled */
+            enabled: boolean;
+            /** Port */
+            port: number;
+            /** Socket */
+            socket: string;
+        };
         /** PublicPlanDetailView */
         PublicPlanDetailView: {
             /** Bandwidth Gb */
@@ -4906,6 +4998,12 @@ export interface components {
         };
         /** SavedDatabase */
         SavedDatabase: {
+            /**
+             * Engine
+             * @default mariadb
+             * @enum {string}
+             */
+            engine?: "mariadb" | "postgresql";
             /** Id */
             id: string;
             /** Name */
@@ -6121,6 +6219,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    postgresql_status_api_admin_databases_postgresql_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PostgresqlAdminStatus"];
+                };
+            };
+        };
+    };
+    enable_postgresql_api_admin_databases_postgresql_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PostgresqlEnableAccepted"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
                 };
             };
         };
@@ -9057,6 +9204,26 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postgresql_status_api_client_databases_postgresql_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PostgresqlStatus"];
+                };
             };
         };
     };

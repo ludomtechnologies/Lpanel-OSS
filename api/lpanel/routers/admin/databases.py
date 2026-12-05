@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from starlette.concurrency import run_in_threadpool
 
 from lpanel.agent import (
     AgentConflictError,
@@ -16,7 +17,7 @@ from lpanel.agent import (
     AgentValidationError,
 )
 from lpanel.config import Settings
-from lpanel.models import Database, User
+from lpanel.models import Database, DatabaseEngine, User
 from lpanel.routers.dependencies import (
     Agent,
     DatabasePath,
@@ -27,7 +28,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import accounts, databases
+from lpanel.services import accounts, databases, postgresql
 from lpanel.services.phpmyadmin import installed
 
 router = APIRouter(prefix="/databases")
@@ -46,6 +47,7 @@ class DatabasePassword(BaseModel):
 
 
 class DatabaseCreate(DatabasePassword):
+    engine: DatabaseEngine = "mariadb"
     account_id: int = Field(strict=True, ge=1, le=2**63 - 1)
     name: str = Field(
         max_length=64, description="Full database name with the account prefix."
@@ -62,6 +64,7 @@ class DatabaseView(BaseModel):
     account_id: int
     name: str
     db_user: str
+    engine: DatabaseEngine
     pending_action: databases.PendingAction | None
     password_reset_required: bool
     created_at: datetime
@@ -127,10 +130,38 @@ def list_databases(db: Db) -> list[DatabaseListItem]:
     return [
         DatabaseListItem(
             **DatabaseView.model_validate(database).model_dump(),
-            phpmyadmin_available=available and database.pending_operation is None,
+            phpmyadmin_available=(
+                available
+                and database.engine == "mariadb"
+                and database.pending_operation is None
+            ),
         )
         for database in databases.list_databases(db)
     ]
+
+
+@router.get("/postgresql")
+async def postgresql_status(agent: Agent, db: Db) -> postgresql.PostgresqlAdminStatus:
+    with database_errors():
+        status = await postgresql.status(agent)
+    pending = await run_in_threadpool(postgresql.pending_job, db)
+    return postgresql.PostgresqlAdminStatus(
+        **status.model_dump(), pending_job_id=str(pending.id) if pending else None
+    )
+
+
+@router.post(
+    "/postgresql",
+    status_code=202,
+    dependencies=[Depends(require_license_active)],
+    responses={402: {"model": LicenseRestrictionResponse}},
+)
+def enable_postgresql(
+    request: Request, user: Admin, db: Db
+) -> postgresql.PostgresqlEnableAccepted:
+    return postgresql.PostgresqlEnableAccepted(
+        job_id=postgresql.enqueue(db, user.id, client_ip(request))
+    )
 
 
 @router.get("/{id}", dependencies=[Depends(require_admin)])
@@ -163,6 +194,7 @@ def create_database(
             account_id=data.account_id,
             name=data.name,
             db_user=data.db_user,
+            engine=data.engine,
             password=data.supplied_password(),
             secret_key=settings.secret_key.get_secret_value(),
             user_id=user.id,

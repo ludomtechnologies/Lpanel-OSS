@@ -571,7 +571,7 @@ def _available_database(
     query = (
         select(Database, Account)
         .join(Account, Database.account_id == Account.id)
-        .where(Database.id == database_id)
+        .where(Database.id == database_id, Database.engine == "mariadb")
         .execution_options(populate_existing=True)
     )
     if user.role == "client":

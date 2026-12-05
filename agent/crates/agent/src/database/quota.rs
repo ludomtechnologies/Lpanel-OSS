@@ -39,7 +39,24 @@ pub(crate) async fn refresh(
         return sample(&ops.fs, &mut *session, user, owner.uid, files, deadline).await;
     }
     let mut session = connect_before_deadline(&ops.fs, deadline).await?;
-    sample(&ops.fs, &mut session, user, owner.uid, files, deadline).await
+    let (reading, postgres) = tokio::join!(
+        sample(&ops.fs, &mut session, user, owner.uid, files, deadline),
+        crate::postgresql::quota_bytes(ops, user, deadline),
+    );
+    let mut reading = reading?;
+    let (bytes, complete) = postgres.unwrap_or_else(|error| {
+        tracing::warn!(reason = %error.message, "PostgreSQL usage reading incomplete");
+        (0, false)
+    });
+    reading["database_bytes"] = json!(
+        reading["database_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(bytes)
+    );
+    reading["database_complete"] =
+        json!(reading["database_complete"].as_bool() == Some(true) && complete);
+    Ok(reading)
 }
 
 pub(super) async fn sample(

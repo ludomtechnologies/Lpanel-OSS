@@ -750,6 +750,10 @@ pub fn account_create_params<'a>(
     passwd_path: &Path,
 ) -> Result<(&'a str, Option<u32>), ResponseError> {
     let user = account_user_param(params, passwd_path)?;
+    // Legacy hosting accounts with this name must remain manageable.
+    if user == "postgres" {
+        return Err(invalid("username: reserved PostgreSQL system account"));
+    }
     let disk_mb = match params.get("disk_mb") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -1381,18 +1385,80 @@ pub fn db_user_connections_param(
         .transpose()
 }
 
-pub fn db_connection_limit_params<'a>(
-    params: &'a Map<String, Value>,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbConnectionLimits {
+    pub mariadb: std::collections::BTreeMap<String, u32>,
+    pub postgresql: std::collections::BTreeMap<String, u16>,
+}
+
+pub enum DbConnectionLimitChange {
+    Set { limit: u16, capture_previous: bool },
+    Restore(DbConnectionLimits),
+}
+
+pub fn db_connection_limit_params(
+    params: &Map<String, Value>,
     passwd_path: &Path,
-) -> Result<(&'a str, u16), ResponseError> {
-    if params.len() != 2 {
-        return Err(invalid(
-            "expected only user and max_user_connections parameters",
-        ));
+) -> Result<DbConnectionLimitChange, ResponseError> {
+    let user = account_user_param(params, passwd_path)?;
+    if let Some(previous) = params.get("previous").filter(|_| params.len() == 2) {
+        let previous: DbConnectionLimits = serde_json::from_value(previous.clone())
+            .map_err(|_| invalid("invalid previous database connection limits"))?;
+        for login in previous.mariadb.keys().chain(previous.postgresql.keys()) {
+            db_identifier(user, login)?;
+        }
+        return Ok(DbConnectionLimitChange::Restore(previous));
     }
+    let capture_previous = match params.get("capture_previous") {
+        None if params.len() == 2 => false,
+        Some(Value::Bool(value)) if params.len() == 3 => *value,
+        _ => {
+            return Err(invalid(
+                "expected user, max_user_connections and optional capture_previous",
+            ));
+        }
+    };
     let limit = db_user_connections_param(params)?
         .ok_or_else(|| invalid("expected a max_user_connections parameter"))?;
-    Ok((account_user_param(params, passwd_path)?, limit))
+    Ok(DbConnectionLimitChange::Set {
+        limit,
+        capture_previous,
+    })
+}
+
+pub fn postgresql_connection_budget<'a>(
+    params: &'a Map<String, Value>,
+    passwd_path: &Path,
+) -> Result<(Vec<&'a str>, u16), ResponseError> {
+    let limit = db_user_connections_param(params)?
+        .ok_or_else(|| invalid("expected a max_user_connections parameter"))?;
+    let users = params
+        .get("users")
+        .and_then(Value::as_array)
+        .filter(|users| !users.is_empty() && users.len() <= 4096 && params.len() == 2)
+        .ok_or_else(|| invalid("expected PostgreSQL accounts and max_user_connections"))?;
+    let mut names = Vec::with_capacity(users.len());
+    for user in users {
+        let name = user
+            .as_str()
+            .ok_or_else(|| invalid("expected a PostgreSQL account name"))?;
+        username_at(name, passwd_path)?;
+        names.push(name);
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok((names, limit))
+}
+
+pub fn postgresql_component(params: &Map<String, Value>) -> Result<(), ResponseError> {
+    empty_params(params, "PostgreSQL component operations take no parameters")
+}
+
+pub fn postgresql_major(value: &str) -> bool {
+    value.len() == 2
+        && value.as_bytes().iter().all(u8::is_ascii_digit)
+        && value.parse::<u8>().is_ok_and(|version| version >= 15)
 }
 
 pub fn db_create_params<'a>(

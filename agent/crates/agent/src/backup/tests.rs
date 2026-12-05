@@ -30,6 +30,7 @@ fn database() -> BackupDatabase {
         id: 188,
         name: "alice_blog".into(),
         db_user: "alice_blog".into(),
+        engine: DatabaseEngine::Mariadb,
     }
 }
 
@@ -233,6 +234,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
         version: 1,
         owner: owner(),
         suspended: false,
+        failed_databases: BTreeSet::new(),
         account: BackupCreate {
             user: "alice".into(),
             account_uid: owner().uid,
@@ -252,6 +254,7 @@ fn account_archive_round_trip_with_a_stub_database_dump() {
                     id: 190,
                     name: "alice_events".into(),
                     db_user: "alice_events".into(),
+                    engine: DatabaseEngine::Mariadb,
                 },
             ],
         },
@@ -419,6 +422,7 @@ fn a_truncated_gzip_stream_is_rejected_before_restore() {
         Manifest {
             version: 1,
             suspended: false,
+            failed_databases: BTreeSet::new(),
             owner: owner(),
             account: BackupCreate {
                 user: "alice".into(),
@@ -572,6 +576,7 @@ fn retained_archives_count_against_only_their_account_and_cannot_be_unlinked_whi
                 version: 1,
                 owner: owner(),
                 suspended: false,
+                failed_databases: BTreeSet::new(),
                 account: BackupCreate {
                     account_id,
                     archive: "0123456789abcdef0123456789abcdef".into(),
@@ -609,4 +614,191 @@ fn socket_argument_is_usable_after_exec() {
         socket_arg(&fs).unwrap(),
         format!("--socket={}", socket.display()).as_str()
     );
+}
+
+#[test]
+fn mixed_backups_preserve_the_archive_engine_and_restore_only_the_matching_member() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let fs = FsRoot::new(root.path()).unwrap();
+    let mut account = input(owner());
+    let postgres = BackupDatabase {
+        id: 192,
+        name: "alice_postgres".into(),
+        db_user: "alice_postgres".into(),
+        engine: DatabaseEngine::Postgresql,
+    };
+    account.databases = vec![database(), postgres.clone()];
+    let manifest = Manifest {
+        version: 1,
+        owner: owner(),
+        suspended: false,
+        failed_databases: BTreeSet::new(),
+        account,
+    };
+    let mut maria_dump = tempfile::tempfile().unwrap();
+    maria_dump.write_all(SQL).unwrap();
+    maria_dump.rewind().unwrap();
+    let mut postgres_dump = tempfile::tempfile().unwrap();
+    postgres_dump.write_all(b"PGDMP fake custom dump").unwrap();
+    postgres_dump.rewind().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = publish_test_archive(
+        &fs,
+        &store,
+        manifest,
+        tempfile::tempfile().unwrap(),
+        vec![maria_dump, postgres_dump],
+        deadline,
+    )
+    .unwrap();
+    assert_eq!(result["databases"][0]["engine"], "mariadb");
+    assert_eq!(result["databases"][1]["engine"], "postgresql");
+    assert!(result["databases"][1]["restore_storage_warning"].is_null());
+    assert!(result["databases"][1]["restore_unsupported_reason"].is_null());
+    let mut recovered = Vec::new();
+    extract(
+        &store,
+        store.open_archive(91, ID).unwrap(),
+        (owner(), 91, ID, "alice"),
+        Some(&postgres),
+        deadline,
+    )
+    .unwrap()
+    .read_to_end(&mut recovered)
+    .unwrap();
+    assert_eq!(recovered, b"PGDMP fake custom dump");
+    assert!(
+        extract(
+            &store,
+            store.open_archive(91, ID).unwrap(),
+            (owner(), 91, ID, "alice"),
+            Some(&BackupDatabase {
+                engine: DatabaseEngine::Mariadb,
+                ..postgres
+            }),
+            deadline,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn failed_postgresql_dump_keeps_account_files_and_the_other_dump() {
+    use std::{future::Future, pin::Pin};
+
+    if !geteuid().is_root() {
+        return;
+    }
+
+    struct Dumps;
+    impl crate::command::CommandRunner for Dumps {
+        fn run<'a>(
+            &'a self,
+            command: &'a Command,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Output>> + Send + 'a>> {
+            Box::pin(async move {
+                let any = |value: &str| command.args.iter().any(|arg| arg == value);
+                if any("save-files") {
+                    command.output_file().unwrap().write_all(b"account files")?;
+                }
+                if any("/usr/lib/postgresql/15/bin/pg_dump") {
+                    if any("alice_failed") {
+                        return Ok(Output {
+                            status: std::process::ExitStatus::from_raw(1 << 8),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    assert!(any("alice_good"));
+                    command
+                        .output_file()
+                        .unwrap()
+                        .write_all(b"PGDMP successful")?;
+                }
+                Ok(success())
+            })
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let tenant = if geteuid().is_root() {
+        Owner {
+            uid: 23001,
+            gid: 23001,
+        }
+    } else {
+        owner()
+    };
+    seed_account(root.path(), &fs, "alice", tenant);
+    for path in ["run", "var/lib/lpanel-agent/postgresql/accounts/alice"] {
+        fs.durable_private_directory(Path::new(path)).unwrap();
+    }
+    fs.write_atomic(
+        "/var/lib/lpanel-agent/postgresql/enabled",
+        b"15",
+        0o600,
+        owner(),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.path().join("etc/passwd"))
+        .unwrap()
+        .write_all(b"postgres:x:105:105::/var/lib/postgresql:/bin/bash\n")
+        .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.path().join("etc/group"))
+        .unwrap()
+        .write_all(b"postgres:x:105:\n")
+        .unwrap();
+    let mut account = input(tenant);
+    for (id, name) in [(189, "alice_failed"), (190, "alice_good")] {
+        fs.write_atomic(
+            format!("/var/lib/lpanel-agent/postgresql/accounts/alice/{name}"),
+            json!({"db_user": name, "request_id": ID, "phase": "ready"})
+                .to_string()
+                .as_bytes(),
+            0o600,
+            owner(),
+        )
+        .unwrap();
+        account.databases.push(BackupDatabase {
+            id,
+            name: name.into(),
+            db_user: name.into(),
+            engine: DatabaseEngine::Postgresql,
+        });
+    }
+    let good = account.databases[1].clone();
+    let ops = Operations::new(fs, Arc::new(Dumps), Default::default());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = create(&ops, account, owner().gid, deadline, archive_result)
+        .await
+        .unwrap();
+    assert_eq!(
+        result["databases"][0]["restore_unsupported_reason"],
+        FAILED_DUMP_REASON
+    );
+    assert!(result["databases"][1]["restore_unsupported_reason"].is_null());
+    let store = store(root.path());
+    for (db, expected) in [
+        (None, b"account files".as_slice()),
+        (Some(&good), b"PGDMP successful"),
+    ] {
+        let mut bytes = Vec::new();
+        extract(
+            &store,
+            store.open_archive(91, ID).unwrap(),
+            (tenant, 91, ID, "alice"),
+            db,
+            deadline,
+        )
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+        assert_eq!(bytes, expected);
+    }
 }

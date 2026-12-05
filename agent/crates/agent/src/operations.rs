@@ -26,10 +26,11 @@ use crate::{
     acme::{AcmeError, AcmeIssuer, InstantAcme},
     appinstall, backup,
     command::{Command, CommandRunner},
-    config_txn::{CONFIG_LOCK, ConfigError, RecoveryHealth, ServiceRecoveryError},
+    config_txn::{ConfigError, RecoveryHealth, ServiceRecoveryError},
     database, dns, firewall,
     fs_root::{FsRoot, JOURNAL_DIR, Owner, RESTART_GUARD_EXTENSION},
-    guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, rebuild, site,
+    guard, hosted_runtime, license, mail, monitoring, php_versions, phpmyadmin, pki, postgresql,
+    rebuild, site,
     system_info::{self, PHP_ROOT},
     tools,
 };
@@ -445,6 +446,44 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("dns.validate", |_, params, _| {
         Box::pin(async move { dns::validate(params) })
     }),
+    ("postgresql.status", |ops, params, _| {
+        Box::pin(async move { postgresql::component::status(ops, params) })
+    }),
+    ("postgresql.enable", |ops, params, deadline| {
+        Box::pin(postgresql::component::enable(ops, params, deadline))
+    }),
+    ("postgresql.create", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Create,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.delete", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Delete,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.reconcile", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::Reconcile,
+            params,
+            deadline,
+        ))
+    }),
+    ("postgresql.set_password", |ops, params, deadline| {
+        Box::pin(postgresql::dispatch(
+            ops,
+            postgresql::Action::SetPassword,
+            params,
+            deadline,
+        ))
+    }),
     ("db.create", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -477,6 +516,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    (
+        "postgresql.validate_connection_limits",
+        |ops, params, deadline| {
+            Box::pin(postgresql::validate_connection_limits(
+                ops, params, deadline,
+            ))
+        },
+    ),
     ("db.set_connection_limit", |ops, params, deadline| {
         Box::pin(database::dispatch(
             ops,
@@ -691,7 +738,7 @@ impl Operations {
             None
         };
         // A manual restart must never load a config being staged or rolled back.
-        let lock = timeout_at(deadline, CONFIG_LOCK.lock())
+        let lock = timeout_at(deadline, self.fs.queue_configuration())
             .await
             .map_err(|_| timed_out())?;
         let unit = format!("{service}.service");

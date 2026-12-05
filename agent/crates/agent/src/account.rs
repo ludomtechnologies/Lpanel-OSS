@@ -660,38 +660,48 @@ async fn finish_deletion(
             .write_atomic(path, &encode(account)?, 0o600, agent_owner())
             .map_err(fs_error)
     };
-    if matches!(
-        account.database_cleanup_progress,
-        CleanupProgress::Pending | CleanupProgress::RevokedThrough(_)
-    ) {
-        let after = match &account.database_cleanup_progress {
-            CleanupProgress::RevokedThrough(name) => Some(name.clone()),
-            _ => None,
-        };
-        // A just-committed Unix deletion can use the entire RPC deadline.
-        // Give SQL revocation time to run even after the caller times out.
-        let revoke_deadline = deadline.max(Instant::now() + MIN_REVOCATION_TIME);
-        mariadb::revoke_account_logins(ops, user, lock, after, revoke_deadline, |name| {
-            write_progress(&mut account, CleanupProgress::RevokedThrough(name))
-        })
-        .await?;
-        write_progress(&mut account, CleanupProgress::Revoked)?;
-    }
-    let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
-    let sql = async {
-        match account.database_cleanup_progress {
-            CleanupProgress::GrantsVerified => return Ok(()),
-            CleanupProgress::Complete => {
-                // Older agents could record completion despite residual grants.
-                mariadb::check_namespace_available(ops, user, deadline).await?;
-            }
-            _ => mariadb::cleanup_account(ops, user, lock, deadline).await?,
+    let account_cleanup = async {
+        if matches!(
+            account.database_cleanup_progress,
+            CleanupProgress::Pending | CleanupProgress::RevokedThrough(_)
+        ) {
+            let after = match &account.database_cleanup_progress {
+                CleanupProgress::RevokedThrough(name) => Some(name.clone()),
+                _ => None,
+            };
+            // A just-committed Unix deletion can use the entire RPC deadline.
+            // Give SQL revocation time to run even after the caller times out.
+            let revoke_deadline = deadline.max(Instant::now() + MIN_REVOCATION_TIME);
+            mariadb::revoke_account_logins(ops, user, lock, after, revoke_deadline, |name| {
+                write_progress(&mut account, CleanupProgress::RevokedThrough(name))
+            })
+            .await?;
+            write_progress(&mut account, CleanupProgress::Revoked)?;
         }
-        write_progress(&mut account, CleanupProgress::GrantsVerified)
+        let home = finish_home_cleanup(ops.fs.clone(), user.to_owned(), account.state, deadline);
+        let sql = async {
+            match account.database_cleanup_progress {
+                CleanupProgress::GrantsVerified => return Ok(()),
+                CleanupProgress::Complete => {
+                    // Older agents could record completion despite residual grants.
+                    mariadb::check_namespace_available(ops, user, deadline).await?;
+                }
+                _ => mariadb::cleanup_account(ops, user, lock, deadline).await?,
+            }
+            write_progress(&mut account, CleanupProgress::GrantsVerified)
+        };
+        let (sql, home) = tokio::join!(sql, home);
+        sql?;
+        home
     };
-    let (sql, home) = tokio::join!(sql, home);
-    sql?;
-    home?;
+    let postgres = crate::postgresql::cleanup_account(
+        ops,
+        user,
+        deadline.max(Instant::now() + MIN_REVOCATION_TIME),
+    );
+    let (account_cleanup, postgres) = tokio::join!(account_cleanup, postgres);
+    account_cleanup?;
+    postgres?;
     crate::guard::forget_account(&ops.fs, user).map_err(fs_error)?;
     ops.fs.remove_file(path).map_err(fs_error)?;
     Ok(json!({"user": user, "deleted": true}))
@@ -907,6 +917,35 @@ fn created(user: &str, disk_mb: Option<u32>, quota_enforced: bool) -> Value {
 
 fn passwd_entry(fs: &FsRoot, user: &str) -> Result<Option<Vec<u8>>, ResponseError> {
     local_entry(fs, "/etc/passwd", user)
+}
+
+pub(crate) fn postgresql_system_owner(fs: &FsRoot) -> Result<Option<Owner>, ResponseError> {
+    let user = "postgres";
+    if read_account(fs, &Path::new(STATE_DIR).join("postgres.json"))?.is_some() {
+        return Err(conflict(
+            "PostgreSQL requires its system account name to be available",
+        ));
+    }
+    let passwd = passwd_entry(fs, user)?;
+    let group = local_entry(fs, "/etc/group", user)?;
+    match (passwd, group) {
+        (None, None) => Ok(None),
+        (Some(passwd), group) => {
+            let fields: Vec<_> = passwd.split(|&byte| byte == b':').collect();
+            if let [_, _, uid, gid, _, _, _] = fields.as_slice()
+                && let (Some(uid @ 1..=999), Some(gid @ 1..=999)) =
+                    (numeric_field(uid), numeric_field(gid))
+            {
+                let owner = Owner { uid, gid };
+                identity::verify_group(group.as_deref(), owner)?;
+                return Ok(Some(owner));
+            }
+            Err(conflict(
+                "PostgreSQL requires a dedicated system account and group",
+            ))
+        }
+        (None, Some(_)) => Err(conflict("The PostgreSQL system group is already occupied")),
+    }
 }
 
 fn shadow_command(
