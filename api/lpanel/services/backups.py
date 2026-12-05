@@ -25,7 +25,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from sqlalchemy import Engine, select
+from sqlalchemy import ColumnElement, Engine, case, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -238,13 +238,23 @@ def inventory(db: Session, owner: int) -> list[BackupAccountView]:
     return list(own.values())
 
 
+def _active_backup_work() -> ColumnElement[bool]:
+    # Keep a push's verified backup available until publication settles.
+    params = case((func.json_valid(Job.params) == 1, Job.params), else_=literal("{}"))
+    return Job.status.in_(PENDING) & (
+        (Job.kind == KIND)
+        | (
+            (Job.kind == "appinstall.run")
+            & func.json_extract(params, "$.wordpress_backup_job_id").is_not(None)
+        )
+    )
+
+
 def busy(db: Session, account_id: int) -> bool:
     return (
         db.scalar(
             select(Job.id)
-            .where(
-                Job.account_id == account_id, Job.kind == KIND, Job.status.in_(PENDING)
-            )
+            .where(Job.account_id == account_id, _active_backup_work())
             .limit(1)
         )
         is not None
@@ -253,7 +263,9 @@ def busy(db: Session, account_id: int) -> bool:
 
 def require_idle(db: Session, account_id: int) -> None:
     if busy(db, account_id):
-        raise BackupConflict("A backup or restore is already queued for this account.")
+        raise BackupConflict(
+            "A backup, restore or WordPress push is already queued for this account."
+        )
 
 
 def queue_backup(
@@ -837,11 +849,7 @@ def _maintenance(
             .where(Job.status.not_in(PENDING))
             .order_by(AccountBackup.account_id, Job.id.desc())
         )
-        active = set(
-            db.scalars(
-                select(Job.account_id).where(Job.kind == KIND, Job.status.in_(PENDING))
-            )
-        )
+        active = set(db.scalars(select(Job.account_id).where(_active_backup_work())))
         for backup, job, account, plan, keep in archives:
             account_id = backup.account_id
             if account is not None and account_id in active:

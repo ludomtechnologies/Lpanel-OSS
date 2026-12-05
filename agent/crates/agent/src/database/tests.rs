@@ -145,7 +145,10 @@ impl SqlSession for FakeSession {
         self.statements.push(sql.to_owned());
         let quick_app_sql;
         let sql = if self.quick_app {
-            quick_app_sql = sql.replace("alice_store`@'localhost'", "alice_app`@'localhost'");
+            quick_app_sql = sql
+                .replace("alice_store2", "alice_store")
+                .replace(r"alice\_store2", r"alice\_store")
+                .replace("alice_store`@'localhost'", "alice_app`@'localhost'");
             if let Some((_, password)) = quick_app_sql
                 .strip_prefix("CREATE USER ")
                 .and_then(|sql| sql.split_once(" IDENTIFIED BY '"))
@@ -288,6 +291,8 @@ impl SqlSession for FakeSession {
         let quick_app_sql;
         let sql = if self.quick_app {
             quick_app_sql = sql
+                .replace("alice_store2", "alice_store")
+                .replace("616c6963655c5f73746f726532", "616c6963655c5f73746f7265")
                 .replace("User = 'alice_store'", "User = 'alice_app'")
                 .replace("USER = 'alice_store'", "USER = 'alice_app'");
             &quick_app_sql

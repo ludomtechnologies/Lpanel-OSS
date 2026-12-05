@@ -51,6 +51,19 @@ pub(super) fn run(action: &str, args: &[String]) -> io::Result<()> {
             confine([(&home, ACCOUNT_FILE_ACCESS), (&stage, ACCOUNT_FILE_ACCESS)])?;
             files::apply(&home, &stage)
         }
+        ("copy-wordpress", []) => {
+            let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            let stage = files::check_home(File::from(rustix::io::dup(io::stdout())?))?;
+            confine([(&source, ACCOUNT_FILE_READ), (&stage, ACCOUNT_FILE_ACCESS)])?;
+            crate::files::copy_wordpress(&source, &stage)
+        }
+        ("fingerprint-wordpress", []) => {
+            let source = files::check_home(File::from(rustix::io::dup(io::stdin())?))?;
+            confine([(&source, ACCOUNT_FILE_READ)])?;
+            io::stdout()
+                .lock()
+                .write_all(crate::files::fingerprint_wordpress(&source)?.as_ref())
+        }
         ("stage-database", [socket, schema]) => stage_database(socket, schema),
         _ => Err(io::Error::other("invalid backup worker command")),
     }
@@ -91,7 +104,7 @@ fn stage_database(socket: &str, schema: &str) -> io::Result<()> {
 // mariadb-dump emits location and index options from SHOW CREATE TABLE.
 // Keep staging tables and their indexes inside the quota directory. Treat
 // executable comments as SQL, and quoted values as data.
-pub(super) fn verify_database_dump(input: impl BufRead) -> io::Result<()> {
+pub(crate) fn verify_database_dump(input: impl BufRead) -> io::Result<()> {
     match database_restore_reason(input)? {
         Some(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
         None => Ok(()),

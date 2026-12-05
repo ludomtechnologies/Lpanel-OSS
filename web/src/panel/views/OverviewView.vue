@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ArrowUpRight, Database, Globe, Package, RefreshCw, ShieldCheck } from '@lucide/vue'
+import { ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import Badge from '../../shared/components/StatusPill.vue'
@@ -9,18 +10,53 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import UsageBar from '../../shared/components/UsageBar.vue'
 import ResourceState from '../../shared/components/PanelResourceState.vue'
 import { formatDate, useAction, useResource } from '../../shared/resource'
-import { useClientApi } from '../api'
+import { useClientApi, type ClientSchema } from '../api'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.accounts, 'Could not load your hosting accounts.')
 const statuses = { active: 'Active', suspended: 'Suspended', deleting: 'Deletion pending' }
 const { busy: checking, run } = useAction()
 const mib = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
+const retained = ref<{ accountId: number; trees: ClientSchema['RetainedTree'][] }>()
+const removingId = ref('')
+
+function retainedSize(bytes: number | null) {
+  if (bytes === null) return 'Size unavailable'
+  return bytes < 2 ** 20 ? `${mib.format(bytes / 2 ** 10)} KiB` : `${mib.format(bytes / 2 ** 20)} MiB`
+}
+
 function checkUsage(id: number) {
   void run(async (signal) => {
     await api.refreshDatabaseQuota(id, signal)
     if (!signal.aborted) await refresh()
   }, 'Could not check disk usage.')
+}
+
+function showRetained(id: number) {
+  void run(async (signal) => {
+    const trees = await api.retainedAppFiles(id, signal)
+    if (signal.aborted) return
+    removingId.value = ''
+    retained.value = { accountId: id, trees }
+  }, 'Could not load retained app files.')
+}
+
+function removeRetained(id: number, treeId: string) {
+  void run(async (signal) => {
+    await api.deleteRetainedAppFiles(id, treeId, signal)
+    if (signal.aborted) return
+    removingId.value = ''
+    if (retained.value?.accountId === id) {
+      retained.value.trees = retained.value.trees.filter(tree => tree.id !== treeId)
+    }
+    try {
+      await api.refreshDatabaseQuota(id, signal)
+    } finally {
+      if (!signal.aborted) await refresh()
+    }
+    const trees = await api.retainedAppFiles(id, signal)
+    if (!signal.aborted) retained.value = { accountId: id, trees }
+  }, 'Could not update retained app files or disk usage.')
 }
 </script>
 
@@ -83,6 +119,23 @@ function checkUsage(id: number) {
             <p v-if="account.database_quota && (account.database_quota.file_bytes == null || !account.database_quota.database_complete)">
               Disk usage check incomplete.
             </p>
+            <button type="button" :disabled="checking || account.status === 'deleting'" @click="showRetained(account.id)">
+              View retained app files
+            </button>
+            <section v-if="retained?.accountId === account.id" aria-label="Retained app files">
+              <p v-if="!retained.trees.length" role="status">No retained app files.</p>
+              <ul v-else>
+                <li v-for="tree in retained.trees" :key="tree.id">
+                  <span class="mono">{{ tree.id }}</span>
+                  <span> · {{ retainedSize(tree.size_bytes) }}</span>
+                  <template v-if="removingId === tree.id">
+                    <button class="danger" type="button" :disabled="checking" @click="removeRetained(account.id, tree.id)">Permanently delete files</button>
+                    <button type="button" :disabled="checking" @click="removingId = ''">Cancel</button>
+                  </template>
+                  <button v-else type="button" :disabled="checking" @click="removingId = tree.id">Remove</button>
+                </li>
+              </ul>
+            </section>
           </Card>
           <Card class="hosting-plan-card">
             <header class="account-card-header">

@@ -35,6 +35,7 @@ mod homes;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
+pub(crate) use worker::verify_database_dump;
 
 const STORE: &str = "/var/lib/lpanel-backups";
 const SOCKET: &str = "/run/mysqld/mysqld.sock";
@@ -973,7 +974,7 @@ fn time_left(deadline: Instant) -> Result<Duration, ResponseError> {
         .ok_or_else(timed_out)
 }
 
-struct DeadlineReader<R>(R, Instant);
+pub(crate) struct DeadlineReader<R>(pub(crate) R, pub(crate) Instant);
 
 struct LimitedWriter<W> {
     inner: W,

@@ -255,6 +255,31 @@ def refresh_database_quota(
         )
 
 
+@router.get("/accounts/{id}/retained-app-files")
+def retained_app_files(
+    id: AccountId, user: Client, db: Db, agent: Agent, database_path: DatabasePath
+) -> list[appinstall.RetainedTree]:
+    with account_errors():
+        return appinstall.list_retained(db, agent, database_path, id, user.id)
+
+
+@router.delete("/accounts/{id}/retained-app-files/{tree_id}", status_code=204)
+def delete_retained_app_files(
+    id: AccountId,
+    tree_id: appinstall.RetainedTreeId,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+    database_path: DatabasePath,
+) -> Response:
+    with account_errors():
+        appinstall.delete_retained(
+            db, agent, database_path, id, user.id, client_ip(request), tree_id
+        )
+    return Response(status_code=204)
+
+
 @router.get("/sites")
 def list_sites(user: Client, db: Db) -> list[SiteView]:
     rows = db.execute(

@@ -1,6 +1,9 @@
 <?php
 // This script runs as the download UID, with no WordPress bootstrap or site files.
 function check_package($mode, $archive, $slug = '', $version = '', $checksum = '') {
+    if ($mode === 'theme' && !hash_equals(strtolower($checksum), hash_file('md5', $archive))) {
+        return false;
+    }
     $zip = new ZipArchive();
     if ($zip->open($archive, ZipArchive::RDONLY | ZipArchive::CHECKCONS) !== true) {
         return false;
@@ -13,7 +16,7 @@ function check_package($mode, $archive, $slug = '', $version = '', $checksum = '
     }
     $core = $mode === 'core';
     $prefix = $core ? 'wordpress/' : $slug . '/';
-    if (!$core) {
+    if ($mode === 'plugin') {
         $manifest = json_decode(file_get_contents($checksum), true, 32, JSON_THROW_ON_ERROR);
         $files = $manifest['files'] ?? null;
         if (($manifest['plugin'] ?? null) !== $slug || ($manifest['version'] ?? null) !== $version
@@ -59,7 +62,7 @@ function check_package($mode, $archive, $slug = '', $version = '', $checksum = '
             if ($root !== 'wp-content' && $root !== 'wp-config.php') {
                 $roots[$root] = true;
             }
-        } elseif (!$directory) {
+        } elseif ($mode === 'plugin' && !$directory) {
             $expected = (array) ($files[$path]['sha256'] ?? []);
             $stream = $zip->getStreamIndex($index);
             if (!$expected || !$stream) {
@@ -90,7 +93,10 @@ function check_package($mode, $archive, $slug = '', $version = '', $checksum = '
         echo json_encode(array_keys($roots), JSON_THROW_ON_ERROR);
         return true;
     }
-    return !$files;
+    if ($mode === 'theme') {
+        return isset($seen['style.css']) && !$seen['style.css'];
+    }
+    return $mode === 'plugin' && !$files;
 }
 
 // Compare the actual unzip output with the verified archive. This also

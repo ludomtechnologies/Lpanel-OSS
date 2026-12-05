@@ -10,24 +10,27 @@ from lpanel.services.quick_apps import (
     AppTarget,
     AppUpdateJob,
     InstalledApp,
+    WordPressTarget,
 )
 
 router = APIRouter()
 
 
-@router.get("/apps")
+@router.get("/apps", response_model_exclude_defaults=True)
 def catalog(_user: Client, db: Db) -> list[AppSettings]:
     return [app for app in quick_apps.read_settings(db) if app.enabled]
 
 
-@router.get("/sites/{id}/apps")
+@router.get("/sites/{id}/apps", response_model_exclude_unset=True)
 async def installed_apps(
-    id: SiteId, user: Client, db: Db, agent: Agent
+    id: SiteId, request: Request, user: Client, db: Db, agent: Agent
 ) -> list[InstalledApp]:
     with db.begin():
         target = quick_apps.owned_site(db, id, user.id)
     if target is None:
         raise HTTPException(404, "Site not found.")
+    with client_budget_errors():
+        request.app.state.wordpress_reads.reserve(target[1].id)
     return await quick_apps.list_installed(agent, *target)
 
 
@@ -40,23 +43,25 @@ async def update_app(
         if target is None or target[1].status != "active":
             raise HTTPException(404, "Active site not found.")
 
+    with client_budget_errors():
+        request.app.state.wordpress_reads.reserve(target[1].id)
     apps = await quick_apps.list_installed(agent, *target)
-    app = next((app for app in apps if app.path == body.path), None)
+    app = next(
+        (app for app in apps if app.path == body.path and app.app != "wordpress"), None
+    )
     if app is None:
         raise HTTPException(404, "Installed app not found.")
-    params = {"path": body.path}
-    if app.app != "wordpress":
-        params["app"] = app.app
     try:
-        job = wordpress.queue(
-            db,
-            id,
-            user.id,
-            client_ip(request),
-            wordpress.UPDATE,
-            dict(params),
-            active=True,
-        )
+        with client_budget_errors():
+            job = wordpress.queue(
+                db,
+                id,
+                user.id,
+                client_ip(request),
+                wordpress.UPDATE,
+                {"path": app.path, "app": app.app},
+                active=True,
+            )
     except wordpress.QueueLimitReached as exc:
         raise HTTPException(429, "An app update is already pending.") from exc
     if job is None:
@@ -66,12 +71,15 @@ async def update_app(
 
 @router.post("/sites/{id}/apps/login", response_model_exclude_none=True)
 async def login_app(
-    id: SiteId, body: AppTarget, request: Request, user: Client, db: Db, agent: Agent
+    id: SiteId,
+    body: AppTarget | WordPressTarget,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
 ) -> AppLogin:
     with client_budget_errors():
-        target = quick_apps.authorize_login(
-            db, id, user.id, body.path, client_ip(request)
-        )
+        target = quick_apps.authorize_login(db, id, user.id, body, client_ip(request))
     if target is None:
         raise HTTPException(404, "Active site not found.")
-    return await quick_apps.login(agent, *target, body.path)
+    return await quick_apps.login(agent, *target, body)

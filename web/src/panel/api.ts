@@ -51,6 +51,16 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, signal,
       }))
     },
+    async retainedAppFiles(id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/accounts/{id}/retained-app-files', {
+        params: { path: { id } }, cache: 'no-store', signal,
+      }))
+    },
+    async deleteRetainedAppFiles(id: number, tree_id: string, signal: AbortSignal) {
+      checkResponse(await api.DELETE('/api/client/accounts/{id}/retained-app-files/{tree_id}', {
+        params: { path: { id, tree_id } }, signal,
+      }))
+    },
     async sites(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/sites', { signal }))
     },
@@ -144,9 +154,24 @@ export function createClientApi({ role, client: api }: PanelApi) {
         params: { path: { id } }, body: { path }, signal,
       }))
     },
-    async appLogin(id: number, path: string, signal: AbortSignal) {
+    async appLogin(id: number, body: ClientSchema['AppTarget'] | ClientSchema['WordPressTarget'], signal: AbortSignal) {
       return responseData(await api.POST('/api/client/sites/{id}/apps/login', {
-        params: { path: { id } }, body: { path }, cache: 'no-store', signal,
+        params: { path: { id } }, body, cache: 'no-store', signal,
+      }))
+    },
+    async wordpress(site_id: number, installation_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/sites/{site_id}/wordpress/{installation_id}', {
+        params: { path: { site_id, installation_id } }, signal,
+      }))
+    },
+    async manageWordPress(site_id: number, body: ClientSchema['WordPressManagementRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/wordpress', {
+        params: { path: { site_id } }, body, signal,
+      }))
+    },
+    async copyWordPress(site_id: number, body: ClientSchema['WordPressCopyRequest'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/sites/{site_id}/wordpress/copy', {
+        params: { path: { site_id } }, body, signal,
       }))
     },
     async createSite(body: ClientSchema['ClientSiteCreate'], signal: AbortSignal) {

@@ -23,6 +23,10 @@ argv = ["/opt/lpanel/tools/bin/wp", "config", "set", "FS_METHOD", "direct", "--t
 
 [[steps]]
 kind = "run"
+argv = ["/opt/lpanel/tools/bin/wp", "config", "set", "AUTOMATIC_UPDATER_DISABLED", "true", "--raw", "--type=constant", "--exec=umask(0077);"]
+
+[[steps]]
+kind = "run"
 argv = ["/opt/lpanel/tools/bin/wp", "core", "install", "--url={{ url }}", "--title={{ domain }}", "--admin_user={{ admin_user }}", "--admin_email={{ admin_email }}", "--locale={{ locale }}", "--skip-email", "--prompt=admin_password"]
 stdin = "{{ admin_password }}\n"
 

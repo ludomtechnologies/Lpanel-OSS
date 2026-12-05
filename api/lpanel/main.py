@@ -21,6 +21,7 @@ from lpanel.routers.guard import GuardRequestLimits
 from lpanel.services import (
     appinstall,
     backups,
+    client_budgets,
     database_quota,
     dns,
     ftp,
@@ -82,6 +83,12 @@ def create_app(
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
+        wordpress.MANAGE: partial(
+            wordpress.run_job,
+            engine,
+            agent,
+            require_active_license=licensing.require_active,
+        ),
         guard.SCAN: guard_scan,
         system.NGINX_RESTART: partial(system.run_service_control, agent, engine),
         system.NGINX_STOP: partial(system.run_service_control, agent, engine),
@@ -113,6 +120,7 @@ def create_app(
                 stop,
                 dedicated_workers={
                     wordpress.UPDATE: 4,
+                    wordpress.MANAGE: 2,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
                     ftp.CONFIGURE: 1,
@@ -148,6 +156,9 @@ def create_app(
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),
+                    wordpress.MANAGE: partial(
+                        wordpress.recover, engine, recovery_agent
+                    ),
                 },
             )
         )
@@ -161,6 +172,7 @@ def create_app(
             appinstall.run_password_cleanup(engine, stop)
         )
         phpmyadmin_schedule = asyncio.create_task(phpmyadmin.run_schedule(engine, stop))
+        wordpress_schedule = asyncio.create_task(wordpress.run_schedule(engine, stop))
         quota_worker = asyncio.create_task(
             database_quota.run(engine, agent, database_path, settings.admin_email, stop)
         )
@@ -201,6 +213,7 @@ def create_app(
                     credential_cleanup,
                     app_password_cleanup,
                     phpmyadmin_schedule,
+                    wordpress_schedule,
                     quota_worker,
                     node_worker,
                     metrics_worker,
@@ -217,6 +230,7 @@ def create_app(
     app.state.node_joins = node_joins
     app.state.phpmyadmin_launches = LaunchLimiter()
     app.state.guard_request_limits = GuardRequestLimits()
+    app.state.wordpress_reads = client_budgets.ReadBudget()
     app.state.backup_downloads = backups.DownloadLimiter()
     app.include_router(auth.router)
     app.include_router(admin.router)

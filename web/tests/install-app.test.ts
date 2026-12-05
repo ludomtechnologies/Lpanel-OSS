@@ -6,6 +6,7 @@ import { h, nextTick } from 'vue'
 import { createMemoryHistory, isNavigationFailure, NavigationFailureType } from 'vue-router'
 
 import LoginView from '../src/panel/LoginView.vue'
+import WordPressManager from '../src/panel/components/WordPressManager.vue'
 import { clientPanelRoutes } from '../src/panel/routes'
 import JobView from '../src/panel/views/JobView.vue'
 import { createPanelApi, panelApiKey, type Job } from '../src/shared/api/panel'
@@ -37,7 +38,10 @@ async function mountSites(password: string | null) {
         return Response.json([{ id: 5, account_id: 1, domain: 'alice.example.test', php_version: '8.3', aliases: [] }])
       case '/api/client/apps':
         return Response.json([
-          { app: 'wordpress', enabled: true, default_version: '6.8.1' },
+          {
+            app: 'wordpress', enabled: true, default_version: '6.8.1',
+            wordpress_sets: [{ slug: 'store', plugins: ['woocommerce'], theme: 'storefront' }],
+          },
           { app: 'laravel', enabled: true, default_version: '^12.0' },
         ])
       case '/api/auth/csrf':
@@ -85,6 +89,48 @@ function job(status: Job['status'], phase?: string, step = 0, error: string | nu
     error, created_at: '', finished_at: null,
   }
 }
+
+test('pushing WordPress staging confirms replacement of the linked site', async () => {
+  const requests: Request[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    requests.push(request)
+    switch (new URL(request.url).pathname) {
+      case '/api/client/sites/5/wordpress/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa':
+        return Response.json({ ready: true, native_updates: 'off', core_auto_updates: 'off', plugins: [], themes: [] })
+      case '/api/client/sites':
+        return Response.json([
+          { id: 6, account_id: 2, ssl_enabled: true, domain: 'alice.example.test' },
+          { id: 7, account_id: 1, ssl_enabled: true, domain: 'alice.example.test' },
+        ])
+      case '/api/auth/csrf': return Response.json({ csrf_token: 'client-token' })
+      case '/api/client/sites/5/wordpress/copy': return Response.json({ id: '42' }, { status: 202 })
+      case '/api/client/jobs/42': return Response.json(job('ok'))
+      default: throw new Error(`Unexpected request ${request.url}`)
+    }
+  })
+  const app = renderer.createApp(WordPressManager, {
+    siteId: 5, path: '/', installationId: 'a'.repeat(32), accountId: 1,
+    domain: 'stage.alice.example.test', stagingFor: 'alice.example.test',
+  })
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.test')).use(createPinia())
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => expect(root.content).toContain('Push to live'))
+  root.button('Push to live').click()
+  await vi.waitFor(() => expect(root.content).toContain('Back up and push'))
+  await submit(root)
+  expect(requests.every(request => request.method !== 'POST')).toBe(true)
+  const confirmation = root.findAll('input').find(field => field.props.type === 'checkbox')!
+  Object.assign(confirmation, { checked: true })
+  confirmation.dispatchEvent(new Event('change'))
+  await submit(root)
+  await vi.waitFor(() => expect(root.content).toContain('Completed'))
+  const post = requests.find(request => request.url.endsWith('/wordpress/copy'))
+  expect(post?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await post?.json()).toEqual({ mode: 'push', installation_id: 'a'.repeat(32), destination_site_id: 7 })
+})
 
 test('the client can recover the password from the installation job details', async () => {
   const password = 'recovered-password-for-test'
@@ -136,8 +182,12 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
   expect(path.value).toBe('/')
   input(version, '6.8.2')
   input(path, '/blog')
+  const extensionSet = root.findAll('select').find(field => field.options.some(option => option.content === 'store'))!
+  extensionSet.options.find(option => option.content === 'store')!.selected = true
+  extensionSet.dispatchEvent(new Event('change'))
   await submit(root)
   expect(root.content).toContain('WordPress 6.8.2 on alice.example.test/blog')
+  expect(root.content).toContain('Extension set store')
   expect(root.findAll('input')[1].value).toBe('alice@example.test')
   input(root.findAll('input')[0], 'site-admin')
   await submit(root)
@@ -147,7 +197,7 @@ test('installs WordPress in a subfolder, shows its generated password once, and 
   expect(request?.headers.get('X-CSRF-Token')).toBe('client-token')
   expect(await request?.json()).toEqual({
     app: 'wordpress', version: '6.8.2', path: '/blog',
-    admin_user: 'site-admin', admin_email: 'alice@example.test',
+    admin_user: 'site-admin', admin_email: 'alice@example.test', wordpress_set: 'store',
   })
   expect(isNavigationFailure(await router.push('/'), NavigationFailureType.aborted)).toBe(true)
   expect(root.content).toContain('Queued')

@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use crate::{
     account::config_error,
     command::{Command, CommandRunner, MAX_CAPTURE_BYTES},
-    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host},
+    config_txn::{ConfigGuard, ConfigTxn, managed_php_probe, php_host, wait_for_service},
     fs_root::FsRoot,
     operations::Operations,
     phpmyadmin,
@@ -633,8 +633,9 @@ impl Snapshot {
     ) -> Result<(), ResponseError> {
         if let Some((before, plan)) = &self.packages {
             // A killed APT/systemctl client can leave a systemd job in flight.
-            // Both the live rollback and startup recovery retry this check.
-            UnitState::read(host, &self.version, deadline).await?;
+            // Let a settling job finish without releasing the recovery locks
+            // and waiting for another pass through the retry queue.
+            UnitState::wait_for_recovery(host, &self.version, deadline).await?;
             plan.rollback(host, before, deadline).await?;
         }
         Ok(())
@@ -783,6 +784,33 @@ impl UnitState {
         version: &str,
         deadline: Instant,
     ) -> Result<Self, ResponseError> {
+        Self::probe(ops, version, deadline)
+            .await?
+            .ok_or_else(interrupted)
+    }
+
+    async fn wait_for_recovery(
+        ops: &PhpHost<'_>,
+        version: &str,
+        deadline: Instant,
+    ) -> Result<(), ResponseError> {
+        if Self::probe(ops, version, deadline).await?.is_some() {
+            return Ok(());
+        }
+        // Recheck once before deferring to the outer recovery retries. The
+        // retained journal blocks mutations until rollback is verified.
+        let recheck_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+        if !wait_for_service(recheck_deadline).await {
+            return Err(interrupted());
+        }
+        Self::read(ops, version, recheck_deadline).await.map(drop)
+    }
+
+    async fn probe(
+        ops: &PhpHost<'_>,
+        version: &str,
+        deadline: Instant,
+    ) -> Result<Option<Self>, ResponseError> {
         let unit = format!("php{version}-fpm.service");
         let command = Command::new("/usr/bin/systemctl", Duration::from_secs(10)).args([
             "show",
@@ -794,7 +822,7 @@ impl UnitState {
         let output = run_checked(ops, command, deadline, "Read PHP-FPM service state").await?;
         let output = std::str::from_utf8(&output.stdout).map_err(|_| interrupted())?;
         let property = |key: &str| output.lines().find_map(|line| line.strip_prefix(key));
-        let (Some(load), Some(active), Some(boot), Some("" | "0")) = (
+        let (Some(load), Some(active), Some(boot), Some(job)) = (
             property("LoadState="),
             property("ActiveState="),
             property("UnitFileState="),
@@ -802,6 +830,9 @@ impl UnitState {
         ) else {
             return Err(interrupted());
         };
+        if !matches!(job, "" | "0") {
+            return Ok(None);
+        }
         if !matches!(load, "loaded" | "not-found")
             || !matches!(active, "active" | "inactive" | "failed")
             || !matches!(boot, "" | "disabled" | "enabled" | "generated")
@@ -810,11 +841,11 @@ impl UnitState {
                 "PHP-FPM has a service state that cannot be restored safely.",
             ));
         }
-        Ok(Self {
+        Ok(Some(Self {
             load: load.to_owned(),
             active: active.to_owned(),
             boot: boot.to_owned(),
-        })
+        }))
     }
 
     async fn snapshot(

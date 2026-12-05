@@ -945,3 +945,68 @@ test('site tools submit redirects, error pages and protection and clear the pass
   })
   expect(form.findAll('input').find(({ props }) => props.type === 'password')?.value).toBe('')
 })
+
+test.each([
+  { action: 'activate', kind: 'plugin', slug: 'sample-plugin' },
+  { action: 'disable_native_updates' },
+  { action: 'core_auto_updates', mode: 'all' },
+  { action: 'auto_updates', kind: 'plugin', slug: 'sample-plugin', enabled: true },
+  { action: 'auto_updates', kind: 'theme', slug: 'sample-theme', enabled: false },
+] as const)('WordPress manager sends $action for the selected install and refreshes after completion', async (change) => {
+  const site = { id: 12, account_id: account.id, domain: 'my-site.example.test', ssl_enabled: true }
+  const installation_id = '12'.repeat(16)
+  let changed = false
+  const { root, requests } = await mountPanel('/apps', async request => {
+    const url = new URL(request.url)
+    switch (url.pathname) {
+      case '/api/client/accounts': return Response.json([account])
+      case '/api/client/sites': return Response.json([site])
+      case '/api/client/sites/12/apps': return Response.json([
+        { app: 'wordpress', path: '/blog', version: '7.0', installation_id },
+      ])
+      case '/api/client/sites/12/wordpress':
+        return Response.json({ id: '210' }, { status: 202 })
+      case `/api/client/sites/12/wordpress/${installation_id}`:
+        return Response.json({
+          ready: true,
+          native_updates: change.action === 'disable_native_updates' && !changed ? 'on' : 'off',
+          core_auto_updates: changed && change.action === 'core_auto_updates' ? 'all' : 'minor',
+          plugins: [{ name: 'sample-plugin', status: changed ? 'active' : 'inactive', version: '1.0', update_version: '', auto_update: 'off', scheduled: false }],
+          themes: [{ name: 'sample-theme', status: 'active', version: '1.0', update_version: '1.1', auto_update: 'off', scheduled: true }],
+        })
+      case '/api/client/jobs/210':
+        changed = true
+        return Response.json({ id: 210, status: 'ok', kind: 'wordpress.manage' })
+    }
+    throw new Error(`Unexpected request ${request.url}`)
+  })
+
+  await vi.waitFor(() => expect(root.content).toContain('7.0'))
+  root.button('Manage WordPress').click()
+  await vi.waitFor(() => expect(root.content).toContain('sample-plugin'))
+  expect(root.content).toContain('Update to 1.1')
+  if (change.action === 'core_auto_updates') {
+    const select = root.findAll('select').find(node => node.content.includes('Minor releases only'))!
+    select.value = 'all'
+    const onChange = select.props.onChange as (event: { target: TestNode }) => void
+    onChange({ target: select })
+  } else if (change.action === 'auto_updates') {
+    root.button(`${change.enabled ? 'Enable' : 'Disable'} Lpanel automatic updates`).click()
+  } else if (change.action === 'disable_native_updates') {
+    root.button('Disable native updates').click()
+  } else {
+    root.button('Activate').click()
+  }
+  await vi.waitFor(() => expect(root.content).toContain('Deactivate'))
+  const action = requests.find(request => request.method === 'POST' && request.url.endsWith('/wordpress'))
+  expect(action?.headers.get('X-CSRF-Token')).toBe('client-token')
+  expect(await action?.json()).toEqual({ installation_id, change })
+  const inspections = requests.filter(request => request.url.endsWith(`/wordpress/${installation_id}`))
+  expect(inspections).toHaveLength(2)
+  for (const inspection of inspections) {
+    expect(inspection.method).toBe('GET')
+    expect(inspection.headers.get('X-CSRF-Token')).toBeNull()
+    expect(inspection.body).toBeNull()
+  }
+  expect(root.content).toContain('Completed')
+})

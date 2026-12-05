@@ -2,7 +2,14 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,6 +28,8 @@ AppPath = Annotated[
         pattern=r"^/(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})*)?$",
     ),
 ]
+WordPressInstallationId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+WordPressSlug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 # Numeric release constraints supported by the managed installer. Composer
 # treats OR, AND, hyphen ranges, wildcards and comparisons separately.
 _COMPOSER_VERSION = r"[0-9]{1,5}(?:\.[0-9]+){0,3}"
@@ -38,9 +47,17 @@ class AppTarget(BaseModel):
     path: AppPath
 
 
+class WordPressTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    installation_id: WordPressInstallationId
+
+
 class InstalledApp(AppTarget):
     app: QuickApp
     version: str | None
+    installation_id: WordPressInstallationId | None = None
+    discovered: bool = False
+    staging_for: str | None = None
 
 
 class AppLogin(BaseModel):
@@ -58,12 +75,30 @@ class _AgentLogin(BaseModel):
     https: bool
     token: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
     login_path: Literal["/login", "/"] | None = None
+    path: AppPath | None = None
+
+
+class WordPressSet(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    slug: WordPressSlug
+    plugins: list[WordPressSlug] = Field(default_factory=list, max_length=5)
+    theme: WordPressSlug | None = None
+
+    @model_validator(mode="after")
+    def check_extensions(self) -> "WordPressSet":
+        if len(set(self.plugins)) != len(self.plugins) or not (
+            self.plugins or self.theme
+        ):
+            raise ValueError("Select at least one extension and list each plugin once.")
+        return self
 
 
 class AppSettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
     default_version: Annotated[str, Field(min_length=1, max_length=128)] | None
+    wordpress_sets: list[WordPressSet] = Field(default_factory=list, max_length=20)
 
 
 class AppSettings(AppSettingsInput):
@@ -105,14 +140,29 @@ def install_enabled(db: Session, app: QuickApp) -> bool:
     return _app_settings(app, value).enabled
 
 
+def wordpress_sets(db: Session) -> list[WordPressSet]:
+    setting = db.get(Setting, _settings_key("wordpress"))
+    return _app_settings("wordpress", setting.value if setting else None).wordpress_sets
+
+
 def save_settings(
     db: Session, app: QuickApp, data: AppSettingsInput, user_id: int, ip: str
 ) -> AppSettings:
     validate_version(app, data.default_version)
+    if data.wordpress_sets and app != "wordpress":
+        raise InvalidVersion("Extension sets are available only for WordPress.")
+    if len({item.slug for item in data.wordpress_sets}) != len(data.wordpress_sets):
+        raise InvalidVersion("WordPress set names must be unique.")
     with write_transaction(db):
         key = _settings_key(app)
-        values = data.model_dump(mode="json")
         setting = db.get(Setting, key)
+        if setting is not None and "wordpress_sets" not in data.model_fields_set:
+            data = data.model_copy(
+                update={
+                    "wordpress_sets": _app_settings(app, setting.value).wordpress_sets
+                }
+            )
+        values = data.model_dump(mode="json")
         if setting is None:
             db.add(Setting(key=key, value=values))
         else:
@@ -185,7 +235,11 @@ async def list_installed(
 
 
 def authorize_login(
-    db: Session, site_id: int, user_id: int, path: str, ip: str
+    db: Session,
+    site_id: int,
+    user_id: int,
+    selection: AppTarget | WordPressTarget,
+    ip: str,
 ) -> tuple[Site, Account] | None:
     with write_transaction(db):
         target = owned_site(db, site_id, user_id)
@@ -198,17 +252,23 @@ def authorize_login(
             str(site_id),
             user_id=user_id,
             ip=ip,
-            details={"path": path},
+            details=selection.model_dump(),
         )
         return target
 
 
 async def login(
-    agent: AgentClient, site: Site, account: Account, path: str
+    agent: AgentClient,
+    site: Site,
+    account: Account,
+    selection: AppTarget | WordPressTarget,
 ) -> AppLogin:
     result = await agent.call(
         "appinstall.login",
-        {"site_id": {"user": account.username, "domain": site.domain}, "path": path},
+        {
+            "site_id": {"user": account.username, "domain": site.domain},
+            **selection.model_dump(),
+        },
     )
     try:
         grant = _AgentLogin.model_validate(result)
@@ -218,8 +278,16 @@ async def login(
     if not grant.https:
         raise AgentConflictError("Issue SSL first to open app login for this site.")
 
+    if isinstance(selection, WordPressTarget):
+        if grant.app != "wordpress" or grant.path is None:
+            raise AgentProtocolError("Invalid WordPress login response.")
+        path = grant.path
+    else:
+        path = selection.path
     prefix = path.rstrip("/")
     if grant.app == "wordpress":
+        if not isinstance(selection, WordPressTarget):
+            raise AgentProtocolError("WordPress requires an installation identifier.")
         if not grant.token:
             raise AgentProtocolError("Invalid WordPress login response.")
         return AppLogin(

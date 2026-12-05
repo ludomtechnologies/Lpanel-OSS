@@ -22,6 +22,7 @@ from lpanel.main import create_app
 from lpanel.models import (
     Account,
     AuditLog,
+    ClientOperationBudget,
     Database,
     EmailToken,
     Job,
@@ -31,6 +32,7 @@ from lpanel.models import (
     Setting,
     Site,
     User,
+    WordPressUpdateRule,
 )
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
@@ -47,6 +49,7 @@ from lpanel.services import (
     plans,
     sites,
     ssl,
+    wordpress,
 )
 from lpanel.services.system import _rebuild_chunks, rebuild
 
@@ -2131,17 +2134,25 @@ def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
     with Session(app.state.db) as db, db.begin():
         db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
     calls: list[dict[str, JsonValue]] = []
+    selection = {"installation_id": "12" * 16}
 
     async def call(
         _agent: AgentClient, op: str, params: dict[str, JsonValue]
     ) -> JsonValue:
         assert params["site_id"] == {"user": "alice", "domain": "alice.example.test"}
         if op == "appinstall.list":
-            return [{"app": "wordpress", "path": "/blog", "version": "7.0"}]
+            return [
+                {"app": "wordpress", "path": "/blog", "version": "7.0", **selection}
+            ]
         assert op == "appinstall.login"
         calls.append(params)
-        if params["path"] == "/blog":
-            return {"app": "wordpress", "https": True, "token": f"{len(calls):032x}"}
+        if params.get("installation_id") == selection["installation_id"]:
+            return {
+                "app": "wordpress",
+                "path": "/blog",
+                "https": True,
+                "token": f"{len(calls):032x}",
+            }
         if params["path"] == "/docs":
             return {"app": "joomla", "https": True}
         return {"app": "laravel", "https": True, "login_path": "/login"}
@@ -2165,7 +2176,7 @@ def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
         client.post(
             f"{own}/login",
             headers={"Cookie": headers()["Cookie"]},
-            json={"path": "/blog"},
+            json=selection,
         ).status_code
         == 403
     )
@@ -2176,10 +2187,10 @@ def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
         == 422
     )
     assert client.get(own, headers=headers()).json() == [
-        {"app": "wordpress", "path": "/blog", "version": "7.0"}
+        {"app": "wordpress", "path": "/blog", "version": "7.0", **selection}
     ]
     for number in (1, 2):
-        reply = client.post(f"{own}/login", headers=headers(), json={"path": "/blog"})
+        reply = client.post(f"{own}/login", headers=headers(), json=selection)
         assert reply.status_code == 200
         assert reply.headers["cache-control"] == "no-store"
         assert reply.json() == {
@@ -2195,8 +2206,8 @@ def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
         assert len(audit) == 4
         assert all(entry.user_id == 1 and entry.target == "1" for entry in audit)
         assert [entry.details for entry in audit] == [
-            {"path": "/blog"},
-            {"path": "/blog"},
+            selection,
+            selection,
             {"path": "/docs"},
             {"path": "/"},
         ]
@@ -2204,9 +2215,7 @@ def test_quick_app_login_hides_other_sites_and_returns_uncached_site_links(
         assert account is not None
         account.status = "suspended"
     assert (
-        client.post(
-            f"{own}/login", headers=headers(), json={"path": "/blog"}
-        ).status_code
+        client.post(f"{own}/login", headers=headers(), json=selection).status_code
         == 404
     )
     assert len(calls) == 4
@@ -2239,6 +2248,427 @@ def test_quick_app_login_refuses_unavailable_or_cleartext_pages(
     assert reply.status_code == 409
     assert message in reply.json()["detail"]
     assert "url" not in reply.json()
+
+
+def test_wordpress_manager_validates_site_ownership_csrf_and_queued_actions(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    calls: list[tuple[str, dict[str, JsonValue]]] = []
+    inventory: JsonValue = {
+        "ready": True,
+        "native_updates": "off",
+        "plugins": [],
+        "themes": [
+            {
+                "name": "sample",
+                "version": "1.0",
+                "update_version": "1.1",
+                "status": "active",
+                "auto_update": "off",
+            }
+        ],
+    }
+    selection = {"installation_id": "12" * 16}
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        calls.append((op, params))
+        if op == "wordpress.inspect":
+            return inventory
+        return {"changed": True}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    own = f"{BASE}/sites/1/wordpress"
+    other = f"{BASE}/sites/2/wordpress"
+    choice = {"action": "update", "kind": "theme", "slug": "sample"}
+    body = {**selection, "change": choice}
+    installation_id = selection["installation_id"]
+    assert (
+        client.get(f"{other}/{installation_id}", headers=headers()).status_code == 404
+    )
+    assert client.get(f"{own}/not-an-id", headers=headers()).status_code == 422
+    assert client.post(other, headers=headers(), json=body).status_code == 404
+    assert (
+        client.post(own, headers={"Cookie": headers()["Cookie"]}, json=body).status_code
+        == 403
+    )
+    assert (
+        client.post(own, headers=headers(), json={**body, "path": "/blog"}).status_code
+        == 422
+    )
+    for slug in ("--all", "https://example.net/a.zip", "x/y"):
+        invalid = {**body, "change": {**choice, "slug": slug}}
+        assert client.post(own, headers=headers(), json=invalid).status_code == 422
+    for invalid_setting in (
+        {"action": "core_auto_updates", "mode": "nightly"},
+        {"action": "core_auto_updates", "mode": "off", "slug": "sample"},
+        {"action": "auto_updates", "kind": "theme", "slug": "--all", "enabled": True},
+        {
+            "action": "auto_updates",
+            "kind": "plugin",
+            "slug": "sample",
+            "enabled": "yes",
+        },
+    ):
+        assert (
+            client.post(
+                own, headers=headers(), json={**selection, "change": invalid_setting}
+            ).status_code
+            == 422
+        )
+    assert not calls
+    with Session(app.state.db) as db:
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "wordpress.inspect"))
+            is None
+        )
+    response = client.get(
+        f"{own}/{installation_id}", headers={"Cookie": headers()["Cookie"]}
+    )
+    assert response.status_code == 200
+    assert response.json()["native_updates"] == "off"
+    assert response.json()["core_auto_updates"] == "off"
+    assert response.json()["themes"][0]["scheduled"] is False
+    with Session(app.state.db) as db:
+        assert db.scalar(select(ClientOperationBudget)) is None
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "wordpress.inspect"))
+            is None
+        )
+
+    accepted = client.post(own, headers=headers(), json=body)
+    assert accepted.status_code == 202
+    assert client.post(own, headers=headers(), json=body).json() == accepted.json()
+    another = {**selection, "change": {"action": "update_core"}}
+    assert client.post(own, headers=headers(), json=another).status_code == 429
+    job_id = int(accepted.json()["id"])
+    with Session(app.state.db) as db:
+        job = db.get(Job, job_id)
+        assert job is not None and job.kind == wordpress.MANAGE
+        record = db.scalar(select(AuditLog).where(AuditLog.target == f"job:{job_id}"))
+        assert record is not None and record.details["change"] == choice
+        identity: dict[str, JsonValue] = {
+            "user": "alice",
+            "domain": "alice.example.test",
+        }
+        agent = AgentClient(Path("/unused"))
+        assert asyncio.run(wordpress.run_job(app.state.db, agent, job)) == {
+            "changed": True
+        }
+        assert calls == [
+            ("wordpress.inspect", {"site_id": identity, **selection}),
+            (
+                "wordpress.manage",
+                {
+                    "site_id": identity,
+                    **selection,
+                    "change": choice,
+                    "operation_id": job_id,
+                },
+            ),
+        ]
+        account = db.get(Account, 1)
+        assert account is not None
+        account.status = "suspended"
+        db.commit()
+        with pytest.raises(ValueError, match="no longer available"):
+            asyncio.run(wordpress.run_job(app.state.db, agent, job))
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "scheduled_change"),
+    [
+        (
+            {"action": "core_auto_updates", "mode": "minor"},
+            {"action": "update_core", "minor_only": True},
+        ),
+        (
+            {"action": "core_auto_updates", "mode": "all"},
+            {"action": "update_core", "minor_only": False},
+        ),
+        (
+            {
+                "action": "auto_updates",
+                "kind": "plugin",
+                "slug": "sample",
+                "enabled": True,
+            },
+            {"action": "update", "kind": "plugin", "slug": "sample"},
+        ),
+        (
+            {
+                "action": "auto_updates",
+                "kind": "theme",
+                "slug": "sample",
+                "enabled": True,
+            },
+            {"action": "update", "kind": "theme", "slug": "sample"},
+        ),
+        (
+            {
+                "action": "auto_updates",
+                "kind": "theme",
+                "slug": "sample",
+                "enabled": False,
+            },
+            None,
+        ),
+    ],
+)
+def test_wordpress_auto_update_policy_is_audited_and_scheduled_on_the_verified_path(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, JsonValue],
+    scheduled_change: dict[str, JsonValue] | None,
+) -> None:
+    engine = app.state.db
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+
+    installation_id = "12" * 16
+    body = {"installation_id": installation_id, "change": change}
+    reply = TestClient(app, base_url=ORIGIN).post(
+        f"{BASE}/sites/1/wordpress", headers=headers(), json=body
+    )
+    assert reply.status_code == 202
+    calls = []
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        calls.append((op, params))
+        assert params["installation_id"] == installation_id
+        if op == "wordpress.inspect":
+            extension = {
+                "name": "sample",
+                "version": "1.0",
+                "status": "active",
+                "update_version": "1.1",
+                "auto_update": "off",
+            }
+            return {
+                "ready": True,
+                "native_updates": "off",
+                "plugins": [extension],
+                "themes": [extension],
+            }
+        assert op == "wordpress.manage" and params["change"] == scheduled_change
+        return {"changed": True}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    agent = AgentClient(Path("/unused"))
+    job = jobs.claim_next_job(engine, include_kind=wordpress.MANAGE)
+    assert job is not None
+    outcome = asyncio.run(wordpress.run_job(engine, agent, job))
+    assert isinstance(outcome, jobs.JobOutcome)
+    jobs.finish_job(engine, job.id, outcome)
+    assert [op for op, _ in calls] == ["wordpress.inspect"]
+    with Session(engine) as db:
+        rule = db.scalar(select(WordPressUpdateRule))
+        audit = db.scalar(
+            select(AuditLog).where(AuditLog.action == "wordpress.auto_updates")
+        )
+        assert audit is not None and audit.user_id == 1
+        assert audit.details["installation_id"] == installation_id
+        assert (rule is None) == (scheduled_change is None)
+
+    wordpress.schedule_due(engine, wordpress._now() + timedelta(days=2))
+    scheduled = jobs.claim_next_job(engine, include_kind=wordpress.MANAGE)
+    if scheduled_change is None:
+        assert scheduled is None
+        return
+    assert scheduled is not None and scheduled.params["scheduled"] is True
+    assert asyncio.run(wordpress.run_job(engine, agent, scheduled)) == {"changed": True}
+    assert calls[-1][1]["operation_id"] == scheduled.id
+
+
+def test_wordpress_inspection_budget_is_shared_by_sites_on_the_account(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        for site_id in (1, 3):
+            db.add(
+                Site(
+                    id=site_id,
+                    account_id=1,
+                    domain=f"site{site_id}.example.test",
+                    php_version="8.3",
+                )
+            )
+    calls = 0
+
+    async def call(
+        _agent: AgentClient, op: str, _params: dict[str, JsonValue]
+    ) -> JsonValue:
+        nonlocal calls
+        assert op == "wordpress.inspect"
+        calls += 1
+        return {"ready": False, "native_updates": None, "plugins": [], "themes": []}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    installation_id = "12" * 16
+    limit = client_budgets.LIMITS["wordpress_inspect"][0][1]
+    for _ in range(limit):
+        assert (
+            client.get(
+                f"{BASE}/sites/1/wordpress/{installation_id}", headers=headers()
+            ).status_code
+            == 200
+        )
+    limited = client.get(
+        f"{BASE}/sites/3/wordpress/{installation_id}", headers=headers()
+    )
+    assert limited.status_code == 429
+    assert 0 < int(limited.headers["Retry-After"]) <= 60
+    assert client.get(f"{BASE}/sites/1/apps", headers=headers()).status_code == 429
+    assert calls == limit
+    with Session(app.state.db) as db:
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "wordpress.inspect"))
+            is None
+        )
+        assert db.scalar(select(ClientOperationBudget)) is None
+
+
+def test_wordpress_management_budget_precedes_job_and_audit_writes(
+    app: FastAPI,
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+        for _ in range(client_budgets.LIMITS["wordpress_manage"][0][1]):
+            client_budgets.reserve(db, 1, "wordpress_manage")
+            db.flush()
+    reply = TestClient(app, base_url=ORIGIN).post(
+        f"{BASE}/sites/1/wordpress",
+        headers=headers(),
+        json={"installation_id": "12" * 16, "change": {"action": "update_core"}},
+    )
+    assert reply.status_code == 429 and int(reply.headers["Retry-After"]) > 0
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Job).where(Job.kind == wordpress.MANAGE)) is None
+        assert (
+            db.scalar(
+                select(AuditLog).where(
+                    AuditLog.action == "job.enqueue",
+                    AuditLog.details["kind"].as_string() == wordpress.MANAGE,
+                )
+            )
+            is None
+        )
+
+
+def test_wordpress_recovered_receipt_sets_job_result(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = app.state.db
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+        job = jobs.enqueue(
+            db,
+            wordpress.MANAGE,
+            {"site_id": 1, "owner_user_id": 1},
+            account_id=1,
+            user_id=1,
+        )
+        job_id = job.id
+    job = jobs.claim_next_job(engine, include_kind=wordpress.MANAGE)
+    assert job is not None and job.id == job_id
+    state = "pending"
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert op == "wordpress.status"
+        assert params == {
+            "site_id": {"user": "alice", "domain": "alice.example.test"},
+            "operation_id": job_id,
+        }
+        return {"state": state}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    agent = AgentClient(Path("/unused"))
+    assert asyncio.run(wordpress.recover(engine, agent, job)) is None
+    state = "committed"
+    outcome = asyncio.run(wordpress.recover(engine, agent, job))
+    assert outcome is not None
+    jobs.finish_job(engine, job_id, outcome)
+    with Session(engine) as db:
+        settled = db.get(Job, job_id)
+        assert settled is not None and settled.status == "ok"
+        assert settled.result == {"changed": True}
+
+
+def test_discovered_wordpress_updates_and_login_use_agent_installation_id(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    selection = {"installation_id": "12" * 16}
+    identity = {"user": "alice", "domain": "alice.example.test"}
+
+    async def call(
+        _agent: AgentClient, op: str, params: dict[str, JsonValue]
+    ) -> JsonValue:
+        if op == "appinstall.list":
+            assert params == {"site_id": identity}
+            return [
+                {
+                    "app": "wordpress",
+                    "path": "/blog",
+                    "version": "7.0",
+                    "discovered": True,
+                    **selection,
+                }
+            ]
+        if op == "appinstall.login":
+            assert params == {"site_id": identity, **selection}
+            return {
+                "app": "wordpress",
+                "https": True,
+                "token": "12" * 16,
+                "path": "/blog",
+            }
+        assert op == "wordpress.manage"
+        assert (
+            params["site_id"] == identity
+            and params["installation_id"] == selection["installation_id"]
+        )
+        assert params["change"] == {"action": "update_core"}
+        return {"changed": True}
+
+    monkeypatch.setattr(AgentClient, "call", call)
+    client = TestClient(app, base_url=ORIGIN)
+    base = f"{BASE}/sites/1/apps"
+    login = client.post(f"{base}/login", headers=headers(), json=selection)
+    assert login.status_code == 200
+    assert (
+        login.json()["url"]
+        == f"https://alice.example.test/blog/wp-login.php?lpanel_login=1#{'12' * 16}"
+    )
+    assert (
+        client.post(
+            f"{base}/update", headers=headers(), json={"path": "/blog"}
+        ).status_code
+        == 404
+    )
+    updated = client.post(
+        f"{BASE}/sites/1/wordpress",
+        headers=headers(),
+        json={**selection, "change": {"action": "update_core"}},
+    )
+    assert updated.status_code == 202
+    with Session(app.state.db) as db:
+        job = db.get(Job, int(updated.json()["id"]))
+        assert job is not None and job.kind == wordpress.MANAGE
+        assert asyncio.run(
+            wordpress.run_job(app.state.db, AgentClient(Path("/unused")), job)
+        ) == {"changed": True}
 
 
 def test_laravel_login_links_to_site_when_login_route_is_absent(
@@ -2964,3 +3394,350 @@ def test_redis_settings_admin_host_and_private_account_credentials(
         )
         assert len(entries) == 6
         assert all("redis test secret" not in str(entry.details) for entry in entries)
+
+
+@pytest.mark.parametrize("backup_state", ["restorable", "failed", "unrestorable"])
+def test_wordpress_push_waits_for_a_verified_backup(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, backup_state: str
+) -> None:
+    from lpanel.models import AccountBackup
+    from lpanel.services import backups
+
+    with Session(app.state.db) as db, db.begin():
+        db.get_one(Plan, 1).max_databases = 3
+        db.add(Account(id=3, owner_user_id=1, plan_id=1, username="aliceother"))
+        db.flush()
+        db.add_all(
+            [
+                Database(id=1, account_id=1, name="alice_live", db_user="alice_live"),
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain="alice.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=4,
+                    account_id=1,
+                    domain="stage.alice.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=5,
+                    account_id=3,
+                    domain="other.example.test",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+    browser = TestClient(app, base_url=ORIGIN, headers=headers())
+    body = {"mode": "push", "destination_site_id": 1, "installation_id": "1" * 32}
+    path = BASE + "/sites/4/wordpress/copy"
+    assert (
+        browser.post(path, json={**body, "destination_site_id": 2}).status_code == 404
+    )
+    assert (
+        browser.post(path, json={**body, "destination_site_id": 5}).status_code == 404
+    )
+    assert browser.post(path, json=body, headers={CSRF_HEADER: ""}).status_code == 403
+    assert browser.post(path, json=body, headers=headers("bob")).status_code == 404
+    assert browser.post(path, json=body).status_code == 202
+    assert jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL) is None
+
+    backup = jobs.claim_next_job(app.state.db, include_kind=backups.KIND)
+    assert backup is not None
+    assert jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL) is None
+    if backup_state != "failed":
+        with Session(app.state.db) as db, db.begin():
+            archive = db.get_one(AccountBackup, backup.params["archive"])
+            archive.size_bytes = 100
+            archive.databases = [
+                {
+                    "id": "1",
+                    "name": "alice_live",
+                    "restore_unsupported_reason": "Unsupported storage engine"
+                    if backup_state == "unrestorable"
+                    else None,
+                }
+            ]
+    jobs.finish_job(
+        app.state.db,
+        backup.id,
+        jobs.JobOutcome(error="Backup failed" if backup_state == "failed" else None),
+    )
+    push = jobs.claim_next_job(app.state.db, include_kind=appinstall.INSTALL)
+    assert push is not None
+    calls = []
+
+    async def agent_call(op, params=None, **_kwargs):
+        calls.append(op)
+        if op == "tools.ensure":
+            return {}
+        assert op == appinstall.INSTALL
+        assert params["wordpress_copy"] == {
+            "mode": "push",
+            "source_domain": "stage.alice.example.test",
+            "installation_id": "1" * 32,
+            "backup_databases": ["alice_live"],
+        }
+        assert params["db_name"] != "alice_live"
+        return {
+            "database": params["db_name"],
+            "app": "wordpress",
+            "path": "/",
+            "version": "7.0",
+        }
+
+    monkeypatch.setattr(app.state.agent, "call", agent_call)
+    outcome = asyncio.run(
+        appinstall.run_job(
+            app.state.db, app.state.agent, "test-secret", app.state.license, push
+        )
+    )
+    jobs.finish_job(app.state.db, push.id, outcome)
+    backup_ok = backup_state == "restorable"
+    with Session(app.state.db) as db:
+        record = db.get_one(Job, push.id)
+        assert db.get_one(Database, 1).name == "alice_live"
+        assert record.status == ("ok" if backup_ok else "failed")
+        if backup_ok:
+            assert (
+                db.get_one(Database, record.params["database_id"]).pending_operation
+                is None
+            )
+        else:
+            reason = (
+                "backup did not complete"
+                if backup_state == "failed"
+                else "no restorable WordPress database"
+            )
+            assert reason in (record.error or "")
+            assert list(
+                db.scalars(select(Database.id).where(Database.account_id == 1))
+            ) == [1]
+    assert calls == (["tools.ensure", appinstall.INSTALL] if backup_ok else [])
+
+
+@pytest.mark.parametrize(
+    ("mode", "domain", "status"),
+    [
+        ("staging", "staging.alice.example.test", 202),
+        ("staging", "destination.example.test", 409),
+        ("clone", "destination.example.test", 202),
+    ],
+)
+def test_wordpress_copy_queues_only_eligible_destinations(
+    app: FastAPI, fake_agent: FakeAgent, mode: str, domain: str, status: int
+) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1, account_id=1, domain="alice.example.test", php_version="8.3"
+                ),
+                Site(
+                    id=3,
+                    account_id=1,
+                    domain=domain,
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+
+    async def exercise() -> str | None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            if mode == "staging" and status == 202:
+                fake_agent.queue_result([])
+            response = await client.post(
+                f"{BASE}/sites/1/wordpress/copy",
+                headers=headers(),
+                json={
+                    "mode": mode,
+                    "destination_site_id": 3,
+                    "installation_id": "a" * 32,
+                },
+            )
+            assert response.status_code == status
+            return str(response.json()["id"]) if status == 202 else None
+
+    job_id = asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        job = db.scalar(select(Job).where(Job.kind == appinstall.INSTALL))
+        if status == 202:
+            assert job is not None and str(job.id) == job_id
+            assert job.params["source_site_id"] == 1
+            assert job.params["site_id"] == 3
+            assert job.params["wordpress_backup_job_id"] is None
+        else:
+            assert job is None
+
+
+def test_wordpress_api_rejects_a_staging_source(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    stage = "stage.alice.example.test"
+    with Session(app.state.db) as db, db.begin():
+        db.add_all(
+            [
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain=stage,
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+                Site(
+                    id=3,
+                    account_id=1,
+                    domain=f"nested.{stage}",
+                    php_version="8.3",
+                    ssl_enabled=True,
+                ),
+            ]
+        )
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            body = {
+                "mode": "staging",
+                "destination_site_id": 3,
+                "installation_id": "a" * 32,
+            }
+            path = f"{BASE}/sites/1/wordpress/copy"
+            assert (
+                await client.post(path, headers=headers("bob"), json=body)
+            ).status_code == 404
+            assert fake_agent.calls == []
+            fake_agent.queue_result(
+                [
+                    {
+                        "app": "wordpress",
+                        "path": "/",
+                        "version": "7.0",
+                        "installation_id": body["installation_id"],
+                        "staging_for": "alice.example.test",
+                    }
+                ]
+            )
+            result = await client.post(path, headers=headers(), json=body)
+            assert result.status_code == 409
+            assert "source of another staging copy" in result.json()["detail"]
+            assert fake_agent.calls[0]["params"] == {
+                "site_id": {"user": "alice", "domain": stage}
+            }
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        assert db.scalar(select(Job).where(Job.kind == appinstall.INSTALL)) is None
+
+
+def test_retained_app_file_removal_is_scoped_and_usage_can_be_refreshed(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    account = f"{BASE}/accounts/1"
+    path = f"{account}/retained-app-files"
+    tree = "a" * 32
+    before = 10 * 2**20
+    retained_size = 4 * 2**20
+
+    async def exercise() -> None:
+        async with (
+            fake_agent.serve(),
+            AsyncClient(transport=ASGITransport(app=app), base_url=ORIGIN) as client,
+        ):
+            assert (await client.get(path, headers=headers("bob"))).status_code == 404
+            assert (
+                await client.delete(f"{path}/{tree}", headers=headers("bob"))
+            ).status_code == 404
+            assert (
+                await client.delete(
+                    f"{path}/{tree}", headers={"Cookie": headers()["Cookie"]}
+                )
+            ).status_code == 403
+            assert fake_agent.calls == []
+            fake_agent.queue_result([{"id": tree, "size_bytes": retained_size}])
+            listed = await client.get(path, headers=headers())
+            assert listed.json() == [{"id": tree, "size_bytes": retained_size}]
+            fake_agent.queue_result({})
+            assert (
+                await client.delete(f"{path}/{tree}", headers=headers())
+            ).status_code == 204
+            fake_agent.queue_result([])
+            assert (await client.get(path, headers=headers())).json() == []
+            fake_agent.queue_result(
+                {
+                    "database_bytes": 0,
+                    "database_complete": True,
+                    "file_bytes": before - retained_size,
+                }
+            )
+            refreshed = await client.post(
+                f"{account}/database-quota/refresh", headers=headers()
+            )
+            assert refreshed.json()["file_bytes"] == before - retained_size
+            accounts = (await client.get(f"{BASE}/accounts", headers=headers())).json()
+            assert accounts[0]["disk_used_mb"] == 6
+            assert [(call["op"], call["params"]) for call in fake_agent.calls] == [
+                ("appinstall.retained_list", {"user": "alice"}),
+                ("appinstall.retained_delete", {"user": "alice", "id": tree}),
+                ("appinstall.retained_list", {"user": "alice"}),
+                ("db.quota_refresh", {"user": "alice"}),
+            ]
+
+    asyncio.run(exercise())
+    with Session(app.state.db) as db:
+        record = db.scalar(
+            select(AuditLog).where(AuditLog.action == "appinstall.retained_delete")
+        )
+        assert record is not None and record.user_id == 1
+
+
+def test_wordpress_install_snapshots_an_admin_extension_set(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="alice.example.test", php_version="8.3"))
+    admin = TestClient(
+        app, base_url="https://admin.example.test", headers=headers("admin")
+    )
+    client = TestClient(app, base_url=ORIGIN, headers=headers())
+    endpoint = "/api/admin/apps/wordpress"
+    selected = {"slug": "store", "plugins": ["woocommerce"], "theme": "storefront"}
+    settings = {"enabled": True, "default_version": None, "wordpress_sets": [selected]}
+    assert (
+        client.put(endpoint, json=settings, headers=headers("admin")).status_code == 403
+    )
+    assert admin.put(endpoint, json=settings).status_code == 200
+    catalog = client.get(f"{BASE}/apps").json()
+    assert catalog[0]["wordpress_sets"] == [selected]
+    body = {
+        **APP_INSTALL,
+        "app": "wordpress",
+        "version": "7.0",
+        "wordpress_set": "store",
+    }
+    assert (
+        client.post(
+            f"{BASE}/sites/1/appinstall", json={**body, "wordpress_set": "missing"}
+        ).status_code
+        == 409
+    )
+    response = client.post(f"{BASE}/sites/1/appinstall", json=body)
+    assert response.status_code == 202
+    assert (
+        admin.put(endpoint, json={**settings, "wordpress_sets": []}).status_code == 200
+    )
+    with Session(app.state.db) as db:
+        job = db.get_one(Job, int(response.json()["job_id"]))
+        assert job.params["agent_params"]["wordpress_extensions"] == {
+            "plugins": ["woocommerce"],
+            "theme": "storefront",
+        }

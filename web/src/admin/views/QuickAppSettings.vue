@@ -12,14 +12,39 @@ const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.appSettings, 'Could not load app settings.')
 const { busy, run } = useAction()
 const drafts = ref<AdminSchema['AppSettings'][] | null>(null)
-watch(data, (settings) => { drafts.value = settings?.map((app) => ({ ...app })) ?? null })
+type SetDraft = { slug: string; plugins: string; theme: string }
+const sets = ref<SetDraft[]>([])
+
+function setDrafts(settings?: AdminSchema['AppSettings']): SetDraft[] {
+  return settings?.wordpress_sets?.map(set => ({
+    slug: set.slug, plugins: set.plugins?.join(', ') ?? '', theme: set.theme ?? '',
+  })) ?? []
+}
+
+watch(data, (settings) => {
+  drafts.value = settings?.map((app) => ({ ...app })) ?? null
+  sets.value = setDrafts(settings?.find(app => app.app === 'wordpress'))
+})
 
 function save(app: AdminSchema['AppSettings']) {
-  const body = { enabled: app.enabled, default_version: app.default_version?.trim() || null }
+  const body: AdminSchema['AppSettingsInput'] = {
+    enabled: app.enabled,
+    default_version: app.default_version?.trim() || null,
+  }
+  if (app.app === 'wordpress' && JSON.stringify(sets.value) !== JSON.stringify(setDrafts(app))) {
+    body.wordpress_sets = sets.value.map(set => ({
+      slug: set.slug, plugins: set.plugins.split(',').map(slug => slug.trim()).filter(Boolean),
+      theme: set.theme || null,
+    }))
+  }
   return run(async (signal) => {
     const saved = await api.saveAppSettings(app.app, body, signal)
     if (!signal.aborted) {
       Object.assign(app, saved)
+      if (app.app === 'wordpress') {
+        app.wordpress_sets = saved.wordpress_sets ?? []
+        sets.value = setDrafts(saved)
+      }
       toast.show(`${appLabels[app.app]} settings saved.`)
     }
   }, 'Could not save app settings.')
@@ -41,6 +66,22 @@ function save(app: AdminSchema['AppSettings']) {
             <label class="field">Default version
               <input v-model="app.default_version" type="text" maxlength="128" :placeholder="app.app === 'laravel' ? 'e.g. ^12.0' : 'Choose at install time'">
             </label>
+            <template v-if="app.app === 'wordpress'">
+              <fieldset v-for="(set, index) in sets" :key="index" class="form-grid">
+                <legend>WordPress extension set</legend>
+                <label class="field">Set name
+                  <input v-model.trim="set.slug" required maxlength="100" pattern="[a-z0-9][a-z0-9_\-]*">
+                </label>
+                <label class="field">WordPress.org plugin slugs (up to five, separated by commas)
+                  <input v-model.trim="set.plugins" maxlength="510">
+                </label>
+                <label class="field">WordPress.org theme slug
+                  <input v-model.trim="set.theme" maxlength="100" pattern="[a-z0-9][a-z0-9_\-]*">
+                </label>
+                <button type="button" @click="sets.splice(index, 1)">Remove set</button>
+              </fieldset>
+              <button type="button" :disabled="sets.length >= 20" @click="sets.push({ slug: '', plugins: '', theme: '' })">Add extension set</button>
+            </template>
             <div class="form-actions">
               <button class="primary" type="submit">Save {{ appLabels[app.app] }} settings</button>
             </div>

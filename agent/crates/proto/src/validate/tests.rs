@@ -99,6 +99,43 @@ fn traffic_report_requires_an_explicit_client_id_or_admin_scope() {
 }
 
 #[test]
+fn wordpress_copy_validates_modes_namespaces_and_domain_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let passwd = dir.path().join("passwd");
+    fs::write(&passwd, "alice:x:1000:1000::/home/alice:/bin/false\n").unwrap();
+    let validate_copy = |mode, source, destination, databases: Vec<&str>| {
+        appinstall_params(
+            serde_json::json!({
+                "site_id": {"user": "alice", "domain": destination},
+                "app": "wordpress", "version": "0.0", "path": "/",
+                "db_name": "alice_new", "locale": "en_US",
+                "admin_user": "admin", "admin_email": "admin@example.net",
+                "wordpress_copy": {
+                    "mode": mode, "source_domain": source, "installation_id": "a".repeat(32),
+                    "backup_databases": databases,
+                },
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            &passwd,
+            system_domain_env,
+        )
+    };
+    assert!(validate_copy("staging", "example.com", "stage.example.com", vec![]).is_ok());
+    assert!(validate_copy("staging", "example.com", "stage-example.com", vec![]).is_err());
+    assert!(validate_copy("clone", "example.com", "example.net", vec![]).is_ok());
+    assert!(validate_copy("clone", "example.com", "example.com", vec![]).is_err());
+    for (database, ok) in [("alice_live", true), ("bob_live", false)] {
+        assert_eq!(
+            validate_copy("push", "stage.example.com", "example.com", vec![database]).is_ok(),
+            ok,
+        );
+    }
+    assert!(validate_copy("push", "stage.example.com", "example.com", vec![]).is_err());
+}
+
+#[test]
 fn domains_normalize_case_and_idna() {
     for (input, canonical) in [
         ("ExAmPlE.COM", "example.com"),

@@ -237,6 +237,7 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
+        "wordpress.manage" => Duration::from_secs(150),
         "php.install" | "php.remove" | "php.enable_source" | "ftp.configure" => {
             php_versions::PACKAGE_TIMEOUT
         }

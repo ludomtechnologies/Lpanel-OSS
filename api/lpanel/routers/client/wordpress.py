@@ -1,56 +1,156 @@
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from lpanel.models import User
-from lpanel.routers.dependencies import Db, client_ip, require_client
-from lpanel.routers.jobs import JobView
-from lpanel.services import wordpress
+from lpanel.routers.account_errors import account_errors
+from lpanel.routers.client.resources import RATE_LIMITED, client_budget_errors
+from lpanel.routers.dependencies import (
+    Agent,
+    Client,
+    Db,
+    LicenseRestrictionResponse,
+    client_ip,
+    get_license,
+    require_license_active,
+)
+from lpanel.services import appinstall, wordpress
+from lpanel.services.quick_apps import (
+    AppUpdateJob,
+    WordPressInstallationId,
+    WordPressTarget,
+)
 
 router = APIRouter(prefix="/sites/{site_id}/wordpress")
 SiteId = Annotated[int, Path(ge=1, le=2**63 - 1)]
-Client = Annotated[User, Depends(require_client)]
+Slug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 
 
-class UpdateTarget(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    path: str = Field(
-        default="/",
-        max_length=201,
-        pattern=r"^/(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63})*)?$",
-    )
+class WordPressSimpleAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["prepare", "update_core", "disable_native_updates"]
 
 
-class UpdateSchedule(UpdateTarget):
-    schedule: Literal["daily", "weekly"] | None
+class WordPressExtensionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["install", "update", "activate"]
+    kind: Literal["plugin", "theme"]
+    slug: Slug
 
 
-@router.post("/update", status_code=202)
-def update(
-    site_id: SiteId, body: UpdateTarget, request: Request, user: Client, db: Db
-) -> JobView:
-    return _queue(db, site_id, body, request, user, wordpress.UPDATE)
+class WordPressDeactivatePlugin(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["deactivate"]
+    slug: Slug
 
 
-@router.put("/schedule", status_code=202)
-def schedule(
-    site_id: SiteId, body: UpdateSchedule, request: Request, user: Client, db: Db
-) -> JobView:
-    return _queue(db, site_id, body, request, user, wordpress.SET_SCHEDULE)
+class WordPressCoreAutoUpdates(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["core_auto_updates"]
+    mode: wordpress.CoreAutoUpdateMode
 
 
-def _queue(
-    db: Db, site_id: int, body: UpdateTarget, request: Request, user: User, kind: str
-) -> JobView:
+class WordPressExtensionAutoUpdates(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["auto_updates"]
+    kind: Literal["plugin", "theme"]
+    slug: Slug
+    enabled: bool
+
+
+class WordPressManagementRequest(WordPressTarget):
+    change: Annotated[
+        WordPressSimpleAction
+        | WordPressExtensionAction
+        | WordPressDeactivatePlugin
+        | WordPressCoreAutoUpdates
+        | WordPressExtensionAutoUpdates,
+        Field(discriminator="action"),
+    ]
+
+
+@router.post(
+    "/copy",
+    status_code=202,
+    responses={402: {"model": LicenseRestrictionResponse}, 429: RATE_LIMITED},
+)
+def copy(
+    site_id: SiteId,
+    body: appinstall.WordPressCopyRequest,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+) -> AppUpdateJob:
     try:
-        job = wordpress.queue(
-            db, site_id, user.id, client_ip(request), kind, body.model_dump()
+        with account_errors(), client_budget_errors():
+            job = appinstall.queue_wordpress_copy(
+                db,
+                agent,
+                site_id,
+                user.id,
+                client_ip(request),
+                body,
+                lambda: require_license_active(request),
+            )
+    except appinstall.SiteNotFound:
+        raise HTTPException(404, "Site not found.") from None
+    return AppUpdateJob(id=str(job.id))
+
+
+@router.get("/{installation_id}", responses={429: RATE_LIMITED})
+async def inspect(
+    site_id: SiteId,
+    installation_id: WordPressInstallationId,
+    request: Request,
+    user: Client,
+    db: Db,
+    agent: Agent,
+) -> wordpress.WordPressInventory:
+    with client_budget_errors():
+        inventory = await wordpress.inspect(
+            db,
+            agent,
+            site_id,
+            user.id,
+            installation_id,
+            request.app.state.wordpress_reads,
         )
+    if inventory is None:
+        raise HTTPException(404, "Active site not found.")
+    return inventory
+
+
+@router.post(
+    "",
+    status_code=202,
+    responses={402: {"model": LicenseRestrictionResponse}, 429: RATE_LIMITED},
+)
+def manage(
+    site_id: SiteId,
+    body: WordPressManagementRequest,
+    request: Request,
+    user: Client,
+    db: Db,
+) -> AppUpdateJob:
+    try:
+        with client_budget_errors():
+            job = wordpress.queue(
+                db,
+                site_id,
+                user.id,
+                client_ip(request),
+                wordpress.MANAGE,
+                body.model_dump(),
+                active=True,
+                require_active_license=(
+                    get_license(request).require_active
+                    if body.change.action in ("prepare", "install")
+                    else None
+                ),
+            )
     except wordpress.QueueLimitReached as exc:
-        raise HTTPException(
-            429, "A WordPress job of this kind is already pending."
-        ) from exc
+        raise HTTPException(429, "A WordPress change is already pending.") from exc
     if job is None:
-        raise HTTPException(404, "Site not found.")
-    return JobView.model_validate(job)
+        raise HTTPException(404, "Active site not found.")
+    return AppUpdateJob(id=str(job.id))

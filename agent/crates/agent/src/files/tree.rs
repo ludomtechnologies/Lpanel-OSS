@@ -8,6 +8,7 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
+    path::Path,
 };
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -40,6 +41,7 @@ use super::{archive, io_error, validation};
 
 const PAGE_SIZE: usize = 256;
 pub(super) const MAX_ENTRIES: usize = 2048;
+const WORDPRESS_MAX_ENTRIES: usize = 32 * 1024;
 pub(super) const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const STAGED: &str = "data";
 const ORIGINAL: &str = "original";
@@ -890,8 +892,12 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn entry(&mut self, depth: usize) -> io::Result<()> {
+        self.entry_with_limit(depth, MAX_ENTRIES)
+    }
+
+    fn entry_with_limit(&mut self, depth: usize, limit: usize) -> io::Result<()> {
         self.entries += 1;
-        if self.entries > MAX_ENTRIES || depth > PATH_DEPTH {
+        if self.entries > limit || depth > PATH_DEPTH {
             return Err(invalid("tree exceeds the entry or depth limit"));
         }
         Ok(())
@@ -1122,6 +1128,133 @@ fn copy(
         target.sync_all()?;
     }
     Ok(())
+}
+
+pub(crate) fn copy_wordpress(source: &File, destination: &File) -> io::Result<()> {
+    const LIMIT: u64 = 1024 * 1024 * 1024;
+
+    fn visit(
+        path: &Path,
+        source: &File,
+        destination: &File,
+        budget: &mut Budget,
+        owner: u32,
+        depth: usize,
+    ) -> io::Result<()> {
+        for entry in Dir::read_from(source)? {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if matches!(name.as_bytes(), b"." | b"..") {
+                continue;
+            }
+            let path = path.join(name);
+            if matches!(
+                path.as_os_str().as_bytes(),
+                b"wp-config.php"
+                    | b".maintenance"
+                    | b"wp-content/db.php"
+                    | b"wp-content/object-cache.php"
+                    | b"wp-content/advanced-cache.php"
+                    | b"wp-content/mu-plugins/lpanel-admin-login.php"
+                    | b"wp-content/mu-plugins/lpanel-staging.php"
+            ) {
+                continue;
+            }
+            budget.entry_with_limit(depth, WORDPRESS_MAX_ENTRIES)?;
+            let metadata = inspect(source, name)?;
+            if metadata.uid() != owner {
+                return Err(invalid(
+                    "WordPress copy encountered a file owned by another account",
+                ));
+            }
+            if metadata.is_dir() {
+                let from = directory(source, name)?;
+                if !same_file(&metadata, &from.metadata()?) {
+                    return Err(invalid("WordPress copy source changed"));
+                }
+                let to = create_public_directory(destination, name)?;
+                visit(&path, &from, &to, budget, owner, depth + 1)?;
+                to.set_permissions(Permissions::from_mode(metadata.mode() & 0o777))?;
+                to.sync_all()?;
+            } else {
+                let (mut from, actual) = open_regular(source, name)?;
+                if !same_file(&metadata, &actual) {
+                    return Err(invalid("WordPress copy source changed"));
+                }
+                let mut to = create_file(destination, name)?;
+                budget.bytes += limited_copy(&mut from, &mut to, LIMIT - budget.bytes)?;
+                to.set_permissions(Permissions::from_mode(metadata.mode() & 0o777))?;
+                to.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
+    let owner = nix::unistd::geteuid().as_raw();
+    visit(
+        Path::new(""),
+        source,
+        destination,
+        &mut Budget::default(),
+        owner,
+        0,
+    )?;
+    destination.sync_all()
+}
+
+// Detect changes by other account writers while PHP admission is closed.
+// ctime also changes when a writer restores the previous mtime or contents.
+pub(crate) fn fingerprint_wordpress(source: &File) -> io::Result<ring::digest::Digest> {
+    fn fingerprint(metadata: &Metadata, digest: &mut Context) {
+        digest.update(&metadata.dev().to_le_bytes());
+        digest.update(&metadata.ino().to_le_bytes());
+        digest.update(&metadata.mode().to_le_bytes());
+        digest.update(&metadata.len().to_le_bytes());
+        digest.update(&metadata.ctime().to_le_bytes());
+        digest.update(&metadata.ctime_nsec().to_le_bytes());
+        digest.update(&metadata.mtime().to_le_bytes());
+        digest.update(&metadata.mtime_nsec().to_le_bytes());
+    }
+
+    fn visit(
+        source: &File,
+        budget: &mut Budget,
+        digest: &mut Context,
+        depth: usize,
+    ) -> io::Result<()> {
+        fingerprint(&source.metadata()?, digest);
+        let mut names = BTreeSet::new();
+        for entry in Dir::read_from(source)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                budget.entry_with_limit(depth, WORDPRESS_MAX_ENTRIES)?;
+                names.insert(name.to_vec());
+            }
+        }
+        for name in names {
+            digest.update(&name.len().to_le_bytes());
+            digest.update(&name);
+            let name = OsStr::from_bytes(&name);
+            let metadata = inspect(source, name)?;
+            if metadata.is_dir() {
+                let directory = directory(source, name)?;
+                if !same_file(&metadata, &directory.metadata()?) {
+                    return Err(invalid("WordPress copy source changed"));
+                }
+                visit(&directory, budget, digest, depth + 1)?;
+            } else {
+                fingerprint(&metadata, digest);
+            }
+        }
+        // Boundary between a directory's entries and its parent's next entry.
+        digest.update(&0usize.to_le_bytes());
+        Ok(())
+    }
+
+    let mut digest = Context::new(&SHA256);
+    visit(source, &mut Budget::default(), &mut digest, 0)?;
+    Ok(digest.finish())
 }
 
 struct Stage<'a> {
