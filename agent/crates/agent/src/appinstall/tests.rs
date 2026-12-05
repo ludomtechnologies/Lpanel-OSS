@@ -4283,12 +4283,9 @@ async fn sub_minute_schedule_has_a_full_minute_and_does_not_hold_the_tick() {
             .iter()
             .find(|command| command.args.iter().any(|arg| arg == "schedule:run"))
             .unwrap();
-        assert!(
-            command
-                .args
-                .iter()
-                .any(|arg| arg == "--slice=lpanel-alice.slice")
-        );
+        let (owner, _) = crate::account::ready_account(fs, "alice").unwrap();
+        let slice = format!("--slice=lpanel-{}.slice", owner.uid);
+        assert!(command.args.iter().any(|arg| arg == slice.as_str()));
         let runtime = command
             .args
             .iter()

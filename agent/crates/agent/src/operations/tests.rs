@@ -941,7 +941,12 @@ async fn percona_uses_the_mysql_unit_through_the_existing_service_id() {
         status["result"],
         json!({"service": "mariadb", "status": "active"})
     );
-    let restart = control(&ops, "service.restart", json!({"service": "mariadb"})).await;
+    let restart = control(
+        &ops,
+        "service.restart",
+        json!({"service": "mariadb", "confirmed": true}),
+    )
+    .await;
     assert_eq!(restart["status"], "succeeded");
     let calls = runner.calls();
     assert_eq!(calls.len(), 3);

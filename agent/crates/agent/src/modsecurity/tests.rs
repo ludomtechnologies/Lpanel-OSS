@@ -101,6 +101,7 @@ fn install_steps(plan: &str) -> impl Iterator<Item = Output> {
         success(&offers),
         success(plan),
         success(&offers),
+        success(plan), // revalidate the pinned plan before installation
         success(""),
         success(ADDED),
         success(""),
@@ -364,7 +365,7 @@ async fn install_timeout_drains_the_package_unit_and_repairs_dpkg_before_rollbac
         success(""),
         success(""),
     ];
-    let (tmp, mut ops, runner) = setup(install_steps(PLAN).take(10).chain(rollback));
+    let (tmp, mut ops, runner) = setup(install_steps(PLAN).take(11).chain(rollback));
     let update = tmp.path().join("var/lib/dpkg/updates/0001");
     fs::create_dir_all(update.parent().unwrap()).unwrap();
     ops.runner = Arc::new(InterruptedInstall {
@@ -384,25 +385,25 @@ async fn install_timeout_drains_the_package_unit_and_repairs_dpkg_before_rollbac
     assert!(!update.exists());
     assert!(ops.fs.journals().unwrap().is_empty());
     let calls = runner.calls();
-    assert_service_control_is_blocked(&calls[9]);
+    assert_service_control_is_blocked(&calls[10]);
     assert!(
-        calls[9]
+        calls[10]
             .args
             .iter()
             .any(|arg| arg == "--property=KillMode=control-group")
     );
-    assert_eq!(calls[10].args, ["stop", "--", PACKAGE_UNIT]);
-    assert_service_control_is_blocked(&calls[11]);
-    assert!(calls[11].args.ends_with(&[
+    assert_eq!(calls[11].args, ["stop", "--", PACKAGE_UNIT]);
+    assert_service_control_is_blocked(&calls[12]);
+    assert!(calls[12].args.ends_with(&[
         "--force-confold".into(),
         "--configure".into(),
         "--pending".into()
     ]));
-    assert_eq!(calls[12].args, ["stop", "--", PACKAGE_UNIT]);
-    assert_service_control_is_blocked(&calls[16]);
-    assert!(calls[16].args.iter().any(|arg| arg == "--no-download"));
+    assert_eq!(calls[13].args, ["stop", "--", PACKAGE_UNIT]);
+    assert_service_control_is_blocked(&calls[17]);
+    assert!(calls[17].args.iter().any(|arg| arg == "--no-download"));
     assert!(
-        calls[16]
+        calls[17]
             .args
             .iter()
             .any(|arg| arg == "libnginx-mod-http-modsecurity:amd64=1.0.3-1")

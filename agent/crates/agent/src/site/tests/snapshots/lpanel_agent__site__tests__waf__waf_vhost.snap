@@ -27,6 +27,14 @@ server {
         try_files $uri =404;
     }
 
+    location = /.well-known/lpanel-webdav {
+        return 404 "Not found\n";
+    }
+
+    location ^~ /.well-known/lpanel-webdav/ {
+        return 404 "Not found\n";
+    }
+
     root /home/alice/web/example.com/public_html;
     index index.php index.html;
 
