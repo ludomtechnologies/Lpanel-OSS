@@ -25,16 +25,27 @@ use crate::{
     site,
 };
 
+pub(crate) mod queue;
 mod render;
+pub(crate) mod spam;
 mod storage;
+pub(crate) mod tracking;
+pub(crate) use spam::{
+    SMTP_POLICY_JOURNAL, SPAM_ACCOUNTS, SPAM_INSTALL_JOURNAL, SPAM_POLICY, SPAM_RESET_RECEIPT,
+    configure_spam, recover_spam_install, reload_spam_accounts, spam_status,
+};
 #[cfg(test)]
 mod tests;
 
 pub(crate) use render::{
-    DOVECOT, LEGACY_PASSWD, PASSWD, POSTFIX, ROUTE_BASES, USERDB, active_routes,
-    is_route_generation, valid_routes,
+    DOVECOT, LEGACY_PASSWD, LIST_SERVICE, PASSWD, POSTFIX, POSTFIX_MAPS, POSTFIX_MASTER,
+    ROUTE_BASES, SIEVE_CURRENT, SIEVE_DIR, TRANSPORTS, USERDB, active_routes, admission_generation,
+    admission_master, admission_service, is_route_generation, prepared_postfix_config,
+    valid_routes,
 };
-use render::{DovecotVersion, HOME, SIEVE_DIR};
+use render::{DovecotVersion, HOME};
+
+pub(crate) use tracking::TRACKING_STATE;
 
 pub(crate) const STATE: &str = "/var/lib/lpanel-agent/mail.json";
 pub(crate) const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
@@ -42,6 +53,7 @@ pub(crate) const DOVEADM: &str = "/usr/bin/doveadm";
 pub(crate) const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const VMAIL: &str = "lpanel-vmail";
 pub(crate) const SERVICE_TIMEOUT: Duration = Duration::from_secs(20);
+const DROP_HEADERS: &str = "message_drop_headers = bcc, content-length, resent-bcc, return-path, x-lpanel-spam-score, x-lpanel-authenticated-sender";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -103,9 +115,7 @@ pub(crate) fn require_empty(
                 || entry.credentials_pending
                 || !entry.retired.is_empty())
     }) {
-        return Err(conflict(
-            "remove the site's mailboxes and forwarding settings first",
-        ));
+        return Err(conflict("clear the site's mail settings first"));
     }
     Ok(())
 }
@@ -180,13 +190,24 @@ async fn publish(
     input
         .forwarders
         .sort_by(|left, right| left.local.cmp(&right.local));
+    input
+        .lists
+        .sort_by(|left, right| left.local.cmp(&right.local));
     let mut domains = read_state(fs)?;
     let domain = input.domain.clone();
     let revision = input.revision;
+    let ownership_generation = input.ownership_generation.take();
+    let previous_generation = tracking::published_generation(fs, &domain)?;
+    let generation_matches = previous_generation.is_none_or(|id| Some(id) == ownership_generation);
+    let same_owner = generation_matches
+        && domains.get(&domain).is_some_and(|current| {
+            current.settings.site_id == input.site_id && current.settings.user == input.user
+        });
     if replay_only
-        && !domains.get(&domain).is_some_and(|current| {
-            !current.credentials_pending && same_revision(&current.settings, &input)
-        })
+        && !(same_owner
+            && domains.get(&domain).is_some_and(|current| {
+                !current.credentials_pending && same_revision(&current.settings, &input)
+            }))
     {
         return Err(ResponseError::new(
             ErrorCode::NotFound,
@@ -195,14 +216,19 @@ async fn publish(
     }
     site::require_site_owner(fs, &input.user, &input.domain, deadline)?;
     if let Some(current) = domains.get(&domain) {
-        if input.site_id < current.settings.site_id
-            || (input.site_id != current.settings.site_id && !current.settings.is_empty())
-            || (input.site_id == current.settings.site_id
-                && (input.user != current.settings.user || revision < current.settings.revision))
-        {
+        let obsolete = match previous_generation {
+            Some(previous) => ownership_generation.is_none_or(|next| next < previous),
+            None => input.site_id < current.settings.site_id,
+        };
+        let conflicts = if same_owner {
+            revision < current.settings.revision
+        } else {
+            !current.settings.is_empty() || (previous_generation.is_some() && generation_matches)
+        };
+        if obsolete || conflicts {
             return Err(conflict("obsolete mail configuration"));
         }
-        if input.site_id == current.settings.site_id && revision == current.settings.revision {
+        if same_owner && revision == current.settings.revision {
             if !same_revision(&current.settings, &input) {
                 return Err(conflict("mail configuration revision was reused"));
             }
@@ -213,8 +239,8 @@ async fn publish(
         }
     }
     if let Some(current) = domains.get_mut(&domain)
-        && input.site_id == current.settings.site_id
-        && input.user == current.settings.user
+        && same_owner
+        && previous_generation == ownership_generation
         && input.mail_quota_mb == current.settings.mail_quota_mb
         && content_digest(&input)?.as_ref() == content_digest(&current.settings)?.as_ref()
         && !current.credentials_pending
@@ -248,24 +274,8 @@ async fn publish(
         });
     let retired = retired_mailboxes(current, &input);
     let project = current
-        .filter(|entry| entry.settings.site_id == input.site_id)
+        .filter(|_| same_owner)
         .and_then(|entry| entry.project);
-    let previous_scripts = vacation_scripts(
-        current
-            .filter(|entry| !entry.credentials_pending)
-            .map(|entry| &entry.settings),
-    );
-    let new_scripts = vacation_scripts(Some(&input));
-    let new_files = new_scripts
-        .iter()
-        .filter(|(address, body)| previous_scripts.get(*address) != Some(body))
-        .map(|(address, body)| (address.clone(), (*body).to_owned()))
-        .collect::<Vec<_>>();
-    let removed_files = previous_scripts
-        .keys()
-        .filter(|address| !new_scripts.contains_key(*address))
-        .cloned()
-        .collect::<Vec<_>>();
     let all_mailbox_ids = domains
         .values()
         .filter(|entry| entry.settings.domain != domain)
@@ -298,8 +308,9 @@ async fn publish(
         }
     }
     let edited_account = input.user.clone();
+    let has_mailboxes = !input.mailboxes.is_empty();
     domains.insert(
-        domain,
+        domain.clone(),
         PublishedDomain {
             settings: input,
             revoked: Vec::new(),
@@ -330,9 +341,11 @@ async fn publish(
     )
     .await?;
     let postfix = postfix_unit(ops, deadline).await?;
-    let txn = prepare(fs, &domains, version, host, new_files, removed_files)?;
+    let tracking = tracking::prepare(fs, &domain, ownership_generation, has_mailboxes)?;
+    let (txn, sieve) = prepare(fs, &domains, version, host, tracking)?;
     Box::pin(txn.apply_mail_locked(
         &guard,
+        sieve,
         ops.runner.as_ref(),
         postfix,
         deadline,
@@ -364,6 +377,9 @@ fn same_revision(previous: &MailDomain, next: &MailDomain) -> bool {
     previous
         .forwarders
         .sort_by(|left, right| left.local.cmp(&right.local));
+    previous
+        .lists
+        .sort_by(|left, right| left.local.cmp(&right.local));
     previous == *next
 }
 
@@ -372,9 +388,17 @@ fn content_digest(settings: &MailDomain) -> Result<ring::digest::Digest, Respons
     mailboxes.sort_by_key(|mailbox| &mailbox.local);
     let mut forwarders: Vec<_> = settings.forwarders.iter().collect();
     forwarders.sort_by_key(|forwarder| &forwarder.local);
+    let mut lists: Vec<_> = settings.lists.iter().collect();
+    lists.sort_by_key(|list| &list.local);
     let bytes = Zeroizing::new(
-        serde_json::to_vec(&(mailboxes, forwarders, &settings.catch_all))
-            .map_err(|_| internal("could not encode mail settings"))?,
+        serde_json::to_vec(&(
+            mailboxes,
+            forwarders,
+            &settings.catch_all,
+            lists,
+            &settings.split_delivery,
+        ))
+        .map_err(|_| internal("could not encode mail settings"))?,
     );
     Ok(ring::digest::digest(&ring::digest::SHA256, &bytes))
 }
@@ -395,18 +419,18 @@ fn retired_mailboxes(current: Option<&PublishedDomain>, input: &MailDomain) -> V
     retired
 }
 
-fn vacation_scripts(domain: Option<&MailDomain>) -> BTreeMap<String, &str> {
-    domain
-        .iter()
-        .flat_map(|domain| {
-            domain.mailboxes.iter().filter_map(|mailbox| {
-                mailbox
-                    .vacation
-                    .as_deref()
-                    .map(|body| (format!("{}@{}", mailbox.local, domain.domain), body))
-            })
-        })
-        .collect()
+fn sieve_scripts(domain: Option<&MailDomain>) -> Result<BTreeMap<String, String>, ResponseError> {
+    let mut scripts = BTreeMap::new();
+    if let Some(domain) = domain {
+        for mailbox in &domain.mailboxes {
+            if let Some(script) = render::sieve(mailbox)
+                .map_err(|_| internal("could not render mailbox Sieve script"))?
+            {
+                scripts.insert(format!("{}@{}", mailbox.local, domain.domain), script);
+            }
+        }
+    }
+    Ok(scripts)
 }
 
 async fn finish_cleanup(
@@ -559,14 +583,19 @@ fn root_owner() -> Owner {
     }
 }
 
+pub(crate) struct SieveScripts {
+    pub(crate) entries: Vec<(String, String)>,
+    pub(crate) location: String,
+    pub(crate) owner: Owner,
+}
+
 fn prepare(
     fs: &FsRoot,
     domains: &Domains,
     version: DovecotVersion,
     host: &str,
-    new_files: Vec<(String, String)>,
-    removed_files: Vec<String>,
-) -> Result<ConfigTxn, ResponseError> {
+    (tracking_sequence, tracking_state): (u64, Vec<u8>),
+) -> Result<(ConfigTxn, SieveScripts), ResponseError> {
     let passwd = read_file(fs, "/etc/passwd", MAX_STATE_BYTES).map_err(file_error)?;
     let (uid, gid) = local_ids(&passwd, VMAIL)?;
     let (_, auth_group) = local_ids(&passwd, "dovecot")?;
@@ -584,13 +613,48 @@ fn prepare(
     // A texthash reader caches its contents. The generation entry lets the
     // live proxymap probe distinguish an empty new map from a stale old map.
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    for map in [&maps.domains, &maps.mailboxes, &maps.aliases] {
+    digest.update(&tracking_sequence.to_be_bytes());
+    let mut has_lists = maps
+        .transports
+        .lines()
+        .any(|line| line.ends_with(" lpanel-list:"));
+    if !has_lists
+        && existing
+            .lines()
+            .any(|line| line == "lpanel-list_destination_recipient_limit = 1")
+    {
+        // Postfix has already expanded accepted posts to private recipients.
+        // Keep those queue entries deliverable after removing their last list.
+        maps.transports
+            .push_str(&format!("{} lpanel-list:\n", validate::LIST_DOMAIN));
+        has_lists = true;
+    }
+    let extended_routes = !maps.transports.is_empty();
+    if extended_routes {
+        digest.update(host.as_bytes());
+    }
+    for map in [
+        &maps.domains,
+        &maps.mailboxes,
+        &maps.aliases,
+        &maps.transports,
+        &maps.split_access,
+    ]
+    .into_iter()
+    .take(if extended_routes { 5 } else { 3 })
+    {
         digest.update(&map.len().to_be_bytes());
         digest.update(map.as_bytes());
     }
     let generation = data_encoding::HEXLOWER.encode(digest.finish().as_ref());
-    let postfix_config = render::postfix_config(&existing, &generation)
-        .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
+    let postfix_config = render::postfix_config(
+        &existing,
+        &generation,
+        tracking_sequence,
+        extended_routes,
+        has_lists,
+    )
+    .ok_or_else(|| conflict("invalid managed Postfix configuration block"))?;
     let routes = ROUTE_BASES.map(|base| format!("{base}.{generation}"));
     let marker = format!("@@@@ {generation}\n");
     for map in [&mut maps.domains, &mut maps.mailboxes, &mut maps.aliases] {
@@ -601,10 +665,8 @@ fn prepare(
     if state.len() as u64 > MAX_STATE_BYTES {
         return Err(conflict("server mail configuration is full"));
     }
-    if !new_files.is_empty() {
-        fs.ensure_public_directory(Path::new(SIEVE_DIR))
-            .map_err(file_error)?;
-    }
+    fs.ensure_public_directory(Path::new(SIEVE_DIR))
+        .map_err(file_error)?;
     let root = root_owner();
     let postfix_maps = Owner {
         uid: root.uid,
@@ -639,34 +701,112 @@ fn prepare(
         (&routes[1], maps.mailboxes.as_bytes(), 0o640, postfix_maps),
         (&routes[2], maps.aliases.as_bytes(), 0o640, postfix_maps),
         (STATE, state.as_slice(), 0o600, root),
+        (TRACKING_STATE, tracking_state.as_slice(), 0o600, root),
     ] {
         txn.stage(path, bytes, mode, owner).map_err(file_error)?;
     }
-    for (address, body) in new_files {
-        let script =
-            render::vacation(&body).map_err(|_| internal("could not render vacation script"))?;
-        let (local, domain) = address
-            .split_once('@')
-            .ok_or_else(|| internal("invalid Sieve identity"))?;
-        let directory = format!("{SIEVE_DIR}/{domain}");
-        fs.ensure_public_directory(Path::new(&directory))
-            .map_err(file_error)?;
+    if extended_routes {
+        let (_, lpanel_group) = local_ids(&passwd, "lpanel")?;
+        let split: BTreeMap<_, _> = domains
+            .values()
+            .filter_map(|entry| {
+                let settings = &entry.settings;
+                if settings.domain.eq_ignore_ascii_case(validate::LIST_DOMAIN) {
+                    return None;
+                }
+                Some((&settings.domain, settings.split_delivery.as_ref()?))
+            })
+            .collect();
+        let admission = serde_json::to_vec(&(host, &maps.aliases, split))
+            .map_err(|_| internal("could not encode SMTP admission routes"))?;
         txn.stage(
-            format!("{directory}/{local}.sieve"),
-            script.as_bytes(),
+            &routes[POSTFIX_MAPS],
+            admission,
             0o640,
-            Owner { uid: root.uid, gid },
+            Owner {
+                uid: root.uid,
+                gid: lpanel_group,
+            },
+        )
+        .map_err(file_error)?;
+        maps.transports.push_str(&marker);
+        txn.stage(&routes[3], maps.transports.as_bytes(), 0o640, postfix_maps)
+            .map_err(file_error)?;
+        maps.split_access
+            .push_str(&format!("/^{generation}$/ DUNNO\n"));
+        txn.stage(
+            &routes[5],
+            maps.split_access.as_bytes(),
+            0o640,
+            postfix_maps,
         )
         .map_err(file_error)?;
     }
-    for address in removed_files {
-        let (local, domain) = address
-            .split_once('@')
-            .ok_or_else(|| internal("invalid Sieve identity"))?;
-        txn.stage_removal(format!("{SIEVE_DIR}/{domain}/{local}.sieve"))
+    if extended_routes
+        || active_routes(&existing).is_some_and(|old| old.is_some_and(|routes| routes.len() > 3))
+    {
+        let previous = read_file(fs, POSTFIX_MASTER, MAX_STATE_BYTES).map_err(file_error)?;
+        let master = render::postfix_master(
+            &previous,
+            has_lists,
+            extended_routes.then_some(generation.as_str()),
+        )
+        .ok_or_else(|| conflict("invalid managed Postfix list transport block"))?;
+        if master != previous {
+            txn.stage(POSTFIX_MASTER, master.as_bytes(), 0o644, root)
+                .map_err(file_error)?;
+        }
+    }
+    if let Some(rate) = spam::read_policy(fs)?.policy.account_rate {
+        spam::stage_accounts(fs, &mut txn, domains, &passwd, rate)?;
+    }
+    let mut scripts = BTreeMap::new();
+    for entry in domains.values() {
+        scripts.extend(sieve_scripts(Some(&entry.settings))?);
+    }
+    // Releases before generation publication reconstruct Dovecot's flat
+    // Sieve paths on the next edit. Maintain those files after commit so a
+    // compatible rollback can still read all published mailbox settings.
+    let sieve_owner = Owner { uid: root.uid, gid };
+    for (address, body) in &scripts {
+        let path = legacy_sieve_path(address)?;
+        match read_file(fs, &path, MAX_STATE_BYTES) {
+            Ok(old) if old == *body => continue,
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(file_error(error)),
+        }
+        if let Some(directory) = Path::new(&path).parent() {
+            fs.ensure_public_directory(directory).map_err(file_error)?;
+        }
+        txn.stage(path, body.as_bytes(), 0o640, sieve_owner)
             .map_err(file_error)?;
     }
-    Ok(txn)
+    for entry in read_state(fs)?.values() {
+        for address in sieve_scripts(Some(&entry.settings))?.into_keys() {
+            if !scripts.contains_key(&address) {
+                let path = legacy_sieve_path(&address)?;
+                if fs.path_exists(Path::new(&path)).map_err(file_error)? {
+                    txn.stage_removal(path).map_err(file_error)?;
+                }
+            }
+        }
+    }
+    Ok((
+        txn,
+        SieveScripts {
+            entries: scripts.into_iter().collect(),
+            location: render::sieve_location(version),
+            owner: sieve_owner,
+        },
+    ))
+}
+
+fn legacy_sieve_path(address: &str) -> Result<String, ResponseError> {
+    let (local, domain) = address
+        .split_once('@')
+        .ok_or_else(|| internal("invalid Sieve identity"))?;
+    Ok(format!("{SIEVE_DIR}/{domain}/{local}.sieve"))
 }
 
 pub(crate) async fn verify_users(
@@ -765,9 +905,44 @@ async fn probe_routes(
     if let Some(routes) = active_routes(&read_probe_file(fs, POSTFIX)?)
         .ok_or(ConfigError::PostfixRoutesUnconfirmed)?
     {
-        for path in &routes {
+        for path in routes.iter().take(POSTFIX_MAPS) {
             verify_mail_map(fs, runner, Path::new(path), true, deadline).await?;
         }
+        if let Some(path) = routes.get(5) {
+            verify_split_access(runner, Path::new(path), true, deadline).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_split_access(
+    runner: &dyn CommandRunner,
+    path: &Path,
+    live: bool,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let generation = path
+        .extension()
+        .and_then(|part| part.to_str())
+        .ok_or(ConfigError::PostfixRoutesUnconfirmed)?;
+    let prefix = if live { "proxy:regexp:" } else { "regexp:" };
+    let query = format!("{generation}\n");
+    let command = Command::new("/usr/sbin/postmap", SERVICE_TIMEOUT)
+        .args(["-q", "-", &format!("{prefix}{}", path.display())])
+        .input(Zeroizing::new(query.into_bytes()))
+        .clear_environment();
+    let output = crate::config_txn::run_before_deadline(
+        runner,
+        &command,
+        "Postfix split recipient verification map probe",
+        deadline,
+    )
+    .await?;
+    if !String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .eq([generation, "DUNNO"])
+    {
+        return Err(ConfigError::PostfixRoutesUnconfirmed);
     }
     Ok(())
 }

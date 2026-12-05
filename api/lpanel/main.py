@@ -31,6 +31,8 @@ from lpanel.services import (
     guard,
     login_events,
     mail,
+    mail_lists,
+    mail_spam,
     mailer,
     node_health,
     orders,
@@ -87,6 +89,7 @@ def create_app(
         ),
         postgresql.ENABLE: partial(postgresql.run_job, agent, licensing),
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
+        mail_spam.CONFIGURE: partial(mail_spam.configure_spam, agent),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
         wordpress.MANAGE: partial(
@@ -133,6 +136,7 @@ def create_app(
                     postgresql.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
+                    mail_spam.CONFIGURE: 1,
                     backups.KIND: 1,
                     system.NGINX_RESTART: 1,
                     system.NGINX_STOP: 1,
@@ -160,6 +164,7 @@ def create_app(
                         guard.resume_scan, engine, agent, settings.admin_email
                     ),
                     mail.APPLY: partial(mail.recover, engine, agent),
+                    mail_spam.CONFIGURE: partial(mail_spam.recover, recovery_agent),
                     appinstall.INSTALL: partial(
                         appinstall.recover, engine, recovery_agent
                     ),
@@ -174,6 +179,7 @@ def create_app(
         )
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
+        mail_list_cleanup = asyncio.create_task(mail_lists.run_cleanup(engine, stop))
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
         login_event_worker = asyncio.create_task(
             login_events.run(engine, recovery_agent, stop)
@@ -232,6 +238,7 @@ def create_app(
                     mail_worker,
                     license_worker,
                     signup_cleanup,
+                    mail_list_cleanup,
                     credential_cleanup,
                     app_password_cleanup,
                     phpmyadmin_schedule,

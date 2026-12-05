@@ -52,6 +52,8 @@ mod mail;
 pub(crate) use app_tree::AppTree;
 pub(crate) mod php_host;
 pub use mail::recover_mail_on_start;
+mod smtp_policy;
+pub use smtp_policy::recover_smtp_policy_on_start;
 mod php_switch;
 pub(crate) use php_switch::{drain_php, managed_php_probe};
 pub(crate) mod nginx_workers;
@@ -153,6 +155,11 @@ impl RecoveryHealth {
         self.record(report).await;
     }
 
+    pub(crate) async fn request_retry(&self, service: &str, message: &str) {
+        self.record_issue(service, message.to_owned()).await;
+        self.0.retry.notify_one();
+    }
+
     async fn clear_hosted_worker_errors(&self, workers: &[queue::Worker]) {
         if !workers.is_empty() {
             self.0.report.lock().await.service_errors.retain(|error| {
@@ -223,7 +230,6 @@ impl RecoveryHealth {
             self.0.retry.notified().await;
             let mut delay = Duration::from_secs(1);
             loop {
-                sleep(delay).await;
                 {
                     let _lock = fs.lock_local_configuration().await;
                     let result = if self.0.startup_suspensions_pending.load(Ordering::Relaxed) {
@@ -243,6 +249,7 @@ impl RecoveryHealth {
                         break;
                     }
                 }
+                sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         }
@@ -291,6 +298,8 @@ pub enum ConfigError {
     NginxGenerationUnconfirmed,
     #[error("Postfix did not return the expected live routing tables")]
     PostfixRoutesUnconfirmed,
+    #[error("SMTP policy could not be confirmed: {0}")]
+    MailSpamUnconfirmed(&'static str),
     #[error("Dovecot did not return the expected live mailbox records")]
     DovecotUsersUnconfirmed,
     #[error("Dovecot still accepts login lookups for a mailbox being revoked")]
@@ -3629,9 +3638,19 @@ async fn recover_inner(
             }
             continue;
         }
+        if path == Path::new(crate::mail::SPAM_INSTALL_JOURNAL) {
+            continue;
+        }
         if path == Path::new(mail::JOURNAL) {
             if let Err(error) = mail::recover_locked(fs, runner).await {
                 record_service_error(report, "mail publication", error.to_string());
+                return Err(ConfigError::ServiceRecoveryPending(path.clone()));
+            }
+            continue;
+        }
+        if path == Path::new(crate::mail::SMTP_POLICY_JOURNAL) {
+            if let Err(error) = Box::pin(smtp_policy::recover_locked(fs, runner)).await {
+                record_service_error(report, "SMTP policy", error.to_string());
                 return Err(ConfigError::ServiceRecoveryPending(path.clone()));
             }
             continue;
@@ -3748,6 +3767,17 @@ async fn recover_inner(
         let cleanup_path = path.clone();
         spawn_blocking(move || finish_rollback(&cleanup_fs, &cleanup_path, journal)).await??;
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
+    }
+    if service_recovery_pending.is_none()
+        && paths
+            .iter()
+            .any(|path| path == Path::new(crate::mail::SPAM_INSTALL_JOURNAL))
+        && let Err(error) = Box::pin(crate::mail::recover_spam_install(fs, runner)).await
+    {
+        record_service_error(report, "rspamd installation", error.message);
+        return Err(ConfigError::ServiceRecoveryPending(PathBuf::from(
+            crate::mail::SPAM_INSTALL_JOURNAL,
+        )));
     }
     service_recovery_pending.map_or(Ok(()), Err)
 }

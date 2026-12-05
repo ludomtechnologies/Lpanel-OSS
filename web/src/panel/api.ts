@@ -164,6 +164,32 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async mailUsage(site_id: number, local: string, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
     },
+    async mailTracking(site_id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/tracking', { params: { path: { site_id } }, signal }))
+    },
+    async mailList(site_id: number, local: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/lists/{local}', { params: { path: { site_id, local } }, signal }))
+    },
+    async inviteListMember(site_id: number, local: string, address: string, signal: AbortSignal) {
+      checkResponse(await api.POST('/api/client/mail/{site_id}/lists/{local}/members', {
+        params: { path: { site_id, local } }, body: { address }, signal,
+      }))
+    },
+    async removeListMember(site_id: number, local: string, address: string, signal: AbortSignal) {
+      checkResponse(await api.POST('/api/client/mail/{site_id}/lists/{local}/members/remove', {
+        params: { path: { site_id, local } }, body: { address }, signal,
+      }))
+    },
+    async listPost(site_id: number, local: string, queue_id: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/lists/{local}/posts/{queue_id}', {
+        params: { path: { site_id, local, queue_id } }, cache: 'no-store', signal,
+      }))
+    },
+    async moderateListPost(site_id: number, local: string, queue_id: string, action: ClientSchema['ModeratePost']['action'], signal: AbortSignal) {
+      return responseData(await api.POST('/api/client/mail/{site_id}/lists/{local}/posts/{queue_id}', {
+        params: { path: { site_id, local, queue_id } }, body: { action }, signal,
+      }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

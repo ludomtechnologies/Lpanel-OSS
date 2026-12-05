@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useAdminApi, type AdminSchema } from '../api'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import DataTable from '../../shared/components/DataTable.vue'
@@ -9,7 +9,11 @@ import ResourceState from '../../shared/components/ResourceState.vue'
 import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
 
+const SpamPolicy = defineAsyncComponent(() => import('../components/SpamPolicy.vue'))
+const MailQueue = defineAsyncComponent(() => import('../components/MailQueue.vue'))
+
 const api = useAdminApi()
+const showQueue = ref(false)
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mailboxes.')
 const rows = computed(() => data.value?.domains.flatMap((domain) =>
   domain.mailboxes.map((mailbox) => ({ domain, mailbox, address: `${mailbox.local}@${domain.domain}` })),
@@ -26,9 +30,12 @@ const mailAccounts = computed(() => {
   return accounts
 })
 const usage = ref<Record<string, number>>({})
+const splitHosts = ref<Record<number, string>>({})
 const action = useAction()
 const { confirmation, closeConfirmation, confirmAction } = useConfirmation()
-const updating = computed(() => data.value?.domains.some(({ state }) => state === 'pending'))
+const updating = computed(() =>
+  data.value?.spam_policy?.state === 'pending' || data.value?.domains.some(({ state }) => state === 'pending'),
+)
 
 watch([updating, pending, error], ([updating, loading, failure], _previous, cleanup) => {
   if (!updating || loading || failure) return
@@ -51,7 +58,7 @@ function authorize(domain: AdminSchema['MailView']) {
 function clear(domain: AdminSchema['MailView']) {
   confirmation.value = {
     title: `Clear mail for ${domain.domain}?`,
-    message: 'This permanently deletes stored messages, removes all mailboxes and forwarding rules, and revokes local mail authorization.',
+    message: 'This permanently deletes stored messages, mailing list members and pending posts. It clears mail settings and revokes local mail authorization.',
     action: 'Clear mail and delete messages',
     danger: true,
     run: () => void action.run(async (signal) => {
@@ -64,7 +71,7 @@ function clear(domain: AdminSchema['MailView']) {
 function clearAccount(id: number, account: string) {
   confirmation.value = {
     title: `Clear mail for account ${account}?`,
-    message: 'This permanently deletes messages and removes mailboxes, forwarders, and local mail authorization for every site on this account.',
+    message: 'This permanently deletes stored messages, mailing list members and pending posts. It clears mail settings and authorization for every site on the account.',
     action: 'Clear account mail and delete messages',
     danger: true,
     run: () => void action.run(async (signal) => {
@@ -72,6 +79,17 @@ function clearAccount(id: number, account: string) {
       if (!signal.aborted) await refresh()
     }, 'Could not clear account mail.'),
   }
+}
+
+function saveRelay(domain: AdminSchema['MailView']) {
+  void action.run(async (signal) => {
+    const host = (splitHosts.value[domain.site_id] ?? domain.split_delivery)?.trim() || null
+    await api.saveSplitDelivery(domain.site_id, { revision: domain.revision, host }, signal)
+    if (!signal.aborted) {
+      delete splitHosts.value[domain.site_id]
+      await refresh()
+    }
+  }, 'Could not save split delivery.')
 }
 
 function checkUsage(site: number, local: string, address: string) {
@@ -85,9 +103,15 @@ function checkUsage(site: number, local: string, address: string) {
 <template>
   <section aria-labelledby="mailboxes-title">
     <PageHeader title="Mailboxes" description="Manage local mail authorization and review mailbox usage." heading-id="mailboxes-title">
+      <button type="button" :aria-expanded="showQueue" @click="showQueue = !showQueue">
+        {{ showQueue ? 'Hide mail queue' : 'Mail queue' }}
+      </button>
       <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
     </PageHeader>
+    <MailQueue v-if="showQueue" />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
+      <SpamPolicy v-if="data?.enabled && data.spam_policy" :key="data.spam_policy.revision"
+        :settings="data.spam_policy" @saved="refresh" />
       <DataTable v-if="data?.domains.length" label="Mail domains">
         <thead role="rowgroup"><tr role="row">
           <th role="columnheader" scope="col">Domain</th>
@@ -99,7 +123,18 @@ function checkUsage(site: number, local: string, address: string) {
           <tr v-for="domain in data.domains" :key="domain.site_id" role="row">
             <th role="rowheader" scope="row">{{ domain.domain }}</th>
             <td role="cell" data-label="Authorization">{{ domain.authorized ? 'Authorized' : 'Awaiting authorization' }}</td>
-            <td role="cell" data-label="Settings">{{ domain.state }}</td>
+            <td role="cell" data-label="Settings">
+              {{ domain.state }}
+              <form v-if="data.enabled && domain.authorized" @submit.prevent="saveRelay(domain)">
+                <label class="field">Split delivery relay for {{ domain.domain }}
+                  <input :value="splitHosts[domain.site_id] ?? domain.split_delivery ?? ''"
+                    maxlength="253" placeholder="Disabled"
+                    @input="splitHosts[domain.site_id] = ($event.target as HTMLInputElement).value">
+                </label>
+                <p v-if="domain.split_delivery">Unknown recipients are relayed to {{ domain.split_delivery }}.</p>
+                <button type="submit" :disabled="action.busy.value || domain.state === 'pending'">Save split delivery</button>
+              </form>
+            </td>
             <td role="cell" data-label="Actions">
               <button v-if="data.enabled && !domain.authorized" type="button"
                 :disabled="action.busy.value || domain.state === 'pending'"

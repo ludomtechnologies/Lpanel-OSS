@@ -16,7 +16,7 @@ from lpanel.routers.dependencies import (
     require_csrf,
     require_license_active,
 )
-from lpanel.services import auth, orders
+from lpanel.services import auth, mail_lists, orders
 from lpanel.services.auth import (
     MAX_NEW_PASSWORD_LENGTH,
     MIN_NEW_PASSWORD_LENGTH,
@@ -111,6 +111,18 @@ def csrf(request: Request, response: Response, role: AuthHost, db: Db) -> CsrfRe
     )
     set_auth_cookie(response, CSRF_COOKIE, token)
     return CsrfResponse(csrf_token=token)
+
+
+@router.post("/confirm-mail-list", status_code=204, dependencies=[CsrfCheck])
+def confirm_mail_list(
+    data: TokenRequest, request: Request, role: AuthHost, db: Db
+) -> None:
+    if role != "client":
+        raise HTTPException(403, "Confirmation requires the client panel hostname.")
+    if not mail_lists.confirm(db, data.token.get_secret_value(), client_ip(request)):
+        raise HTTPException(
+            400, "The invitation expired, was removed, or was already used."
+        )
 
 
 async def login_role(request: Request) -> Role:

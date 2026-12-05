@@ -30,9 +30,26 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async mail(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/mail', { signal }))
     },
+    async mailQueue(after: string | undefined, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail/queue', { params: { query: { after } }, signal }))
+    },
+    async mailQueueHeaders(queue_id: string, token: string, signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/mail/queue/{queue_id}/headers', { params: { path: { queue_id }, query: { token } }, signal }))
+    },
+    async changeMailQueue(queue_id: string, body: AdminSchema['QueueChange'], signal: AbortSignal) {
+      checkResponse(await api.POST('/api/admin/mail/queue/{queue_id}', { params: { path: { queue_id } }, body, signal }))
+    },
+    async saveSpamPolicy(body: AdminSchema['PolicyEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/mail/spam-policy', { body, signal }))
+    },
     async authorizeMail(site_id: number, revision: number, signal: AbortSignal) {
       return responseData(await api.POST('/api/admin/mail/{site_id}/authorize', {
         params: { path: { site_id } }, body: { revision, confirm_local_delivery: true }, signal,
+      }))
+    },
+    async saveSplitDelivery(site_id: number, body: AdminSchema['SplitDeliveryEdit'], signal: AbortSignal) {
+      return responseData(await api.PUT('/api/admin/mail/{site_id}/split-delivery', {
+        params: { path: { site_id } }, body, signal,
       }))
     },
     async clearMail(site_id: number, revision: number, signal: AbortSignal) {

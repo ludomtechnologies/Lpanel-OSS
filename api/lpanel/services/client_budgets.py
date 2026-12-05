@@ -24,6 +24,10 @@ Operation = Literal[
     "webdav",
     "webdav_write",
     "mail_usage",
+    "mail_tracking",
+    "mail_list_invite",
+    "mail_list_approve",
+    "mail_list_reject",
 ]
 # (rolling window in seconds, maximum dispatches)
 LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
@@ -43,6 +47,10 @@ LIMITS: dict[Operation, tuple[tuple[int, int], ...]] = {
     "webdav": ((60, 4), (3600, 20)),
     "webdav_write": ((60, 120),),
     "mail_usage": ((60, 30), (3600, 120)),
+    "mail_tracking": ((60, 10), (3600, 60)),
+    "mail_list_invite": ((60, 5), (86400, 100)),
+    "mail_list_approve": ((60, 3), (86400, 20)),
+    "mail_list_reject": ((60, 20), (86400, 200)),
 }
 
 

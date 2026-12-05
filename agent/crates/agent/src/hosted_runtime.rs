@@ -743,7 +743,7 @@ fn trusted_executable(fs: &FsRoot, candidate: &Path, allowed: &Path) -> Option<P
     (metadata.mode() & 0o111 != 0).then_some(path)
 }
 
-fn redis_available(fs: &FsRoot) -> bool {
+pub(crate) fn redis_available(fs: &FsRoot) -> bool {
     trusted_executable(fs, Path::new(REDIS), Path::new("/usr/bin")).is_some()
 }
 

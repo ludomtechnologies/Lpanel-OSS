@@ -6,12 +6,19 @@ import PageHeader from '../../shared/components/PageHeader.vue'
 import ResourceState from '../../shared/components/ResourceState.vue'
 import { useResource } from '../../shared/resource'
 import MailEditor from '../components/MailEditor.vue'
+import MailLists from '../components/MailLists.vue'
+import MailTracking from '../components/MailTracking.vue'
 import { useClientApi } from '../api'
 
 const api = useClientApi()
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mail domains.', { keepDataOnError: true })
 const selection = ref<number>()
+const showTracking = ref(false)
+const trackingKey = ref(0)
 const domain = computed(() => data.value?.domains.find(({ site_id }) => site_id === selection.value) ?? data.value?.domains[0])
+const canTrack = computed(() => domain.value?.authorized && domain.value.state === 'applied' && domain.value.mailboxes.length > 0)
+
+watch(domain, () => { trackingKey.value += 1 })
 
 watch(
   () => [domain.value?.state, pending.value, error.value] as const,
@@ -39,7 +46,13 @@ watch(
             </select>
           </label>
           <p>Incoming mail server <strong>{{ data.host }}</strong> · IMAP 993 · POP3 995 · TLS required</p>
+          <button v-if="canTrack" type="button" :aria-expanded="showTracking" @click="showTracking = !showTracking">
+            {{ showTracking ? 'Hide delivery tracking' : 'Delivery tracking' }}
+          </button>
         </div>
+        <MailTracking v-if="canTrack && showTracking" :key="trackingKey" :site-id="domain.site_id" />
+        <MailLists v-if="domain.authorized && domain.published_lists?.length"
+          :key="domain.site_id" :site-id="domain.site_id" :domain="domain.domain" :lists="domain.published_lists" />
         <MailEditor v-if="domain.authorized" :key="`${domain.site_id}:${domain.revision}`"
           :domain="domain" @saved="refresh" />
         <EmptyState v-else title="An administrator must authorize mail hosting for this domain." />

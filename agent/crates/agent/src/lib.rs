@@ -243,9 +243,11 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         "postgresql.enable" => php_versions::PACKAGE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
         "wordpress.manage" => Duration::from_secs(150),
-        "php.install" | "php.remove" | "php.enable_source" | "ftp.configure" => {
-            php_versions::PACKAGE_TIMEOUT
-        }
+        "php.install"
+        | "php.remove"
+        | "php.enable_source"
+        | "ftp.configure"
+        | "mail.configure_spam" => php_versions::PACKAGE_TIMEOUT,
         "ftp.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "system.rebuild"
             if request

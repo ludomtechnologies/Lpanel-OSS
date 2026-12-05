@@ -25,6 +25,9 @@ cp "$ROOT/scripts/build-release.sh" "$repo/scripts/"
 cp "$ROOT/scripts/"lpanel-author-{common,install,update} "$repo/scripts/"
 touch "$repo/install.sh" "$repo/packaging/systemd/panel/"lpanel-cloudflare-ips.{service,timer}
 cp "$ROOT/uninstall.sh" "$repo/"
+cp "$ROOT/packaging/mail-spam-policy-v1" "$repo/packaging/"
+cp "$ROOT/packaging/mail-filters-v1" "$repo/packaging/"
+cp "$ROOT/packaging/mail-lists-split-v1" "$repo/packaging/"
 touch "$repo/scripts/lpanel-test"
 printf '#!/usr/bin/env bash\nexit 0\n' | tee "$repo/scripts/"lpanel-{update,node-firewall} >/dev/null
 touch "$WEB_DIST/"{admin,panel,landing}/index.html
@@ -55,6 +58,16 @@ cp "$ROOT/scripts/lpanel-update-license" "$repo/scripts/"
 cp "$repo/scripts/"lpanel-update-{lock,license} "$fixture/"
 cat >"$repo/scripts/lpanel-system" <<'STUB'
 #!/usr/bin/env bash
+# lpanel-postfix-queue-v1
+if [[ "$1" == update-postfix-queue ]]; then
+  if [[ "${TEST_FAIL_POSTFIX_ROLLBACK:-0}" == 1 ]]; then
+    transactions="$TEST_RELEASE_PREFIX/state/transactions"
+    printf 'previous main.cf fixture\n' >"$transactions/system-postfix.restart"
+    ln -s -- "$0" "$transactions/system-postfix.candidate"
+    exit 1
+  fi
+  exit 0
+fi
 [[ "$1" == render || "$1" == check-panel-api || "$1" == commit-activation-nginx || "$1" == install-certbot-hook || "$1" == recover-nginx || "$1" == update-postfix-tls ]]
 STUB
 
@@ -241,6 +254,9 @@ for binary in lpanel-agent lpanel-node; do
 done
 tar -xOf "$repo/dist/$name.tar.gz" "$name/api/wheels/$wheel" | cmp "$wheel_path" -
 tar -xOf "$repo/dist/$name.tar.gz" "$name/uninstall.sh" | cmp "$ROOT/uninstall.sh" -
+tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-spam-policy-v1" | cmp "$ROOT/packaging/mail-spam-policy-v1" -
+tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-filters-v1" | cmp "$ROOT/packaging/mail-filters-v1" -
+tar -xOf "$repo/dist/$name.tar.gz" "$name/packaging/mail-lists-split-v1" | cmp "$ROOT/packaging/mail-lists-split-v1" -
 tar -tvzf "$repo/dist/$name.tar.gz" "$name/web/admin/index.html" >"$fixture/archive-mode"
 grep -q '^-rwxr-xr-x ' "$fixture/archive-mode"
 
@@ -653,6 +669,14 @@ pack_media() {
   printf 'trusted key\n' >"$fixture/etc/release.pub"
   printf 'valid signature\n' >"$media/SHA256SUMS.minisig"
   umask 000
+  if TEST_FAIL_POSTFIX_ROLLBACK=1 update_local >"$fixture/local.log" 2>&1; then exit 1; fi
+  recovery_tool="$(readlink -e "$update_root/state/transactions/system-postfix.candidate")"
+  [[ -x "$recovery_tool" && "$recovery_tool" == "$update_root/releases/"*/scripts/lpanel-system ]]
+  [[ "$(readlink -e "$update_root/current")" == "$active" && ! -L "$update_root/releases/.pending-update" ]]
+  grep -F "Use $recovery_tool update-postfix-queue." "$fixture/local.log"
+  jq -e '.state == "rollback_failed"' "$fixture/var/update-status.json" >/dev/null
+  rm -- "$update_root/state/transactions/"system-postfix.{restart,candidate}
+  rm -r -- "${recovery_tool%/scripts/lpanel-system}"
   if TEST_FAIL_SNAPSHOT=1 update_local >"$fixture/local.log" 2>&1; then exit 1; fi
   jq -e '.state == "blocked" and .message == "could not snapshot the current systemd units"' \
     "$fixture/var/update-status.json" >/dev/null

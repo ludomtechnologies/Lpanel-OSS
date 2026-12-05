@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover Lpanel SMTP policy before starting mail services
+Before=postfix.service rspamd.service postfix@-.service lpanel-spam-redis.service
+ConditionPathExists=|/etc/lpanel/mail-recover-on-start.py
+ConditionPathExists=|/var/lib/lpanel-agent/transactions/smtp-policy.json
+RequiresMountsFor=/etc /var/lib/lpanel-agent /opt/lpanel
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /etc/lpanel/mail-recover-on-start.py
+RemainAfterExit=yes

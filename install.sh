@@ -1803,20 +1803,16 @@ SQL
 
 setup_postfix() {
   info "Configuring Postfix (send-only SMTP for panel email, host $MAIL_HOST)"
-  printf '%s\n' "$MAIL_HOST" >/etc/mailname
-  postconf -e \
-    "myhostname = $MAIL_HOST" \
-    "mydomain = $LANDING_DOMAIN" \
-    "myorigin = /etc/mailname" \
-    "inet_interfaces = loopback-only" \
-    "inet_protocols = all" \
-    "mydestination = localhost" \
-    "smtp_tls_security_level = may" \
-    "smtp_tls_CApath = /etc/ssl/certs" \
-    "smtpd_tls_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem" \
-    "smtpd_tls_key_file = /etc/ssl/private/ssl-cert-snakeoil.key"
+  local driver="$RELEASE_DIR/scripts/lpanel-system"
+  # Use the same backed-up, verified apply as updates.
+  if ! grep -Fxq '# lpanel-postfix-install-v1' "$driver" 2>/dev/null; then
+    driver="$PREFIX/current/scripts/lpanel-system"
+  fi
+  grep -Fxq '# lpanel-postfix-install-v1' "$driver" 2>/dev/null ||
+    die "use the installer shipped with this release to configure Postfix"
+  install -d -m 0700 /var/lib/lpanel-agent /var/lib/lpanel-agent/transactions
+  "$driver" install-postfix || die "could not configure Postfix (including authorized_mailq_users = root)"
   systemctl enable postfix >/dev/null 2>&1
-  systemctl restart postfix
   ok "Postfix ready (full mailboxes come in a later Lpanel release)"
 }
 
