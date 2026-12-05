@@ -103,6 +103,9 @@ export function createClientApi({ role, client: api }: PanelApi) {
     async mailUsage(site_id: number, local: string, signal: AbortSignal) {
       return responseData(await api.GET('/api/client/mail/{site_id}/usage/{local}', { params: { path: { site_id, local } }, signal }))
     },
+    async mailTracking(site_id: number, signal: AbortSignal) {
+      return responseData(await api.GET('/api/client/mail/{site_id}/tracking', { params: { path: { site_id } }, signal }))
+    },
     async appCatalog(signal: AbortSignal) {
       return responseData(await api.GET('/api/client/apps', { signal }))
     },

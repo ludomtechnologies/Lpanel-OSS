@@ -424,6 +424,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     ("mail.usage", |ops, params, deadline| {
         Box::pin(mail::usage(ops, params, deadline, |key| std::env::var(key)))
     }),
+    ("mail.tracking", |ops, params, deadline| {
+        Box::pin(mail::tracking::read(ops, params, deadline))
+    }),
+    ("mail.queue", |ops, params, deadline| {
+        Box::pin(mail::queue::dispatch(ops, params, deadline))
+    }),
     ("site.inspect", |ops, params, deadline| {
         Box::pin(site::dispatch(ops, site::Action::Inspect, params, deadline))
     }),

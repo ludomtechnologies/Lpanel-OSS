@@ -1,7 +1,7 @@
 import asyncio
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from lpanel.models import User
@@ -18,7 +18,7 @@ from lpanel.routers.dependencies import (
     require_admin,
     require_license_active,
 )
-from lpanel.services import auth, client_budgets, mail, mail_spam
+from lpanel.services import auth, client_budgets, mail, mail_delivery, mail_spam
 
 client_router = APIRouter(prefix="/mail")
 admin_router = APIRouter(prefix="/mail")
@@ -54,6 +54,32 @@ def admin_domains(request: Request, db: Db) -> AdminMailOverview:
         host=settings.mail_host,
         domains=mail.list_domains(db),
     )
+
+
+@admin_router.get("/queue")
+async def mail_queue(
+    agent: Agent, after: Annotated[mail_delivery.QueueId | None, Query()] = None
+) -> mail_delivery.QueueList:
+    return await mail_delivery.list_queue(agent, after)
+
+
+@admin_router.get("/queue/{queue_id}/headers")
+async def queue_headers(
+    queue_id: mail_delivery.QueueId, token: mail_delivery.QueueToken, agent: Agent
+) -> mail_delivery.QueueHeaders:
+    return await mail_delivery.read_headers(agent, queue_id, token)
+
+
+@admin_router.post("/queue/{queue_id}", status_code=204)
+def change_queue(
+    queue_id: mail_delivery.QueueId,
+    data: mail_delivery.QueueChange,
+    request: Request,
+    user: Admin,
+    db: Db,
+    agent: Agent,
+) -> None:
+    mail_delivery.change_queue(db, agent, queue_id, data, user.id, client_ip(request))
 
 
 @admin_router.put("/spam-policy", status_code=202)
@@ -203,3 +229,18 @@ def client_usage(
 @admin_router.get("/{site_id}/usage/{local}")
 def admin_usage(site_id: int, local: str, db: Db, agent: Agent) -> mail.MailUsage:
     return quota(site_id, local, db, agent, None)
+
+
+@client_router.get("/{site_id}/tracking")
+def delivery_history(
+    site_id: SiteId, request: Request, user: Client, db: Db, agent: Agent
+) -> mail_delivery.DeliveryHistory:
+    if not get_settings(request).mail_hosting:
+        raise HTTPException(409, "Mail hosting is disabled on this server.")
+    try:
+        target = mail_delivery.tracking_target(db, site_id, user.id)
+    except mail.MailSiteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except client_budgets.RateLimited as exc:
+        raise rate_limit(exc) from None
+    return asyncio.run(mail_delivery.read_tracking(agent, target))

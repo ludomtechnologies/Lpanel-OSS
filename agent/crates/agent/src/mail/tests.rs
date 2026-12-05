@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     fs,
     future::Future,
+    num::NonZeroU64,
     os::unix::{fs::MetadataExt, process::ExitStatusExt},
     path::PathBuf,
     pin::Pin,
@@ -28,6 +29,7 @@ fn settings() -> MailDomain {
         domain: DOMAIN.into(),
         site_id: 8,
         revision: 1,
+        ownership_generation: NonZeroU64::new(21),
         mail_quota_mb: None,
         mailboxes: vec![Mailbox {
             local: "hello".into(),
@@ -35,6 +37,7 @@ fn settings() -> MailDomain {
             password_hash: "hashed-fixture".into(),
             quota_mb: 500,
             spam: None,
+            filters: Vec::new(),
             vacation: Some("Away this week.\n.\n.;".into()),
         }],
         forwarders: vec![Forwarder {
@@ -80,9 +83,9 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     assert!(v24.contains("sieve = yes"));
     let original = "myorigin = /etc/mailname\ninet_interfaces = loopback-only\n";
     let generation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let postfix = render::postfix_config(original, generation).unwrap();
+    let postfix = render::postfix_config(original, generation, 2).unwrap();
     assert_eq!(
-        render::postfix_config(&postfix, generation),
+        render::postfix_config(&postfix, generation, 2),
         Some(postfix.clone())
     );
     insta::assert_snapshot!(postfix, @r"
@@ -100,6 +103,9 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
     virtual_mailbox_domains = proxy:texthash:/etc/postfix/lpanel-domains.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     virtual_mailbox_maps = proxy:texthash:/etc/postfix/lpanel-mailboxes.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     virtual_alias_maps = proxy:texthash:/etc/postfix/lpanel-aliases.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    authorized_mailq_users = root
+    enable_long_queue_ids = yes
+    syslog_name = postfix/lpanel-track-2
     virtual_alias_domains =
     virtual_transport = lmtp:unix:private/lpanel-lmtp
     # END LPANEL MAIL HOSTING
@@ -108,6 +114,42 @@ fn renders_virtual_maps_dovecot_databases_and_sieve() {
         render::sieve(&mail.mailboxes[0]).unwrap().unwrap(),
         "require \"vacation\";\nvacation :days 7 :subject \"Automatic reply\" text:\nAway this week.\n..\n..;\n.\n;\n"
     );
+}
+
+#[test]
+fn mailbox_filters_render_as_literals_between_spam_and_vacation() {
+    let mut mail = settings();
+    let mailbox = &mut mail.mailboxes[0];
+    mailbox.spam = Some(
+        serde_json::from_value(json!({
+            "threshold": 7, "move_to_junk": true, "allow": [], "block": []
+        }))
+        .unwrap(),
+    );
+    mailbox.filters = serde_json::from_value(json!([
+        {"header": "subject", "comparison": "contains", "value": r#"Sale "now" \ urgent"#, "action": {"kind": "move", "folder": "Receipts"}},
+        {"header": "to", "comparison": "is", "value": "hello@example.net", "action": {"kind": "keep"}},
+        {"header": "from", "comparison": "contains", "value": "offers", "action": {"kind": "discard"}}
+    ])).unwrap();
+    let script = render::sieve(mailbox).unwrap().unwrap();
+    assert!(script.contains(concat!(
+        "if header :contains \"Subject\" \"Sale \\\"now\\\" \\\\ urgent\" { fileinto :create \"Receipts\"; stop; }\n",
+        "if header :is \"To\" \"hello@example.net\" { keep; stop; }\n",
+        "if header :contains \"From\" \"offers\" { discard; stop; }\n",
+    )));
+    assert!(script.find("Spam-Score").unwrap() < script.find("Subject").unwrap());
+    assert!(script.find("discard;").unwrap() < script.find("vacation :days").unwrap());
+    assert_eq!(script.matches("\"fileinto\"").count(), 1);
+    mailbox.spam = None;
+    mailbox.vacation = None;
+    assert!(
+        render::sieve(mailbox)
+            .unwrap()
+            .unwrap()
+            .starts_with("require [\"fileinto\", \"mailbox\"];")
+    );
+    mailbox.filters.clear();
+    assert!(render::sieve(mailbox).unwrap().is_none());
 }
 
 #[test]
@@ -130,6 +172,8 @@ struct MailRunner {
     stale_userdb: AtomicBool,
     missing_guard: AtomicBool,
     stale_spam_accounts: AtomicBool,
+    lmtp_stopped: AtomicBool,
+    rollback_sieve: Mutex<Option<(PathBuf, [String; 3])>>,
     verified_addresses: Mutex<BTreeSet<String>>,
 }
 
@@ -231,8 +275,37 @@ impl CommandRunner for MailRunner {
                     i32::from(self.fail_validation.swap(false, Ordering::Relaxed))
                 }
                 ("/usr/bin/sievec", "-c") => {
-                    assert_eq!(command.args[2], "-d");
-                    assert!(self.local(command.args[3].to_str().unwrap()).is_file());
+                    let source = self.local(command.args[2].to_str().unwrap());
+                    let binary = self.local(command.args[3].to_str().unwrap());
+                    assert!(source.is_file());
+                    assert!(source.to_string_lossy().contains("/generation-"));
+                    assert!(
+                        fs::read_to_string(self.local(MAIL_JOURNAL))
+                            .unwrap()
+                            .contains("\"phase\":\"staging\"")
+                    );
+                    let generation = source.parent().unwrap().parent().unwrap();
+                    let location = fs::read_to_string(generation.join("location.conf")).unwrap();
+                    assert!(
+                        location.contains(
+                            generation
+                                .strip_prefix(&self.root)
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                        )
+                    );
+                    assert_ne!(
+                        fs::read_link(self.local(SIEVE_CURRENT)).ok().as_deref(),
+                        source
+                            .parent()
+                            .unwrap()
+                            .parent()
+                            .unwrap()
+                            .file_name()
+                            .map(Path::new)
+                    );
+                    fs::write(binary, "compiled fixture").unwrap();
                     0
                 }
                 (SYSTEMCTL, "is-active") => 0,
@@ -271,6 +344,19 @@ impl CommandRunner for MailRunner {
                 ("/usr/sbin/postfix", "reload") => {
                     assert!(self.local(MAIL_JOURNAL).exists());
                     if let Some(paths) = self.active_routes() {
+                        let mut expected = self.rollback_sieve.lock().unwrap();
+                        if expected
+                            .as_ref()
+                            .is_some_and(|(_, old_routes)| &paths == old_routes)
+                        {
+                            let (old_link, _) = expected.take().unwrap();
+                            assert_ne!(fs::read_link(self.local(SIEVE_CURRENT)).unwrap(), old_link);
+                            assert!(
+                                !fs::read_to_string(self.local(DOVECOT))
+                                    .unwrap()
+                                    .contains("protocols = imap pop3 lmtp")
+                            );
+                        }
                         let routes = fs::read_to_string(self.local(&paths[1])).unwrap();
                         let verified = self.verified_addresses.lock().unwrap();
                         for line in routes.lines().filter(|line| !line.starts_with("@@@@ ")) {
@@ -281,6 +367,28 @@ impl CommandRunner for MailRunner {
                 }
                 (DOVEADM, "reload") => {
                     assert!(self.local(MAIL_JOURNAL).exists());
+                    self.lmtp_stopped.store(false, Ordering::Relaxed);
+                    0
+                }
+                (DOVEADM, "service") if command.args[1] == "stop" => {
+                    assert_eq!(command.args[2], "lmtp");
+                    self.lmtp_stopped.store(true, Ordering::Relaxed);
+                    0
+                }
+                (DOVEADM, "service") => {
+                    assert_eq!(command.args[1], "status");
+                    if fs::read_to_string(self.local(DOVECOT))
+                        .unwrap()
+                        .contains("protocols = imap pop3 lmtp")
+                    {
+                        stdout = if self.lmtp_stopped.load(Ordering::Relaxed) {
+                            b"name: lmtp\nprocess_count: 0\nlistening: n\ndoveadm_stop: y\n"
+                                .to_vec()
+                        } else {
+                            b"name: lmtp\nprocess_count: 0\nlistening: y\ndoveadm_stop: n\n"
+                                .to_vec()
+                        };
+                    }
                     0
                 }
                 (DOVEADM, "auth") => {
@@ -387,6 +495,8 @@ fn fixture() -> (TempDir, Operations, Arc<MailRunner>) {
         stale_userdb: AtomicBool::new(false),
         missing_guard: AtomicBool::new(false),
         stale_spam_accounts: AtomicBool::new(false),
+        lmtp_stopped: AtomicBool::new(false),
+        rollback_sieve: Mutex::new(None),
         verified_addresses: Mutex::default(),
     });
     let ops = Operations::new(
@@ -622,6 +732,7 @@ async fn validation_and_postfix_apply_failures_restore_the_published_files() {
     }));
     let mut reprovisioned = settings();
     reprovisioned.site_id = 9;
+    reprovisioned.ownership_generation = NonZeroU64::new(22);
     Box::pin(publish(
         &ops,
         reprovisioned,
@@ -755,6 +866,151 @@ async fn verified_dovecot_records_gate_new_postfix_routes_and_failed_writes_roll
 }
 
 #[tokio::test]
+async fn reassignment_reserves_a_new_queue_generation_even_after_a_failed_publication() {
+    let (_temp, ops, runner) = fixture();
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            test_storage,
+        ))
+    };
+    let generation = || {
+        let state: Value =
+            serde_json::from_slice(&fs::read(runner.local(TRACKING_STATE)).unwrap()).unwrap();
+        state[DOMAIN].clone()
+    };
+    let first = settings();
+    apply(first.clone()).await.unwrap();
+    assert_eq!(
+        generation(),
+        json!({"ownership_generation": 21, "queue_generation": 1})
+    );
+    assert!(
+        fs::read_to_string(runner.local(POSTFIX))
+            .unwrap()
+            .contains("syslog_name = postfix/lpanel-track-1")
+    );
+
+    let mut cleared = first.clone();
+    cleared.revision += 1;
+    cleared.mailboxes.clear();
+    cleared.forwarders.clear();
+    cleared.catch_all = None;
+    apply(cleared).await.unwrap();
+    let mut new_site = first;
+    new_site.ownership_generation = NonZeroU64::new(22);
+    new_site.mailboxes[0].id = "a".repeat(32);
+    runner.fail_validation.store(true, Ordering::Relaxed);
+    assert!(apply(new_site.clone()).await.is_err());
+    assert_eq!(
+        generation(),
+        json!({"ownership_generation": 21, "queue_generation": 1})
+    );
+
+    apply(new_site).await.unwrap();
+    assert_eq!(
+        generation(),
+        json!({"ownership_generation": 22, "queue_generation": 3})
+    );
+    assert!(
+        fs::read_to_string(runner.local(POSTFIX))
+            .unwrap()
+            .contains("syslog_name = postfix/lpanel-track-3")
+    );
+}
+
+#[tokio::test]
+async fn adding_a_forwarder_and_removing_discard_switches_sieve_before_routes_and_rolls_back_in_reverse()
+ {
+    use crate::fs_root::TransactionWrite;
+
+    let (_temp, ops, runner) = fixture();
+    let apply = |input| {
+        Box::pin(publish(
+            &ops,
+            input,
+            Some(HOST),
+            Instant::now() + Duration::from_secs(20),
+            false,
+            test_storage,
+        ))
+    };
+    let mut first = settings();
+    first.mailboxes[0].filters = vec![serde_json::from_value(json!({
+        "header": "subject", "comparison": "contains", "value": "urgent", "action": {"kind": "discard"}
+    })).unwrap()];
+    apply(first.clone()).await.unwrap();
+    let previous = runner.active_routes().unwrap();
+    let link = runner.local(SIEVE_CURRENT);
+    let previous_sieve = fs::read_link(&link).unwrap();
+
+    let mut second = first;
+    second.revision += 1;
+    second.mailboxes[0].filters.clear();
+    second.forwarders.push(lpanel_proto::validate::Forwarder {
+        local: "added".into(),
+        destination: format!("hello@{DOMAIN}"),
+    });
+    let fixture = runner.clone();
+    let candidate_link = link.clone();
+    let old_link = previous_sieve.clone();
+    let old_routes = previous.clone();
+    let checked_order = Arc::new(AtomicBool::new(false));
+    let checked = checked_order.clone();
+    ops.fs.on_transaction_write(move |path, write| {
+        if path == Path::new(POSTFIX) && matches!(write, TransactionWrite::SyncFile) {
+            assert_ne!(fs::read_link(&candidate_link).unwrap(), old_link);
+            let script = fixture.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve"));
+            assert!(!fs::read_to_string(&script).unwrap().contains("discard;"));
+            assert!(script.with_extension("svbin").is_file());
+            assert_ne!(fixture.active_routes().unwrap(), old_routes);
+            assert!(
+                !fs::read_to_string(fixture.local(DOVECOT))
+                    .unwrap()
+                    .contains("protocols = imap pop3 lmtp")
+            );
+            checked.store(true, Ordering::Relaxed);
+            *fixture.rollback_sieve.lock().unwrap() = Some((old_link.clone(), old_routes.clone()));
+            fixture.fail_postfix_apply.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    assert!(apply(second.clone()).await.is_err());
+    assert!(checked_order.load(Ordering::Relaxed));
+    assert!(runner.rollback_sieve.lock().unwrap().is_none());
+    assert_eq!(runner.active_routes().unwrap(), previous);
+    assert_eq!(fs::read_link(&link).unwrap(), previous_sieve);
+    assert!(
+        fs::read_to_string(runner.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve")))
+            .unwrap()
+            .contains("discard;")
+    );
+    assert!(!runner.local(MAIL_JOURNAL).exists());
+
+    ops.fs.on_transaction_write(|_, _| Ok(()));
+    apply(second).await.unwrap();
+    assert!(
+        fs::read_to_string(runner.local(&runner.active_routes().unwrap()[2]))
+            .unwrap()
+            .contains("added@example.net hello@example.net")
+    );
+    assert!(
+        !fs::read_to_string(runner.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve")))
+            .unwrap()
+            .contains("discard;")
+    );
+    assert!(
+        fs::read_to_string(runner.local(DOVECOT))
+            .unwrap()
+            .contains("protocols = imap pop3 lmtp")
+    );
+}
+
+#[tokio::test]
 async fn password_failure_rollback_stays_armed_and_boot_restores_original_state() {
     use crate::fs_root::TransactionWrite;
 
@@ -772,9 +1028,15 @@ async fn password_failure_rollback_stays_armed_and_boot_restores_original_state(
     apply(settings()).await.unwrap();
     let previous_passwords = fs::read(runner.local(PASSWD)).unwrap();
     let original_state = fs::read(runner.local(STATE)).unwrap();
+    let sieve = runner.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve"));
+    let original_sieve = fs::read(&sieve).unwrap();
+    let sieve_at_commit = sieve.clone();
     let mut changed = settings();
     changed.revision = 2;
     changed.mailboxes[0].password_hash = "candidate-hash".into();
+    changed.mailboxes[0].filters = vec![serde_json::from_value(json!({
+        "header": "subject", "comparison": "contains", "value": "urgent", "action": {"kind": "discard"}
+    })).unwrap()];
 
     // Fail the commit journal write after live probes and kick. Fail the
     // ensuing rollback kick so recovery must retain the journal.
@@ -785,6 +1047,17 @@ async fn password_failure_rollback_stays_armed_and_boot_restores_original_state(
             writes += 1;
             if writes == 3 {
                 assert!(rollback.local(MAIL_JOURNAL).exists());
+                assert!(
+                    fs::read_to_string(&sieve_at_commit)
+                        .unwrap()
+                        .contains("discard;")
+                );
+                assert!(sieve_at_commit.with_extension("svbin").is_file());
+                assert!(
+                    !fs::read_to_string(rollback.local(DOVECOT))
+                        .unwrap()
+                        .contains("protocols = imap pop3 lmtp")
+                );
                 assert!(
                     !fs::read_to_string(rollback.local(PASSWD))
                         .unwrap()
@@ -814,6 +1087,7 @@ async fn password_failure_rollback_stays_armed_and_boot_restores_original_state(
     assert!(runner.calls.lock().unwrap().is_empty());
     assert_eq!(fs::read(runner.local(PASSWD)).unwrap(), previous_passwords);
     assert_eq!(fs::read(runner.local(STATE)).unwrap(), original_state);
+    assert_eq!(fs::read(sieve).unwrap(), original_sieve);
 }
 
 #[tokio::test]
@@ -832,12 +1106,25 @@ async fn reboot_finishes_durable_mail_commit_without_service_commands() {
         ))
     };
     apply(settings()).await.unwrap();
+    let sieve = runner.local(&format!("{SIEVE_CURRENT}/{DOMAIN}/hello.sieve"));
+    assert!(sieve.is_file());
+    let legacy = runner.local(&format!("{SIEVE_DIR}/{DOMAIN}/hello.sieve"));
+    assert!(legacy.is_file());
     let mut changed = settings();
     changed.revision = 2;
     changed.mailboxes[0].password_hash = "candidate-hash".into();
+    changed.mailboxes[0].vacation = None;
     let mut failed = false;
     let state = runner.clone();
+    let sieve_at_commit = sieve.clone();
+    let mut journal_writes = 0;
     ops.fs.on_transaction_write(move |path, write| {
+        if path == Path::new(MAIL_JOURNAL) && matches!(write, TransactionWrite::Write) {
+            journal_writes += 1;
+            if journal_writes == 3 {
+                assert!(!sieve_at_commit.exists());
+            }
+        }
         if path == Path::new(STATE) && matches!(write, TransactionWrite::SyncFile) && !failed {
             failed = true;
             assert!(
@@ -861,6 +1148,8 @@ async fn reboot_finishes_durable_mail_commit_without_service_commands() {
     crate::config_txn::recover_mail_on_start(&ops.fs)
         .await
         .unwrap();
+    assert!(!sieve.exists());
+    assert!(!legacy.exists());
     assert!(
         fs::read_to_string(runner.local(PASSWD))
             .unwrap()

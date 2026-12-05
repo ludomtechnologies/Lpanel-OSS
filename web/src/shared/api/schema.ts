@@ -796,6 +796,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/mail/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Mail Queue */
+        get: operations["mail_queue_api_admin_mail_queue_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/queue/{queue_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Change Queue */
+        post: operations["change_queue_api_admin_mail_queue__queue_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/mail/queue/{queue_id}/headers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Queue Headers */
+        get: operations["queue_headers_api_admin_mail_queue__queue_id__headers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/mail/spam-policy": {
         parameters: {
             query?: never;
@@ -2061,6 +2112,23 @@ export interface paths {
         get?: never;
         /** Save Mail */
         put: operations["save_mail_api_client_mail__site_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/mail/{site_id}/tracking": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Delivery History */
+        get: operations["delivery_history_api_client_mail__site_id__tracking_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -3453,6 +3521,29 @@ export interface components {
             /** Pending Action */
             pending_action: ("create" | "delete" | "set_password" | "appinstall") | null;
         };
+        /** DeliveryEvent */
+        DeliveryEvent: {
+            /** Dsn */
+            dsn: string;
+            /** Queue Id */
+            queue_id: string;
+            /** Recipient */
+            recipient: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "sent" | "deferred" | "bounced";
+            /** Timestamp */
+            timestamp: number;
+        };
+        /** DeliveryHistory */
+        DeliveryHistory: {
+            /** Events */
+            events: components["schemas"]["DeliveryEvent"][];
+            /** Truncated */
+            truncated: boolean;
+        };
         /** DirectoryChange */
         DirectoryChange: {
             /** Password */
@@ -4094,6 +4185,8 @@ export interface components {
         };
         /** MailboxEdit */
         MailboxEdit: {
+            /** Filters */
+            filters?: components["schemas"]["MailFilter"][];
             /** Local */
             local: string;
             /** Password */
@@ -4106,6 +4199,8 @@ export interface components {
         };
         /** MailboxSettings */
         MailboxSettings: {
+            /** Filters */
+            filters?: components["schemas"]["MailFilter"][];
             /** Local */
             local: string;
             /** Quota Mb */
@@ -4135,6 +4230,41 @@ export interface components {
             mailboxes: components["schemas"]["MailboxEdit"][];
             /** Revision */
             revision: number;
+        };
+        /** MailFilter */
+        MailFilter: {
+            /** Action */
+            action: components["schemas"]["MailFilterMove"] | components["schemas"]["MailFilterTerminal"];
+            /**
+             * Comparison
+             * @enum {string}
+             */
+            comparison: "contains" | "is";
+            /**
+             * Header
+             * @enum {string}
+             */
+            header: "subject" | "from" | "to";
+            /** Value */
+            value: string;
+        };
+        /** MailFilterMove */
+        MailFilterMove: {
+            /** Folder */
+            folder: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "move";
+        };
+        /** MailFilterTerminal */
+        MailFilterTerminal: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "discard" | "keep";
         };
         /** MailOverview */
         MailOverview: {
@@ -4814,10 +4944,65 @@ export interface components {
             /** Terms Url */
             terms_url: string | null;
         };
+        /** QueueChange */
+        QueueChange: {
+            /**
+             * Operation
+             * @enum {string}
+             */
+            operation: "retry" | "hold" | "release" | "delete";
+            /** Token */
+            token: string;
+        };
         /** QueuedBackup */
         QueuedBackup: {
             /** Job Id */
             job_id: string;
+        };
+        /** QueuedMessage */
+        QueuedMessage: {
+            /** Arrival Time */
+            arrival_time: number;
+            /** Id */
+            id: string;
+            /**
+             * Queue
+             * @enum {string}
+             */
+            queue: "incoming" | "active" | "deferred" | "hold";
+            /** Recipient Count */
+            recipient_count: number;
+            /** Recipients */
+            recipients: components["schemas"]["QueueRecipient"][];
+            /** Sender */
+            sender: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Token */
+            token: string;
+        };
+        /** QueueHeaders */
+        QueueHeaders: {
+            /** Headers */
+            headers: string;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** QueueList */
+        QueueList: {
+            /** Messages */
+            messages: components["schemas"]["QueuedMessage"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** QueueRecipient */
+        QueueRecipient: {
+            /** Address */
+            address: string;
+            /** Delay Reason */
+            delay_reason: string | null;
         };
         /** RebuildPlan */
         RebuildPlan: {
@@ -7123,6 +7308,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mail_queue_api_admin_mail_queue_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_queue_api_admin_mail_queue__queue_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                queue_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueueChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    queue_headers_api_admin_mail_queue__queue_id__headers_get: {
+        parameters: {
+            query: {
+                token: string;
+            };
+            header?: never;
+            path: {
+                queue_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueHeaders"];
                 };
             };
             /** @description Validation Error */
@@ -9704,6 +9986,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MailView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delivery_history_api_client_mail__site_id__tracking_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                site_id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeliveryHistory"];
                 };
             };
             /** @description Validation Error */

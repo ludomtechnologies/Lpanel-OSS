@@ -10,8 +10,10 @@ import { useConfirmation } from '../../shared/confirmation'
 import { useAction, useResource } from '../../shared/resource'
 
 const SpamPolicy = defineAsyncComponent(() => import('../components/SpamPolicy.vue'))
+const MailQueue = defineAsyncComponent(() => import('../components/MailQueue.vue'))
 
 const api = useAdminApi()
+const showQueue = ref(false)
 const { data, pending, error, refresh } = useResource(api.mail, 'Could not load mailboxes.')
 const rows = computed(() => data.value?.domains.flatMap((domain) =>
   domain.mailboxes.map((mailbox) => ({ domain, mailbox, address: `${mailbox.local}@${domain.domain}` })),
@@ -89,8 +91,12 @@ function checkUsage(site: number, local: string, address: string) {
 <template>
   <section aria-labelledby="mailboxes-title">
     <PageHeader title="Mailboxes" description="Manage local mail authorization and review mailbox usage." heading-id="mailboxes-title">
+      <button type="button" :aria-expanded="showQueue" @click="showQueue = !showQueue">
+        {{ showQueue ? 'Hide mail queue' : 'Mail queue' }}
+      </button>
       <button class="primary" type="button" :disabled="pending" @click="refresh">Refresh</button>
     </PageHeader>
+    <MailQueue v-if="showQueue" />
     <ResourceState :pending="pending && !data" :error="error" @retry="refresh">
       <SpamPolicy v-if="data?.enabled && data.spam_policy" :key="data.spam_policy.revision"
         :settings="data.spam_policy" @saved="refresh" />

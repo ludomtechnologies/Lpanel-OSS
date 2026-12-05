@@ -1458,6 +1458,7 @@ mod tests {
                 domain: PROBE_DOMAIN.into(),
                 site_id: 8,
                 revision: 1,
+                ownership_generation: None,
                 mail_quota_mb: None,
                 mailboxes: Vec::new(),
                 forwarders: Vec::new(),

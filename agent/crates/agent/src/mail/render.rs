@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt::Write};
 
-use lpanel_proto::validate::{MailDomain, Mailbox};
+use lpanel_proto::validate::{FilterAction, FilterComparison, FilterHeader, MailDomain, Mailbox};
 
 use super::{DROP_HEADERS, spam::PROBE_MAP_VARIABLE};
 
@@ -9,6 +9,7 @@ pub(crate) const LEGACY_PASSWD: &str = "/etc/dovecot/lpanel-users";
 pub(crate) const PASSWD: &str = "/etc/dovecot/lpanel-passdb";
 pub(crate) const USERDB: &str = "/etc/dovecot/lpanel-userdb";
 pub(crate) const SIEVE_DIR: &str = "/etc/dovecot/lpanel-sieve";
+pub(crate) const SIEVE_CURRENT: &str = "/etc/dovecot/lpanel-sieve/current";
 pub(crate) const POSTFIX: &str = "/etc/postfix/main.cf";
 pub(crate) const DOMAINS: &str = "/etc/postfix/lpanel-domains";
 pub(crate) const MAILBOXES: &str = "/etc/postfix/lpanel-mailboxes";
@@ -23,7 +24,11 @@ pub(super) enum DovecotVersion {
     V24,
 }
 
-pub(super) fn postfix_config(existing: &str, generation: &str) -> Option<String> {
+pub(super) fn postfix_config(
+    existing: &str,
+    generation: &str,
+    tracking_sequence: u64,
+) -> Option<String> {
     const BEGIN: &str = MANAGED_POSTFIX;
     // Preserve installer settings and unrelated operator settings. Replace only
     // the complete block we own. Postfix uses the last setting for repeated keys.
@@ -45,6 +50,14 @@ pub(super) fn postfix_config(existing: &str, generation: &str) -> Option<String>
     } else {
         String::new()
     };
+    let tracking = if tracking_sequence > 0 {
+        format!(
+            "syslog_name = {}\n",
+            super::tracking::syslog_name(tracking_sequence)
+        )
+    } else {
+        String::new()
+    };
     write!(
         config,
         "\n\n{BEGIN}\n\
@@ -58,6 +71,9 @@ pub(super) fn postfix_config(existing: &str, generation: &str) -> Option<String>
         virtual_mailbox_domains = proxy:texthash:{DOMAINS}.{generation}{probe}\n\
         virtual_mailbox_maps = proxy:texthash:{MAILBOXES}.{generation}{probe}\n\
         virtual_alias_maps = proxy:texthash:{ALIASES}.{generation}\n\
+        authorized_mailq_users = root\n\
+        enable_long_queue_ids = yes\n\
+        {tracking}\
         virtual_alias_domains =\n\
         virtual_transport = lmtp:unix:private/lpanel-lmtp\n\
         {END}\n"
@@ -254,7 +270,7 @@ plugin {{
   quota = count:Mailbox quota
   quota_vsizes = yes
   quota_grace = 0
-  sieve = file:{SIEVE_DIR}/%d/%n.sieve;bindir=~/.sieve-bin
+  !include {SIEVE_CURRENT}/location.conf
 }}
 "#
         ),
@@ -288,10 +304,7 @@ protocol lmtp {{
   }}
   lmtp_rcpt_check_quota = yes
 }}
-sieve_script personal {{
-  path = {SIEVE_DIR}/%{{user | domain}}/%{{user | username}}.sieve
-  bin_path = ~/.sieve-bin
-}}
+!include {SIEVE_CURRENT}/location.conf
 "#
         ),
     };
@@ -302,14 +315,31 @@ sieve_script personal {{
     format!("{header}# Managed by Lpanel mail hosting\n{protocols}{settings}")
 }
 
+pub(super) fn sieve_location(version: DovecotVersion) -> String {
+    match version {
+        DovecotVersion::V23 => format!("sieve = file:{SIEVE_CURRENT}/%d/%n.sieve\n"),
+        DovecotVersion::V24 => format!(
+            "sieve_script personal {{\n  path = {SIEVE_CURRENT}/%{{user | domain}}/%{{user | username}}.sieve\n}}\n"
+        ),
+    }
+}
+
 pub(super) fn sieve(mailbox: &Mailbox) -> Result<Option<String>, std::fmt::Error> {
     let spam = mailbox.spam.as_ref().filter(|spam| spam.move_to_junk);
-    if spam.is_none() && mailbox.vacation.is_none() {
+    if spam.is_none() && mailbox.vacation.is_none() && mailbox.filters.is_empty() {
         return Ok(None);
     }
     let mut script = String::new();
     if mailbox.vacation.is_some() {
         script.push_str("require \"vacation\";\n");
+    }
+    if spam.is_none()
+        && mailbox
+            .filters
+            .iter()
+            .any(|filter| matches!(filter.action, FilterAction::Move { .. }))
+    {
+        script.push_str("require [\"fileinto\", \"mailbox\"];\n");
     }
     if let Some(spam) = spam {
         script.push_str(
@@ -328,10 +358,38 @@ pub(super) fn sieve(mailbox: &Mailbox) -> Result<Option<String>, std::fmt::Error
             spam.threshold
         )?;
     }
+    for filter in &mailbox.filters {
+        let header = match filter.header {
+            FilterHeader::Subject => "Subject",
+            FilterHeader::From => "From",
+            FilterHeader::To => "To",
+        };
+        let comparison = match filter.comparison {
+            FilterComparison::Contains => "contains",
+            FilterComparison::Is => "is",
+        };
+        write!(
+            script,
+            "if header :{comparison} \"{header}\" {} {{ ",
+            sieve_string(&filter.value)
+        )?;
+        match &filter.action {
+            FilterAction::Move { folder } => {
+                write!(script, "fileinto :create {}; ", sieve_string(folder))?;
+            }
+            FilterAction::Keep {} => script.push_str("keep; "),
+            FilterAction::Discard {} => script.push_str("discard; "),
+        }
+        script.push_str("stop; }\n");
+    }
     if let Some(message) = &mailbox.vacation {
         vacation(&mut script, message)?;
     }
     Ok(Some(script))
+}
+
+fn sieve_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn sieve_list(addresses: &[String]) -> String {

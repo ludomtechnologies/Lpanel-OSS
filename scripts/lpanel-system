@@ -12,6 +12,8 @@
 #   lpanel-system check-phpmyadmin-lua   verify Lua support for an installed phpMyAdmin
 #
 # Customer (hosted) sites are NOT handled here — the agent manages /etc/nginx/lpanel/sites/.
+# lpanel-postfix-queue-v1
+# lpanel-postfix-install-v1
 set -Eeuo pipefail
 
 PREFIX=/opt/lpanel
@@ -21,6 +23,7 @@ ACCOUNT_ETC=/etc/lpanel-account
 AUTHOR_ETC=/etc/lpanel-author
 ACME_ROOT=/var/lib/lpanel-acme
 NGINX_DIR=/etc/nginx/conf.d
+POSTFIX_DIR=/etc/postfix
 NGINX_MAIN_CONFIG=/etc/nginx/nginx.conf
 NGINX_PROBE_CONFIG=/etc/nginx/lpanel/nginx-probe.conf
 NGINX_PROBE_DIR=/run/lpanel-nginx
@@ -806,8 +809,110 @@ $(tls_block "$c" "$k")
 EOF
 }
 
+postfix_queue_configured() {
+  local users ids
+  users="$(postconf "$@" -xh authorized_mailq_users)" &&
+    ids="$(postconf "$@" -xh enable_long_queue_ids)" &&
+    [[ "$users" == root && "$ids" == yes ]]
+}
+
+postfix_queue_restart() {
+  local unit="$1" before after
+  # The package's Postfix startup waits for master initialization. Require a
+  # new service invocation and a live master before committing the change.
+  postfix -c "$POSTFIX_DIR" check &&
+    before="$(systemctl show --property=InvocationID --value "$unit")" &&
+    systemctl restart "$unit" &&
+    after="$(systemctl show --property=InvocationID --value "$unit")" &&
+    [[ "$after" =~ ^[[:xdigit:]]{32}$ && "$after" != "$before" &&
+       "$after" != 00000000000000000000000000000000 ]] &&
+    systemctl is-active --quiet "$unit" &&
+    postfix -c "$POSTFIX_DIR" status >/dev/null 2>&1
+}
+
+configure_postfix_queue() (
+  local main="$POSTFIX_DIR/main.cf" backup="$POSTFIX_QUEUE_BACKUP"
+  local unit=postfix.service unit_type stage="" apply_attempted=0
+  local candidate recovery_next
+  local -a settings=('authorized_mailq_users = root' 'enable_long_queue_ids = yes')
+  if [[ "${1:-}" == install ]]; then
+    settings+=(
+      "myhostname = $MAIL"
+      "mydomain = $LANDING"
+      "myorigin = $MAIL"
+      'inet_interfaces = loopback-only'
+      'inet_protocols = all'
+      'mydestination = localhost'
+      'smtp_tls_security_level = may'
+      'smtp_tls_CApath = /etc/ssl/certs'
+      "smtpd_tls_cert_file = $SNAKE_CERT"
+      "smtpd_tls_key_file = $SNAKE_KEY"
+    )
+  fi
+  [[ -f "$main" && ! -L "$main" ]] || return 1
+  if [[ $# -eq 0 && ! -e "$backup" && ! -L "$backup" ]] && postfix_queue_configured -c "$POSTFIX_DIR"; then
+    postfix -c "$POSTFIX_DIR" status >/dev/null 2>&1
+    return
+  fi
+
+  unit_type="$(systemctl show --property=Type --value "$unit")" || return 1
+  case "$unit_type" in
+    oneshot) unit=postfix@-.service ;;  # Debian 12 and Ubuntu 24.04 wrapper
+    forking) ;;
+    *) return 1 ;;
+  esac
+  clear_queue_backup() {
+    rm -- "$backup" && sync -- "${backup%/*}" &&
+      rm -f -- "$POSTFIX_QUEUE_CANDIDATE" && sync -- "${backup%/*}"
+  }
+  restore_queue_config() {
+    if [[ ! -f "$backup" || -L "$backup" || ! -O "$backup" ]] ||
+       ! { atomic_install "$backup" "$main" 0644 "$backup" &&
+           postfix_queue_restart "$unit" && cmp -s -- "$backup" "$main"; }; then
+      printf 'Could not restore Postfix configuration. Backup retained at %s\n' "$backup" >&2
+      return 1
+    fi
+    clear_queue_backup
+  }
+  # An interrupted attempt can leave the requested values on disk before the
+  # master starts. Recover the previous configuration before checking them.
+  if [[ -e "$backup" || -L "$backup" ]]; then
+    restore_queue_config || return 1
+  fi
+  if [[ $# -eq 0 ]] && postfix_queue_configured -c "$POSTFIX_DIR"; then return 0; fi
+  postfix -c "$POSTFIX_DIR" status >/dev/null 2>&1 || return 1
+
+  finish_queue_config() {
+    local result=$?
+    if [[ $apply_attempted -eq 1 ]] && ! restore_queue_config; then
+      result=1
+    fi
+    if [[ -n "$stage" ]]; then rm -rf -- "$stage" || return 1; fi
+    return "$result"
+  }
+  trap finish_queue_config EXIT
+  trap 'exit 1' HUP INT TERM
+  stage="$(mktemp -d -- "$POSTFIX_DIR/.lpanel-queue.XXXXXX")" &&
+    cp -p -- "$main" "$POSTFIX_DIR/master.cf" "$stage/" &&
+    postconf -c "$stage" -e "${settings[@]}" &&
+    postfix_queue_configured -c "$stage" || return 1
+  candidate="$(readlink -f -- "$0")" &&
+    recovery_next="${POSTFIX_QUEUE_CANDIDATE}.next" &&
+    ln -sfn -- "$candidate" "$recovery_next" &&
+    mv -fT -- "$recovery_next" "$POSTFIX_QUEUE_CANDIDATE" &&
+    sync -- "${backup%/*}" &&
+    atomic_install "$main" "$backup" 0600 "$main" || return 1
+  apply_attempted=1
+  atomic_install "$stage/main.cf" "$main" 0644 "$backup" &&
+    postfix_queue_restart "$unit" && postfix_queue_configured -c "$POSTFIX_DIR" &&
+    cmp -s -- "$stage/main.cf" "$main" || return 1
+  apply_attempted=0
+  clear_queue_backup
+)
+
 update_postfix_tls() {
   command -v postconf >/dev/null || return 0
+  configure_postfix_queue || return 1
   local c k; read -r c k <<<"$(cert_for "$MAIL")"
   if [[ "$(postconf -h smtpd_tls_cert_file)" != "$c" ]]; then
     postconf -e "smtpd_tls_cert_file = $c" "smtpd_tls_key_file = $k"
@@ -965,10 +1070,12 @@ restart_nginx_and_verify() {
 lock_system_config() {
   # Activation passes the already locked description on FD 8. Standalone
   # renders and the timer must exclude agent transactions before changing nginx.
+  local recovery=system-nginx
+  if [[ "${1:-}" == postfix-queue ]]; then recovery=system-postfix; fi
   if [[ /proc/self/fd/8 -ef "$AGENT_STATE/transactions" ]]; then
-    lock_panel_config inherited system-nginx || return 1
+    lock_panel_config inherited "$recovery" || return 1
   else
-    lock_panel_config acquire system-nginx || return 1
+    lock_panel_config acquire "$recovery" || return 1
   fi
   local uninstall="${UNINSTALL_STATE:-/var/lib/lpanel-uninstall}"
   if [[ "${1:-}" != uninstall && -d "$uninstall" && ! -f "$uninstall/files.done" ]]; then
@@ -2484,7 +2591,9 @@ case "${1:-}" in
   check-nginx-worker) [[ $# -eq 1 ]] || exit 1; require_running_nginx_worker ;;
   enable-author) [[ $# -eq 2 && -n "$2" ]] || die "usage: lpanel-system enable-author DOMAIN"; cmd_render_author "$2" ;;
   install-certbot-hook) install_certbot_hook ;;
-  update-postfix-tls) update_postfix_tls ;;
+  update-postfix-queue) lock_system_config postfix-queue && configure_postfix_queue ;;
+  install-postfix) lock_system_config postfix-queue && configure_postfix_queue install ;;
+  update-postfix-tls) lock_system_config && update_postfix_tls ;;
   check-phpmyadmin) check_phpmyadmin ;;
   status) cmd_status ;;
   *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;

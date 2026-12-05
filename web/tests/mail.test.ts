@@ -241,3 +241,90 @@ test('client saves mailbox Junk filtering without offering an SMTP allow list', 
   submit(new Event('submit', { cancelable: true }))
   await vi.waitFor(() => expect(body).toMatchObject({ mailboxes: [{ spam: { ...mailbox.spam, allow: [] } }] }))
 })
+
+test('client adds a Sieve rule and loads delivery tracking for the selected domain', async () => {
+  let saved: unknown
+  let trackingReads = 0
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const path = new URL(request.url).pathname
+    if (path === '/api/client/mail') return Response.json({ enabled: true, host: 'mail.example.org', domains: [domain] })
+    if (path === '/api/client/mail/7/tracking') {
+      return Response.json({ events: trackingReads++ === 0 ? [{
+        timestamp: 1700000000, queue_id: 'ABCD1234', recipient: 'hello@customer.example.net', status: 'deferred', dsn: '4.4.1',
+      }] : [], truncated: false })
+    }
+    if (path === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (path === '/api/client/mail/7' && request.method === 'PUT') {
+      saved = await request.json()
+      return Response.json({ ...domain, revision: 2, state: 'pending' }, { status: 202 })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${path}`)
+  })
+  const app = renderer.createApp(ClientMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('client', 'https://panel.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  await vi.waitFor(() => root.button('Delivery tracking').click())
+  await vi.waitFor(() => expect(root.content).toContain('Deferred (4.4.1)'))
+  root.button('Refresh').click()
+  await vi.waitFor(() => expect(root.content).toContain('No recent mailbox delivery attempts.'))
+  root.button('Add filter').click()
+  await vi.waitFor(() => expect(root.content).toContain('Match text'))
+  const match = root.findAll('input').find((input) => input.props.maxlength === '128' && !input.props.type)
+  const folder = root.findAll('input').find((input) => input.props.maxlength === '48')
+  expect(match).toBeDefined()
+  expect(folder).toBeDefined()
+  ;(match?.props['onUpdate:modelValue'] as (value: string) => void)('Paid invoice')
+  ;(folder?.props['onUpdate:modelValue'] as (value: string) => void)('Receipts')
+  const [form] = root.findAll('form')
+  const submit = form.props.onSubmit as (event: Event) => void
+  submit(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(saved).toMatchObject({ mailboxes: [{ filters: [{
+    header: 'subject', comparison: 'contains', value: 'Paid invoice', action: { kind: 'move', folder: 'Receipts' },
+  }] }] }))
+})
+
+test('administrator opens queued headers and sends a confirmed single-message delete', async () => {
+  const token = 'a'.repeat(64)
+  const change: unknown[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const request = input as Request
+    const url = new URL(request.url)
+    if (url.pathname === '/api/admin/mail') return Response.json({ enabled: true, host: 'mail.example.org', domains: [] })
+    if (url.pathname === '/api/admin/mail/queue') {
+      return Response.json({ messages: change.length ? [] : [{
+        id: 'ABCD1234', token, arrival_time: 1700000000, queue: 'deferred', sender: 'sender@example.org',
+        recipients: [{ address: 'hello@customer.example.net', delay_reason: 'Connection refused' }], recipient_count: 1, size_bytes: 1234,
+      }], truncated: false, next_cursor: null })
+    }
+    if (url.pathname === '/api/admin/mail/queue/ABCD1234/headers') {
+      expect(url.searchParams.get('token')).toBe(token)
+      return Response.json({ headers: 'Subject: <example>', truncated: false })
+    }
+    if (url.pathname === '/api/auth/csrf') return Response.json({ csrf_token: 'session-csrf' })
+    if (url.pathname === '/api/admin/mail/queue/ABCD1234' && request.method === 'POST') {
+      expect(request.headers.get('X-CSRF-Token')).toBe('session-csrf')
+      change.push(await request.json())
+      return new Response(null, { status: 204 })
+    }
+    throw new Error(`Unexpected request: ${request.method} ${url.pathname}`)
+  })
+  const app = renderer.createApp(AdminMailView)
+  app.use(createPinia())
+  app.provide(panelApiKey, createPanelApi('admin', 'https://admin.example.org'))
+  const root = new TestNode('root')
+  app.mount(root)
+  onTestFinished(() => app.unmount())
+  root.button('Mail queue').click()
+  await vi.waitFor(() => root.button('View headers').click())
+  await vi.waitFor(() => expect(root.content).toContain('Subject: <example>'))
+  root.button('Delete').click()
+  await vi.waitFor(() => expect(root.content).toContain('permanently removes the queued message'))
+  expect(change).toEqual([])
+  root.button('Delete queued message').click()
+  await vi.waitFor(() => expect(change).toEqual([{ token, operation: 'delete' }]))
+  await vi.waitFor(() => expect(root.content).toContain('The mail queue is empty.'))
+})

@@ -198,6 +198,11 @@ clear_pending_update() {
 
 discard_candidate() {
   local link target
+  # A failed Postfix rollback may precede creation of the activation marker.
+  # Its guard names the candidate's recovery command, so keep that release.
+  if [[ -n "${POSTFIX_QUEUE_BACKUP:-}" && ( -e "$POSTFIX_QUEUE_BACKUP" || -L "$POSTFIX_QUEUE_BACKUP" ) ]]; then
+    return 1
+  fi
   if [[ -e "$PENDING" || -L "$PENDING" ]]; then
     [[ "$(readlink -- "$PENDING")" == "$DEST" ]] || return 1
   fi
@@ -562,8 +567,10 @@ if [[ "$ROLE" == panel ]]; then
     candidate_activator=0
     managed_pending=1
   fi
-  if [[ -n "$old_release" && -f "$old_release/packaging/mail-publication-v1" &&
-        ! -f "$unpacked/packaging/mail-publication-v1" ]]; then
+  if [[ -n "$old_release" ]] && {
+    [[ -f "$old_release/packaging/mail-publication-v1" && ! -f "$unpacked/packaging/mail-publication-v1" ]] ||
+    [[ -f "$old_release/packaging/mail-filters-v1" && ! -f "$unpacked/packaging/mail-filters-v1" ]];
+  }; then
     activator="$old_release/scripts/lpanel-activate"
     candidate_activator=0
     managed_pending=1
@@ -655,6 +662,12 @@ else
   activation_status=$?
   result=""
   if [[ -f "$rollback_result" ]]; then result="$(cat "$rollback_result")"; fi
+  if [[ -n "${POSTFIX_QUEUE_BACKUP:-}" && ( -e "$POSTFIX_QUEUE_BACKUP" || -L "$POSTFIX_QUEUE_BACKUP" ) ]]; then
+    PUBLISHED=""
+    recovery_tool="$(readlink -- "$POSTFIX_QUEUE_CANDIDATE" 2>/dev/null)" ||
+      recovery_tool="$DEST/scripts/lpanel-system"
+    fail_update rollback_failed "Postfix recovery is pending. Use $recovery_tool update-postfix-queue."
+  fi
   if [[ "$result" == 'needs_attention '* ]]; then committed_needs_attention; fi
   CURRENT_VERSION="$(cat "$PREFIX/current/VERSION" 2>/dev/null || echo 0.0.0)"
   if [[ "$ROLE" == panel && "$activation_status" == "$LICENSE_BLOCKED" && "$result" == license_blocked ]]; then

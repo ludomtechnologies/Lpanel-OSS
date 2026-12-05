@@ -5,6 +5,7 @@ import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import { useAction } from '../../shared/resource'
 import { useToasts } from '../../shared/toasts'
 import { type ClientSchema, useClientApi } from '../api'
+import MailFilters from './MailFilters.vue'
 
 const props = defineProps<{ domain: ClientSchema['MailView'] }>()
 const emit = defineEmits<{ saved: [] }>()
@@ -22,6 +23,7 @@ function senderLines(value: string) {
 
 const mailboxes = ref(props.domain.mailboxes.map((item, index) => ({
   key: index, local: item.local, quota_mb: item.quota_mb, vacation: item.vacation ?? '', password: '', existing: true, spam: spamFields(item.spam),
+  filters: item.filters?.map((filter) => ({ ...filter, action: { ...filter.action } })) ?? [],
 })))
 const forwarders = ref(props.domain.forwarders.map((item, index) => ({ ...item, key: index })))
 const catchAll = ref(props.domain.catch_all ?? '')
@@ -34,7 +36,7 @@ const usageAction = useAction()
 let nextKey = Math.max(mailboxes.value.length, forwarders.value.length)
 
 function addMailbox() {
-  mailboxes.value.push({ key: nextKey++, local: '', quota_mb: 100, vacation: '', password: '', existing: false, spam: spamFields() })
+  mailboxes.value.push({ key: nextKey++, local: '', quota_mb: 100, vacation: '', password: '', existing: false, spam: spamFields(), filters: [] })
 }
 
 function requestSave() {
@@ -50,12 +52,15 @@ function save() {
   void saveAction.run(async (signal) => {
     await api.saveMail(props.domain.site_id, {
       revision: props.domain.revision,
-      mailboxes: mailboxes.value.map(({ local, quota_mb, vacation, password, spam }) => {
+      mailboxes: mailboxes.value.map(({ local, quota_mb, vacation, password, spam, filters }) => {
         const mailbox: ClientSchema['MailboxEdit'] = {
           local, quota_mb, vacation: vacation.trim() ? vacation : null, password: password || null,
         }
         if (spam.move_to_junk || props.domain.mailboxes.some((item) => item.local === local && item.spam)) {
           mailbox.spam = { ...spam, allow: [], block: senderLines(spam.block) }
+        }
+        if (filters.length || props.domain.mailboxes.some((item) => item.local === local && item.filters?.length)) {
+          mailbox.filters = filters
         }
         return mailbox
       }),
@@ -108,6 +113,7 @@ function loadUsage(local: string) {
             </label>
           </template>
         </div>
+        <MailFilters v-model="item.filters" />
         <div>
           <button v-if="item.existing && domain.state === 'applied'" type="button"
             :disabled="usageAction.busy.value" @click="loadUsage(item.local)">Check usage</button>

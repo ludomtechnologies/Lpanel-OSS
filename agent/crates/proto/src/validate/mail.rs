@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, env, path::Path};
+use std::{collections::BTreeSet, env, num::NonZeroU64, path::Path};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -19,6 +19,65 @@ pub struct Mailbox {
     pub vacation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spam: Option<MailboxSpam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<MailFilter>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailFilter {
+    pub header: FilterHeader,
+    pub comparison: FilterComparison,
+    pub value: String,
+    pub action: FilterAction,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterHeader {
+    Subject,
+    From,
+    To,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterComparison {
+    Contains,
+    Is,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FilterAction {
+    Move { folder: String },
+    Keep {},
+    Discard {},
+}
+
+fn validate_filters(filters: &[MailFilter]) -> Result<(), ResponseError> {
+    if filters.len() > 8 {
+        return Err(invalid("a mailbox can have at most eight filters"));
+    }
+    for filter in filters {
+        if filter.value.len() > 128
+            || filter.value.trim().is_empty()
+            || filter.value.chars().any(char::is_control)
+        {
+            return Err(invalid("invalid mail filter match text"));
+        }
+        if let FilterAction::Move { folder } = &filter.action
+            && (folder.len() > 48
+                || !folder.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                || folder.ends_with(' ')
+                || !folder
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'-')))
+        {
+            return Err(invalid("invalid mail filter folder name"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +172,9 @@ pub struct MailDomain {
     pub domain: String,
     pub site_id: u64,
     pub revision: u64,
+    // The agent records this separately from the persisted mail settings.
+    #[serde(default, skip_serializing)]
+    pub ownership_generation: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_quota_mb: Option<u32>,
     pub mailboxes: Vec<Mailbox>,
@@ -133,6 +195,78 @@ pub struct MailUsage {
     pub domain: String,
     pub site_id: u64,
     pub local: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailTracking {
+    pub user: String,
+    pub domain: String,
+    pub ownership_generation: NonZeroU64,
+}
+
+pub fn mail_tracking_params(
+    params: &Map<String, Value>,
+    passwd: &Path,
+    read_env: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<MailTracking, ResponseError> {
+    let mut input: MailTracking = decode(params)?;
+    username_at(&input.user, passwd)?;
+    input.domain = domain_with_env(&input.domain, read_env)?;
+    Ok(input)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    Retry,
+    Delete,
+    Hold,
+    Release,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MailQueue {
+    List {
+        #[serde(default)]
+        after: Option<String>,
+    },
+    Headers {
+        id: String,
+        token: String,
+    },
+    Change {
+        id: String,
+        token: String,
+        operation: QueueAction,
+    },
+}
+
+pub fn valid_postfix_id(id: &str) -> bool {
+    (5..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+pub fn mail_queue_params(params: &Map<String, Value>) -> Result<MailQueue, ResponseError> {
+    let input = decode(params)?;
+    match &input {
+        MailQueue::List { after } => {
+            if after.as_deref().is_some_and(|id| !valid_postfix_id(id)) {
+                return Err(invalid("invalid Postfix queue cursor"));
+            }
+        }
+        MailQueue::Headers { id, token } | MailQueue::Change { id, token, .. } => {
+            if !valid_postfix_id(id)
+                || token.len() != 64
+                || !token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(invalid("invalid Postfix queue message identity"));
+            }
+        }
+    }
+    Ok(input)
 }
 
 pub const SMTP_PROBE_DOMAIN: &str = "lpanel-smtp-probe.invalid";
@@ -194,6 +328,7 @@ pub fn mail_apply_params(
             }
             spam.validate()?;
         }
+        validate_filters(&mailbox.filters)?;
         if let Some(message) = &mailbox.vacation
             && (message.trim().is_empty()
                 || message.len() > 4096
@@ -360,6 +495,33 @@ mod tests {
         assert!(mail_apply_params(&request, passwd.path(), env).is_err());
         request["mailboxes"][0]["spam"]["block"] = json!(["other@example.org"]);
         assert!(mail_apply_params(&request, passwd.path(), env).is_ok());
+    }
+
+    #[test]
+    fn filters_reject_raw_commands_controls_and_excess_input() {
+        let passwd = tempfile::NamedTempFile::new().unwrap();
+        let filter = json!({
+            "header": "subject", "comparison": "contains", "value": "A \"literal\" match",
+            "action": {"kind": "move", "folder": "Receipts 2026"}
+        });
+        let mut input = params();
+        input["mailboxes"][0]["filters"] = json!([filter.clone()]);
+        assert!(mail_apply_params(&input, passwd.path(), env).is_ok());
+        for (field, value) in [
+            ("header", json!("X-Custom")),
+            ("comparison", json!("regex")),
+            ("value", json!("bad\r\n")),
+            ("value", json!("é".repeat(65))),
+            ("action", json!({"kind": "move", "folder": "../private"})),
+            ("action", json!({"kind": "discard", "command": "redirect"})),
+        ] {
+            let mut invalid = filter.clone();
+            invalid[field] = value;
+            input["mailboxes"][0]["filters"] = json!([invalid]);
+            assert!(mail_apply_params(&input, passwd.path(), env).is_err());
+        }
+        input["mailboxes"][0]["filters"] = json!(vec![filter; 9]);
+        assert!(mail_apply_params(&input, passwd.path(), env).is_err());
     }
 
     #[test]

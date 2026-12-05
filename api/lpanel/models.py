@@ -430,6 +430,16 @@ class MailSettings(Base):
     job_id: Mapped[int]
 
 
+class MailTrackingOwnership(Base):
+    __tablename__ = "mail_tracking_ownership"
+    __table_args__ = {"sqlite_autoincrement": True}  # noqa: RUF012
+
+    generation: Mapped[int] = mapped_column(primary_key=True)
+    site_id: Mapped[int] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), unique=True
+    )
+
+
 class MailSpamSettings(Base):
     __tablename__ = "mail_spam_settings"
 

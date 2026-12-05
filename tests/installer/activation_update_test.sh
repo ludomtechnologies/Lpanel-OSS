@@ -14,7 +14,7 @@ old="$prefix/releases/1.2.3"
 new="$prefix/releases/1.2.4"
 state="$test_root/var/lpanel-agent"
 db="$test_root/var/lpanel/panel.db"
-mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,run,systemd,active,enabled,enabled-runtime,usr/local/bin,usr/local/sbin,var/lpanel,protected}
+mkdir -p "$test_root"/{bin,etc/nginx/conf.d,etc/nginx/lpanel,etc/postfix,run,systemd,active,enabled,enabled-runtime,usr/local/bin,usr/local/sbin,var/lpanel,protected}
 install -d -m 0755 "$test_root/acme-fs" "$test_root/acme-fs/var" "$test_root/acme-fs/var/lib"
 fingerprint="$(printf '%064d' 0)"
 cat >"$test_root/etc/lpanel.conf" <<EOF
@@ -27,6 +27,10 @@ LPANEL_LANDING_DOMAIN=example.test
 LPANEL_DNS_ENABLED=false
 EOF
 printf 'events {}\nhttp {}\n' >"$test_root/etc/nginx/nginx.conf"
+printf 'myhostname = mail.example.test\n' >"$test_root/etc/postfix/main.cf"
+cp "$test_root/etc/postfix/main.cf" "$test_root/postfix.live"
+printf '1\n' >"$test_root/postfix.generation"
+printf '# Postfix test configuration\n' >"$test_root/etc/postfix/master.cf"
 printf '104.16.0.0/13\n2606:4700::/32\n' >"$test_root/var/lpanel/cloudflare-ips.txt"
 
 for release in "$old" "$new"; do
@@ -105,6 +109,7 @@ STUB
   sed -e "s|^PREFIX=.*|PREFIX=$prefix|" \
       -e "s|^ETC=.*|ETC=$test_root/etc|" \
       -e "s|/etc/nginx/|$test_root/etc/nginx/|g" \
+      -e "s|^POSTFIX_DIR=.*|POSTFIX_DIR=$test_root/etc/postfix|" \
       -e "s|/run/lpanel-nginx|$test_root/run/lpanel-nginx|g" \
       -e "s|^NGINX_ACCOUNT_DIR=.*|NGINX_ACCOUNT_DIR=$test_root/etc|" \
       -e "s|/etc/systemd/system|$test_root/systemd|g" \
@@ -292,6 +297,43 @@ case "$*" in
       printf 'MainPID=42\nActiveState=active\nSubState=running\n'
     else
       printf 'MainPID=0\nActiveState=failed\nSubState=failed\nExecMainStatus=203\n'
+    fi ;;
+  'show --property=Type --value postfix.service')
+    if [[ -f "$ACTIVATION_TEST_ROOT/postfix-wrapper" ]]; then
+      printf 'oneshot\n'
+    else
+      printf 'forking\n'
+    fi ;;
+  'show --property=InvocationID --value postfix.service'|'show --property=InvocationID --value postfix@-.service')
+    printf '%032x\n' "$(<"$ACTIVATION_TEST_ROOT/postfix.generation")" ;;
+  'is-active --quiet postfix.service'|'is-active --quiet postfix@-.service') : ;;
+  'restart postfix.service'|'restart postfix@-.service')
+    config="$ACTIVATION_TEST_ROOT/etc/postfix/main.cf"
+    [[ -f "$ACTIVATION_TEST_ROOT/var/lpanel-agent/transactions/system-postfix.restart" ]]
+    if [[ -f "$ACTIVATION_TEST_ROOT/postfix-wrapper" ]]; then
+      [[ "$2" == postfix@-.service ]]
+    else
+      [[ "$2" == postfix.service ]]
+    fi
+    if grep -Fxq 'authorized_mailq_users = root' "$config"; then
+      if [[ -f "$ACTIVATION_TEST_ROOT/skip-postfix-restart" ]]; then exit 0; fi
+      if [[ -f "$ACTIVATION_TEST_ROOT/fail-postfix-restart" ]]; then
+        rm -f "$ACTIVATION_TEST_ROOT/postfix.live"
+        exit 1
+      fi
+    elif [[ -f "$ACTIVATION_TEST_ROOT/fail-postfix-rollback" ]]; then
+      exit 1
+    fi
+    printf '%s\n' "$(( $(<"$ACTIVATION_TEST_ROOT/postfix.generation") + 1 ))" \
+      >"$ACTIVATION_TEST_ROOT/postfix.generation"
+    if [[ -f "$ACTIVATION_TEST_ROOT/revert-postfix-settings" ]]; then
+      cp "$ACTIVATION_TEST_ROOT/postfix.original" "$config"
+    fi
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-postfix-status" ]] &&
+        grep -Fxq 'authorized_mailq_users = root' "$config"; then
+      rm -f "$ACTIVATION_TEST_ROOT/postfix.live"
+    else
+      cp "$config" "$ACTIVATION_TEST_ROOT/postfix.live"
     fi ;;
   'show --property=ActiveState --value nginx') printf 'active\n' ;;
   'show --property=DropInPaths --value lpanel-api.service')
@@ -612,8 +654,34 @@ printf '%s\n' "$*" >>"$ACTIVATION_TEST_ROOT/nginx.calls"
 STUB
 cat >"$test_root/bin/postconf" <<'STUB'
 #!/usr/bin/env bash
-[[ "$*" == '-h smtpd_tls_cert_file' ]] || exit 1
-printf '/etc/ssl/certs/ssl-cert-snakeoil.pem\n'
+set -euo pipefail
+config="$ACTIVATION_TEST_ROOT/etc/postfix/main.cf"
+if [[ "$1" == -c ]]; then
+  config="$2/main.cf"
+  [[ -f "$2/master.cf" ]]
+  shift 2
+fi
+case "$*" in
+  '-h smtpd_tls_cert_file') printf '/etc/ssl/certs/ssl-cert-snakeoil.pem\n' ;;
+  '-xh authorized_mailq_users') sed -n 's/^authorized_mailq_users = //p' "$config" ;;
+  '-xh enable_long_queue_ids') sed -n 's/^enable_long_queue_ids = //p' "$config" ;;
+  '-e authorized_mailq_users = root enable_long_queue_ids = yes'*)
+    [[ "$config" == "$ACTIVATION_TEST_ROOT/etc/postfix/.lpanel-queue."*/main.cf ]]
+    printf '%s\n' "${@:2}" >>"$config" ;;
+  *) exit 1 ;;
+esac
+STUB
+cat >"$test_root/bin/postfix" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" == 3 && "$1" == -c && "$2" == "$ACTIVATION_TEST_ROOT/etc/postfix" ]]
+case "$3" in
+  check)
+    if [[ -f "$ACTIVATION_TEST_ROOT/fail-postfix-check" ]] &&
+        grep -Fxq 'authorized_mailq_users = root' "$2/main.cf"; then exit 1; fi ;;
+  status) [[ -f "$ACTIVATION_TEST_ROOT/postfix.live" ]] ;;
+  *) exit 1 ;;
+esac
 STUB
 chmod +x "$test_root/bin/"*
 
@@ -644,6 +712,68 @@ update() {
 }
 activation_result="$test_root/activation-result"
 mkdir -m 0700 "$state" "$state/transactions"
+
+# A legacy install gets both settings only after a verified service restart.
+postfix_main="$test_root/etc/postfix/main.cf"
+postfix_backup="$state/transactions/system-postfix.restart"
+configure_queue() { "$new/scripts/lpanel-system" update-postfix-queue; }
+assert_postfix_restored() {
+  cmp "$test_root/postfix.original" "$postfix_main"
+  cmp "$test_root/postfix.original" "$test_root/postfix.live"
+  [[ "$(stat -c %a "$postfix_main")" == 640 && ! -e "$postfix_backup" ]]
+}
+chmod 0640 "$postfix_main"
+cp "$postfix_main" "$test_root/postfix.original"
+for fault in fail-postfix-check fail-postfix-restart skip-postfix-restart fail-postfix-status revert-postfix-settings; do
+  touch "$test_root/$fault"
+  if configure_queue; then exit 1; fi
+  assert_postfix_restored
+  rm "$test_root/$fault"
+done
+
+# An unsuccessful rollback retains the backup for the next attempt.
+touch "$test_root/fail-postfix-status" "$test_root/fail-postfix-rollback"
+if configure_queue; then exit 1; fi
+cmp "$test_root/postfix.original" "$postfix_backup"
+[[ ! -e "$test_root/postfix.live" ]]
+if output="$(activate "$new" 2>&1)"; then exit 1; fi
+[[ "$output" == *"configuration recovery is pending: $postfix_backup"* ]]
+[[ "$(readlink "$state/transactions/system-postfix.candidate")" == "$new/scripts/lpanel-system" ]]
+[[ "$output" == *"$new/scripts/lpanel-system update-postfix-queue"* ]]
+rm "$test_root/fail-postfix-status" "$test_root/fail-postfix-rollback"
+
+# Debian and Ubuntu releases with a wrapper must restart the instance unit.
+touch "$test_root/postfix-wrapper"
+configure_queue
+grep -Fxq 'restart postfix@-.service' "$test_root/systemctl.calls"
+rm "$test_root/postfix-wrapper"
+grep -Fxq 'authorized_mailq_users = root' "$postfix_main"
+grep -Fxq 'enable_long_queue_ids = yes' "$postfix_main"
+grep -Fxq 'myhostname = mail.example.test' "$postfix_main"
+cmp "$postfix_main" "$test_root/postfix.live"
+[[ ! -e "$postfix_backup" ]]
+generation="$(<"$test_root/postfix.generation")"
+configure_queue
+[[ "$(<"$test_root/postfix.generation")" == "$generation" ]]
+# Fresh-install settings use the same stage, backup, and verified apply.
+cp "$test_root/postfix.original" "$postfix_main"
+cp "$test_root/postfix.original" "$test_root/postfix.live"
+touch "$test_root/fail-postfix-restart"
+if "$new/scripts/lpanel-system" install-postfix; then exit 1; fi
+assert_postfix_restored
+rm "$test_root/fail-postfix-restart"
+"$new/scripts/lpanel-system" install-postfix
+grep -Fxq 'authorized_mailq_users = root' "$postfix_main"
+grep -Fxq 'inet_interfaces = loopback-only' "$postfix_main"
+cmp "$postfix_main" "$test_root/postfix.live"
+[[ ! -e "$postfix_backup" && ! -L "$state/transactions/system-postfix.candidate" ]]
+if [[ "${1:-}" == --postfix-queue ]]; then
+  echo 'Postfix queue configuration tests passed'
+  exit 0
+fi
+cp "$test_root/postfix.original" "$postfix_main"
+cp "$test_root/postfix.original" "$test_root/postfix.live"
+rm "$test_root/systemctl.calls"
 
 if [[ "${1:-}" == --firewall-* ]]; then
   touch "$test_root/test-firewall-commands"
@@ -1305,6 +1435,14 @@ rm -f "$test_root/fail-api-start" "$test_root/fail-proxy" "$prefix/current" "$pr
 rm -f "$test_root/"{systemd,active,enabled,enabled-runtime}/lpanel-{api,agent,panel-firewall}.service
 : >"$test_root/systemctl.calls"
 rm -f "$db"
+cp "$test_root/postfix.original" "$postfix_main"
+cp "$test_root/postfix.original" "$test_root/postfix.live"
+touch "$test_root/fail-postfix-restart"
+if output="$(activate --first-install "$new" 2>&1)"; then exit 1; fi
+[[ "$output" == *'could not secure the Postfix queue before activation'* ]]
+[[ ! -e "$db" && ! -e "$prefix/current" ]]
+assert_postfix_restored
+rm "$test_root/fail-postfix-restart"
 touch "$test_root/expire-during-migration"
 result=0
 LPANEL_ACTIVATION_RESULT="$activation_result" activate --first-install "$new" || result=$?
@@ -1313,6 +1451,8 @@ LPANEL_ACTIVATION_RESULT="$activation_result" activate --first-install "$new" ||
 rm -- "$test_root/expire-during-migration" "$test_root/etc/clock-step"
 activate --first-install "$new"
 [[ "$(readlink "$prefix/current")" == "$new" && -f "$test_root/active/lpanel-api.service" ]]
+cmp "$postfix_main" "$test_root/postfix.live"
+grep -Fxq 'enable_long_queue_ids = yes' "$postfix_main"
 [[ "$(grep -cFx 'stop lpanel-api' "$test_root/systemctl.calls")" == 1 ]]
 
 # A release without the cleanup command cannot take over until the outgoing
@@ -1650,6 +1790,41 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.executescript("DROP TABLE mail_spam_settings; DROP TABLE jobs;")
 PY
 rm "$new/packaging/mail-spam-policy-v1"
+
+# Both the published filters and any desired rules in SQLite need a reader
+# that understands them. Plain mailbox state is compatible with R4.2.
+cp "$ROOT/packaging/mail-publication-v1" "$old/packaging/"
+cp "$ROOT/packaging/mail-publication-v1" "$new/packaging/"
+cp "$ROOT/packaging/mail-filters-v1" "$new/packaging/"
+printf '%s\n' '{"example.test":{"settings":{"mailboxes":[{"filters":[{}]}],"forwarders":[],"catch_all":null}}}' >"$state/mail.json"
+if activate "$old" >"$test_root/filters-published-output" 2>&1; then exit 1; fi
+grep -Fq 'abandon SMTP policy or mailbox filters' "$test_root/filters-published-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+printf '%s\n' '{"example.test":{"settings":{"mailboxes":[{}],"forwarders":[],"catch_all":null}}}' >"$state/mail.json"
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE mail_settings (config TEXT NOT NULL, applied_config TEXT NOT NULL)")
+    db.execute("INSERT INTO mail_settings VALUES (?, ?)", ('{"mailboxes":[{"filters":[{}]}]}', '{}'))
+PY
+if activate "$old" >"$test_root/filters-draft-output" 2>&1; then exit 1; fi
+grep -Fq 'abandon SMTP policy or mailbox filters' "$test_root/filters-draft-output"
+[[ "$(readlink "$prefix/current")" == "$new" && ! -e "$prefix/releases/.pending-update" ]]
+python3 - "$db" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DROP TABLE mail_settings")
+PY
+activate "$old"
+[[ "$(readlink "$prefix/current")" == "$old" ]]
+activate "$new"
+[[ "$(readlink "$prefix/current")" == "$new" ]]
+rm "$state/mail.json" "$new/packaging/mail-filters-v1" \
+  "$old/packaging/mail-publication-v1" "$new/packaging/mail-publication-v1"
 
 # A healthy Unix socket is insufficient when nginx returns 502.
 printf '1.2.3\n' >"$test_root/api-writes-on-start"

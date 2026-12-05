@@ -29,6 +29,7 @@ from lpanel.models import (
     Job,
     MailDomainAuthorization,
     MailSettings,
+    MailTrackingOwnership,
     Plan,
     Site,
 )
@@ -85,6 +86,50 @@ class MailboxSpam(BaseModel):
         return self
 
 
+class MailFilterMove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["move"]
+    folder: str = Field(
+        min_length=1,
+        max_length=48,
+        pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9 _-]*[A-Za-z0-9_-])?$",
+    )
+
+
+class MailFilterTerminal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["keep", "discard"]
+
+
+class MailFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    header: Literal["subject", "from", "to"]
+    comparison: Literal["contains", "is"]
+    value: str = Field(min_length=1, max_length=128)
+    action: MailFilterMove | MailFilterTerminal = Field(discriminator="kind")
+
+    @field_validator("value")
+    @classmethod
+    def validate_match_text(cls, value: str) -> str:
+        if (
+            not value.strip()
+            or len(value.encode("utf-8", errors="surrogatepass")) > 128
+            or any(
+                ord(char) < 32
+                or 127 <= ord(char) <= 159
+                or 0xD800 <= ord(char) <= 0xDFFF
+                for char in value
+            )
+        ):
+            raise ValueError(
+                "Enter up to 128 bytes of text without control characters."
+            )
+        return value
+
+
 class MailboxSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -93,6 +138,9 @@ class MailboxSettings(BaseModel):
     vacation: str | None = Field(default=None, max_length=4096)
     spam: MailboxSpam | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    filters: list[MailFilter] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda value: not value
     )
 
     @field_validator("vacation")
@@ -185,6 +233,7 @@ class MailConfig(BaseModel):
                     quota_mb=item.quota_mb,
                     vacation=item.vacation,
                     spam=item.spam,
+                    filters=item.filters,
                 )
                 for item in self.mailboxes
             ],
@@ -226,6 +275,14 @@ def _site(db: Session, site_id: int, owner_user_id: int | None) -> tuple[Site, A
     if row is None:
         raise MailSiteNotFound("Mail domain not found.")
     return row[0], row[1]
+
+
+def tracking_generation(db: Session, site_id: int) -> int:
+    return db.execute(
+        select(MailTrackingOwnership.generation).where(
+            MailTrackingOwnership.site_id == site_id
+        )
+    ).scalar_one()
 
 
 def _view(
@@ -640,6 +697,9 @@ def save(
                 spam=item.spam
                 if "spam" in item.model_fields_set or previous is None
                 else previous.spam,
+                filters=item.filters
+                if "filters" in item.model_fields_set or previous is None
+                else previous.filters,
                 id=previous.id if previous else uuid4().hex,
                 password_hash=hashes[item.local]
                 if item.local in hashes
@@ -715,6 +775,7 @@ def _load_job(
                 "revision": revision,
                 "mail_quota_mb": _mail_quota(db, account),
                 **record.config,
+                "ownership_generation": tracking_generation(db, site_id),
             },
             _creates_entries(config, PublishedMail.from_record(record)),
             not config.has_entries()

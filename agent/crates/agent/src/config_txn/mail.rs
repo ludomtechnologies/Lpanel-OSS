@@ -1,9 +1,10 @@
 //! A single durable decision for Postfix routing and Dovecot users/credentials.
 use super::*;
 use crate::mail::{
-    DOVEADM, DOVECOT, PASSWD, POSTFIX, ROUTE_BASES, SERVICE_TIMEOUT, SPAM_ACCOUNTS, STATE,
-    SYSTEMCTL, USERDB, active_routes, is_route_generation, read_probe_file, reload_spam_accounts,
-    valid_routes, verify_mail_map, verify_routes, verify_users,
+    DOVEADM, DOVECOT, PASSWD, POSTFIX, ROUTE_BASES, SERVICE_TIMEOUT, SIEVE_CURRENT, SIEVE_DIR,
+    SPAM_ACCOUNTS, STATE, SYSTEMCTL, SieveScripts, TRACKING_STATE, USERDB, active_routes,
+    is_route_generation, read_probe_file, reload_spam_accounts, valid_routes, verify_mail_map,
+    verify_routes, verify_users,
 };
 
 pub(super) const JOURNAL: &str = "/var/lib/lpanel-agent/transactions/mail.json";
@@ -35,6 +36,14 @@ struct MailJournal {
     next_routes: [String; 3],
     users_removed: bool,
     users_added: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sieve_removals: Vec<PathBuf>,
+    #[serde(default)]
+    next_sieve: Option<String>,
+}
+
+fn is_sieve(path: &Path) -> bool {
+    path.starts_with(SIEVE_DIR) && path.extension().is_some_and(|ext| ext == "sieve")
 }
 
 impl MailJournal {
@@ -48,24 +57,38 @@ impl MailJournal {
         let mut targets = HashSet::new();
         for backup in &journal.backups {
             let target = backup.path();
+            let sieve_link = target == Path::new(SIEVE_CURRENT);
             if !targets.insert(target)
-                || backup.symlink().is_some()
+                || backup.symlink().is_some() != sieve_link
                 || !(matches!(
                     target.to_str(),
-                    Some(STATE | PASSWD | USERDB | DOVECOT | POSTFIX | SPAM_ACCOUNTS)
-                ) || journal
-                    .next_routes
-                    .iter()
-                    .any(|path| target == Path::new(path))
-                    || target.starts_with("/etc/dovecot/lpanel-sieve")
-                        && target.extension().is_some_and(|ext| ext == "sieve"))
+                    Some(
+                        STATE
+                            | TRACKING_STATE
+                            | PASSWD
+                            | USERDB
+                            | DOVECOT
+                            | POSTFIX
+                            | SPAM_ACCOUNTS
+                    )
+                ) || sieve_link
+                    || journal
+                        .next_routes
+                        .iter()
+                        .any(|path| target == Path::new(path))
+                    || is_sieve(target))
             {
                 return Err(journal_error(path, io::Error::other("invalid mail backup")));
             }
             fs.validate_backup(backup)
                 .map_err(|source| journal_error(path, source))?;
         }
-        if !valid_routes(&journal.next_routes)
+        if journal.next_sieve.is_some() != targets.contains(Path::new(SIEVE_CURRENT))
+            || journal
+                .next_sieve
+                .as_deref()
+                .is_some_and(|name| !valid_sieve_generation(name))
+            || !valid_routes(&journal.next_routes)
             || journal
                 .previous_routes
                 .as_ref()
@@ -79,6 +102,10 @@ impl MailJournal {
             || !targets.contains(Path::new(STATE))
             || !targets.contains(Path::new(PASSWD))
             || !targets.contains(Path::new(USERDB))
+            || journal
+                .sieve_removals
+                .iter()
+                .any(|path| !is_sieve(path) || !targets.contains(path.as_path()))
             || journal.revoke.iter().any(|address| {
                 !address.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
                     || !address
@@ -153,19 +180,57 @@ pub(super) fn is_staged(fs: &FsRoot, target: &Path, kind: &str) -> Result<bool, 
         .map_err(|source| file_error("locate mail candidate", &path, source))
 }
 
-fn finish_committed(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
-    // Sync the decision before proceeding even when recovering a rename whose
-    // directory sync failed. A candidate password has never been in live passdb.
+async fn finish_committed(
+    fs: &FsRoot,
+    runner: Option<&dyn CommandRunner>,
+    journal: &MailJournal,
+) -> Result<(), ConfigError> {
+    // Confirm the commit is durable before permitting delivery or releasing
+    // candidate credentials.
     fs.sync_journals()
         .map_err(|source| journal_error(Path::new(JOURNAL), source))?;
-    for target in [STATE, PASSWD] {
-        let backup = journal.backup(target)?;
+    for backup in journal
+        .backups
+        .iter()
+        .filter(|backup| is_sieve(backup.path()))
+        .chain([journal.backup(STATE)?, journal.backup(PASSWD)?])
+        .chain(
+            journal
+                .backups
+                .iter()
+                .filter(|file| file.path() == Path::new(TRACKING_STATE)),
+        )
+    {
+        if journal
+            .sieve_removals
+            .iter()
+            .any(|path| path == backup.path())
+        {
+            fs.remove_backed_up(backup)
+                .map_err(|source| file_error("remove Sieve script", backup.path(), source))?;
+            continue;
+        }
         if is_staged(fs, backup.path(), "next")? {
             publish(fs, backup, "next")?;
         } else {
             fs.sync_published(backup).map_err(|source| {
                 file_error("confirm committed mail file", backup.path(), source)
             })?;
+        }
+    }
+    if journal.next_sieve.is_some() {
+        let config = journal.backup(DOVECOT)?;
+        if is_staged(fs, config.path(), "next")? {
+            publish(fs, config, "next")?;
+        } else {
+            fs.sync_published(config).map_err(|source| {
+                file_error("confirm committed Dovecot config", config.path(), source)
+            })?;
+        }
+        if let Some(runner) = runner {
+            let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+            reload_dovecot(runner, deadline).await?;
+            wait_for_lmtp(runner, deadline).await?;
         }
     }
     if journal.routes_changed
@@ -214,9 +279,99 @@ fn retire_routes(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
     Ok(())
 }
 
+fn valid_sieve_generation(name: &str) -> bool {
+    name.strip_prefix("generation-").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+fn retire_sieve(fs: &FsRoot, journal: &MailJournal) -> io::Result<()> {
+    let Some(next) = &journal.next_sieve else {
+        return Ok(());
+    };
+    let active = fs.read_trusted_symlink(Path::new(SIEVE_CURRENT))?;
+    let remove = if journal.phase == MailPhase::Committed {
+        let directory = fs.trusted_directory(Path::new(SIEVE_DIR))?;
+        for entry in std::fs::read_dir(crate::fs_root::directory_path(&directory))? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(valid_sieve_generation)
+                && active.as_deref() != Some(Path::new(&entry.file_name()))
+            {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        directory.sync_all()?;
+        return Ok(());
+    } else {
+        next
+    };
+    if active.as_deref() == Some(Path::new(remove)) {
+        return Err(io::Error::other("uncommitted Sieve generation is active"));
+    }
+    let directory = fs.trusted_directory(Path::new(SIEVE_DIR))?;
+    match std::fs::remove_dir_all(crate::fs_root::directory_path(&directory).join(remove)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result.and_then(|()| directory.sync_all()),
+    }
+}
+
+fn stage_sieve(
+    fs: &FsRoot,
+    generation: &str,
+    scripts: &SieveScripts,
+    deadline: Instant,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let root = Path::new(SIEVE_DIR).join(generation);
+    fs.ensure_public_directory(&root)
+        .map_err(|source| file_error("create Sieve generation", &root, source))?;
+    // Pigeonhole records the source's absolute path in its binary. The
+    // selected include points at the same immutable path used by sievec.
+    let location = root.join("location.conf");
+    let config = scripts
+        .location
+        .replace(SIEVE_CURRENT, &root.to_string_lossy());
+    fs.write_atomic(&location, config.as_bytes(), 0o644, scripts.owner)
+        .map_err(|source| file_error("stage Sieve location", &location, source))?;
+    let mut sources = Vec::new();
+    for (address, script) in &scripts.entries {
+        check_deadline(deadline)?;
+        let (local, domain) = address
+            .split_once('@')
+            .ok_or(ConfigError::MissingCommand("Sieve mailbox identity"))?;
+        let directory = root.join(domain);
+        fs.ensure_public_directory(&directory)
+            .map_err(|source| file_error("create Sieve directory", &directory, source))?;
+        let path = directory.join(format!("{local}.sieve"));
+        fs.write_atomic(&path, script.as_bytes(), 0o640, scripts.owner)
+            .map_err(|source| file_error("stage Sieve source", &path, source))?;
+        sources.push(path);
+    }
+    Ok(sources)
+}
+
 fn cleanup(fs: &FsRoot, journal: &MailJournal) -> Result<(), ConfigError> {
+    retire_sieve(fs, journal).map_err(|source| {
+        file_error(
+            "retire inactive Sieve generation",
+            Path::new(SIEVE_DIR),
+            source,
+        )
+    })?;
     for backup in &journal.backups {
-        for kind in ["next", "gate", "union", "bootstrap", "validation"] {
+        for kind in [
+            "next",
+            "gate",
+            "union",
+            "bootstrap",
+            "validation",
+            "delivery-paused",
+        ] {
             if is_staged(fs, backup.path(), kind)? {
                 let path = staged(backup.path(), kind);
                 fs.remove_file(&path)
@@ -249,7 +404,10 @@ pub async fn recover_mail_on_start(fs: &FsRoot) -> Result<(), ConfigError> {
         return Ok(());
     }
     let journal = MailJournal::load(fs)?;
-    if journal.boot_id == rebuild_php::boot_id(fs)? && journal.phase == MailPhase::Publishing {
+    if journal.boot_id == rebuild_php::boot_id(fs)?
+        && (journal.phase == MailPhase::Publishing
+            || journal.phase == MailPhase::Committed && journal.next_sieve.is_some())
+    {
         return Err(ConfigError::ServiceRecoveryPending(JOURNAL.into()));
     }
     recover(fs, None, journal, false).await
@@ -279,12 +437,17 @@ async fn recover(
     retain_after_restore: bool,
 ) -> Result<(), ConfigError> {
     match journal.phase {
-        MailPhase::Committed => return finish_committed(fs, &journal),
+        MailPhase::Committed => return finish_committed(fs, runner, &journal).await,
         MailPhase::Staging | MailPhase::Restored => return cleanup(fs, &journal),
         MailPhase::Publishing => (),
     }
     let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
     let routes = async {
+        if journal.next_sieve.is_some()
+            && let Some(runner) = runner
+        {
+            pause_delivery(runner, deadline).await?;
+        }
         // Restore removed user records before restoring their routes. Keep
         // newly added records until Postfix confirms the old routes.
         if journal.users_removed {
@@ -308,20 +471,27 @@ async fn recover(
             reload_postfix(runner, deadline).await?;
             verify_routes(fs, runner, deadline).await?;
         }
+        // Keep candidate filters in place until Postfix is back on the old
+        // routes. LMTP stays paused through both reversals.
+        restore_files(fs, &journal, |path| path == Path::new(SIEVE_CURRENT))?;
         Ok::<_, ConfigError>(())
     }
     .await;
     // Do not let a route or reload failure skip restoring the committed
     // password file or leave revocation unattempted.
     let files = restore_files(fs, &journal, |path| {
-        path == Path::new(PASSWD) || routes.is_ok() && path != Path::new(POSTFIX)
+        path == Path::new(PASSWD)
+            || routes.is_ok() && !matches!(path.to_str(), Some(POSTFIX | SIEVE_CURRENT))
     });
     let mut failures = Vec::new();
     if let Some(runner) = runner {
         if files.is_ok() && routes.is_ok() && journal.accounts_changed {
             failures.extend(reload_spam_accounts(fs, runner, deadline).await.err());
         }
-        if files.is_ok() && journal.dovecot_changed {
+        if files.is_ok()
+            && routes.is_ok()
+            && (journal.dovecot_changed || journal.next_sieve.is_some())
+        {
             let result = async {
                 reload_dovecot(runner, deadline).await?;
                 verify_users(fs, runner, deadline).await
@@ -438,6 +608,50 @@ async fn reload_dovecot(runner: &dyn CommandRunner, deadline: Instant) -> Result
     Ok(())
 }
 
+async fn lmtp_status(runner: &dyn CommandRunner, deadline: Instant) -> Result<String, ConfigError> {
+    let command = Command::new(DOVEADM, SERVICE_TIMEOUT)
+        .args(["service", "status", "lmtp"])
+        .clear_environment();
+    let output = run_before_deadline(runner, &command, "inspect Dovecot LMTP", deadline).await?;
+    String::from_utf8(output.stdout).map_err(|_| ConfigError::DovecotUsersUnconfirmed)
+}
+
+async fn pause_delivery(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
+    let status = lmtp_status(runner, deadline).await?;
+    if status.trim().is_empty() {
+        return Ok(()); // LMTP is disabled in the running generation.
+    }
+    let command = Command::new(DOVEADM, SERVICE_TIMEOUT)
+        .args(["service", "stop", "lmtp"])
+        .clear_environment();
+    if !status.lines().any(|line| line.trim() == "doveadm_stop: y") {
+        run_before_deadline(runner, &command, "pause Dovecot LMTP", deadline).await?;
+    }
+    loop {
+        let status = lmtp_status(runner, deadline).await?;
+        if status.lines().any(|line| line.trim() == "doveadm_stop: y")
+            && status.lines().any(|line| line.trim() == "process_count: 0")
+        {
+            return Ok(());
+        }
+        check_deadline(deadline)?;
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_lmtp(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
+    loop {
+        let status = lmtp_status(runner, deadline).await?;
+        if status.lines().any(|line| line.trim() == "doveadm_stop: n")
+            && status.lines().any(|line| line.trim() == "listening: y")
+        {
+            return Ok(());
+        }
+        check_deadline(deadline)?;
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn reload_postfix(runner: &dyn CommandRunner, deadline: Instant) -> Result<(), ConfigError> {
     let command = Command::new("/usr/sbin/postfix", SERVICE_TIMEOUT)
         .args(["reload"])
@@ -535,6 +749,7 @@ impl ConfigTxn {
     pub(crate) async fn apply_mail_locked(
         self,
         _guard: &ConfigGuard,
+        sieve: SieveScripts,
         runner: &dyn CommandRunner,
         postfix_unit: &str,
         deadline: Instant,
@@ -640,6 +855,24 @@ impl ConfigTxn {
                     .map_err(|source| file_error("plan mail backup", &file.path, source))?,
             );
         }
+        let mut id = [0; 16];
+        SystemRandom::new().fill(&mut id).map_err(|_| {
+            journal_error(
+                Path::new(JOURNAL),
+                io::Error::other("could not name Sieve generation"),
+            )
+        })?;
+        let generation = format!("generation-{}", data_encoding::HEXLOWER.encode(&id));
+        backups.push(
+            fs.plan_symlink_backup(Path::new(SIEVE_CURRENT))
+                .map_err(|source| {
+                    file_error(
+                        "back up Sieve generation link",
+                        Path::new(SIEVE_CURRENT),
+                        source,
+                    )
+                })?,
+        );
         let mut journal = MailJournal {
             boot_id: rebuild_php::boot_id(fs)?,
             phase: MailPhase::Staging,
@@ -657,6 +890,13 @@ impl ConfigTxn {
             next_routes,
             users_removed,
             users_added,
+            sieve_removals: self
+                .files
+                .iter()
+                .filter(|file| is_sieve(&file.path) && file.content.is_none())
+                .map(|file| file.path.clone())
+                .collect(),
+            next_sieve: Some(generation.clone()),
         };
         journal.store(fs)?;
         let result = async {
@@ -676,25 +916,51 @@ impl ConfigTxn {
             ));
             write_candidate(fs, file(PASSWD)?, "bootstrap", bootstrap.as_bytes())?;
             write_candidate(fs, file(USERDB)?, "union", union.as_bytes())?;
-            validate_candidates(fs, runner, &journal.next_routes, deadline).await?;
-            for file in self.files.iter().filter(|file| {
-                file.path.starts_with("/etc/dovecot/lpanel-sieve") && file.content.is_some()
-            }) {
+            let sources = stage_sieve(fs, &generation, &sieve, deadline)?;
+            validate_candidates(fs, runner, &journal.next_routes, &generation, deadline).await?;
+            for source in sources {
+                let binary = source.with_extension("svbin");
                 let command = Command::new("/usr/bin/sievec", SERVICE_TIMEOUT)
                     .args([
                         "-c".into(),
                         staged(Path::new(DOVECOT), "validation").into_os_string(),
-                        "-d".into(),
-                        staged(&file.path, "next").into_os_string(),
-                        "-".into(),
+                        source.into_os_string(),
+                        binary.clone().into_os_string(),
                     ])
                     .clear_environment();
-                run_before_deadline(runner, &command, "validate mailbox Sieve", deadline).await?;
+                run_before_deadline(runner, &command, "compile staged mailbox Sieve", deadline)
+                    .await?;
+                let bytes = read_config(fs, &binary)?;
+                if bytes.is_empty() {
+                    return Err(file_error(
+                        "read compiled Sieve",
+                        &binary,
+                        io::Error::other("missing Sieve binary"),
+                    ));
+                }
+                fs.write_atomic(&binary, &bytes, 0o640, sieve.owner)
+                    .map_err(|source| file_error("sync compiled Sieve", &binary, source))?;
             }
+            let paused = disable_lmtp(
+                std::str::from_utf8(&next(DOVECOT)?)
+                    .map_err(|_| ConfigError::DovecotUsersUnconfirmed)?,
+            );
+            write_candidate(fs, file(DOVECOT)?, "delivery-paused", paused.as_bytes())?;
+            let preview = disable_lmtp(&read_probe_file(
+                fs,
+                staged(Path::new(DOVECOT), "validation"),
+            )?);
+            write_candidate(fs, file(DOVECOT)?, "validation", preview.as_bytes())?;
+            validate_dovecot(runner, &staged(Path::new(DOVECOT), "validation"), deadline).await?;
 
             check_deadline(deadline)?;
             journal.phase = MailPhase::Publishing;
             journal.store(fs)?;
+            // Stop and drain existing LMTP workers before moving the link.
+            // Use a listener-free configuration for any Dovecot reload
+            // needed while verifying the mailbox and credential changes.
+            pause_delivery(runner, deadline).await?;
+            publish(fs, journal.backup(DOVECOT)?, "delivery-paused")?;
             // With mixed edits publish the union first. Pure removals retain
             // the original users until Postfix confirms the new routing tables.
             if !fs.path_exists(Path::new(PASSWD)).map_err(|source| {
@@ -711,21 +977,7 @@ impl ConfigTxn {
                     publish(fs, journal.backup(USERDB)?, "next")?;
                 }
             }
-            if changed.contains(Path::new(DOVECOT)) {
-                publish(fs, journal.backup(DOVECOT)?, "next")?;
-            }
-            for backup in journal
-                .backups
-                .iter()
-                .filter(|file| file.path().starts_with("/etc/dovecot/lpanel-sieve"))
-            {
-                if is_staged(fs, backup.path(), "next")? {
-                    publish(fs, backup, "next")?;
-                }
-            }
-            if changed.contains(Path::new(DOVECOT)) || prepare_users {
-                reload_dovecot(runner, deadline).await?;
-            }
+            reload_dovecot(runner, deadline).await?;
             if prepare_users || changed.contains(Path::new(PASSWD)) && !users_removed {
                 verify_users(fs, runner, deadline).await?;
             }
@@ -733,6 +985,10 @@ impl ConfigTxn {
                 publish(fs, journal.backup(SPAM_ACCOUNTS)?, "next")?;
                 reload_spam_accounts(fs, runner, deadline).await?;
             }
+            fs.write_backed_up_symlink(journal.backup(SIEVE_CURRENT)?, Path::new(&generation))
+                .map_err(|source| {
+                    file_error("publish Sieve generation", Path::new(SIEVE_CURRENT), source)
+                })?;
             if journal.routes_changed {
                 // Postfix workers already using the old config keep its
                 // complete map generation. Switch all three routes at once.
@@ -759,27 +1015,13 @@ impl ConfigTxn {
                 reload_dovecot(runner, deadline).await?;
                 verify_users(fs, runner, deadline).await?;
             }
-            for backup in journal
-                .backups
-                .iter()
-                .filter(|file| file.path().starts_with("/etc/dovecot/lpanel-sieve"))
-            {
-                if file(backup.path().to_str().unwrap_or_default())?
-                    .content
-                    .is_none()
-                {
-                    fs.remove_backed_up(backup).map_err(|source| {
-                        file_error("remove Sieve script", backup.path(), source)
-                    })?;
-                }
-            }
             verify_auth_gate(runner, &journal.revoke, deadline).await?;
             kick(runner, &journal.revoke, deadline).await?;
             check_deadline(deadline)?;
             journal.phase = MailPhase::Committed;
             if let Err(error) = journal.store(fs) {
-                // No candidate credential has been read by a daemon. Restore
-                // the pre-commit decision before performing any rollback.
+                // LMTP is still paused and candidate credentials are gated.
+                // Restore the pre-commit decision before rolling back.
                 journal.phase = MailPhase::Publishing;
                 if let Err(rearm) = journal.store(fs) {
                     journal.phase = MailPhase::Committed;
@@ -787,7 +1029,7 @@ impl ConfigTxn {
                 }
                 return Err(error);
             }
-            finish_committed(fs, &journal)
+            finish_committed(fs, Some(runner), &journal).await
         }
         .await;
         if let Err(cause) = result {
@@ -821,9 +1063,11 @@ async fn validate_candidates(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     routes: &[String; 3],
+    generation: &str,
     deadline: Instant,
 ) -> Result<(), ConfigError> {
-    let config = read_probe_file(fs, staged(Path::new(DOVECOT), "next"))?;
+    let config = read_probe_file(fs, staged(Path::new(DOVECOT), "next"))?
+        .replace(SIEVE_CURRENT, &format!("{SIEVE_DIR}/{generation}"));
     let validation = staged(Path::new(DOVECOT), "validation");
     // Point doveconf at the staged files explicitly. Keep the managed
     // configuration and live daemons from seeing the candidate paths.
@@ -840,14 +1084,7 @@ async fn validate_candidates(
         },
     )
     .map_err(|source| file_error("stage Dovecot validation config", &validation, source))?;
-    let command = Command::new("/usr/bin/doveconf", SERVICE_TIMEOUT)
-        .args([
-            OsString::from("-c"),
-            validation.into_os_string(),
-            OsString::from("-n"),
-        ])
-        .clear_environment();
-    run_before_deadline(runner, &command, "validate staged Dovecot config", deadline).await?;
+    validate_dovecot(runner, &validation, deadline).await?;
     for route in routes {
         verify_mail_map(
             fs,
@@ -858,5 +1095,34 @@ async fn validate_candidates(
         )
         .await?;
     }
+    Ok(())
+}
+
+fn disable_lmtp(config: &str) -> String {
+    config
+        .split_inclusive('\n')
+        .filter(|line| {
+            !(line.trim_start().starts_with("!include ")
+                && line.trim_end().ends_with("/location.conf"))
+        })
+        .map(|line| {
+            if line == "protocols = imap pop3 lmtp\n" {
+                "protocols = imap pop3\n"
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+async fn validate_dovecot(
+    runner: &dyn CommandRunner,
+    config: &Path,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let command = Command::new("/usr/bin/doveconf", SERVICE_TIMEOUT)
+        .args(["-c".into(), config.as_os_str().to_owned(), "-n".into()])
+        .clear_environment();
+    run_before_deadline(runner, &command, "validate staged Dovecot config", deadline).await?;
     Ok(())
 }

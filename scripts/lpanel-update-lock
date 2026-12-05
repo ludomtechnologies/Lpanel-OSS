@@ -3,6 +3,8 @@
 
 AGENT_STATE=/var/lib/lpanel-agent
 NGINX_RENDER_JOURNAL="$AGENT_STATE/transactions/system-nginx.restart"
+POSTFIX_QUEUE_BACKUP="$AGENT_STATE/transactions/system-postfix.restart"
+POSTFIX_QUEUE_CANDIDATE="$AGENT_STATE/transactions/system-postfix.candidate"
 
 FIREWALL_ROLLBACK_JOURNAL="$AGENT_STATE/firewall-activation"
 PANEL_FIREWALL_UNIT=lpanel-panel-firewall.service
@@ -151,6 +153,14 @@ lock_panel_config() {
       if [[ "$entry" == "$NGINX_RENDER_JOURNAL" ]]; then
         [[ "$recover" == system-nginx ]] && continue
         echo "recover the interrupted nginx render with lpanel-system recover-nginx" >&2
+      elif [[ "$entry" == "$POSTFIX_QUEUE_BACKUP" ]]; then
+        [[ "$recover" == system-postfix ]] && continue
+        local tool
+        if tool="$(readlink -- "$POSTFIX_QUEUE_CANDIDATE")"; then
+          printf 'Recover the interrupted Postfix configuration with %q update-postfix-queue\n' "$tool" >&2
+        else
+          echo "recover the interrupted Postfix configuration with the candidate release's lpanel-system update-postfix-queue" >&2
+        fi
       fi
       echo "configuration recovery is pending: $entry" >&2
       return 1
