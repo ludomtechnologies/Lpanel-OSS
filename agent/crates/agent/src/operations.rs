@@ -106,6 +106,7 @@ pub(crate) struct Operations {
     pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) resource_usage_admission: Arc<crate::resource_usage::ReportAdmission>,
     service_operations: Arc<Mutex<HashMap<String, ServiceOperation>>>,
+    pub(crate) disk_usage: Arc<crate::files::usage::Cache>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -139,6 +140,12 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
     }),
     ("traffic.report", |ops, params, deadline| {
         Box::pin(crate::traffic::report(ops, params, deadline))
+    }),
+    ("account.disk_usage", |ops, params, deadline| {
+        Box::pin(crate::files::usage::measure(ops, params, deadline))
+    }),
+    ("system.login_events", |ops, params, deadline| {
+        Box::pin(crate::login_events::read(ops, params, deadline))
     }),
     ("system.rebuild", |ops, params, deadline| {
         Box::pin(rebuild::dispatch(ops, params, deadline))
@@ -689,6 +696,7 @@ impl Operations {
             guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             resource_usage_admission: Arc::default(),
             service_operations: Arc::default(),
+            disk_usage: Arc::default(),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

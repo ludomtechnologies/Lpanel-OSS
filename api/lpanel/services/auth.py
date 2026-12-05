@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from ipaddress import IPv6Address, ip_address, ip_network
 from secrets import token_urlsafe
 from threading import BoundedSemaphore, Condition
 from typing import Literal
@@ -19,8 +18,9 @@ from sqlalchemy.orm import Session
 
 from lpanel.config import Settings
 from lpanel.db import write_transaction
-from lpanel.models import AuthAttempt, EmailToken, OutboxEmail, User
+from lpanel.models import AuthAttempt, EmailToken, LoginEvent, OutboxEmail, User
 from lpanel.models import Session as LoginSession
+from lpanel.services import login_history
 from lpanel.services.audit import audit
 
 Role = Literal["admin", "client"]
@@ -29,6 +29,7 @@ SESSION_LIFETIME = timedelta(hours=12)
 EMAIL_TOKEN_LIFETIME = timedelta(hours=1)
 RATE_WINDOW = timedelta(minutes=15)
 ATTEMPT_LIMIT = 5
+THROTTLE_LOG_BUSY_TIMEOUT_MS = 100
 MIN_NEW_PASSWORD_LENGTH = 12
 MAX_NEW_PASSWORD_LENGTH = 128
 CREDENTIAL_CLEANUP_INTERVAL = 60
@@ -37,6 +38,7 @@ LOGIN_HASH_WAIT = 0.25
 LOGIN_WORKER_LIMIT = 8
 PRIORITY_LOGIN_WORKER_LIMIT = 2
 logger = logging.getLogger(__name__)
+ip_bucket = login_history.ip_bucket
 password_hasher = PasswordHasher(type=Type.ID)
 # Bound submissions before handing work to the executor's unbounded queue.
 _login_capacity = BoundedSemaphore(LOGIN_WORKER_LIMIT)
@@ -59,7 +61,8 @@ DUMMY_HASH = (
 
 
 class RateLimited(Exception):
-    pass
+    def __init__(self, scope: str = "") -> None:
+        self.scope = scope
 
 
 class PasswordHashBusy(Exception):
@@ -75,18 +78,6 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def ip_bucket(ip: str) -> str:
-    try:
-        address = ip_address(ip)
-    except ValueError:
-        return ip
-    if isinstance(address, IPv6Address):
-        if address.ipv4_mapped is not None:
-            return str(address.ipv4_mapped)
-        return str(ip_network((address, 64), strict=False))
-    return str(address)
-
-
 def _check_buckets(db: Session, buckets: list[tuple[str, str]], now: datetime) -> None:
     for scope, subject in buckets:
         recent = (
@@ -100,7 +91,7 @@ def _check_buckets(db: Session, buckets: list[tuple[str, str]], now: datetime) -
             .limit(1)
         )
         if db.scalar(recent) is not None:
-            raise RateLimited
+            raise RateLimited(scope)
 
 
 def expired_attempts(now: datetime) -> Select[tuple[int]]:
@@ -258,6 +249,62 @@ def record_auth_action(db: Session, action: str, user_id: int, ip: str) -> None:
     audit(db, action, f"user:{user_id}", user_id=user_id, ip=ip)
 
 
+def record_login_result(
+    db: Session,
+    user: User | None,
+    ip: str,
+    *,
+    success: bool,
+) -> None:
+    now = utcnow()
+    login_history.record(
+        db,
+        LoginEvent(
+            user_id=user.id if user else None,
+            principal=(user.email or user.username) if user else None,
+            source="panel",
+            external=False,
+            occurred_at=now,
+            ip=None if ip == "unknown" else ip,
+            success=success,
+            two_factor_used=False,
+        ),
+        now,
+    )
+
+
+def _record_login_throttle(
+    db: Session, role: Role, ip: str, normalized_ip: str, scope: Literal["ip", "pair"]
+) -> None:
+    try:
+        with write_transaction(db, busy_timeout_ms=THROTTLE_LOG_BUSY_TIMEOUT_MS):
+            now = utcnow()
+            sampled = login_history.record(
+                db,
+                LoginEvent(
+                    source="panel",
+                    external=False,
+                    occurred_at=now,
+                    ip=None if ip == "unknown" else ip,
+                    success=False,
+                    two_factor_used=False,
+                    throttle_bucket=f"{role}:{normalized_ip}",
+                    throttle_scope=scope,
+                ),
+                now,
+            )
+            if sampled:
+                audit(
+                    db,
+                    "auth.login_throttled",
+                    f"auth:{role}",
+                    ip=ip,
+                    details={"scope": scope},
+                )
+    except SQLAlchemyError:
+        logger.warning("Could not record a throttled login attempt.")
+
+
 def update_client_name(db: Session, user_id: int, name: str, ip: str) -> User | None:
     with write_transaction(db):
         user = db.get(User, user_id, populate_existing=True)
@@ -394,34 +441,51 @@ def _login(
             (f"{role}:login:pair:{digest}", normalized_ip),
         ], (f"{role}:login:identity", digest)
 
-    with db.begin():
-        ip_buckets, _ = buckets(db.scalar(lookup))
-        _check_buckets(db, ip_buckets, utcnow())
-    with password_hash_slot(wait=LOGIN_HASH_WAIT, priority=priority):
-        with write_transaction(db):
-            user = db.scalar(lookup.execution_options(populate_existing=True))
-            ip_buckets, identity_bucket = buckets(user)
-            _charge_attempt(db, "login", role, ip, ip_buckets, utcnow())
+    try:
+        with db.begin():
+            ip_buckets, _ = buckets(db.scalar(lookup))
+            _check_buckets(db, ip_buckets, utcnow())
+        with password_hash_slot(wait=LOGIN_HASH_WAIT, priority=priority):
+            with write_transaction(db):
+                user = db.scalar(lookup.execution_options(populate_existing=True))
+                ip_buckets, identity_bucket = buckets(user)
+                _charge_attempt(db, "login", role, ip, ip_buckets, utcnow())
 
-        eligible = (
-            user is not None
-            and user.status == "active"
-            and (role == "admin" or user.email_verified_at is not None)
+            eligible = (
+                user is not None
+                and user.status == "active"
+                and (role == "admin" or user.email_verified_at is not None)
+            )
+            stored_hash = (
+                user.password_hash if user is not None and eligible else DUMMY_HASH
+            )
+            try:
+                password_hasher.verify(stored_hash, password)
+            except (VerificationError, InvalidHashError):
+                eligible = False
+    except RateLimited as error:
+        scope: Literal["ip", "pair"] = (
+            "ip" if error.scope == f"{role}:login:ip" else "pair"
         )
-        stored_hash = (
-            user.password_hash if user is not None and eligible else DUMMY_HASH
-        )
-        try:
-            password_hasher.verify(stored_hash, password)
-        except (VerificationError, InvalidHashError):
-            eligible = False
+        _record_login_throttle(db, role, ip, normalized_ip, scope)
+        raise
     if user is None or not eligible:
+        limited = False
+        observed_hash = user.password_hash if user else None
         with write_transaction(db):
-            current_hash = db.scalar(lookup.with_only_columns(User.password_hash))
-            if current_hash == (user.password_hash if user else None):
+            current = db.scalar(lookup.execution_options(populate_existing=True))
+            if (current.password_hash if current else None) == observed_hash:
                 now = utcnow()
-                _check_buckets(db, [identity_bucket], now)
-                _record_attempt(db, [identity_bucket], now)
+                try:
+                    _check_buckets(db, [identity_bucket], now)
+                except RateLimited:
+                    limited = True
+                else:
+                    _record_attempt(db, [identity_bucket], now)
+            rejected = current if current and user and current.id == user.id else None
+            record_login_result(db, rejected, ip, success=False)
+        if limited:
+            raise RateLimited
         return None
 
     # Recheck under the write lock in case a reset or disable raced verification.
@@ -434,6 +498,12 @@ def _login(
             or current.role != role
             or (role == "client" and current.email_verified_at is None)
         ):
+            record_login_result(
+                db,
+                current if current and current.role == role else None,
+                ip,
+                success=False,
+            )
             return None
         if priority and previous_token:
             db.execute(
@@ -453,6 +523,7 @@ def _login(
             )
         )
         record_auth_action(db, "auth.login", current.id, ip)
+        record_login_result(db, current, ip, success=True)
     return current, session_token, csrf_token
 
 

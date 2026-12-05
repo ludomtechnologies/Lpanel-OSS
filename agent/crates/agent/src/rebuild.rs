@@ -30,8 +30,8 @@ use crate::{
     },
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_directory, pool_path, render_php_pool,
-        render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SiteAttachments, pool_directory, pool_path,
+        render_php_pool, render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
     },
 };
 
@@ -221,6 +221,7 @@ struct HostedSite {
     user: String,
     domain: String,
     aliases: Vec<String>,
+    pointers: Vec<String>,
     rules: Option<hosting_tools::Rules>,
 }
 
@@ -237,7 +238,10 @@ impl DesiredFile {
                     fs,
                     &site.user,
                     &site.domain,
-                    &site.aliases,
+                    SiteAttachments {
+                        aliases: &site.aliases,
+                        pointers: &site.pointers,
+                    },
                     *suspended,
                     site.rules.as_ref(),
                 )?;
@@ -301,10 +305,15 @@ fn index_desired<'a>(
             )
         })?;
         let (domain, aliases) = domains.site_names(&site.domain, &site.aliases)?;
+        let pointers = site
+            .pointers
+            .iter()
+            .map(|name| domains.validate(name))
+            .collect::<Result<Vec<_>, _>>()?;
         if checked_php.insert(site.php.as_str()) {
             validate::php_version_at(&site.php, &php_root)?;
         }
-        for name in std::iter::once(&domain).chain(&aliases) {
+        for name in std::iter::once(&domain).chain(&aliases).chain(&pointers) {
             if !desired.names.insert(name.clone()) {
                 return Err(ResponseError::new(
                     ErrorCode::Validation,
@@ -350,6 +359,7 @@ fn index_desired<'a>(
             rules,
             domain,
             aliases,
+            pointers,
         });
         if stage_rules {
             desired.rules.push(hosted.clone());

@@ -6,6 +6,7 @@ export const clientRoutes = [
   { path: '/traffic', name: 'traffic', meta: { label: 'Traffic reports' }, component: () => import('../shared/views/TrafficView.vue') },
   { path: '/resource-usage', name: 'resource-usage', meta: { label: 'Resource usage' }, component: () => import('./views/ResourceUsageView.vue') },
   { path: '/files', name: 'files', meta: { label: 'Files' }, component: () => import('../shared/components/FileManager.vue') },
+  { path: '/disk-usage', name: 'disk-usage', meta: { label: 'Disk usage' }, component: () => import('../shared/views/DiskUsageView.vue') },
   { path: '/dns', name: 'dns', meta: { label: 'DNS' }, component: () => import('../shared/views/DnsView.vue') },
   { path: '/apps', name: 'apps', meta: { label: 'Installed apps' }, component: () => import('./views/AppsView.vue') },
   { path: '/databases', name: 'databases', meta: { label: 'Databases' }, component: () => import('./views/DatabasesView.vue') },
@@ -19,6 +20,7 @@ export const clientRoutes = [
   { path: '/git', name: 'git', meta: { label: 'Git repositories' }, component: () => import('./views/GitRepositoriesView.vue') },
   { path: '/backups', name: 'backups', meta: { label: 'Backups' }, component: () => import('./views/BackupsView.vue') },
   { path: '/profile', name: 'profile', meta: { label: 'Profile' }, component: () => import('./views/ProfileView.vue') },
+  { path: '/login-logs', name: 'login-logs', meta: { label: 'Login logs' }, component: () => import('../shared/views/LoginLogsView.vue') },
   { path: '/upgrade', name: 'upgrade', meta: { label: 'Upgrade plan' }, component: () => import('./views/UpgradeView.vue') },
 ] as const satisfies readonly RouteRecordRaw[]
 

@@ -49,6 +49,7 @@ mod archive;
 mod tests;
 mod tree;
 pub(crate) use tree::{copy_wordpress, fingerprint_wordpress};
+pub(crate) mod usage;
 
 static MANAGE_WORKERS: Semaphore = Semaphore::const_new(4);
 static UPLOADS: Semaphore = Semaphore::const_new(4);
@@ -60,6 +61,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 enum Work {
     Request(Action),
     Cleanup(tree::PendingDelete),
+    Usage,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -350,7 +352,12 @@ fn worker_request(
     input: &mut impl Read,
 ) -> Result<WorkResult, ResponseError> {
     let Some(scope) = webdav else {
-        confine([(home, ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
+        let access = if matches!(work, Work::Usage) {
+            ACCOUNT_FILE_READ
+        } else {
+            ACCOUNT_FILE_ACCESS
+        };
+        confine([(home, access)]).map_err(internal)?;
         return execute_work(home, work, input);
     };
     if let Work::Request(action) = &work {
@@ -358,7 +365,12 @@ fn worker_request(
     }
     let name = format!(".lpanel-webdav-{}", scope.name);
     if matches!(work, Work::Request(Action::DavProvision)) {
-        confine([(home, ACCOUNT_FILE_ACCESS)]).map_err(internal)?;
+        let access = if matches!(work, Work::Usage) {
+            ACCOUNT_FILE_READ
+        } else {
+            ACCOUNT_FILE_ACCESS
+        };
+        confine([(home, access)]).map_err(internal)?;
         tree::provision_webdav(home, OsStr::new(&name)).map_err(io_error)?;
         return Ok(WorkResult {
             value: json!({}),
@@ -414,6 +426,10 @@ fn execute_work(
                 cleanup: None,
             })
         }
+        Work::Usage => Ok(WorkResult {
+            value: serde_json::to_value(usage::scan(home).map_err(io_error)?).map_err(internal)?,
+            cleanup: None,
+        }),
     }
 }
 

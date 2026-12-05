@@ -126,7 +126,7 @@ cp "$ROOT/packaging/systemd/panel/lpanel-panel-firewall.service" "$new/packaging
 cp "$ROOT/packaging/systemd/panel/lpanel-phpmyadmin-exchange.socket" "$new/packaging/systemd/panel/"
 sed -i '/^Requires=lpanel-phpmyadmin-exchange.socket$/d; /^Sockets=lpanel-phpmyadmin-exchange.socket$/d' \
   "$old/packaging/systemd/panel/lpanel-api.service"
-cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1} "$new/packaging/"
+cp "$ROOT/packaging/"{hosted-suspension-format-v1,laravel-queue-unit-v1,hosted-runtime-unit-v1,hosted-domain-pointers-v1} "$new/packaging/"
 ln -s "$old" "$prefix/current"
 cp "$old/packaging/systemd/panel/"*.service "$test_root/systemd/"
 touch "$test_root/active/"lpanel-{agent,api}.service "$test_root/enabled/lpanel-agent.service"
@@ -1015,6 +1015,9 @@ printf 'saved pool\n' >"$pools/lp-alice.off"
 assert_rollback_blocked 'cannot restore suspended PHP-FPM pools'
 [[ "$(cat "$pools/lp-alice.off")" == 'saved pool' ]]
 rm "$pools/lp-alice.off"
+printf '# lpanel-domain-pointers\n' >>"$sites/example.com.off"
+assert_rollback_blocked 'Remove parked domains in Sites before switching releases.'
+printf 'saved vhost\n' >"$sites/example.com.off"
 grep -Fqx 'map $server_name $lpanel_directory_auth_site { default ""; }' \
   "$test_root/etc/nginx/conf.d/lpanel-00-default.conf"
 grep -Fqx 'limit_req_zone $lpanel_directory_auth_site_key zone=lpanel_directory_auth_site_ceiling:2m rate=200r/s;' \

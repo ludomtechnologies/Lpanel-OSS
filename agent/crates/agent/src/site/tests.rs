@@ -320,6 +320,22 @@ impl Fixture {
         .await
     }
 
+    async fn set_domains(
+        &self,
+        aliases: &[&str],
+        pointers: &[&str],
+    ) -> Result<Value, ResponseError> {
+        crate::site::ssl::set_aliases_with_env(
+            &self.ops,
+            json!({"user":"alice", "domain":"example.com", "aliases":aliases,"pointers":pointers})
+                .as_object()
+                .unwrap(),
+            Instant::now() + crate::REQUEST_TIMEOUT,
+            original_system_domains,
+        )
+        .await
+    }
+
     fn assert_rolled_back(&self) {
         for path in [VHOST, POOL, SITE] {
             assert!(!self.path(path).exists(), "{path} remains after rollback");
@@ -2694,6 +2710,94 @@ async fn alias_replacement_reserves_other_sites_names_and_keeps_a_disabled_vhost
 }
 
 #[tokio::test]
+async fn parked_domains_reserve_names_and_render_separate_redirects() {
+    let fixture =
+        Fixture::with_outputs(successful_change().chain((0..2).flat_map(|_| shared_pool_change())));
+    fixture.create("example.com", &[]).await.unwrap();
+    let child = fixture.create("blog.example.com", &[]).await.unwrap();
+    let child_root = "/home/alice/web/blog.example.com/public_html";
+    assert_eq!(child["docroot"], child_root);
+    assert!(fixture.path(child_root).join("index.html").is_file());
+    let foreign = fixture.path("etc/nginx/lpanel/sites/foreign.test.off");
+    fs::write(
+        &foreign,
+        "# managed-by: lpanel\n# lpanel-account: bobby\nserver { server_name foreign.test; }\n",
+    )
+    .unwrap();
+    for name in ["foreign.test", "blog.foreign.test"] {
+        assert!(matches!(
+            fixture.set_domains(&[], &[name]).await.unwrap_err().code,
+            ErrorCode::Conflict
+        ));
+    }
+    fs::remove_file(foreign).unwrap();
+    for name in ["example.com", "parked.test; return 200"] {
+        assert!(matches!(
+            fixture.set_domains(&[], &[name]).await.unwrap_err().code,
+            ErrorCode::Validation
+        ));
+    }
+    assert_eq!(
+        fixture
+            .set_domains(&["alias.test"], &["PARKED.TEST"])
+            .await
+            .unwrap(),
+        json!({"aliases": ["alias.test"], "pointers": ["parked.test"]})
+    );
+    let config = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    let (site, pointer) = config.split_once(POINTERS_MARKER).unwrap();
+    assert!(site.contains("server_name example.com alias.test;"));
+    assert!(site.contains(&format!("root {DOCROOT};")));
+    assert!(pointer.contains("server_name parked.test;"));
+    assert!(pointer.contains("return 301 http://example.com$request_uri;"));
+    assert!(pointer.contains("location ^~ /.well-known/acme-challenge/"));
+    assert!(!pointer.contains("fastcgi_pass"));
+    assert!(matches!(
+        fixture.create("parked.test", &[]).await.unwrap_err().code,
+        ErrorCode::Conflict
+    ));
+
+    let observed = fixture
+        .site(
+            Action::Inspect,
+            json!({"user":"alice", "domain":"example.com"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed["site"]["aliases"], json!(["alias.test"]));
+    assert_eq!(observed["site"]["pointers"], json!(["parked.test"]));
+    let suspended = render_vhost(
+        &fixture.ops.fs,
+        "alice",
+        "example.com",
+        SiteAttachments {
+            aliases: &["alias.test".into()],
+            pointers: &["parked.test".into()],
+        },
+        true,
+    )
+    .unwrap();
+    let (_, pointer) = suspended.contents.split_once(POINTERS_MARKER).unwrap();
+    assert!(pointer.contains("return 503"));
+    assert!(!pointer.contains("return 301"));
+
+    let state = json!({"dry_run": true, "accounts": [{"user":"alice", "suspended":false}],
+    "sites": [
+        {"user":"alice", "domain":"example.com", "php":"8.3", "aliases":["alias.test"], "pointers":["parked.test"]},
+        {"user":"alice", "domain":"blog.example.com", "php":"8.3"},
+    ]});
+    let preview = crate::rebuild::dispatch_with_env(
+        &fixture.ops,
+        state.as_object().unwrap(),
+        Instant::now() + crate::REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["change"], json!([]));
+}
+
+#[tokio::test]
 async fn alias_replacement_restores_the_previous_vhost_on_nginx_validation_failure() {
     let fixture = Fixture::with_outputs(successful_change().chain([0, 1, 0].map(output)));
     fixture
@@ -2701,7 +2805,10 @@ async fn alias_replacement_restores_the_previous_vhost_on_nginx_validation_failu
         .await
         .unwrap();
     let original = fs::read(fixture.path(VHOST)).unwrap();
-    let error = fixture.set_aliases(&["new.example.com"]).await.unwrap_err();
+    let error = fixture
+        .set_domains(&["new.example.com"], &["parked.test"])
+        .await
+        .unwrap_err();
     assert!(
         matches!(error.code, ErrorCode::ConfigTestFailed),
         "{error:?}"
@@ -2969,7 +3076,7 @@ async fn hosting_rules_commit_sha512_and_rebuild_from_the_database_snapshot() {
         fs,
         "alice",
         "example.com",
-        &["extra.example.com".into()],
+        SiteAttachments::aliases_only(&["extra.example.com".into()]),
         false,
     )
     .unwrap();
@@ -2989,7 +3096,7 @@ async fn hosting_rules_commit_sha512_and_rebuild_from_the_database_snapshot() {
         fs,
         "bob",
         "other.example.com",
-        &[],
+        SiteAttachments::aliases_only(&[]),
         false,
         Some(&hosting_tools::read(fs, "alice", "example.com").unwrap()),
     )
@@ -3247,7 +3354,7 @@ async fn renderer_omits_legacy_php_backup_error_pages() {
         &fixture.ops.fs,
         "alice",
         "example.com",
-        &[],
+        SiteAttachments::aliases_only(&[]),
         false,
         Some(&rules),
     )

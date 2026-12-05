@@ -710,7 +710,7 @@ impl Prepared<'_> {
         guard: &ConfigGuard,
         txn: &mut ConfigTxn,
         site: &SiteDocroot,
-        names: &[String],
+        attachments: templates::SiteAttachments<'_>,
         docroot: &str,
     ) -> Result<(), ResponseError> {
         require_unprotected_source(&install.ops.fs, &self.source.site)?;
@@ -732,14 +732,16 @@ impl Prepared<'_> {
         ops.fs
             .write_atomic(&marker, b"maintenance\n", 0o644, site::agent_owner())
             .map_err(fs_error)?;
-        let vhost = templates::render_wordpress_cutover_vhost(
+        let mut vhost = templates::render_wordpress_cutover_vhost(
             &ops.fs,
             site,
-            &names[1..],
+            attachments,
             docroot,
             &marker,
             (&worker_log, &install.pending.id),
         )?;
+        let traffic_id = site::traffic_identity(&ops.fs, &site.user, &site.domain)?;
+        crate::traffic::preserve_logging(&mut vhost.contents, &site.domain, traffic_id.as_deref())?;
         txn.stage(&worker_log, Vec::new(), 0o600, site::agent_owner())
             .map_err(fs_error)?;
         if let Some(live) = &self.live_root

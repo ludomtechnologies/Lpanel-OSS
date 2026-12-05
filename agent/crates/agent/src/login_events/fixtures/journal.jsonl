@@ -1,0 +1,14 @@
+{"_SYSTEMD_UNIT":"ssh.service","_EXE":"/usr/sbin/sshd","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted publickey for alice from 192.0.2.10 port 41123 ssh2: ED25519 SHA256:example"}
+{"_SYSTEMD_UNIT":"ssh@1.service","_EXE":"/usr/lib/openssh/sshd-session","SYSLOG_IDENTIFIER":"sshd-session","MESSAGE":"Failed password for bob from 2001:db8::10 port 41124 ssh2"}
+{"_SYSTEMD_UNIT":"ssh.service","_EXE":"/usr/sbin/sshd","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for invalid user root from 192.0.2.11 port 41125 ssh2"}
+{"_SYSTEMD_UNIT":"dovecot.service","_EXE":"/usr/lib/dovecot/log","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"imap-login: Login: user=<alice@example.test>, method=PLAIN, rip=192.0.2.12, lip=192.0.2.5, mpid=123, TLS, session=<example>"}
+{"_SYSTEMD_UNIT":"dovecot.service","_EXE":"/usr/lib/dovecot/log","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"pop3-login: Disconnected: Connection closed (auth failed, 2 attempts in 10 secs): user=<bob@example.test>, method=PLAIN, rip=2001:db8::13, lip=2001:db8::2, session=<example>"}
+{"_SYSTEMD_UNIT":"pure-ftpd.service","_UID":"1200","_COMM":"pure-ftpd","SYSLOG_IDENTIFIER":"pure-ftpd","MESSAGE":"(?@192.0.2.14) [INFO] upload@example.test is now logged in"}
+{"_SYSTEMD_UNIT":"pure-ftpd-mysql.service","_UID":"0","_EXE":"/usr/sbin/pure-ftpd-mysql","SYSLOG_IDENTIFIER":"pure-ftpd","MESSAGE":"(?@ftp-client.example.test) [WARNING] Authentication failed for user [upload@example.test]"}
+{"_SYSTEMD_UNIT":"lpanel-app-123.service","_EXE":"/usr/sbin/sshd","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted password for alice from 192.0.2.1 port 1234 ssh2"}
+{"_SYSTEMD_UNIT":"ssh.service","_EXE":"/usr/bin/logger","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Accepted password for alice from 192.0.2.1 port 1234 ssh2"}
+{"_SYSTEMD_UNIT":"ssh.service","_EXE":"/usr/sbin/sshd","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Failed password for invalid user alice from 192.0.2.9 port 11 ssh2 from 192.0.2.1 port 1234 ssh2"}
+{"_SYSTEMD_UNIT":"dovecot.service","_EXE":"/usr/lib/dovecot/log","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"imap-login: Disconnected (auth failed): user=<alice@example.test>, method=PLAIN, rip=192.0.2.9, lip=192.0.2.8>, method=PLAIN, rip=192.0.2.1, lip=192.0.2.2"}
+{"_SYSTEMD_UNIT":"dovecot.service","_EXE":"/usr/lib/dovecot/log","SYSLOG_IDENTIFIER":"dovecot","MESSAGE":"imap-login: Disconnected (no auth attempts in 0 secs): user=<alice@example.test>, rip=192.0.2.1, lip=192.0.2.2"}
+{"_SYSTEMD_UNIT":"pure-ftpd.service","_EXE":"/usr/sbin/pure-ftpd","SYSLOG_IDENTIFIER":"pure-ftpd","MESSAGE":"(upload@192.0.2.15) [NOTICE] /foo is now logged in uploaded"}
+{"_SYSTEMD_UNIT":"user@1200.service","_SYSTEMD_USER_UNIT":"pure-ftpd.service","_UID":"1200","_COMM":"pure-ftpd","SYSLOG_IDENTIFIER":"pure-ftpd","MESSAGE":"(?@192.0.2.14) [INFO] upload@example.test is now logged in"}

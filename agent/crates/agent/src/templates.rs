@@ -18,6 +18,7 @@ use crate::{
 
 pub(crate) const MANAGED_MARKER: &[u8] = b"# managed-by: lpanel\n";
 pub(crate) const SUSPENDED_MARKER: &str = "# lpanel-suspended";
+pub(crate) const POINTERS_MARKER: &str = "\n# lpanel-domain-pointers\n";
 pub(crate) const POOL_MARKER: &[u8] = b"; managed-by: lpanel\n";
 pub(crate) const SITES_DIR: &str = "/etc/nginx/lpanel/sites";
 pub(crate) const TLS_CERT_FILE: &str = "fullchain.pem";
@@ -70,6 +71,25 @@ pub struct RenderedConfig {
     pub contents: String,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SiteAttachments<'a> {
+    pub aliases: &'a [String],
+    pub pointers: &'a [String],
+}
+
+impl<'a> SiteAttachments<'a> {
+    pub fn aliases_only(aliases: &'a [String]) -> Self {
+        Self {
+            aliases,
+            pointers: &[],
+        }
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'a String> + Clone {
+        self.aliases.iter().chain(self.pointers)
+    }
+}
+
 /// Validated data for a hosted vhost and its account's PHP-FPM pool.
 pub struct SiteTemplates<'a> {
     fs: &'a FsRoot,
@@ -112,7 +132,13 @@ impl<'a> SiteTemplates<'a> {
     }
 
     pub fn render_vhost(&self, suspended: bool) -> Result<RenderedConfig, ResponseError> {
-        render_vhost(self.fs, self.user, &self.domain, &self.aliases, suspended)
+        render_vhost(
+            self.fs,
+            self.user,
+            &self.domain,
+            SiteAttachments::aliases_only(&self.aliases),
+            suspended,
+        )
     }
 
     pub(crate) fn render_active_vhost(&self, root: &str) -> Result<RenderedConfig, ResponseError> {
@@ -120,7 +146,7 @@ impl<'a> SiteTemplates<'a> {
             self.fs,
             self.user,
             &self.domain,
-            &self.aliases,
+            SiteAttachments::aliases_only(&self.aliases),
             false,
             hosted_tls(self.fs, &self.domain)?,
             root,
@@ -145,14 +171,14 @@ pub(crate) fn render_vhost(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
 ) -> Result<RenderedConfig, ResponseError> {
     render_vhost_with_tls(
         fs,
         user,
         domain,
-        aliases,
+        attachments,
         suspended,
         hosted_tls(fs, domain)?,
     )
@@ -171,25 +197,25 @@ pub(crate) fn render_vhost_with_tls(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
     has_tls: bool,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
-    render_vhost_with_root(fs, user, domain, aliases, suspended, has_tls, &root)
+    render_vhost_with_root(fs, user, domain, attachments, suspended, has_tls, &root)
 }
 
 pub(crate) fn render_vhost_with_saved_rules(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
     rules: Option<&Rules>,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
     let tls = hosted_tls(fs, domain)?;
-    render_vhost_with_root_and_rules(user, domain, aliases, suspended, tls, &root, rules)
+    render_vhost_with_root_and_rules(user, domain, attachments, suspended, tls, &root, rules)
 }
 
 fn hosted_docroot(
@@ -209,7 +235,7 @@ pub(crate) fn render_vhost_with_root(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
     has_tls: bool,
     root: &str,
@@ -220,7 +246,7 @@ pub(crate) fn render_vhost_with_root(
     render_vhost_with_root_and_rules(
         user,
         domain,
-        aliases,
+        attachments,
         suspended,
         has_tls,
         root,
@@ -231,7 +257,7 @@ pub(crate) fn render_vhost_with_root(
 pub(crate) fn render_vhost_with_root_and_rules(
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
     has_tls: bool,
     root: &str,
@@ -240,7 +266,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
     render_hosted_vhost(
         user,
         domain,
-        aliases,
+        attachments,
         suspended,
         has_tls,
         root,
@@ -251,7 +277,7 @@ pub(crate) fn render_vhost_with_root_and_rules(
 pub(crate) fn render_wordpress_cutover_vhost(
     fs: &FsRoot,
     site: &crate::fs_root::SiteDocroot,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     root: &str,
     marker: &Path,
     (worker_log, generation): (&Path, &str),
@@ -260,7 +286,7 @@ pub(crate) fn render_wordpress_cutover_vhost(
     render_hosted_vhost(
         &site.user,
         &site.domain,
-        aliases,
+        attachments,
         false,
         true,
         root,
@@ -271,7 +297,7 @@ pub(crate) fn render_wordpress_cutover_vhost(
 fn render_hosted_vhost(
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     suspended: bool,
     has_tls: bool,
     root: &str,
@@ -294,7 +320,8 @@ fn render_hosted_vhost(
         user => user,
         suspended => suspended.then_some(SUSPENDED_MARKER),
         domain => domain,
-        aliases => aliases,
+        aliases => attachments.aliases,
+        pointers => attachments.pointers,
         tls_dir => has_tls.then(|| certificate_dir(domain).display().to_string()),
         api_proxy_socket => api_proxy_socket,
         webdav_zone => format!("lpanel_webdav_{}", HEXLOWER.encode(digest(&SHA256, domain.as_bytes()).as_ref())),

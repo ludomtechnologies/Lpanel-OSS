@@ -51,6 +51,24 @@ pub fn monitoring_sample_params(params: &Map<String, Value>) -> Result<(), Respo
     empty_params(params, "monitoring.sample requires an empty params object")
 }
 
+pub fn journal_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= 512
+        && cursor
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'=' | b';' | b'-' | b'_'))
+}
+
+pub fn login_event_params(params: &Map<String, Value>) -> Result<Option<&str>, ResponseError> {
+    match params.get("cursor") {
+        None if params.is_empty() => Ok(None),
+        Some(Value::String(cursor)) if params.len() == 1 && journal_cursor(cursor) => {
+            Ok(Some(cursor))
+        }
+        _ => Err(invalid("expected only an optional journal cursor")),
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct RebuildState {
     pub accounts: Vec<RebuildAccount>,
@@ -72,6 +90,8 @@ pub struct RebuildSite {
     pub php: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,7 +158,7 @@ pub fn rebuild_append_params(
     for site in &state.sites {
         account_name(&site.user)?;
         normalize_domain(&site.domain)?;
-        for alias in &site.aliases {
+        for alias in site.aliases.iter().chain(&site.pointers) {
             normalize_domain(alias)?;
         }
         php_version_name(&site.php)?;
@@ -1360,22 +1380,51 @@ pub fn site_set_php_params<'a>(
     Ok((user, domain, php))
 }
 
+pub struct SiteSetAliasesParams<'a> {
+    pub user: &'a str,
+    pub domain: String,
+    pub aliases: Vec<String>,
+    pub pointers: Option<Vec<String>>,
+    pub allow_reissue: bool,
+}
+
 pub fn site_set_aliases_params<'a>(
     params: &'a Map<String, Value>,
     passwd_path: &Path,
     read_env: impl Fn(&str) -> Result<String, env::VarError>,
-) -> Result<(&'a str, String, Vec<String>), ResponseError> {
+) -> Result<SiteSetAliasesParams<'a>, ResponseError> {
+    let pointers = params.get("pointers");
+    let allow_reissue = params.get("allow_reissue");
     let aliases = params
         .get("aliases")
-        .filter(|_| params.len() == 3)
-        .ok_or_else(|| invalid("expected only user, domain and aliases parameters"))?;
+        .filter(|_| {
+            params.len()
+                == 3 + usize::from(pointers.is_some()) + usize::from(allow_reissue.is_some())
+        })
+        .ok_or_else(|| {
+            invalid("expected only user, domain, aliases, optional pointers and allow_reissue")
+        })?;
+    let allow_reissue = match allow_reissue {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid("allow_reissue: expected a boolean"))?,
+        None => true,
+    };
     let (user, domain) = site_identity(params, passwd_path)?;
     let domain = domain_with_env(domain, &read_env)?;
-    let aliases = alias_strings(aliases)?
-        .into_iter()
-        .map(|alias| domain_with_env(&alias, &read_env))
-        .collect::<Result<_, _>>()?;
-    Ok((user, domain, aliases))
+    let names = |values: &Value| {
+        alias_strings(values)?
+            .into_iter()
+            .map(|name| domain_with_env(&name, &read_env))
+            .collect::<Result<_, _>>()
+    };
+    Ok(SiteSetAliasesParams {
+        user,
+        domain,
+        aliases: names(aliases)?,
+        pointers: pointers.map(names).transpose()?,
+        allow_reissue,
+    })
 }
 
 fn alias_strings(aliases: &Value) -> Result<Vec<String>, ResponseError> {
@@ -1591,7 +1640,7 @@ impl<F: Fn(&str) -> Result<String, env::VarError>> DomainValidator<F> {
         Ok((domain, aliases))
     }
 
-    fn validate(&self, value: &str) -> Result<String, ResponseError> {
+    pub fn validate(&self, value: &str) -> Result<String, ResponseError> {
         let name = normalize_domain(value)?;
         for ((key, required), cached) in SYSTEM_DOMAIN_VARS.into_iter().zip(&self.system_domains) {
             let reserved = cached.get_or_init(|| match (self.read_env)(key) {

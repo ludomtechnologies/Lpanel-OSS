@@ -15,6 +15,7 @@ const icons = {
   orders: ClipboardList,
   plans: Package,
   accounts: Server,
+  'disk-usage': Database,
   sites: Globe,
   files: Folder,
   dns: Globe,
@@ -28,6 +29,7 @@ const icons = {
   license: KeyRound,
   settings: Settings,
   'audit-log': Activity,
+  'login-logs': ShieldCheck,
   jobs: ListChecks,
   guard: ShieldCheck,
 }
@@ -44,9 +46,9 @@ function group(label: string, names: (keyof typeof icons)[]): NavigationGroup {
 }
 
 export const groups = [
-  group('Workspace', ['home', 'clients', 'accounts', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
+  group('Workspace', ['home', 'clients', 'accounts', 'disk-usage', 'sites', 'files', 'dns', 'databases', 'mail', 'backups']),
   group('Commerce', ['orders', 'plans', 'license']),
-  group('Operations', ['servers', 'guard', 'monitoring', 'services', 'traffic', 'tools', 'firewall', 'updates', 'settings', 'audit-log', 'jobs']),
+  group('Operations', ['servers', 'guard', 'monitoring', 'services', 'traffic', 'tools', 'firewall', 'updates', 'settings', 'audit-log', 'login-logs', 'jobs']),
 ]
 
 export const actions: Command[] = [

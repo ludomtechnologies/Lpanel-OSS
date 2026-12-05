@@ -531,6 +531,122 @@ async fn renewal_skips_fresh_and_http_sites_and_continues_after_a_failed_order()
 }
 
 #[tokio::test]
+async fn tls_parked_domains_share_the_certificate_and_survive_alias_only_edits() {
+    let mut fixture =
+        Fixture::with_outputs(successful_change().chain((0..4).flat_map(|_| shared_pool_change())));
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture.create("example.com", &[]).await.unwrap();
+    fixture.set_domains(&[], &["parked.test"]).await.unwrap();
+    issue(&fixture).await.unwrap();
+    fixture.set_aliases(&["alias.test"]).await.unwrap();
+    let config = fs::read_to_string(fixture.path(VHOST)).unwrap();
+    let (_, pointer) = config.split_once(POINTERS_MARKER).unwrap();
+    assert!(pointer.contains("server_name parked.test;"));
+    assert!(pointer.contains("ssl_certificate /etc/lpanel/ssl/example.com/fullchain.pem;"));
+    assert!(pointer.contains("return 301 https://example.com$request_uri;"));
+    assert_eq!(
+        *issuer.orders.lock().unwrap(),
+        [
+            vec!["example.com", "parked.test"],
+            vec!["example.com", "alias.test", "parked.test"],
+        ]
+    );
+    let result = fixture
+        .set_domains(&["alias.test"], &["replacement.test"])
+        .await
+        .unwrap();
+    assert_eq!(result["expires_at"], "2099-06-15T12:34:56Z");
+    assert_eq!(
+        issuer.orders.lock().unwrap().last().unwrap(),
+        &["example.com", "alias.test", "replacement.test"]
+    );
+}
+
+#[tokio::test]
+async fn domain_edits_without_order_permission_can_only_reduce_parked_tls_names() {
+    let mut fixture = Fixture::with_outputs(
+        successful_change()
+            .chain((0..2).flat_map(|_| shared_pool_change()))
+            .chain((0..4).map(|_| output(0)))
+            .chain(successful_restart())
+            .chain(successful_restart())
+            .chain([output(0)])
+            .chain(shared_pool_change()),
+    );
+    let issuer = use_faked_issuer(&mut fixture);
+    fixture
+        .create("example.com", &["alias.test"])
+        .await
+        .unwrap();
+    fixture
+        .set_domains(&["alias.test"], &["parked.test"])
+        .await
+        .unwrap();
+    issue(&fixture).await.unwrap();
+    let vhost = fixture.path(VHOST);
+    let before = fs::read(&vhost).unwrap();
+    let cert = fixture.path(TLS_DIR).join(TLS_CERT_FILE);
+    let certificate = fs::read(&cert).unwrap();
+
+    for (aliases, pointers, allowed) in [
+        (json!(["alias.test"]), json!(["new.test"]), json!(false)),
+        (json!([]), json!([]), json!(false)),
+        (json!(["alias.test"]), json!(["new.test"]), json!("false")),
+    ] {
+        let error = crate::site::ssl::set_aliases_with_env(
+            &fixture.ops,
+            json!({"user":"alice", "domain":"example.com", "aliases":aliases,
+                   "pointers":pointers, "allow_reissue":allowed})
+            .as_object()
+            .unwrap(),
+            Instant::now() + REQUEST_TIMEOUT,
+            original_system_domains,
+        )
+        .await
+        .unwrap_err();
+        if allowed == json!(false) {
+            assert!(matches!(error.code, ErrorCode::Conflict));
+        } else {
+            assert!(matches!(error.code, ErrorCode::Validation));
+        }
+        assert_eq!(fs::read(&vhost).unwrap(), before);
+        assert_eq!(fs::read(&cert).unwrap(), certificate);
+    }
+
+    crate::account::dispatch(
+        &fixture.ops,
+        crate::account::Action::Suspend,
+        json!({"user": "alice"}).as_object().unwrap(),
+        Instant::now() + CONFIG_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let result = crate::site::ssl::set_aliases_with_env(
+        &fixture.ops,
+        json!({"user":"alice", "domain":"example.com", "aliases":["alias.test"],
+               "pointers":[], "allow_reissue":false})
+        .as_object()
+        .unwrap(),
+        Instant::now() + REQUEST_TIMEOUT,
+        original_system_domains,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["pointers"], json!([]));
+    assert_eq!(result["expires_at"], "2099-06-15T12:34:56Z");
+    for path in [&vhost, &vhost.with_extension("off")] {
+        let config = fs::read_to_string(path).unwrap();
+        assert!(config.contains("server_name example.com alias.test;"));
+        assert!(config.contains("ssl_certificate "));
+        assert!(!config.contains("parked.test"));
+        assert!(!config.contains(POINTERS_MARKER));
+    }
+    assert!(fs::read_to_string(&vhost).unwrap().contains("return 503"));
+    assert_eq!(fs::read(cert).unwrap(), certificate);
+    assert_eq!(issuer.orders.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn changing_tls_aliases_reissues_for_the_new_names_and_an_identical_set_skips_acme() {
     let mut fixture =
         Fixture::with_outputs(successful_change().chain((0..3).flat_map(|_| shared_pool_change())));

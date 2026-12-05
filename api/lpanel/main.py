@@ -28,6 +28,7 @@ from lpanel.services import (
     ftp,
     git_repositories,
     guard,
+    login_events,
     mail,
     mailer,
     node_health,
@@ -173,6 +174,9 @@ def create_app(
         license_worker = asyncio.create_task(licensing.run(stop))
         signup_cleanup = asyncio.create_task(orders.run_signup_cleanup(engine, stop))
         credential_cleanup = asyncio.create_task(run_credential_cleanup(engine, stop))
+        login_event_worker = asyncio.create_task(
+            login_events.run(engine, recovery_agent, stop)
+        )
         app_password_cleanup = asyncio.create_task(
             appinstall.run_password_cleanup(engine, stop)
         )
@@ -215,6 +219,7 @@ def create_app(
                     raise
             finally:
                 guard_schedule.cancel()
+                login_event_worker.cancel()
                 await asyncio.gather(backup_remote, return_exceptions=True)
                 await asyncio.gather(
                     mail_worker,
@@ -231,7 +236,9 @@ def create_app(
                     uptime_worker,
                     backup_schedule,
                 )
-                await asyncio.gather(guard_schedule, return_exceptions=True)
+                await asyncio.gather(
+                    guard_schedule, login_event_worker, return_exceptions=True
+                )
 
     app = FastAPI(title="Lpanel", lifespan=lifespan)
     app.state.settings = settings

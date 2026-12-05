@@ -25,7 +25,7 @@ use crate::{
     fs_root::FsRoot,
     operations::{Operations, timed_out},
     site::{self, TrafficConfig, agent_owner},
-    templates::{access_log_path, traffic_log_path},
+    templates::{POINTERS_MARKER, access_log_path, traffic_log_path},
 };
 
 mod stats;
@@ -115,7 +115,15 @@ pub(crate) fn enable_logging(config: &mut String, domain: &str, id: &str) -> io:
         )
     };
     let old_log = format!("    access_log {};", access_log_path(domain));
-    if !valid_id(id) || config.matches(&old_log).count() != 1 {
+    let (primary, pointers) = config
+        .split_once(POINTERS_MARKER)
+        .map_or((config.as_str(), None), |(main, pointers)| {
+            (main, Some(pointers))
+        });
+    if !valid_id(id)
+        || primary.matches(&old_log).count() != 1
+        || pointers.is_some_and(|block| block.matches(&old_log).count() != 1)
+    {
         return Err(invalid());
     }
     let mut lines = config.split_inclusive('\n');
@@ -126,10 +134,9 @@ pub(crate) fn enable_logging(config: &mut String, domain: &str, id: &str) -> io:
             .ok_or_else(invalid)?
             .len();
     let name = format!("lpanel_traffic_{id}");
-    *config = config.replacen(
+    *config = config.replace(
         &old_log,
         &format!("    access_log {} {name};", traffic_log_path(domain, id)),
-        1,
     );
     // Keep the generation in each record so even a misplaced log cannot be
     // attributed to a different hosted site.

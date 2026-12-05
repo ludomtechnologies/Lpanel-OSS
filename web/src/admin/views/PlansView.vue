@@ -42,7 +42,7 @@ function edit(plan?: Plan) {
       form: {
         name: plan.name, slug: plan.slug, description: plan.description, price_cents: plan.price_cents,
         currency: plan.currency, period: plan.period, disk_mb: plan.disk_mb, mail_quota_mb: plan.mail_quota_mb ?? '', bandwidth_gb: plan.bandwidth_gb,
-        max_sites: plan.max_sites, max_databases: plan.max_databases,
+        max_sites: plan.max_sites, max_databases: plan.max_databases, max_domain_attachments: plan.max_domain_attachments,
         max_db_user_connections: plan.max_db_user_connections, max_cron_jobs: plan.max_cron_jobs, is_public: plan.is_public,
         laravel_limits: plan.laravel_limits ? { ...plan.laravel_limits } : null,
         runtime_limits: plan.runtime_limits ? { ...plan.runtime_limits } : null,
@@ -56,7 +56,7 @@ function edit(plan?: Plan) {
     form: {
       name: '', slug: '', description: '', price_cents: 0, currency: 'USD', period: 'monthly',
       disk_mb: 1024, mail_quota_mb: '', bandwidth_gb: 10, max_sites: 1, max_databases: 1,
-      max_db_user_connections: 20, max_cron_jobs: 5, featureLines: '', is_public: false,
+      max_db_user_connections: 20, max_cron_jobs: 5, max_domain_attachments: 10, featureLines: '', is_public: false,
       laravel_limits: null,
       runtime_limits: null,
     },
@@ -208,6 +208,7 @@ function saveOrder() {
           <label class="field">Mail quota (MiB)<input v-model.number="editing.form.mail_quota_mb" type="number" min="0" max="1048576" placeholder="Use default"></label>
           <label class="field">Bandwidth (GB)<input v-model.number="editing.form.bandwidth_gb" type="number" min="0" required></label>
           <label class="field">Maximum sites<input v-model.number="editing.form.max_sites" type="number" min="0" required></label>
+          <label class="field">Aliases and parked domains per account<input v-model.number="editing.form.max_domain_attachments" type="number" min="0" max="50" required></label>
           <label class="field">Maximum databases<input v-model.number="editing.form.max_databases" type="number" min="0" required></label>
           <label class="field">Connections per database login<input v-model.number="editing.form.max_db_user_connections" type="number" min="1" max="100" required></label>
           <label class="field">Cron jobs per account<input v-model.number="editing.form.max_cron_jobs" type="number" min="0" max="20" required></label>

@@ -33,9 +33,9 @@ async function mountSites(password: string | null) {
       case '/api/client/me':
         return Response.json({ role: 'client', email: 'alice@example.test' })
       case '/api/client/accounts':
-        return Response.json([{ id: 1, username: 'alice', status: 'active', plan: { max_sites: 1 }, site_count: 1 }])
+        return Response.json([{ id: 1, username: 'alice', status: 'active', plan: { max_sites: 1, max_domain_attachments: 10 }, site_count: 1 }])
       case '/api/client/sites':
-        return Response.json([{ id: 5, account_id: 1, domain: 'alice.example.test', php_version: '8.3', aliases: [] }])
+        return Response.json([{ id: 5, account_id: 1, domain: 'alice.example.test', php_version: '8.3', aliases: [], pointers: [] }])
       case '/api/client/apps':
         return Response.json([
           {

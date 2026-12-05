@@ -4,6 +4,7 @@ import socket
 import stat
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from threading import Event, Lock, current_thread
@@ -25,10 +26,17 @@ from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate
 from lpanel.main import create_app
 from lpanel.middleware import AUTH_BODY_LIMIT, PMA_EXCHANGE_LIMIT, PMA_EXCHANGE_PATH
-from lpanel.models import AuditLog, AuthAttempt, EmailToken, OutboxEmail, User
+from lpanel.models import (
+    AuditLog,
+    AuthAttempt,
+    EmailToken,
+    LoginEvent,
+    OutboxEmail,
+    User,
+)
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth
+from lpanel.services import auth, login_history
 from lpanel.services.admin import create_admin
 
 auth_audit_rows = select(AuditLog).where(AuditLog.action.startswith("auth."))
@@ -283,15 +291,20 @@ def test_session_expires(settings: Settings, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
-    ("peer", "retry_peer", "bucket"),
+    ("peer", "retry_peer", "bucket", "sample_ip"),
     [
-        ("192.0.2.1", "192.0.2.1", "192.0.2.1"),
-        ("127.0.0.2", "::ffff:127.0.0.3", "127.0.0.1"),
-        ("2001:db8:1234:5678::1", "2001:db8:1234:5678::2", "2001:db8:1234:5678::1"),
+        ("192.0.2.1", "192.0.2.1", "192.0.2.1", "192.0.2.1"),
+        ("127.0.0.2", "::ffff:127.0.0.3", "127.0.0.1", "127.0.0.1"),
+        (
+            "2001:db8:1234:5678::1",
+            "2001:db8:1234:5678::2",
+            "2001:db8:1234:5678::1",
+            "2001:db8:1234:5678::2",
+        ),
     ],
 )
 def test_login_rate_limit_per_ip(
-    settings: Settings, peer: str, retry_peer: str, bucket: str
+    settings: Settings, peer: str, retry_peer: str, bucket: str, sample_ip: str
 ) -> None:
     with browser(settings, "admin", peer) as client:
         for n in range(5):
@@ -308,13 +321,21 @@ def test_login_rate_limit_per_ip(
         assert response.headers["retry-after"] == "900"
 
     with Session(create_db_engine(settings.db_url)) as db:
-        rows = db.scalars(auth_audit_rows).all()
-        assert len(rows) == 5
+        rows = db.scalars(auth_audit_rows.order_by(AuditLog.id)).all()
+        assert len(rows) == 6
         assert all(
             (row.action, row.target, row.ip, row.user_id, row.details)
             == ("auth.login_attempt", "auth:admin", bucket, None, {})
-            for row in rows
+            for row in rows[:5]
         )
+        sample = rows[-1]
+        assert (
+            sample.action,
+            sample.target,
+            sample.ip,
+            sample.user_id,
+            sample.details,
+        ) == ("auth.login_throttled", "auth:admin", sample_ip, None, {"scope": "ip"})
         assert len(db.scalars(select(AuthAttempt)).all()) == 15
         ip_subjects = db.scalars(
             select(AuthAttempt.subject)
@@ -475,7 +496,11 @@ def test_installed_api_only_listens_on_unix_sockets(
         os.umask(original_umask)
     assert not proxy_socket.exists()
     with Session(create_db_engine(settings.db_url)) as db:
-        assert [row.ip for row in db.scalars(auth_audit_rows)] == ["192.0.2.10"] * 5
+        rows = db.scalars(auth_audit_rows.order_by(AuditLog.id)).all()
+        assert [row.ip for row in rows] == ["192.0.2.10"] * 6
+        assert [row.action for row in rows] == ["auth.login_attempt"] * 5 + [
+            "auth.login_throttled"
+        ]
 
 
 @pytest.mark.parametrize("content_length", [None, AUTH_BODY_LIMIT + 1, 1])
@@ -651,15 +676,19 @@ def test_login_checks_rate_limit_before_waiting_for_hash(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, bucket: str
 ) -> None:
     ip = "192.0.2.1"
+    other_ip = "192.0.2.2"
+    monkeypatch.setattr(login_history, "MAX_UNATTRIBUTED_FAILURES", 1)
+    now = auth.utcnow().replace(hour=12, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(auth, "utcnow", lambda: now)
     scope = (
         "admin:login:ip"
         if bucket == "ip"
         else (f"admin:login:pair:{auth.token_hash('admin@example.test')}")
     )
     with Session(create_db_engine(settings.db_url)) as db, db.begin():
-        now = auth.utcnow()
         db.add_all(
-            AuthAttempt(scope=scope, subject=ip, attempted_at=now)
+            AuthAttempt(scope=scope, subject=address, attempted_at=now)
+            for address in (ip, other_ip)
             for _ in range(auth.ATTEMPT_LIMIT)
         )
 
@@ -669,17 +698,100 @@ def test_login_checks_rate_limit_before_waiting_for_hash(
         auth.password_hash_slot(),
         auth.password_hash_slot(),
         browser(settings, "admin", ip) as client,
+        browser(settings, "admin", other_ip) as other,
     ):
         hash_slot = Mock(wraps=auth.password_hash_slot)
         monkeypatch.setattr(auth, "password_hash_slot", hash_slot)
         response = login(client, "administrator", "admin-password")
         assert response.status_code == 429
         assert response.headers["retry-after"] == "900"
+        for _ in range(2):
+            assert login(client, "administrator", "admin-password").status_code == 429
+        assert login(other, "administrator", "admin-password").status_code == 429
         hash_slot.assert_not_called()
         hasher.verify.assert_not_called()
 
     with Session(create_db_engine(settings.db_url)) as db:
-        assert len(db.scalars(select(AuthAttempt)).all()) == auth.ATTEMPT_LIMIT
+        assert len(db.scalars(select(AuthAttempt)).all()) == 2 * auth.ATTEMPT_LIMIT
+        sample = db.scalars(auth_audit_rows).one()
+        assert sample.action == "auth.login_throttled"
+        assert (sample.target, sample.user_id, sample.ip) == ("auth:admin", None, ip)
+        assert sample.details == {"scope": bucket}
+        rejection, summary, overflow = db.scalars(
+            select(LoginEvent).order_by(LoginEvent.id)
+        ).all()
+        assert rejection.ip == ip and rejection.source == "panel"
+        assert not rejection.success and rejection.two_factor_used is False
+        assert rejection.user_id is None and rejection.principal is None
+        assert rejection.throttle_scope == summary.throttle_scope == bucket
+        assert rejection.attempt_count == 1 and rejection.first_seen_at is None
+        assert summary.ip == ip and summary.user_id is None and not summary.success
+        assert summary.attempt_count == 2
+        assert rejection.occurred_at <= summary.first_seen_at <= summary.occurred_at
+        assert overflow.ip == other_ip and overflow.attempt_count == 1
+        assert overflow.throttle_scope == bucket and overflow.first_seen_at == now
+
+
+def test_login_records_throttle_if_bucket_fills_before_charge(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ip = "192.0.2.1"
+    engine = create_db_engine(settings.db_url)
+
+    @contextmanager
+    def fill_bucket(*, wait: float, priority: bool) -> Iterator[None]:
+        with Session(engine) as db, db.begin():
+            now = auth.utcnow()
+            db.add_all(
+                AuthAttempt(scope="admin:login:ip", subject=ip, attempted_at=now)
+                for _ in range(auth.ATTEMPT_LIMIT)
+            )
+        yield
+
+    hasher = Mock()
+    monkeypatch.setattr(auth, "password_hash_slot", fill_bucket)
+    monkeypatch.setattr(auth, "password_hasher", hasher)
+    with browser(settings, "admin", ip) as client:
+        assert login(client, "administrator", "admin-password").status_code == 429
+        assert client.cookies.get(SESSION_COOKIE) is None
+    hasher.verify.assert_not_called()
+
+    with Session(engine) as db:
+        rejection = db.scalars(select(LoginEvent)).one()
+        assert rejection.ip == ip and not rejection.success
+        assert rejection.user_id is None and rejection.principal is None
+        sample = db.scalars(auth_audit_rows).one()
+        assert sample.action == "auth.login_throttled"
+        assert sample.details == {"scope": "ip"}
+
+
+@pytest.mark.parametrize("table", ["login_events", "audit_log"])
+def test_login_remains_throttled_if_sample_transaction_fails(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, table: str
+) -> None:
+    ip = "192.0.2.1"
+    engine = create_db_engine(settings.db_url)
+    with Session(engine) as db, db.begin():
+        now = auth.utcnow()
+        db.add_all(
+            AuthAttempt(scope="admin:login:ip", subject=ip, attempted_at=now)
+            for _ in range(auth.ATTEMPT_LIMIT)
+        )
+        db.connection().exec_driver_sql(f"""
+            CREATE TRIGGER reject_login_sample BEFORE INSERT ON {table}
+            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END
+            """)
+
+    hasher = Mock()
+    monkeypatch.setattr(auth, "password_hasher", hasher)
+    with browser(settings, "admin", ip) as client:
+        response = login(client, "administrator", "admin-password")
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "900"
+        assert client.cookies.get(SESSION_COOKIE) is None
+    hasher.verify.assert_not_called()
+    with Session(engine) as db:
+        assert db.scalar(select(LoginEvent)) is None
         assert db.scalar(auth_audit_rows) is None
 
 

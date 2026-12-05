@@ -1,4 +1,5 @@
 mod logs;
+pub(crate) use logs::ssh_executable;
 mod rules;
 mod state;
 

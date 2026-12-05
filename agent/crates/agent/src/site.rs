@@ -22,8 +22,8 @@ use crate::{
     operations::{Operations, timed_out},
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteTemplates, pool_path,
-        render_php_pool, render_vhost, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POINTERS_MARKER, POOL_MARKER, SITES_DIR, SUSPENDED_MARKER, SiteAttachments,
+        SiteTemplates, pool_path, render_php_pool, render_vhost, vhost_owned_by, vhost_path,
     },
 };
 
@@ -68,9 +68,9 @@ pub(crate) fn stage_suspension(
             continue;
         }
         if suspended {
-            let (domain, aliases) = normal
+            let domain = normal
                 .names
-                .split_first()
+                .first()
                 .ok_or_else(|| conflict("managed site has no server name"))?;
             if vhost_path(domain) != enabled
                 || normal
@@ -80,7 +80,7 @@ pub(crate) fn stage_suspension(
             {
                 return Err(conflict("managed site has invalid server names"));
             }
-            let rendered = render_vhost(fs, user, domain, aliases, true)?;
+            let rendered = render_vhost(fs, user, domain, normal.attachments(), true)?;
             if saved.is_none() {
                 stage_copy(fs, txn, &enabled, &disabled)?;
             }
@@ -356,7 +356,7 @@ fn prepare_webdav(
     user: &str,
     domain: &str,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
-    let (_, aliases) = active_app_site(fs, user, domain)?;
+    let (_, vhost) = active_app_site(fs, user, domain)?;
     if !crate::templates::has_tls(fs, &crate::templates::certificate_dir(domain))
         .map_err(fs_error)?
     {
@@ -364,13 +364,7 @@ fn prepare_webdav(
             "enable HTTPS for this site before adding a WebDAV account",
         ));
     }
-    let path = vhost_path(domain);
-    let vhost = read_vhost(
-        fs.open_trusted_file(&path, 0o022).map_err(fs_error)?,
-        path,
-        Some(user),
-    )?;
-    prepare_aliases(fs, user, domain, &aliases[1..], &vhost, None)
+    prepare_aliases(fs, user, domain, vhost.attachments(), &vhost, None)
 }
 
 async fn active_php_version(
@@ -457,11 +451,18 @@ fn inspect(
     let pool = account_pool(fs, user)?
         .filter(|pool| pool.disabled() == suspended)
         .ok_or_else(|| conflict("PHP-FPM pool does not match the account suspension state"))?;
-    Ok(json!({"site": {
-        "aliases": &vhost.names[1..],
+    let attachments = vhost.attachments();
+    let mut observed = json!({"aliases": attachments.aliases,
         "php": pool.version,
         "request_id": vhost.create_request,
-    }}))
+    });
+    if !attachments.pointers.is_empty() {
+        observed["pointers"] = json!(attachments.pointers);
+    }
+    if let Some(expiry) = ssl::reported_expiry(fs, domain)? {
+        observed["expires_at"] = json!(expiry);
+    }
+    Ok(json!({"site": observed}))
 }
 
 fn prepare_create(
@@ -695,10 +696,15 @@ fn alias_target<'a>(
     user: &str,
     domain: &str,
     aliases: &[String],
+    pointers: Option<&[String]>,
 ) -> Result<(Owner, bool, &'a Vhost, Option<&'a Vhost>), ResponseError> {
-    unique_names(std::iter::once(domain).chain(aliases.iter().map(String::as_str)))?;
     let (owner, account_suspended) = ready_account(fs, user)?;
     let (site, suspended) = managed_vhost(vhosts, user, domain)?;
+    let attachments = SiteAttachments {
+        aliases,
+        pointers: pointers.unwrap_or(site.attachments().pointers),
+    };
+    unique_names(std::iter::once(domain).chain(attachments.names().map(String::as_str)))?;
     if account_suspended && site.path == vhost_path(domain) {
         return Err(conflict(
             "normal vhost is still live for a suspended account",
@@ -707,7 +713,16 @@ fn alias_target<'a>(
     if vhosts.iter().any(|other| {
         other.path != site.path
             && suspended.is_none_or(|page| other.path != page.path)
-            && other.overlaps(aliases.iter().map(String::as_str))
+            && (other.overlaps(attachments.names().map(String::as_str))
+                || (other.owner.as_deref().is_some_and(|owner| owner != user)
+                    && other.names.iter().any(|name| {
+                        attachments
+                            .names()
+                            .filter(|name| !site.names.contains(name))
+                            .any(|requested| {
+                                is_subdomain(name, requested) || is_subdomain(requested, name)
+                            })
+                    })))
     }) {
         return Err(conflict("domain or alias is already used by a hosted site"));
     }
@@ -718,15 +733,15 @@ fn prepare_aliases(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-    aliases: &[String],
+    attachments: SiteAttachments<'_>,
     site: &Vhost,
     suspended: Option<&Vhost>,
 ) -> Result<Option<ConfigTxn>, ResponseError> {
-    let mut rendered = render_vhost(fs, user, domain, aliases, false)?;
+    let mut rendered = render_vhost(fs, user, domain, attachments, false)?;
     crate::traffic::preserve_logging(&mut rendered.contents, domain, site.traffic_id.as_deref())?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     let page_config = suspended
-        .map(|_| render_vhost(fs, user, domain, aliases, true))
+        .map(|_| render_vhost(fs, user, domain, attachments, true))
         .transpose()?;
     let unchanged = |path: &Path, contents: &str| -> Result<bool, ResponseError> {
         let mut existing = Vec::new();
@@ -905,7 +920,8 @@ fn vhost_pair<'a>(
                 && page.managed
                 && !normal.suspended
                 && page.owner == normal.owner
-                && page.names == normal.names =>
+                && page.names == normal.names
+                && page.aliases_end == normal.aliases_end =>
         {
             Ok((normal, Some(page)))
         }
@@ -953,18 +969,26 @@ fn wildcard_suffix(name: &str) -> Option<&str> {
     name.strip_prefix("*.").or_else(|| name.strip_prefix('.'))
 }
 
-struct Vhost {
+pub(crate) struct Vhost {
     path: PathBuf,
     managed: bool,
     suspended: bool,
     owner: Option<String>,
     names: Vec<String>,
     docroot: Option<String>,
+    aliases_end: usize,
     create_request: Option<String>,
     traffic_id: Option<String>,
 }
 
 impl Vhost {
+    pub(crate) fn attachments(&self) -> SiteAttachments<'_> {
+        SiteAttachments {
+            aliases: self.names.get(1..self.aliases_end).unwrap_or_default(),
+            pointers: &self.names[self.aliases_end..],
+        }
+    }
+
     fn overlaps<'a>(&self, requested: impl Iterator<Item = &'a str> + Clone) -> bool {
         self.names.iter().any(|name| {
             requested
@@ -1050,6 +1074,7 @@ fn read_vhost(file: File, path: PathBuf, owner: Option<&str>) -> Result<Vhost, R
             owner: None,
             names: Vec::new(),
             docroot: None,
+            aliases_end: 0,
             create_request: None,
             traffic_id: None,
         });
@@ -1123,13 +1148,18 @@ fn parse_vhost(path: PathBuf, contents: &str) -> Vhost {
             .and_then(|root| root.strip_suffix(';'))
     });
     let docroot = roots.next().filter(|_| roots.next().is_none());
+    let names = server_names(contents);
+    let aliases_end = contents
+        .split_once(POINTERS_MARKER)
+        .map_or(names.len(), |(primary, _)| server_names(primary).len());
     Vhost {
         path,
         managed,
         suspended: lines.next() == Some(SUSPENDED_MARKER),
         owner,
-        names: server_names(contents),
         docroot: docroot.map(str::to_owned),
+        names,
+        aliases_end,
         create_request: create_request_marker(contents).map(str::to_owned),
         traffic_id: crate::traffic::logging_id(contents.as_bytes()).map(str::to_owned),
     }
@@ -1296,7 +1326,7 @@ pub(crate) fn active_app_site(
     fs: &FsRoot,
     user: &str,
     domain: &str,
-) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
+) -> Result<(SiteDocroot, Vhost), ResponseError> {
     read_app_site(fs, user, domain, false)
 }
 
@@ -1305,7 +1335,7 @@ pub(crate) fn read_app_site(
     user: &str,
     domain: &str,
     allow_suspended: bool,
-) -> Result<(SiteDocroot, Vec<String>), ResponseError> {
+) -> Result<(SiteDocroot, Vhost), ResponseError> {
     let (owner, suspended) = crate::account::ready_account(fs, user)?;
     if suspended && !allow_suspended {
         return Err(conflict("hosting account suspension state does not match"));
@@ -1342,7 +1372,7 @@ pub(crate) fn read_app_site(
             owner,
             web_gid,
         },
-        vhost.names,
+        vhost,
     ))
 }
 

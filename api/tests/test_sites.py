@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 
@@ -16,10 +16,19 @@ from sqlalchemy.orm import Session
 from lpanel.config import Settings
 from lpanel.db import create_db_engine, migrate, migration_config, write_transaction
 from lpanel.main import create_app
-from lpanel.models import Account, AuditLog, Certificate, Plan, Site, User
+from lpanel.models import (
+    Account,
+    AuditLog,
+    Certificate,
+    Job,
+    Plan,
+    Site,
+    SiteDomainAssignment,
+    User,
+)
 from lpanel.models import Session as LoginSession
 from lpanel.routers.dependencies import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
-from lpanel.services import auth, sites
+from lpanel.services import auth, sites, ssl
 
 SITES = "/api/admin/sites"
 SITE = {"account_id": 1, "domain": "BÜCHER。EXAMPLE", "php_version": "8.3"}
@@ -742,3 +751,454 @@ def test_site_routes_require_admin_host_role_and_csrf(
 
     asyncio.run(exercise())
     assert fake_agent.calls == []
+
+
+def test_client_subdomain_requires_an_owned_parent_exact_approval_and_site_capacity(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add_all(
+            [
+                Site(id=1, account_id=1, domain="parent.test", php_version="8.3"),
+                Site(id=2, account_id=2, domain="foreign.test", php_version="8.3"),
+                SiteDomainAssignment(account_id=1, domain="parent.test"),
+            ]
+        )
+    domain = "shop.parent.test"
+    payload = {"account_id": 1, "parent_site_id": 1, "domain": domain}
+    path = f"https://{settings.panel_domain}/api/client/sites"
+    docroot = f"/home/tenant/web/{domain}/public_html"
+    fake_agent.queue_result({"docroot": docroot})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            for fields, status in [
+                ({"parent_site_id": 2}, 404),
+                ({"domain": "elsewhere.test"}, 422),
+                ({}, 403),
+            ]:
+                response = await client.post(
+                    path, json={**payload, **fields}, headers=CLIENT_HEADERS
+                )
+                assert response.status_code == status, response.text
+            assert (
+                await client.put(
+                    f"{SITES}/domain-assignments",
+                    json={"account_id": 1, "domain": domain, "approved": True},
+                )
+            ).status_code == 204
+            assert (
+                await client.post(path, json=payload, headers=CLIENT_HEADERS)
+            ).status_code == 409
+            with Session(engine) as db, db.begin():
+                db.get_one(Plan, 1).max_sites = 2
+            response = await client.post(path, json=payload, headers=CLIENT_HEADERS)
+            assert response.status_code == 201, response.text
+            assert response.json()["domain"] == domain
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["site.create"]
+    assert fake_agent.calls[0]["params"]["domain"] == domain
+
+
+def test_client_domain_edits_enforce_csrf_approval_namespace_and_account_plan_limit(
+    settings: Settings, engine: Engine, fake_agent: FakeAgent
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.get_one(Plan, 1).max_domain_attachments = 3
+        db.add(Account(id=3, owner_user_id=2, plan_id=1, username="second"))
+        db.flush()
+        db.add_all(
+            [
+                Site(id=1, account_id=1, domain="primary.test", php_version="8.3"),
+                Site(id=2, account_id=2, domain="foreign.test", php_version="8.3"),
+                Site(id=3, account_id=3, domain="second.test", php_version="8.3"),
+                Site(
+                    id=4,
+                    account_id=1,
+                    domain="another.test",
+                    aliases=["legacy.test"],
+                    php_version="8.3",
+                ),
+            ]
+        )
+        for name in (
+            "alias.test",
+            "parked.test",
+            "extra.test",
+            "blog.foreign.test",
+            "blog.second.test",
+        ):
+            db.add(SiteDomainAssignment(account_id=1, domain=name))
+
+    base = f"https://{settings.panel_domain}/api/client/sites"
+    desired = {"aliases": ["alias.test"], "pointers": ["parked.test"]}
+    fake_agent.queue_result({**desired, "expires_at": "2099-06-15T12:34:56Z"})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            assert (
+                await client.patch(
+                    f"{base}/2/domains", json=desired, headers=CLIENT_HEADERS
+                )
+            ).status_code == 404
+            assert (
+                await client.patch(
+                    f"{base}/1/domains",
+                    json=desired,
+                    headers={"Cookie": CLIENT_HEADERS["Cookie"]},
+                )
+            ).status_code == 403
+            for names, status in [
+                (["unapproved.test"], 403),
+                (["blog.foreign.test"], 409),
+                (["blog.second.test"], 409),
+                (["legacy.test"], 409),
+                (["panel.example.test"], 422),
+                (["alias.test"], 422),
+                (["parked.test", "extra.test"], 409),
+            ]:
+                response = await client.patch(
+                    f"{base}/1/domains",
+                    json={**desired, "pointers": names},
+                    headers=CLIENT_HEADERS,
+                )
+                assert response.status_code == status, response.text
+            response = await client.patch(
+                f"{base}/1/domains", json=desired, headers=CLIENT_HEADERS
+            )
+            assert response.status_code == 200, response.text
+            for key, value in desired.items():
+                assert response.json()[key] == value
+            visible = (await client.get(base, headers=CLIENT_HEADERS)).json()
+            assert [site["id"] for site in visible] == [1, 3, 4]
+            assert visible[0]["pointers"] == ["parked.test"]
+            assert visible[0]["ssl_enabled"] is True
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == ["site.set_aliases"]
+    assert mutation_params(fake_agent.calls[0]) == {
+        "user": "tenant",
+        "domain": "primary.test",
+        "allow_reissue": False,
+        **desired,
+    }
+    with Session(engine) as db:
+        assert db.get_one(Certificate, 1).expires_at == datetime(
+            2099, 6, 15, 12, 34, 56
+        )
+        assert (
+            db.scalar(select(AuditLog).where(AuditLog.action == "site.set_aliases"))
+            is not None
+        )
+        assert db.get_one(Site, 1).pending_operation is None
+
+        with pytest.raises(sites.SiteConflict):
+            sites.check_primary_domain_available(db, 3, "parked.test", settings)
+
+
+def test_reconcile_keeps_pending_pointer_reserved_and_records_its_confirmed_role(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    expire_dispatch: Callable[[], None],
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Site(id=1, account_id=1, domain="primary.test", php_version="8.3"))
+        db.add(SiteDomainAssignment(account_id=1, domain="parked.test"))
+    path = f"https://{settings.panel_domain}/api/client/sites/1/domains"
+    desired = {"aliases": [], "pointers": ["parked.test"]}
+    fake_agent.queue_response(b"unconfirmed change\n")
+    fake_agent.queue_result({"site": {**desired, "php": "8.3", "request_id": None}})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.patch(path, json=desired, headers=CLIENT_HEADERS)
+            assert response.status_code == 502, response.text
+            assert (
+                await client.post(
+                    SITES, json={**SITE, "account_id": 2, "domain": "shop.parked.test"}
+                )
+            ).status_code == 409
+            assert (await client.post(f"{SITES}/1/reconcile")).status_code == 409
+            expire_dispatch()
+            response = await client.post(f"{SITES}/1/reconcile")
+            assert response.status_code == 200, response.text
+            assert response.json()["pointers"] == ["parked.test"]
+            assert response.json()["aliases"] == []
+            assert response.json()["pending_action"] is None
+
+    asyncio.run(exercise())
+
+    settings.license_dev = "0"
+    fake_agent.queue_result({"aliases": [], "pointers": []})
+
+    async def remove_under_restriction() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            assert (
+                await client.patch(
+                    path,
+                    json={"aliases": ["other.test"], "pointers": []},
+                    headers=CLIENT_HEADERS,
+                )
+            ).status_code == 402
+            response = await client.patch(
+                path, json={"aliases": [], "pointers": []}, headers=CLIENT_HEADERS
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["pointers"] == []
+
+    asyncio.run(remove_under_restriction())
+    assert [call["op"] for call in fake_agent.calls] == [
+        "site.set_aliases",
+        "site.inspect",
+        "site.set_aliases",
+    ]
+
+
+@pytest.mark.parametrize("job_status", ["queued", "failed"])
+def test_client_can_detach_a_parked_domain_during_certificate_issuance_limits(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    job_status: str,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(
+            Site(
+                id=1,
+                account_id=1,
+                domain="primary.test",
+                php_version="8.3",
+                aliases=["alias.test"],
+                pointers=["parked.test", "retained.test"],
+                ssl_enabled=True,
+            )
+        )
+    base = f"https://{settings.panel_domain}/api/client/sites/1"
+    desired = {"aliases": ["alias.test"], "pointers": ["retained.test"]}
+    fake_agent.queue_result({**desired, "expires_at": "2099-06-15T12:34:56Z"})
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            response = await client.post(f"{base}/ssl", headers=CLIENT_HEADERS)
+            assert response.status_code == 202, response.text
+            if job_status == "failed":
+                with Session(engine) as db, db.begin():
+                    job = db.get_one(Job, response.json()["job_id"])
+                    job.status = "failed"
+                    job.error = "ACME failed"
+                    job.finished_at = datetime.now(UTC).replace(tzinfo=None)
+                response = await client.post(f"{base}/ssl", headers=CLIENT_HEADERS)
+                assert response.status_code == 429, response.text
+
+            response = await client.patch(
+                f"{base}/domains", json=desired, headers=CLIENT_HEADERS
+            )
+            assert response.status_code == 200, response.text
+            for key, value in desired.items():
+                assert response.json()[key] == value
+            assert response.json()["ssl_enabled"] is True
+
+    asyncio.run(exercise())
+
+    assert [call["op"] for call in fake_agent.calls] == ["site.set_aliases"]
+    assert mutation_params(fake_agent.calls[0]) == {
+        "user": "tenant",
+        "domain": "primary.test",
+        "allow_reissue": False,
+        **desired,
+    }
+    with Session(engine) as db:
+        site = db.get_one(Site, 1)
+        assert site.pointers == ["retained.test"]
+        assert site.pending_operation is None
+        assert db.scalars(select(Job.status)).one() == job_status
+        actions = set(db.scalars(select(AuditLog.action)))
+        assert "site.set_aliases" in actions
+        assert ssl.DOMAIN_ORDER_RESERVED not in actions
+        assert ssl.DOMAIN_ORDER_FINISHED not in actions
+
+
+def test_client_domain_orders_share_the_issuance_budget_across_accounts(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(Account(id=3, owner_user_id=2, plan_id=1, username="second"))
+        db.flush()
+        db.add_all(
+            [
+                Site(
+                    id=1,
+                    account_id=1,
+                    domain="primary.test",
+                    php_version="8.3",
+                    aliases=["alias.test"],
+                    pointers=["parked.test"],
+                    ssl_enabled=True,
+                ),
+                Site(id=2, account_id=3, domain="second.test", php_version="8.3"),
+            ]
+        )
+    base = f"https://{settings.panel_domain}/api/client/sites"
+    now = datetime.now(UTC).replace(tzinfo=None)
+    removed = {"aliases": [], "pointers": []}
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+
+            async def issue() -> tuple[int, int]:
+                response = await client.post(f"{base}/2/ssl", headers=CLIENT_HEADERS)
+                key = (
+                    response.json()["job_id"]
+                    if response.status_code == 202
+                    else response.headers["Retry-After"]
+                )
+                return response.status_code, int(key)
+
+            async def edit(body: dict[str, list[str]]) -> tuple[int, int]:
+                response = await client.patch(
+                    f"{base}/1/domains", json=body, headers=CLIENT_HEADERS
+                )
+                return response.status_code, int(
+                    response.headers.get("Retry-After", "0")
+                )
+
+            status, job_id = await issue()
+            assert status == 202
+            assert (await edit(removed))[0] == 429
+            assert fake_agent.calls == []
+            # Moving a name between roles preserves the certificate's name set.
+            moved = {"aliases": ["alias.test", "parked.test"], "pointers": []}
+            fake_agent.queue_result(moved)
+            assert (await edit(moved))[0] == 200
+            assert fake_agent.calls[-1]["params"]["allow_reissue"] is False
+
+            with Session(engine) as db, db.begin():
+                job = db.get_one(Job, job_id)
+                job.status = "failed"
+                job.finished_at = now
+            status, retry = await edit(removed)
+            assert status == 429 and 0 < retry <= 900
+            with Session(engine) as db, db.begin():
+                job = db.get_one(Job, job_id)
+                job.created_at = job.finished_at = now - timedelta(hours=2)
+
+            started, complete = asyncio.Event(), asyncio.Event()
+
+            async def fail_order() -> dict[str, JsonValue]:
+                started.set()
+                await complete.wait()
+                return {
+                    "ok": False,
+                    "error": {"code": "command_failed", "message": "ACME failed"},
+                }
+
+            fake_agent.queue_response(fail_order())
+            inline = asyncio.create_task(edit(removed))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                assert fake_agent.calls[-1]["params"]["allow_reissue"] is True
+                status, retry = await issue()
+                assert status == 429 and retry > 900
+            finally:
+                complete.set()
+                status, _ = await inline
+            assert status == 502
+            status, retry = await issue()
+            assert status == 429 and 0 < retry <= 900
+
+            with Session(engine) as db, db.begin():
+                events = list(
+                    db.scalars(
+                        select(AuditLog).where(
+                            AuditLog.action.in_(
+                                (ssl.DOMAIN_ORDER_RESERVED, ssl.DOMAIN_ORDER_FINISHED)
+                            )
+                        )
+                    )
+                )
+                assert {event.action for event in events} == {
+                    ssl.DOMAIN_ORDER_RESERVED,
+                    ssl.DOMAIN_ORDER_FINISHED,
+                }
+                assert len(events) == 2
+                for event in events:
+                    event.created_at = now - timedelta(hours=1)
+            status, job_id = await issue()
+            assert status == 202
+            with Session(engine) as db, db.begin():
+                job = db.get_one(Job, job_id)
+                job.status = "ok"
+                job.created_at = job.finished_at = now - timedelta(minutes=30)
+            for status, retry in (await issue(), await edit(removed)):
+                assert status == 429 and retry > 900
+            assert len(fake_agent.calls) == 2
+
+    asyncio.run(exercise())
+
+
+def test_admin_can_detach_a_parked_domain_from_a_suspended_site(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+) -> None:
+    settings.license_dev = "0"
+    with Session(engine) as db, db.begin():
+        db.get_one(Account, 1).status = "suspended"
+        db.add(
+            Site(
+                id=1,
+                account_id=1,
+                domain="primary.test",
+                php_version="8.3",
+                aliases=["alias.test"],
+                pointers=["parked.test"],
+                ssl_enabled=True,
+            )
+        )
+    unchanged = {"aliases": ["alias.test"]}
+    removed = {**unchanged, "pointers": []}
+    fake_agent.queue_result(unchanged)
+    fake_agent.queue_result(removed)
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            path = f"{SITES}/1/aliases"
+            response = await client.patch(path, json=unchanged)
+            assert response.status_code == 200 and response.json()["pointers"] == [
+                "parked.test"
+            ]
+            response = await client.patch(
+                path, json={**unchanged, "pointers": ["unrelated.test"]}
+            )
+            assert response.status_code == 422
+            response = await client.patch(path, json=removed, headers=CLIENT_HEADERS)
+            assert response.status_code == 401
+            response = await client.patch(path, json=removed)
+            assert response.status_code == 200, response.text
+            assert response.json()["pointers"] == []
+            assert response.json()["aliases"] == ["alias.test"]
+            assert response.json()["ssl_enabled"] is True
+
+    asyncio.run(exercise())
+    first, second = map(mutation_params, fake_agent.calls)
+    assert "pointers" not in first
+    assert second == {
+        "user": "tenant",
+        "domain": "primary.test",
+        "allow_reissue": False,
+        **removed,
+    }
+    with Session(engine) as db:
+        assert db.get_one(Account, 1).status == "suspended"
+        assert db.get_one(Site, 1).pending_operation is None
+        logged = db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "site.set_aliases",
+                AuditLog.details["allow_reissue"].as_boolean().is_(False),
+            )
+        ).one()
+        assert logged.user_id == 1

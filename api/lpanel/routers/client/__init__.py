@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 
-from lpanel.routers import dns, files, guard, traffic
+from lpanel.routers import activity, dns, files, guard, traffic
 from lpanel.routers.auth import (
     NewPassword,
     UserView,
@@ -55,6 +55,7 @@ router.include_router(backups.router)
 router.include_router(ftp.router)
 router.include_router(webdav.router)
 router.include_router(git_repositories.router)
+router.include_router(activity.client_router)
 
 
 class ClientProfileView(BaseModel):

@@ -18,7 +18,7 @@ const toast = useToasts()
 const { data, pending, error, refresh } = useResource(api.sites, 'Could not load sites.')
 const system = useResource(api.system, 'Could not load installed PHP versions.')
 const { busy, run } = useAction()
-const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string } | null>(null)
+const editing = ref<{ site: AdminSchema['AdminSiteView']; php: string; aliases: string; pointers: string } | null>(null)
 const job = ref<string | null>(null)
 const versions = computed(() => {
   const installed = system.data.value?.php_versions
@@ -32,21 +32,23 @@ function refreshSites() {
 }
 
 function edit(site: AdminSchema['AdminSiteView']) {
-  editing.value = { site, php: site.php_version, aliases: site.aliases.join('\n') }
+  editing.value = { site, php: site.php_version, aliases: site.aliases.join('\n'), pointers: site.pointers.join('\n') }
 }
 
 function save() {
   if (!editing.value) return
   const draft = editing.value
-  const { site, php, aliases } = draft
+  const { site, php, aliases, pointers } = draft
   void run(async (signal) => {
     if (php !== site.php_version) {
       draft.site = await api.setSitePhp(site.id, { php_version: php }, signal)
     }
     if (signal.aborted) return
     const names = splitLines(aliases)
-    if (names.length !== site.aliases.length || names.some((name, index) => name !== site.aliases[index])) {
-      draft.site = await api.setSiteAliases(site.id, { aliases: names }, signal)
+    const retained = splitLines(pointers)
+    const pointersChanged = retained.length !== site.pointers.length || retained.some((name, index) => name !== site.pointers[index])
+    if (pointersChanged || names.length !== site.aliases.length || names.some((name, index) => name !== site.aliases[index])) {
+      draft.site = await api.setSiteAliases(site.id, { aliases: names, ...(pointersChanged ? { pointers: retained } : {}) }, signal)
     }
     if (signal.aborted) return
     editing.value = null
@@ -89,6 +91,7 @@ function issue(site: AdminSchema['AdminSiteView']) {
           <button type="button" @click="system.refresh">Retry</button>
         </small>
         <label class="field">Aliases (one domain per line)<textarea v-model="editing.aliases" rows="4" /></label>
+        <label v-if="editing.site.pointers.length" class="field">Parked domains (delete lines to detach)<textarea v-model="editing.pointers" rows="4" /></label>
         <div class="actions">
           <button class="primary" type="submit">Save site</button>
           <button type="button" @click="editing = null">Cancel</button>
@@ -100,13 +103,14 @@ function issue(site: AdminSchema['AdminSiteView']) {
         <thead role="rowgroup">
           <tr role="row">
             <th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Account ID</th><th role="columnheader" scope="col">PHP</th>
-            <th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th>
+            <th role="columnheader" scope="col">Aliases</th><th role="columnheader" scope="col">Parked domains</th><th role="columnheader" scope="col">SSL</th><th role="columnheader" scope="col">Actions</th>
           </tr>
         </thead>
         <tbody role="rowgroup">
           <tr role="row" v-for="site in data" :key="site.id">
             <th class="mono" role="rowheader" scope="row">{{ site.domain }}</th><td class="mono" role="cell" data-label="Account ID">{{ site.account_id }}</td><td role="cell" data-label="PHP">{{ site.php_version }}</td>
             <td class="mono" role="cell" data-label="Aliases">{{ site.aliases.join(', ') || '—' }}</td>
+            <td class="mono" role="cell" data-label="Parked domains">{{ site.pointers.join(', ') || '—' }}</td>
             <td role="cell" data-label="SSL">
               <Badge :tone="site.ssl_enabled ? 'success' : undefined">{{ site.ssl_enabled ? 'Enabled' : 'Disabled' }}</Badge>
               <small v-if="site.certificate?.expires_at">Expires {{ formatDate(site.certificate?.expires_at) }}</small>

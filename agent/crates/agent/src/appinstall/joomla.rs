@@ -453,7 +453,7 @@ impl Update<'_> {
         check_docroot(self.ops, installed)?;
         let mut txn = ConfigTxn::new(fs.clone());
         let docroot = state::docroot(fs, &installed.user, &installed.domain)?;
-        super::stage_app_vhost(fs, &mut txn, &site, &names, &docroot)?;
+        super::stage_app_vhost(fs, &mut txn, &site, names.attachments(), &docroot)?;
         installed.id.clone_from(&self.pending.id);
         installed.stage(fs, &mut txn)?;
         installed.stage_joomla_receipt(&mut txn)?;

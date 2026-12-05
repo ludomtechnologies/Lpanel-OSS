@@ -352,6 +352,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/disk-usage/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Disk Usage Accounts */
+        get: operations["admin_disk_usage_accounts_api_admin_disk_usage_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/disk-usage/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Disk Usage */
+        get: operations["admin_disk_usage_api_admin_disk_usage_accounts__id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/dns/template": {
         parameters: {
             query?: never;
@@ -740,6 +774,23 @@ export interface paths {
         put?: never;
         /** Copy License Key */
         post: operations["copy_license_key_api_admin_license_key_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/login-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Admin Login Logs */
+        get: operations["admin_login_logs_api_admin_login_logs_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2073,6 +2124,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/client/disk-usage/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Disk Usage Accounts */
+        get: operations["client_disk_usage_accounts_api_client_disk_usage_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/disk-usage/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Disk Usage */
+        get: operations["client_disk_usage_api_client_disk_usage_accounts__id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/client/dns/zones": {
         parameters: {
             query?: never;
@@ -2306,6 +2391,23 @@ export interface paths {
         put?: never;
         /** Recover Password */
         post: operations["recover_password_api_client_jobs__id__appinstall_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/login-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Client Login Logs */
+        get: operations["client_login_logs_api_client_login_logs_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2567,6 +2669,23 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/domains": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set Site Domains */
+        patch: operations["set_site_domains_api_client_sites__id__domains_patch"];
         trace?: never;
     };
     "/api/client/sites/{id}/php": {
@@ -3139,6 +3258,8 @@ export interface components {
             max_databases: number;
             /** Max Db User Connections */
             max_db_user_connections: number;
+            /** Max Domain Attachments */
+            max_domain_attachments: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -3216,6 +3337,8 @@ export interface components {
             pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
+            /** Pointers */
+            pointers: string[];
             /** Ssl Enabled */
             ssl_enabled: boolean;
         };
@@ -3584,6 +3707,8 @@ export interface components {
             disk_mb: number;
             /** Max Databases */
             max_databases: number;
+            /** Max Domain Attachments */
+            max_domain_attachments: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -3638,6 +3763,15 @@ export interface components {
             account_id: number;
             /** Domain */
             domain: string;
+            /** Parent Site Id */
+            parent_site_id?: number | null;
+        };
+        /** ClientSiteDomains */
+        ClientSiteDomains: {
+            /** Aliases */
+            aliases: string[];
+            /** Pointers */
+            pointers: string[];
         };
         /** ClientSslJob */
         ClientSslJob: {
@@ -3929,6 +4063,13 @@ export interface components {
         DiskQuotaSummary: {
             /** Over Quota Accounts */
             over_quota_accounts: number;
+        };
+        /** DiskUsageAccount */
+        DiskUsageAccount: {
+            /** Id */
+            id: string;
+            /** Username */
+            username: string;
         };
         /** DnsAdminZoneView */
         DnsAdminZoneView: {
@@ -4756,6 +4897,42 @@ export interface components {
             /** Token Expires At */
             token_expires_at: string | null;
         };
+        /** LoginEventView */
+        LoginEventView: {
+            /** Attempt Count */
+            attempt_count: number;
+            /** First Seen At */
+            first_seen_at: string | null;
+            /** Id */
+            id: string;
+            /** Ip */
+            ip: string | null;
+            /**
+             * Occurred At
+             * Format: date-time
+             */
+            occurred_at: string;
+            /** Principal */
+            principal: string | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "panel" | "ssh" | "ftp" | "mail";
+            /** Success */
+            success: boolean;
+            /** Throttle Scope */
+            throttle_scope: ("ip" | "pair") | null;
+            /** Two Factor Used */
+            two_factor_used: boolean | null;
+        };
+        /** LoginPage */
+        LoginPage: {
+            /** Items */
+            items: components["schemas"]["LoginEventView"][];
+            /** Next Before Id */
+            next_before_id: string | null;
+        };
         /** LoginRequest */
         LoginRequest: {
             /** Identifier */
@@ -5292,6 +5469,11 @@ export interface components {
              * @default 20
              */
             max_db_user_connections?: number;
+            /**
+             * Max Domain Attachments
+             * @default 10
+             */
+            max_domain_attachments?: number;
             /** Max Sites */
             max_sites: number;
             /** Name */
@@ -5375,6 +5557,8 @@ export interface components {
             max_databases?: number;
             /** Max Db User Connections */
             max_db_user_connections?: number;
+            /** Max Domain Attachments */
+            max_domain_attachments?: number;
             /** Max Sites */
             max_sites?: number;
             /** Name */
@@ -5899,6 +6083,11 @@ export interface components {
         SiteAliases: {
             /** Aliases */
             aliases: string[];
+            /**
+             * Pointers
+             * @description Parked domains to retain. Defaults to retaining all.
+             */
+            pointers?: string[] | null;
         };
         /** SiteCreate */
         SiteCreate: {
@@ -6006,6 +6195,8 @@ export interface components {
             pending_action: ("create" | "delete" | "set_php" | "set_aliases") | null;
             /** Php Version */
             php_version: string;
+            /** Pointers */
+            pointers: string[];
             /** Ssl Enabled */
             ssl_enabled: boolean;
             /**
@@ -6181,6 +6372,47 @@ export interface components {
             status: "up" | "down" | "unknown";
             /** Uptime Percent */
             uptime_percent: number | null;
+        };
+        /** Usage */
+        Usage: {
+            /** Bytes */
+            bytes: number;
+            /** Inodes */
+            inodes: number;
+        };
+        /** UsageBrowse */
+        UsageBrowse: {
+            /** Complete */
+            complete: boolean;
+            /** Directories */
+            directories: components["schemas"]["UsageDirectory"][];
+            /** Directories Truncated */
+            directories_truncated: boolean;
+            /**
+             * Measured At
+             * Format: date-time
+             */
+            measured_at: string;
+            total: components["schemas"]["Usage"];
+        };
+        /** UsageDirectory */
+        UsageDirectory: {
+            /** Name */
+            name: string;
+            /** Parent */
+            parent: number | null;
+            usage: components["schemas"]["Usage"];
+        };
+        /** UsageTotal */
+        UsageTotal: {
+            /** Complete */
+            complete: boolean;
+            /**
+             * Measured At
+             * Format: date-time
+             */
+            measured_at: string;
+            total: components["schemas"]["Usage"];
         };
         /** UserView */
         UserView: {
@@ -7226,6 +7458,57 @@ export interface operations {
             };
         };
     };
+    admin_disk_usage_accounts_api_admin_disk_usage_accounts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiskUsageAccount"][];
+                };
+            };
+        };
+    };
+    admin_disk_usage_api_admin_disk_usage_accounts__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageTotal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_dns_template_api_admin_dns_template_get: {
         parameters: {
             query?: never;
@@ -7988,6 +8271,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LicenseKeyView"];
+                };
+            };
+        };
+    };
+    admin_login_logs_api_admin_login_logs_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -10787,6 +11101,57 @@ export interface operations {
             };
         };
     };
+    client_disk_usage_accounts_api_client_disk_usage_accounts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiskUsageAccount"][];
+                };
+            };
+        };
+    };
+    client_disk_usage_api_client_disk_usage_accounts__id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageBrowse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_own_dns_zones_api_client_dns_zones_get: {
         parameters: {
             query?: never;
@@ -11255,6 +11620,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppInstallPassword"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    client_login_logs_api_client_login_logs_get: {
+        parameters: {
+            query?: {
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginPage"];
                 };
             };
             /** @description Validation Error */
@@ -11831,6 +12227,64 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    set_site_domains_api_client_sites__id__domains_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClientSiteDomains"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteView"];
+                };
+            };
+            /** @description Payment Required */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseRestrictionResponse"];
+                };
+            };
+            /** @description An administrator must approve each new domain. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Operation limit reached. See Retry-After. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

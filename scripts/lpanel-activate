@@ -1332,6 +1332,7 @@ switch_to() (  # switch_to NEW_DIR — returns non-zero if activation fails
     mail_release_compatible "$old" "$new" ||
       die "release switch would detach hosted mail from its database; clear mail for all affected sites first"
     check_suspension_compatibility "$new" || die "target release is incompatible with suspended sites"
+    check_domain_pointers_compatibility "$new" || die "target release is incompatible with parked domains"
     check_site_protection_compatibility "$new" || die "target release is incompatible with site tools. Remove redirects, error pages, and directory protection in Site tools before switching releases"
     check_queue_worker_compatibility "$new" || die "target release is incompatible with Laravel queue workers"
     check_hosted_runtime_compatibility "$new" || die "target release is incompatible with hosted runtimes"

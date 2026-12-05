@@ -259,7 +259,7 @@ pub(super) fn parse(line: &[u8]) -> Option<Event> {
     (!ip.is_loopback()).then_some(Event { ip, source, count })
 }
 
-fn ssh_executable(path: &str) -> bool {
+pub(crate) fn ssh_executable(path: &str) -> bool {
     path == "/usr/sbin/sshd"
         || path
             .strip_prefix("/usr/lib/openssh/")

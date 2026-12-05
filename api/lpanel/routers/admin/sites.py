@@ -41,6 +41,9 @@ class SiteAliases(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     aliases: list[str]
+    pointers: list[str] | None = Field(
+        default=None, description="Parked domains to retain. Defaults to retaining all."
+    )
 
 
 class SitePhp(BaseModel):
@@ -51,7 +54,9 @@ class SitePhp(BaseModel):
     )
 
 
-class SiteCreate(SiteAliases):
+class SiteCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     account_id: int = Field(strict=True, ge=1, le=2**63 - 1)
     domain: str
     aliases: list[str] = Field(default_factory=list)
@@ -81,6 +86,7 @@ class AdminSiteView(BaseModel):
     account_id: int
     domain: str
     aliases: list[str]
+    pointers: list[str]
     php_version: str
     ssl_enabled: bool
     pending_action: Literal["create", "delete", "set_php", "set_aliases"] | None = (
@@ -287,6 +293,7 @@ def set_aliases(
             database_path=database_path,
             settings=settings,
             aliases=data.aliases,
+            pointers=data.pointers,
             user_id=user.id,
             ip=client_ip(request),
         )

@@ -2068,8 +2068,14 @@ fn add_site_docroot(fs: &FsRoot, site: &SiteDocroot) {
     let staging = PathBuf::from(format!("/{domain}.json"));
     site.stage(fs, &staging).unwrap();
     site.publish(fs, &staging).unwrap();
-    let vhost =
-        templates::render_vhost(fs, &site.user, domain, &[format!("www.{domain}")], false).unwrap();
+    let vhost = templates::render_vhost(
+        fs,
+        &site.user,
+        domain,
+        SiteAttachments::aliases_only(&[format!("www.{domain}")]),
+        false,
+    )
+    .unwrap();
     fs.write_atomic(
         vhost.path,
         vhost.contents.as_bytes(),
@@ -2868,8 +2874,14 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
     assert!(!project.starts_with(fixture.at(DOCROOT)));
     assert_eq!(fixture.database_present().await, (true, true));
     assert!(Pending::load(&fixture.ops.fs, "alice").unwrap().is_none());
-    let vhost =
-        templates::render_vhost(&fixture.ops.fs, "alice", "example.com", &[], false).unwrap();
+    let vhost = templates::render_vhost(
+        &fixture.ops.fs,
+        "alice",
+        "example.com",
+        SiteAttachments::default(),
+        false,
+    )
+    .unwrap();
     let manifest = fixture.manifest();
     let root = format!("root /{SITE}/.lpanel-app-{}/public;", manifest.id);
     assert!(vhost.contents.contains(&root));
@@ -2921,8 +2933,14 @@ async fn publishes_all_recipe_steps_and_persists_the_docroot_and_schedule() {
             site::agent_owner(),
         )
         .unwrap();
-    let saved =
-        templates::render_vhost(&fixture.ops.fs, "alice", "example.com", &[], false).unwrap();
+    let saved = templates::render_vhost(
+        &fixture.ops.fs,
+        "alice",
+        "example.com",
+        SiteAttachments::default(),
+        false,
+    )
+    .unwrap();
     assert!(saved.contents.contains(&root));
 
     let result = site::dispatch(
@@ -3937,7 +3955,7 @@ async fn laravel_publishes_only_public_and_schedules_the_opt_in_worker() {
             &fixture.ops.fs,
             "alice",
             "example.com",
-            &["alias.example.com".into()],
+            SiteAttachments::aliases_only(&["alias.example.com".into()]),
             false,
             true,
         )
@@ -4514,9 +4532,14 @@ async fn rebuild_rpc_allows_a_healthy_worker_to_drain() {
 #[tokio::test]
 async fn rebuild_stops_the_queue_before_pruning_the_vhost() {
     let fixture = queue_rebuild_fixture().await;
-    let retained =
-        templates::render_vhost(&fixture.ops.fs, "alice", "retained.example.com", &[], false)
-            .unwrap();
+    let retained = templates::render_vhost(
+        &fixture.ops.fs,
+        "alice",
+        "retained.example.com",
+        SiteAttachments::default(),
+        false,
+    )
+    .unwrap();
     fixture
         .ops
         .fs
@@ -4580,7 +4603,14 @@ async fn rebuild_stops_the_queue_before_pruning_the_vhost() {
 
     // A managed vhost using the pruned domain can now belong to another account.
     add_hosted_site(fs, "bobby", "bobby.example", 24001);
-    let reassigned = templates::render_vhost(fs, "bobby", "example.com", &[], false).unwrap();
+    let reassigned = templates::render_vhost(
+        fs,
+        "bobby",
+        "example.com",
+        SiteAttachments::default(),
+        false,
+    )
+    .unwrap();
     fs.write_atomic(
         &reassigned.path,
         reassigned.contents.as_bytes(),
@@ -5514,9 +5544,15 @@ async fn a_slow_sites_backlog_cannot_fill_other_sites_worker_slots() {
     }
     std::fs::write(
         fixture.at("etc/nginx/lpanel/sites/other.example.conf"),
-        templates::render_vhost(fs, "alice", "other.example", &[], false)
-            .unwrap()
-            .contents,
+        templates::render_vhost(
+            fs,
+            "alice",
+            "other.example",
+            SiteAttachments::default(),
+            false,
+        )
+        .unwrap()
+        .contents,
     )
     .unwrap();
     write_manifest(fs, &scheduled_root(fs, "alice", "other.example", now - 100));
@@ -7257,7 +7293,7 @@ async fn wordpress_copies_refuse_to_publish_files_from_protected_sources() {
     let vhost = templates::render_vhost_with_root_and_rules(
         "alice",
         "example.com",
-        &[],
+        SiteAttachments::default(),
         false,
         true,
         "/home/alice/web/example.com/public_html",

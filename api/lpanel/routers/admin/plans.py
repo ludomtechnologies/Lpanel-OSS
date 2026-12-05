@@ -36,6 +36,7 @@ class AdminPlanView(PublicPlanView):
     id: int
     max_db_user_connections: int
     max_cron_jobs: int
+    max_domain_attachments: int
     mail_quota_mb: int | None
     is_public: bool
     sort_order: int
