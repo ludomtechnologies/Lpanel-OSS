@@ -119,7 +119,10 @@ fn boot_inventory_prepares_only_served_active_policies_and_retains_saved_audit_l
         .unwrap();
         expected.insert(
             audit_directory(user, domain, &policy),
-            active.then_some(policy),
+            active.then_some(ActiveAuditSite {
+                domain: domain.into(),
+                policy,
+            }),
         );
     }
     assert_eq!(audit_sites(&fs).unwrap(), expected);
@@ -133,6 +136,80 @@ fn boot_inventory_prepares_only_served_active_policies_and_retains_saved_audit_l
     .unwrap();
     assert_eq!(
         audit_sites(&fs).unwrap()[&audit_directory("bob", "example.net", &policy("b"))],
-        Some(policy("b"))
+        Some(ActiveAuditSite {
+            domain: "example.net".into(),
+            policy: policy("b")
+        })
     );
+}
+
+#[tokio::test]
+async fn missing_waf_mount_is_visible_in_site_status_and_health_without_a_reload() {
+    use crate::{command::test_support::FakeRunner, config_txn::RecoveryHealth};
+    use std::{fs as std_fs, os::unix::fs::symlink, sync::Arc, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let fs = FsRoot::new(root.path()).unwrap();
+    let runner = Arc::new(FakeRunner::new([]));
+    let ops = Operations::new(fs.clone(), runner.clone(), RecoveryHealth::default());
+    fs.durable_protected_directory(Path::new(templates::SITES_DIR))
+        .unwrap();
+    fs.durable_protected_directory(Path::new(AUDIT_DIR))
+        .unwrap();
+    symlink(AUDIT_DIR, fs.system_path(modsecurity::ENABLED)).unwrap();
+    std_fs::create_dir_all(fs.system_path("/etc")).unwrap();
+    std_fs::write(
+        fs.system_path("/etc/passwd"),
+        "alice:x:1200:1200::/home/alice:/usr/sbin/nologin\n",
+    )
+    .unwrap();
+    let selected = policy("a");
+    let disabled = Policy {
+        mode: Mode::Off,
+        ..policy("b")
+    };
+    for (domain, policy) in [("example.com", &selected), ("example.net", &disabled)] {
+        let vhost = templates::render_vhost_with_root_and_rules(
+            "alice",
+            domain,
+            crate::templates::SiteAttachments::default(),
+            false,
+            false,
+            "/var/www",
+            VhostRules {
+                waf: Some(policy),
+                waf_enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs.write_atomic(vhost.path, vhost.contents.as_bytes(), 0o644, agent_owner())
+            .unwrap();
+    }
+    // A leftover directory on the backing filesystem cannot stand in for the mount.
+    let path = audit_directory("alice", "example.com", &selected);
+    fs.durable_protected_directory(&path).unwrap();
+    let issues = modsecurity::health(&fs);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].service, "example.com");
+    assert_eq!(issues[0].message, STORAGE_MISSING);
+    for (domain, reason) in [
+        ("example.com", Some(STORAGE_MISSING)),
+        ("example.net", None),
+    ] {
+        let response = inspect(
+            &ops,
+            json!({"user": "alice", "domain": domain})
+                .as_object()
+                .unwrap(),
+            Instant::now() + Duration::from_secs(30),
+            false,
+            crate::site::tests::original_system_domains,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["enabled"], true);
+        assert_eq!(response["inactive_reason"], json!(reason));
+    }
+    assert!(runner.calls().is_empty());
 }

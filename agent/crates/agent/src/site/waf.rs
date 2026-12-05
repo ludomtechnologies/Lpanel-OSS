@@ -38,6 +38,7 @@ use super::{
 };
 
 pub(crate) const POLICY_MARKER: &str = "# lpanel-waf: ";
+pub(crate) const STORAGE_MISSING: &str = "WAF inactive: storage missing";
 
 pub(crate) fn read_policy(
     fs: &FsRoot,
@@ -96,7 +97,13 @@ fn parse_policy(value: &str) -> Result<Policy, ResponseError> {
     Ok(policy)
 }
 
-pub(crate) fn audit_sites(fs: &FsRoot) -> io::Result<BTreeMap<PathBuf, Option<Policy>>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ActiveAuditSite {
+    pub domain: String,
+    pub policy: Policy,
+}
+
+pub(crate) fn audit_sites(fs: &FsRoot) -> io::Result<BTreeMap<PathBuf, Option<ActiveAuditSite>>> {
     let invalid = || io::Error::other("invalid managed WAF vhost identity");
     let mut directories = BTreeMap::new();
     for path in super::hosted_vhost_paths(fs).map_err(|error| io::Error::other(error.message))? {
@@ -131,7 +138,10 @@ pub(crate) fn audit_sites(fs: &FsRoot) -> io::Result<BTreeMap<PathBuf, Option<Po
         let active = path.extension().is_some_and(|ext| ext == "conf") && policy.mode != Mode::Off;
         let entry = directories.entry(directory).or_insert(None);
         if active {
-            *entry = Some(policy);
+            *entry = Some(ActiveAuditSite {
+                domain: domain.clone(),
+                policy,
+            });
         }
     }
     Ok(directories)
@@ -139,6 +149,17 @@ pub(crate) fn audit_sites(fs: &FsRoot) -> io::Result<BTreeMap<PathBuf, Option<Po
 
 pub(crate) const OFF_INCLUDE: &str = "/etc/nginx/lpanel/waf-enabled/off*.conf";
 pub(crate) const ACME_FRAGMENT: &str = "acme.conf";
+
+fn inactive_reason(
+    fs: &FsRoot,
+    user: &str,
+    domain: &str,
+    policy: Option<&Policy>,
+) -> Option<&'static str> {
+    let policy = policy.filter(|policy| policy.mode != Mode::Off)?;
+    let path = audit_directory(user, domain, policy);
+    (!modsecurity::audit_storage_ready(fs, &path, policy)).then_some(STORAGE_MISSING)
+}
 
 pub(crate) fn fragment_name(policy: &Policy) -> String {
     // A candidate vhost cannot pick up fragments for a different policy while
@@ -240,7 +261,7 @@ pub(crate) async fn inspect(
         .await
         .map_err(config_error)?;
     let vhosts = hosted_vhosts(&ops.fs, deadline, Some(&selector.user))?;
-    managed_vhost(&vhosts, &selector.user, &selector.domain)?;
+    let (site, _) = managed_vhost(&vhosts, &selector.user, &selector.domain)?;
     let policy = read_policy(&ops.fs, &selector.user, &selector.domain)?;
     if audit {
         let entries = match policy {
@@ -254,7 +275,13 @@ pub(crate) async fn inspect(
         };
         Ok(json!({"entries": entries}))
     } else {
-        Ok(json!({"enabled": modsecurity::enabled(&ops.fs)?, "policy": policy}))
+        let enabled = modsecurity::enabled(&ops.fs)?;
+        let reason = if enabled && site.path == vhost_path(&selector.domain) {
+            inactive_reason(&ops.fs, &selector.user, &selector.domain, policy.as_ref())
+        } else {
+            None
+        };
+        Ok(json!({"enabled": enabled, "policy": policy, "inactive_reason": reason}))
     }
 }
 
@@ -351,7 +378,8 @@ pub(crate) async fn set(
                 .await
                 .map_err(config_error)?;
         }
-        Ok(json!({"enabled": enabled, "policy": policy}))
+        let reason = inactive_reason(fs, user, domain, Some(&policy));
+        Ok(json!({"enabled": enabled, "policy": policy, "inactive_reason": reason}))
     })
     .await
     .map_err(|_| fs_error(io::Error::other("site WAF worker failed")))?

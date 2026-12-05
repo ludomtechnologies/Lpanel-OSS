@@ -1275,3 +1275,4 @@ Do not implement another task's feature to satisfy a dependency: use the interfa
 - R8.2 P2/P3 — Count cached HTML page views and show traffic collection progress (resolved in MR2 fix batch).
 - R8.1 P2 — Probe the actual Postfix instance for uptime where present (resolved in MR2 fix batch).
 - R4.4 P3 — Report a nonresponding Postfix admission milter in doctor and agent health (resolved in MR2 fix batch).
+- R7.4 P3 — Report sites with missing WAF audit storage in doctor, health, and site settings (resolved in MR2 fix batch).

@@ -50,7 +50,10 @@ async fn validates_and_publishes_only_the_owned_vhost_and_rolls_back_rejected_po
     .unwrap();
     assert_eq!(
         result,
-        json!({"enabled": true, "policy": policy("detection_only")})
+        json!({
+            "enabled": true, "policy": policy("detection_only"),
+            "inactive_reason": site_waf::STORAGE_MISSING,
+        })
     );
     let published = fs::read_to_string(fixture.path(VHOST)).unwrap();
     let uid = fixture.owner.uid;

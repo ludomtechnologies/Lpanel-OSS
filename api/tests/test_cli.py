@@ -1092,14 +1092,18 @@ def test_doctor_reports_broken_and_healthy_services(
         quota_reason = f"an enforced XFS project quota is unavailable on {datadir}"
         quota_ready = {"datadir": datadir, "reason": None}
         healthy_info = {"health": {"status": "ok", "recovery_errors": []}}
-        mail_down = {
+        degraded_info = {
             "health": {
                 "status": "degraded",
                 "recovery_errors": [
                     {
                         "service": "Mail admission",
                         "message": "Mail admission is enabled but its Postfix socket is not answering. Mail may be deferred.",
-                    }
+                    },
+                    {
+                        "service": "shop.example.test",
+                        "message": "WAF inactive: storage missing",
+                    },
                 ],
             }
         }
@@ -1108,7 +1112,7 @@ def test_doctor_reports_broken_and_healthy_services(
             healthy_info,
             quota_ready,
             {"pong": True},
-            mail_down,
+            degraded_info,
             quota_ready,
             {"pong": True},
             healthy_info,
@@ -1159,6 +1163,7 @@ def test_doctor_reports_broken_and_healthy_services(
     assert admission.exit_code == 1, admission.output
     assert "Agent health check failed. Mail admission" in admission.stdout
     assert "Postfix socket is not answering. Mail may be deferred." in admission.stdout
+    assert "shop.example.test — WAF inactive: storage missing" in admission.stdout
     assert (
         "Database restore quota OK. Enforced XFS project quota is configured for /var/lib/mariadb."
         in healthy.stdout

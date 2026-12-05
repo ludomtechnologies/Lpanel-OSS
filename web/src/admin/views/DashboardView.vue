@@ -179,7 +179,7 @@ const loadPercent = computed(() => system.data.value?.load ? system.data.value.l
               <dt>Disk</dt><dd>{{ capacity(system.data.value.disk) }}</dd>
               <dt>PHP versions</dt><dd>{{ system.data.value.php_versions?.join(', ') || '—' }}</dd>
             </dl>
-            <ul v-if="system.data.value.health.recovery_errors.length" class="error" aria-label="Recovery errors">
+            <ul v-if="system.data.value.health.recovery_errors.length" class="error" aria-label="Health alerts">
               <li v-for="error in system.data.value.health.recovery_errors" :key="error.service + error.message">
                 {{ error.service }} · {{ error.message }}
               </li>

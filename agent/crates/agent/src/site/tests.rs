@@ -112,7 +112,7 @@ fn shared_pool_change() -> impl Iterator<Item = Output> {
         .chain(successful_restart())
 }
 
-fn original_system_domains(key: &str) -> Result<String, env::VarError> {
+pub(super) fn original_system_domains(key: &str) -> Result<String, env::VarError> {
     match key {
         "LPANEL_PANEL_DOMAIN" => Ok("panel.example.net".into()),
         "LPANEL_MAIL_HOST" => Ok("mail.example.net".into()),

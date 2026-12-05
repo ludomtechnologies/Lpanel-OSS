@@ -66,7 +66,7 @@ function save() {
   void run(async (signal) => {
     const saved = await api.saveWaf(current.id, body, signal)
     if (signal.aborted) return
-    load(saved.settings)
+    if (site.value?.id === current.id) settings.data.value = { id: current.id, view: saved }
     toast.show('Web firewall settings saved.')
   }, 'Could not save web firewall settings.')
 }
@@ -84,6 +84,7 @@ function save() {
           </select>
         </label>
         <ResourceState :pending="settings.pending.value" :error="settings.error.value" @retry="settings.refresh">
+          <p v-if="view?.inactive_reason" class="error" role="alert">{{ view.inactive_reason }}</p>
           <p v-if="view && !view.enabled">Your server administrator needs to enable ModSecurity.</p>
           <form v-else-if="form && view" class="client-surface client-form" @submit.prevent="save">
             <p v-if="!site.editable">Changes require an active hosting account.</p>

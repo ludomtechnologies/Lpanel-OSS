@@ -853,14 +853,18 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let (mut info, admission) = timeout_at(
+        let (mut info, admission, waf_issues) = timeout_at(
             deadline,
             spawn_blocking(move || {
                 let mut info = system_info::collect(&fs);
                 if mail::hosting_enabled() {
                     info["mail_storage"] = mail::storage_health(&fs);
                 }
-                (info, mail::admission_configuration(&fs))
+                (
+                    info,
+                    mail::admission_configuration(&fs),
+                    crate::modsecurity::health(&fs),
+                )
             }),
         )
         .await
@@ -870,6 +874,7 @@ impl Operations {
         errors.extend(self.firewall_boot_issue.clone());
         errors.extend(firewall::ftps_firewall_issue(&self.fs));
         errors.extend(ssh::component::health(&self.fs));
+        errors.extend(waf_issues);
         let admission_issue = match admission {
             Ok(Some(generation)) => crate::config_txn::verify_admission_socket(
                 &self.fs, &generation, deadline,

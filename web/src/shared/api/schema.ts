@@ -7927,6 +7927,8 @@ export interface components {
         WafSiteView: {
             /** Enabled */
             enabled: boolean;
+            /** Inactive Reason */
+            inactive_reason: string | null;
             settings: components["schemas"]["WafSettings"];
         };
         /** WebdavCreate */

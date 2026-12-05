@@ -144,7 +144,11 @@ def test_site_waf_saves_desired_policy_and_recovers_an_uncertain_reply(
                 SITE, json={**SETTINGS, "exclusions": [941320, 920350]}
             )
             assert changed.status_code == 200, changed.text
-            assert changed.json() == {"enabled": True, "settings": SETTINGS}
+            assert changed.json() == {
+                "enabled": True,
+                "settings": SETTINGS,
+                "inactive_reason": None,
+            }
             sent = fake_agent.calls[-1]["params"].copy()
             assert isinstance(sent.pop("dispatch_deadline_ns"), int)
             assert sent == {
@@ -160,6 +164,18 @@ def test_site_waf_saves_desired_policy_and_recovers_an_uncertain_reply(
                     select(AuditLog).where(AuditLog.action == "site.waf.update")
                 )
                 assert entry is not None and entry.user_id == 2
+
+            reason = "WAF inactive: storage missing"
+            fake_agent.queue_result(
+                {"enabled": True, "policy": POLICY, "inactive_reason": reason}
+            )
+            status = await panel.get(SITE)
+            assert status.status_code == 200, status.text
+            assert status.json() == {
+                "enabled": True,
+                "settings": SETTINGS,
+                "inactive_reason": reason,
+            }
 
             turned_off = {**POLICY, "mode": "off"}
             fake_agent.queue_result({"enabled": True, "policy": POLICY})

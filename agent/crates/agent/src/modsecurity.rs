@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use lpanel_proto::{ErrorCode, ResponseError, validate::waf::component_params};
+use lpanel_proto::{
+    ErrorCode, ResponseError,
+    validate::waf::{Policy, component_params},
+};
 use nix::sys::{
     statfs::{TMPFS_MAGIC, fstatfs},
     statvfs::{FsFlags, fstatvfs},
@@ -20,7 +23,8 @@ use crate::{
     account::config_error,
     command::{Command, CommandRunner},
     config_txn::{
-        ConfigGuard, ConfigTxn, recover_locked_configuration, verify_current_nginx_generation,
+        ConfigGuard, ConfigTxn, ServiceRecoveryError, recover_locked_configuration,
+        verify_current_nginx_generation,
     },
     fs_root::{FsRoot, directory_path},
     operations::Operations,
@@ -30,7 +34,9 @@ use crate::{
     },
     site::{
         agent_owner, nginx_command, test_nginx,
-        waf::{ACME_FRAGMENT, audit_sites, fragment_name, nginx_fragment, ruleset},
+        waf::{
+            ACME_FRAGMENT, STORAGE_MISSING, audit_sites, fragment_name, nginx_fragment, ruleset,
+        },
     },
 };
 
@@ -81,6 +87,42 @@ pub(crate) fn enabled(fs: &FsRoot) -> Result<bool, ResponseError> {
         Ok(Some(_)) => Err(fs_error(io::Error::other("invalid WAF include target"))),
         Err(error) => Err(fs_error(error)),
     }
+}
+
+pub(crate) fn audit_storage_ready(fs: &FsRoot, path: &Path, policy: &Policy) -> bool {
+    let check = || -> io::Result<()> {
+        let parent = fs.trusted_directory(Path::new(audit::AUDIT_DIR))?;
+        let storage = fs.trusted_directory(path)?;
+        verify_audit_mount(&storage, parent.metadata()?.dev())?;
+        fs.open_trusted_file(&path.join(fragment_name(policy)), 0o077)?;
+        Ok(())
+    };
+    check().is_ok()
+}
+
+pub(crate) fn health(fs: &FsRoot) -> Vec<ServiceRecoveryError> {
+    let check = || -> Result<Vec<_>, String> {
+        if !enabled(fs).map_err(|error| error.message)? {
+            return Ok(Vec::new());
+        }
+        let inventory = audit_sites(fs).map_err(|error| error.to_string())?;
+        Ok(inventory
+            .into_iter()
+            .filter_map(|(path, site)| {
+                let site = site?;
+                (!audit_storage_ready(fs, &path, &site.policy)).then(|| ServiceRecoveryError {
+                    service: site.domain,
+                    message: STORAGE_MISSING.into(),
+                })
+            })
+            .collect())
+    };
+    check().unwrap_or_else(|_| {
+        vec![ServiceRecoveryError {
+            service: "ModSecurity".into(),
+            message: "Could not inspect managed WAF audit storage.".into(),
+        }]
+    })
 }
 
 pub(crate) async fn status(
@@ -233,13 +275,13 @@ pub async fn prepare_audit_storage(fs: &FsRoot, runner: &dyn CommandRunner) -> i
     let uid = audit::worker_uid(fs)?;
     let mut devices = BTreeSet::from([parent_device]);
     for (path, policy) in directories {
-        if let Some(policy) = policy {
+        if let Some(site) = policy {
             let device = prepare_site_audit_storage(fs, &path, parent_device)?;
             if !devices.insert(device) {
                 return Err(io::Error::other("WAF sites share an audit filesystem"));
             }
             audit::prepare_events(fs, &path, uid)?;
-            publish_site_fragments(fs, &path, &policy)?;
+            publish_site_fragments(fs, &path, &site.policy)?;
         }
     }
     write_fragment(
@@ -338,7 +380,7 @@ pub fn prune_audit_storage(fs: &FsRoot) -> io::Result<()> {
         if let Some(active) = directories.get(&site) {
             // Keep the committed fragment until the next policy transaction.
             // Rollback can then reuse it even if the audit mount is full.
-            let keep = active.as_ref().map(fragment_name);
+            let keep = active.as_ref().map(|site| fragment_name(&site.policy));
             for old in fs.protected_names(&site)? {
                 let candidate = old.as_encoded_bytes();
                 if keep.as_deref().map(std::ffi::OsStr::new) != Some(old.as_os_str())

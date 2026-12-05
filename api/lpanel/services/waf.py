@@ -56,10 +56,12 @@ class WafEnableJob(BaseModel):
 
 class WafState(WafComponent):
     policy: WafPolicy | None
+    inactive_reason: str | None = None
 
 
 class WafSiteView(WafComponent):
     settings: WafSettings
+    inactive_reason: str | None
 
 
 class WafAuditEntry(BaseModel):
@@ -183,7 +185,9 @@ def _view(state: WafState) -> WafSiteView:
         if state.policy
         else WafSettings(mode="off", paranoia_level=1, exclusions=[])
     )
-    return WafSiteView(enabled=state.enabled, settings=settings)
+    return WafSiteView(
+        enabled=state.enabled, settings=settings, inactive_reason=state.inactive_reason
+    )
 
 
 def site_settings(

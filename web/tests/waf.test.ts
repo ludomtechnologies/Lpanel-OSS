@@ -68,7 +68,11 @@ test('a client saves validated settings and switches between per-site audit logs
       expect(request.headers.get('X-CSRF-Token')).toBe('waf-token')
       return Response.json({ enabled: true, settings: updated })
     }
-    if (path.endsWith('/waf')) return Response.json({ enabled: true, settings: first })
+    if (path.endsWith('/waf')) return Response.json({
+      enabled: true,
+      settings: first,
+      inactive_reason: path.includes('/1/') ? 'WAF inactive: storage missing' : null,
+    })
     if (path.endsWith('/audit')) return Response.json({ entries: [{
       time: '2026-12-05', client_ip: '192.0.2.5', method: 'GET', status: 403,
       path: path.includes('/1/') ? '/first-event' : '/second-event', rule_ids: [920350],
@@ -77,6 +81,7 @@ test('a client saves validated settings and switches between per-site audit logs
   })
   const root = mount(WafView, 'client')
   await vi.waitFor(() => expect(root.content).toContain('/first-event'))
+  expect(root.content).toContain('WAF inactive: storage missing')
   const [site, mode, paranoia] = root.findAll('select')
   const [textarea] = root.findAll('textarea')
   const submit = root.findAll('form')[0].props.onSubmit as (event: Event) => void
@@ -100,4 +105,5 @@ test('a client saves validated settings and switches between per-site audit logs
   ;(site.props.onChange as (event: { target: TestNode }) => void)({ target: site })
   await vi.waitFor(() => expect(root.content).toContain('/second-event'))
   expect(root.content).not.toContain('/first-event')
+  expect(root.content).not.toContain('WAF inactive: storage missing')
 })
