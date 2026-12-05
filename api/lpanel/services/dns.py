@@ -546,9 +546,19 @@ class Host:
     owner_id: int
 
 
+def staged_zones(site: Site) -> list[str]:
+    names = (site.pending_operation or {}).get("dns_preflight")
+    return (
+        [name for name in names if isinstance(name, str)]
+        if isinstance(names, list)
+        else []
+    )
+
+
 class Authority:
     def __init__(self, db: Session, settings: Settings, servers: list[str]) -> None:
         self.hosts: dict[str, Host] = {}
+        self.staged: dict[str, Host] = {}
         self.pending_removals: set[str] = set()
         self.subtrees: dict[str, set[int]] = {}
         self.wildcards: dict[str, set[int]] = {}
@@ -581,6 +591,8 @@ class Authority:
             if site.pending_action in ("create", "delete") or account.deletion_pending:
                 continue
             if site.pending_action == "set_aliases":
+                for name in staged_zones(site):
+                    self.staged[name] = Host(site.id, account.id, account.owner_user_id)
                 if "pointers" not in (site.pending_operation or {}):
                     pending.update(stored_name(name) for name in site.pointers)
                 # Keep the committed zones and their records until the edit is
@@ -634,6 +646,11 @@ class Authority:
     def can_publish(self, zone: DnsZone) -> bool:
         return zone.domain not in self.pending_removals and self.owns_zone(zone)
 
+    def can_publish_staged(self, zone: DnsZone) -> bool:
+        return self.staged.get(zone.domain) == Host(
+            zone.site_id, zone.account_id, zone.owner_user_id
+        ) and self.may_authorize(zone.account_id, zone.domain)
+
 
 class ZoneSet:
     """Independent zones cannot be nested in the absence of delegation."""
@@ -674,6 +691,73 @@ def require_authority(db: Session, zone: DnsZone, settings: Settings) -> None:
         raise ZoneConflict("This account cannot currently publish the DNS zone.")
 
 
+def stage_parked_zones(
+    db: Session, settings: Settings, site: Site, account: Account, names: set[str]
+) -> list[str]:
+    staged = staged_zones(site)
+    if not names or not settings.dns_enabled:
+        return staged
+    template = read_template(db, settings)
+    authority = Authority(db, settings, protected_nameservers(db, settings))
+    # Keep the inventory's preference for existing eligible zones and for the
+    # parent when neither zone exists yet.
+    selected = reserved_zones(db)
+    new_names = names - set(staged)
+    for name in sorted(
+        authority.hosts.keys() | new_names, key=lambda name: (name.count("."), name)
+    ):
+        host = authority.hosts.get(name)
+        owner = account.id if host is None else host.account_id
+        try:
+            if domain_key(name) != name:
+                continue
+        except ValueError:
+            continue
+        if not authority.may_authorize(owner, name) or selected.overlaps(name):
+            continue
+        selected.add(name)
+        if name not in new_names:
+            continue
+        zone = db.get(DnsZone, name)
+        if zone is not None:
+            if not withdrawn(zone):
+                continue
+            # REPLACE the withdrawn inventory with a new hosting identity and
+            # revision, retaining no records from the previous owner.
+            zone.site_id = site.id
+            zone.account_id = account.id
+            zone.owner_user_id = account.owner_user_id
+            zone.retiring = False
+            zone.records = record_json(template.records)
+            zone.nameservers = template.nameservers
+            enqueue(zone)
+        else:
+            db.add(
+                DnsZone(
+                    domain=name,
+                    site_id=site.id,
+                    account_id=account.id,
+                    owner_user_id=account.owner_user_id,
+                    records=record_json(template.records),
+                    nameservers=template.nameservers,
+                )
+            )
+        staged.append(name)
+    return staged
+
+
+def retire_staged_zones(db: Session, site: Site) -> None:
+    for name in staged_zones(site):
+        zone = db.get(DnsZone, name)
+        if zone is not None and zone.site_id == site.id:
+            if zone.boot_id is None:
+                # No publication has ever been dispatched for this zone.
+                db.delete(zone)
+            elif not zone.retiring:
+                zone.retiring = True
+                enqueue(zone)
+
+
 def reconcile_inventory(engine: Engine, settings: Settings) -> None:
     with Session(engine) as db, write_transaction(db):
         template = read_template(db, settings)
@@ -708,6 +792,10 @@ def reconcile_inventory(engine: Engine, settings: Settings) -> None:
                 selected.add(name)
 
         for zone in existing.values():
+            if authority.can_publish_staged(zone):
+                # Wait until the site commits before changing this zone's
+                # inventory or advertising replicas.
+                continue
             for replica in zone.replicas:
                 if (
                     targets is not None
@@ -804,7 +892,9 @@ def ownership_generation(zone: DnsZone) -> str:
     ).hexdigest()
 
 
-def claim(engine: Engine, settings: Settings) -> Publication | None:
+def claim(
+    engine: Engine, settings: Settings, *, staged_domain: str | None = None
+) -> Publication | None:
     boot_id = BOOT_ID_PATH.read_text().strip()
     with Session(engine) as db, write_transaction(db):
         cutoff = monotonic_ns()
@@ -816,7 +906,7 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             and_(DnsZone.dnssec_enabled, DnsZone.dnssec_next_at <= now),
             ds_wait_elapsed,
         )
-        candidates = db.execute(
+        query = (
             select(DnsZone.domain, DnsZone.retiring)
             .where(
                 pending,
@@ -834,15 +924,22 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
             )
             .order_by(DnsZone.retiring.desc(), DnsZone.retry_at, DnsZone.domain)
         )
+        if staged_domain is not None:
+            query = query.where(DnsZone.domain == staged_domain, ~DnsZone.retiring)
+        candidates = db.execute(query)
         authority = Authority(db, settings, protected_nameservers(db, settings))
         reservations = reserved_zones(db)
         for domain, retiring in candidates:
             zone = db.get(DnsZone, domain)
             assert zone is not None
-            if not retiring and (
-                not authority.can_publish(zone) or reservations.overlaps(domain)
-            ):
-                continue
+            if not retiring:
+                authorized = (
+                    authority.can_publish(zone)
+                    if staged_domain is None
+                    else authority.can_publish_staged(zone)
+                )
+                if not authorized or reservations.overlaps(domain):
+                    continue
             rollover_id = dns_cluster.published_rollover_id(zone.published or {})
             complete_rollover = (
                 zone.dnssec_enabled
@@ -903,14 +1000,27 @@ def claim(engine: Engine, settings: Settings) -> Publication | None:
 
 
 def publish(
-    engine: Engine, agent: AgentClient, settings: Settings, job: Publication
+    engine: Engine,
+    agent: AgentClient,
+    settings: Settings,
+    job: Publication,
+    *,
+    staged: bool = False,
 ) -> DnsReceipt:
     with Session(engine) as db, ExitStack() as authorization:
 
         def authorize(generation: str) -> bool:
+            if staged:
+                # The site's lifecycle lock and durable name reservations
+                # protect this unsigned zone until the edit commits or retires it.
+                with db.begin():
+                    return check_authorization(generation)
             # The agent already holds its config lock. Hold the SQLite writer
             # lock from the final inventory check until the apply RPC returns.
             authorization.enter_context(write_transaction(db, busy_timeout_ms=1000))
+            return check_authorization(generation)
+
+        def check_authorization(generation: str) -> bool:
             zone = db.get(DnsZone, job.domain)
             if (
                 zone is None
@@ -942,13 +1052,43 @@ def publish(
             ):
                 return False
             authority = Authority(db, settings, protected_nameservers(db, settings))
-            return authority.can_publish(zone) and not reserved_zones(db).overlaps(
-                zone.domain
+            authorized = (
+                authority.can_publish_staged(zone)
+                if staged
+                else authority.can_publish(zone)
             )
+            return authorized and not reserved_zones(db).overlaps(zone.domain)
 
         return DnsReceipt.model_validate(
             asyncio.run(agent.call("dns.apply", job.params, authorize_dns=authorize))
         )
+
+
+def publish_staged(
+    engine: Engine, agent: AgentClient, settings: Settings, names: list[str]
+) -> None:
+    for name in names:
+        job = claim(engine, settings, staged_domain=name)
+        if job is None:
+            with Session(engine) as db:
+                zone = db.get(DnsZone, name)
+                if (
+                    zone is not None
+                    and not zone.retiring
+                    and zone.published is not None
+                    and zone.published_revision == zone.revision
+                    and Authority(
+                        db, settings, protected_nameservers(db, settings)
+                    ).can_publish_staged(zone)
+                    and not reserved_zones(db).overlaps(name)
+                ):
+                    continue
+            raise ZoneConflict("Parked domain DNS is still pending. Retry shortly.")
+        try:
+            finish(engine, job, publish(engine, agent, settings, job, staged=True))
+        except (AgentError, ValueError):
+            finish(engine, job, None)
+            raise
 
 
 def finish(engine: Engine, job: Publication, receipt: DnsReceipt | None) -> None:

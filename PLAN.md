@@ -769,6 +769,8 @@ A visitor can sign up, the admin approves, and the client logs in and manages a 
 - **v1.2:** a client uploads or git-deploys a Next.js, Nuxt, Express or static app, sees the live build log, and gets it served on their domain with HTTPS. Redeploys have zero downtime and plan limits are enforced.
 
 ## Follow-ups
+
+- R1.3 P2 — Publish and verify Lpanel DNS for new parked domains before requesting a TLS certificate (resolved in MR2 fix batch).
 - (from R6.2 review) P3: Compare dedicated IP pool entries as parsed addresses in the API so equivalent IPv6 spellings match consistently with the agent. (resolved in R6.2)
 - (from T16.3 review) P3: Slow nodes can stretch a fleet heartbeat sweep beyond 15 seconds. Preserve the monitoring cadence as the number of unreachable nodes grows.
 - (from T16.3 review) P3: Hide interactive join tokens with the existing secret prompt. (resolved in T16.3)

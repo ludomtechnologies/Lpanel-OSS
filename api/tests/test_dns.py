@@ -12,9 +12,14 @@ from test_sites import ADMIN_HEADERS, CLIENT_HEADERS, SITES, browser
 
 from lpanel.agent import AgentClient, AgentConflictError
 from lpanel.config import Settings
-from lpanel.db import migrate, migration_config, migration_transaction
+from lpanel.db import (
+    migrate,
+    migration_config,
+    migration_transaction,
+    write_transaction,
+)
 from lpanel.middleware import API_BODY_LIMIT, DNS_BODY_LIMIT
-from lpanel.models import Account, AuditLog, DnsZone, Site
+from lpanel.models import Account, AuditLog, DnsZone, Site, SiteDomainAssignment
 from lpanel.services import dns, sites
 
 settings = test_sites.settings
@@ -212,6 +217,91 @@ def test_worker_publishes_and_retries_an_uncertain_revision(
         zone = db.get(DnsZone, OTHER)
         assert zone is not None and zone.published is not None
         assert zone.published["serial"] == 1
+
+
+@pytest.mark.parametrize("failed_at", [None, "dns", "acme"])
+def test_tls_parked_domain_publishes_before_acme_and_withdraws_on_failure(
+    settings: Settings,
+    engine: Engine,
+    fake_agent: FakeAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_at: str | None,
+) -> None:
+    seed(settings, engine)
+    name = "parked.customer-dns.test"
+    desired = {"aliases": [ALIAS], "pointers": [name]}
+    now = dns.time()
+    cutoff = dns.monotonic_ns()
+    monkeypatch.setattr(dns, "time", lambda: now)
+    monkeypatch.setattr(dns, "monotonic_ns", lambda: cutoff)
+    with Session(engine) as db, db.begin():
+        db.get_one(Site, 1).ssl_enabled = True
+        db.add(SiteDomainAssignment(account_id=1, domain=name))
+
+    async def dns_reply() -> dict[str, JsonValue]:
+        # FakeAgent has received the publication authorization. The DNS apply
+        # can still be in progress while another SQLite writer runs.
+        with Session(engine) as db, write_transaction(db, busy_timeout_ms=100):
+            zone = db.get_one(DnsZone, name)
+            assert zone.published is None
+            assert db.get_one(Site, 1).pointers == []
+            assert {
+                "name": "@",
+                "type": "A",
+                "ttl": 300,
+                "value": "192.0.2.2",
+            } in zone.records
+        if failed_at == "dns":
+            return {
+                "ok": False,
+                "error": {"code": "command_failed", "message": "DNS failed"},
+            }
+        return {"ok": True, "result": {"serial": 42}}
+
+    async def acme_reply() -> dict[str, JsonValue]:
+        with Session(engine) as db, write_transaction(db, busy_timeout_ms=100):
+            zone = db.get_one(DnsZone, name)
+            assert zone.published is not None and zone.published["serial"] == 42
+            assert zone.published_revision == zone.revision
+            assert db.get_one(Site, 1).pointers == []
+            assert name not in {row.domain for row in dns.client_zones(db, 2)}
+        if failed_at == "acme":
+            return {
+                "ok": False,
+                "error": {"code": "command_failed", "message": "ACME failed"},
+            }
+        return {"ok": True, "result": desired}
+
+    async def exercise() -> None:
+        async with fake_agent.serve(), browser(settings) as client:
+            fake_agent.queue_response(dns_reply())
+            if failed_at != "dns":
+                fake_agent.queue_response(acme_reply())
+            response = await client.patch(
+                f"https://{settings.panel_domain}/api/client/sites/1/domains",
+                json=desired,
+                headers=CLIENT_HEADERS,
+            )
+            assert response.status_code == (502 if failed_at else 200), response.text
+
+    asyncio.run(exercise())
+    assert [call["op"] for call in fake_agent.calls] == (
+        ["dns.apply"] if failed_at == "dns" else ["dns.apply", "site.set_aliases"]
+    )
+    with Session(engine) as db:
+        site = db.get_one(Site, 1)
+        assert site.pending_operation is None
+        assert site.pointers == ([] if failed_at else [name])
+        assert db.get_one(DnsZone, name).retiring is bool(failed_at)
+    if failed_at:
+        now += dns.RETRY_SECONDS + 1
+        cutoff += (dns.DISPATCH_SECONDS + 1) * 10**9
+        job = dns.claim(engine, settings)
+        assert job is not None and job.domain == name and job.params["records"] is None
+        dns.finish(engine, job, dns.DnsReceipt(serial=None))
+        dns.reconcile_inventory(engine, settings)
+        with Session(engine) as db:
+            assert db.get(DnsZone, name) is None
 
 
 @pytest.mark.parametrize("template", [False, True])

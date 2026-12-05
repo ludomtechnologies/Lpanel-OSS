@@ -10,7 +10,7 @@ from uuid import uuid4
 from idna import IDNAError
 from idna import encode as idna_encode
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, Engine, func, select
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
@@ -430,7 +430,9 @@ def _record_operation(
     boot_id = _BOOT_ID.read_text().strip()
     if previous is not None:
         if {
-            key: value for key, value in previous.items() if key != "dispatch"
+            key: value
+            for key, value in previous.items()
+            if key not in ("dispatch", "dns_preflight")
         } != pending:
             raise SiteConflict(
                 "Retry the site's pending operation with the same values or reconcile it first."
@@ -441,6 +443,11 @@ def _record_operation(
         **pending,
         "dispatch": {"boot_id": boot_id, "deadline_ns": cutoff},
     }
+    if previous is not None and "dns_preflight" in previous:
+        site.pending_operation = {
+            **site.pending_operation,
+            "dns_preflight": previous["dns_preflight"],
+        }
     return previous, cutoff
 
 
@@ -488,6 +495,8 @@ def _call(
                 if op == "site.create" and previous is None:
                     db.delete(site)
                 else:
+                    if previous is None:
+                        dns.retire_staged_zones(db, site)
                     site.pending_operation = previous
         if (
             isinstance(error, AgentValidationError)
@@ -913,6 +922,7 @@ def _edit(
         changes["pointers"] = list(pointers)
     target = f"site:{site_id}"
     domain_order = None
+    staged: list[str] = []
     with lock_site(db, database_path, site_id, owner_user_id=owner_user_id):
         with write_transaction(db):
             site = get(db, site_id)
@@ -949,7 +959,11 @@ def _edit(
                     settings,
                     account_id=account.id,
                     site_id=site_id,
-                    retained_names=(site.domain, *current_names),
+                    retained_names=(
+                        site.domain,
+                        *current_names,
+                        *dns.staged_zones(site),
+                    ),
                 )
                 _require_dns_settled(
                     db,
@@ -994,6 +1008,19 @@ def _edit(
             previous, cutoff = _record_operation(
                 site, {"action": action, **changes}, agent
             )
+            if domain_order is not None:
+                assert settings is not None
+                try:
+                    staged = dns.stage_parked_zones(
+                        db, settings, site, account, desired_pointers - current_name_set
+                    )
+                except dns.DnsUnavailable as error:
+                    raise SiteConflict(str(error)) from error
+                if staged:
+                    site.pending_operation = {
+                        **(site.pending_operation or {}),
+                        "dns_preflight": list(staged),
+                    }
             if owner_user_id is not None and isinstance(value, str):
                 if account.status == "suspended":
                     raise SiteConflict("Reactivate the account before changing PHP.")
@@ -1011,12 +1038,40 @@ def _edit(
 
         settled = False
         try:
+            if staged:
+                assert settings is not None
+                engine = db.get_bind()
+                assert isinstance(engine, Engine)
+                try:
+                    dns.publish_staged(engine, agent, settings, staged)
+                except (AgentError, ValueError) as error:
+                    # No site RPC has started. An uncertain DNS apply keeps its
+                    # lease and name reservation until verified withdrawal.
+                    with write_transaction(db):
+                        site = get(db, site_id)
+                        if previous is None:
+                            dns.retire_staged_zones(db, site)
+                        site.pending_operation = previous
+                    settled = True
+                    raise AgentCommandFailedError(
+                        "Unable to publish DNS for the parked domain."
+                    ) from error
+                with write_transaction(db):
+                    site = get(db, site_id)
+                    cutoff = monotonic_ns() + int(agent.timeout * 1_000_000_000)
+                    site.pending_operation = {
+                        **(site.pending_operation or {}),
+                        "dispatch": {
+                            "boot_id": _BOOT_ID.read_text().strip(),
+                            "deadline_ns": cutoff,
+                        },
+                    }
             result = _call(
                 db, agent, op, params, site_id, previous=previous, cutoff=cutoff
             )
             settled = True
         except AgentError as error:
-            settled = _confirmed_rejection(error)
+            settled = settled or _confirmed_rejection(error)
             raise
         finally:
             if domain_order is not None and settled:
@@ -1108,6 +1163,8 @@ def reconcile(
                             {"expires_at": observed.expires_at}, "expires_at"
                         )
                         record_outcome(db, tls_target, expiry, None)
+            if not applied:
+                dns.retire_staged_zones(db, site)
             site.pending_operation = None
             return site
 
