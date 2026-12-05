@@ -46,6 +46,7 @@ pub(crate) struct Scanner {
     rules: Mutex<Option<Arc<yara::Rules>>>,
     prune: Arc<AsyncMutex<Option<Prune>>>,
     uploads: Mutex<watch::Watcher>,
+    audit_last: Mutex<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -97,7 +98,21 @@ pub(crate) async fn dispatch(
     if let GuardParams::UploadPending { enabled } = params {
         return upload_pending(ops, enabled, deadline).await;
     }
-    let slot = ops.guard_slots.clone().try_acquire_owned().map_err(|_| {
+    if let GuardParams::UploadAlertPending {} = params {
+        return Ok(json!({"alert": ops.guard.uploads()?.pending_alert()}));
+    }
+    let slots = if matches!(
+        params,
+        GuardParams::List {
+            incarnation: Some(_),
+            ..
+        } | GuardParams::UploadScan { ack: Some(_), .. }
+    ) {
+        &ops.guard_alert_slot
+    } else {
+        &ops.guard_slots
+    };
+    let slot = slots.clone().try_acquire_owned().map_err(|_| {
         ResponseError::new(ErrorCode::Conflict, "Guard is busy. Try again shortly.")
     })?;
     let prune = if matches!(params, GuardParams::Prune { .. }) {
@@ -109,7 +124,8 @@ pub(crate) async fn dispatch(
     } else {
         None
     };
-    if matches!(params, GuardParams::UploadScan { .. }) && ops.guard_slots.available_permits() == 0
+    if matches!(params, GuardParams::UploadScan { ack: None, .. })
+        && ops.guard_slots.available_permits() == 0
     {
         return Err(ResponseError::new(
             ErrorCode::Conflict,
@@ -146,10 +162,19 @@ pub(crate) async fn dispatch(
         } => Some((user.clone(), *account_id)),
         GuardParams::Prune { .. }
         | GuardParams::UploadPending { .. }
+        | GuardParams::UploadAlertPending {}
         | GuardParams::Audit { .. } => None,
     };
+    let nonblocking = matches!(
+        params,
+        GuardParams::UploadScan { .. }
+            | GuardParams::List {
+                incarnation: Some(_),
+                ..
+            }
+    );
     let lifecycle = match &target {
-        Some((user, _)) if matches!(params, GuardParams::UploadScan { .. }) => Some(
+        Some((user, _)) if nonblocking => Some(
             ops.try_lock_account_database(user)?
                 .ok_or_else(upload_busy)?,
         ),
@@ -170,30 +195,38 @@ pub(crate) async fn dispatch(
             })?;
             return Prune::batch(&mut progress, &ops, retention_days, deadline).map_err(rpc_error);
         }
-        if let GuardParams::Audit { ack } = params {
+        if let GuardParams::Audit { ack, user } = params {
             let audit = AuditQueue::open(fs).map_err(rpc_error)?;
             if let Some(id) = ack {
-                if let Some(event) = audit.read(&id).map_err(rpc_error)? {
+                if let Some((queue, event)) =
+                    audit.receipt(&id, user.as_deref()).map_err(rpc_error)?
+                {
                     let _account = ops
                         .try_lock_account_database(&event.user)?
                         .ok_or_else(upload_busy)?;
-                    audit.acknowledge(&id).map_err(rpc_error)?;
+                    audit.acknowledge(&event, &queue).map_err(rpc_error)?;
                 }
                 return Ok(json!({"event": null}));
             }
-            return Ok(json!({"event": audit.pending().map_err(rpc_error)?}));
+            let mut last = ops.guard.audit_last.try_lock().map_err(|_| upload_busy())?;
+            return Ok(json!({"event": audit.pending(&mut last).map_err(rpc_error)?}));
         }
         let (user, account_id) = target.ok_or_else(|| {
             ResponseError::new(ErrorCode::Internal, "Guard account target unavailable.")
         })?;
         let owner = account::guard_owner(fs, &user)?;
         let home = files::home(fs, &user, owner).map_err(rpc_error)?;
-        let store = if let GuardParams::UploadScan { incarnation, .. } = &params {
+        let incarnation = match &params {
+            GuardParams::UploadScan { incarnation, .. } => Some(incarnation.as_str()),
+            GuardParams::List { incarnation, .. } => incarnation.as_deref(),
+            _ => None,
+        };
+        let store = if let Some(incarnation) = incarnation {
             let current = Store::incarnation(fs, &user, &home).map_err(rpc_error)?;
-            if current != *incarnation {
+            if current != incarnation {
                 return Err(ResponseError::new(
                     ErrorCode::Conflict,
-                    "The Guard upload turn no longer matches this account.",
+                    "The Guard request no longer matches this account.",
                 ));
             }
             Store::for_incarnation(fs, &user, account_id, &current)
@@ -476,7 +509,8 @@ impl Scanner {
             GuardParams::Prune { .. }
             | GuardParams::List { .. }
             | GuardParams::Audit { .. }
-            | GuardParams::UploadPending { .. } => {
+            | GuardParams::UploadPending { .. }
+            | GuardParams::UploadAlertPending {} => {
                 Err(io::Error::other("invalid account Guard request"))
             }
         }

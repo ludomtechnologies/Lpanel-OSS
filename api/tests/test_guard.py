@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from test_client_api import ORIGIN, headers
 from test_client_api import app as client_app
 
-from lpanel.agent import AgentClient, AgentInternalError
+from lpanel.agent import AgentClient, AgentConflictError, AgentInternalError
 from lpanel.db import write_transaction
 from lpanel.models import Account, AuditLog, GuardAlert, Job, OutboxEmail, Setting
 from lpanel.routers import guard as guard_routes
@@ -540,7 +540,7 @@ def test_guard_schedules_each_due_account_and_saves_policy(app: FastAPI) -> None
         )
 
 
-def test_upload_turn_uses_policy_and_retries_alerts_before_ack(
+def test_upload_scans_continue_during_a_hanging_alert_lookup(
     app: FastAPI, fake_agent: FakeAgent
 ) -> None:
     admin = TestClient(app, base_url=ADMIN, headers=headers("admin"))
@@ -555,6 +555,7 @@ def test_upload_turn_uses_policy_and_retries_alerts_before_ack(
     ).json()["on_upload"]
     engine = app.state.db
     agent = AgentClient(fake_agent.socket_path)
+    fake_agent.script_guard_alert = True
     with Session(engine) as db:
         value = guard.policy(db)
 
@@ -562,12 +563,12 @@ def test_upload_turn_uses_policy_and_retries_alerts_before_ack(
         async with fake_agent.serve():
             pending = {"user": "alice", "incarnation": INCARNATION}
             fake_agent.queue_result({**pending, "user": "noaccount"})
-            await guard._upload_turn(engine, agent, "admin@example.test", value)
+            await guard._upload_turn(engine, agent, value)
             assert [call["op"] for call in fake_agent.calls] == ["guard.upload_pending"]
 
             fake_agent.queue_result(pending)
             fake_agent.queue_error("conflict", "Account changed")
-            await guard._upload_turn(engine, agent, "admin@example.test", value)
+            await guard._upload_turn(engine, agent, value)
             assert [call["op"] for call in fake_agent.calls[-2:]] == [
                 "guard.upload_pending",
                 "guard.upload_scan",
@@ -575,32 +576,64 @@ def test_upload_turn_uses_policy_and_retries_alerts_before_ack(
 
             fake_agent.queue_result(pending)
             fake_agent.queue_result({"alert": FINDING_ID})
+            await guard._upload_turn(engine, agent, value)
+            assert fake_agent.calls[-1]["params"] == {
+                "user": "alice",
+                "account_id": 1,
+                "incarnation": INCARNATION,
+                "quarantine": ["medium"],
+            }
+
+            alert = {"alert": {**pending, "account_id": 1, "id": FINDING_ID}}
+            lookup_started = asyncio.Event()
+
+            async def hang_lookup() -> dict:
+                lookup_started.set()
+                await asyncio.Event().wait()
+                raise AssertionError("Lookup unexpectedly finished")
+
+            fake_agent.queue_result(alert)
+            fake_agent.queue_response(hang_lookup())
+            delivery = asyncio.create_task(
+                guard._upload_alert_turn(engine, agent, "admin@example.test")
+            )
+            await asyncio.wait_for(lookup_started.wait(), 1.0)
+            assert fake_agent.calls[-1]["params"] == {
+                **pending,
+                "account_id": 1,
+                "before": None,
+            }
+            fake_agent.queue_result({**pending, "user": "bob"})
+            fake_agent.queue_result({"alert": None})
+            await guard._upload_turn(engine, agent, value)
+            assert not delivery.done()
+            assert fake_agent.calls[-1]["op"] == "guard.upload_scan"
+            assert fake_agent.calls[-1]["params"]["account_id"] == 2
+            with raises(TimeoutError):
+                await delivery
+
+            fake_agent.queue_result(alert)
             fake_agent.queue_error("internal", "Finding lookup failed")
             with raises(AgentInternalError):
-                await guard._upload_turn(engine, agent, "admin@example.test", value)
-            assert [call["op"] for call in fake_agent.calls[-3:]] == [
-                "guard.upload_pending",
-                "guard.upload_scan",
-                "guard.list",
-            ]
+                await guard._upload_alert_turn(engine, agent, "admin@example.test")
+            assert fake_agent.calls[-1]["op"] == "guard.list"
 
             for _ in range(2):
-                fake_agent.queue_result(pending)
-                fake_agent.queue_result({"alert": FINDING_ID})
+                fake_agent.queue_result(alert)
                 fake_agent.queue_result(page())
                 fake_agent.queue_result({"alert": None})
-                await guard._upload_turn(engine, agent, "admin@example.test", value)
+                assert await guard._upload_alert_turn(
+                    engine, agent, "admin@example.test"
+                )
 
     asyncio.run(exercise())
-    assert fake_agent.calls[-4]["params"] == {"enabled": True}
-    params = {
+    assert fake_agent.calls[-1]["params"] == {
         "user": "alice",
         "account_id": 1,
         "incarnation": INCARNATION,
-        "quarantine": ["medium"],
+        "quarantine": [],
+        "ack": FINDING_ID,
     }
-    assert fake_agent.calls[-3]["params"] == params
-    assert fake_agent.calls[-1]["params"] == {**params, "ack": FINDING_ID}
     with Session(engine) as db:
         assert [row.account_id for row in db.scalars(select(GuardAlert))] == [1]
         assert len(db.scalars(select(OutboxEmail)).all()) == 2
@@ -647,6 +680,7 @@ def test_quarantine_audit_survives_removed_account_and_retries_until_committed(
     agent = AgentClient(fake_agent.socket_path)
     event = {
         "id": FINDING_ID,
+        "user": "alice",
         "account_id": 999,
         "path": FINDING_PATH,
         "severity": "high",
@@ -699,9 +733,60 @@ def test_quarantine_audit_survives_removed_account_and_retries_until_committed(
             fake_agent.queue_result({"event": event})
             fake_agent.queue_response(acknowledge_and_stop())
             await asyncio.wait_for(
-                guard.run_uploads(engine, agent, "admin@example.test", stop), timeout=5
+                guard.run_quarantine_audits(engine, agent, stop), timeout=5
             )
-            assert fake_agent.calls[-1]["params"] == {"ack": FINDING_ID}
+            assert fake_agent.calls[-1]["params"] == {
+                "ack": FINDING_ID,
+                "user": "alice",
+            }
 
     asyncio.run(exercise())
     assert all(call["op"] == "guard.audit" for call in fake_agent.calls)
+
+
+def test_quarantine_audit_drains_another_account_after_a_busy_receipt(
+    app: FastAPI, fake_agent: FakeAgent
+) -> None:
+    fake_agent.script_guard_audit = True
+    engine = app.state.db
+    agent = AgentClient(fake_agent.socket_path)
+    alice = {
+        "id": FINDING_ID,
+        "user": "alice",
+        "account_id": 1,
+        "path": FINDING_PATH,
+        "severity": "high",
+    }
+    bob = {
+        **alice,
+        "id": "b" * 32,
+        "user": "bob",
+        "account_id": 2,
+        "path": "/home/bob/web/inert.php",
+    }
+
+    async def exercise() -> None:
+        async with fake_agent.serve():
+            fake_agent.queue_result({"event": alice})
+            fake_agent.queue_error("conflict", "Alice is busy")
+            with raises(AgentConflictError):
+                await guard._deliver_quarantine_audit(engine, agent)
+            for event in [bob, alice]:
+                fake_agent.queue_result({"event": event})
+                fake_agent.queue_result({"event": None})
+                assert await guard._deliver_quarantine_audit(engine, agent)
+                assert fake_agent.calls[-1]["params"] == {
+                    "ack": event["id"],
+                    "user": event["user"],
+                }
+
+    asyncio.run(exercise())
+    with Session(engine) as db:
+        rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == guard.AUTO_QUARANTINE)
+        ).all()
+        assert {row.target: row.details["account_id"] for row in rows} == {
+            f"guard:{alice['id']}": 1,
+            f"guard:{bob['id']}": 2,
+        }
+        assert len(rows) == 2

@@ -62,6 +62,7 @@ pub(crate) struct Operations {
     pub(crate) runtime_inventory: Arc<Mutex<Option<hosted_runtime::CachedInventory>>>,
     pub(crate) guard: Arc<guard::Scanner>,
     pub(crate) guard_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) guard_alert_slot: Arc<tokio::sync::Semaphore>,
     account_database_locks: Arc<StdMutex<HashMap<String, Weak<Mutex<()>>>>>,
     #[cfg(test)]
     pub(crate) database_session: Option<Arc<Mutex<database::tests::FakeSession>>>,
@@ -352,6 +353,14 @@ pub(crate) const OPERATIONS: &[(&str, Op)] = &[
             deadline,
         ))
     }),
+    ("guard.upload_alert_pending", |ops, params, deadline| {
+        Box::pin(guard::dispatch(
+            ops,
+            validate::GuardAction::UploadAlertPending,
+            params,
+            deadline,
+        ))
+    }),
     ("guard.audit", |ops, params, deadline| {
         Box::pin(guard::dispatch(
             ops,
@@ -578,6 +587,7 @@ impl Operations {
             runtime_inventory: Arc::default(),
             guard: Arc::default(),
             guard_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            guard_alert_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             account_database_locks: Arc::default(),
             #[cfg(test)]
             database_session: None,

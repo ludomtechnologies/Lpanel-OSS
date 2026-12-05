@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io,
     num::NonZeroU64,
-    ops::Bound::{Excluded, Unbounded},
+    ops::Bound::{Excluded, Included, Unbounded},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard},
@@ -16,6 +16,7 @@ use nix::{
     errno::Errno,
     sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify, WatchDescriptor},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
@@ -25,7 +26,8 @@ use crate::{account, fs_root::directory_path, operations::Operations};
 const POLL: Duration = Duration::from_millis(250);
 const ENABLE_LEASE: Duration = Duration::from_secs(60);
 const DISCOVER: Duration = Duration::from_secs(10);
-const REPAIR: Duration = Duration::from_secs(60);
+const RECONCILE: Duration = Duration::from_secs(60);
+const RECONCILE_SLICE: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_secs(2);
 const MAX_WATCHES: usize = 32768;
 const MAX_ACCOUNT_WATCHES: usize = 2048;
@@ -44,6 +46,7 @@ pub(super) struct Watcher {
     watches: usize,
     paths: usize,
     last: String,
+    last_alert: String,
 }
 
 #[derive(Default)]
@@ -57,6 +60,7 @@ struct AccountWatch {
     sweep: Option<Sweep>,
     generation: u64,
     retry: Option<Instant>,
+    reconcile_at: Option<Instant>,
     alerts: Option<String>,
     clamav_expected: bool,
 }
@@ -122,11 +126,17 @@ impl AccountWatch {
     }
 
     fn pending(&self, now: Instant) -> bool {
-        self.ready_path(now).is_some()
-            || self.dirty
-            || self.sweep.is_some()
-            || self.alerts.is_some()
-            || self.retry.is_some_and(|retry| now >= retry)
+        self.ready_path(now).is_some() || self.sweep_ready(now)
+    }
+
+    fn sweep_ready(&self, now: Instant) -> bool {
+        self.urgent(now)
+            || self.sweep.as_ref().is_some_and(|sweep| !sweep.periodic)
+            || self.reconcile_at.is_some_and(|at| now >= at)
+    }
+
+    fn urgent(&self, now: Instant) -> bool {
+        self.dirty || self.retry.is_some_and(|retry| now >= retry)
     }
 }
 
@@ -155,7 +165,15 @@ struct Sweep {
     generation: u64,
     web: Option<DirectoryIdentity>,
     cursor: Vec<files::Position>,
-    degraded: bool,
+    periodic: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct UploadAlert<'a> {
+    user: &'a str,
+    account_id: NonZeroU64,
+    incarnation: &'a str,
+    id: &'a str,
 }
 
 enum Hint<'a> {
@@ -247,14 +265,26 @@ impl Watcher {
 
     fn next(&mut self) -> Option<String> {
         let now = Instant::now();
-        let pending = |(_, account): &(&String, &AccountWatch)| account.pending(now);
-        let (user, _) = self
-            .accounts
-            .range::<String, _>((Excluded(&self.last), Unbounded))
-            .find(pending)
-            .or_else(|| self.accounts.iter().find(pending))?;
-        self.last.clone_from(user);
+        let (user, _) = next_account(&self.accounts, &mut self.last, |account| {
+            account.pending(now)
+        })?;
         Some(user.clone())
+    }
+
+    pub(super) fn pending_alert(&mut self) -> Option<UploadAlert<'_>> {
+        if !self.enabled() {
+            return None;
+        }
+        let (user, account) = next_account(&self.accounts, &mut self.last_alert, |account| {
+            account.alerts.is_some()
+        })?;
+        let (account_id, incarnation) = account.home.as_ref()?;
+        Some(UploadAlert {
+            user,
+            account_id: *account_id,
+            incarnation,
+            id: account.alerts.as_deref()?,
+        })
     }
 
     fn register(&mut self, user: &str, path: PathBuf, directory: &File, generation: u64) -> bool {
@@ -324,12 +354,13 @@ impl Watcher {
             return;
         };
         if !complete {
+            if sweep.periodic {
+                account.reconcile_at = Some(Instant::now() + RECONCILE_SLICE);
+            }
             account.sweep = Some(sweep);
             return;
         }
-        if sweep.degraded {
-            account.schedule_sweep(REPAIR);
-        }
+        account.reconcile_at = Some(Instant::now() + RECONCILE);
         let retired: Vec<_> = account
             .watches
             .iter()
@@ -343,6 +374,19 @@ impl Watcher {
             account.source = None;
         }
     }
+}
+
+fn next_account<'a>(
+    accounts: &'a BTreeMap<String, AccountWatch>,
+    last: &mut String,
+    pending: impl Fn(&AccountWatch) -> bool,
+) -> Option<(&'a String, &'a AccountWatch)> {
+    let entry = accounts
+        .range::<String, _>((Excluded(&*last), Unbounded))
+        .chain(accounts.range::<String, _>((Unbounded, Included(&*last))))
+        .find(|(_, account)| pending(account))?;
+    last.clone_from(entry.0);
+    Some(entry)
 }
 
 impl AccountWatch {
@@ -489,9 +533,15 @@ impl Scanner {
         if !watcher.enabled() {
             return Ok(json!({"alert": null}));
         }
-        let Some(account) = watcher.accounts.get(*user) else {
+        let Some(account) = watcher.accounts.get_mut(*user) else {
             return Ok(json!({"alert": null}));
         };
+        if let Some(ack) = ack {
+            if account.home.as_ref() == Some(&identity) && account.alerts.as_deref() == Some(ack) {
+                account.alerts = None;
+            }
+            return Ok(json!({"alert": account.alerts}));
+        }
         if account.home.as_ref() != Some(&identity) {
             watcher.remove_account(user);
             watcher.accounts.insert(
@@ -507,27 +557,29 @@ impl Scanner {
         let Some(account) = watcher.accounts.get_mut(*user) else {
             return Err(io::Error::other("missing Guard account watch"));
         };
-        if let Some(ack) = ack {
-            if account.alerts.as_deref() == Some(ack) {
-                account.alerts = None;
-            }
-            return Ok(json!({"alert": account.alerts}));
-        }
-        let mut sweep = account.sweep.take();
-        if sweep.is_none()
-            && (account.dirty || account.retry.is_some_and(|retry| Instant::now() >= retry))
-        {
-            account.dirty = false;
-            account.retry = None;
-            account.generation = account.generation.wrapping_add(1);
-            sweep = Some(Sweep {
-                generation: account.generation,
-                web: None,
-                cursor: Vec::new(),
-                degraded: false,
+        let now = Instant::now();
+        let mut sweep = if account.sweep_ready(now) {
+            let urgent = account.urgent(now);
+            account.reconcile_at = None;
+            let mut sweep = account.sweep.take().unwrap_or_else(|| {
+                account.dirty = false;
+                account.retry = None;
+                account.generation = account.generation.wrapping_add(1);
+                Sweep {
+                    generation: account.generation,
+                    web: None,
+                    cursor: Vec::new(),
+                    periodic: !urgent,
+                }
             });
-        }
-        let has_paths = account.ready_path(Instant::now()).is_some();
+            // An overflow or new directory can expedite a paused periodic walk.
+            // Keep the dirty flag for a second walk over entries already visited.
+            sweep.periodic &= !urgent;
+            Some(sweep)
+        } else {
+            None
+        };
+        let has_paths = account.ready_path(now).is_some();
         if sweep.is_none() && !has_paths {
             return Ok(json!({"alert": account.alerts}));
         }
@@ -562,9 +614,9 @@ impl Scanner {
                 }
                 let status = finding.status;
                 let result = if finding.status == Status::Returning {
-                    store.recover_displaced(home, target.owner, finding, deadline)
+                    store.recover_displaced(home, target.owner, finding, recovery_end)
                 } else {
-                    store.recover(home, finding, deadline)
+                    store.recover(home, finding, recovery_end)
                 };
                 recovered |= finding.status != status;
                 if let Err(error) = result {
@@ -590,11 +642,11 @@ impl Scanner {
                 };
                 watcher.paths -= 1;
                 drop(watcher);
-                found |= self.inspect_upload(&mut scan, path, deadline)?;
+                found |= self.inspect_upload(&mut scan, path, hint_end)?;
             }
             if let Some(sweep) = &mut sweep {
                 let end = deadline.min(Instant::now() + TURN / 2);
-                return self.sweep_web(sweep, &mut scan, &mut found, end, deadline);
+                return self.sweep_web(sweep, &mut scan, &mut found, end);
             }
             Ok(true)
         })();
@@ -653,7 +705,6 @@ impl Scanner {
         scan: &mut FileScan<'_, '_>,
         found: &mut bool,
         end: Instant,
-        deadline: Instant,
     ) -> io::Result<bool> {
         let ScanTarget { user, home, .. } = scan.target;
         let web_path = Path::new(WEB);
@@ -661,7 +712,7 @@ impl Scanner {
         if let Some(account) = watcher.accounts.get_mut(*user) {
             account.open_source();
         }
-        sweep.degraded |= !watcher.register(user, PathBuf::new(), home, sweep.generation);
+        watcher.register(user, PathBuf::new(), home, sweep.generation);
         drop(watcher);
         let web = match files::directory(home, web_path) {
             Ok(web) => web,
@@ -675,20 +726,18 @@ impl Scanner {
             sweep.web = Some(identity);
             files::Walk::new(&web)?
         };
-        sweep.degraded |=
-            !self
-                .watcher()?
-                .register(user, web_path.to_owned(), &web, sweep.generation);
+        self.watcher()?
+            .register(user, web_path.to_owned(), &web, sweep.generation);
         for _ in 0..MAX_SWEEP_ENTRIES {
             if Instant::now() >= end {
                 break;
             }
             match walk.step(&web) {
                 Some(Ok(files::Entry::File(path))) => {
-                    *found |= self.inspect_upload(scan, web_path.join(path), deadline)?;
+                    *found |= self.inspect_upload(scan, web_path.join(path), end)?;
                 }
                 Some(Ok(files::Entry::Directory(path, directory))) => {
-                    sweep.degraded |= !self.watcher()?.register(
+                    self.watcher()?.register(
                         user,
                         web_path.join(path),
                         &directory,
@@ -888,6 +937,73 @@ mod tests {
         let bobby = &watcher.accounts["bobby"];
         assert_eq!(bobby.paths[0].path, Path::new("web/index.php"));
         assert!(!bobby.dirty);
+    }
+
+    #[tokio::test]
+    async fn healthy_watches_reconcile_missed_changes_in_bounded_round_robin_slices() {
+        let fixture = Fixture::new();
+        let alice = fixture.path("home/alice/web");
+        let bobby = fixture.path("home/bobby/web");
+        for web in [&alice, &bobby] {
+            fs::create_dir_all(web).unwrap();
+        }
+        for index in 0..=MAX_SWEEP_ENTRIES {
+            fs::write(alice.join(format!("clean-{index}.php")), b"clean").unwrap();
+        }
+        let missed = bobby.join("index.php");
+        fs::write(&missed, b"clean").unwrap();
+        let staging = fixture.path("home/bobby/public/alias.php");
+        fs::hard_link(&missed, &staging).unwrap();
+        start(
+            &mut fixture.ops.guard.uploads().unwrap(),
+            vec!["alice".into(), "bobby".into()],
+        );
+
+        let alice_params = scan_params(&fixture).await;
+        let pending = fixture
+            .call("guard.upload_pending", json!({"enabled": true}))
+            .await;
+        assert_eq!(pending["result"]["user"], "bobby", "{pending}");
+        let bobby_params = json!({"user": "bobby", "incarnation": pending["result"]["incarnation"], "quarantine": ["medium"]});
+        for params in [&alice_params, &bobby_params, &alice_params] {
+            let result = fixture.call("guard.upload_scan", params.clone()).await;
+            assert_eq!(result["ok"], true, "{result}");
+        }
+
+        // A write through the alias outside web bypasses the directory watch.
+        fs::write(&staging, FIXTURE).unwrap();
+        fs::remove_file(staging).unwrap();
+        {
+            let mut watcher = fixture.ops.guard.uploads().unwrap();
+            watcher.collect();
+            assert_eq!(watcher.next(), None);
+            for account in watcher.accounts.values_mut() {
+                assert!(account.source.is_some());
+                assert!(account.reconcile_at.is_some());
+                account.reconcile_at = Some(Instant::now());
+            }
+            assert_eq!(watcher.next().as_deref(), Some("alice"));
+        }
+        let result = fixture
+            .call("guard.upload_scan", alice_params.clone())
+            .await;
+        assert_eq!(result["ok"], true, "{result}");
+        {
+            let mut watcher = fixture.ops.guard.uploads().unwrap();
+            let account = &watcher.accounts["alice"];
+            assert!(
+                account
+                    .sweep
+                    .as_ref()
+                    .is_some_and(|sweep| sweep.periodic && !sweep.cursor.is_empty())
+            );
+            assert!(!account.pending(Instant::now()));
+            assert_eq!(watcher.next().as_deref(), Some("bobby"));
+        }
+        let result = fixture.call("guard.upload_scan", bobby_params).await;
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!missed.exists());
+        assert_eq!(fixture.findings("bobby").await[0]["status"], "quarantined");
     }
 
     #[tokio::test]
@@ -1133,7 +1249,7 @@ mod tests {
         assert_eq!(event, replay);
         for _ in 0..2 {
             let ack = fixture
-                .call("guard.audit", json!({"ack": existing_id}))
+                .call("guard.audit", json!({"user": "alice", "ack": existing_id}))
                 .await;
             assert_eq!(ack["ok"], true, "{ack}");
         }

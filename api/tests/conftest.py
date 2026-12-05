@@ -28,6 +28,7 @@ class FakeAgent:
         self.file_transfers: list[bytes] = []
         self.dns_authorizations: list[str] = []
         self.script_guard_audit = False
+        self.script_guard_alert = False
         self._responses: deque[AgentReply | Awaitable[AgentReply]] = deque()
 
     def queue_result(self, result: JsonValue) -> None:
@@ -88,6 +89,18 @@ class FakeAgent:
                 writer.write(
                     json.dumps(
                         {"id": call["id"], "ok": True, "result": {"event": None}}
+                    ).encode()
+                    + b"\n"
+                )
+                await writer.drain()
+                return
+            if (
+                call["op"] == "guard.upload_alert_pending"
+                and not self.script_guard_alert
+            ):
+                writer.write(
+                    json.dumps(
+                        {"id": call["id"], "ok": True, "result": {"alert": None}}
                     ).encode()
                     + b"\n"
                 )

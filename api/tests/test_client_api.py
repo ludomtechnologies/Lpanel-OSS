@@ -850,9 +850,9 @@ def test_upgrade_order_is_unique_and_applies_only_to_its_existing_account(
         assert db.get_one(Account, 1).plan_id == new_review["plan_id"]
         assert db.get_one(Account, 2).plan_id == 1
         assert db.scalars(
-            select(AuditLog.action).where(
-                AuditLog.target == f"order:{new_review['id']}"
-            )
+            select(AuditLog.action)
+            .where(AuditLog.target == f"order:{new_review['id']}")
+            .order_by(AuditLog.id)
         ).all() == ["order.upgrade_requested", "order.upgrade_approve"]
     assert (
         browser.get(f"{BASE}/upgrade-options").json()["accounts"][0]["pending_order_id"]

@@ -1,9 +1,10 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read},
     num::NonZeroU64,
+    ops::Bound::{Excluded, Included, Unbounded},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -12,12 +13,12 @@ use std::{
 use lpanel_proto::validate::{GuardListKind, GuardSeverity, account_name, guard_id};
 use nix::{
     errno::Errno,
-    fcntl::{AtFlags, Flock, FlockArg, OFlag, openat},
+    fcntl::{AtFlags, OFlag, openat},
     sys::{
         stat::{Mode, fchmod, fstatat, mkdirat},
         statvfs::fstatvfs,
     },
-    unistd::{Gid, Uid, fchown, getegid, geteuid},
+    unistd::{Gid, Uid, UnlinkatFlags, fchown, getegid, geteuid, unlinkat},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::{RenameFlags, renameat_with};
@@ -36,7 +37,7 @@ use super::{
 pub(super) const ROOT: &str = "/home/.lpanel-guard";
 const INCARNATIONS: &str = "/var/lib/lpanel-agent/guard-incarnations";
 const QUARANTINE_AUDIT: &str = "/var/lib/lpanel-agent/guard-quarantine-audit";
-const MAX_PENDING_AUDITS: usize = 1024;
+pub(super) const MAX_ACCOUNT_AUDITS: usize = 64;
 pub(super) const MAX_RECORDS: usize = 512;
 const MAX_ALLOW: usize = 128;
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -175,7 +176,7 @@ pub(super) struct Store<'a> {
     dir: File,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QuarantineAudit {
     pub(super) id: String,
@@ -212,35 +213,41 @@ impl<'a> AuditQueue<'a> {
         })
     }
 
-    fn reserve(&self) -> io::Result<Flock<File>> {
-        let dir = self.store.fs.durable_private_directory(&self.store.path)?;
-        let lock = Flock::lock(dir, FlockArg::LockExclusiveNonblock)
-            .map_err(|(_, error)| io::Error::from(error))?;
-        if self.store.ids()?.len() >= MAX_PENDING_AUDITS {
-            return Err(io::Error::other("Guard quarantine audit queue is full"));
+    fn account(&self, user: &str) -> io::Result<Option<Self>> {
+        let path = self.store.path.join(user);
+        match self.store.fs.trusted_directory(&path) {
+            Ok(dir) => Ok(Some(Self {
+                store: Store {
+                    fs: self.store.fs,
+                    path,
+                    dir,
+                },
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(lock)
+    }
+
+    // All captures and acknowledgments for a username share its lifecycle lock.
+    fn reserve(&self, user: &str) -> io::Result<Self> {
+        let store = Store::open(self.store.fs, self.store.path.join(user))?;
+        if store.ids()?.len() >= MAX_ACCOUNT_AUDITS {
+            return Err(io::Error::other(
+                "Guard account quarantine audit queue is full",
+            ));
+        }
+        Ok(Self { store })
     }
 
     fn record(&self, store: &Store<'_>, finding: &Finding) -> io::Result<()> {
         if self.read(&finding.id)?.is_some() {
             return Err(io::Error::other("Guard quarantine audit ID already exists"));
         }
-        let mut scope = store
-            .path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or_default()
-            .split('-');
-        let (Some(user), Some(account_id), Some(incarnation), None) =
-            (scope.next(), scope.next(), scope.next(), scope.next())
-        else {
-            return Err(io::Error::other("Invalid Guard account scope"));
-        };
+        let (user, account_id, incarnation) = store.audit_identity()?;
         let event = QuarantineAudit {
             id: finding.id.clone(),
             user: user.to_owned(),
-            account_id: account_id.parse().map_err(io::Error::other)?,
+            account_id,
             incarnation: incarnation.to_owned(),
             path: files::display_path(user, &finding.relative),
             severity: finding.severity,
@@ -249,7 +256,7 @@ impl<'a> AuditQueue<'a> {
             .write_json(&self.store.record_path(&event.id, "json"), &event)
     }
 
-    pub(super) fn read(&self, id: &str) -> io::Result<Option<QuarantineAudit>> {
+    fn read(&self, id: &str) -> io::Result<Option<QuarantineAudit>> {
         match self
             .store
             .read_json::<QuarantineAudit>(&self.store.record_path(id, "json"))
@@ -268,7 +275,47 @@ impl<'a> AuditQueue<'a> {
         }
     }
 
-    pub(super) fn pending(&self) -> io::Result<Option<QuarantineAudit>> {
+    pub(super) fn pending(&self, last: &mut String) -> io::Result<Option<QuarantineAudit>> {
+        let mut accounts = BTreeMap::<String, Option<QuarantineAudit>>::new();
+        for entry in fs::read_dir(directory_path(&self.store.dir))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if account_name(&name).is_ok() && entry.file_type()?.is_dir() {
+                accounts.entry(name).or_default();
+            } else if let Some(id) = name.strip_suffix(".json").filter(|id| guard_id(id))
+                && let Some(event) = self.read(id)?
+            {
+                // Earlier releases stored all receipts at the root. Include
+                // their oldest receipt per username in the same rotation.
+                let oldest = accounts.entry(event.user.clone()).or_default();
+                if oldest
+                    .as_ref()
+                    .is_none_or(|previous| event.id < previous.id)
+                {
+                    *oldest = Some(event);
+                }
+            }
+        }
+        let ordered = accounts
+            .range::<String, _>((Excluded(&*last), Unbounded))
+            .chain(accounts.range::<String, _>((Unbounded, Included(&*last))));
+        for (user, legacy) in ordered {
+            last.clone_from(user);
+            if let Some(event) = legacy {
+                return Ok(Some(event.clone()));
+            }
+            if let Some(queue) = self.account(user)?
+                && let Some(event) = queue.oldest()?
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    fn oldest(&self) -> io::Result<Option<QuarantineAudit>> {
         for id in self.store.ids()?.iter().rev() {
             if let Some(event) = self.read(id)? {
                 return Ok(Some(event));
@@ -277,21 +324,80 @@ impl<'a> AuditQueue<'a> {
         Ok(None)
     }
 
+    pub(super) fn receipt(
+        &self,
+        id: &str,
+        user: Option<&str>,
+    ) -> io::Result<Option<(Self, QuarantineAudit)>> {
+        if let Some(user) = user
+            && let Some(queue) = self.account(user)?
+            && let Some(event) = queue.read(id)?
+            && event.user == user
+        {
+            return Ok(Some((queue, event)));
+        }
+        if let Some(event) = self.read(id)?
+            && user.is_none_or(|user| event.user == user)
+        {
+            return Ok(Some((
+                Self {
+                    store: Store {
+                        fs: self.store.fs,
+                        path: self.store.path.clone(),
+                        dir: self.store.dir.try_clone()?,
+                    },
+                },
+                event,
+            )));
+        }
+        // Older callers can acknowledge by ID alone. Current callers supply
+        // the username and go directly to the matching queue.
+        if user.is_none() {
+            for entry in fs::read_dir(directory_path(&self.store.dir))? {
+                let entry = entry?;
+                if let Ok(user) = entry.file_name().into_string()
+                    && account_name(&user).is_ok()
+                    && entry.file_type()?.is_dir()
+                    && let Some(queue) = self.account(&user)?
+                    && let Some(event) = queue.read(id)?
+                    && event.user == user
+                {
+                    return Ok(Some((queue, event)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     // The caller holds the account lifecycle lock. Finish an interrupted
     // commit before removing the audit record that also serves as its decision.
-    pub(super) fn acknowledge(&self, id: &str) -> io::Result<()> {
-        if let Some(event) = self.read(id)? {
-            let store = Store::open(self.store.fs, event.scope())?;
-            match store.read(id) {
-                Ok(mut finding) if finding.status == Status::Conflict => {
-                    self.store.dir.sync_all()?;
-                    store.finish_capture(&mut finding)?;
-                }
-                Ok(_) => store.dir.sync_all()?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
+    pub(super) fn acknowledge(&self, event: &QuarantineAudit, queue: &Self) -> io::Result<()> {
+        // Another acknowledgment may have removed the decision before this
+        // caller acquired the lifecycle lock.
+        if queue.read(&event.id)?.is_none() {
+            return Ok(());
+        }
+        let store = Store::open(self.store.fs, event.scope())?;
+        match store.read(&event.id) {
+            Ok(mut finding) if finding.status == Status::Conflict => {
+                queue.store.dir.sync_all()?;
+                store.finish_capture(&mut finding)?;
             }
-            self.store.remove(id, "json")?;
+            Ok(_) => queue.store.dir.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        queue.store.remove(&event.id, "json")?;
+        if queue.store.path != self.store.path {
+            match unlinkat(
+                &self.store.dir,
+                event.user.as_str(),
+                UnlinkatFlags::RemoveDir,
+            ) {
+                Ok(()) => self.store.dir.sync_all()?,
+                Err(Errno::ENOTEMPTY | Errno::ENOENT) => (),
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -313,6 +419,22 @@ struct Incarnation {
 }
 
 impl<'a> Store<'a> {
+    fn audit_identity(&self) -> io::Result<(&str, NonZeroU64, &str)> {
+        let mut scope = self
+            .path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .split('-');
+        let (Some(user), Some(id), Some(incarnation), None) =
+            (scope.next(), scope.next(), scope.next(), scope.next())
+        else {
+            return Err(io::Error::other("Invalid Guard account scope"));
+        };
+        account_name(user).map_err(|error| io::Error::other(error.message))?;
+        Ok((user, id.parse().map_err(io::Error::other)?, incarnation))
+    }
+
     pub(super) fn account(
         fs: &'a FsRoot,
         user: &str,
@@ -678,8 +800,16 @@ impl<'a> Store<'a> {
         let (parent, name) = files::parent(home, finding.relative_path())?;
         files::ensure_writable_parent(&parent, finding.file.uid)?;
         let lease = files::capture_preflight(&parent, &name, finding.file, deadline)?;
-        let audit = automatic.then(|| AuditQueue::open(self.fs)).transpose()?;
-        let _reservation = audit.as_ref().map(AuditQueue::reserve).transpose()?;
+        let audit = if automatic {
+            let (user, _, _) = self.audit_identity()?;
+            let root = AuditQueue::open(self.fs)?;
+            if root.read(&finding.id)?.is_some() {
+                return Err(io::Error::other("Guard quarantine audit ID already exists"));
+            }
+            Some(root.reserve(user)?)
+        } else {
+            None
+        };
         finding.source_parent = Some(files::identity(&parent)?);
         self.fs.write_atomic(
             self.record_path(&finding.id, "payload"),
@@ -965,11 +1095,11 @@ impl<'a> Store<'a> {
                     self.recover_capture(finding, source, lease.as_ref(), None, deadline)
                 } else {
                     let audit = AuditQueue::open(self.fs)?;
-                    if audit
-                        .read(&finding.id)?
-                        .is_some_and(|event| event.scope() == self.path)
+                    let (user, _, _) = self.audit_identity()?;
+                    if let Some((queue, event)) = audit.receipt(&finding.id, Some(user))?
+                        && event.scope() == self.path
                     {
-                        audit.store.dir.sync_all()?;
+                        queue.store.dir.sync_all()?;
                         return self.finish_capture(finding);
                     }
                     self.rollback_capture(finding, source)

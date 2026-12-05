@@ -803,6 +803,7 @@ pub enum GuardListKind {
 pub enum GuardAction {
     Scan,
     UploadPending,
+    UploadAlertPending,
     UploadScan,
     Audit,
     List,
@@ -828,6 +829,7 @@ pub enum GuardParams {
     UploadPending {
         enabled: bool,
     },
+    UploadAlertPending {},
     UploadScan {
         user: String,
         account_id: std::num::NonZeroU64,
@@ -837,11 +839,13 @@ pub enum GuardParams {
     },
     Audit {
         ack: Option<String>,
+        user: Option<String>,
     },
     List {
         user: String,
         account_id: std::num::NonZeroU64,
         before: Option<String>,
+        incarnation: Option<String>,
     },
     Quarantine {
         user: String,
@@ -890,6 +894,7 @@ pub fn guard_params(
     let action = match action {
         GuardAction::Scan => "scan",
         GuardAction::UploadPending => "upload_pending",
+        GuardAction::UploadAlertPending => "upload_alert_pending",
         GuardAction::UploadScan => "upload_scan",
         GuardAction::Audit => "audit",
         GuardAction::List => "list",
@@ -917,9 +922,15 @@ pub fn guard_params(
             }
             (user, None)
         }
-        GuardParams::UploadPending { .. } => return Ok(decoded),
-        GuardParams::Audit { ack } => {
-            return if ack.as_deref().is_none_or(guard_id) {
+        GuardParams::UploadPending { .. } | GuardParams::UploadAlertPending {} => {
+            return Ok(decoded);
+        }
+        GuardParams::Audit { ack, user } => {
+            return if ack.as_deref().is_none_or(guard_id)
+                && user
+                    .as_deref()
+                    .is_none_or(|user| ack.is_some() && account_name(user).is_ok())
+            {
                 Ok(decoded)
             } else {
                 Err(invalid("invalid Guard audit ID"))
@@ -937,7 +948,17 @@ pub fn guard_params(
             }
             (user, ack.as_deref())
         }
-        GuardParams::List { user, before, .. } => (user, before.as_deref()),
+        GuardParams::List {
+            user,
+            before,
+            incarnation,
+            ..
+        } => {
+            if !incarnation.as_deref().is_none_or(guard_id) {
+                return Err(invalid("invalid Guard home incarnation"));
+            }
+            (user, before.as_deref())
+        }
         GuardParams::Quarantine { user, id, .. }
         | GuardParams::Restore { user, id, .. }
         | GuardParams::Recover { user, id, .. }

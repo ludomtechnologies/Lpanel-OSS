@@ -83,6 +83,7 @@ impl Fixture {
 
     pub(super) async fn call(&self, op: &str, mut params: Value) -> Value {
         if let Some(fields) = params.as_object_mut()
+            && op != "guard.audit"
             && !fields.contains_key("account_id")
             && let Some(user) = fields.get("user").and_then(Value::as_str)
         {
@@ -232,6 +233,10 @@ async fn audit_acknowledgment_finishes_an_interrupted_capture_decision() {
     finding.acl_verified = false;
     finding.status = Status::Conflict;
     store.save(&finding).unwrap();
+    // Receipts from earlier releases are stored directly under the queue root.
+    let queue = fixture.path("var/lib/lpanel-agent/guard-quarantine-audit");
+    let filename = format!("{}.json", finding.id);
+    fs::rename(queue.join("alice").join(&filename), queue.join(&filename)).unwrap();
 
     // There is no current home or incarnation to resolve when delivering this event.
     fs::rename(fixture.path("home/alice"), fixture.path("archived-home")).unwrap();
@@ -247,6 +252,80 @@ async fn audit_acknowledgment_finishes_an_interrupted_capture_decision() {
     assert!(!captured.exists());
     let empty = fixture.call("guard.audit", json!({})).await;
     assert_eq!(empty["result"]["event"], Value::Null);
+}
+
+#[tokio::test]
+async fn quarantine_audit_rotates_past_a_busy_account() {
+    let fixture = Fixture::new();
+    for user in ["alice", "bobby"] {
+        fs::write(
+            fixture.path(&format!("home/{user}/public/busy.php")),
+            FIXTURE,
+        )
+        .unwrap();
+        fixture.scan(user, &["medium"]).await;
+    }
+    let alice_lock = fixture
+        .ops
+        .try_lock_account_database("alice")
+        .unwrap()
+        .unwrap();
+
+    let alice = fixture.call("guard.audit", json!({})).await;
+    let alice = &alice["result"]["event"];
+    assert_eq!(alice["user"], "alice");
+    let alice_ack = json!({"user": "alice", "ack": alice["id"]});
+    let ack = fixture.call("guard.audit", alice_ack.clone()).await;
+    assert_eq!(ack["error"]["code"], "conflict", "{ack}");
+
+    let bobby = fixture.call("guard.audit", json!({})).await;
+    let bobby = &bobby["result"]["event"];
+    assert_eq!(bobby["user"], "bobby");
+    let ack = fixture
+        .call("guard.audit", json!({"ack": bobby["id"]}))
+        .await;
+    assert_eq!(ack["ok"], true, "{ack}");
+
+    drop(alice_lock);
+    let retry = fixture.call("guard.audit", json!({})).await;
+    assert_eq!(&retry["result"]["event"], alice);
+    let ack = fixture.call("guard.audit", alice_ack).await;
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(
+        fixture.call("guard.audit", json!({})).await["result"]["event"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn audit_queue_capacity_only_defers_quarantine_for_the_full_account() {
+    let fixture = Fixture::new();
+    let scope = "/var/lib/lpanel-agent/guard-quarantine-audit/alice";
+    fixture
+        .ops
+        .fs
+        .durable_private_directory(Path::new(scope))
+        .unwrap();
+    let queue = fixture.path(scope.trim_start_matches('/'));
+    for number in 0..store::MAX_ACCOUNT_AUDITS {
+        fs::write(queue.join(format!("{number:032x}.json")), b"{}\n").unwrap();
+    }
+    let alice = fixture.path("home/alice/public/retained.php");
+    let bobby = fixture.path("home/bobby/public/quarantined.php");
+    for path in [&alice, &bobby] {
+        fs::write(path, FIXTURE).unwrap();
+    }
+
+    let report = fixture.scan("alice", &["medium"]).await;
+    assert_eq!(report["errors"], 1);
+    assert!(alice.exists());
+    let report = fixture.scan("bobby", &["medium"]).await;
+    assert_eq!(report["errors"], 0);
+    assert!(!bobby.exists());
+    assert_eq!(
+        fs::read_dir(queue).unwrap().count(),
+        store::MAX_ACCOUNT_AUDITS
+    );
 }
 
 #[tokio::test]
