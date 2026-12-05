@@ -1084,25 +1084,47 @@ def test_doctor_reports_broken_and_healthy_services(
     migrated = runner.invoke(cli.app, ["db", "migrate"])
     assert migrated.exit_code == 0, migrated.output
 
-    async def check_running_agent() -> tuple[Result, Result, Result, Result, Result]:
+    async def check_running_agent() -> tuple[
+        Result, Result, Result, Result, Result, Result
+    ]:
         nonlocal root_only_socket
         datadir = "/var/lib/mariadb"
         quota_reason = f"an enforced XFS project quota is unavailable on {datadir}"
         quota_ready = {"datadir": datadir, "reason": None}
+        healthy_info = {"health": {"status": "ok", "recovery_errors": []}}
+        mail_down = {
+            "health": {
+                "status": "degraded",
+                "recovery_errors": [
+                    {
+                        "service": "Mail admission",
+                        "message": "Mail admission is enabled but its Postfix socket is not answering. Mail may be deferred.",
+                    }
+                ],
+            }
+        }
         for result in (
             {"pong": True},
+            healthy_info,
             quota_ready,
             {"pong": True},
+            mail_down,
+            quota_ready,
+            {"pong": True},
+            healthy_info,
             {"datadir": datadir, "reason": quota_reason},
             {"datadir": datadir, "reason": ""},
             {"pong": True},
+            healthy_info,
             quota_ready,
             {"pong": True},
+            healthy_info,
             quota_ready,
         ):
             fake_agent.queue_result(result)
         async with fake_agent.serve():
             healthy = await asyncio.to_thread(run_doctor)
+            admission = await asyncio.to_thread(run_doctor)
             without_quota = await asyncio.to_thread(run_doctor)
             root_only_socket = True
             inaccessible = await asyncio.to_thread(run_doctor)
@@ -1118,14 +1140,25 @@ def test_doctor_reports_broken_and_healthy_services(
                 config.read_text().replace('"account.example.test"', '""')
             )
             missing_status = await asyncio.to_thread(run_doctor)
-            return healthy, without_quota, inaccessible, malformed_url, missing_status
+            return (
+                healthy,
+                admission,
+                without_quota,
+                inaccessible,
+                malformed_url,
+                missing_status,
+            )
 
-    healthy, without_quota, inaccessible, malformed_url, missing_status = asyncio.run(
-        check_running_agent()
+    healthy, admission, without_quota, inaccessible, malformed_url, missing_status = (
+        asyncio.run(check_running_agent())
     )
     assert healthy.exit_code == 0, healthy.output
     assert "Database OK" in healthy.stdout
     assert "Agent socket OK" in healthy.stdout
+    assert "Agent health OK" in healthy.stdout
+    assert admission.exit_code == 1, admission.output
+    assert "Agent health check failed. Mail admission" in admission.stdout
+    assert "Postfix socket is not answering. Mail may be deferred." in admission.stdout
     assert (
         "Database restore quota OK. Enforced XFS project quota is configured for /var/lib/mariadb."
         in healthy.stdout

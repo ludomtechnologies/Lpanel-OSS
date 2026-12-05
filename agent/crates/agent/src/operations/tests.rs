@@ -128,6 +128,52 @@ async fn postfix_status_detects_an_outage_behind_the_legacy_wrapper() {
 }
 
 #[tokio::test]
+async fn system_health_reports_an_enabled_mail_admission_socket_that_stops_answering() {
+    use tokio::{io::AsyncReadExt, net::UnixListener};
+
+    let root = tempfile::tempdir().unwrap();
+    let ops = operations(&root, Arc::new(FakeRunner::new([])));
+    let read_health =
+        || async { request(&ops, "system.info", json!({})).await["result"]["health"].clone() };
+    assert_eq!(read_health().await["status"], "ok");
+    let generation = "a".repeat(64);
+    write(
+        &root,
+        "etc/postfix/main.cf",
+        &format!(
+            "# BEGIN LPANEL MAIL HOSTING\n\
+             virtual_mailbox_domains = proxy:texthash:/etc/postfix/lpanel-domains\n\
+             virtual_mailbox_maps = proxy:texthash:/etc/postfix/lpanel-mailboxes\n\
+             virtual_alias_maps = proxy:texthash:/etc/postfix/lpanel-aliases\n\
+             lpanel_mail_delivery_routes = proxy:texthash:/etc/postfix/lpanel-transports\n\
+             lpanel_mail_admission = /etc/postfix/lpanel-admission.{generation}\n\
+             # END LPANEL MAIL HOSTING\n"
+        ),
+    );
+    let spool = root.path().join("var/spool/postfix/private");
+    fs::create_dir_all(&spool).unwrap();
+    let listener = UnixListener::bind(spool.join(mail::admission_service(&generation))).unwrap();
+    let responder = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 17];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request[..9], b"\0\0\0\x0dO\0\0\0\x06");
+        stream.write_all(&request).await.unwrap();
+    });
+    assert_eq!(read_health().await["status"], "ok");
+    responder.await.unwrap();
+    let health = read_health().await;
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        health["recovery_errors"],
+        json!([{
+            "service": "Mail admission",
+            "message": "Mail admission is enabled but its Postfix socket is not answering. Mail may be deferred.",
+        }])
+    );
+}
+
+#[tokio::test]
 async fn postfix_start_and_restart_require_a_running_default_instance() {
     for (verb, state, substate, success) in [
         ("start", "failed", "failed", false),

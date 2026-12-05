@@ -853,14 +853,14 @@ impl Operations {
     ) -> Result<Value, ResponseError> {
         validate::system_info_params(params)?;
         let fs = self.fs.clone();
-        let mut info = timeout_at(
+        let (mut info, admission) = timeout_at(
             deadline,
             spawn_blocking(move || {
                 let mut info = system_info::collect(&fs);
                 if mail::hosting_enabled() {
                     info["mail_storage"] = mail::storage_health(&fs);
                 }
-                info
+                (info, mail::admission_configuration(&fs))
             }),
         )
         .await
@@ -870,6 +870,22 @@ impl Operations {
         errors.extend(self.firewall_boot_issue.clone());
         errors.extend(firewall::ftps_firewall_issue(&self.fs));
         errors.extend(ssh::component::health(&self.fs));
+        let admission_issue = match admission {
+            Ok(Some(generation)) => crate::config_txn::verify_admission_socket(
+                &self.fs, &generation, deadline,
+            )
+            .await
+            .err()
+            .map(|_| "Mail admission is enabled but its Postfix socket is not answering. Mail may be deferred."),
+            Ok(None) => None,
+            Err(_) => Some("Could not read the managed Postfix configuration for mail admission."),
+        };
+        if let Some(message) = admission_issue {
+            errors.push(ServiceRecoveryError {
+                service: "Mail admission".into(),
+                message: message.into(),
+            });
+        }
         let status = if errors.is_empty() { "ok" } else { "degraded" };
         info["health"] = json!({"status": status, "recovery_errors": errors});
         Ok(info)

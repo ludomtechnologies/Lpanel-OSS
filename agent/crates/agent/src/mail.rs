@@ -136,6 +136,21 @@ pub(crate) fn storage_health(fs: &FsRoot) -> Value {
     }
 }
 
+pub(crate) fn admission_configuration(fs: &FsRoot) -> io::Result<Option<String>> {
+    match read_file(fs, POSTFIX, MAX_STATE_BYTES) {
+        Ok(config) => active_routes(&config)
+            .map(|routes| {
+                routes
+                    .as_deref()
+                    .and_then(admission_generation)
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| io::Error::other("invalid managed Postfix routing configuration")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn apply(
     ops: &Operations,
     params: &Map<String, Value>,

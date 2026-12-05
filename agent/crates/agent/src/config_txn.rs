@@ -52,6 +52,7 @@ mod mail;
 pub(crate) use app_tree::AppTree;
 pub(crate) mod php_host;
 pub use mail::recover_mail_on_start;
+pub(crate) use mail::verify_admission_socket;
 mod smtp_policy;
 pub use smtp_policy::recover_smtp_policy_on_start;
 mod php_switch;

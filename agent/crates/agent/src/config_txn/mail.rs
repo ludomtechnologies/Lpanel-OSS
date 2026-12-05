@@ -1016,18 +1016,25 @@ async fn verify_postfix_services(
     )
     .await?;
     if let Some(generation) = generation {
-        let socket = fs
-            .system_path("/var/spool/postfix/private")
-            .join(admission_service(generation));
-        // Milter OPTNEG: version 6, no message modifications or optional callbacks.
-        let request = b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0";
-        let response = b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0";
-        verify_postfix_socket(socket, Some(response), Some(request), deadline).await?;
+        verify_admission_socket(fs, generation, deadline).await?;
     }
     if let Some(path) = routes.get(3) {
         verify_delivery_routes(fs, &read_probe_file(fs, path)?, deadline).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn verify_admission_socket(
+    fs: &FsRoot,
+    generation: &str,
+    deadline: Instant,
+) -> Result<(), ConfigError> {
+    let socket = fs
+        .system_path("/var/spool/postfix/private")
+        .join(admission_service(generation));
+    // Milter OPTNEG: version 6, no message modifications or optional callbacks.
+    let frame = b"\0\0\0\x0dO\0\0\0\x06\0\0\0\0\0\0\0\0";
+    verify_postfix_socket(socket, Some(frame), Some(frame), deadline).await
 }
 
 async fn verify_delivery_routes(

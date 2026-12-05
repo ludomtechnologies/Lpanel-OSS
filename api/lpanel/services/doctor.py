@@ -61,6 +61,22 @@ def _agent_socket(path: Path) -> str:
     return f"Agent responded at {path}."
 
 
+def _agent_health(path: Path) -> str:
+    reply = asyncio.run(AgentClient(path, timeout=_TIMEOUT).call("system.info"))
+    health = system.SystemHealth.model_validate(
+        reply.get("health") if isinstance(reply, dict) else None
+    )
+    if health.recovery_errors:
+        raise ValueError(
+            " ".join(
+                f"{issue.service} — {issue.message}" for issue in health.recovery_errors
+            )
+        )
+    if health.status != "ok":
+        raise ValueError("The agent reports degraded health.")
+    return "The agent reports healthy services."
+
+
 def _mail_storage(path: Path) -> str:
     reply = asyncio.run(AgentClient(path, timeout=_TIMEOUT).call("system.info"))
     status = reply.get("mail_storage") if isinstance(reply, dict) else None
@@ -406,7 +422,10 @@ def nginx_check() -> tuple[str, bool, str]:
 
 
 def checks(settings: Settings) -> Iterator[tuple[str, bool | None, str]]:
-    yield _check("Agent socket", partial(_agent_socket, settings.agent_socket))
+    agent_socket = _check("Agent socket", partial(_agent_socket, settings.agent_socket))
+    yield agent_socket
+    if agent_socket[1]:
+        yield _check("Agent health", partial(_agent_health, settings.agent_socket))
     if settings.mail_hosting:
         yield _check("Mail storage", partial(_mail_storage, settings.agent_socket))
     yield _database_restore_quota(settings.agent_socket)
