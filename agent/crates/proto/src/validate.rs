@@ -17,6 +17,7 @@ use crate::{ErrorCode, ResponseError};
 pub mod files;
 mod firewall;
 pub mod hosting_tools;
+pub mod waf;
 pub use firewall::*;
 mod mail;
 pub use mail::*;
@@ -74,6 +75,8 @@ pub struct RebuildSite {
     pub protected_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_tools: Option<hosting_tools::SiteRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf: Option<waf::Policy>,
 }
 
 pub enum RebuildInput<'a> {
@@ -169,6 +172,9 @@ fn rebuild_state(params: &Map<String, Value>) -> Result<RebuildState, ResponseEr
     let sites: Vec<RebuildSite> = rebuild_entries(params, "sites")?;
     for site in &sites {
         hosting_tools::rebuild_protected_paths(&site.protected_paths)?;
+        if let Some(policy) = &site.waf {
+            policy.validate()?;
+        }
     }
     Ok(RebuildState {
         accounts: rebuild_entries(params, "accounts")?,

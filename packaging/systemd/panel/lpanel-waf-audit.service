@@ -1,0 +1,11 @@
+# lpanel-waf-audit-optional-include-v1
+[Unit]
+Description=Prepare capped ModSecurity audit storage
+RequiresMountsFor=/opt/lpanel/current
+StartLimitIntervalSec=0
+ConditionPathIsSymbolicLink=/etc/nginx/lpanel/waf-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent prepare-waf-audit-storage
+TimeoutStartSec=15s

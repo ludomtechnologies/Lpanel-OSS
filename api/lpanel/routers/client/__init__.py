@@ -19,6 +19,7 @@ from lpanel.routers.client import (
     orders,
     resources,
     runtime,
+    waf,
     wordpress,
 )
 from lpanel.routers.dependencies import (
@@ -43,6 +44,7 @@ router.include_router(appinstall.router)
 router.include_router(apps.router)
 router.include_router(files.router, dependencies=[Depends(require_client)])
 router.include_router(hosting_tools.router)
+router.include_router(waf.router)
 router.include_router(runtime.router)
 router.include_router(guard.client_router)
 router.include_router(monitoring.router)

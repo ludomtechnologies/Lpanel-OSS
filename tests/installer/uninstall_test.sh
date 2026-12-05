@@ -150,6 +150,10 @@ cat >"$test_tmp/bin/nginx" <<'STUB'
 set -eu
 [[ "$*" == '-t -q' ]]
 printf '%s\n' "$*" >>"$uninstall_root/nginx.calls"
+if [[ -f "$uninstall_root/run/lpanel-waf/sites/fixture/server.conf" &&
+      ! -e "$uninstall_root/etc/nginx/conf.d/lpanel-panel.conf" ]]; then
+  [[ ! -L "$uninstall_root/etc/nginx/lpanel/waf-enabled" ]]
+fi
 [[ ! -e "$uninstall_root/reject-config" || -f "$uninstall_root/etc/nginx/conf.d/lpanel-panel.conf" ]]
 STUB
 cat >"$test_tmp/bin/findmnt" <<'STUB'
@@ -401,8 +405,30 @@ case "$*" in
 esac
 STUB
 chmod +x "$release/bin/lpanel-agent"
+# Model an enabled site with storage currently mounted. A default uninstall
+# must withdraw its WAF includes before removing the boot initializer.
+waf_link="$uninstall_root/etc/nginx/lpanel/waf-enabled"
+waf_runtime="$uninstall_root/run/lpanel-waf/sites/fixture"
+waf_site="$uninstall_root/etc/nginx/lpanel/sites/customer.test.conf"
+ln -s /run/lpanel-waf/sites "$waf_link"
+mkdir -p "$waf_runtime/events"
+printf 'modsecurity on;\n' >"$waf_runtime/server.conf"
+cat >"$waf_site" <<'CONF'
+server {
+    server_name customer.test;
+    include /etc/nginx/lpanel/waf-enabled/fixture/server.con[f];
+}
+CONF
+cp "$waf_site" "$test_tmp/waf-site"
+cp "$repo/packaging/systemd/panel/"lpanel-waf-audit{.service,-retention.service,-retention.timer} \
+  "$uninstall_root/etc/systemd/system/"
 (cd "$test_tmp/caller" && PYTHONPATH="$PWD" bash "../default/opt/lpanel/current/uninstall.sh") >"$test_tmp/default.log"
 assert_removed
+[[ ! -L "$waf_link" && -f "$waf_runtime/server.conf" ]]
+[[ ! -e "$uninstall_root/etc/systemd/system/lpanel-waf-audit.service" ]]
+cmp "$test_tmp/waf-site" "$waf_site"
+rm -rf -- "$uninstall_root/run/lpanel-waf"
+nginx -t -q
 grep -Fq 'Installer credentials retained at /root/lpanel-credentials.txt.' "$test_tmp/default.log"
 [[ -f "$uninstall_root/root/lpanel-credentials.txt" && -f "$uninstall_root/identities/passwd/lpanel" &&
    ! -d "$uninstall_root/etc/systemd/system/lpanel-update.timer.d" ]]

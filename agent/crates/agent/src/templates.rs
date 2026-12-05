@@ -12,7 +12,11 @@ use ring::digest::{SHA256, digest};
 
 use crate::{
     fs_root::FsRoot,
-    site::hosting_tools::{self, Rules},
+    modsecurity,
+    site::{
+        hosting_tools::{self, Rules},
+        waf,
+    },
     system_info::PHP_ROOT,
 };
 
@@ -165,16 +169,27 @@ pub(crate) fn render_vhost_with_tls(
     render_vhost_with_root(fs, user, domain, aliases, suspended, has_tls, &root)
 }
 
+#[derive(Default)]
+pub(crate) struct VhostRules<'a> {
+    pub tools: Option<&'a Rules>,
+    pub waf: Option<&'a validate::waf::Policy>,
+    pub waf_enabled: bool,
+}
+
 pub(crate) fn render_vhost_with_saved_rules(
     fs: &FsRoot,
     user: &str,
     domain: &str,
     aliases: &[String],
     suspended: bool,
-    rules: Option<&Rules>,
+    rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     let root = hosted_docroot(fs, user, domain, suspended)?;
     let tls = hosted_tls(fs, domain)?;
+    let rules = VhostRules {
+        waf_enabled: modsecurity::enabled(fs)?,
+        ..rules
+    };
     render_vhost_with_root_and_rules(user, domain, aliases, suspended, tls, &root, rules)
 }
 
@@ -203,6 +218,11 @@ pub(crate) fn render_vhost_with_root(
     let rules = (!suspended)
         .then(|| hosting_tools::read(fs, user, domain))
         .transpose()?;
+    let policy = if suspended {
+        None
+    } else {
+        waf::read_policy(fs, user, domain)?
+    };
     render_vhost_with_root_and_rules(
         user,
         domain,
@@ -210,7 +230,11 @@ pub(crate) fn render_vhost_with_root(
         suspended,
         has_tls,
         root,
-        rules.as_ref(),
+        VhostRules {
+            tools: rules.as_ref(),
+            waf: policy.as_ref(),
+            waf_enabled: modsecurity::enabled(fs)?,
+        },
     )
 }
 
@@ -221,9 +245,21 @@ pub(crate) fn render_vhost_with_root_and_rules(
     suspended: bool,
     has_tls: bool,
     root: &str,
-    rules: Option<&Rules>,
+    rules: VhostRules<'_>,
 ) -> Result<RenderedConfig, ResponseError> {
     let log_stem = file_stem(domain, ACCESS_LOG_SUFFIX);
+    let policy = rules.waf.filter(|_| !suspended);
+    let active_policy = policy.filter(|policy| policy.mode != validate::waf::Mode::Off);
+    let (waf_include, waf_acme) = match active_policy {
+        Some(policy) => {
+            let (server, acme) = waf::nginx_includes(user, domain, policy);
+            (Some(server), Some(acme))
+        }
+        None => (
+            (rules.waf_enabled || policy.is_some()).then(|| waf::OFF_INCLUDE.to_owned()),
+            None,
+        ),
+    };
     let context = context! {
         user => user,
         suspended => suspended.then_some(SUSPENDED_MARKER),
@@ -234,7 +270,13 @@ pub(crate) fn render_vhost_with_root_and_rules(
         // The recipe's public entrypoint is preserved across vhost renders.
         front_controller => root.ends_with("/public"),
         socket => php_socket(user),
-        tools => rules.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
+        tools => rules.tools.filter(|_| !suspended).and_then(|rules| hosting_tools::nginx_rules(user, domain, rules)),
+        waf_policy => policy.map(serde_json::to_string).transpose().map_err(|error| {
+            ResponseError::new(ErrorCode::Internal, format!("cannot render WAF policy: {error}"))
+        })?,
+        waf_include => waf_include,
+        waf_acme => waf_acme,
+        waf_active => active_policy.is_some(),
         hosted_apps_include => crate::hosted_runtime::proxy_include(user, domain),
         access_log => format!("/var/log/nginx/domains/{log_stem}{ACCESS_LOG_SUFFIX}"),
         error_log => format!("/var/log/nginx/domains/{log_stem}.error.log"),

@@ -464,6 +464,7 @@ fn prepare_transaction(
     paths.extend(stage_rules(fs, &mut txn, &user, &domain, new, false)?);
     let root = crate::appinstall::docroot(fs, &user, &domain)?;
     let tls = templates::has_tls(fs, &templates::certificate_dir(&domain)).map_err(fs_error)?;
+    let waf = super::waf::read_policy(fs, &user, &domain)?;
     let mut rendered = templates::render_vhost_with_root_and_rules(
         &user,
         &domain,
@@ -471,7 +472,11 @@ fn prepare_transaction(
         false,
         tls,
         &root,
-        Some(new),
+        templates::VhostRules {
+            tools: Some(new),
+            waf: waf.as_ref(),
+            waf_enabled: crate::modsecurity::enabled(fs)?,
+        },
     )?;
     append_create_marker(&mut rendered.contents, site.create_request.as_deref());
     txn.stage(&site.path, rendered.contents, 0o644, agent_owner())

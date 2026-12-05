@@ -42,11 +42,13 @@ const BASE_PACKAGES: &[&str] = &[
 ];
 
 mod packages;
+pub(crate) use packages::{DistributionDependency, DistributionInstall};
 use packages::{PackageChange, PackageState, install_args, plan_install, plan_remove};
 
 pub(crate) struct PhpHost<'a> {
     pub fs: &'a FsRoot,
     pub runner: &'a dyn CommandRunner,
+    pub package_unit: Option<&'static str>,
 }
 
 impl<'a> From<&'a Operations> for PhpHost<'a> {
@@ -54,6 +56,7 @@ impl<'a> From<&'a Operations> for PhpHost<'a> {
         Self {
             fs: &ops.fs,
             runner: ops.runner.as_ref(),
+            package_unit: None,
         }
     }
 }
@@ -313,6 +316,101 @@ fn official_indexes<'a>(policy: &'a str, platform: &Distribution) -> HashSet<&'a
         }
     }
     indexes
+}
+
+pub(crate) async fn prepare_distribution_install(
+    host: &PhpHost<'_>,
+    names: &[&str],
+    dependency: &DistributionDependency<'_>,
+    deadline: Instant,
+) -> Result<Option<DistributionInstall>, ResponseError> {
+    distribution_install_plan(host, names, dependency, true, deadline).await
+}
+
+pub(crate) async fn check_distribution_install(
+    host: &PhpHost<'_>,
+    names: &[&str],
+    dependency: &DistributionDependency<'_>,
+    deadline: Instant,
+) -> Result<(), ResponseError> {
+    distribution_install_plan(host, names, dependency, false, deadline)
+        .await
+        .map(|_| ())
+}
+
+async fn distribution_install_plan(
+    host: &PhpHost<'_>,
+    names: &[&str],
+    dependency: &DistributionDependency<'_>,
+    refresh: bool,
+    deadline: Instant,
+) -> Result<Option<DistributionInstall>, ResponseError> {
+    let platform = distribution(host.fs)
+        .ok_or_else(|| conflict("This component is unavailable for this distribution."))?;
+    check_package_database(host, deadline).await?;
+    if packages::dirty_dpkg_journal(host.fs)? {
+        return Err(interrupted());
+    }
+    let before = PackageState::read(host, deadline).await?;
+    let missing = names
+        .iter()
+        .copied()
+        .filter(|name| !before.is_installed(name))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        dependency.check(&before, None)?;
+        return Ok(None);
+    }
+    if refresh {
+        apt_output(
+            host,
+            APT_GET,
+            &["--error-on=any", "update"],
+            deadline,
+            "Refresh APT package indexes",
+        )
+        .await?;
+    }
+    let policy = source_policy(host, deadline).await?;
+    let official = official_indexes(&policy, &platform);
+    let args = std::iter::once("madison")
+        .chain(missing.iter().copied())
+        .collect::<Vec<_>>();
+    let catalog = apt_output(
+        host,
+        APT_CACHE,
+        &args,
+        deadline,
+        "Find distribution package versions",
+    )
+    .await?;
+    let mut requests = Vec::with_capacity(missing.len());
+    for name in missing {
+        let (_, version, _) = package_offers(&catalog)
+            .find(|(package, version, index)| {
+                *package == name && valid_package_version(version) && official.contains(index)
+            })
+            .ok_or_else(|| {
+                conflict("The required packages are unavailable from the distribution.")
+            })?;
+        requests.push(format!("{name}={version}"));
+    }
+    let mut plan = packages::simulate_install(
+        host,
+        &before,
+        requests,
+        deadline,
+        |name, _| names.contains(&name),
+        false,
+    )
+    .await?;
+    dependency.check(&before, Some(&plan))?;
+    plan.verify_sources(host, deadline, |_, index| official.contains(index))
+        .await?;
+    if refresh {
+        plan.cache_rollback(host, &before, deadline).await?;
+    }
+    Ok(Some(DistributionInstall::new(before, plan)))
 }
 
 fn is_vendor_index(index: &str, platform: &Distribution) -> bool {
@@ -972,11 +1070,47 @@ async fn package_run(
     if remaining.is_zero() {
         return Err(package_failed(step));
     }
-    let command = apt_command(APT_GET, args.iter().copied(), remaining).wait_for_exit_on_failure();
+    let command = package_mutation(ops, APT_GET, args, remaining);
     match ops.runner.run(&command).await {
         Ok(output) if output.status.success() => Ok(()),
         Ok(output) if output.status.code().is_some() => Err(package_failed(step)),
         _ => Err(interrupted()),
+    }
+}
+
+fn package_mutation(
+    host: &PhpHost<'_>,
+    program: &str,
+    args: &[&str],
+    remaining: Duration,
+) -> Command {
+    let command = apt_command(program, args.iter().copied(), remaining).wait_for_exit_on_failure();
+    match host.package_unit {
+        Some(unit) => command.wrap(
+            "/usr/bin/systemd-run",
+            [
+                "--quiet".to_owned(),
+                "--wait".to_owned(),
+                "--pipe".to_owned(),
+                "--collect".to_owned(),
+                format!("--unit={unit}"),
+                "--property=Type=exec".to_owned(),
+                "--property=KillMode=control-group".to_owned(),
+                // Distro nginx package triggers use invoke-rc.d. Also suppress
+                // the systemd helper and direct systemctl calls in this unit.
+                // These mounts disappear with the package writer, including
+                // during dpkg journal repair and interrupted-install rollback.
+                "--property=BindReadOnlyPaths=/usr/bin/true:/usr/sbin/invoke-rc.d /usr/bin/true:/usr/bin/deb-systemd-invoke /usr/bin/true:/usr/bin/systemctl".to_owned(),
+                "--property=TimeoutStopSec=10s".to_owned(),
+                format!(
+                    "--property=RuntimeMaxSec={}ms",
+                    remaining.as_millis().max(1)
+                ),
+                "--".to_owned(),
+            ],
+            remaining + Duration::from_secs(15),
+        ),
+        None => command,
     }
 }
 

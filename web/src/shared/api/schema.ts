@@ -1368,6 +1368,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/tools/waf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Component */
+        get: operations["component_api_admin_tools_waf_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/tools/waf/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable */
+        post: operations["enable_api_admin_tools_waf_enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/updates": {
         parameters: {
             query?: never;
@@ -2421,6 +2455,41 @@ export interface paths {
         };
         /** Site Incidents */
         get: operations["site_incidents_api_client_sites__id__uptime_incidents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/waf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Settings */
+        get: operations["site_settings_api_client_sites__id__waf_get"];
+        /** Save Settings */
+        put: operations["save_settings_api_client_sites__id__waf_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/client/sites/{id}/waf/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Site Audit */
+        get: operations["site_audit_api_client_sites__id__waf_audit_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5389,6 +5458,58 @@ export interface components {
              */
             token: string;
         };
+        /** WafAudit */
+        WafAudit: {
+            /** Entries */
+            entries: components["schemas"]["WafAuditEntry"][];
+        };
+        /** WafAuditEntry */
+        WafAuditEntry: {
+            /** Client Ip */
+            client_ip: string | null;
+            /** Method */
+            method: string;
+            /** Path */
+            path: string;
+            /** Rule Ids */
+            rule_ids: number[];
+            /** Status */
+            status: number | null;
+            /** Time */
+            time: string;
+        };
+        /** WafComponentView */
+        WafComponentView: {
+            /** Enabled */
+            enabled: boolean;
+            /** Pending Job Id */
+            pending_job_id: string | null;
+            /** Unavailable Reason */
+            unavailable_reason: string | null;
+        };
+        /** WafEnableJob */
+        WafEnableJob: {
+            /** Job Id */
+            job_id: string;
+        };
+        /** WafSettings */
+        WafSettings: {
+            /** Exclusions */
+            exclusions: number[];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "off" | "detection_only" | "on";
+            /** Paranoia Level */
+            paranoia_level: number;
+        };
+        /** WafSiteView */
+        WafSiteView: {
+            /** Enabled */
+            enabled: boolean;
+            settings: components["schemas"]["WafSettings"];
+        };
     };
     responses: never;
     parameters: never;
@@ -8296,6 +8417,46 @@ export interface operations {
             };
         };
     };
+    component_api_admin_tools_waf_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WafComponentView"];
+                };
+            };
+        };
+    };
+    enable_api_admin_tools_waf_enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WafEnableJob"];
+                };
+            };
+        };
+    };
     get_updates_api_admin_updates_get: {
         parameters: {
             query?: never;
@@ -10506,6 +10667,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IncidentPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    site_settings_api_client_sites__id__waf_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WafSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_settings_api_client_sites__id__waf_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WafSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WafSiteView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    site_audit_api_client_sites__id__waf_audit_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number | string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WafAudit"];
                 };
             };
             /** @description Validation Error */

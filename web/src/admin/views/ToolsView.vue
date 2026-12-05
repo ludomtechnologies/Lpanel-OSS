@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import PhpVersions from './PhpVersions.vue'
+import ModSecurity from './ModSecurity.vue'
 import PageHeader from '../../shared/components/PageHeader.vue'
 import { computed, ref, watch } from 'vue'
 
@@ -89,5 +90,6 @@ function changeAutoUpdate(event: globalThis.Event) {
       <JobProgress v-if="jobId" :job-id="jobId" :load-job="job" @settled="updateSettled" />
     </section>
     <PhpVersions />
+    <ModSecurity />
   </section>
 </template>

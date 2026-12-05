@@ -13,6 +13,7 @@ const icons = {
   ssl: ShieldCheck,
   'cron-jobs': Clock,
   'site-tools': Settings2,
+  waf: ShieldCheck,
   guard: ShieldCheck,
   mail: Mail,
   backups: Database,

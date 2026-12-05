@@ -78,6 +78,27 @@ type Op = for<'a> fn(
 ) -> Pin<Box<dyn Future<Output = Result<Value, ResponseError>> + Send + 'a>>;
 
 pub(crate) const OPERATIONS: &[(&str, Op)] = &[
+    ("waf.status", |ops, params, deadline| {
+        Box::pin(crate::modsecurity::status(ops, params, deadline))
+    }),
+    ("waf.enable", |ops, params, deadline| {
+        Box::pin(crate::modsecurity::enable(ops, params, deadline))
+    }),
+    ("site.waf", |ops, params, deadline| {
+        Box::pin(site::waf::inspect(ops, params, deadline, false, |key| {
+            std::env::var(key)
+        }))
+    }),
+    ("site.waf_audit", |ops, params, deadline| {
+        Box::pin(site::waf::inspect(ops, params, deadline, true, |key| {
+            std::env::var(key)
+        }))
+    }),
+    ("site.set_waf", |ops, params, deadline| {
+        Box::pin(site::waf::set(ops, params, deadline, |key| {
+            std::env::var(key)
+        }))
+    }),
     ("system.ping", |_, params, _| {
         Box::pin(async move {
             validate::ping_params(params)?;

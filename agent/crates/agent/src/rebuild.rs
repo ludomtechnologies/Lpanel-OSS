@@ -30,8 +30,8 @@ use crate::{
     },
     system_info::PHP_ROOT,
     templates::{
-        MANAGED_MARKER, POOL_MARKER, SITES_DIR, pool_directory, pool_path, render_php_pool,
-        render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
+        MANAGED_MARKER, POOL_MARKER, SITES_DIR, VhostRules, pool_directory, pool_path,
+        render_php_pool, render_vhost_with_saved_rules, vhost_owned_by, vhost_path,
     },
 };
 
@@ -220,6 +220,7 @@ struct HostedSite {
     domain: String,
     aliases: Vec<String>,
     rules: Option<hosting_tools::Rules>,
+    waf: Option<validate::waf::Policy>,
 }
 
 impl DesiredFile {
@@ -236,7 +237,11 @@ impl DesiredFile {
                     &site.domain,
                     &site.aliases,
                     *suspended,
-                    site.rules.as_ref(),
+                    VhostRules {
+                        tools: site.rules.as_ref(),
+                        waf: site.waf.as_ref(),
+                        ..Default::default()
+                    },
                 )?;
                 append_create_marker(&mut config.contents, create_request.as_deref());
                 config
@@ -341,6 +346,7 @@ fn index_desired<'a>(
             rules,
             domain,
             aliases,
+            waf: site.waf.clone(),
         });
         if stage_rules {
             desired.rules.push(hosted.clone());
@@ -634,6 +640,9 @@ impl Plan {
         if !nginx.is_empty() {
             txn.reload_for(nginx_command("reload"), nginx)
                 .map_err(fs_error)?;
+            if crate::modsecurity::enabled(fs)? {
+                crate::modsecurity::require_audit_storage(&mut txn);
+            }
             test_nginx(&mut txn);
         }
         Ok(Some(txn))

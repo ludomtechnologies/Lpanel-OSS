@@ -113,6 +113,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lpanel_agent::prepare_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());
         }
+        Some(action) if action == "prepare-waf-audit-storage" => {
+            lpanel_agent::prepare_waf_audit_storage(
+                &lpanel_agent::fs_root::FsRoot::from_env()?,
+                &lpanel_agent::command::RealRunner,
+            )
+            .await?;
+            return Ok(());
+        }
+        Some(action) if action == "retain-waf-audit-events" => {
+            lpanel_agent::retain_waf_audit_events(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
+        Some(action) if action == "prune-waf-audit-storage" => {
+            lpanel_agent::prune_waf_audit_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
+            return Ok(());
+        }
         Some(action) if action == "unmount-phpmyadmin-storage" => {
             lpanel_agent::unmount_phpmyadmin_storage(&lpanel_agent::fs_root::FsRoot::from_env()?)?;
             return Ok(());

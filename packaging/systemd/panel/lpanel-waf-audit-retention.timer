@@ -1,0 +1,11 @@
+[Unit]
+Description=Reclaim capped ModSecurity audit storage
+ConditionPathIsSymbolicLink=/etc/nginx/lpanel/waf-enabled
+
+[Timer]
+# Check pressure every second. The retention service runs only when WAF is enabled.
+OnCalendar=*-*-* *:*:*
+AccuracySec=100ms
+
+[Install]
+WantedBy=timers.target

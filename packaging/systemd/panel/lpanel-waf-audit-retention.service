@@ -1,0 +1,9 @@
+[Unit]
+Description=Discard older ModSecurity audit events under storage pressure
+ConditionPathIsSymbolicLink=/etc/nginx/lpanel/waf-enabled
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lpanel/current/bin/lpanel-agent retain-waf-audit-events
+TimeoutStartSec=10s

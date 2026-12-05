@@ -20,6 +20,12 @@ mod hosted_runtime;
 pub use hosted_runtime::launch as launch_hosted_app;
 mod license;
 mod mail;
+mod modsecurity;
+pub use modsecurity::audit::retain_audit_events as retain_waf_audit_events;
+pub use modsecurity::{
+    prepare_audit_storage as prepare_waf_audit_storage,
+    prune_audit_storage as prune_waf_audit_storage,
+};
 mod monitoring;
 mod operations;
 mod php_versions;
@@ -227,7 +233,9 @@ async fn dispatch_request(request: Request, deadline: Instant, ops: &Operations)
         | "appinstall.set_queue_worker"
         | "runtime.manage" => config_txn::queue::LIFECYCLE_TIMEOUT,
         "backup.create" | "backup.restore" => backup::TIMEOUT,
-        "php.install" | "php.remove" | "php.enable_source" => php_versions::PACKAGE_TIMEOUT,
+        "php.install" | "php.remove" | "php.enable_source" | "waf.enable" => {
+            php_versions::PACKAGE_TIMEOUT
+        }
         "system.rebuild"
             if request
                 .params

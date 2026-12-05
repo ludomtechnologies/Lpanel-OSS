@@ -337,6 +337,10 @@ class Site(Base):
     pending_site_tools: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True)
     )
+    waf: Mapped[dict[str, JsonValue] | None] = mapped_column(JSON(none_as_null=True))
+    pending_waf: Mapped[dict[str, JsonValue] | None] = mapped_column(
+        JSON(none_as_null=True)
+    )
     pending_operation: Mapped[dict[str, JsonValue] | None] = mapped_column(
         JSON(none_as_null=True), active_history=True
     )

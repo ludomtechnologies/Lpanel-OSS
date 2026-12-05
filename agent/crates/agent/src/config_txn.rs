@@ -525,6 +525,15 @@ impl JournalCommand {
                 .is_some_and(|op| op == b"start")
     }
 
+    fn starts_waf_timer(&self) -> bool {
+        self.program == b"/usr/bin/systemctl"
+            && self.args.len() == 3
+            && self.args[0] == b"start"
+            && self.args[1] == b"--"
+            && self.args[2] == crate::modsecurity::AUDIT_TIMER.as_bytes()
+            && matches!(self.paths.as_deref(), Some([path]) if path == Path::new(crate::modsecurity::ENABLED))
+    }
+
     fn php_pools<'a>(
         &'a self,
         service: &JournalService,
@@ -1023,7 +1032,13 @@ impl Journal {
                 return Err(io::Error::other("invalid or repeated journal target"));
             }
             fs.validate_backup(backup)?;
-            if backup.symlink().is_some() != self.is_tool_publication()
+            if target == Path::new(crate::modsecurity::ENABLED) && !self.is_tool_publication() {
+                match backup.symlink() {
+                    Some(crate::fs_root::SymlinkBackup::Missing) => {}
+                    // Enablement can only create a previously absent link.
+                    _ => return Err(io::Error::other("invalid WAF include link backup")),
+                }
+            } else if backup.symlink().is_some() != self.is_tool_publication()
                 || self.is_tool_publication() && !tools::valid_backup(backup)
             {
                 return Err(io::Error::other("invalid tool link backup"));
@@ -1378,6 +1393,17 @@ impl ConfigTxn {
             path,
             Some(StagedContent {
                 source: StagedSource::Symlink(target),
+                mode: 0,
+                owner: Owner { uid: 0, gid: 0 },
+            }),
+        )
+    }
+
+    pub(crate) fn stage_waf_include_link(&mut self) -> io::Result<()> {
+        self.stage_file(
+            Path::new(crate::modsecurity::ENABLED),
+            Some(StagedContent {
+                source: StagedSource::Symlink(PathBuf::from(crate::modsecurity::audit::AUDIT_DIR)),
                 mode: 0,
                 owner: Owner { uid: 0, gid: 0 },
             }),
@@ -2084,7 +2110,7 @@ impl ConfigTxn {
                     attempted: &attempted,
                 };
                 let command = &journal.reloads[index];
-                let services = journal
+                let mut services = journal
                     .services
                     .iter()
                     .flatten()
@@ -2166,6 +2192,14 @@ impl ConfigTxn {
                         crate::dns::reload(&fs, &apply_runner, &domain, deadline).await?;
                     } else {
                         run_before_deadline(&apply_runner, &remaining, "reload", deadline).await?;
+                    }
+                }
+                if command.starts_waf_timer() {
+                    let timer = services
+                        .next()
+                        .ok_or(ConfigError::MissingCommand("WAF retention timer"))?;
+                    if !service_is_active(runner, timer, deadline, "WAF retention timer").await? {
+                        return Err(ConfigError::ServiceInactive(timer.unit.clone()));
                     }
                 }
                 if command.is_restart() && journal.account_deletion.is_some() {
@@ -2583,7 +2617,9 @@ fn plan_journal(
             }
         } else if login_expiry.is_some() {
             LOGIN_EXPIRY_JOURNAL_VERSION
-        } else if backups.iter().any(|backup| backup.symlink().is_some()) {
+        } else if backups.iter().any(|backup| {
+            backup.symlink().is_some() && backup.path() != Path::new(crate::modsecurity::ENABLED)
+        }) {
             TOOL_LINK_JOURNAL_VERSION
         } else {
             JOURNAL_VERSION
@@ -2949,12 +2985,32 @@ async fn validate_restored_command(
     if journal.has_nginx_probe() && command.program == "/usr/sbin/nginx" {
         prepare_nginx_probe_directory(fs)?;
     }
+    if crate::modsecurity::is_audit_preflight(command) {
+        // Restored nginx validation prepares mounts from the restored vhosts.
+        return Ok(());
+    }
     if crate::dns::is_validator(command) {
         // PowerDNS runs with automatic zone checks disabled. Before reload,
         // restoring the files is sufficient. After reload, replay checks the
         // restored registry and probes the previous live SOA. A legacy zone
         // set can predate the whole-set validation rule.
         return Ok(());
+    }
+    if Path::new(&command.program)
+        .file_name()
+        .is_some_and(|program| program == "nginx")
+        && crate::modsecurity::enabled(fs).map_err(|error| {
+            journal_error(
+                Path::new(crate::modsecurity::ENABLED),
+                io::Error::other(error.message),
+            )
+        })?
+    {
+        // A reboot may have mounted storage only for the candidate vhosts.
+        let storage = crate::modsecurity::audit_storage_command();
+        if let Err(error) = run(runner, &storage, RESTORED_CONFIG_TEST).await {
+            tracing::warn!(%error, "could not restore optional WAF audit storage");
+        }
     }
     run(runner, command, RESTORED_CONFIG_TEST).await
 }
@@ -3371,7 +3427,7 @@ async fn prepare_configuration(
     Ok(lock)
 }
 
-async fn recover_locked_configuration(
+pub(crate) async fn recover_locked_configuration(
     fs: &FsRoot,
     runner: &dyn CommandRunner,
     health: &RecoveryHealth,
@@ -3502,6 +3558,9 @@ async fn recover_inner(
     }
     let mut service_recovery_pending = None;
     for path in &paths {
+        if path == Path::new(crate::modsecurity::JOURNAL) {
+            continue;
+        }
         if path == Path::new(mail::JOURNAL) {
             if let Err(error) = mail::recover_locked(fs, runner).await {
                 record_service_error(report, "mail publication", error.to_string());
@@ -3622,7 +3681,17 @@ async fn recover_inner(
         spawn_blocking(move || finish_rollback(&cleanup_fs, &cleanup_path, journal)).await??;
         tracing::info!(journal = %path.display(), "interrupted transaction rollback completed");
     }
-    service_recovery_pending.map_or(Ok(()), Err)
+    if let Some(error) = service_recovery_pending {
+        return Err(error);
+    }
+    let waf_journal = Path::new(crate::modsecurity::JOURNAL);
+    if paths.iter().any(|path| path == waf_journal)
+        && let Err(error) = Box::pin(crate::modsecurity::recover(fs, runner)).await
+    {
+        record_service_error(report, "ModSecurity package rollback", error.message);
+        return Err(ConfigError::ServiceRecoveryPending(waf_journal.to_owned()));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_queue_drain(fs: &FsRoot, path: &Path) -> bool {
@@ -3651,7 +3720,8 @@ fn services_for(reloads: &[JournalCommand]) -> io::Result<Vec<JournalService>> {
                 | b"try-restart"
                 | b"reload-or-restart"
                 | b"try-reload-or-restart"
-        ) || reload.starts_php_pool())
+        ) || reload.starts_php_pool()
+            || reload.starts_waf_timer())
             || args.len() < 2
         {
             return Err(io::Error::other("unsupported systemctl reload command"));
@@ -4202,7 +4272,16 @@ limit_req_zone $lpanel_directory_auth_source zone=lpanel_directory_auth_source_r
     uwsgi_temp_path uwsgi;
 ",
         )?;
-        config.write_all(contents)?;
+        // A saved vhost is checked independently of the optional module and
+        // its runtime mounts. Unsuspension prepares and validates live WAF.
+        for line in contents.split_inclusive(|&byte| byte == b'\n') {
+            if !line
+                .trim_ascii_start()
+                .starts_with(b"include /etc/nginx/lpanel/waf-enabled/")
+            {
+                config.write_all(line)?;
+            }
+        }
         config.write_all(b"\n}\n")?;
         Ok::<_, io::Error>(scratch)
     };

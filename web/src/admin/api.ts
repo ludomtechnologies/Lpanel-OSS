@@ -100,6 +100,12 @@ export function createAdminApi({ role, client: api }: PanelApi) {
     async firewall(signal: AbortSignal) {
       return responseData(await api.GET('/api/admin/firewall', { cache: 'no-store', signal }))
     },
+    async waf(signal: AbortSignal) {
+      return responseData(await api.GET('/api/admin/tools/waf', { cache: 'no-store', signal }))
+    },
+    async enableWaf(signal: AbortSignal) {
+      return responseData(await api.POST('/api/admin/tools/waf/enable', { signal }))
+    },
     async stageFirewall(body: AdminSchema['FirewallStage'], signal: AbortSignal) {
       return responseData(await api.PUT('/api/admin/firewall', { body, signal }))
     },

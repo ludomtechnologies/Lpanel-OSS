@@ -654,7 +654,7 @@ remove_node_nginx_include() {
 }
 
 remove_units() {
-  stop_units "${storage_rollback[@]}"
+  stop_units "${post_nginx_services[@]}"
   unit_paths
   check_mounts strict "${unit_files[@]}"
   backup_files units "${unit_files[@]}"
@@ -783,7 +783,7 @@ main() {
   local purge_paths=() node_app_dirs=()
   local data_dirs=("$PREFIX") timers=(lpanel-update.timer)
   local services=(lpanel-update.service lpanel-update-manual.service)
-  local agent_unit=() storage_rollback=() firewall_unit=()
+  local agent_unit=() post_nginx_services=() firewall_unit=()
   local links=(sbin/lpanel-update sbin/lpanel-activate)
   while (( $# )); do
     case "$1" in
@@ -850,7 +850,8 @@ main() {
         lpanel-phpmyadmin-cleanup.service lpanel-phpmyadmin-recovery.service lpanel-phpmyadmin-storage.service
         lpanel-phpmyadmin-update.service)
       agent_unit=(lpanel-agent.service)
-      storage_rollback=(lpanel-phpmyadmin-storage-rollback.service)
+      post_nginx_services=(lpanel-phpmyadmin-storage-rollback.service lpanel-waf-audit-retention.timer
+        lpanel-waf-audit-retention.service lpanel-waf-audit.service)
       firewall_unit=(lpanel-panel-firewall.service)
       links+=(bin/lpanel sbin/lpanel-system sbin/lpanel-account-update sbin/lpanel-author-update)
       if [[ "$resume" == 0 ]]; then
@@ -868,7 +869,7 @@ main() {
       ;;
     *) die "unknown Lpanel role: $role" ;;
   esac
-  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${storage_rollback[@]}" "${firewall_unit[@]}")
+  local units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}" "${post_nginx_services[@]}" "${firewall_unit[@]}")
   guarded_units=("${timers[@]}" "${services[@]}" "${agent_unit[@]}")
   if [[ "$purge" == 1 ]]; then
     data_dirs=("$VAR" "$AGENT_STATE/update-backups" "$PREFIX")

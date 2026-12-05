@@ -31,6 +31,7 @@ from lpanel.services import (
     php_versions,
     phpmyadmin,
     ssl,
+    waf,
     wordpress,
 )
 from lpanel.services.auth import run_credential_cleanup
@@ -57,6 +58,7 @@ def create_app(
     licensing = LicenseService(settings, engine, agent)
     node_joins = JoinAdmission()
     wordpress_job = partial(wordpress.run_job, engine, agent)
+    waf_enable_job = partial(waf.run_enable, agent)
     guard_scan = partial(guard.run_scan, engine, agent, settings.admin_email)
     backup_secret = settings.secret_key.get_secret_value()
     backup_args = (
@@ -77,6 +79,7 @@ def create_app(
         php_versions.MANAGE: partial(
             php_versions.run_job, agent, engine, database_path
         ),
+        waf.ENABLE: waf_enable_job,
         mail.APPLY: partial(mail.apply, engine, agent, licensing.require_active),
         wordpress.UPDATE: wordpress_job,
         wordpress.SET_SCHEDULE: wordpress_job,
@@ -109,11 +112,13 @@ def create_app(
                     wordpress.UPDATE: 4,
                     appinstall.INSTALL: 1,
                     php_versions.MANAGE: 1,
+                    waf.ENABLE: 1,
                     guard.SCAN: 1,
                     mail.APPLY: 1,
                     backups.KIND: 1,
                 },
                 recovery_handlers={
+                    waf.ENABLE: waf_enable_job,
                     backups.KIND: partial(backups.recover, *backup_args),
                     ssl.ISSUE: partial(ssl.recover, recovery_agent, engine),
                     orders.PROVISION: partial(orders.recover, engine),

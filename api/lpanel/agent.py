@@ -26,6 +26,7 @@ _OPERATION_TIMEOUTS = {
     "site.set_php": 180.0,
     "php.enable_source": 610.0,
     "php.install": 610.0,
+    "waf.enable": 610.0,
     "php.remove": 610.0,
     "mail.apply": 180.0,
     "mail.reconcile": 180.0,
