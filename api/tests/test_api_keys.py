@@ -858,9 +858,39 @@ def test_scoped_methods_match_real_routes(app: FastAPI) -> None:
         with browser(app, admin=role == "admin") as script:
             for method, path in routes:
                 assert method.lower() in paths[path], (method, path)
-                url = sub(r"\{[^{}]+\}", "123", path)
+                url = sub(r"\{[^{}]+\}", "123", path.replace("{action}", "restart"))
                 response = script.request(
                     method, url, headers={"Authorization": "Bearer invalid"}, json={}
                 )
                 assert response.status_code == 401, (method, path, response.text)
                 assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_service_keys_cannot_start_or_stop_services(app: FastAPI) -> None:
+    with browser(app, 1, admin=True) as owner, browser(app, admin=True) as script:
+        headers = bearer(create(owner, {"system": "full"}))
+        for action in ("start", "stop", "stop/123"):
+            response = script.post(
+                f"/api/admin/system/services/nginx/{action}",
+                headers=headers,
+            )
+            assert response.status_code == 403
+
+
+def test_wordpress_keys_keep_only_core_update_permissions(app: FastAPI) -> None:
+    with Session(app.state.db) as db, db.begin():
+        db.add(
+            Site(id=1, account_id=10, domain="first.example.test", php_version="8.3")
+        )
+    with browser(app, 2) as owner, browser(app) as script:
+        headers = bearer(create(owner, {"apps": "full"}))
+        url = "/api/client/sites/1/wordpress"
+        target = {"installation_id": "a" * 32}
+        forbidden = script.post(
+            url, headers=headers, json={**target, "change": {"action": "prepare"}}
+        )
+        assert forbidden.status_code == 403
+        allowed = script.post(
+            url, headers=headers, json={**target, "change": {"action": "update_core"}}
+        )
+        assert allowed.status_code == 202, allowed.text

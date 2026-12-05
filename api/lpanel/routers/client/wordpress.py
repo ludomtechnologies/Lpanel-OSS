@@ -10,6 +10,7 @@ from lpanel.routers.dependencies import (
     Client,
     Db,
     LicenseRestrictionResponse,
+    PanelAuth,
     client_ip,
     get_license,
     require_license_active,
@@ -132,7 +133,13 @@ def manage(
     request: Request,
     user: Client,
     db: Db,
+    actor: PanelAuth,
 ) -> AppUpdateJob:
+    if actor.key_id is not None and body.change.action not in (
+        "update_core",
+        "core_auto_updates",
+    ):
+        raise HTTPException(403, "API keys cannot access this operation.")
     try:
         with client_budget_errors():
             job = wordpress.queue(

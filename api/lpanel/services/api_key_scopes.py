@@ -24,6 +24,12 @@ Area = Literal[
 ]
 Access = Literal["read", "full"]
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+ADMIN_RESTART_ROUTES = frozenset(
+    {
+        "/api/admin/system/services/{service}/{action}",
+        "/api/admin/system/services/nginx/{action}/{job_id}",
+    }
+)
 
 # Use resolved route templates and explicit methods. New operations require
 # review before they become available to existing keys. Browser sign-in,
@@ -123,7 +129,8 @@ ADMIN: dict[Area, tuple[str, ...]] = {
         "GET /system/info",
         "POST /system/rebuild",
         "GET /system/services/{service}",
-        "POST /system/services/{service}/restart",
+        "POST /system/services/{service}/{action}",
+        "POST /system/services/nginx/{action}/{job_id}",
         "GET POST /tools/php-versions",
         "GET /tools/phpmyadmin",
         "POST /tools/phpmyadmin/check",
@@ -152,8 +159,7 @@ CLIENT: dict[Area, tuple[str, ...]] = {
         "POST /sites/{id}/runtime/apps/{app_id}",
         "GET /sites/{id}/runtime/apps/{app_id}/logs",
         "POST DELETE /sites/{id}/runtime/redis",
-        "PUT /sites/{site_id}/wordpress/schedule",
-        "POST /sites/{site_id}/wordpress/update",
+        "POST /sites/{site_id}/wordpress",
     ),
     "backups": (
         "GET /backups",
